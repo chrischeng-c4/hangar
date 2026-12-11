@@ -1,0 +1,16 @@
+[package]
+name = "hangar"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+surface = { git = "https://github.com/faberline/surface", rev = "be588c6354686c92fc36919a7e0149c893cc635b" }
+surface-app = { git = "https://github.com/faberline/surface", rev = "be588c6354686c92fc36919a7e0149c893cc635b" }
+surface-platform = { git = "https://github.com/faberline/surface", rev = "be588c6354686c92fc36919a7e0149c893cc635b" }
+
+[features]
+# Serves the Surface devtools protocol (DOM queries, screenshots) on a loopback
+# socket when SURFACE_DEVTOOLS_SESSION names a new session file.
+devtools = ["surface-platform/devtools"]

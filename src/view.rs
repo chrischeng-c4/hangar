@@ -1,0 +1,401 @@
+//! The main window: title bar, workspace sidebar, session tabs, info line,
+//! terminal area and status bar. Layout follows `design/main-window.html`.
+
+use crate::{Hangar, Message, Session, Status, Workspace};
+use surface::{Align, Color, Length, Node, Role, Style};
+use surface_app::View;
+
+const CANVAS: Color = Color::rgb(0x0c, 0x0e, 0x11);
+const CHROME: Color = Color::rgb(0x1a, 0x1c, 0x1f);
+const RAISED: Color = Color::rgb(0x1e, 0x20, 0x23);
+const SELECTED: Color = Color::rgb(0x28, 0x2a, 0x2d);
+const LINE: Color = Color::rgb(0x3e, 0x48, 0x4f);
+const TEXT: Color = Color::rgb(0xe2, 0xe2, 0xe6);
+const MUTED: Color = Color::rgb(0xbd, 0xc8, 0xd1);
+const FAINT: Color = Color::rgb(0x87, 0x92, 0x9a);
+const AMBER: Color = Color::rgb(0xff, 0xb9, 0x5f);
+const CYAN: Color = Color::rgb(0x38, 0xbd, 0xf8);
+const GREEN: Color = Color::rgb(0x4e, 0xe6, 0xaa);
+
+const SIDEBAR_WIDTH: f32 = 288.;
+
+type V = View<Message>;
+
+fn status_color(status: Status) -> Color {
+    match status {
+        Status::Waiting => AMBER,
+        Status::Running => CYAN,
+        Status::Done => GREEN,
+        Status::Idle => FAINT,
+    }
+}
+
+fn text(content: &str, size: f32, color: Color) -> V {
+    View::new(
+        Node::new(Role::Text, content)
+            .text(content)
+            .styled(Style::default().font_size(size).foreground(color)),
+    )
+}
+
+fn bold(content: &str, size: f32, color: Color) -> V {
+    View::new(
+        Node::new(Role::Text, content).text(content).styled(
+            Style::default()
+                .font_size(size)
+                .font_weight(600)
+                .foreground(color),
+        ),
+    )
+}
+
+fn group(name: &str, style: Style, children: impl IntoIterator<Item = V>) -> V {
+    View::new(Node::new(Role::Group, name).styled(style)).children(children)
+}
+
+/// A horizontal run of small items, centred on the cross axis.
+fn inline(gap: f32, children: impl IntoIterator<Item = V>) -> V {
+    group("", Style::row().gap(gap).align(Align::Center), children)
+}
+
+/// An empty box that takes the free space of its row or column.
+fn spacer() -> V {
+    group("", Style::default().grow(1.), [])
+}
+
+fn dot(color: Color) -> V {
+    let size = Length::Px(6.);
+    group(
+        "",
+        Style::default()
+            .width(size)
+            .height(size)
+            .radius(3.)
+            .background(color),
+        [],
+    )
+}
+
+/// A fixed-width gap. `Style::padding` is the same on all four sides, so a
+/// bar of fixed height gets its side margins from two of these.
+fn pad(width: f32) -> V {
+    group("", Style::default().width(Length::Px(width)), [])
+}
+
+/// A full-width bar of fixed height with 12px side margins.
+fn bar(name: &str, id: &str, height: f32, gap: f32, children: impl IntoIterator<Item = V>) -> V {
+    let style = Style::row()
+        .height(Length::Px(height))
+        .align(Align::Center)
+        .background(CHROME);
+    let inner = group(
+        "",
+        Style::row().grow(1.).gap(gap).align(Align::Center),
+        children,
+    );
+    View::new(Node::new(Role::Group, name).id(id).styled(style)).children([
+        pad(12.),
+        inner,
+        pad(12.),
+    ])
+}
+
+/// Surface has no border on one side only, so a divider is a 1px box.
+fn horizontal_line() -> V {
+    group(
+        "",
+        Style::default().height(Length::Px(1.)).background(LINE),
+        [],
+    )
+}
+
+fn vertical_line() -> V {
+    group(
+        "",
+        Style::default().width(Length::Px(1.)).background(LINE),
+        [],
+    )
+}
+
+/// A status dot with a number, or nothing when the number is zero.
+fn counter(status: Status, count: usize) -> Option<V> {
+    let color = status_color(status);
+    (count > 0).then(|| inline(4., [dot(color), text(&count.to_string(), 11., color)]))
+}
+
+fn sessions_label(count: usize) -> String {
+    match count {
+        1 => "1 session".to_owned(),
+        count => format!("{count} sessions"),
+    }
+}
+
+pub fn window(app: &Hangar) -> V {
+    let body = group(
+        "",
+        Style::row().grow(1.).clip(true),
+        [sidebar(app), vertical_line(), main_area(app)],
+    );
+    View::new(
+        Node::new(Role::Window, "hangar").id("window").styled(
+            Style::column()
+                .clip(true)
+                .background(CANVAS)
+                .foreground(TEXT),
+        ),
+    )
+    .children([
+        title_bar(app),
+        horizontal_line(),
+        body,
+        horizontal_line(),
+        status_bar(),
+    ])
+}
+
+fn title_bar(app: &Hangar) -> V {
+    let summary = [
+        (Status::Waiting, "waiting"),
+        (Status::Running, "running"),
+        (Status::Done, "done"),
+    ]
+    .map(|(status, word)| {
+        let label = format!("{} {word}", app.count(status));
+        inline(6., [dot(status_color(status)), text(&label, 11., MUTED)])
+    });
+    bar(
+        "Title bar",
+        "title-bar",
+        40.,
+        16.,
+        [bold("hangar", 14., TEXT), spacer()]
+            .into_iter()
+            .chain(summary),
+    )
+}
+
+fn sidebar(app: &Hangar) -> V {
+    let filter = View::new(
+        Node::new(Role::TextInput, "Filter workspaces")
+            .id("workspace-filter")
+            .text(app.filter.as_str())
+            .styled(
+                Style::default()
+                    .height(Length::Px(28.))
+                    .padding(6.)
+                    .radius(4.)
+                    .font_size(12.)
+                    .background(RAISED)
+                    .foreground(TEXT)
+                    .border(1., LINE),
+            ),
+    )
+    .on_input(Message::Filter)
+    .text_input_placeholder("Filter workspaces", FAINT)
+    .center_single_line_text();
+
+    let visible = app.visible();
+    let rows: Vec<V> = if visible.is_empty() {
+        vec![group(
+            "",
+            Style::default().padding(8.),
+            [text("No workspace matches.", 12., FAINT)],
+        )]
+    } else {
+        visible
+            .into_iter()
+            .map(|index| workspace_row(index, &app.workspaces[index], index == app.selected))
+            .collect()
+    };
+
+    let header = group(
+        "",
+        Style::default().padding(4.),
+        [bold("WORKSPACES", 10., FAINT)],
+    );
+    View::new(
+        Node::new(Role::Navigation, "Workspaces")
+            .id("sidebar")
+            .styled(
+                Style::column()
+                    .width(Length::Px(SIDEBAR_WIDTH))
+                    .padding(8.)
+                    .gap(4.)
+                    .clip(true)
+                    .background(CHROME),
+            ),
+    )
+    .children([header, filter].into_iter().chain(rows))
+}
+
+fn workspace_row(index: usize, workspace: &Workspace, selected: bool) -> V {
+    let waiting = workspace.count(Status::Waiting);
+    let name_color = match (selected, waiting > 0, workspace.sessions.len() > 1) {
+        (true, _, _) | (_, true, _) => TEXT,
+        (_, _, true) => MUTED,
+        _ => FAINT,
+    };
+    let name = if selected {
+        bold(&workspace.name, 12., name_color)
+    } else {
+        text(&workspace.name, 12., name_color)
+    };
+    let counters = [Status::Waiting, Status::Running, Status::Done]
+        .into_iter()
+        .filter_map(|status| counter(status, workspace.count(status)));
+    let first_line = inline(8., [name, spacer()].into_iter().chain(counters));
+    let second_line = text(&sessions_label(workspace.sessions.len()), 11., FAINT);
+    let content = group(
+        "",
+        Style::column().grow(1.).padding(8.).gap(2.),
+        [first_line, second_line],
+    );
+    // The left edge marks a workspace that has a session waiting.
+    let edge = group(
+        "",
+        Style::default()
+            .width(Length::Px(2.))
+            .background(if waiting > 0 {
+                AMBER
+            } else {
+                Color(0, 0, 0, 0)
+            }),
+        [],
+    );
+    let mut style = Style::row().radius(4.).clip(true);
+    if selected {
+        style = style.background(SELECTED);
+    }
+    View::new(
+        Node::new(Role::Button, workspace.name.as_str())
+            .id(format!("workspace-{index}"))
+            .styled(style),
+    )
+    .children([edge, content])
+    .on_press(Message::SelectWorkspace(index))
+}
+
+fn main_area(app: &Hangar) -> V {
+    let style = Style::column().grow(1.).clip(true).background(CANVAS);
+    let Some(workspace) = app.current() else {
+        return group(
+            "Sessions",
+            style.padding(16.),
+            [text("No workspace yet.", 13., FAINT)],
+        );
+    };
+    let mut children = vec![tab_bar(workspace), horizontal_line()];
+    match workspace.current() {
+        Some(session) => {
+            children.push(info_line(session));
+            children.push(horizontal_line());
+            children.push(terminal_placeholder(session));
+        }
+        None => children.push(group(
+            "",
+            Style::default().padding(16.),
+            [text("This workspace has no session.", 13., FAINT)],
+        )),
+    }
+    View::new(Node::new(Role::Group, "Sessions").id("main").styled(style)).children(children)
+}
+
+fn tab_bar(workspace: &Workspace) -> V {
+    let tabs = workspace
+        .sessions
+        .iter()
+        .enumerate()
+        .flat_map(|(index, session)| {
+            [
+                tab(index, session, index == workspace.selected),
+                vertical_line(),
+            ]
+        });
+    View::new(
+        Node::new(Role::TabList, "Sessions").id("tabs").styled(
+            Style::row()
+                .height(Length::Px(36.))
+                .clip(true)
+                .background(CHROME),
+        ),
+    )
+    .children(tabs)
+}
+
+fn tab(index: usize, session: &Session, selected: bool) -> V {
+    let name = if selected {
+        bold(session.name(), 12., TEXT)
+    } else {
+        text(session.name(), 12., MUTED)
+    };
+    let mut parts = vec![dot(status_color(session.status)), name];
+    if let Some(branch) = &session.branch {
+        parts.push(text(branch, 11., FAINT));
+    }
+    parts.push(badge(session.program.label(), MUTED));
+    parts.insert(0, pad(4.));
+    parts.push(pad(4.));
+    let mut style = Style::row().gap(8.).align(Align::Center);
+    if selected {
+        // Same colour as the terminal, so the tab reads as joined to it.
+        style = style.background(CANVAS);
+    }
+    View::new(
+        Node::new(Role::Tab, session.name())
+            .id(format!("session-{index}"))
+            .styled(style),
+    )
+    .children(parts)
+    .on_press(Message::SelectSession(index))
+}
+
+fn badge(label: &str, color: Color) -> V {
+    group(
+        "",
+        Style::row()
+            .padding(3.)
+            .radius(4.)
+            .background(RAISED)
+            .border(1., LINE),
+        [text(label, 11., color)],
+    )
+}
+
+fn info_line(session: &Session) -> V {
+    let mut parts = vec![text(&session.folder, 11., MUTED)];
+    if let Some(branch) = &session.branch {
+        parts.push(text("·", 11., FAINT));
+        parts.push(text(branch, 11., CYAN));
+    }
+    parts.push(spacer());
+    let color = status_color(session.status);
+    parts.push(inline(
+        6.,
+        [dot(color), text(session.status.label(), 11., color)],
+    ));
+    bar("Session", "info", 28., 8., parts)
+}
+
+/// Stands where the terminal will be. hangar has no terminal view yet.
+fn terminal_placeholder(session: &Session) -> V {
+    let command = format!("{} in {}", session.program.label(), session.folder);
+    View::new(
+        Node::new(Role::Group, "Terminal")
+            .id("terminal")
+            .styled(Style::column().grow(1.).padding(12.).gap(6.).clip(true)),
+    )
+    .children([
+        text(&command, 13., MUTED),
+        text("The terminal view is not implemented yet.", 13., FAINT),
+    ])
+}
+
+fn status_bar() -> V {
+    let hints = [
+        ("⌘J", "Next waiting"),
+        ("⌘1..9", "Switch tab"),
+        ("⌘⇧[ ]", "Switch workspace"),
+    ]
+    .map(|(keys, action)| inline(4., [text(keys, 11., TEXT), text(action, 11., MUTED)]));
+    bar("Shortcuts", "status-bar", 28., 16., hints)
+}

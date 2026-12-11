@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<!-- Stitch screen "hangar — Workspaces & Sessions" (project 1243902359836146073, screen 3da973dee1ab4478b20103031e283c10). Tailwind config reformatted; markup unchanged. -->
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>hangar — Workspaces &amp; Sessions</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+  const mono = ["JetBrains Mono"], sans = ["Inter"];
+  tailwind.config = {
+    darkMode: "class",
+    theme: { extend: {
+      colors: {
+        "primary-container": "#38bdf8", "on-secondary-fixed": "#2a1700", "on-error": "#690005",
+        "surface-bright": "#37393d", "error": "#ffb4ab", "surface-container-lowest": "#0c0e11",
+        "primary-fixed-dim": "#7bd0ff", "on-secondary": "#472a00", "surface-variant": "#333538",
+        "background": "#111317", "on-primary-fixed": "#001e2c", "surface-container-high": "#282a2d",
+        "on-background": "#e2e2e6", "on-primary": "#00354a", "on-primary-fixed-variant": "#004c69",
+        "inverse-primary": "#00668a", "secondary-fixed-dim": "#ffb95f", "on-tertiary": "#003825",
+        "inverse-on-surface": "#2f3034", "surface-tint": "#7bd0ff", "surface-container": "#1e2023",
+        "surface-dim": "#111317", "tertiary-fixed-dim": "#45dfa4", "secondary": "#ffb95f",
+        "tertiary": "#4ee6aa", "on-tertiary-container": "#004e35", "secondary-fixed": "#ffddb8",
+        "surface-container-low": "#1a1c1f", "surface-container-highest": "#333538",
+        "secondary-container": "#ee9800", "primary-fixed": "#c4e7ff", "tertiary-container": "#22c990",
+        "surface": "#111317", "on-primary-container": "#004965", "on-tertiary-fixed-variant": "#005137",
+        "inverse-surface": "#e2e2e6", "outline-variant": "#3e484f", "on-surface-variant": "#bdc8d1",
+        "on-secondary-fixed-variant": "#653e00", "primary": "#8ed5ff", "outline": "#87929a",
+        "tertiary-fixed": "#68fcbf", "on-secondary-container": "#5b3800", "on-error-container": "#ffdad6",
+        "error-container": "#93000a", "on-tertiary-fixed": "#002114", "on-surface": "#e2e2e6"
+      },
+      borderRadius: { DEFAULT: "0.125rem", lg: "0.25rem", xl: "0.5rem", full: "0.75rem" },
+      spacing: {
+        "space-sm": "0.5rem", "space-md": "0.75rem", "space-xs": "0.25rem", "margin": "0.75rem",
+        "gutter": "0.5rem", "space-lg": "1rem", "space-xl": "1.5rem"
+      },
+      fontFamily: {
+        "mono-sm": mono, "mono-md": mono, "mono-lg": mono, "body-md": sans, "headline-lg": sans,
+        "body-lg": sans, "body-sm": sans, "label-sm": sans, "label-md": sans, "label-lg": sans,
+        "headline-sm": sans, "headline-md": sans
+      },
+      fontSize: {
+        "mono-sm": ["11px", { lineHeight: "14px", fontWeight: "500" }],
+        "mono-md": ["12px", { lineHeight: "18px", fontWeight: "400" }],
+        "mono-lg": ["13px", { lineHeight: "20px", fontWeight: "400" }],
+        "body-md": ["13px", { lineHeight: "18px", fontWeight: "400" }],
+        "headline-lg": ["20px", { lineHeight: "28px", fontWeight: "600" }],
+        "body-lg": ["14px", { lineHeight: "20px", fontWeight: "400" }],
+        "body-sm": ["12px", { lineHeight: "16px", fontWeight: "400" }],
+        "label-sm": ["10px", { lineHeight: "12px", letterSpacing: "0.04em", fontWeight: "600" }],
+        "label-md": ["11px", { lineHeight: "14px", fontWeight: "500" }],
+        "label-lg": ["12px", { lineHeight: "16px", fontWeight: "500" }],
+        "headline-sm": ["14px", { lineHeight: "20px", fontWeight: "600" }],
+        "headline-md": ["16px", { lineHeight: "24px", fontWeight: "600" }]
+      }
+    } }
+  }
+</script>
+<style>
+  @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+  .cursor-blink { animation: blink 1.1s infinite; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #282a2d; border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: #3e484f; }
+</style>
+</head>
+<body class="bg-background text-on-surface antialiased selection:bg-primary-container selection:text-on-primary-fixed h-screen w-screen overflow-hidden flex flex-col">
+<!-- 1. SLIM WINDOW TITLE BAR -->
+<header class="flex justify-between items-center w-full px-space-md h-10 border-b border-outline-variant dark:border-outline-variant bg-surface-container-low dark:bg-surface-container-low shrink-0 select-none">
+<div class="flex items-center gap-3">
+<div aria-label="Window controls" class="flex items-center gap-2">
+<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-secondary inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary inline-block"></span>
+</div>
+<div class="h-3.5 w-px bg-outline-variant"></div>
+<span class="text-headline-sm font-headline-sm text-on-surface dark:text-on-surface tracking-tight font-mono-md">hangar</span>
+</div>
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-3 text-mono-sm font-mono-sm text-on-surface-variant"><span class="inline-flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span class="text-on-surface">4 waiting</span>
+</span>
+<span class="text-outline">·</span>
+<span class="inline-flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>6 running</span>
+</span>
+<span class="text-outline">·</span>
+<span class="inline-flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+<span>2 done</span>
+</span></div>
+<button class="inline-flex items-center gap-1 px-space-sm py-1 rounded-lg bg-primary-container text-on-primary-fixed text-label-md font-label-md hover:opacity-90 transition-opacity duration-150" type="button">
+<span class="text-mono-md font-mono-md leading-none">+</span>
+<span>New workspace</span>
+</button>
+</div>
+</header>
+<!-- MAIN WORKSPACE -->
+<div class="flex flex-1 min-h-0 w-full overflow-hidden">
+<!-- 2. LEFT SIDEBAR (Workspaces) -->
+<aside class="flex flex-col w-72 h-full px-space-sm py-space-sm border-r border-outline-variant dark:border-outline-variant bg-surface-container-low dark:bg-surface-container-low shrink-0 overflow-y-auto select-none">
+<div class="px-space-sm py-1 mb-1.5 text-label-sm font-label-sm text-outline uppercase tracking-wider">
+Workspaces
+</div><div class="mb-1.5">
+<input class="w-full px-space-sm py-1 rounded-lg bg-surface-container border border-outline-variant text-mono-sm font-mono-sm text-on-surface" placeholder="Filter workspaces" type="text"/>
+</div>
+<div class="space-y-1 flex-1"><button class="workspace-row w-full text-left px-space-sm py-2 rounded-lg bg-surface-container-high border-l-2 border-secondary transition-colors duration-150" data-workspace="checkout-platform" type="button">
+<div class="flex items-center justify-between gap-2">
+<span class="text-mono-md font-mono-md text-on-surface font-medium truncate">checkout-platform</span>
+<div class="flex items-center gap-2 shrink-0 text-mono-sm font-mono-sm">
+<span class="inline-flex items-center gap-1 text-secondary"><span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>1</span>
+<span class="inline-flex items-center gap-1 text-primary"><span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>2</span>
+<span class="inline-flex items-center gap-1 text-tertiary"><span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>1</span>
+</div>
+</div>
+<div class="mt-0.5 text-mono-sm font-mono-sm text-on-surface-variant truncate">4 sessions</div>
+</button>
+<button class="workspace-row w-full text-left px-space-sm py-2 rounded-lg hover:bg-surface-container-high border-l-2 border-secondary/70 transition-colors duration-150" data-workspace="data-pipeline" type="button">
+<div class="flex items-center justify-between gap-2">
+<span class="text-mono-md font-mono-md text-on-surface truncate">data-pipeline</span>
+<div class="flex items-center gap-2 shrink-0 text-mono-sm font-mono-sm">
+<span class="inline-flex items-center gap-1 text-secondary"><span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>2</span>
+<span class="inline-flex items-center gap-1 text-primary"><span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>1</span>
+</div>
+</div>
+<div class="mt-0.5 text-mono-sm font-mono-sm text-outline truncate">6 sessions</div>
+</button>
+<button class="workspace-row w-full text-left px-space-sm py-2 rounded-lg hover:bg-surface-container-high border-l-2 border-transparent transition-colors duration-150" data-workspace="mobile-app" type="button">
+<div class="flex items-center justify-between gap-2">
+<span class="text-mono-md font-mono-md text-on-surface-variant truncate">mobile-app</span>
+<div class="flex items-center gap-2 shrink-0 text-mono-sm font-mono-sm">
+<span class="inline-flex items-center gap-1 text-primary"><span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>2</span>
+</div>
+</div>
+<div class="mt-0.5 text-mono-sm font-mono-sm text-outline truncate">3 sessions</div>
+</button>
+<button class="workspace-row w-full text-left px-space-sm py-2 rounded-lg hover:bg-surface-container-high border-l-2 border-transparent transition-colors duration-150" data-workspace="design-system" type="button">
+<div class="flex items-center justify-between gap-2">
+<span class="text-mono-md font-mono-md text-on-surface-variant truncate">design-system</span>
+<div class="flex items-center gap-2 shrink-0 text-mono-sm font-mono-sm">
+<span class="inline-flex items-center gap-1 text-tertiary"><span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>1</span>
+</div>
+</div>
+<div class="mt-0.5 text-mono-sm font-mono-sm text-outline truncate">2 sessions</div>
+</button>
+<button class="workspace-row w-full text-left px-space-sm py-2 rounded-lg hover:bg-surface-container-high border-l-2 border-secondary/70 transition-colors duration-150" data-workspace="infra" type="button">
+<div class="flex items-center justify-between gap-2">
+<span class="text-mono-md font-mono-md text-on-surface truncate">client: acme</span>
+<div class="flex items-center gap-2 shrink-0 text-mono-sm font-mono-sm">
+<span class="inline-flex items-center gap-1 text-secondary"><span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>1</span>
+</div>
+</div>
+<div class="mt-0.5 text-mono-sm font-mono-sm text-outline truncate">5 sessions</div>
+</button>
+<button class="workspace-row w-full text-left px-space-sm py-2 rounded-lg hover:bg-surface-container-high border-l-2 border-transparent transition-colors duration-150" data-workspace="docs-site" type="button">
+<div class="flex items-center justify-between gap-2">
+<span class="text-mono-md font-mono-md text-outline truncate">docs-site</span>
+</div>
+<div class="mt-0.5 text-mono-sm font-mono-sm text-outline truncate">1 session</div>
+</button>
+<button class="workspace-row w-full text-left px-space-sm py-2 rounded-lg hover:bg-surface-container-high border-l-2 border-transparent transition-colors duration-150" data-workspace="ml-eval" type="button">
+<div class="flex items-center justify-between gap-2">
+<span class="text-mono-md font-mono-md text-on-surface-variant truncate">side projects</span>
+<div class="flex items-center gap-2 shrink-0 text-mono-sm font-mono-sm">
+<span class="inline-flex items-center gap-1 text-primary"><span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>1</span>
+</div>
+</div>
+<div class="mt-0.5 text-mono-sm font-mono-sm text-outline truncate">3 sessions</div>
+</button></div>
+<button class="w-full text-left px-space-sm py-1.5 mt-2 rounded-lg text-mono-sm font-mono-sm text-outline hover:text-on-surface-variant hover:bg-surface-container-high transition-colors duration-150 flex items-center gap-1.5" type="button">
+<span class="text-mono-md leading-none">+</span>
+<span>Add workspace</span>
+</button>
+</aside>
+<!-- 3. MAIN AREA -->
+<main class="flex-1 flex flex-col min-w-0 h-full bg-surface-container-lowest">
+<!-- Tab bar for the selected workspace -->
+<div class="flex items-end bg-surface-container-low border-b border-outline-variant shrink-0 select-none overflow-x-auto"><div class="group relative flex items-center gap-2 px-space-md h-9 bg-surface-container-lowest border-t-2 border-t-secondary border-r border-outline-variant text-on-surface cursor-pointer -mb-px">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary shrink-0"></span>
+<span class="text-mono-md font-mono-md font-medium whitespace-nowrap">api-gateway</span>
+<span class="text-mono-sm font-mono-sm text-outline whitespace-nowrap">feat/jwt-rotation</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant text-mono-sm font-mono-sm text-on-surface-variant">claude</span>
+<button aria-label="Close tab" class="ml-0.5 text-outline hover:text-on-surface opacity-0 group-hover:opacity-100 transition-opacity text-mono-md leading-none" type="button">×</button>
+</div>
+<div class="group flex items-center gap-2 px-space-md h-9 border-r border-outline-variant text-on-surface-variant hover:bg-surface-container hover:text-on-surface cursor-pointer transition-colors">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container shrink-0"></span>
+<span class="text-mono-md font-mono-md whitespace-nowrap">web-checkout</span>
+<span class="text-mono-sm font-mono-sm text-outline whitespace-nowrap">fix/cart-total</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant text-mono-sm font-mono-sm text-on-surface-variant">claude</span>
+<button aria-label="Close tab" class="ml-0.5 text-outline hover:text-on-surface opacity-0 group-hover:opacity-100 transition-opacity text-mono-md leading-none" type="button">×</button>
+</div>
+<div class="group flex items-center gap-2 px-space-md h-9 border-r border-outline-variant text-on-surface-variant hover:bg-surface-container hover:text-on-surface cursor-pointer transition-colors">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container shrink-0"></span>
+<span class="text-mono-md font-mono-md whitespace-nowrap">payments-worker</span>
+<span class="text-mono-sm font-mono-sm text-outline whitespace-nowrap">main</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant text-mono-sm font-mono-sm text-on-surface-variant">codex</span>
+<button aria-label="Close tab" class="ml-0.5 text-outline hover:text-on-surface opacity-0 group-hover:opacity-100 transition-opacity text-mono-md leading-none" type="button">×</button>
+</div>
+<div class="group flex items-center gap-2 px-space-md h-9 border-r border-outline-variant text-on-surface-variant hover:bg-surface-container hover:text-on-surface cursor-pointer transition-colors"><span class="w-1.5 h-1.5 rounded-full bg-tertiary shrink-0"></span><span class="text-mono-md font-mono-md whitespace-nowrap">notes</span><span class="px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant text-mono-sm font-mono-sm text-on-surface-variant">shell</span><button aria-label="Close tab" class="ml-0.5 text-outline hover:text-on-surface opacity-0 group-hover:opacity-100 transition-opacity text-mono-md leading-none" type="button">×</button></div>
+<button aria-label="New session" class="flex items-center justify-center w-9 h-9 text-outline hover:text-on-surface hover:bg-surface-container transition-colors shrink-0 text-mono-lg" type="button">+</button></div>
+<!-- 4. THIN INFO LINE -->
+<div class="flex items-center justify-between px-space-md h-7 border-b border-outline-variant/60 bg-surface-container-lowest shrink-0">
+<div class="flex items-center gap-2 min-w-0 text-mono-sm font-mono-sm"><span class="text-on-surface-variant truncate">~/dev/checkout-platform/api-gateway</span><span class="text-outline">·</span><span class="text-primary truncate">feat/jwt-rotation</span></div>
+<div class="flex items-center shrink-0">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container border border-outline-variant text-mono-sm font-mono-sm text-secondary">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>Waiting for reply</span>
+</span>
+</div>
+</div>
+<!-- 5. TERMINAL CONTENT -->
+<div class="flex-1 overflow-y-auto p-space-md font-mono-lg text-mono-lg flex flex-col justify-between gap-4">
+<div class="space-y-4">
+<div class="px-space-md py-space-sm rounded-lg bg-surface-container border border-outline-variant text-on-surface">
+<span class="text-primary mr-1">&gt;</span> Refactor JWT verification middleware to support key rotation and add integration tests.
+          </div>
+<div class="space-y-1.5 text-mono-md font-mono-md text-on-surface-variant pl-1">
+<div class="flex items-start gap-2">
+<span class="text-primary">●</span>
+<span><span class="text-on-surface">Read</span>(src/middleware/auth.ts)</span>
+</div>
+<div class="flex items-start gap-2">
+<span class="text-primary">●</span>
+<span><span class="text-on-surface">Read</span>(src/config/jwks.ts)</span>
+</div>
+<div class="flex items-start gap-2">
+<span class="text-primary">●</span>
+<span><span class="text-on-surface">Edit</span>(src/middleware/auth.ts) <span class="text-outline">— updated verifyToken() with kid lookup</span></span>
+</div>
+<div class="flex items-start gap-2">
+<span class="text-primary">●</span>
+<span><span class="text-on-surface">Bash</span>(npm test -- tests/auth.test.ts)</span>
+</div>
+</div>
+<div class="px-space-md py-space-sm rounded-lg bg-surface-container-low border border-outline-variant text-mono-md font-mono-md space-y-1">
+<div class="text-tertiary font-medium">PASS tests/auth.test.ts (14 tests, 412ms)</div>
+<div class="text-on-surface-variant pl-2"><span class="text-tertiary mr-1.5">✓</span>verifies valid token with primary key <span class="text-outline">(12ms)</span></div>
+<div class="text-on-surface-variant pl-2"><span class="text-tertiary mr-1.5">✓</span>falls back to secondary key during rotation <span class="text-outline">(18ms)</span></div>
+<div class="text-on-surface-variant pl-2"><span class="text-tertiary mr-1.5">✓</span>rejects expired or unknown kid <span class="text-outline">(9ms)</span></div>
+</div>
+</div>
+<div class="mt-auto pt-2">
+<div class="p-space-md rounded-lg bg-surface-container border border-secondary text-mono-md font-mono-md space-y-2.5">
+<div class="flex items-center gap-2 text-secondary font-medium">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>Allow claude to run <code class="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface">git commit -m 'feat(auth): support jwks key rotation'</code>?</span>
+</div>
+<div class="space-y-1 pl-3 text-on-surface">
+<div class="hover:bg-surface-container-high px-2 py-0.5 rounded cursor-pointer transition-colors duration-150">
+<span class="text-secondary mr-1.5">1.</span> Yes, allow once
+              </div>
+<div class="hover:bg-surface-container-high px-2 py-0.5 rounded cursor-pointer transition-colors duration-150">
+<span class="text-secondary mr-1.5">2.</span> Yes, allow for this session
+              </div>
+<div class="hover:bg-surface-container-high px-2 py-0.5 rounded cursor-pointer transition-colors duration-150">
+<span class="text-secondary mr-1.5">3.</span> No, tell claude what to do instead
+              </div>
+</div>
+<div class="pt-1 pl-3 flex items-center text-on-surface-variant">
+<span>Select [1-3] &gt; </span>
+<span class="inline-block w-2 h-4 bg-secondary cursor-blink"></span>
+</div>
+</div>
+</div>
+</div>
+</main>
+</div>
+<!-- 6. BOTTOM STATUS BAR -->
+<footer class="flex justify-between items-center w-full px-space-md h-7 border-t border-outline-variant dark:border-outline-variant bg-surface-container-low dark:bg-surface-container-low shrink-0 select-none">
+<div class="text-mono-sm font-mono-sm text-on-surface-variant dark:text-on-surface-variant flex items-center gap-3">
+<span><span class="text-on-surface">⌘J</span> Next waiting</span>
+<span class="text-outline">·</span>
+<span><span class="text-on-surface">⌘T</span> New session</span>
+<span class="text-outline">·</span>
+<span><span class="text-on-surface">⌘1..9</span> Switch tab</span>
+<span class="text-outline">·</span>
+<span><span class="text-on-surface">⌘⇧[ ]</span> Switch workspace</span>
+</div>
+</footer>
+</body></html>
