@@ -15,6 +15,7 @@ mod look;
 mod sample;
 pub mod terminal;
 mod view;
+mod wake;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -285,7 +286,7 @@ pub fn app_with_shell(
             let screen = Rc::clone(live);
             cx.receive(inbox, move |session| {
                 if session == LIVE_SESSION {
-                    screen.take_output();
+                    screen.refresh();
                 }
             });
             let screen = Rc::clone(live);

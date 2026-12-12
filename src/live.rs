@@ -3,7 +3,6 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use surface::{
@@ -16,8 +15,11 @@ use surface_platform::Clipboard;
 use weave_desktop::{action, Action};
 
 use crate::cells::{self, Selection};
-use crate::terminal::{DefaultColors, Snapshot, SpawnOptions, Terminal};
-use crate::{input, look};
+use crate::terminal::{DefaultColors, Position, Snapshot, SpawnOptions, Terminal, INPUT_LIMIT};
+use crate::{input, look, wake};
+
+/// The bytes that mark a bracketed paste.
+const PASTE_MARKS: usize = 12;
 
 /// Names a session for as long as it lives. It does not change when a tab
 /// moves.
@@ -52,6 +54,9 @@ struct Shown {
     snapshot: Arc<Snapshot>,
     grid: Option<CellGrid>,
     selection: Option<Selection>,
+    /// Where the drag that goes on now started: the point in the window, and
+    /// the cell it was on then. Output can move the text under the point.
+    anchor: Option<((f32, f32), Position)>,
     /// The size of a cell, known after the first layout.
     cell: CellMetrics,
     /// Wheel movement that did not add up to a line yet, in pixels.
@@ -64,6 +69,7 @@ impl Shown {
             grid: cells::grid(&snapshot, None),
             snapshot,
             selection: None,
+            anchor: None,
             cell: CellMetrics {
                 width: look::FONT_SIZE * 0.6,
                 height: look::LINE_HEIGHT,
@@ -79,8 +85,6 @@ impl Shown {
 
 pub(crate) struct Live {
     ids: NodeIds,
-    /// A wake is on its way to the UI thread.
-    woken: Arc<AtomicBool>,
     terminal: Terminal,
     shown: RefCell<Shown>,
     clipboard: Clipboard,
@@ -94,8 +98,8 @@ fn rgb(color: Color) -> (u8, u8, u8) {
 
 impl Live {
     /// Starts the program of `session`. `wake` runs on the I/O thread of the
-    /// terminal and gets `session`. It is not called again until
-    /// [`Live::take_output`] ran.
+    /// terminal, or a little later on a thread of its own, and gets
+    /// `session`: about 60 times a second at most.
     pub fn start(
         session: SessionId,
         mut options: SpawnOptions,
@@ -106,18 +110,13 @@ impl Live {
             foreground: rgb(look::TERMINAL_FOREGROUND),
             background: rgb(look::TERMINAL_BACKGROUND),
         });
-        let woken = Arc::new(AtomicBool::new(false));
-        let pending = Arc::clone(&woken);
-        let terminal = Terminal::spawn(options, move || {
-            if !pending.swap(true, Ordering::AcqRel) {
-                wake(session);
-            }
-        })
-        .map_err(|error| error.to_string())?;
+        let wakes = wake::Limiter::new(wake::INTERVAL, move || wake(session))
+            .map_err(|error| format!("cannot start a thread: {error}"))?;
+        let terminal =
+            Terminal::spawn(options, move || wakes.request()).map_err(|error| error.to_string())?;
         let shown = RefCell::new(Shown::new(terminal.snapshot()));
         Ok(Rc::new(Self {
             ids: NodeIds::new(session),
-            woken,
             terminal,
             shown,
             clipboard,
@@ -140,13 +139,6 @@ impl Live {
 
     pub fn grid_id(&self) -> &str {
         &self.ids.grid
-    }
-
-    /// The answer to a wake: takes the screen with the new output.
-    pub fn take_output(&self) {
-        // First, so output that arrives from now on wakes again.
-        self.woken.store(false, Ordering::Release);
-        self.refresh();
     }
 
     /// Takes the screen as it is now.
@@ -173,6 +165,7 @@ impl Live {
         if changed {
             let mut shown = self.shown.borrow_mut();
             shown.selection = None;
+            shown.anchor = None;
             shown.redraw();
         }
         changed
@@ -217,6 +210,13 @@ impl Live {
 
     pub fn paste(&self) {
         match self.clipboard.get_text() {
+            // Refused before it is copied again: the terminal cannot take it.
+            Ok(Some(text)) if text.len() > INPUT_LIMIT - PASTE_MARKS => {
+                eprintln!(
+                    "hangar: not pasted: {} bytes are more than the {INPUT_LIMIT} a paste takes",
+                    text.len()
+                );
+            }
             Ok(Some(text)) if !text.is_empty() => {
                 let bracketed = self.shown.borrow().snapshot.bracketed_paste;
                 self.send(&input::paste(&text, bracketed));
@@ -268,16 +268,28 @@ impl Live {
             );
             cells::position(&shown.snapshot, row, column)
         };
-        let selection = match drag {
-            PointDrag::Move { origin, position } | PointDrag::End { origin, position } => {
-                Some(Selection {
-                    anchor: at(&shown, origin),
-                    head: at(&shown, position),
-                })
+        let (origin, position, goes_on) = match drag {
+            PointDrag::Move { origin, position } => (origin, Some(position), true),
+            PointDrag::End { origin, position } => (origin, Some(position), false),
+            PointDrag::Tap { origin, .. } => (origin, None, false),
+            _ => {
+                shown.anchor = None;
+                return;
             }
-            PointDrag::Tap { .. } => None,
-            _ => return,
         };
+        let selection = position.map(|position| {
+            // Surface does not report the press itself, so the first move
+            // of a drag fixes the cell it started on.
+            let anchor = match shown.anchor {
+                Some((point, anchor)) if point == origin => anchor,
+                _ => at(&shown, origin),
+            };
+            let head = at(&shown, position);
+            Selection { anchor, head }
+        });
+        shown.anchor = selection
+            .filter(|_| goes_on)
+            .map(|selection| (origin, selection.anchor));
         if selection != shown.selection {
             shown.selection = selection;
             shown.redraw();

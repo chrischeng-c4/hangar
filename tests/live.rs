@@ -230,6 +230,41 @@ fn a_drag_selects_text_that_command_c_copies() {
 }
 
 #[test]
+fn output_during_a_drag_does_not_move_where_it_started() {
+    let go = std::env::temp_dir().join(format!("hangar-drag-{}", std::process::id()));
+    let _ = std::fs::remove_file(&go);
+    let mut window = Window::sh(&format!(
+        "echo 'hello world'; while [ ! -e '{}' ]; do sleep 0.02; done; \
+         i=0; while [ $i -lt 100 ]; do echo line-$i; i=$((i+1)); done; read x",
+        go.display()
+    ));
+    window.see("hello world");
+    window.pointer(down, 0., 0.);
+    window.pointer(moved, 4., 0.);
+    std::fs::write(&go, "").unwrap();
+    // The first line scrolls out of the view while the button is down.
+    window.see("line-99");
+    let _ = std::fs::remove_file(&go);
+    window.pointer(moved, 6., 0.);
+    window.pointer(up, 6., 0.);
+    window.command("c");
+    let copied = window.clipboard.get_text().unwrap().unwrap();
+    assert!(copied.starts_with("hello world\nline-0\n"), "{copied:?}");
+}
+
+#[test]
+fn a_paste_the_terminal_cannot_take_is_left_out() {
+    let mut window = Window::sh("stty -echo -icanon; echo ready; exec cat -v");
+    window.see("ready");
+    let huge = "x".repeat(hangar::terminal::INPUT_LIMIT + 1);
+    window.clipboard.set_text(&huge).unwrap();
+    window.command("v");
+    window.type_text("after");
+    let grid = window.see("after");
+    assert!(!grid.text().contains('x'), "{}", grid.text());
+}
+
+#[test]
 fn command_v_pastes_and_marks_it_when_the_program_asked() {
     let mut window =
         Window::sh("stty -echo -icanon; printf '\\033[?2004h'; echo ready; exec cat -v");

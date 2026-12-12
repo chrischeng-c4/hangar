@@ -47,8 +47,9 @@ pub use snapshot::{
     Snapshot,
 };
 
-/// Input waiting for the program to read it.
-const INPUT_LIMIT: usize = 16 * 1024 * 1024;
+/// Input waiting for the program to read it. [`Terminal::write`] takes no
+/// more than this.
+pub const INPUT_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_COLUMNS: u16 = 1000;
 const MAX_ROWS: u16 = 1000;
 const MAX_SCROLLBACK: usize = 100_000;
