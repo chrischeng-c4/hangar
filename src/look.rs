@@ -20,20 +20,23 @@ pub(crate) const ERROR: Color = Color::rgb(0xff, 0xb4, 0xab);
 
 /// The font of the terminal, paths and key names.
 pub const FONT_FAMILY: &str = "JetBrains Mono";
-/// The font of all other text. It is a variable font, but Surface shapes it
-/// at its default weight only, 400: see the README.
+/// The font of all other text, at weight 400 and, for titles, 500.
 pub(crate) const UI_FONT_FAMILY: &str = "Roboto Flex";
 const MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 const MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
-const UI: &[u8] = include_bytes!("../assets/fonts/RobotoFlex.ttf");
+// Two static instances of the variable Roboto Flex: the README says how they
+// are made. The shaper picks between them by weight.
+const UI_REGULAR: &[u8] = include_bytes!("../assets/fonts/RobotoFlex-Regular.ttf");
+const UI_MEDIUM: &[u8] = include_bytes!("../assets/fonts/RobotoFlex-Medium.ttf");
 
 /// The fonts a window has to load. Their sources and licences are beside
 /// them in `assets/fonts/`.
-pub fn fonts() -> [Vec<u8>; 3] {
+pub fn fonts() -> [Vec<u8>; 4] {
     [
         without_ligatures(MONO_REGULAR),
         without_ligatures(MONO_BOLD),
-        UI.to_vec(),
+        UI_REGULAR.to_vec(),
+        UI_MEDIUM.to_vec(),
     ]
 }
 
@@ -123,7 +126,7 @@ mod tests {
 
     #[test]
     fn the_terminal_fonts_load_without_ligatures() {
-        let [regular, bold, _] = fonts();
+        let [regular, bold, ..] = fonts();
         for (loaded, file) in [(regular, MONO_REGULAR), (bold, MONO_BOLD)] {
             assert!(has(file, b"calt"));
             assert!(!has(&loaded, b"calt"));

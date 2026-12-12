@@ -62,8 +62,8 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
   列高 17 px，是字型自己的行高：`CellGrid` 用字型畫框線和區塊字元，設計稿的 20 px 會讓它們斷開。
 - 終端機不做連字。Surface 沒有 font feature 的設定，所以載入時把記憶體中那份 JetBrains Mono 的
   `calt` 改名；字型檔本身沒有改。
-- Surface 的文字引擎（cosmic-text 0.12）不使用可變字型的 weight 軸，所以 Roboto Flex 一律是 400，
-  設計稿標題的 500、600 目前做不到。
+- 標題用 Roboto Flex 500，其他文字用 400。Surface 的文字引擎（cosmic-text 0.12）不使用可變字型的
+  weight 軸，所以兩個字重各用一個靜態字型檔（見下面的「字型」）。
 - 視窗大小改變時，PTY 的欄列數跟著改變。
 - 用滑鼠滾輪看 scrollback；打字會回到最下方。
 - 按鍵：Enter、Backspace、Delete、Tab、Escape、方向鍵（含 application cursor mode）、Home、End、
@@ -85,8 +85,16 @@ alternate screen 裡的滾輪、游標閃爍、agent 狀態偵測、通知。
 - `JetBrainsMono-Regular.ttf`、`JetBrainsMono-Bold.ttf`：
   [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono)，commit
   `19371302b95d218af43299bce79ddbddd0bc364d`。
-- `RobotoFlex.ttf`（可變字型）：[google/fonts](https://github.com/google/fonts) 的 `ofl/robotoflex`，commit
-  `97b86ff6f36da243cc5de16185f9e82eebec2970`。
+- `RobotoFlex-Regular.ttf`、`RobotoFlex-Medium.ttf`：**修改過的版本**。原始檔是
+  [google/fonts](https://github.com/google/fonts) `ofl/robotoflex` 的可變字型，commit
+  `97b86ff6f36da243cc5de16185f9e82eebec2970`，sha256
+  `9b523f7d82593df0107173849ebb8c817471a1df4b4fb2c3cbf40cfd810c8281`。用 fontTools 4.66.1 把它固定在
+  字重 400 和 500，其他軸維持預設值；字型名稱沒有改。把原始檔存成 `RobotoFlex.ttf` 後執行：
+
+  ```sh
+  fonttools varLib.instancer --static --no-recalc-timestamp -o RobotoFlex-Regular.ttf RobotoFlex.ttf wght=400
+  fonttools varLib.instancer --static --no-recalc-timestamp -o RobotoFlex-Medium.ttf RobotoFlex.ttf wght=500
+  ```
 
 ## 執行
 
