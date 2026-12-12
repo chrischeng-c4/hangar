@@ -4,12 +4,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
-use alacritty_terminal::vte::ansi::{self, Color as TermColor, NamedColor};
+use alacritty_terminal::vte::ansi::{self, Color as TermColor, NamedColor, Rgb};
 
-use super::snapshot::{Cell, CellFlags, Color, Cursor, CursorShape, ExitStatus, Size, Snapshot};
+use super::snapshot::{
+    Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, Position, Size,
+    Snapshot,
+};
 
 /// The escape sequence parser. The I/O thread owns it.
 pub(super) type Parser = ansi::Processor;
@@ -54,12 +57,13 @@ pub(super) struct Screen {
     title: Option<Arc<str>>,
     bells: u64,
     exit: Option<ExitStatus>,
+    colors: Option<DefaultColors>,
     /// The last snapshot. `None` after a change.
     cached: Option<Arc<Snapshot>>,
 }
 
 impl Screen {
-    pub(super) fn new(size: Size, scrollback: usize) -> Self {
+    pub(super) fn new(size: Size, scrollback: usize, colors: Option<DefaultColors>) -> Self {
         let events = Events::default();
         let config = Config {
             scrolling_history: scrollback,
@@ -74,6 +78,7 @@ impl Screen {
             title: None,
             bells: 0,
             exit: None,
+            colors,
             cached: None,
         }
     }
@@ -100,12 +105,41 @@ impl Screen {
                 Event::Title(title) => self.title = Some(title.into()),
                 Event::ResetTitle => self.title = None,
                 Event::Bell => self.bells += 1,
-                // Color and pixel size queries need the theme and the font,
-                // which this layer does not have. They get no reply.
+                Event::ColorRequest(index, format) => {
+                    if let Some(color) = self.default_color(index) {
+                        replies.extend_from_slice(format(color).as_bytes());
+                    }
+                }
+                // Pixel size queries need the font, which this layer does
+                // not have. They get no reply.
                 _ => {}
             }
         }
         replies
+    }
+
+    /// The color of an OSC 10 or OSC 11 query.
+    fn default_color(&self, index: usize) -> Option<Rgb> {
+        let colors = self.colors?;
+        let (r, g, b) = match index {
+            i if i == NamedColor::Foreground as usize => colors.foreground,
+            i if i == NamedColor::Background as usize => colors.background,
+            _ => return None,
+        };
+        Some(Rgb { r, g, b })
+    }
+
+    pub(super) fn text_between(&self, start: Position, end: Position) -> String {
+        let history = self.term.grid().history_size();
+        let last_line = history + self.size.screen_lines() - 1;
+        let last_column = self.size.columns() - 1;
+        let point = |at: Position| {
+            Point::new(
+                Line(at.line.min(last_line) as i32 - history as i32),
+                Column(usize::from(at.column).min(last_column)),
+            )
+        };
+        self.term.bounds_to_string(point(start), point(end))
     }
 
     pub(super) fn size(&self) -> Size {

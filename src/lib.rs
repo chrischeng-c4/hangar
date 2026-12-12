@@ -8,13 +8,25 @@
 //! plain data with no signals; [`app`] puts it in one Weave signal, and the
 //! view reads that signal.
 
+mod cells;
+mod input;
+mod live;
+mod look;
 mod sample;
 pub mod terminal;
 mod view;
 
+use std::path::PathBuf;
+use std::rc::Rc;
+
 use surface_app::{Key, Modifiers, Shortcut};
-use weave_desktop::{action, Action, WeaveApp};
+use surface_platform::Clipboard;
+use weave_desktop::{action, Action, Setup, WeaveApp};
 use weave_reactive::{signal, WriteSignal};
+
+use live::{Live, SessionId};
+pub use look::{FONT_FAMILY, FONT_FILE};
+use terminal::{default_shell, SpawnOptions};
 
 /// What a session is doing now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +136,7 @@ pub struct Hangar {
 }
 
 impl Default for Hangar {
-    /// Sample data. hangar does not start real sessions yet.
+    /// Sample data only. [`app_with_shell`] makes the first session a live one.
     fn default() -> Self {
         Self::new(sample::workspaces())
     }
@@ -217,15 +229,80 @@ impl Hangar {
     }
 }
 
-/// The application that runs in the window. `wake` must ask the event loop of
-/// the window host to call `Application::wake`.
+/// The workspace and the tab that run a real program. The other sessions
+/// are still samples.
+const LIVE: (usize, usize) = (0, 0);
+
+/// The ID of that session.
+const LIVE_SESSION: SessionId = 0;
+
+/// The real program of the session at [`LIVE`], or why it did not start.
+/// `None` when the window shows samples only.
+type LiveSession = Option<Result<Rc<Live>, String>>;
+
+/// The application with sample sessions only. `wake` must ask the event loop
+/// of the window host to call `Application::wake`.
 pub fn app(wake: impl Fn() + Send + Sync + 'static, hangar: Hangar) -> WeaveApp {
+    WeaveApp::new(wake, |cx| view_of(cx, hangar, None))
+}
+
+/// The shell of a new session: the user's shell in their home folder.
+pub fn shell_options() -> Result<SpawnOptions, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is not set, so there is no home folder")?;
+    let shell = default_shell().map_err(|error| error.to_string())?;
+    Ok(SpawnOptions::new(shell, home))
+}
+
+/// The application in which the first session of the first workspace runs
+/// `shell`. An error is shown in that tab.
+pub fn app_with_shell(
+    wake: impl Fn() + Send + Sync + 'static,
+    mut hangar: Hangar,
+    shell: Result<SpawnOptions, String>,
+    clipboard: Clipboard,
+) -> WeaveApp {
+    let first = hangar
+        .workspaces
+        .get_mut(LIVE.0)
+        .and_then(|workspace| workspace.sessions.get_mut(LIVE.1));
+    if let Some(session) = first {
+        *session = Session::new("~", None, Program::Shell, Status::Idle);
+    }
     WeaveApp::new(wake, |cx| {
-        let (state, set_state) = signal(hangar);
-        cx.title("hangar");
-        cx.shortcuts(move || shortcuts(set_state));
-        move || state.with(|hangar| view::window(hangar, set_state))
+        // A terminal calls this from its I/O thread. It only queues the ID of
+        // the session and wakes the host.
+        let (woken, inbox) = cx.channel::<SessionId>();
+        let live = shell.and_then(|options| {
+            Live::start(LIVE_SESSION, options, clipboard, move |session| {
+                woken.send(session);
+            })
+        });
+        // Output can arrive far more often than the window draws.
+        cx.wake_on_redraw();
+        if let Ok(live) = &live {
+            let screen = Rc::clone(live);
+            cx.receive(inbox, move |session| {
+                if session == LIVE_SESSION {
+                    screen.take_output();
+                }
+            });
+            let screen = Rc::clone(live);
+            cx.cell_grid_fit_changed(move |id, fit| id == screen.grid_id() && screen.fit(fit));
+            let screen = Rc::clone(live);
+            cx.attach_queue(move |queue| screen.attach(queue));
+        }
+        view_of(cx, hangar, Some(live))
     })
+}
+
+fn view_of(cx: &mut Setup, hangar: Hangar, live: LiveSession) -> impl Fn() -> view::V {
+    let (state, set_state) = signal(hangar);
+    cx.title("hangar");
+    let shortcut_session = live.clone();
+    cx.shortcuts(move || shortcuts(set_state, &shortcut_session));
+    move || state.with(|hangar| view::window(hangar, set_state, &live))
 }
 
 /// An action that applies one change to the state.
@@ -233,7 +310,31 @@ fn change(state: WriteSignal<Hangar>, apply: impl Fn(&mut Hangar) + 'static) -> 
     action(move || state.update(|hangar| apply(hangar)))
 }
 
-fn shortcuts(state: WriteSignal<Hangar>) -> Vec<Shortcut<Action>> {
+/// An action that changes which session is shown. When that is the running
+/// one, it also takes the keyboard.
+fn select(
+    state: WriteSignal<Hangar>,
+    live: &LiveSession,
+    apply: impl Fn(&mut Hangar) + 'static,
+) -> Action {
+    let Some(Ok(live)) = live else {
+        return change(state, apply);
+    };
+    let live = Rc::clone(live);
+    action(move || {
+        let mut shown = false;
+        state.update(|hangar| {
+            apply(hangar);
+            let tab = hangar.current().map(|workspace| workspace.selected);
+            shown = tab.map(|tab| (hangar.selected, tab)) == Some(LIVE);
+        });
+        if shown {
+            live.focus();
+        }
+    })
+}
+
+fn shortcuts(state: WriteSignal<Hangar>, live: &LiveSession) -> Vec<Shortcut<Action>> {
     let command = Modifiers {
         meta: true,
         ..Modifiers::default()
@@ -246,13 +347,13 @@ fn shortcuts(state: WriteSignal<Hangar>) -> Vec<Shortcut<Action>> {
     let mut shortcuts = vec![Shortcut::new(
         key("j"),
         command,
-        change(state, Hangar::select_next_waiting),
+        select(state, live, Hangar::select_next_waiting),
     )];
     for digit in 1..=9 {
         shortcuts.push(Shortcut::new(
             key(&digit.to_string()),
             command,
-            change(state, move |hangar| hangar.select_session(digit - 1)),
+            select(state, live, move |hangar| hangar.select_session(digit - 1)),
         ));
     }
     // Shift changes the character the layout reports, so both forms are listed.
@@ -260,12 +361,12 @@ fn shortcuts(state: WriteSignal<Hangar>) -> Vec<Shortcut<Action>> {
         shortcuts.push(Shortcut::new(
             key(previous),
             command_shift,
-            change(state, Hangar::previous_workspace),
+            select(state, live, Hangar::previous_workspace),
         ));
         shortcuts.push(Shortcut::new(
             key(next),
             command_shift,
-            change(state, Hangar::next_workspace),
+            select(state, live, Hangar::next_workspace),
         ));
     }
     shortcuts

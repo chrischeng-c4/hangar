@@ -13,13 +13,17 @@
 
 - `src/lib.rs`：模型與狀態操作（不依賴 signal，可單獨測試）、`app()`（把狀態放進一個 Weave signal）、快捷鍵。
 - `src/view.rs`：用 Surface 元件畫主視窗。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
+- `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
+- `src/cells.rs`：把畫面快照轉成 Surface 的 `CellGrid`（顏色、樣式、選取範圍）。
+- `src/input.rs`：把按鍵與貼上的文字編碼成送進 PTY 的位元組。
+- `src/look.rs`：所有顏色與終端機字型。要改外觀，改這個檔案。
 - `src/main.rs`：建立視窗，把 host 的 wake handle 交給 app。
 
 `Cargo.toml` 裡 Surface 的網址與 `rev` 必須和 Weave 用的完全相同，否則 Cargo 會建出兩份 Surface。
 
 ## 終端機層
 
-`src/terminal/` 在 PTY 裡執行程式，把輸出解析成字元格快照。不依賴 UI 框架，目前還沒接到畫面上。
+`src/terminal/` 在 PTY 裡執行程式，把輸出解析成字元格快照。不依賴 UI 框架。
 
 - VT 解析使用 `alacritty_terminal`。
 - 預設 shell 是 rush。rush 目前沒有固定的安裝位置，所以要用 `HANGAR_SHELL` 指定它的路徑。
@@ -28,15 +32,29 @@
   `PATH` 上的 `rush` 可能是舊版本，所以建議一律明確指定。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=hangar`；
   沒有任何 locale 變數時設 `LC_CTYPE=UTF-8`。
+- 程式查詢前景色與背景色（OSC 10、OSC 11）時，回覆畫面實際使用的顏色。
 
 ## 目前狀態
 
 已有主視窗版面：workspace 側欄（篩選、狀態計數）、session 分頁、資訊列、快捷鍵列。
-資料是範例資料（`src/sample.rs`）。
 
-終端機層（PTY 與畫面狀態）已完成並有測試，但視窗裡的 session 還不會啟動程式。
+第一個 workspace 的第一個 session 是活的 shell，在家目錄啟動。啟動失敗時，分頁裡顯示錯誤訊息。
+其他 session 是範例資料（`src/sample.rs`）。
 
-尚未實作：在視窗顯示終端機畫面與接收鍵盤輸入、新增或關閉 workspace 和 session、agent 狀態偵測、通知。
+終端機畫面：
+
+- 16 色、256 色、truecolor、粗體、淡色、底線、反白、中日韓寬字元、游標。
+  斜體和刪除線目前不會畫出來（Surface 的 `CellGrid` 還不支援）。
+- 字型是 `/System/Library/Fonts/Menlo.ttc`，13 px，行高 15 px。
+- 視窗大小改變時，PTY 的欄列數跟著改變。
+- 用滑鼠滾輪看 scrollback；打字會回到最下方。
+- 按鍵：Enter、Backspace、Delete、Tab、Escape、方向鍵（含 application cursor mode）、Home、End、
+  Page Up、Page Down、Ctrl 組合鍵。F1–F12、Insert、Option 當 Meta 還沒有（Surface 尚未傳遞這些鍵）。
+- 文字與輸入法的組字由游標位置的輸入框接收。
+- 拖曳滑鼠選取，`⌘C` 複製、`⌘V` 貼上；程式開啟 bracketed paste 時會使用它。
+
+尚未實作：新增或關閉 workspace 和 session、shell 結束時的提示、拖曳到邊緣時自動捲動、
+alternate screen 裡的滾輪、游標閃爍、agent 狀態偵測、通知。
 
 快捷鍵：`⌘J` 跳到下一個等待中的 session、`⌘1..9` 切換分頁、`⌘⇧[` 和 `⌘⇧]` 切換 workspace。
 

@@ -87,6 +87,22 @@ pub struct Size {
     pub rows: u16,
 }
 
+/// A cell of the screen or of the history. Line 0 is the oldest line of the
+/// history, so a position keeps naming the same text while new output
+/// arrives, until the history is full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    pub line: usize,
+    pub column: u16,
+}
+
+/// The red, green and blue of the default colors of a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultColors {
+    pub foreground: (u8, u8, u8),
+    pub background: (u8, u8, u8),
+}
+
 /// How the program in the terminal ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitStatus {

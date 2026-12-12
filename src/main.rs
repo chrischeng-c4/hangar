@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 use surface_app::Runtime;
-use surface_platform::{HostError, Options};
+use surface_platform::{Clipboard, HostConfig, HostError, Options};
 
 fn main() -> Result<(), HostError> {
     let mut options = Options {
@@ -12,8 +12,20 @@ fn main() -> Result<(), HostError> {
     if std::env::args().any(|arg| arg == "--smoke") {
         options.close_after_frames = Some(2);
     }
-    surface_platform::run_with_wake(options, |wake| {
-        let app = hangar::app(move || wake.wake(), hangar::Hangar::default());
+    let mut config = HostConfig::new(options);
+    // Surface draws with a default face when a font is missing or broken,
+    // without an error, so at least a missing file is reported.
+    match std::fs::read(hangar::FONT_FILE) {
+        Ok(font) => config = config.with_font(font),
+        Err(error) => eprintln!("hangar: cannot read {}: {error}", hangar::FONT_FILE),
+    }
+    surface_platform::run_with_host_config(config, |wake, _| {
+        let app = hangar::app_with_shell(
+            move || wake.wake(),
+            hangar::Hangar::default(),
+            hangar::shell_options(),
+            Clipboard::system(),
+        );
         let runtime = Runtime::new(app).map_err(|error| HostError::new(error.to_string()))?;
         Ok(Rc::new(RefCell::new(runtime)))
     })

@@ -1,0 +1,392 @@
+//! The session that runs a real program: its terminal, what the window shows
+//! of it, and the keyboard, pointer and clipboard that drive it.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use surface::{
+    CellGrid, CellGridFit, CellMetrics, Color, FontFamily, Insets, Length, Node, Rect, Role, Style,
+};
+use surface_app::{
+    CursorStyle, Key, KeyPress, Modifiers, PointDrag, PointDragSession, Queue, ScrollInput, View,
+};
+use surface_platform::Clipboard;
+use weave_desktop::{action, Action};
+
+use crate::cells::{self, Selection};
+use crate::terminal::{DefaultColors, Snapshot, SpawnOptions, Terminal};
+use crate::{input, look};
+
+/// Names a session for as long as it lives. It does not change when a tab
+/// moves.
+pub(crate) type SessionId = u64;
+
+/// The IDs of the nodes of one session.
+struct NodeIds {
+    area: String,
+    /// The node that Surface fits the grid to.
+    grid: String,
+    /// The node that holds the keyboard focus of the terminal.
+    input: String,
+    /// The node that takes the pointer and the wheel.
+    screen: String,
+}
+
+impl NodeIds {
+    fn new(session: SessionId) -> Self {
+        Self {
+            area: format!("terminal-{session}"),
+            grid: format!("terminal-grid-{session}"),
+            input: format!("terminal-input-{session}"),
+            screen: format!("terminal-screen-{session}"),
+        }
+    }
+}
+
+type V = View<Action>;
+
+/// What the window shows. It changes only through [`Live`].
+struct Shown {
+    snapshot: Arc<Snapshot>,
+    grid: Option<CellGrid>,
+    selection: Option<Selection>,
+    /// The size of a cell, known after the first layout.
+    cell: CellMetrics,
+    /// Wheel movement that did not add up to a line yet, in pixels.
+    wheel: f32,
+}
+
+impl Shown {
+    fn new(snapshot: Arc<Snapshot>) -> Self {
+        Self {
+            grid: cells::grid(&snapshot, None),
+            snapshot,
+            selection: None,
+            cell: CellMetrics {
+                width: look::FONT_SIZE * 0.6,
+                height: look::LINE_HEIGHT,
+            },
+            wheel: 0.,
+        }
+    }
+
+    fn redraw(&mut self) {
+        self.grid = cells::grid(&self.snapshot, self.selection);
+    }
+}
+
+pub(crate) struct Live {
+    ids: NodeIds,
+    /// A wake is on its way to the UI thread.
+    woken: Arc<AtomicBool>,
+    terminal: Terminal,
+    shown: RefCell<Shown>,
+    clipboard: Clipboard,
+    drag: PointDragSession,
+    queue: RefCell<Option<Queue<Action>>>,
+}
+
+fn rgb(color: Color) -> (u8, u8, u8) {
+    (color.0, color.1, color.2)
+}
+
+impl Live {
+    /// Starts the program of `session`. `wake` runs on the I/O thread of the
+    /// terminal and gets `session`. It is not called again until
+    /// [`Live::take_output`] ran.
+    pub fn start(
+        session: SessionId,
+        mut options: SpawnOptions,
+        clipboard: Clipboard,
+        wake: impl Fn(SessionId) + Send + Sync + 'static,
+    ) -> Result<Rc<Self>, String> {
+        options.colors = Some(DefaultColors {
+            foreground: rgb(look::TERMINAL_FOREGROUND),
+            background: rgb(look::TERMINAL_BACKGROUND),
+        });
+        let woken = Arc::new(AtomicBool::new(false));
+        let pending = Arc::clone(&woken);
+        let terminal = Terminal::spawn(options, move || {
+            if !pending.swap(true, Ordering::AcqRel) {
+                wake(session);
+            }
+        })
+        .map_err(|error| error.to_string())?;
+        let shown = RefCell::new(Shown::new(terminal.snapshot()));
+        Ok(Rc::new(Self {
+            ids: NodeIds::new(session),
+            woken,
+            terminal,
+            shown,
+            clipboard,
+            drag: PointDragSession::new(),
+            queue: RefCell::new(None),
+        }))
+    }
+
+    pub fn attach(&self, queue: Queue<Action>) {
+        *self.queue.borrow_mut() = Some(queue);
+        self.focus();
+    }
+
+    /// Asks for the keyboard focus, when the terminal is in the next view.
+    pub fn focus(&self) {
+        if let Some(queue) = &*self.queue.borrow() {
+            queue.focus(&self.ids.input);
+        }
+    }
+
+    pub fn grid_id(&self) -> &str {
+        &self.ids.grid
+    }
+
+    /// The answer to a wake: takes the screen with the new output.
+    pub fn take_output(&self) {
+        // First, so output that arrives from now on wakes again.
+        self.woken.store(false, Ordering::Release);
+        self.refresh();
+    }
+
+    /// Takes the screen as it is now.
+    pub fn refresh(&self) {
+        let snapshot = self.terminal.snapshot();
+        let mut shown = self.shown.borrow_mut();
+        if !Arc::ptr_eq(&snapshot, &shown.snapshot) {
+            shown.snapshot = snapshot;
+            shown.redraw();
+        }
+    }
+
+    /// Resizes the program to the cells that fit. Returns true when the view
+    /// must be built again.
+    pub fn fit(&self, fit: CellGridFit) -> bool {
+        let side = |count: u32| u16::try_from(count).unwrap_or(u16::MAX);
+        self.shown.borrow_mut().cell = fit.cell;
+        let before = self.shown.borrow().snapshot.size;
+        if let Err(error) = self.terminal.resize(side(fit.columns), side(fit.rows)) {
+            eprintln!("hangar: cannot resize the terminal: {error}");
+        }
+        self.refresh();
+        let changed = self.shown.borrow().snapshot.size != before;
+        if changed {
+            let mut shown = self.shown.borrow_mut();
+            shown.selection = None;
+            shown.redraw();
+        }
+        changed
+    }
+
+    /// Sends what the user typed: the view returns to the bottom and the
+    /// selection goes away.
+    fn send(&self, bytes: &[u8]) {
+        // A program that ended or stopped reading takes no input.
+        if self.terminal.write(bytes).is_err() {
+            return;
+        }
+        let (scrolled, selected) = {
+            let shown = self.shown.borrow();
+            (shown.snapshot.scroll_offset > 0, shown.selection.is_some())
+        };
+        if selected {
+            let mut shown = self.shown.borrow_mut();
+            shown.selection = None;
+            shown.redraw();
+        }
+        if scrolled {
+            self.terminal.scroll_to_bottom();
+            self.refresh();
+        }
+    }
+
+    pub fn copy(&self) {
+        let selection = self.shown.borrow().selection;
+        let Some(selection) = selection else {
+            return;
+        };
+        let (start, end) = selection.ordered();
+        let text = self.terminal.text_between(start, end);
+        if text.is_empty() {
+            return;
+        }
+        if let Err(error) = self.clipboard.set_text(&text) {
+            eprintln!("hangar: {error}");
+        }
+    }
+
+    pub fn paste(&self) {
+        match self.clipboard.get_text() {
+            Ok(Some(text)) if !text.is_empty() => {
+                let bracketed = self.shown.borrow().snapshot.bracketed_paste;
+                self.send(&input::paste(&text, bracketed));
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("hangar: {error}"),
+        }
+    }
+
+    /// What a key press does, or `None` when it is not for the terminal.
+    pub fn key(self: &Rc<Self>, press: &KeyPress) -> Option<Action> {
+        let command = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        let live = Rc::clone(self);
+        if press.modifiers == command {
+            return match &press.key {
+                Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                    Some(action(move || live.copy()))
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("v") => {
+                    Some(action(move || live.paste()))
+                }
+                _ => None,
+            };
+        }
+        let application_cursor = self.shown.borrow().snapshot.application_cursor;
+        let bytes = input::encode(press, application_cursor)?;
+        Some(action(move || live.send(&bytes)))
+    }
+
+    /// Text that was typed or that an input method committed.
+    pub fn text(&self, text: &str) {
+        if !text.is_empty() {
+            self.send(&input::paste(text, false));
+        }
+    }
+
+    /// A tap or a drag on the screen. `bounds` are those of the screen.
+    pub fn pointer(&self, drag: PointDrag, bounds: Rect) {
+        let mut shown = self.shown.borrow_mut();
+        let at = |shown: &Shown, point: (f32, f32)| {
+            let (row, column) = cells::cell_at(
+                &shown.snapshot,
+                shown.cell,
+                point.0 - bounds.x,
+                point.1 - bounds.y,
+            );
+            cells::position(&shown.snapshot, row, column)
+        };
+        let selection = match drag {
+            PointDrag::Move { origin, position } | PointDrag::End { origin, position } => {
+                Some(Selection {
+                    anchor: at(&shown, origin),
+                    head: at(&shown, position),
+                })
+            }
+            PointDrag::Tap { .. } => None,
+            _ => return,
+        };
+        if selection != shown.selection {
+            shown.selection = selection;
+            shown.redraw();
+        }
+        drop(shown);
+        // A drag keeps the focus it had, which may be a tab or the filter.
+        self.focus();
+    }
+
+    /// Moves through the history. `pixels` is positive towards the bottom.
+    pub fn wheel(&self, pixels: f32) {
+        let lines = {
+            let mut shown = self.shown.borrow_mut();
+            shown.wheel -= pixels;
+            let lines = (shown.wheel / shown.cell.height).trunc();
+            shown.wheel -= lines * shown.cell.height;
+            lines as i32
+        };
+        if lines != 0 {
+            self.terminal.scroll(lines);
+            self.refresh();
+        }
+    }
+
+    /// The terminal area: the grid, the input at the cursor over it, and on
+    /// top the layer that takes the pointer.
+    pub fn view(self: &Rc<Self>) -> V {
+        let shown = self.shown.borrow();
+        let fill = Insets::all(0.);
+        let mut children = Vec::new();
+        if let Some(grid) = &shown.grid {
+            // The label is what a screen reader and a test read.
+            let node = Node::new(Role::Group, grid.text())
+                .id(&self.ids.grid)
+                .cell_grid(grid.clone())
+                .styled(Style::column().grow(1.));
+            children.push(View::new(node));
+        }
+        children.push(self.input_view(&shown));
+
+        let pointer = Rc::clone(self);
+        let wheel = Rc::clone(self);
+        let screen = Node::new(Role::Group, "Terminal screen")
+            .id(&self.ids.screen)
+            // Only a focusable node takes a press from the input under it.
+            .tab_index(0)
+            .focus_color(Color(0, 0, 0, 0))
+            .styled(Style::default().absolute(fill));
+        children.push(
+            View::new(screen)
+                .cursor(CursorStyle::Text)
+                .on_point_drag_with_bounds(self.drag.clone(), move |drag, bounds| {
+                    let live = Rc::clone(&pointer);
+                    Some(action(move || live.pointer(drag, bounds)))
+                })
+                .on_scroll_input(move |wheeled: ScrollInput| {
+                    let live = Rc::clone(&wheel);
+                    Some(action(move || live.wheel(wheeled.delta.1)))
+                }),
+        );
+        let area = View::new(
+            Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
+        )
+        .children(children);
+        View::new(
+            Node::new(Role::Group, "Terminal")
+                .id(&self.ids.area)
+                .styled(Style::column().grow(1.).padding(8.).clip(true)),
+        )
+        .children([area])
+    }
+
+    /// The input method writes where the cursor is. Its value is always
+    /// empty: committed text goes to the program at once.
+    fn input_view(self: &Rc<Self>, shown: &Shown) -> V {
+        let (column, row) = shown
+            .snapshot
+            .cursor
+            .map_or((0, 0), |cursor| (cursor.column, cursor.row));
+        let columns = shown.snapshot.size.columns.saturating_sub(column).max(1);
+        let cell = shown.cell;
+        let style = Style::default()
+            .absolute(Insets {
+                left: Length::Px(f32::from(column) * cell.width),
+                top: Length::Px(f32::from(row) * cell.height),
+                right: Length::Auto,
+                bottom: Length::Auto,
+            })
+            // Wide enough to show the text that is being composed.
+            .width(Length::Px(f32::from(columns) * cell.width))
+            .height(Length::Px(cell.height))
+            .font_family(FontFamily::Named(look::FONT_FAMILY.to_owned()))
+            .font_size(look::FONT_SIZE)
+            .foreground(look::TERMINAL_FOREGROUND);
+        let keys = Rc::clone(self);
+        let text = Rc::clone(self);
+        View::new(
+            Node::new(Role::TextInput, "Terminal input")
+                .id(&self.ids.input)
+                .text("")
+                // The cursor of the program shows where the keys go.
+                .focus_color(Color(0, 0, 0, 0))
+                .text_input_caret_color(Color(0, 0, 0, 0))
+                .styled(style),
+        )
+        .on_key(move |press| keys.key(press))
+        .on_input(move |typed| {
+            let live = Rc::clone(&text);
+            action(move || live.text(&typed))
+        })
+    }
+}

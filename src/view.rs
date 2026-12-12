@@ -1,27 +1,17 @@
 //! The main window: title bar, workspace sidebar, session tabs, info line,
 //! terminal area and status bar. Layout follows `design/main-window.html`.
 
-use crate::{change, Hangar, Session, Status, Workspace};
+use crate::live::Live;
+use crate::look::{AMBER, CANVAS, CHROME, CYAN, FAINT, GREEN, LINE, MUTED, RAISED, SELECTED, TEXT};
+use crate::{select, Hangar, LiveSession, Session, Status, Workspace, LIVE};
 use surface::{Align, Color, Length, Node, Role, Style};
 use surface_app::View;
 use weave_desktop::Action;
 use weave_reactive::WriteSignal;
 
-const CANVAS: Color = Color::rgb(0x0c, 0x0e, 0x11);
-const CHROME: Color = Color::rgb(0x1a, 0x1c, 0x1f);
-const RAISED: Color = Color::rgb(0x1e, 0x20, 0x23);
-const SELECTED: Color = Color::rgb(0x28, 0x2a, 0x2d);
-const LINE: Color = Color::rgb(0x3e, 0x48, 0x4f);
-const TEXT: Color = Color::rgb(0xe2, 0xe2, 0xe6);
-const MUTED: Color = Color::rgb(0xbd, 0xc8, 0xd1);
-const FAINT: Color = Color::rgb(0x87, 0x92, 0x9a);
-const AMBER: Color = Color::rgb(0xff, 0xb9, 0x5f);
-const CYAN: Color = Color::rgb(0x38, 0xbd, 0xf8);
-const GREEN: Color = Color::rgb(0x4e, 0xe6, 0xaa);
-
 const SIDEBAR_WIDTH: f32 = 288.;
 
-type V = View<Action>;
+pub(crate) type V = View<Action>;
 
 /// Where a control writes. The view only reads the state it is given.
 type State = WriteSignal<Hangar>;
@@ -135,11 +125,15 @@ fn sessions_label(count: usize) -> String {
     }
 }
 
-pub fn window(app: &Hangar, state: State) -> V {
+pub fn window(app: &Hangar, state: State, live: &LiveSession) -> V {
     let body = group(
         "",
         Style::row().grow(1.).clip(true),
-        [sidebar(app, state), vertical_line(), main_area(app, state)],
+        [
+            sidebar(app, state, live),
+            vertical_line(),
+            main_area(app, state, live),
+        ],
     );
     View::new(
         Node::new(Role::Window, "hangar").id("window").styled(
@@ -179,7 +173,7 @@ fn title_bar(app: &Hangar) -> V {
     )
 }
 
-fn sidebar(app: &Hangar, state: State) -> V {
+fn sidebar(app: &Hangar, state: State, live: &LiveSession) -> V {
     let filter = View::new(
         Node::new(Role::TextInput, "Filter workspaces")
             .id("workspace-filter")
@@ -195,7 +189,7 @@ fn sidebar(app: &Hangar, state: State) -> V {
                     .border(1., LINE),
             ),
     )
-    .on_input(move |text| change(state, move |hangar| hangar.filter.clone_from(&text)))
+    .on_input(move |text| crate::change(state, move |hangar| hangar.filter.clone_from(&text)))
     .text_input_placeholder("Filter workspaces", FAINT)
     .center_single_line_text();
 
@@ -211,7 +205,7 @@ fn sidebar(app: &Hangar, state: State) -> V {
             .into_iter()
             .map(|index| {
                 let selected = index == app.selected;
-                workspace_row(index, &app.workspaces[index], selected, state)
+                workspace_row(index, &app.workspaces[index], selected, state, live)
             })
             .collect()
     };
@@ -236,7 +230,13 @@ fn sidebar(app: &Hangar, state: State) -> V {
     .children([header, filter].into_iter().chain(rows))
 }
 
-fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: State) -> V {
+fn workspace_row(
+    index: usize,
+    workspace: &Workspace,
+    selected: bool,
+    state: State,
+    live: &LiveSession,
+) -> V {
     let waiting = workspace.count(Status::Waiting);
     let name_color = match (selected, waiting > 0, workspace.sessions.len() > 1) {
         (true, _, _) | (_, true, _) => TEXT,
@@ -280,10 +280,12 @@ fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Sta
             .styled(style),
     )
     .children([edge, content])
-    .on_press(change(state, move |hangar| hangar.select_workspace(index)))
+    .on_press(select(state, live, move |hangar| {
+        hangar.select_workspace(index)
+    }))
 }
 
-fn main_area(app: &Hangar, state: State) -> V {
+fn main_area(app: &Hangar, state: State, live: &LiveSession) -> V {
     let style = Style::column().grow(1.).clip(true).background(CANVAS);
     let Some(workspace) = app.current() else {
         return group(
@@ -292,12 +294,17 @@ fn main_area(app: &Hangar, state: State) -> V {
             [text("No workspace yet.", 13., FAINT)],
         );
     };
-    let mut children = vec![tab_bar(workspace, state), horizontal_line()];
+    let mut children = vec![tab_bar(workspace, state, live), horizontal_line()];
     match workspace.current() {
         Some(session) => {
             children.push(info_line(session));
             children.push(horizontal_line());
-            children.push(terminal_placeholder(session));
+            let at = (app.selected, workspace.selected);
+            children.push(match live {
+                Some(Ok(live)) if at == LIVE => Live::view(live),
+                Some(Err(error)) if at == LIVE => terminal_message(session, error),
+                _ => terminal_message(session, "The terminal view is not implemented yet."),
+            });
         }
         None => children.push(group(
             "",
@@ -305,17 +312,23 @@ fn main_area(app: &Hangar, state: State) -> V {
             [text("This workspace has no session.", 13., FAINT)],
         )),
     }
-    View::new(Node::new(Role::Group, "Sessions").id("main").styled(style)).children(children)
+    // A child keeps its natural width unless it is told to shrink. Without
+    // this, many tabs would widen the terminal beyond the window.
+    let main = Node::new(Role::Group, "Sessions")
+        .id("main")
+        .styled(style)
+        .shrink_to_fit_width();
+    View::new(main).children(children)
 }
 
-fn tab_bar(workspace: &Workspace, state: State) -> V {
+fn tab_bar(workspace: &Workspace, state: State, live: &LiveSession) -> V {
     let tabs = workspace
         .sessions
         .iter()
         .enumerate()
         .flat_map(|(index, session)| {
             [
-                tab(index, session, index == workspace.selected, state),
+                tab(index, session, index == workspace.selected, state, live),
                 vertical_line(),
             ]
         });
@@ -330,7 +343,7 @@ fn tab_bar(workspace: &Workspace, state: State) -> V {
     .children(tabs)
 }
 
-fn tab(index: usize, session: &Session, selected: bool, state: State) -> V {
+fn tab(index: usize, session: &Session, selected: bool, state: State, live: &LiveSession) -> V {
     let name = if selected {
         bold(session.name(), 12., TEXT)
     } else {
@@ -354,7 +367,9 @@ fn tab(index: usize, session: &Session, selected: bool, state: State) -> V {
             .styled(style),
     )
     .children(parts)
-    .on_press(change(state, move |hangar| hangar.select_session(index)))
+    .on_press(select(state, live, move |hangar| {
+        hangar.select_session(index)
+    }))
 }
 
 fn badge(label: &str, color: Color) -> V {
@@ -384,18 +399,15 @@ fn info_line(session: &Session) -> V {
     bar("Session", "info", 28., 8., parts)
 }
 
-/// Stands where the terminal will be. hangar has no terminal view yet.
-fn terminal_placeholder(session: &Session) -> V {
+/// Stands where there is no terminal, with the reason.
+fn terminal_message(session: &Session, message: &str) -> V {
     let command = format!("{} in {}", session.program.label(), session.folder);
     View::new(
         Node::new(Role::Group, "Terminal")
             .id("terminal")
             .styled(Style::column().grow(1.).padding(12.).gap(6.).clip(true)),
     )
-    .children([
-        text(&command, 13., MUTED),
-        text("The terminal view is not implemented yet.", 13., FAINT),
-    ])
+    .children([text(&command, 13., MUTED), text(message, 13., FAINT)])
 }
 
 fn status_bar() -> V {

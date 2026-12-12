@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hangar::terminal::{
-    CellFlags, Color, CursorShape, ExitStatus, Size, Snapshot, SpawnError, SpawnOptions, Terminal,
+    CellFlags, Color, CursorShape, DefaultColors, ExitStatus, Position, Size, Snapshot, SpawnError,
+    SpawnOptions, Terminal,
 };
 
 /// Far above what a test needs, so a loaded machine does not fail it.
@@ -467,6 +468,30 @@ fn closing_many_terminals_leaves_nothing_behind() {
     }
     drop(runs);
     assert!(pids.iter().all(|&pid| !exists(pid)));
+}
+
+#[test]
+fn color_queries_get_the_colors_of_the_screen() {
+    let script = "stty -echo -icanon min 1; printf '\\033]11;?\\007'; \
+                  dd bs=1 count=24 2>/dev/null | cat -v";
+    let mut options = options(script);
+    options.colors = Some(DefaultColors {
+        foreground: (0xe2, 0xe2, 0xe6),
+        background: (0x0c, 0x0e, 0x11),
+    });
+    start(options).see("]11;rgb:0c0c/0e0e/1111^G");
+}
+
+#[test]
+fn text_between_two_cells_reads_the_history_too() {
+    let run = sh("i=0; while [ $i -lt 40 ]; do echo line-$i; i=$((i+1)); done; echo end");
+    let screen = run.end();
+    assert!(screen.history > 0);
+    let at = |line, column| Position { line, column };
+    assert_eq!(
+        run.terminal.text_between(at(0, 0), at(1, 5)),
+        "line-0\nline-1"
+    );
 }
 
 #[test]

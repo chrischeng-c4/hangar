@@ -42,7 +42,10 @@ use std::thread::JoinHandle;
 use alacritty_terminal::sync::FairMutex;
 
 pub use shell::{default_shell, resolve_shell, ShellError, SHELL_VARIABLE};
-pub use snapshot::{Cell, CellFlags, Color, Cursor, CursorShape, ExitStatus, Size, Snapshot};
+pub use snapshot::{
+    Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, Position, Size,
+    Snapshot,
+};
 
 /// Input waiting for the program to read it.
 const INPUT_LIMIT: usize = 16 * 1024 * 1024;
@@ -67,6 +70,10 @@ pub struct SpawnOptions {
     pub rows: u16,
     /// Lines kept above the screen, at most 100 000.
     pub scrollback: usize,
+    /// The colors the screen is drawn with. A program that asks for the
+    /// default foreground or background gets these. Without them it gets no
+    /// answer.
+    pub colors: Option<DefaultColors>,
 }
 
 impl SpawnOptions {
@@ -80,6 +87,7 @@ impl SpawnOptions {
             columns: 80,
             rows: 24,
             scrollback: 10_000,
+            colors: None,
         }
     }
 
@@ -222,7 +230,7 @@ impl Terminal {
         let pid = process.id() as u32;
         let scrollback = options.scrollback.min(MAX_SCROLLBACK);
         let shared = Arc::new(Shared {
-            screen: FairMutex::new(screen::Screen::new(size, scrollback)),
+            screen: FairMutex::new(screen::Screen::new(size, scrollback, options.colors)),
             input: Mutex::default(),
             queue,
             master,
@@ -301,6 +309,13 @@ impl Terminal {
 
     pub fn scroll_to_bottom(&self) {
         self.shared.screen.lock().scroll_to_bottom();
+    }
+
+    /// The text from `start` to `end`, both included, on the screen or in
+    /// the history. A line that wrapped is not broken. `start` must not be
+    /// after `end`.
+    pub fn text_between(&self, start: Position, end: Position) -> String {
+        self.shared.screen.lock().text_between(start, end)
     }
 
     /// `None` while the program runs.
