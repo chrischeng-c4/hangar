@@ -129,7 +129,9 @@ pub(crate) fn grid(snapshot: &Snapshot, selection: Option<Selection>) -> Option<
             cells.push(convert(cell, selected));
         }
     }
-    let cursor = snapshot.cursor.map(|cursor| CellCursor {
+    // A program that ended takes no keys, so there is no cursor to show.
+    let cursor = snapshot.cursor.filter(|_| snapshot.exit.is_none());
+    let cursor = cursor.map(|cursor| CellCursor {
         column: u32::from(cursor.column),
         row: u32::from(cursor.row),
         shape: match cursor.shape {
@@ -218,6 +220,13 @@ mod tests {
             (cursor.column, cursor.row, cursor.shape),
             (2, 1, CellCursorShape::Bar)
         );
+    }
+
+    #[test]
+    fn a_program_that_ended_has_no_cursor() {
+        let mut ended = snapshot();
+        ended.exit = Some(crate::terminal::ExitStatus::Code(0));
+        assert!(grid(&ended, None).unwrap().cursor_state().is_none());
     }
 
     #[test]

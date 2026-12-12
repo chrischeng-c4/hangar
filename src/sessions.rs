@@ -13,6 +13,20 @@ use weave_desktop::{Action, Sender};
 use crate::live::{Live, SessionId};
 use crate::{Launch, Program, Session, Status};
 
+/// The window closes. All programs are told to end before any is waited for,
+/// so that ones that ignore SIGHUP cost half a second together, not each.
+impl Drop for Sessions {
+    fn drop(&mut self) {
+        let live = self.all_live();
+        for live in &live {
+            live.end();
+        }
+        for live in &live {
+            live.wait_for_end();
+        }
+    }
+}
+
 /// What is behind a tab.
 #[derive(Clone)]
 pub(crate) enum Tab {

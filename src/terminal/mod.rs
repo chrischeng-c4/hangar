@@ -209,7 +209,7 @@ impl Shared {
 /// ignore SIGHUP (`nohup`) stay, as in other terminals.
 pub struct Terminal {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
     pid: u32,
 }
 
@@ -263,7 +263,7 @@ impl Terminal {
             .map_err(fail)?;
         Ok(Self {
             shared,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
             pid,
         })
     }
@@ -273,6 +273,24 @@ impl Terminal {
     pub fn terminate(&self) {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.queue.wake();
+    }
+
+    /// As [`Terminal::terminate`], and waits until the program is gone. To
+    /// end many terminals in the time of one, terminate them all first.
+    pub fn wait(&self) {
+        self.terminate();
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(thread) = thread {
+            // The wake function may own the last handle. Then this is the
+            // I/O thread, which cleans up when the wake function returns.
+            if thread.thread().id() != std::thread::current().id() {
+                let _ = thread.join();
+            }
+        }
     }
 
     /// The process id of the program that was started.
@@ -353,14 +371,7 @@ impl Drop for Terminal {
         if self.shared.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.shared.queue.wake();
-        if let Some(thread) = self.thread.take() {
-            // The wake function may own the last handle. Then this is the
-            // I/O thread, which cleans up when the wake function returns.
-            if thread.thread().id() != std::thread::current().id() {
-                let _ = thread.join();
-            }
-        }
+        self.wait();
     }
 }
 

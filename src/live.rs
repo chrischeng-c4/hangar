@@ -174,6 +174,11 @@ impl Live {
         self.terminal.terminate();
     }
 
+    /// Waits until a program that was told to end is gone.
+    pub fn wait_for_end(&self) {
+        self.terminal.wait();
+    }
+
     /// Asks for the keyboard focus, when the terminal is in the next view.
     pub fn focus(&self) {
         if let Some(queue) = &*self.queue.borrow() {
@@ -405,7 +410,7 @@ impl Live {
                     Style::column()
                         .grow(1.)
                         .padding(16.)
-                        .radius(8.)
+                        .radius(16.)
                         .clip(true)
                         .background(look::TERMINAL_BACKGROUND),
                 ),

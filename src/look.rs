@@ -40,13 +40,21 @@ pub fn fonts() -> [Vec<u8>; 3] {
 /// A copy of `font` in which no shaper finds the `calt` feature, which draws
 /// the ligatures of JetBrains Mono. A terminal must show `=>` as two
 /// characters, and Surface has no setting for font features. The tag becomes
-/// `calu`, which nothing asks for and which keeps the list in order.
+/// `calu`, which nothing asks for and which keeps the list in order. A font
+/// without that feature is returned as it is, with a line on stderr.
 fn without_ligatures(font: &[u8]) -> Vec<u8> {
     let mut font = font.to_vec();
+    let mut found = false;
     for record in feature_records(&font) {
         if font[record..record + 4] == *b"calt" {
             font[record + 3] = b'u';
+            found = true;
         }
+    }
+    if !found {
+        eprintln!(
+            "hangar: a terminal font has no GSUB calt feature; ligatures were not turned off"
+        );
     }
     font
 }
@@ -121,5 +129,10 @@ mod tests {
             assert!(!has(&loaded, b"calt"));
             assert_eq!(loaded.len(), file.len());
         }
+    }
+
+    #[test]
+    fn a_font_without_the_tables_is_left_as_it_is() {
+        assert_eq!(without_ligatures(b"not a font"), b"not a font");
     }
 }

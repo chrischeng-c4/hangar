@@ -635,6 +635,43 @@ fn a_dismissed_notice_stays_away_from_its_tab_only() {
 }
 
 #[test]
+fn typing_after_a_notice_is_closed_reaches_the_program() {
+    let mut window = Window::launching(|| {
+        Ok(Launch {
+            options: sh("read line; echo \"got:$line\"; read line"),
+            fallback: true,
+        })
+    });
+    window.press("shell-fallback-dismiss");
+    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    window.type_text("hangar");
+    window.enter();
+    window.see("got:hangar");
+}
+
+#[test]
+fn closing_the_window_ends_stubborn_shells_together() {
+    // Each shell ignores SIGHUP, so each takes the half second until SIGKILL.
+    let mut window = Window::tabs(&["trap '' HUP; echo \"pid:$$.\"; while :; do sleep 1; done"]);
+    let mut pids = Vec::new();
+    for tab in 0..4 {
+        if tab > 0 {
+            window.chord("t");
+        }
+        window.wait("pid", |w| w.grid_of(tab).text().contains("pid:"));
+        pids.push(pid_on(&window.grid_of(tab)));
+    }
+    let start = Instant::now();
+    drop(window);
+    let took = start.elapsed();
+    // One after the other would be two seconds.
+    assert!(took < Duration::from_millis(1500), "it took {took:?}");
+    for pid in pids {
+        assert!(!alive(&pid), "shell {pid} is still there");
+    }
+}
+
+#[test]
 fn the_failed_screen_can_try_again_and_close_the_tab() {
     let tries = Cell::new(0);
     let mut window = Window::launching(move || {

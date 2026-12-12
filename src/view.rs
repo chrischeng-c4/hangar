@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, View};
 use surface_material::{IconSize, MaterialSymbol, Theme, VectorIcon};
-use weave_desktop::{action, Action};
+use weave_desktop::Action;
 use weave_reactive::WriteSignal;
 
 use crate::live::Live;
@@ -406,7 +406,7 @@ fn terminal_area(index: usize, session: &Session, state: State, ui: &Ui) -> Vec<
                     "rush was not found at ~/.local/bin/rush or on PATH. This tab uses {}.",
                     shell.display()
                 );
-                let close = dismiss("shell-fallback", state, move |hangar| {
+                let close = dismiss("shell-fallback", state, ui, move |hangar| {
                     if let Some(session) = hangar.live_session(id) {
                         session.fallback_dismissed = true;
                     }
@@ -434,7 +434,7 @@ fn terminal_area(index: usize, session: &Session, state: State, ui: &Ui) -> Vec<
                 };
                 let again = text_button("start-again", "Start again", Color::TRANSPARENT, PRIMARY)
                     .on_press(start_again(state, ui, id));
-                let close = dismiss("shell-exit", state, move |hangar| {
+                let close = dismiss("shell-exit", state, ui, move |hangar| {
                     if let Some(session) = hangar.live_session(id) {
                         session.exit_dismissed = true;
                     }
@@ -449,12 +449,12 @@ fn terminal_area(index: usize, session: &Session, state: State, ui: &Ui) -> Vec<
     }
 }
 
-fn dismiss(notice: &str, state: State, apply: impl Fn(&mut Hangar) + Clone + 'static) -> V {
+/// The button that closes a notice. It goes away with the focus, so the
+/// keyboard returns to the terminal.
+fn dismiss(notice: &str, state: State, ui: &Ui, apply: impl Fn(&mut Hangar) + 'static) -> V {
     let id = format!("{notice}-dismiss");
-    icon_button(&id, "Dismiss notice", 32., MaterialSymbol::Close).on_press(action(move || {
-        let apply = apply.clone();
-        state.update(|hangar| apply(hangar))
-    }))
+    icon_button(&id, "Dismiss notice", 32., MaterialSymbol::Close)
+        .on_press(select(state, ui, apply))
 }
 
 /// A line above the terminal pane, with its actions at the right.
@@ -488,7 +488,7 @@ fn notice(
 fn pane_style() -> Style {
     Style::column()
         .grow(1.)
-        .radius(8.)
+        .radius(16.)
         .clip(true)
         .background(SURFACE_LOWEST)
 }
