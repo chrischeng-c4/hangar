@@ -3,11 +3,17 @@
 //! The model has two levels. A workspace is a group of sessions that the
 //! user names; hangar does not assume it is a project or a repository. A
 //! session is one working folder and the program that runs in it.
+//!
+//! Weave is the framework and Surface is the component library. [`Hangar`] is
+//! plain data with no signals; [`app`] puts it in one Weave signal, and the
+//! view reads that signal.
 
 mod sample;
 mod view;
 
-use surface_app::{Application, Key, Modifiers, Shortcut, View};
+use surface_app::{Key, Modifiers, Shortcut};
+use weave_desktop::{action, Action, WeaveApp};
+use weave_reactive::{signal, WriteSignal};
 
 /// What a session is doing now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,17 +115,6 @@ impl Workspace {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Message {
-    SelectWorkspace(usize),
-    SelectSession(usize),
-    /// Jump to the next waiting session, in any workspace.
-    NextWaiting,
-    PreviousWorkspace,
-    NextWorkspace,
-    Filter(String),
-}
-
 pub struct Hangar {
     pub workspaces: Vec<Workspace>,
     pub selected: usize,
@@ -163,6 +158,39 @@ impl Hangar {
             .collect()
     }
 
+    /// Selects a workspace. An index out of range does nothing.
+    pub fn select_workspace(&mut self, index: usize) {
+        if index < self.workspaces.len() {
+            self.selected = index;
+        }
+    }
+
+    /// Selects a tab of the current workspace. An index out of range does
+    /// nothing.
+    pub fn select_session(&mut self, index: usize) {
+        if let Some(workspace) = self.workspaces.get_mut(self.selected) {
+            if index < workspace.sessions.len() {
+                workspace.selected = index;
+            }
+        }
+    }
+
+    /// Jumps to the next waiting session, in any workspace.
+    pub fn select_next_waiting(&mut self) {
+        if let Some((workspace, session)) = self.next_waiting() {
+            self.selected = workspace;
+            self.workspaces[workspace].selected = session;
+        }
+    }
+
+    pub fn previous_workspace(&mut self) {
+        self.step_workspace(false);
+    }
+
+    pub fn next_workspace(&mut self) {
+        self.step_workspace(true);
+    }
+
     /// The next waiting session after the current tab. The search wraps
     /// around and ends on the current tab itself.
     fn next_waiting(&self) -> Option<(usize, usize)> {
@@ -188,81 +216,65 @@ impl Hangar {
     }
 }
 
-impl Application for Hangar {
-    type Message = Message;
+/// The application that runs in the window. `wake` must ask the event loop of
+/// the window host to call `Application::wake`.
+pub fn app(wake: impl Fn() + Send + Sync + 'static, hangar: Hangar) -> WeaveApp {
+    WeaveApp::new(wake, |cx| {
+        let (state, set_state) = signal(hangar);
+        cx.title("hangar");
+        cx.shortcuts(move || shortcuts(set_state));
+        move || state.with(|hangar| view::window(hangar, set_state))
+    })
+}
 
-    fn title(&self) -> &str {
-        "hangar"
-    }
+/// An action that applies one change to the state.
+fn change(state: WriteSignal<Hangar>, apply: impl Fn(&mut Hangar) + 'static) -> Action {
+    action(move || state.update(|hangar| apply(hangar)))
+}
 
-    fn update(&mut self, message: Message) {
-        match message {
-            Message::SelectWorkspace(index) if index < self.workspaces.len() => {
-                self.selected = index;
-            }
-            Message::SelectSession(index) => {
-                if let Some(workspace) = self.workspaces.get_mut(self.selected) {
-                    if index < workspace.sessions.len() {
-                        workspace.selected = index;
-                    }
-                }
-            }
-            Message::NextWaiting => {
-                if let Some((workspace, session)) = self.next_waiting() {
-                    self.selected = workspace;
-                    self.workspaces[workspace].selected = session;
-                }
-            }
-            Message::PreviousWorkspace => self.step_workspace(false),
-            Message::NextWorkspace => self.step_workspace(true),
-            Message::Filter(text) => self.filter = text,
-            Message::SelectWorkspace(_) => {}
-        }
+fn shortcuts(state: WriteSignal<Hangar>) -> Vec<Shortcut<Action>> {
+    let command = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    let command_shift = Modifiers {
+        shift: true,
+        ..command
+    };
+    let key = |text: &str| Key::Character(text.to_owned());
+    let mut shortcuts = vec![Shortcut::new(
+        key("j"),
+        command,
+        change(state, Hangar::select_next_waiting),
+    )];
+    for digit in 1..=9 {
+        shortcuts.push(Shortcut::new(
+            key(&digit.to_string()),
+            command,
+            change(state, move |hangar| hangar.select_session(digit - 1)),
+        ));
     }
-
-    fn view(&self) -> View<Message> {
-        view::window(self)
+    // Shift changes the character the layout reports, so both forms are listed.
+    for (previous, next) in [("[", "]"), ("{", "}")] {
+        shortcuts.push(Shortcut::new(
+            key(previous),
+            command_shift,
+            change(state, Hangar::previous_workspace),
+        ));
+        shortcuts.push(Shortcut::new(
+            key(next),
+            command_shift,
+            change(state, Hangar::next_workspace),
+        ));
     }
-
-    fn shortcuts(&self) -> Vec<Shortcut<Message>> {
-        let command = Modifiers {
-            meta: true,
-            ..Modifiers::default()
-        };
-        let command_shift = Modifiers {
-            shift: true,
-            ..command
-        };
-        let key = |text: &str| Key::Character(text.to_owned());
-        let mut shortcuts = vec![Shortcut::new(key("j"), command, Message::NextWaiting)];
-        for digit in 1..=9 {
-            shortcuts.push(Shortcut::new(
-                key(&digit.to_string()),
-                command,
-                Message::SelectSession(digit - 1),
-            ));
-        }
-        // Shift changes the character the layout reports, so both forms are listed.
-        for (previous, next) in [("[", "]"), ("{", "}")] {
-            shortcuts.push(Shortcut::new(
-                key(previous),
-                command_shift,
-                Message::PreviousWorkspace,
-            ));
-            shortcuts.push(Shortcut::new(
-                key(next),
-                command_shift,
-                Message::NextWorkspace,
-            ));
-        }
-        shortcuts
-    }
+    shortcuts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use surface_app::Runtime;
+    use surface_app::{Application, Event};
+    use surface_app::{KeyPress, Runtime};
 
     fn session(status: Status) -> Session {
         Session::new("~/dev/repo", Some("main"), Program::Claude, status)
@@ -293,17 +305,17 @@ mod tests {
     #[test]
     fn selection_ignores_indexes_out_of_range() {
         let mut app = hangar();
-        app.update(Message::SelectWorkspace(9));
-        app.update(Message::SelectSession(9));
+        app.select_workspace(9);
+        app.select_session(9);
         assert_eq!((app.selected, app.workspaces[0].selected), (0, 0));
     }
 
     #[test]
     fn each_workspace_remembers_its_tab() {
         let mut app = hangar();
-        app.update(Message::SelectSession(1));
-        app.update(Message::SelectWorkspace(2));
-        app.update(Message::SelectWorkspace(0));
+        app.select_session(1);
+        app.select_workspace(2);
+        app.select_workspace(0);
         assert_eq!(app.workspaces[0].selected, 1);
     }
 
@@ -311,37 +323,37 @@ mod tests {
     fn next_waiting_crosses_workspaces_and_wraps() {
         let mut app = hangar();
         let at = |app: &Hangar| (app.selected, app.workspaces[app.selected].selected);
-        app.update(Message::NextWaiting);
+        app.select_next_waiting();
         assert_eq!(at(&app), (0, 1));
-        app.update(Message::NextWaiting);
+        app.select_next_waiting();
         assert_eq!(at(&app), (2, 1));
-        app.update(Message::NextWaiting);
+        app.select_next_waiting();
         assert_eq!(at(&app), (0, 1));
     }
 
     #[test]
     fn next_waiting_does_nothing_when_no_session_waits() {
         let mut app = Hangar::new(vec![Workspace::new("only", vec![session(Status::Done)])]);
-        app.update(Message::NextWaiting);
+        app.select_next_waiting();
         assert_eq!(app.selected, 0);
-        Hangar::new(Vec::new()).update(Message::NextWaiting);
+        Hangar::new(Vec::new()).select_next_waiting();
     }
 
     #[test]
     fn workspace_steps_wrap_in_both_directions() {
         let mut app = hangar();
-        app.update(Message::PreviousWorkspace);
+        app.previous_workspace();
         assert_eq!(app.selected, 2);
-        app.update(Message::NextWorkspace);
+        app.next_workspace();
         assert_eq!(app.selected, 0);
     }
 
     #[test]
     fn filter_hides_rows_without_changing_indexes() {
         let mut app = hangar();
-        app.update(Message::Filter(" GAM ".into()));
+        app.filter = " GAM ".into();
         assert_eq!(app.visible(), vec![2]);
-        app.update(Message::Filter(String::new()));
+        app.filter = String::new();
         assert_eq!(app.visible(), vec![0, 1, 2]);
     }
 
@@ -353,9 +365,116 @@ mod tests {
         assert_eq!(app.count(Status::Done), 1);
     }
 
+    fn runtime(hangar: Hangar) -> Runtime<WeaveApp> {
+        Runtime::new(app(|| {}, hangar)).expect("the view is valid")
+    }
+
+    /// Three workspaces in which every session has its own folder, so the
+    /// view tells which one is shown.
+    fn shown_hangar() -> Hangar {
+        let at = |folder: &str, status| Session::new(folder, None, Program::Shell, status);
+        Hangar::new(vec![
+            Workspace::new(
+                "alpha",
+                vec![at("~/a1", Status::Running), at("~/a2", Status::Waiting)],
+            ),
+            Workspace::new("beta", vec![at("~/b1", Status::Done)]),
+            Workspace::new(
+                "Gamma",
+                vec![at("~/g1", Status::Idle), at("~/g2", Status::Waiting)],
+            ),
+        ])
+    }
+
+    /// The command line of the session the terminal area shows.
+    fn shown(runtime: &Runtime<WeaveApp>) -> String {
+        let dom = runtime.dom();
+        let terminal = dom.by_id("terminal").expect("a session is shown");
+        let command = dom.children(terminal).next().expect("the command line");
+        dom.get(command).unwrap().name().to_owned()
+    }
+
+    /// The names of the workspaces the sidebar shows.
+    fn rows(runtime: &Runtime<WeaveApp>) -> Vec<String> {
+        let dom = runtime.dom();
+        (0..9)
+            .filter_map(|index| dom.by_id(&format!("workspace-{index}")))
+            .map(|id| dom.get(id).unwrap().name().to_owned())
+            .collect()
+    }
+
+    /// Sends a Command chord and returns whether a shortcut took it.
+    fn chord(runtime: &mut Runtime<WeaveApp>, text: &str, shift: bool) -> bool {
+        let modifiers = Modifiers {
+            meta: true,
+            shift,
+            ..Modifiers::default()
+        };
+        let press = KeyPress::new(Key::Character(text.to_owned()), modifiers);
+        runtime.shortcut(&press).unwrap()
+    }
+
     #[test]
     fn view_builds_a_runtime() {
-        assert!(Runtime::new(Hangar::default()).is_ok());
-        assert!(Runtime::new(Hangar::new(Vec::new())).is_ok());
+        assert_eq!(runtime(Hangar::default()).app().title(), "hangar");
+        runtime(Hangar::new(Vec::new()));
+    }
+
+    #[test]
+    fn presses_select_workspaces_and_tabs() {
+        let mut ui = runtime(shown_hangar());
+        assert_eq!(shown(&ui), "shell in ~/a1");
+        ui.activate("session-1").unwrap();
+        assert_eq!(shown(&ui), "shell in ~/a2");
+        ui.activate("workspace-2").unwrap();
+        assert_eq!(shown(&ui), "shell in ~/g1");
+        ui.activate("workspace-0").unwrap();
+        assert_eq!(shown(&ui), "shell in ~/a2", "the tab is remembered");
+    }
+
+    #[test]
+    fn command_j_shows_the_next_waiting_session() {
+        let mut ui = runtime(shown_hangar());
+        for expected in ["~/a2", "~/g2", "~/a2"] {
+            assert!(chord(&mut ui, "j", false));
+            assert_eq!(shown(&ui), format!("shell in {expected}"));
+        }
+    }
+
+    #[test]
+    fn command_digits_select_tabs() {
+        let mut ui = runtime(shown_hangar());
+        assert!(chord(&mut ui, "2", false));
+        assert_eq!(shown(&ui), "shell in ~/a2");
+        chord(&mut ui, "9", false);
+        assert_eq!(shown(&ui), "shell in ~/a2", "there is no ninth tab");
+        assert!(chord(&mut ui, "1", false));
+        assert_eq!(shown(&ui), "shell in ~/a1");
+    }
+
+    #[test]
+    fn command_shift_brackets_step_workspaces() {
+        let mut ui = runtime(shown_hangar());
+        for (previous, next) in [("[", "]"), ("{", "}")] {
+            assert!(chord(&mut ui, previous, true));
+            assert_eq!(shown(&ui), "shell in ~/g1");
+            assert!(chord(&mut ui, next, true));
+            assert_eq!(shown(&ui), "shell in ~/a1");
+        }
+        assert!(!chord(&mut ui, "]", false), "Shift is part of the chord");
+    }
+
+    #[test]
+    fn typing_in_the_filter_hides_rows_and_keeps_the_shortcuts() {
+        let mut ui = runtime(shown_hangar());
+        assert_eq!(rows(&ui), ["alpha", "beta", "Gamma"]);
+        ui.activate("workspace-filter").unwrap();
+        ui.dispatch(Event::Text("gam".into())).unwrap();
+        assert_eq!(rows(&ui), ["Gamma"]);
+        assert_eq!(shown(&ui), "shell in ~/a1", "the selection stays");
+        assert!(chord(&mut ui, "j", false));
+        assert_eq!(shown(&ui), "shell in ~/a2");
+        ui.dispatch(Event::Text("x".into())).unwrap();
+        assert!(rows(&ui).is_empty());
     }
 }
