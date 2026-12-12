@@ -845,6 +845,8 @@ dependencies = [
  "surface",
  "surface-app",
  "surface-platform",
+ "weave-desktop",
+ "weave-reactive",
 ]
 
 [[package]]
@@ -2735,6 +2737,20 @@ dependencies = [
  "once_cell",
  "pkg-config",
 ]
+
+[[package]]
+name = "weave-desktop"
+version = "0.2.0"
+source = "git+https://github.com/faberline/weave?rev=68ea1983a9a4a905b075ae2eb1bb36f0d7b0151c#68ea1983a9a4a905b075ae2eb1bb36f0d7b0151c"
+dependencies = [
+ "surface-app",
+ "weave-reactive",
+]
+
+[[package]]
+name = "weave-reactive"
+version = "0.2.0"
+source = "git+https://github.com/faberline/weave?rev=68ea1983a9a4a905b075ae2eb1bb36f0d7b0151c#68ea1983a9a4a905b075ae2eb1bb36f0d7b0151c"
 
 [[package]]
 name = "web-sys"
