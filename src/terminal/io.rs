@@ -1,0 +1,186 @@
+//! The I/O thread of one terminal: PTY to screen, input to PTY, and the end
+//! of the program.
+
+use std::io::{self, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::pty::{self, Process};
+use super::screen::Parser;
+use super::{ExitStatus, Shared};
+
+/// Output parsed under one lock. The UI can take a snapshot between batches.
+const BATCH: usize = 64 * 1024;
+/// Output read after the program ended. A background job that keeps writing
+/// must not delay the exit status for ever.
+const LAST_OUTPUT: usize = 4 * 1024 * 1024;
+/// How long the processes get after SIGHUP before SIGKILL.
+const HANGUP_GRACE: Duration = Duration::from_millis(500);
+const POLL: Duration = Duration::from_millis(10);
+
+struct Io {
+    shared: Arc<Shared>,
+    process: Process,
+    parser: Parser,
+    buffer: Vec<u8>,
+    /// The program side of the PTY is closed.
+    closed: bool,
+}
+
+pub(super) fn run(shared: Arc<Shared>, process: Process) {
+    let mut io = Io {
+        shared,
+        process,
+        parser: Parser::default(),
+        buffer: Vec::with_capacity(BATCH),
+        closed: false,
+    };
+    let mut ended = !io.shared.queue.watch_exit(io.process.id());
+
+    while !io.shared.shutdown.load(Ordering::Acquire) {
+        let mut changed = false;
+        if ended && !io.process.is_reaped() {
+            changed |= io.finish();
+        } else {
+            changed |= io.read(BATCH) > 0;
+        }
+        changed |= io.expire_sync();
+        io.write();
+        if changed {
+            io.shared.notify();
+        }
+        let timeout = io
+            .parser
+            .sync_timeout()
+            .sync_timeout()
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        match io.shared.queue.wait(timeout) {
+            Ok(exited) => ended |= exited,
+            // The queue is broken. Stop, and let `hang_up` clean up.
+            Err(_) => break,
+        }
+    }
+    io.hang_up(ended);
+}
+
+impl Io {
+    /// Parse the output that is ready. Returns the number of bytes.
+    fn read(&mut self, limit: usize) -> usize {
+        if self.closed {
+            return 0;
+        }
+        self.buffer.clear();
+        let at_end = pty::read_ready(&self.shared.master, &mut self.buffer, limit);
+        let count = self.buffer.len();
+        if count > 0 {
+            let replies = self
+                .shared
+                .screen
+                .lock()
+                .advance(&mut self.parser, &self.buffer);
+            self.shared.queue_replies(&replies);
+        }
+        if at_end {
+            self.closed = true;
+            self.shared.queue.forget_master(&self.shared.master);
+            self.shared.close_input();
+        }
+        count
+    }
+
+    /// The program ended: take its last output, then publish the status.
+    fn finish(&mut self) -> bool {
+        let mut total = 0;
+        while total < LAST_OUTPUT {
+            let count = self.read(BATCH);
+            if count == 0 {
+                break;
+            }
+            total += count;
+        }
+        let status = match self.process.reap() {
+            Ok(status) => match status.code() {
+                Some(code) => ExitStatus::Code(code),
+                None => ExitStatus::Signal(status.signal().unwrap_or(0)),
+            },
+            // Someone else reaped it, for example with SIGCHLD ignored.
+            Err(_) => ExitStatus::Code(-1),
+        };
+        let mut screen = self.shared.screen.lock();
+        let replies = screen.end_sync(&mut self.parser);
+        screen.set_exit(status);
+        drop(screen);
+        self.shared.queue_replies(&replies);
+        true
+    }
+
+    fn expire_sync(&mut self) -> bool {
+        let due = self
+            .parser
+            .sync_timeout()
+            .sync_timeout()
+            .is_some_and(|at| at <= Instant::now());
+        if due {
+            let replies = self.shared.screen.lock().end_sync(&mut self.parser);
+            self.shared.queue_replies(&replies);
+        }
+        due
+    }
+
+    /// Send queued input as far as the PTY takes it.
+    fn write(&mut self) {
+        if self.closed {
+            return;
+        }
+        let mut input = self.shared.input();
+        let mut master = &self.shared.master;
+        while !input.bytes.is_empty() {
+            let (front, _) = input.bytes.as_slices();
+            match master.write(front) {
+                Ok(0) => break,
+                Ok(count) => drop(input.bytes.drain(..count)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                // The program side is closing. The next read sees it.
+                Err(_) => input.bytes.clear(),
+            }
+        }
+        let pending = !input.bytes.is_empty();
+        drop(input);
+        self.shared
+            .queue
+            .watch_writable(&self.shared.master, pending);
+    }
+
+    /// Terminate and reap the program. `ended` is true when it already
+    /// stopped but is not reaped yet.
+    fn hang_up(&mut self, mut ended: bool) {
+        if self.process.is_reaped() {
+            return;
+        }
+        let job = self.process.foreground_job(&self.shared.master);
+        for signal in [libc::SIGHUP, libc::SIGCONT] {
+            self.process.signal(signal);
+            if let Some(job) = job {
+                pty::signal_group(job, signal);
+            }
+        }
+        // Keep reading: a process cannot finish while its output is stuck.
+        let deadline = Instant::now() + HANGUP_GRACE;
+        while Instant::now() < deadline && (!ended || job.is_some_and(pty::group_exists)) {
+            self.read(BATCH);
+            ended |= self.shared.queue.wait(Some(POLL)).unwrap_or(false);
+        }
+        // Not reaped yet, so the group id is still ours.
+        self.process.signal(libc::SIGKILL);
+        if let Some(job) = job.filter(|&job| pty::group_exists(job)) {
+            pty::signal_group(job, libc::SIGKILL);
+        }
+        while self.process.try_reap().is_none() {
+            self.read(BATCH);
+            let _ = self.shared.queue.wait(Some(POLL));
+        }
+    }
+}

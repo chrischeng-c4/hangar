@@ -6,6 +6,9 @@ license = "MIT"
 publish = false
 
 [dependencies]
+# VT parser and screen state. Its PTY layer is not used, see src/terminal/mod.rs.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+libc = "0.2"
 surface = { git = "https://github.com/faberline/surface", rev = "be588c6354686c92fc36919a7e0149c893cc635b" }
 surface-app = { git = "https://github.com/faberline/surface", rev = "be588c6354686c92fc36919a7e0149c893cc635b" }
 surface-platform = { git = "https://github.com/faberline/surface", rev = "be588c6354686c92fc36919a7e0149c893cc635b" }

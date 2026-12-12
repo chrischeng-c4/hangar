@@ -1,0 +1,354 @@
+//! The macOS side: open a PTY, start the program in it, and wait for events
+//! with kqueue.
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use super::{Size, SpawnOptions};
+
+/// `openpty` cannot set close-on-exec atomically, so spawns go one at a time.
+/// Without this, one terminal's program can inherit another terminal's PTY.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+fn winsize(size: Size) -> libc::winsize {
+    libc::winsize {
+        ws_row: size.rows,
+        ws_col: size.columns,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// Set the size of the PTY. The kernel sends SIGWINCH to the foreground job.
+pub(super) fn set_size(master: &File, size: Size) -> io::Result<()> {
+    let size = winsize(size);
+    // SAFETY: the fd is open and TIOCSWINSZ reads one `winsize`.
+    check(unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) })?;
+    Ok(())
+}
+
+fn open(size: Size) -> io::Result<(OwnedFd, OwnedFd)> {
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = winsize(size);
+    // SAFETY: both out pointers are valid, and null name and termios are allowed.
+    check(unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    })?;
+    // SAFETY: openpty returned two new fds that nothing else owns.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+        // SAFETY: the fd is open.
+        check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
+    // SAFETY: as above.
+    unsafe {
+        let flags = check(libc::fcntl(master.as_raw_fd(), libc::F_GETFL))?;
+        check(libc::fcntl(
+            master.as_raw_fd(),
+            libc::F_SETFL,
+            flags | libc::O_NONBLOCK,
+        ))?;
+        // Make line editing in cooked mode delete whole UTF-8 characters.
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(slave.as_raw_fd(), &mut termios) == 0 {
+            termios.c_iflag |= libc::IUTF8;
+            libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &termios);
+        }
+    }
+    Ok((master, slave))
+}
+
+fn command(options: &SpawnOptions) -> Command {
+    let mut command = Command::new(&options.program);
+    command.args(&options.args).current_dir(&options.cwd);
+    if options.inherit_env {
+        // These describe the terminal hangar itself was started from.
+        for name in ["COLUMNS", "LINES", "TERMCAP", "TMUX", "TMUX_PANE", "STY"] {
+            command.env_remove(name);
+        }
+    } else {
+        command.env_clear();
+    }
+    command
+        .env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .env("TERM_PROGRAM", "hangar")
+        .env_remove("TERM_PROGRAM_VERSION");
+    // An app started from Finder has no locale, and then programs do not
+    // treat the text as UTF-8.
+    let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|&name| {
+        let given = options.env.iter().any(|(key, _)| key == name);
+        let inherited =
+            options.inherit_env && std::env::var_os(name).is_some_and(|v: OsString| !v.is_empty());
+        given || inherited
+    });
+    if !has_locale {
+        command.env("LC_CTYPE", "UTF-8");
+    }
+    command.envs(options.env.iter().map(|(key, value)| (key, value)));
+    command
+}
+
+/// Start the program as the leader of a new session whose controlling
+/// terminal is a new PTY. Returns the master side.
+pub(super) fn spawn(options: &SpawnOptions, size: Size) -> io::Result<(File, Process)> {
+    let _one_at_a_time = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (master, slave) = open(size)?;
+    let slave_fd: RawFd = slave.as_raw_fd();
+    let mut command = command(options);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: the closure only makes async-signal-safe calls.
+    unsafe {
+        command.pre_exec(move || {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            // setsid, TIOCSCTTY and dup2 onto stdin, stdout and stderr.
+            check(libc::login_tty(slave_fd))?;
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    drop(slave);
+    let master = File::from(master);
+    Ok((master, Process::new(child)))
+}
+
+/// The program hangar started. It leads its own session and process group.
+/// Dropping it before it was reaped kills and reaps it.
+pub(super) struct Process {
+    child: Child,
+    reaped: bool,
+}
+
+impl Process {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    pub(super) fn id(&self) -> libc::pid_t {
+        self.child.id() as libc::pid_t
+    }
+
+    pub(super) fn is_reaped(&self) -> bool {
+        self.reaped
+    }
+
+    /// Reap the program if it has ended.
+    pub(super) fn try_reap(&mut self) -> Option<std::process::ExitStatus> {
+        let status = self.child.try_wait().ok().flatten()?;
+        self.reaped = true;
+        Some(status)
+    }
+
+    /// Wait for a program that is known to be ending, and reap it.
+    pub(super) fn reap(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait();
+        self.reaped = true;
+        status
+    }
+
+    /// The process group in the foreground of the terminal, when it is not
+    /// the program's own and belongs to its session. A shell puts each job in
+    /// a group of its own.
+    pub(super) fn foreground_job(&self, master: &File) -> Option<libc::pid_t> {
+        // SAFETY: plain calls on an open fd and a process id.
+        unsafe {
+            let group = libc::tcgetpgrp(master.as_raw_fd());
+            (group > 1 && group != self.id() && libc::getsid(group) == self.id()).then_some(group)
+        }
+    }
+
+    /// Signal the program's process group. Only call while it is not reaped:
+    /// until then the group id cannot belong to anything else.
+    pub(super) fn signal(&self, signal: libc::c_int) {
+        if !self.reaped {
+            signal_group(self.id(), signal);
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.signal(libc::SIGKILL);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub(super) fn signal_group(group: libc::pid_t, signal: libc::c_int) {
+    // Group 0 and 1 would reach far more than what hangar started.
+    if group > 1 {
+        // SAFETY: a plain system call.
+        unsafe { libc::killpg(group, signal) };
+    }
+}
+
+pub(super) fn group_exists(group: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks.
+    unsafe { libc::killpg(group, 0) == 0 }
+}
+
+/// Read what is ready, up to `limit` bytes. The flag is true at end of file.
+pub(super) fn read_ready(mut master: &File, into: &mut Vec<u8>, limit: usize) -> bool {
+    let mut chunk = [0u8; 8192];
+    while into.len() < limit {
+        match master.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(count) => into.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
+            // EIO: every holder of the slave side is gone.
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// The event queue of one I/O thread.
+pub(super) struct Queue(OwnedFd);
+
+impl Queue {
+    const WAKE: usize = 0;
+
+    pub(super) fn new() -> io::Result<Self> {
+        // SAFETY: kqueue returns a new fd that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(check(libc::kqueue())?) };
+        let queue = Self(fd);
+        queue.change(
+            Self::WAKE,
+            libc::EVFILT_USER,
+            libc::EV_ADD | libc::EV_CLEAR,
+            0,
+        )?;
+        Ok(queue)
+    }
+
+    fn change(&self, ident: usize, filter: i16, flags: u16, fflags: u32) -> io::Result<()> {
+        let change = libc::kevent {
+            ident,
+            filter,
+            flags,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one valid change and no output buffer.
+        check(unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Make `wait` return. Any thread may call this.
+    pub(super) fn wake(&self) {
+        // A failure leaves nothing to do: the queue is gone with its thread.
+        let _ = self.change(Self::WAKE, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER);
+    }
+
+    pub(super) fn watch_master(&self, master: &File) -> io::Result<()> {
+        let fd = master.as_raw_fd() as usize;
+        self.change(fd, libc::EVFILT_READ, libc::EV_ADD, 0)?;
+        self.change(fd, libc::EVFILT_WRITE, libc::EV_ADD | libc::EV_DISABLE, 0)
+    }
+
+    /// Ask to be woken when the PTY takes more input.
+    pub(super) fn watch_writable(&self, master: &File, on: bool) {
+        let flags = if on {
+            libc::EV_ENABLE
+        } else {
+            libc::EV_DISABLE
+        };
+        let _ = self.change(master.as_raw_fd() as usize, libc::EVFILT_WRITE, flags, 0);
+    }
+
+    pub(super) fn forget_master(&self, master: &File) {
+        let fd = master.as_raw_fd() as usize;
+        let _ = self.change(fd, libc::EVFILT_READ, libc::EV_DELETE, 0);
+        let _ = self.change(fd, libc::EVFILT_WRITE, libc::EV_DELETE, 0);
+    }
+
+    /// Ask to be told when the process ends. False when it already has.
+    pub(super) fn watch_exit(&self, process: libc::pid_t) -> bool {
+        self.change(
+            process as usize,
+            libc::EVFILT_PROC,
+            libc::EV_ADD | libc::EV_ONESHOT,
+            libc::NOTE_EXIT,
+        )
+        .is_ok()
+    }
+
+    /// Sleep until an event or the timeout. True when the watched process
+    /// ended. It is not reaped yet.
+    pub(super) fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
+        let timeout = timeout.map(|duration| libc::timespec {
+            tv_sec: duration.as_secs() as libc::time_t,
+            tv_nsec: libc::c_long::from(duration.subsec_nanos()),
+        });
+        // SAFETY: kevent is plain data, so zeros are a valid value.
+        let mut events: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
+        // SAFETY: the buffer holds `events.len()` entries.
+        let count = unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                timeout
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+            )
+        };
+        match check(count) {
+            Ok(count) => Ok(events[..count as usize]
+                .iter()
+                .any(|event| event.filter == libc::EVFILT_PROC)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}

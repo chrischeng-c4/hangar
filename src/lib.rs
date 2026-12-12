@@ -5,6 +5,7 @@
 //! session is one working folder and the program that runs in it.
 
 mod sample;
+pub mod terminal;
 mod view;
 
 use surface_app::{Application, Key, Modifiers, Shortcut, View};

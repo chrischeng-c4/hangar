@@ -1,0 +1,152 @@
+//! What the UI reads: an immutable picture of the screen, in hangar's own types.
+
+use std::sync::Arc;
+
+/// A color as the program asked for it. The theme resolves it later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Color {
+    /// The default foreground or background of the theme.
+    #[default]
+    Default,
+    /// An entry of the 256 color palette. 0 to 15 are the ANSI colors.
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// Attributes of one cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CellFlags(u8);
+
+impl CellFlags {
+    pub const NONE: Self = Self(0);
+    pub const BOLD: Self = Self(1);
+    pub const UNDERLINE: Self = Self(1 << 1);
+    /// Swap the foreground and background when drawing.
+    pub const INVERSE: Self = Self(1 << 2);
+    /// The character covers this column and the next one.
+    pub const WIDE: Self = Self(1 << 3);
+    pub const DIM: Self = Self(1 << 4);
+    pub const ITALIC: Self = Self(1 << 5);
+    pub const STRIKETHROUGH: Self = Self(1 << 6);
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+impl std::ops::BitOr for CellFlags {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOrAssign for CellFlags {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// One character cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    /// `'\0'` in the second column of a wide character. Combining marks and
+    /// the other parts of a joined emoji are not kept.
+    pub character: char,
+    pub foreground: Color,
+    pub background: Color,
+    pub flags: CellFlags,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    HollowBlock,
+    Bar,
+    Underline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub column: u16,
+    pub row: u16,
+    pub shape: CursorShape,
+    /// The program asked for a blinking cursor.
+    pub blinking: bool,
+}
+
+/// The size of a terminal in character cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub columns: u16,
+    pub rows: u16,
+}
+
+/// How the program in the terminal ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitStatus {
+    Code(i32),
+    Signal(i32),
+}
+
+impl ExitStatus {
+    pub fn success(self) -> bool {
+        self == Self::Code(0)
+    }
+}
+
+/// The visible screen at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub size: Size,
+    /// `columns * rows` cells in row order.
+    pub cells: Arc<[Cell]>,
+    /// `None` when the program hid the cursor or the view is scrolled away
+    /// from it.
+    pub cursor: Option<Cursor>,
+    pub title: Option<Arc<str>>,
+    /// Bells since the start. Compare with the last value seen.
+    pub bells: u64,
+    pub alternate_screen: bool,
+    /// Wrap pasted text in `ESC [ 200 ~` and `ESC [ 201 ~`.
+    pub bracketed_paste: bool,
+    /// Send arrow keys as `ESC O x` and not `ESC [ x`.
+    pub application_cursor: bool,
+    /// Lines that can be scrolled back to.
+    pub history: usize,
+    /// Lines the view is scrolled up from the bottom.
+    pub scroll_offset: usize,
+    /// `Some` once the program has ended. Its last output is in `cells`.
+    pub exit: Option<ExitStatus>,
+}
+
+impl Snapshot {
+    /// The cells of one row. Panics if `row` is out of range.
+    pub fn row(&self, row: u16) -> &[Cell] {
+        let columns = usize::from(self.size.columns);
+        let start = usize::from(row) * columns;
+        &self.cells[start..start + columns]
+    }
+
+    /// The characters of one row, without trailing blanks.
+    pub fn row_text(&self, row: u16) -> String {
+        let text: String = self
+            .row(row)
+            .iter()
+            .map(|cell| cell.character)
+            .filter(|&c| c != '\0')
+            .collect();
+        text.trim_end().to_owned()
+    }
+
+    /// The visible screen as lines of text.
+    pub fn text(&self) -> String {
+        let rows: Vec<String> = (0..self.size.rows).map(|row| self.row_text(row)).collect();
+        rows.join("\n")
+    }
+}

@@ -1,0 +1,332 @@
+//! A program in a PTY and the screen it draws, as character cells. It does
+//! not depend on the UI framework.
+//!
+//! VT parsing and screen state come from `alacritty_terminal` (Apache-2.0,
+//! maintained with Alacritty, about a dozen small crates), so hangar does not
+//! write its own. Its PTY layer is not used: it cannot clear the inherited
+//! environment, it ignores a working folder that does not exist, it exits the
+//! whole process when a resize fails, and closing it waits without a limit
+//! for a program that ignores SIGHUP. `portable-pty` would add a second
+//! dependency tree for what hangar, a macOS app, does with a few `libc` calls.
+//! No `alacritty_terminal` type appears outside this module.
+//!
+//! ```no_run
+//! use hangar::terminal::{default_shell, SpawnOptions, Terminal};
+//!
+//! let options = SpawnOptions::new(default_shell()?, "/tmp").size(120, 40);
+//! let terminal = Terminal::spawn(options, || { /* ask for a new frame */ })?;
+//! terminal.write(b"ls\r")?;
+//! let screen = terminal.snapshot();
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Each terminal has one I/O thread. It parses output into shared state and
+//! calls the wake function once, then stays quiet until [`Terminal::snapshot`]
+//! is called, however much output arrives.
+
+mod io;
+mod pty;
+mod screen;
+mod shell;
+mod snapshot;
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+
+use alacritty_terminal::sync::FairMutex;
+
+pub use shell::{default_shell, resolve_shell, ShellError, SHELL_VARIABLE};
+pub use snapshot::{Cell, CellFlags, Color, Cursor, CursorShape, ExitStatus, Size, Snapshot};
+
+/// Input waiting for the program to read it.
+const INPUT_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_COLUMNS: u16 = 1000;
+const MAX_ROWS: u16 = 1000;
+const MAX_SCROLLBACK: usize = 100_000;
+
+/// What to run and where.
+#[derive(Clone, Debug)]
+pub struct SpawnOptions {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// The working folder.
+    pub cwd: PathBuf,
+    /// Variables set for the program. They win over inherited ones and over
+    /// `TERM`, `COLORTERM`, `TERM_PROGRAM` and `LC_CTYPE` set by hangar.
+    pub env: Vec<(OsString, OsString)>,
+    /// Start from hangar's own environment. When false, the program gets
+    /// only `env` and the terminal variables.
+    pub inherit_env: bool,
+    pub columns: u16,
+    pub rows: u16,
+    /// Lines kept above the screen, at most 100 000.
+    pub scrollback: usize,
+}
+
+impl SpawnOptions {
+    pub fn new(program: impl Into<PathBuf>, cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: cwd.into(),
+            env: Vec::new(),
+            inherit_env: true,
+            columns: 80,
+            rows: 24,
+            scrollback: 10_000,
+        }
+    }
+
+    pub fn args<I>(mut self, args: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn size(mut self, columns: u16, rows: u16) -> Self {
+        self.columns = columns;
+        self.rows = rows;
+        self
+    }
+}
+
+#[derive(Debug)]
+pub enum SpawnError {
+    /// The working folder does not exist or is not a folder.
+    Folder(PathBuf),
+    /// The PTY or the program could not be started.
+    Start {
+        program: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SpawnError::Folder(path) => {
+                write!(f, "working folder {} is not a folder", path.display())
+            }
+            SpawnError::Start { program, source } => {
+                write!(f, "cannot start {}: {source}", program.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SpawnError::Folder(_) => None,
+            SpawnError::Start { source, .. } => Some(source),
+        }
+    }
+}
+
+fn clamp(columns: u16, rows: u16) -> Size {
+    Size {
+        columns: columns.clamp(2, MAX_COLUMNS),
+        rows: rows.clamp(1, MAX_ROWS),
+    }
+}
+
+#[derive(Default)]
+struct Input {
+    bytes: VecDeque<u8>,
+    closed: bool,
+}
+
+/// What the I/O thread and the handle both use.
+struct Shared {
+    screen: FairMutex<screen::Screen>,
+    input: Mutex<Input>,
+    queue: pty::Queue,
+    master: File,
+    shutdown: AtomicBool,
+    /// Set when the wake function was called and no snapshot was taken yet.
+    dirty: AtomicBool,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Shared {
+    fn input(&self) -> MutexGuard<'_, Input> {
+        self.input.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn notify(&self) {
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            (self.wake)();
+        }
+    }
+
+    /// Queue answers to terminal queries. They are dropped when the program
+    /// reads nothing and the queue is full.
+    fn queue_replies(&self, replies: &[u8]) {
+        let mut input = self.input();
+        if !input.closed && input.bytes.len() + replies.len() <= INPUT_LIMIT {
+            input.bytes.extend(replies);
+        }
+    }
+
+    fn close_input(&self) {
+        let mut input = self.input();
+        input.closed = true;
+        input.bytes = VecDeque::new();
+    }
+}
+
+/// A running program and its screen. Dropping it terminates the program.
+///
+/// Drop sends SIGHUP to the program's process group and to the foreground
+/// job, waits up to half a second, then sends SIGKILL, and reaps the program.
+/// It blocks for that time when they ignore SIGHUP. Background jobs that
+/// ignore SIGHUP (`nohup`) stay, as in other terminals.
+pub struct Terminal {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+    pid: u32,
+}
+
+impl Terminal {
+    /// Start a program. `wake` says that there is something new to show; it
+    /// runs on the I/O thread, so it must only pass the news on.
+    pub fn spawn(
+        options: SpawnOptions,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, SpawnError> {
+        if !options.cwd.is_dir() {
+            return Err(SpawnError::Folder(options.cwd));
+        }
+        let fail = |source| SpawnError::Start {
+            program: options.program.clone(),
+            source,
+        };
+        let size = clamp(options.columns, options.rows);
+        let queue = pty::Queue::new().map_err(fail)?;
+        let (master, process) = pty::spawn(&options, size).map_err(fail)?;
+        queue.watch_master(&master).map_err(fail)?;
+        let pid = process.id() as u32;
+        let scrollback = options.scrollback.min(MAX_SCROLLBACK);
+        let shared = Arc::new(Shared {
+            screen: FairMutex::new(screen::Screen::new(size, scrollback)),
+            input: Mutex::default(),
+            queue,
+            master,
+            shutdown: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            wake: Box::new(wake),
+        });
+        let thread = std::thread::Builder::new()
+            .name(format!("terminal {pid}"))
+            .spawn({
+                let shared = Arc::clone(&shared);
+                move || io::run(shared, process)
+            })
+            .map_err(fail)?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+            pid,
+        })
+    }
+
+    /// The process id of the program that was started.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Send input, for example keys or pasted text. Does not block. Fails
+    /// when the program side is closed, or with `WouldBlock` when the program
+    /// has left 16 MiB unread.
+    pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut input = self.shared.input();
+        if input.closed {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        if input.bytes.len() + bytes.len() > INPUT_LIMIT {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        input.bytes.extend(bytes);
+        drop(input);
+        self.shared.queue.wake();
+        Ok(())
+    }
+
+    /// Change the size of the PTY and of the screen. At least 2 columns and
+    /// 1 row. Take a new snapshot afterwards; the wake function is not called.
+    pub fn resize(&self, columns: u16, rows: u16) -> std::io::Result<()> {
+        let size = clamp(columns, rows);
+        // Under the lock, so output the program draws for the new size is not
+        // parsed into the old one.
+        let mut screen = self.shared.screen.lock();
+        if screen.size() == size {
+            return Ok(());
+        }
+        if let Err(error) = pty::set_size(&self.shared.master, size) {
+            // With the program side gone, only the screen is left to resize.
+            if !self.shared.input().closed {
+                return Err(error);
+            }
+        }
+        screen.resize(size);
+        Ok(())
+    }
+
+    /// The screen now. Cheap when nothing changed since the last call.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        // Cleared first: a change made after this wakes the caller again.
+        self.shared.dirty.store(false, Ordering::Release);
+        self.shared.screen.lock().snapshot()
+    }
+
+    /// Move the view into the history. Positive `lines` scrolls up. Take a
+    /// new snapshot afterwards; the wake function is not called.
+    pub fn scroll(&self, lines: i32) {
+        self.shared.screen.lock().scroll(lines);
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        self.shared.screen.lock().scroll_to_bottom();
+    }
+
+    /// `None` while the program runs.
+    pub fn exit_status(&self) -> Option<ExitStatus> {
+        self.shared.screen.lock().exit()
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.queue.wake();
+        if let Some(thread) = self.thread.take() {
+            // The wake function may own the last handle. Then this is the
+            // I/O thread, which cleans up when the wake function returns.
+            if thread.thread().id() != std::thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Terminal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Terminal")
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
