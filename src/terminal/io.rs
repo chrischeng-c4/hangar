@@ -45,8 +45,9 @@ pub(super) fn run(shared: Arc<Shared>, process: Process) {
         if ended && !io.process.is_reaped() {
             exited = io.finish();
             changed |= exited;
-        } else {
-            changed |= io.read(BATCH) > 0;
+        } else if io.read(BATCH) > 0 {
+            changed = true;
+            (io.shared.output)(io.process.id() as u32);
         }
         changed |= io.expire_sync();
         io.write();

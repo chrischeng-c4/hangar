@@ -9,6 +9,7 @@
 //! view reads that signal.
 
 mod cells;
+mod folder;
 mod input;
 mod live;
 mod look;
@@ -241,6 +242,21 @@ impl Hangar {
             .find(|session| session.live == Some(id))
     }
 
+    /// Whether the tab of the session `id` shows another folder than this.
+    fn is_elsewhere(&self, id: SessionId, folder: &str) -> bool {
+        self.workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.sessions)
+            .any(|session| session.live == Some(id) && session.folder != folder)
+    }
+
+    /// The shell of a session is in another folder.
+    fn session_moved(&mut self, id: SessionId, folder: String) {
+        if let Some(session) = self.live_session(id) {
+            session.folder = folder;
+        }
+    }
+
     /// The program of a session ended.
     fn session_exited(&mut self, id: SessionId, status: ExitStatus) {
         if let Some(session) = self.live_session(id) {
@@ -349,6 +365,11 @@ pub fn live_app(
                 return;
             };
             live.refresh();
+            let folder = woken_sessions.shown_folder(&live.folder());
+            // Most wakes are for output, and change nothing of the window.
+            if state.with(|hangar| hangar.is_elsewhere(id, &folder)) {
+                set_state.update(|hangar| hangar.session_moved(id, folder));
+            }
             if let Some(status) = live.exit() {
                 set_state.update(|hangar| hangar.session_exited(id, status));
             }

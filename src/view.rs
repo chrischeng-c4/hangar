@@ -578,12 +578,22 @@ fn tab_bar(workspace: &Workspace, state: State, ui: &Ui) -> V {
     )
 }
 
+/// A folder name as a tab shows it: a long one must not push the rest of the
+/// strip out of the window.
+fn title(name: &str) -> String {
+    const LONGEST: usize = 28;
+    match name.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_owned(),
+    }
+}
+
 fn tab(index: usize, session: &Session, selected: bool, state: State, ui: &Ui) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
     let mut parts = vec![
         pad(4.),
         icon(&format!("session-{index}-status"), art, color),
-        text(session.name(), 13., ON_SURFACE),
+        text(&title(session.name()), 13., ON_SURFACE),
     ];
     if let Some(branch) = &session.branch {
         parts.push(text(branch, 12., ON_SURFACE_VARIANT));

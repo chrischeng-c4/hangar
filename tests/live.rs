@@ -2,6 +2,7 @@
 //! through the Surface runtime as the native host drives it.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -544,6 +545,105 @@ fn output_of_a_tab_in_the_background_wakes_nobody() {
     window.press("session-0");
     let first = last(window.grid_of(0));
     window.wait("new output", |w| last(w.grid_of(0)) > first);
+}
+
+/// An empty folder of its own for one test, removed again at its end.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(test: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("hangar-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("a temporary folder");
+        Self(std::fs::canonicalize(path).expect("it is there"))
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::create_dir(&path).expect("a folder");
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_tab_is_named_after_the_folder_its_shell_is_in() {
+    let scratch = Scratch::new("cd");
+    let folder = scratch.folder("api 專案");
+    let home = std::fs::canonicalize(std::env::var_os("HOME").expect("a home")).unwrap();
+    let mut options = sh("read x; cd \"$TO\"; echo moved; read y; cd \"$BACK\"; echo home; read z");
+    options.env.push(("TO".into(), folder.clone().into()));
+    options.env.push(("BACK".into(), home.into()));
+    let mut window = Window::open(Ok(options));
+    // The shell started in "/".
+    assert_eq!(window.name("session-0"), "/");
+
+    window.enter();
+    window.wait("new name", |w| w.name("session-0") == "api 專案");
+    let path = folder.to_str().unwrap();
+    assert!(window.texts().lines().any(|line| line == path), "{path}");
+
+    window.enter();
+    window.wait("home", |w| w.name("session-0") == "~");
+    assert!(window.texts().lines().any(|line| line == "~"));
+}
+
+#[test]
+fn a_folder_that_was_deleted_keeps_its_name() {
+    let scratch = Scratch::new("deleted");
+    let folder = scratch.folder("gone soon");
+    let mut options = sh("cd \"$TO\"; echo in; read x; rmdir \"$TO\"; echo removed; read y");
+    options.env.push(("TO".into(), folder.into()));
+    let mut window = Window::open(Ok(options));
+    window.wait("new name", |w| w.name("session-0") == "gone soon");
+    window.enter();
+    window.see("removed");
+    // A later read, if there is one, has its time.
+    while window
+        .wakes
+        .recv_timeout(Duration::from_millis(300))
+        .is_ok()
+    {
+        window.runtime.wake().unwrap();
+        window.draw();
+    }
+    assert_eq!(window.name("session-0"), "gone soon");
+}
+
+#[test]
+fn a_tab_in_the_background_takes_its_new_name_once() {
+    let scratch = Scratch::new("background");
+    let folder = scratch.folder("behind");
+    let gate = scratch.0.join("go");
+    let flood = "while [ ! -e \"$GATE\" ]; do sleep 0.02; done; cd \"$TO\"; \
+                 while :; do echo flood; done";
+    let mut first = sh(flood);
+    first.env.push(("GATE".into(), gate.clone().into()));
+    first.env.push(("TO".into(), folder.into()));
+    let second = sh("read line");
+    let next = Cell::new(0);
+    let mut window = Window::launching(move || {
+        next.set(next.get() + 1);
+        Ok(Launch {
+            options: if next.get() == 1 { &first } else { &second }.clone(),
+            fallback: false,
+        })
+    });
+    window.chord("t");
+    std::fs::write(&gate, "").unwrap();
+    window.wait("new name", |w| w.name("session-0") == "behind");
+    // The output goes on, but the name stays, so nothing wakes the window.
+    assert!(
+        window
+            .wakes
+            .recv_timeout(Duration::from_millis(500))
+            .is_err(),
+        "a hidden tab woke the window"
+    );
 }
 
 #[test]

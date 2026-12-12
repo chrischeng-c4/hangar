@@ -2,9 +2,10 @@
 //! of it, and the keyboard, pointer and clipboard that drive it.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use surface::{
     CellGrid, CellGridFit, CellMetrics, Color, FontFamily, Insets, Length, Node, Rect, Role, Style,
@@ -19,7 +20,7 @@ use crate::cells::{self, Selection};
 use crate::terminal::{
     DefaultColors, ExitStatus, Position, Snapshot, SpawnOptions, Terminal, INPUT_LIMIT,
 };
-use crate::{input, look, wake};
+use crate::{folder, input, look, wake};
 
 /// The bytes that mark a bracketed paste.
 const PASTE_MARKS: usize = 12;
@@ -90,6 +91,8 @@ pub(crate) struct Live {
     ids: NodeIds,
     /// The window shows this session. Output of a hidden one wakes nobody.
     visible: Arc<AtomicBool>,
+    /// Where the shell is, as last read.
+    folder: Arc<Mutex<PathBuf>>,
     terminal: Terminal,
     shown: RefCell<Shown>,
     clipboard: Clipboard,
@@ -105,7 +108,8 @@ impl Live {
     /// Starts the program of `session`. `wake` runs on the I/O thread of the
     /// terminal, or a little later on a thread of its own, and gets
     /// `session`: about 60 times a second at most for output of a visible
-    /// session, and once more when the program ends.
+    /// session, once more when the program ends, and when the shell is in
+    /// another folder, visible or not.
     pub fn start(
         session: SessionId,
         mut options: SpawnOptions,
@@ -116,8 +120,31 @@ impl Live {
             foreground: rgb(look::TERMINAL_FOREGROUND),
             background: rgb(look::TERMINAL_BACKGROUND),
         });
-        let wakes = wake::Limiter::new(wake::INTERVAL, move || wake(session))
-            .map_err(|error| format!("cannot start a thread: {error}"))?;
+        let limiter = |error| format!("cannot start a thread: {error}");
+        let wake = Arc::new(wake);
+        // The system reports a folder with its links resolved.
+        let start = std::fs::canonicalize(&options.cwd).unwrap_or_else(|_| options.cwd.clone());
+        let folder = Arc::new(Mutex::new(start));
+        let pid = Arc::new(AtomicU32::new(0));
+        // Reads the folder of the shell, and wakes only when it is another.
+        // The last output is followed by a read, so a `cd` is not missed.
+        let names = wake::Limiter::new(folder::INTERVAL, {
+            let (wake, folder, pid) = (Arc::clone(&wake), Arc::clone(&folder), Arc::clone(&pid));
+            move || {
+                // Held over the read, so that an older read cannot win.
+                let mut last = folder.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(now) = folder::of_process(pid.load(Ordering::SeqCst)) else {
+                    return;
+                };
+                if *last != now {
+                    *last = now;
+                    drop(last);
+                    wake(session);
+                }
+            }
+        })
+        .map_err(limiter)?;
+        let wakes = wake::Limiter::new(wake::INTERVAL, move || wake(session)).map_err(limiter)?;
         let wakes = Arc::new(wakes);
         let ended = Arc::clone(&wakes);
         let visible = Arc::new(AtomicBool::new(true));
@@ -131,6 +158,10 @@ impl Live {
                     wakes.request();
                 }
             },
+            move |process| {
+                pid.store(process, Ordering::SeqCst);
+                names.request();
+            },
             move || ended.request(),
         )
         .map_err(|error| error.to_string())?;
@@ -138,6 +169,7 @@ impl Live {
         Ok(Rc::new(Self {
             ids: NodeIds::new(session),
             visible,
+            folder,
             terminal,
             shown,
             clipboard,
@@ -161,6 +193,14 @@ impl Live {
     /// How the program ended, as of the last [`Live::refresh`].
     pub fn exit(&self) -> Option<ExitStatus> {
         self.shown.borrow().snapshot.exit
+    }
+
+    /// The folder the shell is in, or was in when it could last be read.
+    pub fn folder(&self) -> PathBuf {
+        self.folder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The columns and rows of the terminal.

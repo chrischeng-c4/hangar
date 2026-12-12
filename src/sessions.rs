@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use surface::CellGridFit;
@@ -11,7 +11,7 @@ use surface_platform::Clipboard;
 use weave_desktop::{Action, Sender};
 
 use crate::live::{Live, SessionId};
-use crate::{Launch, Program, Session, Status};
+use crate::{folder, Launch, Program, Session, Status};
 
 /// The window closes. All programs are told to end before any is waited for,
 /// so that ones that ignore SIGHUP cost half a second together, not each.
@@ -44,6 +44,8 @@ pub(crate) struct Sessions {
     next: Cell<SessionId>,
     launch: Box<dyn Fn() -> Result<Launch, String>>,
     clipboard: Clipboard,
+    /// The home folder, with its links resolved.
+    home: Option<PathBuf>,
     woken: Sender<SessionId>,
     queue: RefCell<Option<Queue<Action>>>,
 }
@@ -59,6 +61,8 @@ impl Sessions {
             next: Cell::new(0),
             launch: Box::new(launch),
             clipboard,
+            home: std::env::var_os("HOME")
+                .map(|home| std::fs::canonicalize(&home).unwrap_or_else(|_| home.into())),
             woken,
             queue: RefCell::new(None),
         }
@@ -76,10 +80,19 @@ impl Sessions {
             Tab::Running { .. } => Status::Running,
             Tab::Failed(_) => Status::Idle,
         };
+        let folder = match &tab {
+            Tab::Running { live, .. } => self.shown_folder(&live.folder()),
+            Tab::Failed(_) => "~".to_owned(),
+        };
         self.tabs.borrow_mut().insert(id, tab);
-        let mut session = Session::new("~", None, Program::Shell, status);
+        let mut session = Session::new(&folder, None, Program::Shell, status);
         session.live = Some(id);
         session
+    }
+
+    /// A folder as a tab writes it, with `~` for the home folder.
+    pub fn shown_folder(&self, path: &Path) -> String {
+        folder::shown(path, self.home.as_deref())
     }
 
     fn start(&self, id: SessionId) -> Result<Tab, String> {

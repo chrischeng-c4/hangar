@@ -169,6 +169,8 @@ struct Shared {
     /// Set when the wake function was called and no snapshot was taken yet.
     dirty: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
+    /// Called with the process id after each batch of output.
+    output: Box<dyn Fn(u32) + Send + Sync>,
     /// Called once, when the program ended on its own.
     exited: Box<dyn Fn() + Send + Sync>,
 }
@@ -220,15 +222,17 @@ impl Terminal {
         options: SpawnOptions,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, SpawnError> {
-        Self::spawn_watched(options, wake, || {})
+        Self::spawn_watched(options, wake, |_| {}, || {})
     }
 
-    /// As [`Terminal::spawn`], and calls `exited` on the I/O thread when the
-    /// program ends on its own. Unlike `wake`, this call does not depend on
-    /// whether a snapshot was taken since the last one.
+    /// As [`Terminal::spawn`], with two more calls on the I/O thread:
+    /// `output`, with the process id, after each batch of output, and
+    /// `exited` when the program ends on its own. Unlike `wake`, they do not
+    /// depend on whether a snapshot was taken since the last one.
     pub fn spawn_watched(
         options: SpawnOptions,
         wake: impl Fn() + Send + Sync + 'static,
+        output: impl Fn(u32) + Send + Sync + 'static,
         exited: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, SpawnError> {
         if !options.cwd.is_dir() {
@@ -252,6 +256,7 @@ impl Terminal {
             shutdown: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             wake: Box::new(wake),
+            output: Box::new(output),
             exited: Box::new(exited),
         });
         let thread = std::thread::Builder::new()
