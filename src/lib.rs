@@ -27,7 +27,7 @@ use weave_desktop::{action, Action, Setup, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
 
 use live::SessionId;
-pub use look::{FONT_FAMILY, FONT_FILE};
+pub use look::{FONT_FAMILY, FONT_FILE, FONT_FILES};
 use sessions::Sessions;
 use terminal::{default_shell, ExitStatus, SpawnOptions};
 
@@ -84,6 +84,10 @@ pub struct Session {
     pub status: Status,
     /// How the program of the session ended.
     pub exit: Option<ExitStatus>,
+    /// The user closed the notice about the fallback shell.
+    fallback_dismissed: bool,
+    /// The user closed the notice about the exit.
+    exit_dismissed: bool,
     /// Names the running program behind the tab. `None` for sample data.
     live: Option<SessionId>,
 }
@@ -96,6 +100,8 @@ impl Session {
             program,
             status,
             exit: None,
+            fallback_dismissed: false,
+            exit_dismissed: false,
             live: None,
         }
     }

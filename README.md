@@ -12,13 +12,13 @@
 ## 結構
 
 - `src/lib.rs`：模型與狀態操作（不依賴 signal，可單獨測試）、`app()`（範例資料）、`live_app()`（真的 shell）、快捷鍵。
-- `src/view.rs`：用 Surface 元件畫主視窗。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
+- `src/view.rs`：畫主視窗（圖示是 Surface 的 Material Symbols）。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、關閉、哪一個在畫面上。
 - `src/wake.rs`：把終端機的喚醒限制在每秒約 60 次。
 - `src/cells.rs`：把畫面快照轉成 Surface 的 `CellGrid`（顏色、樣式、選取範圍）。
 - `src/input.rs`：把按鍵與貼上的文字編碼成送進 PTY 的位元組。
-- `src/look.rs`：所有顏色與終端機字型。要改外觀，改這個檔案。
+- `src/look.rs`：所有顏色與字型。要改配色或字型，改這個檔案。
 - `src/main.rs`：建立視窗，把 host 的 wake handle 交給 app。
 
 `Cargo.toml` 裡 Surface 的網址與 `rev` 必須和 Weave 用的完全相同，否則 Cargo 會建出兩份 Surface。
@@ -54,7 +54,8 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 
 - 16 色、256 色、truecolor、粗體、淡色、底線、反白、中日韓寬字元、游標。
   斜體和刪除線目前不會畫出來（Surface 的 `CellGrid` 還不支援）。
-- 字型是 `/System/Library/Fonts/Menlo.ttc`，13 px，行高 15 px。
+- 終端機字型是 Menlo 13 px，行高 15 px；其他文字是 Helvetica Neue。設計稿指定的 Roboto Flex 和
+  JetBrains Mono 不在 macOS 裡。設計稿的 20 px 列高會讓框線字元斷開（`CellGrid` 用字型畫它們），所以維持 15 px。
 - 視窗大小改變時，PTY 的欄列數跟著改變。
 - 用滑鼠滾輪看 scrollback；打字會回到最下方。
 - 按鍵：Enter、Backspace、Delete、Tab、Escape、方向鍵（含 application cursor mode）、Home、End、
@@ -67,7 +68,7 @@ alternate screen 裡的滾輪、游標閃爍、agent 狀態偵測、通知。
 
 快捷鍵：`⌘T` 開新分頁、`⌘W` 關閉分頁、`⌘J` 跳到下一個等待中的 session、`⌘1..9` 切換分頁、`⌘⇧[` 和 `⌘⇧]` 切換 workspace。
 
-設計稿在 `design/main-window.html`。
+設計稿在 `design/main-window.html`（截圖 `design/main-window.png`），來自 Stitch 專案「Hangar Design」。
 
 ## 執行
 

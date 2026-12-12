@@ -163,6 +163,12 @@ impl Live {
         self.shown.borrow().snapshot.exit
     }
 
+    /// The columns and rows of the terminal.
+    pub fn size(&self) -> (u16, u16) {
+        let size = self.shown.borrow().snapshot.size;
+        (size.columns, size.rows)
+    }
+
     /// Ends the program without waiting for it.
     pub fn end(&self) {
         self.terminal.terminate();
@@ -395,7 +401,14 @@ impl Live {
         View::new(
             Node::new(Role::Group, "Terminal")
                 .id(&self.ids.area)
-                .styled(Style::column().grow(1.).padding(8.).clip(true)),
+                .styled(
+                    Style::column()
+                        .grow(1.)
+                        .padding(16.)
+                        .radius(8.)
+                        .clip(true)
+                        .background(look::TERMINAL_BACKGROUND),
+                ),
         )
         .children([area])
     }

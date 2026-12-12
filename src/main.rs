@@ -17,9 +17,11 @@ fn main() -> Result<(), HostError> {
     let mut config = HostConfig::new(options);
     // Surface draws with a default face when a font is missing or broken,
     // without an error, so at least a missing file is reported.
-    match std::fs::read(hangar::FONT_FILE) {
-        Ok(font) => config = config.with_font(font),
-        Err(error) => eprintln!("hangar: cannot read {}: {error}", hangar::FONT_FILE),
+    for file in hangar::FONT_FILES {
+        match std::fs::read(file) {
+            Ok(font) => config = config.with_font(font),
+            Err(error) => eprintln!("hangar: cannot read {file}: {error}"),
+        }
     }
     surface_platform::run_with_host_config(config, move |wake, _| {
         let wake = move || wake.wake();

@@ -11,6 +11,7 @@ alacritty_terminal = { version = "=0.26.0", default-features = false }
 libc = "0.2"
 surface = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
 surface-app = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
+surface-material = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
 surface-platform = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
 # Weave names the same Surface URL and revision as above. Keep them equal, or
 # Cargo builds two copies of Surface and their types do not match.

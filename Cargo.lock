@@ -844,6 +844,7 @@ dependencies = [
  "libc",
  "surface",
  "surface-app",
+ "surface-material",
  "surface-platform",
  "weave-desktop",
  "weave-reactive",
@@ -1092,6 +1093,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "material-colors"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e226ffda362d5bc26bb8f730d637a0851eedfb05e35d92108c9d8b48d2e47941"
+dependencies = [
+ "ahash",
+ "indexmap",
+ "libm",
 ]
 
 [[package]]
@@ -2212,6 +2224,17 @@ source = "git+https://github.com/faberline/surface?rev=11579a911f1b6318fb10b9324
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "surface-material"
+version = "0.1.136"
+source = "git+https://github.com/faberline/surface?rev=11579a911f1b6318fb10b932489eaa5de3b076f8#11579a911f1b6318fb10b932489eaa5de3b076f8"
+dependencies = [
+ "material-colors",
+ "surface",
+ "surface-app",
+ "unicode-segmentation",
 ]
 
 [[package]]

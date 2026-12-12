@@ -426,22 +426,15 @@ fn a_shell_that_cannot_start_is_reported_in_its_tab() {
     let window = Window::open(Err("no rush on PATH".to_owned()));
     let dom = window.runtime.dom();
     assert!(dom.by_id("terminal-grid-0").is_none());
-    let terminal = dom.by_id("terminal").unwrap();
-    let texts: Vec<&str> = dom
-        .children(terminal)
-        .map(|child| dom.get(child).unwrap().name())
-        .collect();
-    assert_eq!(texts, ["shell in ~", "no rush on PATH"]);
+    assert!(window.texts().contains("The shell did not start\n"));
+    assert!(window.texts().contains("no rush on PATH\n"));
+    assert!(window.texts().contains("Failed to start\n"));
 
     let missing = SpawnOptions::new("/no/such/shell", "/");
     let window = Window::open(Ok(missing));
     let dom = window.runtime.dom();
-    let terminal = dom.by_id("terminal").unwrap();
-    assert!(dom.children(terminal).any(|child| dom
-        .get(child)
-        .unwrap()
-        .name()
-        .contains("/no/such/shell")));
+    assert!(dom.by_id("terminal").is_some());
+    assert!(window.texts().contains("/no/such/shell"));
 }
 
 #[test]
@@ -468,7 +461,9 @@ fn new_tabs_run_their_own_shells_and_the_close_button_ends_one() {
     window.press("session-1");
     assert!(window.grid_of(1).text().contains("got:two"));
 
-    // The button of the first tab, which is not the selected one.
+    // Only the selected tab has a close button.
+    assert!(!window.has("close-0"));
+    window.press("session-0");
     window.press("close-0");
     assert!(!window.has("session-1"), "one tab is left");
     assert!(window.grid_of(1).text().contains("got:two"));
@@ -501,6 +496,7 @@ fn closing_the_last_tab_opens_a_new_shell_and_does_not_wait() {
 fn a_click_on_the_close_button_closes_the_tab() {
     let mut window = Window::tabs(&["read line"]);
     window.chord("t");
+    window.press("session-0");
     let id = window.runtime.dom().by_id("close-0").unwrap();
     let bounds = window.runtime.computed().expect("a layout").nodes[id.index()].bounds;
     let (x, y) = (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.);
@@ -572,13 +568,13 @@ fn an_exit_is_reported_and_start_again_runs_a_new_shell() {
 #[test]
 fn a_code_or_a_signal_is_named() {
     for (script, message) in [
-        ("exit 3", "The shell exited with code 3."),
+        ("exit 3", "The shell ended with code 3."),
         ("kill -TERM $$", "The shell ended by signal 15."),
     ] {
         let mut window = Window::sh(script);
         window.wait("exit notice", |w| w.has("shell-exit"));
         assert_eq!(window.name("shell-exit"), message);
-        assert!(window.texts().contains("Exited\n"));
+        assert!(window.texts().contains("Exited "));
     }
 }
 
@@ -602,7 +598,7 @@ fn a_fallback_shell_is_announced_in_its_tab() {
     });
     assert_eq!(
         window.name("shell-fallback"),
-        "rush was not found. This tab runs /bin/sh."
+        "rush was not found at ~/.local/bin/rush or on PATH. This tab uses /bin/sh."
     );
 }
 
@@ -619,4 +615,45 @@ fn a_tab_takes_the_size_of_the_window_when_it_is_shown_again() {
     assert!(narrow < before);
     window.press("session-0");
     assert_eq!(window.grid_of(0).columns(), narrow);
+}
+
+#[test]
+fn a_dismissed_notice_stays_away_from_its_tab_only() {
+    let mut window = Window::launching(|| {
+        Ok(Launch {
+            options: sh("exit 0"),
+            fallback: true,
+        })
+    });
+    window.wait("exit notice", |w| w.has("shell-exit"));
+    window.press("shell-exit-dismiss");
+    assert!(!window.has("shell-exit"));
+    window.press("shell-fallback-dismiss");
+    assert!(!window.has("shell-fallback"));
+    window.chord("t");
+    assert!(window.has("shell-fallback"), "a new tab says it again");
+}
+
+#[test]
+fn the_failed_screen_can_try_again_and_close_the_tab() {
+    let tries = Cell::new(0);
+    let mut window = Window::launching(move || {
+        tries.set(tries.get() + 1);
+        match tries.get() {
+            1 => Err("not yet".to_owned()),
+            _ => Ok(Launch {
+                options: sh("echo up; read line"),
+                fallback: false,
+            }),
+        }
+    });
+    window.press("try-again");
+    assert!(!window.has("try-again"));
+    window.wait("shell", |w| w.has("terminal-grid-1"));
+    window.wait("output", |w| w.grid_of(1).text().contains("up"));
+
+    let mut window = Window::open(Err("never".to_owned()));
+    window.press("failed-close");
+    assert!(window.has("session-0") && !window.has("session-1"));
+    assert!(window.has("try-again"), "the last tab is replaced");
 }
