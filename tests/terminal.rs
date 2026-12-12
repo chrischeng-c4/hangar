@@ -438,6 +438,27 @@ fn dropping_ends_the_foreground_job_of_an_interactive_shell() {
 }
 
 #[test]
+fn dropping_ends_a_foreground_job_whose_group_leader_has_ended() {
+    let mut options = options("").env("PS1", "$ ");
+    options.args = vec!["-i".into()];
+    let run = start(options);
+    // The job's group is named after `true`, which ends at once. What stays
+    // ignores SIGHUP, so only a signal from hangar ends it.
+    run.input("true | sh -c 'trap \"\" HUP; echo \"member=$$;\"; exec sleep 100'\r");
+    let member = number(&run, "member");
+    // SAFETY: plain system calls.
+    let group = unsafe { libc::getpgid(member) };
+    assert!(group > 1 && group != member && group != run.terminal.pid() as i32);
+    let deadline = Instant::now() + PATIENCE;
+    while exists(group) {
+        assert!(Instant::now() < deadline, "the group leader is still there");
+        std::thread::yield_now();
+    }
+    drop(run);
+    gone(&[member]);
+}
+
+#[test]
 fn closing_many_terminals_leaves_nothing_behind() {
     let runs: Vec<Run> = (0..8).map(|_| sh("echo ready; exec cat")).collect();
     let pids: Vec<i32> = runs.iter().map(|r| r.terminal.pid() as i32).collect();

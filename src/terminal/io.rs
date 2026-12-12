@@ -157,7 +157,8 @@ impl Io {
     /// Terminate and reap the program. `ended` is true when it already
     /// stopped but is not reaped yet.
     fn hang_up(&mut self, mut ended: bool) {
-        if self.process.is_reaped() {
+        // Nothing is signalled once something else has reaped the program.
+        if !self.process.is_ours() {
             return;
         }
         let job = self.process.foreground_job(&self.shared.master);
@@ -173,12 +174,11 @@ impl Io {
             self.read(BATCH);
             ended |= self.shared.queue.wait(Some(POLL)).unwrap_or(false);
         }
-        // Not reaped yet, so the group id is still ours.
         self.process.signal(libc::SIGKILL);
-        if let Some(job) = job.filter(|&job| pty::group_exists(job)) {
+        if let Some(job) = job.filter(|&job| self.process.has_group(job)) {
             pty::signal_group(job, libc::SIGKILL);
         }
-        while self.process.try_reap().is_none() {
+        while !self.process.try_reap() {
             self.read(BATCH);
             let _ = self.shared.queue.wait(Some(POLL));
         }

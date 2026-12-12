@@ -167,11 +167,37 @@ impl Process {
         self.reaped
     }
 
-    /// Reap the program if it has ended.
-    pub(super) fn try_reap(&mut self) -> Option<std::process::ExitStatus> {
-        let status = self.child.try_wait().ok().flatten()?;
-        self.reaped = true;
-        Some(status)
+    /// Whether the program is running or waits to be reaped by us. If not,
+    /// something else reaped it (`SIGCHLD` ignored, or a `wait` for any
+    /// child), and its id may name another process from now on.
+    pub(super) fn is_ours(&mut self) -> bool {
+        while !self.reaped {
+            // SAFETY: siginfo is plain data, and WNOWAIT leaves the child as
+            // it is.
+            let found = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(
+                    libc::P_PID,
+                    self.id() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if found == 0 {
+                return true;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                self.reaped = true;
+            }
+        }
+        false
+    }
+
+    /// Reap the program if it has ended. True when there is nothing left to
+    /// wait for, also when something else reaped it.
+    pub(super) fn try_reap(&mut self) -> bool {
+        self.reaped = !matches!(self.child.try_wait(), Ok(None));
+        self.reaped
     }
 
     /// Wait for a program that is known to be ending, and reap it.
@@ -185,17 +211,37 @@ impl Process {
     /// the program's own and belongs to its session. A shell puts each job in
     /// a group of its own.
     pub(super) fn foreground_job(&self, master: &File) -> Option<libc::pid_t> {
-        // SAFETY: plain calls on an open fd and a process id.
-        unsafe {
-            let group = libc::tcgetpgrp(master.as_raw_fd());
-            (group > 1 && group != self.id() && libc::getsid(group) == self.id()).then_some(group)
-        }
+        // SAFETY: a plain call on an open fd.
+        let group = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+        (group != self.id() && self.has_group(group)).then_some(group)
     }
 
-    /// Signal the program's process group. Only call while it is not reaped:
-    /// until then the group id cannot belong to anything else.
-    pub(super) fn signal(&self, signal: libc::c_int) {
-        if !self.reaped {
+    /// Whether a member of the group is in the program's session. The group's
+    /// leader may have ended, so every member is asked.
+    pub(super) fn has_group(&self, group: libc::pid_t) -> bool {
+        if group <= 1 {
+            return false;
+        }
+        let mut members = [0 as libc::pid_t; 256];
+        // SAFETY: the size given is that of the buffer.
+        let count = unsafe {
+            libc::proc_listpgrppids(
+                group,
+                members.as_mut_ptr().cast(),
+                std::mem::size_of_val(&members) as libc::c_int,
+            )
+        };
+        let count = usize::try_from(count).unwrap_or(0).min(members.len());
+        members[..count]
+            .iter()
+            // SAFETY: a plain system call.
+            .any(|&member| member > 0 && unsafe { libc::getsid(member) } == self.id())
+    }
+
+    /// Signal the program's process group, if the program is still ours.
+    /// Until it is reaped the group id cannot belong to anything else.
+    pub(super) fn signal(&mut self, signal: libc::c_int) {
+        if self.is_ours() {
             signal_group(self.id(), signal);
         }
     }
@@ -203,7 +249,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if !self.reaped {
+        if self.is_ours() {
             self.signal(libc::SIGKILL);
             let _ = self.child.kill();
             let _ = self.child.wait();
