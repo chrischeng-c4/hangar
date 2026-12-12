@@ -13,6 +13,7 @@ mod input;
 mod live;
 mod look;
 mod sample;
+mod sessions;
 pub mod terminal;
 mod view;
 mod wake;
@@ -23,11 +24,12 @@ use std::rc::Rc;
 use surface_app::{Key, Modifiers, Shortcut};
 use surface_platform::Clipboard;
 use weave_desktop::{action, Action, Setup, WeaveApp};
-use weave_reactive::{signal, WriteSignal};
+use weave_reactive::{signal, ReadSignal, WriteSignal};
 
-use live::{Live, SessionId};
+use live::SessionId;
 pub use look::{FONT_FAMILY, FONT_FILE};
-use terminal::{default_shell, SpawnOptions};
+use sessions::Sessions;
+use terminal::{default_shell, ExitStatus, SpawnOptions};
 
 /// What a session is doing now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +82,10 @@ pub struct Session {
     pub branch: Option<String>,
     pub program: Program,
     pub status: Status,
+    /// How the program of the session ended.
+    pub exit: Option<ExitStatus>,
+    /// Names the running program behind the tab. `None` for sample data.
+    live: Option<SessionId>,
 }
 
 impl Session {
@@ -89,6 +95,8 @@ impl Session {
             branch: branch.map(str::to_owned),
             program,
             status,
+            exit: None,
+            live: None,
         }
     }
 
@@ -137,7 +145,7 @@ pub struct Hangar {
 }
 
 impl Default for Hangar {
-    /// Sample data only. [`app_with_shell`] makes the first session a live one.
+    /// Sample data, for [`app`]. [`live_app`] does not use it.
     fn default() -> Self {
         Self::new(sample::workspaces())
     }
@@ -189,6 +197,56 @@ impl Hangar {
         }
     }
 
+    /// Adds a tab to the current workspace and selects it.
+    pub fn open_session(&mut self, session: Session) {
+        if let Some(workspace) = self.workspaces.get_mut(self.selected) {
+            workspace.sessions.push(session);
+            workspace.selected = workspace.sessions.len() - 1;
+        }
+    }
+
+    /// Removes a tab of the current workspace. The selected tab stays
+    /// selected; when it is the removed one, the tab that takes its place is.
+    pub fn close_session(&mut self, index: usize) -> Option<Session> {
+        let workspace = self.workspaces.get_mut(self.selected)?;
+        if index >= workspace.sessions.len() {
+            return None;
+        }
+        let session = workspace.sessions.remove(index);
+        if index < workspace.selected {
+            workspace.selected -= 1;
+        }
+        workspace.selected = workspace
+            .selected
+            .min(workspace.sessions.len().saturating_sub(1));
+        Some(session)
+    }
+
+    fn shown_live(&self) -> Option<SessionId> {
+        self.current()
+            .and_then(Workspace::current)
+            .and_then(|session| session.live)
+    }
+
+    fn live_session(&mut self, id: SessionId) -> Option<&mut Session> {
+        self.workspaces
+            .iter_mut()
+            .flat_map(|workspace| &mut workspace.sessions)
+            .find(|session| session.live == Some(id))
+    }
+
+    /// The program of a session ended.
+    fn session_exited(&mut self, id: SessionId, status: ExitStatus) {
+        if let Some(session) = self.live_session(id) {
+            session.exit = Some(status);
+            session.status = if status.success() {
+                Status::Done
+            } else {
+                Status::Idle
+            };
+        }
+    }
+
     /// Jumps to the next waiting session, in any workspace.
     pub fn select_next_waiting(&mut self) {
         if let Some((workspace, session)) = self.next_waiting() {
@@ -230,80 +288,85 @@ impl Hangar {
     }
 }
 
-/// The workspace and the tab that run a real program. The other sessions
-/// are still samples.
-const LIVE: (usize, usize) = (0, 0);
+/// The running sessions. `None` when the window shows sample data.
+type Ui = Option<Rc<Sessions>>;
 
-/// The ID of that session.
-const LIVE_SESSION: SessionId = 0;
-
-/// The real program of the session at [`LIVE`], or why it did not start.
-/// `None` when the window shows samples only.
-type LiveSession = Option<Result<Rc<Live>, String>>;
-
-/// The application with sample sessions only. `wake` must ask the event loop
-/// of the window host to call `Application::wake`.
+/// The application with sample data: no tab runs a program. `wake` must ask
+/// the event loop of the window host to call `Application::wake`.
 pub fn app(wake: impl Fn() + Send + Sync + 'static, hangar: Hangar) -> WeaveApp {
-    WeaveApp::new(wake, |cx| view_of(cx, hangar, None))
+    WeaveApp::new(wake, |cx| view_of(cx, signal(hangar), None))
 }
 
-/// The shell of a new session: the user's shell in their home folder.
-pub fn shell_options() -> Result<SpawnOptions, String> {
+/// The shell to start in a new tab.
+pub struct Launch {
+    pub options: SpawnOptions,
+    /// rush was not found, and this is the user's `$SHELL`.
+    pub fallback: bool,
+}
+
+/// The shell of a new tab: see [`terminal::default_shell`], in the home
+/// folder.
+pub fn shell_launch() -> Result<Launch, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is not set, so there is no home folder")?;
     let shell = default_shell().map_err(|error| error.to_string())?;
-    Ok(SpawnOptions::new(shell, home))
+    Ok(Launch {
+        options: SpawnOptions::new(shell.program, home),
+        fallback: shell.fallback,
+    })
 }
 
-/// The application in which the first session of the first workspace runs
-/// `shell`. An error is shown in that tab.
-pub fn app_with_shell(
+/// The application with one workspace and one shell tab. `launch` is asked
+/// for each new tab; its error is shown in that tab.
+pub fn live_app(
     wake: impl Fn() + Send + Sync + 'static,
-    mut hangar: Hangar,
-    shell: Result<SpawnOptions, String>,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
     clipboard: Clipboard,
 ) -> WeaveApp {
-    let first = hangar
-        .workspaces
-        .get_mut(LIVE.0)
-        .and_then(|workspace| workspace.sessions.get_mut(LIVE.1));
-    if let Some(session) = first {
-        *session = Session::new("~", None, Program::Shell, Status::Idle);
-    }
     WeaveApp::new(wake, |cx| {
         // A terminal calls this from its I/O thread. It only queues the ID of
         // the session and wakes the host.
         let (woken, inbox) = cx.channel::<SessionId>();
-        let live = shell.and_then(|options| {
-            Live::start(LIVE_SESSION, options, clipboard, move |session| {
-                woken.send(session);
-            })
-        });
+        let sessions = Rc::new(Sessions::new(launch, clipboard, woken));
+        let mut hangar = Hangar::new(vec![Workspace::new("home", Vec::new())]);
+        hangar.open_session(sessions.open());
+        let first = hangar.shown_live();
+        let (state, set_state) = signal(hangar);
         // Output can arrive far more often than the window draws.
         cx.wake_on_redraw();
-        if let Ok(live) = &live {
-            let screen = Rc::clone(live);
-            cx.receive(inbox, move |session| {
-                if session == LIVE_SESSION {
-                    screen.refresh();
-                }
-            });
-            let screen = Rc::clone(live);
-            cx.cell_grid_fit_changed(move |id, fit| id == screen.grid_id() && screen.fit(fit));
-            let screen = Rc::clone(live);
-            cx.attach_queue(move |queue| screen.attach(queue));
-        }
-        view_of(cx, hangar, Some(live))
+
+        let woken_sessions = Rc::clone(&sessions);
+        cx.receive(inbox, move |id| {
+            // A closed session may still have a wake on the way.
+            let Some(live) = woken_sessions.live(id) else {
+                return;
+            };
+            live.refresh();
+            if let Some(status) = live.exit() {
+                set_state.update(|hangar| hangar.session_exited(id, status));
+            }
+        });
+        let fitted = Rc::clone(&sessions);
+        cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
+        let attached = Rc::clone(&sessions);
+        cx.attach_queue(move |queue| {
+            attached.attach(queue);
+            attached.focus(first);
+        });
+        view_of(cx, (state, set_state), Some(sessions))
     })
 }
 
-fn view_of(cx: &mut Setup, hangar: Hangar, live: LiveSession) -> impl Fn() -> view::V {
-    let (state, set_state) = signal(hangar);
+fn view_of(
+    cx: &mut Setup,
+    (state, set_state): (ReadSignal<Hangar>, WriteSignal<Hangar>),
+    ui: Ui,
+) -> impl Fn() -> view::V {
     cx.title("hangar");
-    let shortcut_session = live.clone();
-    cx.shortcuts(move || shortcuts(set_state, &shortcut_session));
-    move || state.with(|hangar| view::window(hangar, set_state, &live))
+    let shortcut_ui = ui.clone();
+    cx.shortcuts(move || shortcuts(set_state, &shortcut_ui));
+    move || state.with(|hangar| view::window(hangar, set_state, &ui))
 }
 
 /// An action that applies one change to the state.
@@ -311,31 +374,87 @@ fn change(state: WriteSignal<Hangar>, apply: impl Fn(&mut Hangar) + 'static) -> 
     action(move || state.update(|hangar| apply(hangar)))
 }
 
-/// An action that changes which session is shown. When that is the running
-/// one, it also takes the keyboard.
-fn select(
-    state: WriteSignal<Hangar>,
-    live: &LiveSession,
-    apply: impl Fn(&mut Hangar) + 'static,
-) -> Action {
-    let Some(Ok(live)) = live else {
-        return change(state, apply);
-    };
-    let live = Rc::clone(live);
+/// Applies `apply`, and then gives the keyboard to the terminal that is shown.
+fn show(state: WriteSignal<Hangar>, ui: &Ui, apply: impl FnOnce(&mut Hangar)) {
+    let mut shown = None;
+    state.update(|hangar| {
+        apply(hangar);
+        shown = hangar.shown_live();
+    });
+    if let Some(sessions) = ui {
+        sessions.focus(shown);
+    }
+}
+
+/// An action that changes which session is shown.
+fn select(state: WriteSignal<Hangar>, ui: &Ui, apply: impl Fn(&mut Hangar) + 'static) -> Action {
+    let ui = ui.clone();
+    action(move || show(state, &ui, &apply))
+}
+
+/// A new tab: a shell, or a sample one when nothing runs.
+fn new_session(ui: &Ui) -> Session {
+    match ui {
+        Some(sessions) => sessions.open(),
+        None => Session::new("~", None, Program::Shell, Status::Idle),
+    }
+}
+
+fn open_tab(state: WriteSignal<Hangar>, ui: &Ui) -> Action {
+    let ui = ui.clone();
     action(move || {
-        let mut shown = false;
-        state.update(|hangar| {
-            apply(hangar);
-            let tab = hangar.current().map(|workspace| workspace.selected);
-            shown = tab.map(|tab| (hangar.selected, tab)) == Some(LIVE);
-        });
-        if shown {
-            live.focus();
-        }
+        let session = new_session(&ui);
+        show(state, &ui, |hangar| hangar.open_session(session));
     })
 }
 
-fn shortcuts(state: WriteSignal<Hangar>, live: &LiveSession) -> Vec<Shortcut<Action>> {
+/// Closes the tab at `index`, or the selected one. A workspace that runs
+/// shells does not stay without one.
+fn close_tab(state: WriteSignal<Hangar>, ui: &Ui, index: Option<usize>) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut closed = None;
+        let mut empty = false;
+        state.update(|hangar| {
+            let Some(workspace) = hangar.current() else {
+                return;
+            };
+            let index = index.unwrap_or(workspace.selected);
+            closed = hangar.close_session(index);
+            empty = hangar.current().is_some_and(|w| w.sessions.is_empty());
+        });
+        if let Some(sessions) = &ui {
+            if let Some(id) = closed.and_then(|session| session.live) {
+                sessions.close(id);
+            }
+        }
+        let next = (empty && ui.is_some()).then(|| new_session(&ui));
+        show(state, &ui, |hangar| {
+            if let Some(session) = next {
+                hangar.open_session(session);
+            }
+        });
+    })
+}
+
+/// Replaces the program of the session `id` with a new shell, in its tab.
+fn start_again(state: WriteSignal<Hangar>, ui: &Ui, id: SessionId) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let Some(sessions) = &ui else {
+            return;
+        };
+        sessions.close(id);
+        let next = sessions.open();
+        show(state, &ui, |hangar| {
+            if let Some(session) = hangar.live_session(id) {
+                *session = next;
+            }
+        });
+    })
+}
+
+fn shortcuts(state: WriteSignal<Hangar>, ui: &Ui) -> Vec<Shortcut<Action>> {
     let command = Modifiers {
         meta: true,
         ..Modifiers::default()
@@ -345,16 +464,20 @@ fn shortcuts(state: WriteSignal<Hangar>, live: &LiveSession) -> Vec<Shortcut<Act
         ..command
     };
     let key = |text: &str| Key::Character(text.to_owned());
-    let mut shortcuts = vec![Shortcut::new(
-        key("j"),
-        command,
-        select(state, live, Hangar::select_next_waiting),
-    )];
+    let mut shortcuts = vec![
+        Shortcut::new(
+            key("j"),
+            command,
+            select(state, ui, Hangar::select_next_waiting),
+        ),
+        Shortcut::new(key("t"), command, open_tab(state, ui)),
+        Shortcut::new(key("w"), command, close_tab(state, ui, None)),
+    ];
     for digit in 1..=9 {
         shortcuts.push(Shortcut::new(
             key(&digit.to_string()),
             command,
-            select(state, live, move |hangar| hangar.select_session(digit - 1)),
+            select(state, ui, move |hangar| hangar.select_session(digit - 1)),
         ));
     }
     // Shift changes the character the layout reports, so both forms are listed.
@@ -362,12 +485,12 @@ fn shortcuts(state: WriteSignal<Hangar>, live: &LiveSession) -> Vec<Shortcut<Act
         shortcuts.push(Shortcut::new(
             key(previous),
             command_shift,
-            select(state, live, Hangar::previous_workspace),
+            select(state, ui, Hangar::previous_workspace),
         ));
         shortcuts.push(Shortcut::new(
             key(next),
             command_shift,
-            select(state, live, Hangar::next_workspace),
+            select(state, ui, Hangar::next_workspace),
         ));
     }
     shortcuts
@@ -403,6 +526,25 @@ mod tests {
         assert_eq!(at("~/dev/checkout/api-gateway").name(), "api-gateway");
         assert_eq!(at("~/notes/").name(), "notes");
         assert_eq!(at("/").name(), "/");
+    }
+
+    #[test]
+    fn closing_a_tab_keeps_the_selected_one_selected() {
+        let names = |app: &Hangar| {
+            let workspace = &app.workspaces[0];
+            (workspace.sessions.len(), workspace.selected)
+        };
+        let mut app = hangar();
+        app.open_session(session(Status::Done));
+        assert_eq!(names(&app), (3, 2));
+        assert!(app.close_session(9).is_none());
+        app.close_session(0);
+        assert_eq!(names(&app), (2, 1));
+        assert_eq!(app.workspaces[0].sessions[1].status, Status::Done);
+        app.close_session(1);
+        assert_eq!(names(&app), (1, 0));
+        app.close_session(0);
+        assert_eq!(names(&app), (0, 0));
     }
 
     #[test]

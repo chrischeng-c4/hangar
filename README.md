@@ -11,9 +11,11 @@
 
 ## 結構
 
-- `src/lib.rs`：模型與狀態操作（不依賴 signal，可單獨測試）、`app()`（把狀態放進一個 Weave signal）、快捷鍵。
+- `src/lib.rs`：模型與狀態操作（不依賴 signal，可單獨測試）、`app()`（範例資料）、`live_app()`（真的 shell）、快捷鍵。
 - `src/view.rs`：用 Surface 元件畫主視窗。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
+- `src/sessions.rs`：每個分頁背後的終端機：開啟、關閉、哪一個在畫面上。
+- `src/wake.rs`：把終端機的喚醒限制在每秒約 60 次。
 - `src/cells.rs`：把畫面快照轉成 Surface 的 `CellGrid`（顏色、樣式、選取範圍）。
 - `src/input.rs`：把按鍵與貼上的文字編碼成送進 PTY 的位元組。
 - `src/look.rs`：所有顏色與終端機字型。要改外觀，改這個檔案。
@@ -26,10 +28,12 @@
 `src/terminal/` 在 PTY 裡執行程式，把輸出解析成字元格快照。不依賴 UI 框架。
 
 - VT 解析使用 `alacritty_terminal`。
-- 預設 shell 是 rush。rush 目前沒有固定的安裝位置，所以要用 `HANGAR_SHELL` 指定它的路徑。
-  `HANGAR_SHELL` 也可以指定其他 shell（路徑或 `PATH` 上的名稱）。
-  沒有設定時只在 `PATH` 上找 `rush`，找不到就回報錯誤，不會改用 `$SHELL`。
-  `PATH` 上的 `rush` 可能是舊版本，所以建議一律明確指定。
+- shell 依序取用：
+  1. `HANGAR_SHELL`（路徑或 `PATH` 上的名稱）。指到不是可執行檔的東西就是錯誤，不會改用別的。
+  2. `~/.local/bin/rush`（rush 的安裝位置）。
+  3. `PATH` 上的 `rush`。
+  4. `$SHELL`，分頁裡會提示找不到 rush。
+  四者都沒有時，分頁顯示錯誤。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=hangar`；
   沒有任何 locale 變數時設 `LC_CTYPE=UTF-8`。
 - 程式查詢前景色與背景色（OSC 10、OSC 11）時，回覆畫面實際使用的顏色。
@@ -38,8 +42,13 @@
 
 已有主視窗版面：workspace 側欄（篩選、狀態計數）、session 分頁、資訊列、快捷鍵列。
 
-第一個 workspace 的第一個 session 是活的 shell，在家目錄啟動。啟動失敗時，分頁裡顯示錯誤訊息。
-其他 session 是範例資料（`src/sample.rs`）。
+啟動後有一個家目錄的 workspace 和一個 shell 分頁。`⌘T` 或分頁列的 `+` 開新分頁，
+分頁上的 `×` 或 `⌘W` 關閉分頁並結束它的程式；關掉最後一個分頁時會開一個新的 shell。
+背景分頁的程式繼續執行，但不重畫畫面。
+shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在原分頁開新的 shell；
+啟動失敗時，分頁裡顯示錯誤訊息。
+
+`cargo run -- --sample` 改顯示範例資料（`src/sample.rs`），不啟動任何程式，用來和設計稿比較。
 
 終端機畫面：
 
@@ -53,10 +62,10 @@
 - 文字與輸入法的組字由游標位置的輸入框接收。
 - 拖曳滑鼠選取，`⌘C` 複製、`⌘V` 貼上；程式開啟 bracketed paste 時會使用它。
 
-尚未實作：新增或關閉 workspace 和 session、shell 結束時的提示、拖曳到邊緣時自動捲動、
+尚未實作：新增或關閉 workspace、git branch 偵測、拖曳到邊緣時自動捲動、
 alternate screen 裡的滾輪、游標閃爍、agent 狀態偵測、通知。
 
-快捷鍵：`⌘J` 跳到下一個等待中的 session、`⌘1..9` 切換分頁、`⌘⇧[` 和 `⌘⇧]` 切換 workspace。
+快捷鍵：`⌘T` 開新分頁、`⌘W` 關閉分頁、`⌘J` 跳到下一個等待中的 session、`⌘1..9` 切換分頁、`⌘⇧[` 和 `⌘⇧]` 切換 workspace。
 
 設計稿在 `design/main-window.html`。
 

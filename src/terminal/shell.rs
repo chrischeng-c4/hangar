@@ -9,13 +9,24 @@ use std::path::{Path, PathBuf};
 /// Names the shell to run, as a path or as a name on `PATH`.
 pub const SHELL_VARIABLE: &str = "HANGAR_SHELL";
 const DEFAULT_SHELL: &str = "rush";
+/// Where rush is installed, under the home folder.
+const INSTALLED: &str = ".local/bin/rush";
 
-/// The shell was not found. hangar does not fall back to `$SHELL`.
+/// The shell to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shell {
+    pub program: PathBuf,
+    /// rush was not found, and this is the user's `$SHELL`.
+    pub fallback: bool,
+}
+
+/// No shell to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellError {
-    /// `HANGAR_SHELL` does not name an executable file.
+    /// `HANGAR_SHELL` does not name an executable file. Nothing else is
+    /// tried then.
     NotExecutable(OsString),
-    /// `HANGAR_SHELL` is not set and there is no `rush` on `PATH`.
+    /// There is no rush, and `$SHELL` is not an executable file.
     NotFound,
 }
 
@@ -29,7 +40,8 @@ impl fmt::Display for ShellError {
             ),
             ShellError::NotFound => write!(
                 f,
-                "no {DEFAULT_SHELL} on PATH; set {SHELL_VARIABLE} to the path of the shell"
+                "no {DEFAULT_SHELL} in ~/{INSTALLED} or on PATH, and $SHELL is not an \
+                 executable file; set {SHELL_VARIABLE} to the path of the shell"
             ),
         }
     }
@@ -38,26 +50,53 @@ impl fmt::Display for ShellError {
 impl std::error::Error for ShellError {}
 
 /// The shell for a new session, from hangar's own environment.
-pub fn default_shell() -> Result<PathBuf, ShellError> {
+pub fn default_shell() -> Result<Shell, ShellError> {
+    let value = |name| std::env::var_os(name);
     resolve_shell(
-        std::env::var_os(SHELL_VARIABLE).as_deref(),
-        std::env::var_os("PATH").as_deref(),
+        value(SHELL_VARIABLE).as_deref(),
+        value("HOME").as_deref(),
+        value("PATH").as_deref(),
+        value("SHELL").as_deref(),
     )
 }
 
-/// The same with the values of `HANGAR_SHELL` and `PATH` given.
-pub fn resolve_shell(chosen: Option<&OsStr>, path: Option<&OsStr>) -> Result<PathBuf, ShellError> {
-    match chosen.filter(|value| !value.is_empty()) {
-        Some(value) => {
-            let found = if value.as_bytes().contains(&b'/') {
-                Some(PathBuf::from(value)).filter(|p| is_executable(p))
-            } else {
-                search(value, path)
-            };
-            found.ok_or_else(|| ShellError::NotExecutable(value.to_owned()))
-        }
-        None => search(OsStr::new(DEFAULT_SHELL), path).ok_or(ShellError::NotFound),
+/// The same with the values of `HANGAR_SHELL`, `HOME`, `PATH` and `SHELL`
+/// given. The order is: `HANGAR_SHELL`, `~/.local/bin/rush`, `rush` on
+/// `PATH`, `SHELL`.
+pub fn resolve_shell(
+    chosen: Option<&OsStr>,
+    home: Option<&OsStr>,
+    path: Option<&OsStr>,
+    login: Option<&OsStr>,
+) -> Result<Shell, ShellError> {
+    let found = |program| Shell {
+        program,
+        fallback: false,
+    };
+    if let Some(value) = chosen.filter(|value| !value.is_empty()) {
+        let program = if value.as_bytes().contains(&b'/') {
+            Some(PathBuf::from(value)).filter(|p| is_executable(p))
+        } else {
+            search(value, path)
+        };
+        return program
+            .map(found)
+            .ok_or_else(|| ShellError::NotExecutable(value.to_owned()));
     }
+    home.map(|home| Path::new(home).join(INSTALLED))
+        .filter(|p| p.is_absolute() && is_executable(p))
+        .or_else(|| search(OsStr::new(DEFAULT_SHELL), path))
+        .map(found)
+        .or_else(|| {
+            login
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute() && is_executable(p))
+                .map(|program| Shell {
+                    program,
+                    fallback: true,
+                })
+        })
+        .ok_or(ShellError::NotFound)
 }
 
 fn search(name: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
@@ -77,39 +116,87 @@ fn is_executable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    fn resolve(chosen: Option<&str>, path: &str) -> Result<PathBuf, ShellError> {
-        resolve_shell(chosen.map(OsStr::new), Some(OsStr::new(path)))
+    fn resolve(
+        chosen: Option<&str>,
+        home: &str,
+        path: &str,
+        login: &str,
+    ) -> Result<Shell, ShellError> {
+        resolve_shell(
+            chosen.map(OsStr::new),
+            Some(OsStr::new(home)),
+            Some(OsStr::new(path)),
+            Some(OsStr::new(login)),
+        )
+    }
+
+    fn shell(program: impl Into<PathBuf>, fallback: bool) -> Result<Shell, ShellError> {
+        Ok(Shell {
+            program: program.into(),
+            fallback,
+        })
+    }
+
+    /// A new folder with an executable file at `name` in it.
+    fn with_program(folder: &str, name: &str) -> (PathBuf, PathBuf) {
+        let folder =
+            std::env::temp_dir().join(format!("hangar-shell-{}-{folder}", std::process::id()));
+        let program = folder.join(name);
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (folder, program)
     }
 
     #[test]
-    fn a_path_in_the_variable_wins() {
-        assert_eq!(resolve(Some("/bin/sh"), ""), Ok(PathBuf::from("/bin/sh")));
-        assert_eq!(resolve(Some("sh"), "/bin"), Ok(PathBuf::from("/bin/sh")));
+    fn a_path_or_a_name_in_the_variable_wins() {
+        let (home, _) = with_program("chosen", INSTALLED);
+        let at = home.to_str().unwrap();
+        assert_eq!(
+            resolve(Some("/bin/sh"), at, "", ""),
+            shell("/bin/sh", false)
+        );
+        assert_eq!(resolve(Some("sh"), at, "/bin", ""), shell("/bin/sh", false));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn a_wrong_value_is_an_error_and_not_replaced() {
-        let wrong = |value: &str| Err(ShellError::NotExecutable(value.into()));
-        assert_eq!(
-            resolve(Some("/no/such/rush"), "/bin"),
-            wrong("/no/such/rush")
-        );
-        assert_eq!(resolve(Some("/bin"), "/bin"), wrong("/bin"));
-        assert_eq!(resolve(Some("/etc/hosts"), "/bin"), wrong("/etc/hosts"));
+        for value in ["/no/such/rush", "/bin", "/etc/hosts", "no-such-name"] {
+            assert_eq!(
+                resolve(Some(value), "/", "/bin", "/bin/sh"),
+                Err(ShellError::NotExecutable(value.into()))
+            );
+        }
     }
 
     #[test]
-    fn without_the_variable_only_rush_is_used() {
-        let folder = std::env::temp_dir().join(format!("hangar-shell-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let rush = folder.join("rush");
-        std::fs::write(&rush, "").unwrap();
-        std::fs::set_permissions(&rush, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("relative:/no/such:{}:/bin", folder.display());
+    fn then_the_installed_rush_then_rush_on_path_then_the_login_shell() {
+        let (home, installed) = with_program("home", INSTALLED);
+        let (bin, on_path) = with_program("path", "rush");
+        let path = format!("relative:/no/such:{}:/bin", bin.display());
+        let at = home.to_str().unwrap();
 
-        assert_eq!(resolve(None, &path), Ok(rush));
-        assert_eq!(resolve(Some(""), "/bin"), Err(ShellError::NotFound));
-        assert_eq!(resolve_shell(None, None), Err(ShellError::NotFound));
-        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(resolve(None, at, &path, "/bin/sh"), shell(installed, false));
+        assert_eq!(
+            resolve(Some(""), "/no/such", &path, "/bin/sh"),
+            shell(on_path, false)
+        );
+        assert_eq!(
+            resolve(None, "/no/such", "/bin", "/bin/sh"),
+            shell("/bin/sh", true)
+        );
+        for login in ["", "sh", "/no/such", "/etc/hosts"] {
+            assert_eq!(
+                resolve(None, "/no/such", "/bin", login),
+                Err(ShellError::NotFound)
+            );
+        }
+        assert_eq!(
+            resolve_shell(None, None, None, None),
+            Err(ShellError::NotFound)
+        );
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(bin).unwrap();
     }
 }

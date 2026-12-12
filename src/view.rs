@@ -3,7 +3,9 @@
 
 use crate::live::Live;
 use crate::look::{AMBER, CANVAS, CHROME, CYAN, FAINT, GREEN, LINE, MUTED, RAISED, SELECTED, TEXT};
-use crate::{select, Hangar, LiveSession, Session, Status, Workspace, LIVE};
+use crate::sessions::Tab;
+use crate::terminal::ExitStatus;
+use crate::{close_tab, open_tab, select, start_again, Hangar, Session, Status, Ui, Workspace};
 use surface::{Align, Color, Length, Node, Role, Style};
 use surface_app::View;
 use weave_desktop::Action;
@@ -125,14 +127,17 @@ fn sessions_label(count: usize) -> String {
     }
 }
 
-pub fn window(app: &Hangar, state: State, live: &LiveSession) -> V {
+pub fn window(app: &Hangar, state: State, ui: &Ui) -> V {
+    if let Some(sessions) = ui {
+        sessions.show(app.shown_live());
+    }
     let body = group(
         "",
         Style::row().grow(1.).clip(true),
         [
-            sidebar(app, state, live),
+            sidebar(app, state, ui),
             vertical_line(),
-            main_area(app, state, live),
+            main_area(app, state, ui),
         ],
     );
     View::new(
@@ -173,7 +178,7 @@ fn title_bar(app: &Hangar) -> V {
     )
 }
 
-fn sidebar(app: &Hangar, state: State, live: &LiveSession) -> V {
+fn sidebar(app: &Hangar, state: State, ui: &Ui) -> V {
     let filter = View::new(
         Node::new(Role::TextInput, "Filter workspaces")
             .id("workspace-filter")
@@ -205,7 +210,7 @@ fn sidebar(app: &Hangar, state: State, live: &LiveSession) -> V {
             .into_iter()
             .map(|index| {
                 let selected = index == app.selected;
-                workspace_row(index, &app.workspaces[index], selected, state, live)
+                workspace_row(index, &app.workspaces[index], selected, state, ui)
             })
             .collect()
     };
@@ -230,13 +235,7 @@ fn sidebar(app: &Hangar, state: State, live: &LiveSession) -> V {
     .children([header, filter].into_iter().chain(rows))
 }
 
-fn workspace_row(
-    index: usize,
-    workspace: &Workspace,
-    selected: bool,
-    state: State,
-    live: &LiveSession,
-) -> V {
+fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: State, ui: &Ui) -> V {
     let waiting = workspace.count(Status::Waiting);
     let name_color = match (selected, waiting > 0, workspace.sessions.len() > 1) {
         (true, _, _) | (_, true, _) => TEXT,
@@ -280,12 +279,12 @@ fn workspace_row(
             .styled(style),
     )
     .children([edge, content])
-    .on_press(select(state, live, move |hangar| {
+    .on_press(select(state, ui, move |hangar| {
         hangar.select_workspace(index)
     }))
 }
 
-fn main_area(app: &Hangar, state: State, live: &LiveSession) -> V {
+fn main_area(app: &Hangar, state: State, ui: &Ui) -> V {
     let style = Style::column().grow(1.).clip(true).background(CANVAS);
     let Some(workspace) = app.current() else {
         return group(
@@ -294,17 +293,12 @@ fn main_area(app: &Hangar, state: State, live: &LiveSession) -> V {
             [text("No workspace yet.", 13., FAINT)],
         );
     };
-    let mut children = vec![tab_bar(workspace, state, live), horizontal_line()];
+    let mut children = vec![tab_bar(workspace, state, ui), horizontal_line()];
     match workspace.current() {
         Some(session) => {
             children.push(info_line(session));
             children.push(horizontal_line());
-            let at = (app.selected, workspace.selected);
-            children.push(match live {
-                Some(Ok(live)) if at == LIVE => Live::view(live),
-                Some(Err(error)) if at == LIVE => terminal_message(session, error),
-                _ => terminal_message(session, "The terminal view is not implemented yet."),
-            });
+            children.extend(terminal_area(session, state, ui));
         }
         None => children.push(group(
             "",
@@ -321,17 +315,80 @@ fn main_area(app: &Hangar, state: State, live: &LiveSession) -> V {
     View::new(main).children(children)
 }
 
-fn tab_bar(workspace: &Workspace, state: State, live: &LiveSession) -> V {
+/// The terminal of a session, with what has to be said about its shell.
+fn terminal_area(session: &Session, state: State, ui: &Ui) -> Vec<V> {
+    let tab = session
+        .live
+        .and_then(|id| ui.as_ref().and_then(|sessions| sessions.tab(id)));
+    match tab {
+        Some(Tab::Running { live, fallback }) => {
+            let mut parts = Vec::new();
+            if let Some(shell) = fallback {
+                let message = format!("rush was not found. This tab runs {}.", shell.display());
+                parts.push(notice("shell-fallback", &message, []));
+            }
+            if let (Some(exit), Some(id)) = (session.exit, session.live) {
+                let message = match exit {
+                    ExitStatus::Code(0) => "The shell ended.".to_owned(),
+                    ExitStatus::Code(code) => format!("The shell exited with code {code}."),
+                    ExitStatus::Signal(signal) => format!("The shell ended by signal {signal}."),
+                };
+                let again =
+                    button("start-again", "Start again").on_press(start_again(state, ui, id));
+                parts.push(notice("shell-exit", &message, [again]));
+            }
+            parts.push(Live::view(&live));
+            parts
+        }
+        Some(Tab::Failed(error)) => vec![terminal_message(session, &error)],
+        None => vec![terminal_message(
+            session,
+            "The terminal view is not implemented yet.",
+        )],
+    }
+}
+
+fn button(id: &str, label: &str) -> V {
+    View::new(
+        Node::new(Role::Button, label).id(id).text(label).styled(
+            Style::default()
+                .padding(4.)
+                .radius(4.)
+                .font_size(11.)
+                .background(RAISED)
+                .foreground(TEXT)
+                .border(1., LINE),
+        ),
+    )
+}
+
+/// A line above the terminal.
+fn notice(id: &str, message: &str, actions: impl IntoIterator<Item = V>) -> V {
+    let parts = [pad(4.), text(message, 11., TEXT), spacer()]
+        .into_iter()
+        .chain(actions)
+        .chain([pad(4.)]);
+    let style = Style::row()
+        .height(Length::Px(32.))
+        .gap(8.)
+        .align(Align::Center)
+        .background(CHROME);
+    View::new(Node::new(Role::Group, message).id(id).styled(style)).children(parts)
+}
+
+fn tab_bar(workspace: &Workspace, state: State, ui: &Ui) -> V {
     let tabs = workspace
         .sessions
         .iter()
         .enumerate()
         .flat_map(|(index, session)| {
             [
-                tab(index, session, index == workspace.selected, state, live),
+                tab(index, session, index == workspace.selected, state, ui),
                 vertical_line(),
             ]
         });
+    let new = button("new-session", "+").on_press(open_tab(state, ui));
+    let tabs = tabs.chain([inline(0., [pad(6.), new])]);
     View::new(
         Node::new(Role::TabList, "Sessions").id("tabs").styled(
             Style::row()
@@ -343,7 +400,7 @@ fn tab_bar(workspace: &Workspace, state: State, live: &LiveSession) -> V {
     .children(tabs)
 }
 
-fn tab(index: usize, session: &Session, selected: bool, state: State, live: &LiveSession) -> V {
+fn tab(index: usize, session: &Session, selected: bool, state: State, ui: &Ui) -> V {
     let name = if selected {
         bold(session.name(), 12., TEXT)
     } else {
@@ -354,6 +411,8 @@ fn tab(index: usize, session: &Session, selected: bool, state: State, live: &Liv
         parts.push(text(branch, 11., FAINT));
     }
     parts.push(badge(session.program.label(), MUTED));
+    let close = button(&format!("close-{index}"), "×");
+    parts.push(close.on_press(close_tab(state, ui, Some(index))));
     parts.insert(0, pad(4.));
     parts.push(pad(4.));
     let mut style = Style::row().gap(8.).align(Align::Center);
@@ -367,7 +426,7 @@ fn tab(index: usize, session: &Session, selected: bool, state: State, live: &Liv
             .styled(style),
     )
     .children(parts)
-    .on_press(select(state, live, move |hangar| {
+    .on_press(select(state, ui, move |hangar| {
         hangar.select_session(index)
     }))
 }
@@ -392,10 +451,11 @@ fn info_line(session: &Session) -> V {
     }
     parts.push(spacer());
     let color = status_color(session.status);
-    parts.push(inline(
-        6.,
-        [dot(color), text(session.status.label(), 11., color)],
-    ));
+    let label = match session.exit {
+        Some(_) => "Exited",
+        None => session.status.label(),
+    };
+    parts.push(inline(6., [dot(color), text(label, 11., color)]));
     bar("Session", "info", 28., 8., parts)
 }
 
@@ -413,6 +473,7 @@ fn terminal_message(session: &Session, message: &str) -> V {
 fn status_bar() -> V {
     let hints = [
         ("⌘J", "Next waiting"),
+        ("⌘T", "New session"),
         ("⌘1..9", "Switch tab"),
         ("⌘⇧[ ]", "Switch workspace"),
     ]

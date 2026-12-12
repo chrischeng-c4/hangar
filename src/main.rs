@@ -8,6 +8,8 @@ fn main() -> Result<(), HostError> {
         height: 800,
         ..Default::default()
     };
+    // `--sample`：顯示範例資料，不啟動任何程式。
+    let sample = std::env::args().any(|arg| arg == "--sample");
     // `--smoke`：畫兩個 frame 就關閉，用來確認視窗開得起來。
     if std::env::args().any(|arg| arg == "--smoke") {
         options.close_after_frames = Some(2);
@@ -19,13 +21,13 @@ fn main() -> Result<(), HostError> {
         Ok(font) => config = config.with_font(font),
         Err(error) => eprintln!("hangar: cannot read {}: {error}", hangar::FONT_FILE),
     }
-    surface_platform::run_with_host_config(config, |wake, _| {
-        let app = hangar::app_with_shell(
-            move || wake.wake(),
-            hangar::Hangar::default(),
-            hangar::shell_options(),
-            Clipboard::system(),
-        );
+    surface_platform::run_with_host_config(config, move |wake, _| {
+        let wake = move || wake.wake();
+        let app = if sample {
+            hangar::app(wake, hangar::Hangar::default())
+        } else {
+            hangar::live_app(wake, hangar::shell_launch, Clipboard::system())
+        };
         let runtime = Runtime::new(app).map_err(|error| HostError::new(error.to_string()))?;
         Ok(Rc::new(RefCell::new(runtime)))
     })

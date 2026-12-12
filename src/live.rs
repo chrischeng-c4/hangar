@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use surface::{
@@ -15,7 +16,9 @@ use surface_platform::Clipboard;
 use weave_desktop::{action, Action};
 
 use crate::cells::{self, Selection};
-use crate::terminal::{DefaultColors, Position, Snapshot, SpawnOptions, Terminal, INPUT_LIMIT};
+use crate::terminal::{
+    DefaultColors, ExitStatus, Position, Snapshot, SpawnOptions, Terminal, INPUT_LIMIT,
+};
 use crate::{input, look, wake};
 
 /// The bytes that mark a bracketed paste.
@@ -85,6 +88,8 @@ impl Shown {
 
 pub(crate) struct Live {
     ids: NodeIds,
+    /// The window shows this session. Output of a hidden one wakes nobody.
+    visible: Arc<AtomicBool>,
     terminal: Terminal,
     shown: RefCell<Shown>,
     clipboard: Clipboard,
@@ -99,7 +104,8 @@ fn rgb(color: Color) -> (u8, u8, u8) {
 impl Live {
     /// Starts the program of `session`. `wake` runs on the I/O thread of the
     /// terminal, or a little later on a thread of its own, and gets
-    /// `session`: about 60 times a second at most.
+    /// `session`: about 60 times a second at most for output of a visible
+    /// session, and once more when the program ends.
     pub fn start(
         session: SessionId,
         mut options: SpawnOptions,
@@ -112,11 +118,26 @@ impl Live {
         });
         let wakes = wake::Limiter::new(wake::INTERVAL, move || wake(session))
             .map_err(|error| format!("cannot start a thread: {error}"))?;
-        let terminal =
-            Terminal::spawn(options, move || wakes.request()).map_err(|error| error.to_string())?;
+        let wakes = Arc::new(wakes);
+        let ended = Arc::clone(&wakes);
+        let visible = Arc::new(AtomicBool::new(true));
+        let seen = Arc::clone(&visible);
+        // The terminal stays quiet after a wake until a snapshot is taken,
+        // so a hidden session is silent from its first output on.
+        let terminal = Terminal::spawn_watched(
+            options,
+            move || {
+                if seen.load(Ordering::SeqCst) {
+                    wakes.request();
+                }
+            },
+            move || ended.request(),
+        )
+        .map_err(|error| error.to_string())?;
         let shown = RefCell::new(Shown::new(terminal.snapshot()));
         Ok(Rc::new(Self {
             ids: NodeIds::new(session),
+            visible,
             terminal,
             shown,
             clipboard,
@@ -127,7 +148,24 @@ impl Live {
 
     pub fn attach(&self, queue: Queue<Action>) {
         *self.queue.borrow_mut() = Some(queue);
-        self.focus();
+    }
+
+    /// Says whether the window shows this session. A session that comes into
+    /// view takes the output that arrived while it was hidden.
+    pub fn set_visible(&self, visible: bool) {
+        if !self.visible.swap(visible, Ordering::SeqCst) && visible {
+            self.refresh();
+        }
+    }
+
+    /// How the program ended, as of the last [`Live::refresh`].
+    pub fn exit(&self) -> Option<ExitStatus> {
+        self.shown.borrow().snapshot.exit
+    }
+
+    /// Ends the program without waiting for it.
+    pub fn end(&self) {
+        self.terminal.terminate();
     }
 
     /// Asks for the keyboard focus, when the terminal is in the next view.

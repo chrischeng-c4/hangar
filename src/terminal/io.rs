@@ -41,8 +41,10 @@ pub(super) fn run(shared: Arc<Shared>, process: Process) {
 
     while !io.shared.shutdown.load(Ordering::Acquire) {
         let mut changed = false;
+        let mut exited = false;
         if ended && !io.process.is_reaped() {
-            changed |= io.finish();
+            exited = io.finish();
+            changed |= exited;
         } else {
             changed |= io.read(BATCH) > 0;
         }
@@ -50,6 +52,9 @@ pub(super) fn run(shared: Arc<Shared>, process: Process) {
         io.write();
         if changed {
             io.shared.notify();
+        }
+        if exited {
+            (io.shared.exited)();
         }
         let timeout = io
             .parser

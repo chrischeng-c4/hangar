@@ -1,11 +1,12 @@
 //! The window with a running program: `/bin/sh` with fixed commands, driven
 //! through the Surface runtime as the native host drives it.
 
+use std::cell::Cell;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use hangar::terminal::SpawnOptions;
-use hangar::Hangar;
+use hangar::Launch;
 use surface::{CellGrid, TextMeasurer};
 use surface_app::{Event, Key, KeyPress, Modifiers, Runtime, ScrollInput};
 use surface_platform::Clipboard;
@@ -31,14 +32,37 @@ struct Window {
 
 impl Window {
     fn open(shell: Result<SpawnOptions, String>) -> Self {
+        Self::launching(move || {
+            shell.clone().map(|options| Launch {
+                options,
+                fallback: false,
+            })
+        })
+    }
+
+    /// A window whose tabs run these scripts, in the order they are opened.
+    /// The last one serves all further tabs.
+    fn tabs(scripts: &[&str]) -> Self {
+        let options: Vec<SpawnOptions> = scripts.iter().map(|script| sh(script)).collect();
+        let next = Cell::new(0);
+        Self::launching(move || {
+            let index = next.get().min(options.len() - 1);
+            next.set(index + 1);
+            Ok(Launch {
+                options: options[index].clone(),
+                fallback: false,
+            })
+        })
+    }
+
+    fn launching(launch: impl Fn() -> Result<Launch, String> + 'static) -> Self {
         let (sender, wakes) = mpsc::channel();
         let clipboard = Clipboard::memory();
-        let app = hangar::app_with_shell(
+        let app = hangar::live_app(
             move || {
                 let _ = sender.send(());
             },
-            Hangar::default(),
-            shell,
+            launch,
             clipboard.clone(),
         );
         let mut window = Self {
@@ -54,12 +78,65 @@ impl Window {
     }
 
     fn sh(script: &str) -> Self {
-        let mut options = SpawnOptions::new("/bin/sh", "/")
-            .args(["-c", script])
-            .env("PATH", "/usr/bin:/bin")
-            .env("PS1", "$ ");
-        options.inherit_env = false;
-        Self::open(Ok(options))
+        Self::open(Ok(sh(script)))
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.runtime.dom().by_id(id).is_some()
+    }
+
+    fn name(&self, id: &str) -> String {
+        let dom = self.runtime.dom();
+        let node = dom
+            .by_id(id)
+            .unwrap_or_else(|| panic!("no node {id} is shown"));
+        dom.get(node).unwrap().name().to_owned()
+    }
+
+    /// Every text in the window, one on each line.
+    fn texts(&self) -> String {
+        let dom = self.runtime.dom();
+        let mut left = vec![dom.by_id("window").unwrap()];
+        let mut texts = String::new();
+        while let Some(node) = left.pop() {
+            texts.push_str(dom.get(node).unwrap().name());
+            texts.push('\n');
+            left.extend(dom.children(node));
+        }
+        texts
+    }
+
+    /// Takes wakes until `done`.
+    fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(self) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                self.wakes.recv_timeout(left).is_ok(),
+                "no {what}:\n{}",
+                self.texts()
+            );
+            self.runtime.wake().expect("the view is valid");
+            self.draw();
+        }
+    }
+
+    fn press(&mut self, id: &str) {
+        self.runtime.activate(id).unwrap();
+        self.draw();
+        self.draw();
+    }
+
+    fn chord(&mut self, letter: &str) {
+        let meta = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        let press = KeyPress::new(Key::Character(letter.into()), meta);
+        assert!(!self.runtime.key(&press).unwrap(), "the terminal took it");
+        assert!(self.runtime.shortcut(&press).unwrap());
+        self.draw();
+        self.draw();
     }
 
     fn draw(&mut self) {
@@ -70,8 +147,14 @@ impl Window {
     }
 
     fn grid(&self) -> CellGrid {
+        self.grid_of(0)
+    }
+
+    fn grid_of(&self, session: u64) -> CellGrid {
         let dom = self.runtime.dom();
-        let id = dom.by_id("terminal-grid-0").expect("a terminal is shown");
+        let id = dom
+            .by_id(&format!("terminal-grid-{session}"))
+            .expect("a terminal is shown");
         dom.get(id)
             .unwrap()
             .cell_grid_value()
@@ -139,6 +222,32 @@ impl Window {
             .dispatch(event(x + column * 8. + 1., y + row * 16. + 1.))
             .expect("the pointer is taken");
     }
+}
+
+fn sh(script: &str) -> SpawnOptions {
+    let mut options = SpawnOptions::new("/bin/sh", "/")
+        .args(["-c", script])
+        .env("PATH", "/usr/bin:/bin")
+        .env("PS1", "$ ");
+    options.inherit_env = false;
+    options
+}
+
+/// Whether the process is there, as `kill -0` says.
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// The process id in a line `pid:<number>` of the screen.
+fn pid_on(grid: &CellGrid) -> String {
+    let text = grid.text();
+    let after = text.split("pid:").nth(1).expect("a pid on the screen");
+    after.chars().take_while(char::is_ascii_digit).collect()
 }
 
 fn down(x: f32, y: f32) -> Event {
@@ -300,7 +409,7 @@ fn the_wheel_scrolls_back_and_typing_returns() {
 #[test]
 fn leaving_and_returning_keeps_the_program_and_its_keyboard() {
     let mut window = Window::sh("read line; echo \"got:$line\"; read x");
-    window.runtime.activate("session-1").unwrap();
+    window.runtime.activate("new-session").unwrap();
     window.draw();
     assert!(window.runtime.dom().by_id("terminal-grid-0").is_none());
     window.runtime.activate("session-0").unwrap();
@@ -333,4 +442,181 @@ fn a_shell_that_cannot_start_is_reported_in_its_tab() {
         .unwrap()
         .name()
         .contains("/no/such/shell")));
+}
+
+#[test]
+fn new_tabs_run_their_own_shells_and_the_close_button_ends_one() {
+    let mut window = Window::tabs(&[
+        "echo pid:$$; exec sleep 100",
+        "echo pid:$$; read line; echo got:$line; exec sleep 100",
+    ]);
+    window.wait("first pid", |w| w.grid_of(0).text().contains("pid:"));
+    let first = pid_on(&window.grid_of(0));
+
+    window.chord("t");
+    assert_eq!(window.runtime.focused(), Some("terminal-input-1"));
+    window.wait("second pid", |w| w.grid_of(1).text().contains("pid:"));
+    let second = pid_on(&window.grid_of(1));
+    window.type_text("two");
+    window.enter();
+    window.wait("echo", |w| w.grid_of(1).text().contains("got:two"));
+
+    // Each tab keeps its own screen.
+    window.press("session-0");
+    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert!(!window.grid_of(0).text().contains("got:two"));
+    window.press("session-1");
+    assert!(window.grid_of(1).text().contains("got:two"));
+
+    // The button of the first tab, which is not the selected one.
+    window.press("close-0");
+    assert!(!window.has("session-1"), "one tab is left");
+    assert!(window.grid_of(1).text().contains("got:two"));
+    let deadline = Instant::now() + PATIENCE;
+    while alive(&first) {
+        assert!(Instant::now() < deadline, "process {first} still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(alive(&second));
+}
+
+#[test]
+fn closing_the_last_tab_opens_a_new_shell_and_does_not_wait() {
+    // This program ignores the hang-up, so ending it takes a while.
+    let mut window = Window::tabs(&["trap \"\" HUP; echo ready; sleep 100", "read line"]);
+    window.see("ready");
+    let start = Instant::now();
+    window.chord("w");
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "closing took {:?}",
+        start.elapsed()
+    );
+    assert!(window.has("terminal-grid-1"));
+    assert!(window.has("session-0") && !window.has("session-1"));
+    assert_eq!(window.runtime.focused(), Some("terminal-input-1"));
+}
+
+#[test]
+fn a_click_on_the_close_button_closes_the_tab() {
+    let mut window = Window::tabs(&["read line"]);
+    window.chord("t");
+    let id = window.runtime.dom().by_id("close-0").unwrap();
+    let bounds = window.runtime.computed().expect("a layout").nodes[id.index()].bounds;
+    let (x, y) = (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.);
+    window.runtime.dispatch(down(x, y)).unwrap();
+    window.runtime.dispatch(up(x, y)).unwrap();
+    window.draw();
+    assert!(!window.has("session-1"));
+    assert!(window.has("terminal-grid-1"), "the other tab is shown");
+}
+
+#[test]
+fn output_of_a_tab_in_the_background_wakes_nobody() {
+    let mut window = Window::tabs(&[
+        "i=0; while :; do echo line-$i; i=$((i+1)); done",
+        "read line",
+    ]);
+    window.see("line-");
+    window.chord("t");
+    // What was on the way arrives.
+    while window
+        .wakes
+        .recv_timeout(Duration::from_millis(200))
+        .is_ok()
+    {
+        window.runtime.wake().unwrap();
+        window.draw();
+    }
+    assert!(
+        window
+            .wakes
+            .recv_timeout(Duration::from_millis(500))
+            .is_err(),
+        "a hidden tab woke the window"
+    );
+
+    // Its program went on, and its screen is current again.
+    let last = |grid: CellGrid| -> u64 {
+        let text = grid.text();
+        let numbers = text.split("line-").skip(1).filter_map(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        });
+        numbers.max().expect("a numbered line")
+    };
+    window.press("session-0");
+    let first = last(window.grid_of(0));
+    window.wait("new output", |w| last(w.grid_of(0)) > first);
+}
+
+#[test]
+fn an_exit_is_reported_and_start_again_runs_a_new_shell() {
+    let mut window = Window::tabs(&["read line; exit 0", "read line; echo again; read x"]);
+    window.enter();
+    window.wait("exit notice", |w| w.has("shell-exit"));
+    assert_eq!(window.name("shell-exit"), "The shell ended.");
+    assert!(window.texts().contains("Exited\n"));
+    assert!(window.texts().contains("1 done"));
+    window.type_text("nothing happens");
+    window.enter();
+
+    window.press("start-again");
+    assert!(!window.has("shell-exit"));
+    assert!(window.texts().contains("1 running"));
+    assert_eq!(window.runtime.focused(), Some("terminal-input-1"));
+    window.enter();
+    window.wait("new shell", |w| w.grid_of(1).text().contains("again"));
+}
+
+#[test]
+fn a_code_or_a_signal_is_named() {
+    for (script, message) in [
+        ("exit 3", "The shell exited with code 3."),
+        ("kill -TERM $$", "The shell ended by signal 15."),
+    ] {
+        let mut window = Window::sh(script);
+        window.wait("exit notice", |w| w.has("shell-exit"));
+        assert_eq!(window.name("shell-exit"), message);
+        assert!(window.texts().contains("Exited\n"));
+    }
+}
+
+#[test]
+fn a_hidden_tab_still_reports_its_exit() {
+    let mut window = Window::tabs(&["echo hi; sleep 0.5; exit 0", "read line"]);
+    window.see("hi");
+    window.chord("t");
+    window.wait("done", |w| w.texts().contains("1 done"));
+    window.press("session-0");
+    assert!(window.has("shell-exit"));
+}
+
+#[test]
+fn a_fallback_shell_is_announced_in_its_tab() {
+    let window = Window::launching(|| {
+        Ok(Launch {
+            options: sh("read line"),
+            fallback: true,
+        })
+    });
+    assert_eq!(
+        window.name("shell-fallback"),
+        "rush was not found. This tab runs /bin/sh."
+    );
+}
+
+#[test]
+fn a_tab_takes_the_size_of_the_window_when_it_is_shown_again() {
+    let mut window = Window::tabs(&["read line"]);
+    let before = window.grid_of(0).columns();
+    window.chord("t");
+    assert_eq!(window.grid_of(1).columns(), before);
+    window.size = (800., 600.);
+    window.draw();
+    window.draw();
+    let narrow = window.grid_of(1).columns();
+    assert!(narrow < before);
+    window.press("session-0");
+    assert_eq!(window.grid_of(0).columns(), narrow);
 }

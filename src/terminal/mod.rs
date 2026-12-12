@@ -13,7 +13,7 @@
 //! ```no_run
 //! use hangar::terminal::{default_shell, SpawnOptions, Terminal};
 //!
-//! let options = SpawnOptions::new(default_shell()?, "/tmp").size(120, 40);
+//! let options = SpawnOptions::new(default_shell()?.program, "/tmp").size(120, 40);
 //! let terminal = Terminal::spawn(options, || { /* ask for a new frame */ })?;
 //! terminal.write(b"ls\r")?;
 //! let screen = terminal.snapshot();
@@ -41,7 +41,7 @@ use std::thread::JoinHandle;
 
 use alacritty_terminal::sync::FairMutex;
 
-pub use shell::{default_shell, resolve_shell, ShellError, SHELL_VARIABLE};
+pub use shell::{default_shell, resolve_shell, Shell, ShellError, SHELL_VARIABLE};
 pub use snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, Position, Size,
     Snapshot,
@@ -169,6 +169,8 @@ struct Shared {
     /// Set when the wake function was called and no snapshot was taken yet.
     dirty: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
+    /// Called once, when the program ended on its own.
+    exited: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Shared {
@@ -199,6 +201,7 @@ impl Shared {
 }
 
 /// A running program and its screen. Dropping it terminates the program.
+/// [`Terminal::terminate`] does the same without waiting.
 ///
 /// Drop sends SIGHUP to the program's process group and to the foreground
 /// job, waits up to half a second, then sends SIGKILL, and reaps the program.
@@ -216,6 +219,17 @@ impl Terminal {
     pub fn spawn(
         options: SpawnOptions,
         wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, SpawnError> {
+        Self::spawn_watched(options, wake, || {})
+    }
+
+    /// As [`Terminal::spawn`], and calls `exited` on the I/O thread when the
+    /// program ends on its own. Unlike `wake`, this call does not depend on
+    /// whether a snapshot was taken since the last one.
+    pub fn spawn_watched(
+        options: SpawnOptions,
+        wake: impl Fn() + Send + Sync + 'static,
+        exited: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, SpawnError> {
         if !options.cwd.is_dir() {
             return Err(SpawnError::Folder(options.cwd));
@@ -238,6 +252,7 @@ impl Terminal {
             shutdown: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             wake: Box::new(wake),
+            exited: Box::new(exited),
         });
         let thread = std::thread::Builder::new()
             .name(format!("terminal {pid}"))
@@ -251,6 +266,13 @@ impl Terminal {
             thread: Some(thread),
             pid,
         })
+    }
+
+    /// Ends the program as dropping does, but returns at once: the I/O
+    /// thread does the work.
+    pub fn terminate(&self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.queue.wake();
     }
 
     /// The process id of the program that was started.
@@ -327,7 +349,10 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        // After `terminate`, there is nothing to wait for.
+        if self.shared.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.shared.queue.wake();
         if let Some(thread) = self.thread.take() {
             // The wake function may own the last handle. Then this is the
