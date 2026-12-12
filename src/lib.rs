@@ -27,7 +27,7 @@ use weave_desktop::{action, Action, Setup, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
 
 use live::SessionId;
-pub use look::{FONT_FAMILY, FONT_FILE, FONT_FILES};
+pub use look::{fonts, FONT_FAMILY};
 use sessions::Sessions;
 use terminal::{default_shell, ExitStatus, SpawnOptions};
 

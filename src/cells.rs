@@ -211,7 +211,7 @@ mod tests {
         let grid = grid(&snapshot(), None).unwrap();
         assert_eq!((grid.columns(), grid.rows()), (4, 2));
         assert_eq!(grid.text(), "a中b\ncd");
-        assert_eq!(grid.family(), &FontFamily::Named("Menlo".into()));
+        assert_eq!(grid.family(), &FontFamily::Named("JetBrains Mono".into()));
         assert!(grid.row(0)[1].flags.contains(CellFlags::WIDE));
         let cursor = grid.cursor_state().unwrap();
         assert_eq!(

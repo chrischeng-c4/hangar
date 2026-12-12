@@ -54,8 +54,12 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 
 - 16 色、256 色、truecolor、粗體、淡色、底線、反白、中日韓寬字元、游標。
   斜體和刪除線目前不會畫出來（Surface 的 `CellGrid` 還不支援）。
-- 終端機字型是 Menlo 13 px，行高 15 px；其他文字是 Helvetica Neue。設計稿指定的 Roboto Flex 和
-  JetBrains Mono 不在 macOS 裡。設計稿的 20 px 列高會讓框線字元斷開（`CellGrid` 用字型畫它們），所以維持 15 px。
+- 終端機和路徑用 JetBrains Mono 13 px，其他文字用 Roboto Flex；中文由 Surface 內建的 fallback 字型顯示。
+  列高 17 px，是字型自己的行高：`CellGrid` 用字型畫框線和區塊字元，設計稿的 20 px 會讓它們斷開。
+- 終端機不做連字。Surface 沒有 font feature 的設定，所以載入時把記憶體中那份 JetBrains Mono 的
+  `calt` 改名；字型檔本身沒有改。
+- Surface 的文字引擎（cosmic-text 0.12）不使用可變字型的 weight 軸，所以 Roboto Flex 一律是 400，
+  設計稿標題的 500、600 目前做不到。
 - 視窗大小改變時，PTY 的欄列數跟著改變。
 - 用滑鼠滾輪看 scrollback；打字會回到最下方。
 - 按鍵：Enter、Backspace、Delete、Tab、Escape、方向鍵（含 application cursor mode）、Home、End、
@@ -69,6 +73,16 @@ alternate screen 裡的滾輪、游標閃爍、agent 狀態偵測、通知。
 快捷鍵：`⌘T` 開新分頁、`⌘W` 關閉分頁、`⌘J` 跳到下一個等待中的 session、`⌘1..9` 切換分頁、`⌘⇧[` 和 `⌘⇧]` 切換 workspace。
 
 設計稿在 `design/main-window.html`（截圖 `design/main-window.png`），來自 Stitch 專案「Hangar Design」。
+
+## 字型
+
+`assets/fonts/` 裡的字型編進執行檔，授權是 SIL Open Font License 1.1（授權全文在字型旁邊的 `*-OFL.txt`）。
+
+- `JetBrainsMono-Regular.ttf`、`JetBrainsMono-Bold.ttf`：
+  [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono)，commit
+  `19371302b95d218af43299bce79ddbddd0bc364d`。
+- `RobotoFlex.ttf`（可變字型）：[google/fonts](https://github.com/google/fonts) 的 `ofl/robotoflex`，commit
+  `97b86ff6f36da243cc5de16185f9e82eebec2970`。
 
 ## 執行
 

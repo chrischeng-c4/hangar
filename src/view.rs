@@ -109,13 +109,6 @@ fn text(content: &str, size: f32, color: Color) -> V {
     styled_text(content, type_style(size, color, UI_FONT_FAMILY))
 }
 
-fn medium(content: &str, size: f32, color: Color) -> V {
-    styled_text(
-        content,
-        type_style(size, color, UI_FONT_FAMILY).font_weight(500),
-    )
-}
-
 fn mono(content: &str, size: f32, color: Color) -> V {
     styled_text(content, type_style(size, color, FONT_FAMILY))
 }
@@ -184,7 +177,7 @@ fn text_button(id: &str, label: &str, fill: Color, color: Color) -> V {
         id,
         label,
         style,
-        [pad(16.), medium(label, 13., color), pad(16.)],
+        [pad(16.), text(label, 13., color), pad(16.)],
     )
 }
 
@@ -238,7 +231,7 @@ fn top_bar(app: &Hangar) -> V {
             [
                 pad(6.),
                 icon(&format!("chip-{word}"), art, color),
-                medium(&label, 12., ON_SURFACE),
+                text(&label, 12., ON_SURFACE),
                 pad(6.),
             ],
         )
@@ -248,7 +241,7 @@ fn top_bar(app: &Hangar) -> V {
         "title-bar",
         48.,
         16.,
-        [medium(title, 14., ON_SURFACE), spacer(), inline(8., chips)],
+        [text(title, 14., ON_SURFACE), spacer(), inline(8., chips)],
     )
 }
 
@@ -318,7 +311,7 @@ fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Sta
         "",
         Style::column().grow(1.).justify(Align::Center).clip(true),
         [
-            medium(&workspace.name, 13., name_color),
+            text(&workspace.name, 13., name_color),
             text(&sessions_label(workspace.sessions.len()), 11., count_color),
         ],
     );
@@ -331,10 +324,7 @@ fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Sta
             (count > 0).then(|| {
                 inline(
                     0.,
-                    [
-                        icon(&id, art, color),
-                        medium(&count.to_string(), 11., color),
-                    ],
+                    [icon(&id, art, color), text(&count.to_string(), 11., color)],
                 )
             })
         })
@@ -532,7 +522,7 @@ fn failed(
         Style::column().width(Length::Px(480.)).gap(8.),
         [
             symbol("failed-symbol", MaterialSymbol::Error, ERROR),
-            medium("The shell did not start", 14., ON_SURFACE),
+            text("The shell did not start", 14., ON_SURFACE),
             text(error, 13., ON_SURFACE_VARIANT),
             gap(8.),
             inline(8., [again, close]),
@@ -593,7 +583,7 @@ fn tab(index: usize, session: &Session, selected: bool, state: State, ui: &Ui) -
     let mut parts = vec![
         pad(4.),
         icon(&format!("session-{index}-status"), art, color),
-        medium(session.name(), 13., ON_SURFACE),
+        text(session.name(), 13., ON_SURFACE),
     ];
     if let Some(branch) = &session.branch {
         parts.push(text(branch, 12., ON_SURFACE_VARIANT));
@@ -656,7 +646,7 @@ fn context_row(session: &Session, ui: &Ui) -> V {
         parts.push(group(
             "",
             style,
-            [pad(10.), medium(branch, 11., ON_SURFACE), pad(10.)],
+            [pad(10.), text(branch, 11., ON_SURFACE), pad(10.)],
         ));
     }
     let (art, color, label) = state_of(session, tab_of(session, ui).as_ref());

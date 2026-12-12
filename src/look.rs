@@ -18,19 +18,63 @@ pub(crate) const RUNNING: Color = PRIMARY;
 pub(crate) const DONE: Color = Color::rgb(0x4e, 0xe6, 0xaa);
 pub(crate) const ERROR: Color = Color::rgb(0xff, 0xb4, 0xab);
 
-/// The design asks for Roboto Flex and JetBrains Mono. Neither is part of
-/// macOS, so two system fonts stand in.
-pub const FONT_FILE: &str = "/System/Library/Fonts/Menlo.ttc";
-/// The family name that [`FONT_FILE`] declares: the terminal font.
-pub const FONT_FAMILY: &str = "Menlo";
-const UI_FONT_FILE: &str = "/System/Library/Fonts/HelveticaNeue.ttc";
-/// The font of everything but the terminal, paths and key names.
-pub(crate) const UI_FONT_FAMILY: &str = "Helvetica Neue";
-/// The files a window has to load.
-pub const FONT_FILES: [&str; 2] = [FONT_FILE, UI_FONT_FILE];
+/// The font of the terminal, paths and key names.
+pub const FONT_FAMILY: &str = "JetBrains Mono";
+/// The font of all other text. It is a variable font, but Surface shapes it
+/// at its default weight only, 400: see the README.
+pub(crate) const UI_FONT_FAMILY: &str = "Roboto Flex";
+const MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+const MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
+const UI: &[u8] = include_bytes!("../assets/fonts/RobotoFlex.ttf");
+
+/// The fonts a window has to load. Their sources and licences are beside
+/// them in `assets/fonts/`.
+pub fn fonts() -> [Vec<u8>; 3] {
+    [
+        without_ligatures(MONO_REGULAR),
+        without_ligatures(MONO_BOLD),
+        UI.to_vec(),
+    ]
+}
+
+/// A copy of `font` in which no shaper finds the `calt` feature, which draws
+/// the ligatures of JetBrains Mono. A terminal must show `=>` as two
+/// characters, and Surface has no setting for font features. The tag becomes
+/// `calu`, which nothing asks for and which keeps the list in order.
+fn without_ligatures(font: &[u8]) -> Vec<u8> {
+    let mut font = font.to_vec();
+    for record in feature_records(&font) {
+        if font[record..record + 4] == *b"calt" {
+            font[record + 3] = b'u';
+        }
+    }
+    font
+}
+
+/// Where the tags of the `GSUB` feature list of `font` start. Empty if the
+/// font does not have the expected tables.
+fn feature_records(font: &[u8]) -> Vec<usize> {
+    let u16_at = |at: usize| {
+        let bytes = font.get(at..at + 2)?;
+        Some(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+    };
+    let records = || {
+        let table = (0..u16_at(4)?)
+            .map(|index| 12 + 16 * index)
+            .find(|at| font.get(*at..*at + 4) == Some(b"GSUB"))?;
+        let gsub = u16_at(table + 8)? << 16 | u16_at(table + 10)?;
+        let list = gsub + u16_at(gsub + 6)?;
+        let records = (0..u16_at(list)?).map(|index| list + 2 + 6 * index);
+        Some(records.filter(|at| at + 4 <= font.len()).collect())
+    };
+    records().unwrap_or_default()
+}
+
 pub(crate) const FONT_SIZE: f32 = 13.;
-/// The height of Menlo's own line, so that box drawing characters join.
-pub(crate) const LINE_HEIGHT: f32 = 15.;
+/// The height of JetBrains Mono's own line. The design has 20px rows, but the
+/// box lines of the font are 19.8px and its blocks 17.2px high at this size,
+/// so taller rows leave gaps.
+pub(crate) const LINE_HEIGHT: f32 = 17.;
 
 /// Default text and background of the terminal. They are opaque, so that
 /// inverse video has two real colors to swap.
@@ -58,3 +102,24 @@ pub(crate) const ANSI: [Color; 16] = [
     Color::rgb(0xae, 0xea, 0xed),
     Color::rgb(0xff, 0xff, 0xff),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has(font: &[u8], tag: &[u8]) -> bool {
+        feature_records(font)
+            .iter()
+            .any(|at| font[*at..*at + 4] == *tag)
+    }
+
+    #[test]
+    fn the_terminal_fonts_load_without_ligatures() {
+        let [regular, bold, _] = fonts();
+        for (loaded, file) in [(regular, MONO_REGULAR), (bold, MONO_BOLD)] {
+            assert!(has(file, b"calt"));
+            assert!(!has(&loaded, b"calt"));
+            assert_eq!(loaded.len(), file.len());
+        }
+    }
+}
