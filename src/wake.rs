@@ -1,8 +1,11 @@
 //! Passes on the wakes of a terminal, at most one in each frame time.
 //!
-//! A window that cannot draw takes each wake at once, so a program that
-//! writes without a pause would keep the UI thread busy. The first wake
-//! after a quiet time goes on at once: the echo of a key is not held.
+//! Surface holds our wakes too (`wake_on_redraw`): at most one run before
+//! each frame, or about 60 in a second while the window cannot draw. That
+//! bounds the work of the app, but not the events that a program which
+//! writes without a pause puts into the event loop, so this limit stays.
+//! The first wake after a quiet time goes on at once: the echo of a key is
+//! not held.
 
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

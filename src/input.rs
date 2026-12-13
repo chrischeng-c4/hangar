@@ -6,8 +6,8 @@ use surface_app::{Key, KeyPress, Modifiers};
 /// program here: plain text, which arrives as committed text so that input
 /// methods work, and Command chords, which belong to hangar.
 ///
-/// Surface does not report F1 to F12 or Insert, and Option is left to the
-/// keyboard layout and is not Meta.
+/// Option is left to the keyboard layout and is not Meta. F1 to F12 and
+/// Insert have the codes of xterm.
 pub fn encode(press: &KeyPress, application_cursor: bool) -> Option<Vec<u8>> {
     let Modifiers {
         shift,
@@ -29,6 +29,11 @@ pub fn encode(press: &KeyPress, application_cursor: bool) -> Option<Vec<u8>> {
         1 => format!("\x1b[{number}~"),
         _ => format!("\x1b[{number};{parameter}~"),
     };
+    // F1 to F4 have a letter and, without a modifier, SS3.
+    let function = |letter: char| match parameter {
+        1 => format!("\x1bO{letter}"),
+        _ => format!("\x1b[1;{parameter}{letter}"),
+    };
     let text = match &press.key {
         Key::Enter => "\r".to_owned(),
         Key::Backspace if control => "\x08".to_owned(),
@@ -42,9 +47,22 @@ pub fn encode(press: &KeyPress, application_cursor: bool) -> Option<Vec<u8>> {
         Key::ArrowLeft => cursor('D'),
         Key::Home => cursor('H'),
         Key::End => cursor('F'),
+        Key::Insert => tilde(2),
         Key::Delete => tilde(3),
         Key::PageUp => tilde(5),
         Key::PageDown => tilde(6),
+        Key::F1 => function('P'),
+        Key::F2 => function('Q'),
+        Key::F3 => function('R'),
+        Key::F4 => function('S'),
+        Key::F5 => tilde(15),
+        Key::F6 => tilde(17),
+        Key::F7 => tilde(18),
+        Key::F8 => tilde(19),
+        Key::F9 => tilde(20),
+        Key::F10 => tilde(21),
+        Key::F11 => tilde(23),
+        Key::F12 => tilde(24),
         Key::Space if control => "\0".to_owned(),
         Key::Character(character) if control && !alt => {
             return control_code(character).map(|byte| vec![byte]);
@@ -130,9 +148,30 @@ mod tests {
             (Key::Delete, "\x1b[3~"),
             (Key::PageUp, "\x1b[5~"),
             (Key::PageDown, "\x1b[6~"),
+            (Key::Insert, "\x1b[2~"),
+            (Key::F1, "\x1bOP"),
+            (Key::F2, "\x1bOQ"),
+            (Key::F3, "\x1bOR"),
+            (Key::F4, "\x1bOS"),
+            (Key::F5, "\x1b[15~"),
+            (Key::F6, "\x1b[17~"),
+            (Key::F7, "\x1b[18~"),
+            (Key::F8, "\x1b[19~"),
+            (Key::F9, "\x1b[20~"),
+            (Key::F10, "\x1b[21~"),
+            (Key::F11, "\x1b[23~"),
+            (Key::F12, "\x1b[24~"),
         ] {
             assert_eq!(plain(key.clone()), Some(bytes.into()), "{key:?}");
         }
+    }
+
+    #[test]
+    fn modifiers_of_the_function_keys_are_a_parameter() {
+        let shifted = |key| encode(&press(key, true, false, false, false), true);
+        assert_eq!(shifted(Key::F1), Some("\x1b[1;2P".into()));
+        assert_eq!(shifted(Key::F5), Some("\x1b[15;2~".into()));
+        assert_eq!(shifted(Key::Insert), Some("\x1b[2;2~".into()));
     }
 
     #[test]

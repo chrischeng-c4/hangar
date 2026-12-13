@@ -32,24 +32,12 @@ pub(crate) type V = View<Action>;
 /// Where a control writes. The view only reads the state it is given.
 type State = WriteSignal<Hangar>;
 
-/// Material Symbols `hourglass_empty`, which Surface does not have.
-fn hourglass() -> &'static VectorIcon {
-    static ICON: OnceLock<VectorIcon> = OnceLock::new();
-    ICON.get_or_init(|| {
-        VectorIcon::from_svg_path(
-            "M6 2H18V8L14 12L18 16V22H6V16L10 12L6 8Z M8 4V7.5L12 11.5L16 7.5V4Z \
-             M12 12.5L8 16.5V20H16V16.5Z",
-        )
-        .expect("a fixed path")
-    })
-}
-
-/// A decorative icon of 20px. The ID only has to be unique.
+/// A decorative icon of 16px. The ID only has to be unique.
 fn icon(id: &str, artwork: &VectorIcon, color: Color) -> V {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME
         .get_or_init(Theme::dark)
-        .decorative_icon_with_color(id, artwork, IconSize::Dp20, color)
+        .decorative_icon_with_color(id, artwork, IconSize::Dp16, color)
 }
 
 fn symbol(id: &str, symbol: MaterialSymbol, color: Color) -> V {
@@ -59,7 +47,7 @@ fn symbol(id: &str, symbol: MaterialSymbol, color: Color) -> V {
 /// How a status looks: its icon and color.
 fn status_look(status: Status) -> (&'static VectorIcon, Color) {
     match status {
-        Status::Waiting => (hourglass(), WAITING),
+        Status::Waiting => (MaterialSymbol::HourglassEmpty.icon(), WAITING),
         Status::Running => (MaterialSymbol::PlayArrow.icon(), RUNNING),
         Status::Done => (MaterialSymbol::CheckCircle.icon(), DONE),
         Status::Idle => (MaterialSymbol::Terminal.icon(), OUTLINE),

@@ -43,7 +43,9 @@ fn commit(text: &str) -> ImeEvent {
 /// Nothing of a composition is left.
 fn assert_no_preedit(window: &Window, session: u64) {
     assert!(!window.composing());
-    let editor = window.runtime.editor(&format!("terminal-input-{session}"));
+    let editor = window
+        .runtime()
+        .editor(&format!("terminal-input-{session}"));
     assert!(editor.is_none_or(|editor| editor.composition().is_none()));
     assert!(!window.draws(PREEDIT), "the preedit is still drawn");
 }
@@ -57,7 +59,7 @@ fn a_preedit_is_shown_and_sends_nothing() {
     assert!(window.composing());
     assert!(window.draws(PREEDIT));
     assert_eq!(
-        window.runtime.editor("terminal-input-0").unwrap().value(),
+        window.runtime().editor("terminal-input-0").unwrap().value(),
         ""
     );
     window.settle(Duration::from_millis(200));
@@ -149,8 +151,14 @@ fn keys_do_not_reach_the_program_during_a_preedit() {
         assert_eq!(window.key(key.clone(), modifiers), Routed::Composing);
         // The runtime refuses the handler and the shortcuts by itself too.
         let press = KeyPress::new(key.clone(), modifiers);
-        assert!(!window.runtime.key(&press).unwrap(), "{key:?} was taken");
-        assert!(!window.runtime.shortcut(&press).unwrap(), "{key:?} ran");
+        assert!(
+            !window.runtime_mut().key(&press).unwrap(),
+            "{key:?} was taken"
+        );
+        assert!(
+            !window.runtime_mut().shortcut(&press).unwrap(),
+            "{key:?} ran"
+        );
     }
     // Text that is not from the input method is not taken either.
     window.type_text("q");
@@ -185,7 +193,7 @@ fn a_tab_switch_drops_the_preedit() {
     window.preedit(PREEDIT);
 
     window.press("session-1");
-    assert_eq!(window.runtime.focused(), Some("terminal-input-1"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-1"));
     assert_no_preedit(&window, 1);
     // The host sends a late commit to the field that composed. It is gone.
     assert!(!window.ime_for("terminal-input-0", commit("你")));
@@ -239,7 +247,7 @@ fn the_exit_of_the_shell_leaves_the_preedit_harmless() {
     std::fs::write(&gate, "").unwrap();
     window.wait("exit notice", |w| w.has("shell-exit"));
     // Nothing ends the composition: the input method still has it.
-    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
     assert!(window.composing() && window.draws(PREEDIT));
     // The notice takes some rows, so the blank end of the screen is left out.
     let screen = window.grid().text().trim_end().to_owned();

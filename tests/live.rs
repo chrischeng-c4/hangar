@@ -14,7 +14,7 @@ use surface_app::{Key, Modifiers, ScrollInput};
 #[test]
 fn the_terminal_has_the_keyboard_from_the_start() {
     let mut window = Window::sh("read line; echo \"got:$line\"");
-    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
     window.type_text("你好 hangar");
     window.enter();
     let grid = window.see("got:你好 hangar");
@@ -24,7 +24,7 @@ fn the_terminal_has_the_keyboard_from_the_start() {
     );
     // The input stays empty, so the next text is not sent twice.
     assert_eq!(
-        window.runtime.editor("terminal-input-0").unwrap().value(),
+        window.runtime().editor("terminal-input-0").unwrap().value(),
         ""
     );
 }
@@ -49,7 +49,7 @@ fn keys_reach_the_program() {
     window.type_text("z");
     window.see("^[[A");
     window.see("^Az");
-    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
 }
 
 #[test]
@@ -58,9 +58,8 @@ fn the_grid_follows_the_window() {
     let before = window.grid();
     window.enter();
     window.see(&format!("{} {}", before.rows(), before.columns()));
-    window.size = (700., 400.);
-    window.draw();
-    window.draw();
+    let smaller = (700., 400.);
+    window.draw_at(smaller.0, smaller.1);
     let after = window.grid();
     assert!(
         after.columns() < before.columns() && after.rows() < before.rows(),
@@ -71,7 +70,7 @@ fn the_grid_follows_the_window() {
         after.rows()
     );
     window.enter();
-    window.see(&format!("{} {}", after.rows(), after.columns()));
+    window.see_at(smaller, &format!("{} {}", after.rows(), after.columns()));
 }
 
 #[test]
@@ -83,7 +82,7 @@ fn a_drag_selects_text_that_command_c_copies() {
     window.pointer(up, 4., 0.);
     window.command("c");
     assert_eq!(window.clipboard.get_text(), Ok(Some("hello".into())));
-    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
 
     // A tap clears the selection, and nothing replaces the clipboard.
     window.clipboard.set_text("kept").unwrap();
@@ -151,7 +150,10 @@ fn the_wheel_scrolls_back_and_typing_returns() {
         delta: (0., delta),
         modifiers: Modifiers::default(),
     };
-    window.runtime.dispatch_scroll_input(wheel(-4000.)).unwrap();
+    window
+        .runtime_mut()
+        .dispatch_scroll_input(wheel(-4000.))
+        .unwrap();
     let grid = window.see("line-0");
     assert!(
         grid.cursor_state().is_none(),
@@ -164,13 +166,13 @@ fn the_wheel_scrolls_back_and_typing_returns() {
 #[test]
 fn leaving_and_returning_keeps_the_program_and_its_keyboard() {
     let mut window = Window::sh("read line; echo \"got:$line\"; read x");
-    window.runtime.activate("new-session").unwrap();
+    window.runtime_mut().activate("new-session").unwrap();
     window.draw();
-    assert!(window.runtime.dom().by_id("terminal-grid-0").is_none());
-    window.runtime.activate("session-0").unwrap();
+    assert!(window.runtime().dom().by_id("terminal-grid-0").is_none());
+    window.runtime_mut().activate("session-0").unwrap();
     window.draw();
     window.draw();
-    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
     window.type_text("back");
     window.enter();
     window.see("got:back");
@@ -179,7 +181,7 @@ fn leaving_and_returning_keeps_the_program_and_its_keyboard() {
 #[test]
 fn a_shell_that_cannot_start_is_reported_in_its_tab() {
     let window = Window::open(Err("no rush on PATH".to_owned()));
-    let dom = window.runtime.dom();
+    let dom = window.runtime().dom();
     assert!(dom.by_id("terminal-grid-0").is_none());
     assert!(window.texts().contains("The shell did not start\n"));
     assert!(window.texts().contains("no rush on PATH\n"));
@@ -187,7 +189,7 @@ fn a_shell_that_cannot_start_is_reported_in_its_tab() {
 
     let missing = SpawnOptions::new("/no/such/shell", "/");
     let window = Window::open(Ok(missing));
-    let dom = window.runtime.dom();
+    let dom = window.runtime().dom();
     assert!(dom.by_id("terminal").is_some());
     assert!(window.texts().contains("/no/such/shell"));
 }
@@ -202,7 +204,7 @@ fn new_tabs_run_their_own_shells_and_the_close_button_ends_one() {
     let first = pid_on(&window.grid_of(0));
 
     window.chord("t");
-    assert_eq!(window.runtime.focused(), Some("terminal-input-1"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-1"));
     window.wait("second pid", |w| w.grid_of(1).text().contains("pid:"));
     let second = pid_on(&window.grid_of(1));
     window.type_text("two");
@@ -211,7 +213,7 @@ fn new_tabs_run_their_own_shells_and_the_close_button_ends_one() {
 
     // Each tab keeps its own screen.
     window.press("session-0");
-    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
     assert!(!window.grid_of(0).text().contains("got:two"));
     window.press("session-1");
     assert!(window.grid_of(1).text().contains("got:two"));
@@ -240,7 +242,7 @@ fn closing_the_last_tab_opens_a_new_shell_and_does_not_wait() {
     );
     assert!(window.has("terminal-grid-1"));
     assert!(window.has("session-0") && !window.has("session-1"));
-    assert_eq!(window.runtime.focused(), Some("terminal-input-1"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-1"));
 }
 
 #[test]
@@ -248,11 +250,11 @@ fn a_click_on_the_close_button_closes_the_tab() {
     let mut window = Window::tabs(&["read line"]);
     window.chord("t");
     window.press("session-0");
-    let id = window.runtime.dom().by_id("close-0").unwrap();
-    let bounds = window.runtime.computed().expect("a layout").nodes[id.index()].bounds;
+    let id = window.runtime().dom().by_id("close-0").unwrap();
+    let bounds = window.runtime().computed().expect("a layout").nodes[id.index()].bounds;
     let (x, y) = (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.);
-    window.runtime.dispatch(down(x, y)).unwrap();
-    window.runtime.dispatch(up(x, y)).unwrap();
+    window.runtime_mut().dispatch(down(x, y)).unwrap();
+    window.runtime_mut().dispatch(up(x, y)).unwrap();
     window.draw();
     assert!(!window.has("session-1"));
     assert!(window.has("terminal-grid-1"), "the other tab is shown");
@@ -360,8 +362,8 @@ fn an_exit_is_reported_and_start_again_runs_a_new_shell() {
 
     window.press("start-again");
     assert!(!window.has("shell-exit"));
-    assert!(window.texts().contains("1 running"));
-    assert_eq!(window.runtime.focused(), Some("terminal-input-1"));
+    assert!(window.texts().contains("0 done"), "a new shell is idle");
+    assert_eq!(window.runtime().focused(), Some("terminal-input-1"));
     window.enter();
     window.wait("new shell", |w| w.grid_of(1).text().contains("again"));
 }
@@ -409,12 +411,11 @@ fn a_tab_takes_the_size_of_the_window_when_it_is_shown_again() {
     let before = window.grid_of(0).columns();
     window.chord("t");
     assert_eq!(window.grid_of(1).columns(), before);
-    window.size = (800., 600.);
-    window.draw();
-    window.draw();
+    window.draw_at(800., 600.);
     let narrow = window.grid_of(1).columns();
     assert!(narrow < before);
-    window.press("session-0");
+    window.runtime_mut().activate("session-0").unwrap();
+    window.draw_at(800., 600.);
     assert_eq!(window.grid_of(0).columns(), narrow);
 }
 
@@ -444,7 +445,7 @@ fn typing_after_a_notice_is_closed_reaches_the_program() {
         })
     });
     window.press("shell-fallback-dismiss");
-    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
     window.type_text("hangar");
     window.enter();
     window.see("got:hangar");
@@ -554,7 +555,7 @@ fn the_window_keys_do_not_reach_the_program_and_keep_the_terminal_focused() {
         );
         window.draw();
         window.draw();
-        assert_eq!(window.runtime.focused(), Some(focused), "{key:?}");
+        assert_eq!(window.runtime().focused(), Some(focused), "{key:?}");
     }
 
     // From the filter: a switch gives the keyboard to the terminal.
@@ -565,14 +566,14 @@ fn the_window_keys_do_not_reach_the_program_and_keep_the_terminal_focused() {
     );
     window.draw();
     assert_eq!(
-        window.runtime.focused(),
+        window.runtime().focused(),
         Some("workspace-filter"),
         "there is no fifth workspace"
     );
     assert_eq!(window.key(Key::ArrowLeft, command), Routed::Shortcut);
     window.draw();
     window.draw();
-    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
 
     // None of those keys reached a program: the first byte is the z.
     for (session, id) in [(0, "session-0"), (1, "session-1")] {
@@ -583,4 +584,189 @@ fn the_window_keys_do_not_reach_the_program_and_keep_the_terminal_focused() {
         let dump = screen.split("ready").nth(1).unwrap().split("end").next();
         assert_eq!(dump.unwrap().trim(), "7a", "tab {session}");
     }
+}
+
+#[test]
+fn typing_reaches_the_shell_after_the_window_was_away() {
+    let mut window = Window::sh("read line; echo \"got:$line\"; read x");
+    window.runtime_mut().window_deactivated().unwrap();
+    window.draw();
+    assert_eq!(window.runtime().focused(), None);
+    window.runtime_mut().window_activated().unwrap();
+    window.draw();
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    window.caret();
+    window.type_text("back");
+    window.enter();
+    window.see("got:back");
+}
+
+#[test]
+fn struck_text_reaches_the_grid_with_its_flag() {
+    let mut window = Window::sh("printf '\\033[9mgone\\033[0m kept'; read x");
+    let grid = window.see("kept");
+    let struck = |column| {
+        let cell: &surface::Cell = &grid.row(0)[column];
+        cell.flags.contains(surface::CellFlags::STRIKETHROUGH)
+    };
+    assert!(struck(0) && struck(3));
+    assert!(!struck(5));
+}
+
+/// The shell command that sends one report of OSC 7501.
+fn report(body: &str) -> String {
+    format!("printf '\\033]7501;{body}\\033\\\\'")
+}
+
+#[test]
+fn a_report_marks_and_names_the_tab() {
+    let working = report("state=working:app=claude-code");
+    let blocked = report("state=blocked:app=claude-code:kind=permission");
+    let clear = report("state=clear");
+    let mut window = Window::sh(&format!(
+        "{working}; read a; {blocked}; read b; {clear}; read c"
+    ));
+    window.wait("running", |w| w.texts().contains("1 running"));
+    assert!(window.texts().lines().any(|line| line == "claude"));
+    window.enter();
+    window.wait("waiting", |w| w.texts().contains("1 waiting"));
+    window.enter();
+    window.wait("shell", |w| w.texts().lines().any(|line| line == "shell"));
+    assert!(window.texts().contains("0 waiting"));
+    assert!(window.texts().contains("0 running"));
+}
+
+#[test]
+fn command_j_finds_a_tab_that_reported_while_it_was_hidden() {
+    let scratch = Scratch::new("waiting");
+    let gate = scratch.0.join("go");
+    let ask = report("state=error:app=claude-code");
+    let mut first = sh(&format!(
+        "while [ ! -e \"$GATE\" ]; do sleep 0.02; done; {ask}; read x"
+    ));
+    first.env.push(("GATE".into(), gate.clone().into()));
+    let second = sh("read line");
+    let next = Cell::new(0);
+    let mut window = Window::launching(move || {
+        next.set(next.get() + 1);
+        Ok(Launch {
+            options: if next.get() == 1 { &first } else { &second }.clone(),
+            fallback: false,
+        })
+    });
+    window.chord("t");
+    std::fs::write(&gate, "").unwrap();
+    window.wait("waiting", |w| w.texts().contains("1 waiting"));
+    window.chord("j");
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+}
+
+#[test]
+fn a_report_that_is_repeated_in_a_hidden_tab_wakes_once() {
+    let scratch = Scratch::new("repeated");
+    let gate = scratch.0.join("go");
+    let working = report("state=working");
+    let mut first = sh(&format!(
+        "while [ ! -e \"$GATE\" ]; do sleep 0.02; done; while :; do {working}; done"
+    ));
+    first.env.push(("GATE".into(), gate.clone().into()));
+    let second = sh("read line");
+    let next = Cell::new(0);
+    let mut window = Window::launching(move || {
+        next.set(next.get() + 1);
+        Ok(Launch {
+            options: if next.get() == 1 { &first } else { &second }.clone(),
+            fallback: false,
+        })
+    });
+    window.chord("t");
+    std::fs::write(&gate, "").unwrap();
+    window.wait("running", |w| w.texts().contains("1 running"));
+    window.settle(Duration::from_millis(200));
+    window.assert_quiet(
+        Duration::from_millis(500),
+        "the same report woke the window",
+    );
+}
+
+#[test]
+fn done_stays_until_a_key_goes_to_the_terminal() {
+    let done = report("state=done:app=claude-code");
+    let mut window = Window::tabs(&[&format!("stty -echo; {done}; read a; read b"), "read line"]);
+    window.wait("done", |w| w.texts().contains("1 done"));
+    window.chord("t");
+    window.press("session-0");
+    window.settle(Duration::from_millis(200));
+    assert!(window.texts().contains("1 done"), "selecting is not seeing");
+    window.type_text("a");
+    window.wait("seen", |w| w.texts().contains("0 done"));
+    assert!(window.texts().lines().any(|line| line == "claude"));
+}
+
+#[test]
+fn a_program_that_is_gone_leaves_no_running_tab() {
+    let working = report("state=working:app=claude-code");
+    // With job control the inner shell is a job of its own, as claude is in
+    // an interactive shell.
+    let mut window = Window::sh(&format!(
+        "set -m; /bin/sh -c \"{}; read x\"; echo back; read y",
+        working.replace('\\', "\\\\")
+    ));
+    window.wait("running", |w| w.texts().contains("1 running"));
+    window.enter();
+    window.wait("shell", |w| w.texts().contains("0 running"));
+    assert!(window.texts().lines().any(|line| line == "shell"));
+}
+
+#[test]
+fn enter_and_a_paste_see_a_result_too() {
+    let failed = report("state=error:app=claude-code");
+    let done = report("state=done:app=claude-code");
+    let mut window = Window::sh(&format!(
+        "stty -echo; {failed}; read a; {done}; read b; read c"
+    ));
+    window.wait("failed", |w| w.texts().contains("1 waiting"));
+    window.enter();
+    window.wait("done", |w| w.texts().contains("1 done"));
+    assert!(window.texts().contains("0 waiting"));
+    window.clipboard.set_text("pasted").unwrap();
+    window.command("v");
+    window.wait("seen", |w| w.texts().contains("0 done"));
+}
+
+#[test]
+fn another_program_than_claude_is_named_shell() {
+    let working = report("state=working:app=brew");
+    let mut window = Window::sh(&format!("{working}; read x"));
+    window.wait("running", |w| w.texts().contains("1 running"));
+    assert!(window.texts().lines().any(|line| line == "shell"));
+    assert!(!window.texts().lines().any(|line| line == "claude"));
+}
+
+#[test]
+fn a_hidden_tab_that_changes_all_the_time_wakes_at_a_limited_rate() {
+    let scratch = Scratch::new("flapping");
+    let gate = scratch.0.join("go");
+    let working = report("state=working");
+    let blocked = report("state=blocked");
+    let mut first = sh(&format!(
+        "while [ ! -e \"$GATE\" ]; do sleep 0.02; done; while :; do {working}; {blocked}; done"
+    ));
+    first.env.push(("GATE".into(), gate.clone().into()));
+    let second = sh("read line");
+    let next = Cell::new(0);
+    let mut window = Window::launching(move || {
+        next.set(next.get() + 1);
+        Ok(Launch {
+            options: if next.get() == 1 { &first } else { &second }.clone(),
+            fallback: false,
+        })
+    });
+    window.chord("t");
+    std::fs::write(&gate, "").unwrap();
+    // The program goes on changing its status for as long as this counts.
+    let span = Duration::from_secs(1);
+    let wakes = window.wakes_within(span);
+    // One each tenth of a second, and one more at each end.
+    assert!((1..=12).contains(&wakes), "{wakes} wakes in {span:?}");
 }

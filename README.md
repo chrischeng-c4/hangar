@@ -15,7 +15,7 @@
 - `src/view.rs`：畫主視窗（圖示是 Surface 的 Material Symbols）。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、關閉、哪一個在畫面上。
-- `src/wake.rs`：把終端機的喚醒限制在每秒約 60 次。
+- `src/wake.rs`：限制終端機喚醒視窗的頻率。
 - `src/cells.rs`：把畫面快照轉成 Surface 的 `CellGrid`（顏色、樣式、選取範圍）。
 - `src/input.rs`：把按鍵與貼上的文字編碼成送進 PTY 的位元組。
 - `src/look.rs`：所有顏色與字型。要改配色或字型，改這個檔案。
@@ -27,7 +27,8 @@
 
 `src/terminal/` 在 PTY 裡執行程式，把輸出解析成字元格快照。不依賴 UI 框架。
 
-- VT 解析使用 `alacritty_terminal`。
+- VT 解析使用 `alacritty_terminal`。它會丟掉不認得的 OSC，所以 OSC 7501 由 `src/terminal/status.rs`
+  讀同一份位元組（見下面的「Agent 狀態」）。
 - shell 依序取用：
   1. `HANGAR_SHELL`（路徑或 `PATH` 上的名稱）。指到不是可執行檔的東西就是錯誤，不會改用別的。
   2. `~/.local/bin/rush`（rush 的安裝位置）。
@@ -44,7 +45,7 @@
 
 啟動後有一個家目錄的 workspace 和一個 shell 分頁。`⌘T` 或分頁列的 `+` 開新分頁，
 分頁上的 `×` 或 `⌘W` 關閉分頁並結束它的程式；關掉最後一個分頁時會開一個新的 shell。
-背景分頁的程式繼續執行，但不重畫畫面。
+背景分頁的程式繼續執行，但輸出不重畫畫面；只有回報的狀態改變時才重畫。
 
 分頁標題是它的 shell 目前所在資料夾的名稱（家目錄是 `~`），資訊列顯示完整路徑。路徑是向系統問 shell 行程
 得到的（`proc_pidinfo`），shell 不需要任何設定。只在有輸出時讀取，最多每 0.1 秒一次，名稱改變才重畫。
@@ -57,12 +58,12 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 
 終端機畫面：
 
-- 16 色、256 色、truecolor、粗體、淡色、底線、反白、中日韓寬字元、游標。
-  斜體和刪除線目前不會畫出來（Surface 的 `CellGrid` 還不支援）。
+- 16 色、256 色、truecolor、粗體、淡色、底線、刪除線、反白、中日韓寬字元、游標。
+  斜體目前不會畫出來（Surface 的 `CellGrid` 還不支援）。
 - 16 個 ANSI 色是終端機自己的色盤（`src/look.rs`），和介面的 Material 色彩分開。一般的紅到青六色當文字時，
   與終端機背景的對比至少 4.5:1；當背景時，與預設文字的對比至少 3.2:1。
 - 終端機和路徑用 JetBrains Mono 13 px，其他文字用 Roboto Flex；中文由 Surface 內建的 fallback 字型顯示。
-  列高 17 px，是字型自己的行高：`CellGrid` 用字型畫框線和區塊字元，設計稿的 20 px 會讓它們斷開。
+  列高 17 px，是字型自己的行高。框線字元由 Surface 畫成圖形，在這個列高下相接。
 - 終端機不做連字。Surface 沒有 font feature 的設定，所以載入時把記憶體中那份 JetBrains Mono 的
   `calt` 改名；字型檔本身沒有改。
 - 標題用 Roboto Flex 500，其他文字用 400。Surface 的文字引擎（cosmic-text 0.12）不使用可變字型的
@@ -70,14 +71,39 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 - 視窗大小改變時，PTY 的欄列數跟著改變。
 - 用滑鼠滾輪看 scrollback；打字會回到最下方。
 - 按鍵：Enter、Backspace、Delete、Tab、Escape、方向鍵（含 application cursor mode）、Home、End、
-  Page Up、Page Down、Ctrl 組合鍵。F1–F12、Insert、Option 當 Meta 還沒有（Surface 尚未傳遞這些鍵）。
+  Page Up、Page Down、Insert、F1–F12、Ctrl 組合鍵。Option 留給鍵盤配置打字，不當 Meta。
 - 文字與輸入法的組字由游標位置的輸入框接收；程式把游標隱藏起來時，仍放在游標所在的位置。
 - 拖曳滑鼠選取，`⌘C` 複製、`⌘V` 貼上；程式開啟 bracketed paste 時會使用它。
 
 尚未實作：新增或關閉 workspace、git branch 偵測、拖曳到邊緣時自動捲動、
-alternate screen 裡的滾輪、游標閃爍、agent 狀態偵測、通知。
+alternate screen 裡的滾輪、游標閃爍、通知。
 
-快捷鍵：
+## Agent 狀態
+
+分頁的狀態來自程式自己的回報：[Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)
+（OSC 7501，revision 0.4）。Claude Code v2.1.295 以後，終端機回覆它的查詢時就會回報。
+
+| 回報 | 分頁狀態 |
+|---|---|
+| `blocked` | Waiting |
+| `error` | Waiting（還沒有自己的設計，先讓 `⌘J` 找得到） |
+| `done` | Done |
+| `working` | Running |
+| `idle`，或沒有回報 | Idle |
+
+- 一個終端機有多筆紀錄時，最急的那一筆決定分頁：`blocked`、`error`、`done`、`working`、`idle`。
+- 那一筆（或它的上層紀錄）的 `app` 是 `claude-code` 時，分頁標示 `claude`，其他情況標示 `shell`。
+  還沒有 Codex：找不到它實際送出的 `app` 名稱。
+- `done` 和 `error` 在使用者對該終端機按鍵、輸入或貼上後變成 Idle；只切到那個分頁不會。
+- `working`、`blocked`、`idle` 在 shell 提示符號（OSC 133 A）、程式結束時移除。zsh 預設不送 OSC 133，
+  所以送出回報的 job 消失、或 shell 回到前景時也會移除。
+- 回報是不可信的輸入：超過規格限制、base64 解不開或含控制字元的回報整筆丟棄；寫回 PTY 的只有查詢回覆。
+  `msg`、`title`、`progress` 目前只檢查，不顯示。
+
+限制：判斷「哪個 job 送的」用的是讀到回報當下的前景 process group。送完回報立刻結束的程式可能被算成
+shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
+
+## 快捷鍵
 
 | 按鍵 | 動作 |
 |---|---|

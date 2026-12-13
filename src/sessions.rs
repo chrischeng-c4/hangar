@@ -76,16 +76,12 @@ impl Sessions {
             Ok(tab) => tab,
             Err(error) => Tab::Failed(error.into()),
         };
-        let status = match tab {
-            Tab::Running { .. } => Status::Running,
-            Tab::Failed(_) => Status::Idle,
-        };
         let folder = match &tab {
             Tab::Running { live, .. } => self.shown_folder(&live.folder()),
             Tab::Failed(_) => "~".to_owned(),
         };
         self.tabs.borrow_mut().insert(id, tab);
-        let mut session = Session::new(&folder, None, Program::Shell, status);
+        let mut session = Session::new(&folder, None, Program::Shell, Status::Idle);
         session.live = Some(id);
         session
     }

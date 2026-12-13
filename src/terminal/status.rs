@@ -1,0 +1,695 @@
+//! The Program Status Protocol, OSC 7501, revision 0.4: a program tells the
+//! terminal what it is doing. See
+//! <https://www.superlogical.com/rex/docs/build/program-status>.
+//!
+//! [`Reader`] reads the same bytes as the terminal parser, which drops an
+//! OSC it does not know, and [`Records`] holds what the reports of one
+//! terminal say. A report comes from any program, so it is not trusted:
+//! [`REPLY`] is the only thing that is ever written back.
+
+use base64::alphabet::STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::Engine;
+
+/// The answer to the feature detection query. It names no states and no
+/// kinds, which means those of revision 0.4.
+pub(super) const REPLY: &[u8] = b"\x1b]7501;?\x1b\\";
+
+/// The bytes of one sequence, from OSC through its terminator.
+const SEQUENCE_LIMIT: usize = 4096;
+const RECORD_LIMIT: usize = 256;
+const KEY_LIMIT: usize = 16;
+const APP_LIMIT: usize = 32;
+const ID_LIMIT: usize = 128;
+const SEGMENT_LIMIT: usize = 32;
+const DEPTH_LIMIT: usize = 8;
+/// Encoded and decoded bytes.
+const MESSAGE_LIMIT: (usize, usize) = (2732, 2048);
+const TITLE_LIMIT: (usize, usize) = (256, 192);
+
+/// What a program says it does. A later state is more urgent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum State {
+    Idle,
+    Working,
+    Done,
+    Error,
+    /// It cannot go on until the user does something.
+    Blocked,
+}
+
+impl State {
+    /// Whether the state stays when its program has ended.
+    fn is_a_result(self) -> bool {
+        matches!(self, State::Done | State::Error)
+    }
+}
+
+/// The most urgent record of a terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramStatus {
+    pub state: State,
+    /// The program's name for itself, its own or that of a parent record.
+    pub app: Option<String>,
+}
+
+/// A sequence that matters to the records.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Signal {
+    /// The feature detection query.
+    Query,
+    Report(Report),
+    /// A shell prompt begins (OSC 133 A).
+    Prompt,
+    /// A full reset (RIS).
+    Reset,
+}
+
+/// A report that is within the limits.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Report {
+    /// Empty for the root record.
+    id: String,
+    /// `None` clears the record and all beneath it.
+    state: Option<State>,
+    app: Option<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Scan {
+    #[default]
+    Ground,
+    Escape,
+    /// An escape sequence with intermediate bytes, which is not RIS.
+    Intermediate,
+    Osc,
+    /// ESC in an OSC: the first byte of ST, or of another sequence.
+    OscEscape,
+    /// DCS, SOS, PM or APC: their text is no sequence of its own.
+    Text,
+    TextEscape,
+}
+
+/// Finds the sequences in the output of a program. It keeps its place when
+/// a sequence is split over reads, and holds no more than the sequence limit.
+#[derive(Default)]
+pub(super) struct Reader {
+    scan: Scan,
+    osc: Vec<u8>,
+    too_long: bool,
+}
+
+impl Reader {
+    /// Reads up to the end of the next sequence that matters, or all of
+    /// `bytes`. Returns how many it read, and that sequence.
+    pub fn read(&mut self, bytes: &[u8]) -> (usize, Option<Signal>) {
+        for (index, &byte) in bytes.iter().enumerate() {
+            if let Some(signal) = self.step(byte) {
+                return (index + 1, Some(signal));
+            }
+        }
+        (bytes.len(), None)
+    }
+
+    fn step(&mut self, byte: u8) -> Option<Signal> {
+        const BEL: u8 = 0x07;
+        const CAN: u8 = 0x18;
+        const SUB: u8 = 0x1a;
+        const ESC: u8 = 0x1b;
+        self.scan = match (self.scan, byte) {
+            (Scan::Ground, ESC) => Scan::Escape,
+            (Scan::Ground, _) => Scan::Ground,
+            (Scan::OscEscape, b'\\') => {
+                self.scan = Scan::Ground;
+                return self.finish(2);
+            }
+            (Scan::TextEscape, b'\\') => Scan::Ground,
+            // Not ST: the string is broken off, and the ESC starts anew.
+            (Scan::OscEscape | Scan::TextEscape, _) => {
+                self.scan = Scan::Escape;
+                return self.step(byte);
+            }
+            (Scan::Osc, BEL) => {
+                self.scan = Scan::Ground;
+                return self.finish(1);
+            }
+            (Scan::Osc, ESC) => Scan::OscEscape,
+            (Scan::Text, ESC) => Scan::TextEscape,
+            (_, CAN | SUB) => Scan::Ground,
+            (Scan::Osc, _) => {
+                if self.osc.len() < SEQUENCE_LIMIT {
+                    self.osc.push(byte);
+                } else {
+                    self.too_long = true;
+                }
+                Scan::Osc
+            }
+            (Scan::Text, _) => Scan::Text,
+            (_, ESC) => Scan::Escape,
+            // A control character acts and the sequence goes on.
+            (scan, 0x00..=0x1f | 0x7f) => scan,
+            (Scan::Escape, b']') => {
+                self.osc.clear();
+                self.too_long = false;
+                Scan::Osc
+            }
+            (Scan::Escape, b'P' | b'X' | b'^' | b'_') => Scan::Text,
+            (Scan::Escape, b'c') => {
+                self.scan = Scan::Ground;
+                return Some(Signal::Reset);
+            }
+            (Scan::Escape | Scan::Intermediate, 0x20..=0x2f) => Scan::Intermediate,
+            (Scan::Escape | Scan::Intermediate, _) => Scan::Ground,
+        };
+        None
+    }
+
+    /// The OSC ended with a terminator of `terminator` bytes.
+    fn finish(&mut self, terminator: usize) -> Option<Signal> {
+        // The two bytes of OSC count too.
+        if self.too_long || 2 + self.osc.len() + terminator > SEQUENCE_LIMIT {
+            return None;
+        }
+        if let Some(body) = self.osc.strip_prefix(b"7501;") {
+            return if body.trim_ascii() == b"?" {
+                Some(Signal::Query)
+            } else {
+                parse(body).map(Signal::Report)
+            };
+        }
+        let prompt = self.osc == b"133;A" || self.osc.starts_with(b"133;A;");
+        prompt.then_some(Signal::Prompt)
+    }
+}
+
+/// The report in `body`, or `None` when it is to be ignored: it breaks a
+/// limit, its text is not readable, or it names no state or a bad id.
+///
+/// A limit holds for each pair, as the limits of the spec say: one that
+/// breaks it drops the report, also when a later pair has the same key.
+/// All else is judged on the last value of a key, which is the one it has.
+fn parse(body: &[u8]) -> Option<Report> {
+    let (mut id, mut state, mut app) = (None, None, None);
+    let (mut message_readable, mut title_readable) = (true, true);
+    for pair in body.split(|&byte| byte == b':') {
+        let Some(at) = pair.iter().position(|&byte| byte == b'=') else {
+            continue;
+        };
+        let key = pair[..at].trim_ascii();
+        let value = pair[at + 1..].trim_ascii();
+        if key.len() > KEY_LIMIT {
+            return None;
+        }
+        if key.is_empty() || !key.iter().all(u8::is_ascii_lowercase) {
+            continue;
+        }
+        let valid = value
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || b"_.,+/=-".contains(&byte));
+        // An id outside the value set is still the id: it must not fall
+        // back to the root record.
+        if key == b"id" {
+            if is_long_id(value) {
+                return None;
+            }
+            id = Some(value);
+            continue;
+        }
+        if !valid {
+            continue;
+        }
+        match key {
+            b"state" => state = Some(value),
+            b"app" => {
+                if value.len() > APP_LIMIT {
+                    return None;
+                }
+                app = name(value);
+            }
+            b"msg" => message_readable = readable(value, MESSAGE_LIMIT)?,
+            b"title" => title_readable = readable(value, TITLE_LIMIT)?,
+            _ => {}
+        }
+    }
+    if !message_readable || !title_readable {
+        return None;
+    }
+    let id = match id {
+        Some(value) => record_id(value)?,
+        None => String::new(),
+    };
+    let state = match state? {
+        b"idle" => Some(State::Idle),
+        b"working" => Some(State::Working),
+        b"done" => Some(State::Done),
+        b"blocked" => Some(State::Blocked),
+        b"error" => Some(State::Error),
+        b"clear" => None,
+        _ => return None,
+    };
+    Some(Report { id, state, app })
+}
+
+/// `value` as a name of `[A-Za-z0-9_.+-]`, or `None` when it is not one.
+fn name(value: &[u8]) -> Option<String> {
+    let valid = !value.is_empty()
+        && value
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || b"_.+-".contains(&byte));
+    valid.then(|| String::from_utf8_lossy(value).into_owned())
+}
+
+fn segments(id: &[u8]) -> impl Iterator<Item = &[u8]> {
+    id.split(|&byte| byte == b'/')
+}
+
+fn is_long_id(value: &[u8]) -> bool {
+    value.len() > ID_LIMIT
+        || segments(value).count() > DEPTH_LIMIT
+        || segments(value).any(|part| part.len() > SEGMENT_LIMIT)
+}
+
+/// `value` as an id, or `None` when it does not match the grammar.
+fn record_id(value: &[u8]) -> Option<String> {
+    let valid = segments(value).all(|part| name(part).is_some());
+    valid.then(|| String::from_utf8_lossy(value).into_owned())
+}
+
+/// Whether `value` is base64 of UTF-8 text without control characters.
+/// `None` when it is over a limit, encoded or decoded.
+fn readable(value: &[u8], (encoded, decoded): (usize, usize)) -> Option<bool> {
+    const BASE64: GeneralPurpose = GeneralPurpose::new(
+        &STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    if value.len() > encoded {
+        return None;
+    }
+    let Ok(text) = BASE64.decode(value) else {
+        return Some(false);
+    };
+    (text.len() <= decoded)
+        .then(|| std::str::from_utf8(&text).is_ok_and(|text| !text.chars().any(char::is_control)))
+}
+
+struct Record {
+    id: String,
+    state: State,
+    app: Option<String>,
+    /// The job that sent the report. `None` for the shell itself.
+    sender: Option<i32>,
+    updated: u64,
+}
+
+/// The records of one terminal.
+#[derive(Default)]
+pub(super) struct Records {
+    list: Vec<Record>,
+    reports: u64,
+}
+
+impl Records {
+    /// Stores a report that the job `sender` sent.
+    pub fn apply(&mut self, report: Report, sender: Option<i32>) {
+        let Report { id, state, app } = report;
+        let Some(state) = state else {
+            self.list.retain(|record| {
+                let beneath = record
+                    .id
+                    .strip_prefix(&id)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+                !id.is_empty() && !beneath
+            });
+            return;
+        };
+        self.reports += 1;
+        let record = Record {
+            id,
+            state,
+            app,
+            sender,
+            updated: self.reports,
+        };
+        if let Some(old) = self.list.iter_mut().find(|old| old.id == record.id) {
+            *old = record;
+            return;
+        }
+        if self.list.len() == RECORD_LIMIT {
+            let oldest = (0..self.list.len()).min_by_key(|&index| self.list[index].updated);
+            if let Some(oldest) = oldest {
+                self.list.swap_remove(oldest);
+            }
+        }
+        self.list.push(record);
+    }
+
+    /// A shell prompt began, or the program of the terminal ended.
+    pub fn end_of_work(&mut self) {
+        self.list.retain(|record| record.state.is_a_result());
+    }
+
+    pub fn reset(&mut self) {
+        self.list.clear();
+    }
+
+    /// The user has seen the results.
+    pub fn seen(&mut self) {
+        for record in &mut self.list {
+            if record.state.is_a_result() {
+                record.state = State::Idle;
+            }
+        }
+    }
+
+    /// Whether a record would go away with its job.
+    pub fn has_jobs(&self) -> bool {
+        self.list
+            .iter()
+            .any(|record| record.sender.is_some() && !record.state.is_a_result())
+    }
+
+    /// Drops the unfinished records of the jobs that are `gone`.
+    pub fn drop_jobs(&mut self, gone: impl Fn(i32) -> bool) {
+        self.list
+            .retain(|record| record.state.is_a_result() || !record.sender.is_some_and(&gone));
+    }
+
+    pub fn shown(&self) -> Option<ProgramStatus> {
+        let record = self
+            .list
+            .iter()
+            .max_by_key(|record| (record.state, record.updated))?;
+        Some(ProgramStatus {
+            state: record.state,
+            app: self.app_of(&record.id),
+        })
+    }
+
+    /// The `app` of the record `id`, or of its nearest ancestor with one.
+    fn app_of(&self, mut id: &str) -> Option<String> {
+        loop {
+            let record = self.list.iter().find(|record| record.id == id);
+            if let Some(app) = record.and_then(|record| record.app.clone()) {
+                return Some(app);
+            }
+            if id.is_empty() {
+                return None;
+            }
+            id = id.rfind('/').map_or("", |at| &id[..at]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signals(bytes: &[u8]) -> Vec<Signal> {
+        read_in(&mut Reader::default(), bytes)
+    }
+
+    fn read_in(reader: &mut Reader, mut bytes: &[u8]) -> Vec<Signal> {
+        let mut signals = Vec::new();
+        while !bytes.is_empty() {
+            let (count, signal) = reader.read(bytes);
+            signals.extend(signal);
+            bytes = &bytes[count..];
+        }
+        signals
+    }
+
+    fn report(id: &str, state: Option<State>, app: Option<&str>) -> Report {
+        Report {
+            id: id.to_owned(),
+            state,
+            app: app.map(str::to_owned),
+        }
+    }
+
+    fn parsed(body: &str) -> Option<Report> {
+        parse(body.as_bytes())
+    }
+
+    fn records(bodies: &[&str]) -> Records {
+        let mut records = Records::default();
+        for body in bodies {
+            records.apply(parsed(body).expect(body), None);
+        }
+        records
+    }
+
+    fn shown(records: &Records) -> Option<(State, Option<String>)> {
+        records.shown().map(|status| (status.state, status.app))
+    }
+
+    #[test]
+    fn a_sequence_ends_with_bel_or_st_and_may_be_split_anywhere() {
+        let working = || Signal::Report(report("", Some(State::Working), Some("cargo")));
+        for bytes in [
+            &b"a\x1b]7501;state=working:app=cargo\x07b"[..],
+            &b"a\x1b]7501;state=working:app=cargo\x1b\\b"[..],
+        ] {
+            assert_eq!(signals(bytes), [working()]);
+            for at in 0..bytes.len() {
+                let mut reader = Reader::default();
+                let mut found = read_in(&mut reader, &bytes[..at]);
+                found.extend(read_in(&mut reader, &bytes[at..]));
+                assert_eq!(found, [working()], "split at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_query_the_prompt_and_a_full_reset_are_found() {
+        let bytes = b"\x1b]7501;?\x1b\\\x1b[c\x1b]133;A\x07\x1b]133;A;cl=m\x1b\\\x1bc";
+        assert_eq!(
+            signals(bytes),
+            [Signal::Query, Signal::Prompt, Signal::Prompt, Signal::Reset]
+        );
+    }
+
+    #[test]
+    fn what_only_looks_like_a_sequence_is_not_one() {
+        for bytes in [
+            // A soft reset, a character set, and another OSC 133 mark.
+            &b"\x1b[!p"[..],
+            b"\x1b(c",
+            b"\x1b]133;B\x07",
+            b"\x1b]133;Ax\x07",
+            b"\x1b]0;7501;state=done\x07",
+            // Text of a device control string.
+            b"\x1bPq]7501;state=done\x07\x1b\\",
+            // Cancelled, and broken off by another sequence.
+            b"\x1b]7501;state=done\x18\x07",
+            b"\x1b]7501;state=done\x1b[0m\x07",
+            // Not ended yet.
+            b"\x1b]7501;state=done",
+        ] {
+            assert_eq!(signals(bytes), [], "{bytes:?}");
+        }
+        // The sequence that breaks another off is read.
+        assert_eq!(signals(b"\x1b]7501;state=done\x1bc"), [Signal::Reset]);
+        // Also after an ESC or an intermediate byte that led nowhere.
+        assert_eq!(signals(b"\x1b\x1bc"), [Signal::Reset]);
+        assert_eq!(signals(b"\x1b(\x1bc"), [Signal::Reset]);
+    }
+
+    #[test]
+    fn a_sequence_over_the_limit_is_dropped_whole() {
+        let sized = |length: usize| {
+            let mut bytes = b"\x1b]7501;state=done:x=".to_vec();
+            bytes.resize(length - 1, b'a');
+            bytes.push(0x07);
+            bytes
+        };
+        assert_eq!(signals(&sized(SEQUENCE_LIMIT)).len(), 1);
+        assert_eq!(signals(&sized(SEQUENCE_LIMIT + 1)), []);
+        let mut reader = Reader::default();
+        assert_eq!(read_in(&mut reader, &sized(1 << 20)), []);
+        assert!(reader.osc.len() <= SEQUENCE_LIMIT);
+        assert_eq!(read_in(&mut reader, &sized(100)).len(), 1);
+    }
+
+    #[test]
+    fn bad_pairs_and_unknown_keys_are_skipped() {
+        let done = |app| Some(report("", Some(State::Done), app));
+        assert_eq!(parsed("junk:=x:state=done:new=1:app=a b"), done(None));
+        assert_eq!(parsed(" state = done : app = brew "), done(Some("brew")));
+        assert_eq!(parsed("state=working:state=done"), done(None));
+        assert_eq!(parsed("state=done:app=a/b"), done(None));
+        for body in [
+            "app=brew",
+            "state=sleeping",
+            "state=done:state=sleeping",
+            "state=",
+        ] {
+            assert_eq!(parsed(body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_bad_id_does_not_reach_the_root_record() {
+        for id in ["", "a//b", "/a", "a b", "a,b", "1/2/3/4/5/6/7/8/9"] {
+            assert_eq!(parsed(&format!("state=done:id={id}")), None, "{id:?}");
+        }
+        let long = "a".repeat(SEGMENT_LIMIT + 1);
+        assert_eq!(parsed(&format!("state=done:id={long}")), None);
+        let part = "a".repeat(SEGMENT_LIMIT);
+        let longest = [part.as_str(); 4].join("/");
+        assert_eq!(parsed(&format!("state=done:id={longest}")), None);
+        assert!(parsed("state=done:id=1/2/3/4/5/6/7/8").is_some());
+    }
+
+    #[test]
+    fn the_last_value_of_a_repeated_key_is_the_one_that_is_judged() {
+        let encode = |text: &[u8]| base64::engine::general_purpose::STANDARD.encode(text);
+        // What is not a limit is judged on the value that wins.
+        for id in ["a//b", "a b", "a,b", ""] {
+            let body = format!("state=done:id={id}:id=ok");
+            assert_eq!(parsed(&body), parsed("state=done:id=ok"), "{body}");
+            let body = format!("state=done:id=ok:id={id}");
+            assert_eq!(parsed(&body), None, "{body}");
+        }
+        let readable = encode(b"ready");
+        for key in ["msg", "title"] {
+            for bad in ["a".to_owned(), encode(b"a\nb"), encode(b"\xff")] {
+                let body = format!("state=done:{key}={bad}:{key}={readable}");
+                assert!(parsed(&body).is_some(), "{body}");
+                let body = format!("state=done:{key}={readable}:{key}={bad}");
+                assert!(parsed(&body).is_none(), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_over_a_limit_drops_the_report_also_when_the_key_is_repeated() {
+        let encode = |text: &[u8]| base64::engine::general_purpose::STANDARD.encode(text);
+        let segment = "a".repeat(SEGMENT_LIMIT + 1);
+        for (key, over) in [
+            ("id", segment),
+            ("id", "1/2/3/4/5/6/7/8/9".to_owned()),
+            ("app", "a".repeat(APP_LIMIT + 1)),
+            ("msg", encode(&[b'a'; 2049])),
+            ("msg", "a".repeat(MESSAGE_LIMIT.0 + 1)),
+            ("title", encode(&[b'a'; 193])),
+        ] {
+            let body = format!("state=done:{key}={over}:{key}=ok0=");
+            assert_eq!(parsed(&body), None, "{key} of {}", over.len());
+        }
+    }
+
+    #[test]
+    fn white_space_is_trimmed_and_other_control_bytes_spoil_their_pair() {
+        // Tab, line feed, form feed and carriage return are white space.
+        for space in [" ", "\t", "\n", "\x0c", "\r"] {
+            let body = format!("{space}state{space}={space}done{space}:app=brew{space}");
+            assert_eq!(parsed(&body), parsed("state=done:app=brew"), "{space:?}");
+        }
+        // Another control byte is not in the value set: the pair is skipped
+        // and the rest of the report is applied.
+        for byte in ["\0", "\x01", "\x7f", "a\nb"] {
+            let body = format!("state=done:app=brew{byte}x:msg=aG{byte}k");
+            assert_eq!(parsed(&body), parsed("state=done"), "{byte:?}");
+        }
+    }
+
+    #[test]
+    fn a_report_over_a_limit_or_with_unreadable_text_is_dropped() {
+        let encode = |text: &[u8]| base64::engine::general_purpose::STANDARD.encode(text);
+        let with = |key: &str, value: &str| parsed(&format!("state=done:{key}={value}"));
+        assert!(with("msg", &encode("完成 ✓".as_bytes())).is_some());
+        // Padding is optional.
+        assert!(with("msg", "aGk").is_some());
+        assert!(with("msg", &encode(&[b'a'; 2048])).is_some());
+        assert!(with("msg", &encode(&[b'a'; 2049])).is_none());
+        assert!(with("title", &encode(&[b'a'; 192])).is_some());
+        assert!(with("title", &encode(&[b'a'; 193])).is_none());
+        for text in [
+            &b"a\nb"[..],
+            b"a\tb",
+            b"\x1b[2J",
+            "\u{9b}".as_bytes(),
+            b"\x7f",
+            b"\xff",
+        ] {
+            assert!(with("msg", &encode(text)).is_none(), "{text:?}");
+            assert!(with("title", &encode(text)).is_none(), "{text:?}");
+        }
+        assert!(with("msg", "a").is_none(), "not base64");
+        assert!(with("app", &"a".repeat(APP_LIMIT + 1)).is_none());
+        assert!(with(&"k".repeat(KEY_LIMIT + 1), "1").is_none());
+    }
+
+    #[test]
+    fn each_report_replaces_its_record_and_the_most_urgent_one_shows() {
+        let mut all = records(&["state=working:app=deploy"]);
+        all.apply(parsed("state=done:id=us").unwrap(), None);
+        // A child takes the app of its parent.
+        assert_eq!(shown(&all), Some((State::Done, Some("deploy".into()))));
+        all.apply(parsed("state=error:id=eu/west").unwrap(), None);
+        all.apply(parsed("state=blocked:id=ap:app=other").unwrap(), None);
+        assert_eq!(shown(&all), Some((State::Blocked, Some("other".into()))));
+        all.apply(parsed("state=clear:id=ap").unwrap(), None);
+        assert_eq!(shown(&all), Some((State::Error, Some("deploy".into()))));
+        all.apply(parsed("state=clear:id=eu").unwrap(), None);
+        assert_eq!(shown(&all), Some((State::Done, Some("deploy".into()))));
+        // Without `app` in the new report, the record has none.
+        all.apply(parsed("state=working").unwrap(), None);
+        all.apply(parsed("state=clear:id=us").unwrap(), None);
+        assert_eq!(shown(&all), Some((State::Working, None)));
+        all.apply(parsed("state=done:id=us").unwrap(), None);
+        all.apply(parsed("state=clear").unwrap(), None);
+        assert_eq!(shown(&all), None);
+    }
+
+    #[test]
+    fn the_record_updated_longest_ago_makes_room() {
+        let mut all = records(&["state=blocked:id=first", "state=error:id=second"]);
+        for index in 2..RECORD_LIMIT {
+            all.apply(parsed(&format!("state=idle:id=r{index}")).unwrap(), None);
+        }
+        assert_eq!(all.list.len(), RECORD_LIMIT);
+        all.apply(parsed("state=idle:id=more").unwrap(), None);
+        assert_eq!(all.list.len(), RECORD_LIMIT);
+        assert_eq!(shown(&all), Some((State::Error, None)));
+    }
+
+    #[test]
+    fn work_is_more_urgent_than_rest_and_a_result_more_than_work() {
+        let mut all = records(&["state=idle:id=a", "state=working:id=b"]);
+        all.apply(parsed("state=idle:id=c").unwrap(), None);
+        assert_eq!(shown(&all), Some((State::Working, None)));
+        all.apply(parsed("state=done:id=d").unwrap(), None);
+        all.apply(parsed("state=working:id=e").unwrap(), None);
+        assert_eq!(shown(&all), Some((State::Done, None)));
+    }
+
+    #[test]
+    fn results_outlive_their_work_until_they_are_seen() {
+        let mut all = records(&[
+            "state=working:id=a",
+            "state=blocked:id=b",
+            "state=idle:id=c",
+        ]);
+        all.apply(parsed("state=done:app=brew").unwrap(), None);
+        all.end_of_work();
+        assert_eq!(shown(&all), Some((State::Done, Some("brew".into()))));
+        all.seen();
+        assert_eq!(shown(&all), Some((State::Idle, Some("brew".into()))));
+        all.end_of_work();
+        assert_eq!(shown(&all), None);
+    }
+
+    #[test]
+    fn only_the_unfinished_records_of_a_job_that_is_gone_are_dropped() {
+        let mut all = Records::default();
+        all.apply(parsed("state=working:id=job").unwrap(), Some(7));
+        all.apply(parsed("state=done:id=result").unwrap(), Some(7));
+        all.apply(parsed("state=idle:id=shell").unwrap(), None);
+        assert!(all.has_jobs());
+        all.drop_jobs(|job| job == 7);
+        assert!(!all.has_jobs());
+        let left: Vec<&str> = all.list.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(left, ["result", "shell"]);
+    }
+}

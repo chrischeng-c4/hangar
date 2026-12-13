@@ -87,13 +87,14 @@ fn convert(cell: &terminal::Cell, selected: bool) -> surface::Cell {
     if cell.flags.contains(terminal::CellFlags::DIM) {
         foreground = dim(foreground, background);
     }
-    // Surface has no italic or strikethrough.
+    // Surface has no italic.
     let mut flags = CellFlags::NONE;
     for (from, to) in [
         (terminal::CellFlags::BOLD, CellFlags::BOLD),
         (terminal::CellFlags::UNDERLINE, CellFlags::UNDERLINE),
         (terminal::CellFlags::INVERSE, CellFlags::INVERSE),
         (terminal::CellFlags::WIDE, CellFlags::WIDE),
+        (terminal::CellFlags::STRIKETHROUGH, CellFlags::STRIKETHROUGH),
     ] {
         if cell.flags.contains(from) {
             flags |= to;

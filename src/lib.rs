@@ -30,7 +30,7 @@ use weave_reactive::{signal, ReadSignal, WriteSignal};
 use live::SessionId;
 pub use look::{fonts, FONT_FAMILY};
 use sessions::Sessions;
-use terminal::{default_shell, ExitStatus, SpawnOptions};
+use terminal::{default_shell, ExitStatus, ProgramStatus, SpawnOptions, State};
 
 /// What a session is doing now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +72,33 @@ impl Program {
             Program::Shell => "shell",
         }
     }
+}
+
+/// What a tab with a shell shows: what its program reports, and without a
+/// report what is known of the shell.
+fn shown_state(exit: Option<ExitStatus>, report: Option<&ProgramStatus>) -> (Program, Status) {
+    let Some(report) = report else {
+        let ended_well = exit.is_some_and(ExitStatus::success);
+        let status = if ended_well {
+            Status::Done
+        } else {
+            Status::Idle
+        };
+        return (Program::Shell, status);
+    };
+    let program = match report.app.as_deref() {
+        Some("claude-code") => Program::Claude,
+        _ => Program::Shell,
+    };
+    let status = match report.state {
+        // A failed program has no look of its own yet. As one that waits,
+        // `⌘J` finds it.
+        State::Blocked | State::Error => Status::Waiting,
+        State::Done => Status::Done,
+        State::Working => Status::Running,
+        State::Idle => Status::Idle,
+    };
+    (program, status)
 }
 
 /// One tab: a working folder and the program that runs in it.
@@ -257,15 +284,34 @@ impl Hangar {
         }
     }
 
-    /// The program of a session ended.
-    fn session_exited(&mut self, id: SessionId, status: ExitStatus) {
+    /// Whether the tab of the session `id` shows something else than this
+    /// end of its shell and this report of its program.
+    fn is_outdated(
+        &self,
+        id: SessionId,
+        exit: Option<ExitStatus>,
+        report: Option<&ProgramStatus>,
+    ) -> bool {
+        let now = shown_state(exit, report);
+        self.workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.sessions)
+            .any(|session| {
+                session.live == Some(id)
+                    && (session.exit, (session.program, session.status)) != (exit, now)
+            })
+    }
+
+    /// The shell of a session ended, or its program reported something.
+    fn session_changed(
+        &mut self,
+        id: SessionId,
+        exit: Option<ExitStatus>,
+        report: Option<&ProgramStatus>,
+    ) {
         if let Some(session) = self.live_session(id) {
-            session.exit = Some(status);
-            session.status = if status.success() {
-                Status::Done
-            } else {
-                Status::Idle
-            };
+            session.exit = exit;
+            (session.program, session.status) = shown_state(exit, report);
         }
     }
 
@@ -389,8 +435,9 @@ pub fn live_app(
             if state.with(|hangar| hangar.is_elsewhere(id, &folder)) {
                 set_state.update(|hangar| hangar.session_moved(id, folder));
             }
-            if let Some(status) = live.exit() {
-                set_state.update(|hangar| hangar.session_exited(id, status));
+            let (exit, report) = (live.exit(), live.status());
+            if state.with(|hangar| hangar.is_outdated(id, exit, report.as_ref())) {
+                set_state.update(|hangar| hangar.session_changed(id, exit, report.as_ref()));
             }
         });
         let fitted = Rc::clone(&sessions);

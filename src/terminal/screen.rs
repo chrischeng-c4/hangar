@@ -13,9 +13,15 @@ use super::snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, Position, Size,
     Snapshot,
 };
+use super::status::{self, ProgramStatus, Records, Signal};
 
-/// The escape sequence parser. The I/O thread owns it.
-pub(super) type Parser = ansi::Processor;
+/// The escape sequence parsers. The I/O thread owns them.
+#[derive(Default)]
+pub(super) struct Parser {
+    pub ansi: ansi::Processor,
+    /// Reads the reports that `ansi` drops.
+    status: status::Reader,
+}
 
 /// Collects the events the terminal raises while it parses.
 #[derive(Clone, Default)]
@@ -57,6 +63,9 @@ pub(super) struct Screen {
     title: Option<Arc<str>>,
     bells: u64,
     exit: Option<ExitStatus>,
+    pub records: Records,
+    /// The status that was last passed on.
+    told: Option<ProgramStatus>,
     colors: Option<DefaultColors>,
     /// The last snapshot. `None` after a change.
     cached: Option<Arc<Snapshot>>,
@@ -78,21 +87,57 @@ impl Screen {
             title: None,
             bells: 0,
             exit: None,
+            records: Records::default(),
+            told: None,
             colors,
             cached: None,
         }
     }
 
-    /// Parse output. Returns the replies to send back to the program.
-    pub(super) fn advance(&mut self, parser: &mut Parser, bytes: &[u8]) -> Vec<u8> {
-        parser.advance(&mut self.term, bytes);
-        self.cached = None;
-        self.handle_events()
+    /// Parses output, and returns the answers to the queries in it in the
+    /// order of the queries. `sender` names the job that writes now, for a
+    /// report in the output.
+    pub(super) fn advance(
+        &mut self,
+        parser: &mut Parser,
+        mut bytes: &[u8],
+        sender: impl Fn() -> Option<i32>,
+    ) -> Vec<u8> {
+        let mut replies = Vec::new();
+        while !bytes.is_empty() {
+            // Up to the end of a sequence, so that its answer keeps its place
+            // among those of the terminal.
+            let (count, signal) = parser.status.read(bytes);
+            parser.ansi.advance(&mut self.term, &bytes[..count]);
+            self.cached = None;
+            replies.extend(self.handle_events());
+            match signal {
+                Some(Signal::Query) => replies.extend_from_slice(status::REPLY),
+                Some(Signal::Report(report)) => self.records.apply(report, sender()),
+                Some(Signal::Prompt) => self.records.end_of_work(),
+                Some(Signal::Reset) => self.records.reset(),
+                None => {}
+            }
+            bytes = &bytes[count..];
+        }
+        replies
+    }
+
+    pub(super) fn status(&self) -> Option<ProgramStatus> {
+        self.records.shown()
+    }
+
+    /// Whether the status is another than the last time this was asked.
+    pub(super) fn status_changed(&mut self) -> bool {
+        let now = self.records.shown();
+        let changed = now != self.told;
+        self.told = now;
+        changed
     }
 
     /// Show a synchronized update that the program did not finish in time.
     pub(super) fn end_sync(&mut self, parser: &mut Parser) -> Vec<u8> {
-        parser.stop_sync(&mut self.term);
+        parser.ansi.stop_sync(&mut self.term);
         self.cached = None;
         self.handle_events()
     }

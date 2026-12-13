@@ -1,5 +1,5 @@
 //! The window with a running program, for the tests: `/bin/sh` with fixed
-//! commands, driven through the Surface runtime as the native host drives it.
+//! commands, in the `Harness` of Weave, which drives the Surface runtime.
 //! No window is opened.
 
 // Each test binary uses its own part of this.
@@ -7,27 +7,18 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use hangar::terminal::SpawnOptions;
 use hangar::Launch;
-use surface::{CellGrid, DisplayList, Rect, TextMeasurer};
+use surface::{CellGrid, ExtendedPaintOp, Rect, TextMeasurer};
 use surface_app::{Event, ImeEvent, Key, KeyPress, Modifiers, Runtime};
 use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
 use weave_desktop::WeaveApp;
 
 /// The longest any wait takes before its test fails.
 pub const PATIENCE: Duration = Duration::from_secs(20);
-
-/// Cells of 8 by 16 pixels.
-pub struct Metrics;
-
-impl TextMeasurer for Metrics {
-    fn measure(&mut self, text: &str, _: f32, _: Option<f32>) -> (f32, f32) {
-        (text.chars().count() as f32 * 8., 16.)
-    }
-}
 
 /// Who took a key press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,13 +33,10 @@ pub enum Routed {
     Field,
 }
 
+/// The window in the [`Harness`] of Weave. Its cells are 8 by 16 pixels.
 pub struct Window {
-    pub runtime: Runtime<WeaveApp>,
-    pub wakes: Receiver<()>,
+    harness: Harness,
     pub clipboard: Clipboard,
-    pub size: (f32, f32),
-    /// The last frame.
-    pub frame: DisplayList,
 }
 
 impl Window {
@@ -77,41 +65,32 @@ impl Window {
     }
 
     pub fn launching(launch: impl Fn() -> Result<Launch, String> + 'static) -> Self {
-        let (sender, wakes) = mpsc::channel();
         let clipboard = Clipboard::memory();
-        let app = hangar::live_app(
-            move || {
-                let _ = sender.send(());
-            },
-            launch,
-            clipboard.clone(),
-        );
-        let mut window = Self {
-            runtime: Runtime::new(app).expect("the view is valid"),
-            wakes,
-            clipboard,
-            size: (1000., 600.),
-            frame: DisplayList {
-                viewport: Rect::new(0., 0., 0., 0.),
-                ops: Vec::new(),
-            },
-        };
-        // The first layout fits the grid; the second shows the new size.
-        window.draw();
-        window.draw();
-        window
+        let held = clipboard.clone();
+        let harness = Harness::open(1000., 600., move |wake| {
+            hangar::live_app(move || wake.wake(), launch, held)
+        });
+        Self { harness, clipboard }
     }
 
     pub fn sh(script: &str) -> Self {
         Self::open(Ok(sh(script)))
     }
 
+    pub fn runtime(&self) -> &Runtime<WeaveApp> {
+        self.harness.runtime()
+    }
+
+    pub fn runtime_mut(&mut self) -> &mut Runtime<WeaveApp> {
+        self.harness.runtime_mut()
+    }
+
     pub fn has(&self, id: &str) -> bool {
-        self.runtime.dom().by_id(id).is_some()
+        self.runtime().dom().by_id(id).is_some()
     }
 
     pub fn name(&self, id: &str) -> String {
-        let dom = self.runtime.dom();
+        let dom = self.runtime().dom();
         let node = dom
             .by_id(id)
             .unwrap_or_else(|| panic!("no node {id} is shown"));
@@ -120,7 +99,7 @@ impl Window {
 
     /// Every text in the window, one on each line.
     pub fn texts(&self) -> String {
-        let dom = self.runtime.dom();
+        let dom = self.runtime().dom();
         let mut left = vec![dom.by_id("window").unwrap()];
         let mut texts = String::new();
         while let Some(node) = left.pop() {
@@ -131,40 +110,41 @@ impl Window {
         texts
     }
 
-    /// Handles one wake, as the host does. False when `deadline` passes first.
-    fn take_wake(&mut self, deadline: Instant) -> bool {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if self.wakes.recv_timeout(left).is_err() {
-            return false;
-        }
-        self.runtime.wake().expect("the view is valid");
-        self.draw();
-        true
-    }
-
     /// Takes wakes until `done`.
     pub fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + PATIENCE;
         while !done(self) {
-            assert!(self.take_wake(deadline), "no {what}:\n{}", self.texts());
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(self.harness.take_wake(left), "no {what}:\n{}", self.texts());
         }
+    }
+
+    /// Takes the wakes of the next `span` and counts them.
+    pub fn wakes_within(&mut self, span: Duration) -> usize {
+        let deadline = Instant::now() + span;
+        let mut wakes = 0;
+        while self
+            .harness
+            .take_wake(deadline.saturating_duration_since(Instant::now()))
+            && Instant::now() < deadline
+        {
+            wakes += 1;
+        }
+        wakes
     }
 
     /// Takes wakes until none has come for `quiet`.
     pub fn settle(&mut self, quiet: Duration) {
-        let deadline = Instant::now() + PATIENCE;
-        while self.take_wake(Instant::now() + quiet) {
-            assert!(Instant::now() < deadline, "the wakes do not stop");
-        }
+        self.harness.settle(quiet, PATIENCE);
     }
 
     /// No wake comes for `span`.
     pub fn assert_quiet(&mut self, span: Duration, why: &str) {
-        assert!(self.wakes.recv_timeout(span).is_err(), "{why}");
+        self.harness.assert_quiet(span, why);
     }
 
     pub fn press(&mut self, id: &str) {
-        self.runtime.activate(id).unwrap();
+        self.runtime_mut().activate(id).unwrap();
         self.draw();
         self.draw();
     }
@@ -183,11 +163,39 @@ impl Window {
     }
 
     pub fn draw(&mut self) {
-        let (width, height) = self.size;
-        self.frame = self
-            .runtime
-            .render(width, height, &mut Metrics)
-            .expect("the view is valid");
+        self.harness.draw();
+    }
+
+    /// Draws at another size of the window. The harness keeps the size it
+    /// was opened with and draws at that size after a wake, so a test of a
+    /// resize draws with this and takes no wake through the harness.
+    pub fn draw_at(&mut self, width: f32, height: f32) {
+        // The first layout fits the grid; the second shows the new size.
+        for _ in 0..2 {
+            self.runtime_mut()
+                .render_extended(width, height, &mut Metrics)
+                .expect("the view is valid");
+        }
+    }
+
+    /// The same as [`Window::until`] for a window of another size. It asks
+    /// the runtime for new output without waiting for a wake.
+    pub fn see_at(&mut self, (width, height): (f32, f32), text: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            self.runtime_mut().wake().expect("the view is valid");
+            self.draw_at(width, height);
+            let grid = self.grid();
+            if grid.text().contains(text) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no {text}; screen:\n{}",
+                grid.text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn grid(&self) -> CellGrid {
@@ -195,7 +203,7 @@ impl Window {
     }
 
     pub fn grid_of(&self, session: u64) -> CellGrid {
-        let dom = self.runtime.dom();
+        let dom = self.runtime().dom();
         let id = dom
             .by_id(&format!("terminal-grid-{session}"))
             .expect("a terminal is shown");
@@ -215,7 +223,8 @@ impl Window {
                 return grid;
             }
             assert!(
-                self.take_wake(deadline),
+                self.harness
+                    .take_wake(deadline.saturating_duration_since(Instant::now())),
                 "no {what}; screen:\n{}",
                 grid.text()
             );
@@ -235,9 +244,13 @@ impl Window {
             return Routed::Composing;
         }
         let press = KeyPress::new(key, modifiers);
-        if self.runtime.key(&press).expect("the key is handled") {
+        if self.runtime_mut().key(&press).expect("the key is handled") {
             Routed::Handler
-        } else if self.runtime.shortcut(&press).expect("a shortcut runs") {
+        } else if self
+            .runtime_mut()
+            .shortcut(&press)
+            .expect("a shortcut runs")
+        {
             Routed::Shortcut
         } else {
             Routed::Field
@@ -245,7 +258,7 @@ impl Window {
     }
 
     pub fn type_text(&mut self, text: &str) {
-        self.runtime
+        self.runtime_mut()
             .dispatch(Event::Text(text.into()))
             .expect("the text is taken");
     }
@@ -268,18 +281,18 @@ impl Window {
     /// The top left of the grid of a tab in window pixels.
     pub fn origin_of(&self, session: u64) -> (f32, f32) {
         let id = self
-            .runtime
+            .runtime()
             .dom()
             .by_id(&format!("terminal-grid-{session}"))
             .expect("a terminal is shown");
-        let bounds = self.runtime.computed().expect("a layout").nodes[id.index()].bounds;
+        let bounds = self.runtime().computed().expect("a layout").nodes[id.index()].bounds;
         (bounds.x, bounds.y)
     }
 
     pub fn pointer(&mut self, event: fn(f32, f32) -> Event, column: f32, row: f32) {
         self.draw();
         let (x, y) = self.origin_of(0);
-        self.runtime
+        self.runtime_mut()
             .dispatch(event(x + column * 8. + 1., y + row * 16. + 1.))
             .expect("the pointer is taken");
     }
@@ -287,14 +300,18 @@ impl Window {
     /// Sends an input method event as the native host does, to the field
     /// that has the focus, and draws. False when the runtime ignored it.
     pub fn ime(&mut self, event: ImeEvent) -> bool {
-        let id = self.runtime.focused().expect("a focused field").to_owned();
+        let id = self
+            .runtime()
+            .focused()
+            .expect("a focused field")
+            .to_owned();
         self.ime_for(&id, event)
     }
 
     /// The same for the field `id`, which may have lost the focus.
     pub fn ime_for(&mut self, id: &str, event: ImeEvent) -> bool {
         let taken = self
-            .runtime
+            .runtime_mut()
             .dispatch(Event::ImeFor {
                 id: id.to_owned(),
                 event,
@@ -314,12 +331,12 @@ impl Window {
 
     /// Whether the focused field composes, as the host asks before a key.
     pub fn composing(&self) -> bool {
-        self.runtime.input_snapshot().is_some_and(|i| i.composing)
+        self.runtime().input_snapshot().is_some_and(|i| i.composing)
     }
 
     /// Where the host is told to open the candidate window.
     pub fn caret(&self) -> Rect {
-        self.runtime
+        self.runtime()
             .input_snapshot()
             .expect("a focused field")
             .caret
@@ -328,12 +345,36 @@ impl Window {
 
     /// Whether the last frame draws `text` as part of one run of text.
     pub fn draws(&self, text: &str) -> bool {
-        self.frame.ops.iter().any(|op| match op {
-            surface::PaintOp::Text { text: run, .. }
-            | surface::PaintOp::StyledText { text: run, .. }
-            | surface::PaintOp::EditableText { text: run, .. } => run.contains(text),
-            _ => false,
-        })
+        self.harness
+            .frame()
+            .ops()
+            .iter()
+            .any(|op| match painted(op) {
+                Some(
+                    surface::PaintOp::Text { text: run, .. }
+                    | surface::PaintOp::StyledText { text: run, .. }
+                    | surface::PaintOp::EditableText { text: run, .. },
+                ) => run.contains(text),
+                _ => false,
+            })
+    }
+}
+
+/// The paint operation behind one of the frame, if there is one.
+fn painted(op: &ExtendedPaintOp) -> Option<&surface::PaintOp> {
+    match op {
+        ExtendedPaintOp::Legacy(op) => Some(op),
+        ExtendedPaintOp::AlignedText(aligned) => Some(aligned.run()),
+        _ => None,
+    }
+}
+
+/// Cells of 8 by 16 pixels, as the harness measures them.
+struct Metrics;
+
+impl TextMeasurer for Metrics {
+    fn measure(&mut self, text: &str, _: f32, _: Option<f32>) -> (f32, f32) {
+        (text.chars().count() as f32 * 8., 16.)
     }
 }
 

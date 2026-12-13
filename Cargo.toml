@@ -6,20 +6,21 @@ license = "MIT"
 publish = false
 
 [dependencies]
+base64 = "0.22"
 # VT parser and screen state. Its PTY layer is not used, see src/terminal/mod.rs.
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 libc = "0.2"
-surface = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
-surface-app = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
-surface-material = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
-surface-platform = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
+surface = { git = "https://github.com/faberline/surface", rev = "a34c5ca7d7be3576bfa43f552c81978bea9609bd" }
+surface-app = { git = "https://github.com/faberline/surface", rev = "a34c5ca7d7be3576bfa43f552c81978bea9609bd" }
+surface-material = { git = "https://github.com/faberline/surface", rev = "a34c5ca7d7be3576bfa43f552c81978bea9609bd" }
+surface-platform = { git = "https://github.com/faberline/surface", rev = "a34c5ca7d7be3576bfa43f552c81978bea9609bd" }
 # The width of a tab name. Surface and alacritty_terminal build both already.
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # Weave names the same Surface URL and revision as above. Keep them equal, or
 # Cargo builds two copies of Surface and their types do not match.
-weave-desktop = { git = "https://github.com/faberline/weave", rev = "3541b1648be5aa39fd6fe457c25cfe3a8692a7ee" }
-weave-reactive = { git = "https://github.com/faberline/weave", rev = "3541b1648be5aa39fd6fe457c25cfe3a8692a7ee" }
+weave-desktop = { git = "https://github.com/faberline/weave", rev = "1cf554d3215484bffaf906e2b921fba89818f56f" }
+weave-reactive = { git = "https://github.com/faberline/weave", rev = "1cf554d3215484bffaf906e2b921fba89818f56f" }
 
 [features]
 # Serves the Surface devtools protocol (DOM queries, screenshots) on a loopback

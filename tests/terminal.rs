@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use hangar::terminal::{
     CellFlags, Color, CursorShape, DefaultColors, ExitStatus, Position, Size, Snapshot, SpawnError,
-    SpawnOptions, Terminal,
+    SpawnOptions, State, Terminal,
 };
 
 /// Far above what a test needs, so a loaded machine does not fail it.
@@ -500,4 +500,96 @@ fn a_program_that_ends_at_once_is_still_reported() {
         let run = start(SpawnOptions::new("/usr/bin/true", "/"));
         assert_eq!(run.end().exit, Some(ExitStatus::Code(0)));
     }
+}
+
+/// Reads what the terminal answers, and shows it with ESC as `^[`. The line
+/// ends with the answer to `CSI c`, which every terminal gives.
+fn answers(queries: &str) -> String {
+    let run = sh(&format!(
+        "stty raw -echo; {queries}; \
+         answer=$(while c=$(dd bs=1 count=1 2>/dev/null); do printf %s \"$c\"; \
+         [ \"$c\" = c ] && break; done); \
+         printf %s \"$answer\" | cat -v; sleep 30"
+    ));
+    let screen = run.wait("answers", |s| s.row_text(0).trim_end().ends_with('c'));
+    screen.row_text(0).trim_end().to_owned()
+}
+
+#[test]
+fn the_status_query_is_answered_before_the_attributes_query_after_it() {
+    let status = "^[]7501;?^[\\";
+    // In one write, and so in one read, and in two.
+    for queries in [
+        "printf '\\033]7501;?\\033\\\\\\033[c'",
+        "printf '\\033]7501;?\\007'; sleep 0.1; printf '\\033[c'",
+    ] {
+        let answers = answers(queries);
+        assert!(answers.starts_with(&format!("{status}^[[?")), "{answers:?}");
+    }
+    // Only the query is answered, and nothing of a report comes back.
+    let answers = answers("printf '\\033]7501;state=done:app=x\\007\\033[c'");
+    assert!(answers.starts_with("^[[?"), "{answers:?}");
+}
+
+#[test]
+fn the_status_query_keeps_its_place_in_a_synchronized_update() {
+    let answers = answers("printf '\\033[?2026h\\033]7501;?\\007\\033[c\\033[?2026l'");
+    assert!(answers.starts_with("^[]7501;?^[\\^[[?"), "{answers:?}");
+}
+
+/// Sends `body` in a report.
+fn report(body: &str) -> String {
+    format!("printf '\\033]7501;{body}\\007'")
+}
+
+impl Run {
+    /// Waits until `marker` shows, and returns the state reported then.
+    fn state_at(&self, marker: &str) -> Option<State> {
+        self.see(marker);
+        self.terminal.program_status().map(|status| status.state)
+    }
+}
+
+#[test]
+fn a_prompt_mark_ends_unfinished_records_and_a_full_reset_ends_all() {
+    let working = report("state=working:id=a");
+    let done = report("state=done:id=b");
+    let run = sh(&format!(
+        "{working}; echo one; read x; \
+         printf '\\033]133;A\\007'; echo two; read x; \
+         {done}; printf '\\033]133;A\\007\\033[!p'; echo three; read x; \
+         printf '\\033c'; echo four; read x"
+    ));
+    assert_eq!(run.state_at("one"), Some(State::Working));
+    run.input("\n");
+    assert_eq!(run.state_at("two"), None);
+    run.input("\n");
+    assert_eq!(run.state_at("three"), Some(State::Done));
+    run.input("\n");
+    assert_eq!(run.state_at("four"), None);
+}
+
+#[test]
+fn the_end_of_the_program_keeps_only_its_results() {
+    let blocked = report("state=blocked:id=a");
+    let failed = report("state=error:id=b");
+    let run = sh(&format!("{blocked}; {failed}"));
+    run.end();
+    let status = run.terminal.program_status().expect("a result");
+    assert_eq!(status.state, State::Error);
+}
+
+#[test]
+fn the_records_of_a_job_that_was_killed_go_away() {
+    // With job control the inner shell is a job of its own.
+    let working = report("state=working").replace('\\', "\\\\");
+    let run = sh(&format!(
+        "set -m; /bin/sh -c \"{working}; echo 'pid='\\$\\$';'; exec sleep 30\"; \
+         echo back; read x"
+    ));
+    let job = number(&run, "pid");
+    assert_eq!(run.state_at("pid="), Some(State::Working));
+    // SAFETY: the process that this test started.
+    unsafe { libc::kill(job, libc::SIGKILL) };
+    assert_eq!(run.state_at("back"), None);
 }

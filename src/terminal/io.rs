@@ -47,18 +47,21 @@ pub(super) fn run(shared: Arc<Shared>, process: Process) {
             changed |= exited;
         } else if io.read(BATCH) > 0 {
             changed = true;
+            io.drop_gone_jobs();
             (io.shared.output)(io.process.id() as u32);
         }
         changed |= io.expire_sync();
         io.write();
         if changed {
             io.shared.notify();
+            io.shared.report_status();
         }
         if exited {
             (io.shared.exited)();
         }
         let timeout = io
             .parser
+            .ansi
             .sync_timeout()
             .sync_timeout()
             .map(|at| at.saturating_duration_since(Instant::now()));
@@ -81,11 +84,12 @@ impl Io {
         let at_end = pty::read_ready(&self.shared.master, &mut self.buffer, limit);
         let count = self.buffer.len();
         if count > 0 {
+            let sender = || self.process.foreground_job(&self.shared.master);
             let replies = self
                 .shared
                 .screen
                 .lock()
-                .advance(&mut self.parser, &self.buffer);
+                .advance(&mut self.parser, &self.buffer, sender);
             self.shared.queue_replies(&replies);
         }
         if at_end {
@@ -94,6 +98,19 @@ impl Io {
             self.shared.close_input();
         }
         count
+    }
+
+    /// Drops what a job reported when it is gone or the shell has the
+    /// terminal again. A shell without OSC 133 does not say so itself.
+    fn drop_gone_jobs(&mut self) {
+        let mut screen = self.shared.screen.lock();
+        if !screen.records.has_jobs() {
+            return;
+        }
+        let shell_in_front = self.process.foreground_job(&self.shared.master).is_none();
+        screen
+            .records
+            .drop_jobs(|job| shell_in_front || !self.process.has_group(job));
     }
 
     /// The program ended: take its last output, then publish the status.
@@ -117,6 +134,7 @@ impl Io {
         let mut screen = self.shared.screen.lock();
         let replies = screen.end_sync(&mut self.parser);
         screen.set_exit(status);
+        screen.records.end_of_work();
         drop(screen);
         self.shared.queue_replies(&replies);
         true
@@ -125,6 +143,7 @@ impl Io {
     fn expire_sync(&mut self) -> bool {
         let due = self
             .parser
+            .ansi
             .sync_timeout()
             .sync_timeout()
             .is_some_and(|at| at <= Instant::now());

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use surface::{
     CellGrid, CellGridFit, CellMetrics, Color, FontFamily, Insets, Length, Node, Rect, Role, Style,
@@ -18,10 +19,13 @@ use weave_desktop::{action, Action};
 
 use crate::cells::{self, Selection};
 use crate::terminal::{
-    DefaultColors, ExitStatus, Position, Snapshot, SpawnOptions, Terminal, INPUT_LIMIT,
+    DefaultColors, ExitStatus, Position, ProgramStatus, Snapshot, SpawnOptions, Terminal,
+    INPUT_LIMIT,
 };
 use crate::{folder, input, look, wake};
 
+/// The least time between two wakes for a changed status of a program.
+const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 /// The bytes that mark a bracketed paste.
 const PASTE_MARKS: usize = 12;
 
@@ -109,7 +113,7 @@ impl Live {
     /// terminal, or a little later on a thread of its own, and gets
     /// `session`: about 60 times a second at most for output of a visible
     /// session, once more when the program ends, and when the shell is in
-    /// another folder, visible or not.
+    /// another folder or a program reports another status, visible or not.
     pub fn start(
         session: SessionId,
         mut options: SpawnOptions,
@@ -144,6 +148,11 @@ impl Live {
             }
         })
         .map_err(limiter)?;
+        let statuses = wake::Limiter::new(STATUS_INTERVAL, {
+            let wake = Arc::clone(&wake);
+            move || wake(session)
+        })
+        .map_err(limiter)?;
         let wakes = wake::Limiter::new(wake::INTERVAL, move || wake(session)).map_err(limiter)?;
         let wakes = Arc::new(wakes);
         let ended = Arc::clone(&wakes);
@@ -163,6 +172,7 @@ impl Live {
                 names.request();
             },
             move || ended.request(),
+            move || statuses.request(),
         )
         .map_err(|error| error.to_string())?;
         let shown = RefCell::new(Shown::new(terminal.snapshot()));
@@ -193,6 +203,11 @@ impl Live {
     /// How the program ended, as of the last [`Live::refresh`].
     pub fn exit(&self) -> Option<ExitStatus> {
         self.shown.borrow().snapshot.exit
+    }
+
+    /// What the program reports of itself.
+    pub fn status(&self) -> Option<ProgramStatus> {
+        self.terminal.program_status()
     }
 
     /// The folder the shell is in, or was in when it could last be read.
@@ -263,6 +278,7 @@ impl Live {
     /// Sends what the user typed: the view returns to the bottom and the
     /// selection goes away.
     fn send(&self, bytes: &[u8]) {
+        self.terminal.acknowledge_status();
         // A program that ended or stopped reading takes no input.
         if self.terminal.write(bytes).is_err() {
             return;

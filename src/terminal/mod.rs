@@ -29,6 +29,7 @@ mod pty;
 mod screen;
 mod shell;
 mod snapshot;
+mod status;
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -46,6 +47,7 @@ pub use snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, Position, Size,
     Snapshot,
 };
+pub use status::{ProgramStatus, State};
 
 /// Input waiting for the program to read it. [`Terminal::write`] takes no
 /// more than this.
@@ -173,6 +175,8 @@ struct Shared {
     output: Box<dyn Fn(u32) + Send + Sync>,
     /// Called once, when the program ended on its own.
     exited: Box<dyn Fn() + Send + Sync>,
+    /// Called when the status of the program is another.
+    status: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Shared {
@@ -183,6 +187,13 @@ impl Shared {
     fn notify(&self) {
         if !self.dirty.swap(true, Ordering::AcqRel) {
             (self.wake)();
+        }
+    }
+
+    fn report_status(&self) {
+        let changed = self.screen.lock().status_changed();
+        if changed {
+            (self.status)();
         }
     }
 
@@ -222,18 +233,22 @@ impl Terminal {
         options: SpawnOptions,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, SpawnError> {
-        Self::spawn_watched(options, wake, |_| {}, || {})
+        Self::spawn_watched(options, wake, |_| {}, || {}, || {})
     }
 
-    /// As [`Terminal::spawn`], with two more calls on the I/O thread:
-    /// `output`, with the process id, after each batch of output, and
-    /// `exited` when the program ends on its own. Unlike `wake`, they do not
-    /// depend on whether a snapshot was taken since the last one.
+    /// As [`Terminal::spawn`], with three more calls on the I/O thread:
+    /// `output`, with the process id, after each batch of output, `exited`
+    /// when the program ends on its own, and `status` when
+    /// [`Terminal::program_status`] is another, which
+    /// [`Terminal::acknowledge_status`] also calls on its own thread. Unlike
+    /// `wake`, they do not depend on whether a snapshot was taken since the
+    /// last one.
     pub fn spawn_watched(
         options: SpawnOptions,
         wake: impl Fn() + Send + Sync + 'static,
         output: impl Fn(u32) + Send + Sync + 'static,
         exited: impl Fn() + Send + Sync + 'static,
+        status: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, SpawnError> {
         if !options.cwd.is_dir() {
             return Err(SpawnError::Folder(options.cwd));
@@ -258,6 +273,7 @@ impl Terminal {
             wake: Box::new(wake),
             output: Box::new(output),
             exited: Box::new(exited),
+            status: Box::new(status),
         });
         let thread = std::thread::Builder::new()
             .name(format!("terminal {pid}"))
@@ -362,6 +378,18 @@ impl Terminal {
     /// after `end`.
     pub fn text_between(&self, start: Position, end: Position) -> String {
         self.shared.screen.lock().text_between(start, end)
+    }
+
+    /// What the programs in the terminal report of themselves with OSC 7501,
+    /// of the most urgent record. `None` without a report.
+    pub fn program_status(&self) -> Option<ProgramStatus> {
+        self.shared.screen.lock().status()
+    }
+
+    /// The user has turned to the terminal: what is done or failed is seen.
+    pub fn acknowledge_status(&self) {
+        self.shared.screen.lock().records.seen();
+        self.shared.report_status();
     }
 
     /// `None` while the program runs.
