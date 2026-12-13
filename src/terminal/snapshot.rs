@@ -125,6 +125,9 @@ pub struct Snapshot {
     /// `None` when the program hid the cursor or the view is scrolled away
     /// from it.
     pub cursor: Option<Cursor>,
+    /// The column and row of the cursor, also when the program hid it: an
+    /// input method writes there. `None` when the view is scrolled away.
+    pub cursor_cell: Option<(u16, u16)>,
     pub title: Option<Arc<str>>,
     /// Bells since the start. Compare with the last value seen.
     pub bells: u64,

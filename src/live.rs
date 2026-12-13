@@ -461,10 +461,7 @@ impl Live {
     /// The input method writes where the cursor is. Its value is always
     /// empty: committed text goes to the program at once.
     fn input_view(self: &Rc<Self>, shown: &Shown) -> V {
-        let (column, row) = shown
-            .snapshot
-            .cursor
-            .map_or((0, 0), |cursor| (cursor.column, cursor.row));
+        let (column, row) = shown.snapshot.cursor_cell.unwrap_or_default();
         let columns = shown.snapshot.size.columns.saturating_sub(column).max(1);
         let cell = shown.cell;
         let style = Style::default()

@@ -283,3 +283,15 @@ fn the_candidate_window_follows_the_terminal_cursor() {
     let caret = window.caret();
     assert_eq!((caret.x, caret.y), cursor_at(&window), "after the move");
 }
+
+/// Programs like agent interfaces hide the cursor and draw their own.
+#[test]
+fn a_hidden_cursor_still_places_the_candidate_window() {
+    let mut window = Window::sh("echo one; printf 'two> \\033[?25l'; read x");
+    window.see("two>");
+    window.draw();
+    assert!(window.grid().cursor_state().is_none(), "no cursor is drawn");
+    let (x, y) = window.origin_of(0);
+    let caret = window.caret();
+    assert_eq!((caret.x, caret.y), (x + 5. * 8., y + ROW));
+}

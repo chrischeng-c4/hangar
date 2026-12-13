@@ -182,6 +182,7 @@ mod tests {
                 shape: CursorShape::Bar,
                 blinking: false,
             }),
+            cursor_cell: Some((2, 1)),
             title: None,
             bells: 0,
             alternate_screen: false,

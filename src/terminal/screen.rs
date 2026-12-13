@@ -196,6 +196,7 @@ impl Screen {
             size: self.size,
             cells: cells.into(),
             cursor: self.cursor(offset),
+            cursor_cell: self.cursor_cell(offset),
             title: self.title.clone(),
             bells: self.bells,
             alternate_screen: mode.contains(TermMode::ALT_SCREEN),
@@ -216,13 +217,19 @@ impl Screen {
             ansi::CursorShape::Underline => CursorShape::Underline,
             ansi::CursorShape::Hidden => return None,
         };
-        let row = usize::try_from(cursor.point.line.0 + offset as i32).ok()?;
-        (row < self.size.screen_lines()).then(|| Cursor {
-            column: cursor.point.column.0 as u16,
-            row: row as u16,
+        let (column, row) = self.cursor_cell(offset)?;
+        Some(Cursor {
+            column,
+            row,
             shape,
             blinking: self.term.cursor_style().blinking,
         })
+    }
+
+    fn cursor_cell(&self, offset: usize) -> Option<(u16, u16)> {
+        let point = self.term.renderable_content().cursor.point;
+        let row = usize::try_from(point.line.0 + offset as i32).ok()?;
+        (row < self.size.screen_lines()).then_some((point.column.0 as u16, row as u16))
     }
 }
 
