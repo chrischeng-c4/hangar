@@ -29,6 +29,19 @@ impl TextMeasurer for Metrics {
     }
 }
 
+/// Who took a key press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Routed {
+    /// The field composes, so the input method owns the key.
+    Composing,
+    /// The handler of the focused node.
+    Handler,
+    /// A shortcut of the app.
+    Shortcut,
+    /// None of them: the key is for the field.
+    Field,
+}
+
 pub struct Window {
     pub runtime: Runtime<WeaveApp>,
     pub wakes: Receiver<()>,
@@ -161,9 +174,10 @@ impl Window {
             meta: true,
             ..Modifiers::default()
         };
-        let press = KeyPress::new(Key::Character(letter.into()), meta);
-        assert!(!self.runtime.key(&press).unwrap(), "the terminal took it");
-        assert!(self.runtime.shortcut(&press).unwrap());
+        assert_eq!(
+            self.key(Key::Character(letter.into()), meta),
+            Routed::Shortcut
+        );
         self.draw();
         self.draw();
     }
@@ -212,10 +226,22 @@ impl Window {
         self.until(text, |grid| grid.text().contains(text))
     }
 
-    pub fn key(&mut self, key: Key, modifiers: Modifiers) -> bool {
-        self.runtime
-            .key(&KeyPress::new(key, modifiers))
-            .expect("the key is handled")
+    /// Routes a key press in the order of the macOS host (`native_key` in
+    /// `surface-platform`, which is private). The composition check is a
+    /// copy of the host rule, not a proof of the host. The last step, the
+    /// field, is not done here.
+    pub fn key(&mut self, key: Key, modifiers: Modifiers) -> Routed {
+        if self.composing() {
+            return Routed::Composing;
+        }
+        let press = KeyPress::new(key, modifiers);
+        if self.runtime.key(&press).expect("the key is handled") {
+            Routed::Handler
+        } else if self.runtime.shortcut(&press).expect("a shortcut runs") {
+            Routed::Shortcut
+        } else {
+            Routed::Field
+        }
     }
 
     pub fn type_text(&mut self, text: &str) {
@@ -225,7 +251,7 @@ impl Window {
     }
 
     pub fn enter(&mut self) {
-        assert!(self.key(Key::Enter, Modifiers::default()));
+        assert_eq!(self.key(Key::Enter, Modifiers::default()), Routed::Handler);
     }
 
     pub fn command(&mut self, letter: &str) {
@@ -233,7 +259,10 @@ impl Window {
             meta: true,
             ..Modifiers::default()
         };
-        assert!(self.key(Key::Character(letter.into()), meta));
+        assert_eq!(
+            self.key(Key::Character(letter.into()), meta),
+            Routed::Handler
+        );
     }
 
     /// The top left of the grid of a tab in window pixels.

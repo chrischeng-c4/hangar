@@ -119,12 +119,16 @@ fn a_cancel_sends_nothing_and_clears_the_preedit() {
 }
 
 #[test]
-fn the_runtime_keeps_keys_from_the_program_during_a_preedit() {
+fn keys_do_not_reach_the_program_during_a_preedit() {
     let mut window = Window::sh(&reads(1));
     window.see("ready");
     window.preedit(PREEDIT);
     let control = Modifiers {
         control: true,
+        ..Modifiers::default()
+    };
+    let command = Modifiers {
+        meta: true,
         ..Modifiers::default()
     };
     for (key, modifiers) in [
@@ -138,20 +142,18 @@ fn the_runtime_keeps_keys_from_the_program_during_a_preedit() {
         (Key::ArrowLeft, Modifiers::default()),
         (Key::ArrowRight, Modifiers::default()),
         (Key::Character("c".into()), control),
+        // A shortcut of hangar.
+        (Key::Character("t".into()), command),
     ] {
-        assert!(!window.key(key.clone(), modifiers), "{key:?} was taken");
+        // As the window routes it: the host stops at its composition check.
+        assert_eq!(window.key(key.clone(), modifiers), Routed::Composing);
+        // The runtime refuses the handler and the shortcuts by itself too.
+        let press = KeyPress::new(key.clone(), modifiers);
+        assert!(!window.runtime.key(&press).unwrap(), "{key:?} was taken");
+        assert!(!window.runtime.shortcut(&press).unwrap(), "{key:?} ran");
     }
     // Text that is not from the input method is not taken either.
     window.type_text("q");
-    // Nor do the shortcuts of hangar run.
-    let new_tab = KeyPress::new(
-        Key::Character("t".into()),
-        Modifiers {
-            meta: true,
-            ..Modifiers::default()
-        },
-    );
-    assert!(!window.runtime.shortcut(&new_tab).unwrap());
     assert!(!window.has("session-1"));
     assert!(window.composing() && window.draws(PREEDIT));
 

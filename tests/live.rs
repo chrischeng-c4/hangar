@@ -37,9 +37,15 @@ fn keys_reach_the_program() {
         control: true,
         ..Modifiers::default()
     };
-    assert!(window.key(Key::ArrowUp, Modifiers::default()));
-    assert!(window.key(Key::Tab, Modifiers::default()));
-    assert!(window.key(Key::Character("a".into()), control));
+    assert_eq!(
+        window.key(Key::ArrowUp, Modifiers::default()),
+        Routed::Handler
+    );
+    assert_eq!(window.key(Key::Tab, Modifiers::default()), Routed::Handler);
+    assert_eq!(
+        window.key(Key::Character("a".into()), control),
+        Routed::Handler
+    );
     window.type_text("z");
     window.see("^[[A");
     window.see("^Az");
