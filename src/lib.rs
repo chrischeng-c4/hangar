@@ -8,6 +8,7 @@
 //! plain data with no signals; [`app`] puts it in one Weave signal, and the
 //! view reads that signal.
 
+use crate::strip::Strip;
 mod cells;
 mod dialog;
 mod folder;
@@ -17,10 +18,12 @@ mod look;
 mod new_workspace;
 mod sample;
 mod sessions;
+mod strip;
 pub mod terminal;
 mod view;
 mod wake;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -157,6 +160,8 @@ pub struct Workspace {
     pub selected: usize,
     /// Where new tabs start. `None` is the folder of the launch.
     pub folder: Option<PathBuf>,
+    /// Where its tab strip stands. The view places it, so it is a cell.
+    strip: Cell<Strip>,
 }
 
 impl Workspace {
@@ -166,6 +171,7 @@ impl Workspace {
             sessions,
             selected: 0,
             folder: None,
+            strip: Cell::default(),
         }
     }
 
@@ -185,7 +191,16 @@ pub struct Hangar {
     pub filter: String,
     /// The "New workspace" dialog, while it is open.
     form: Option<Form>,
+    /// The size of the window.
+    window: (f32, f32),
+    /// Counts what the user did to show a tab.
+    moves: u64,
+    /// The list of all tabs is open.
+    tab_list: bool,
 }
+
+/// The size of the window until the host says another.
+const WINDOW: (f32, f32) = (1000., 640.);
 
 impl Default for Hangar {
     /// Sample data, for [`app`]. [`live_app`] does not use it.
@@ -201,6 +216,9 @@ impl Hangar {
             selected: 0,
             filter: String::new(),
             form: None,
+            window: WINDOW,
+            moves: 0,
+            tab_list: false,
         }
     }
 
@@ -502,10 +520,6 @@ pub fn live_app_reading(
         cx.receive(answers, move |answer| {
             take_answer((state, set_state), &asked, answer)
         });
-        let sized = Rc::clone(&sessions);
-        cx.viewport_changed(move |width, height| {
-            sized.set_viewport(width, height) && state.with(|hangar| hangar.form.is_some())
-        });
         let fitted = Rc::clone(&sessions);
         cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
         let attached = Rc::clone(&sessions);
@@ -523,6 +537,17 @@ fn view_of(
     ui: Ui,
 ) -> impl Fn() -> view::V {
     cx.title("hangar");
+    let sized = ui.clone();
+    cx.viewport_changed(move |width, height| {
+        if let Some(sessions) = &sized {
+            sessions.set_viewport(width, height);
+        }
+        let changed = state.with(|hangar| hangar.window != (width, height));
+        if changed {
+            set_state.update(|hangar| hangar.window = (width, height));
+        }
+        changed
+    });
     let shortcut_ui = ui.clone();
     cx.shortcuts(move || shortcuts(state, set_state, &shortcut_ui));
     move || state.with(|hangar| view::window(hangar, (state, set_state), &ui))
@@ -538,6 +563,7 @@ fn show(state: WriteSignal<Hangar>, ui: &Ui, apply: impl FnOnce(&mut Hangar)) {
     let mut shown = None;
     state.update(|hangar| {
         apply(hangar);
+        hangar.moves += 1;
         shown = hangar.shown_live();
     });
     if let Some(sessions) = ui {
@@ -595,8 +621,13 @@ fn take_folder((state, set_state): Shared, sessions: &Sessions, path: String) {
 
 /// Closes the dialog and gives the keyboard to the terminal that is shown.
 fn close_workspace_dialog((_, set_state): Shared, sessions: &Rc<Sessions>) {
-    let ui = Some(Rc::clone(sessions));
-    show(set_state, &ui, |hangar| hangar.form = None);
+    // Not a move of the user: a strip that was scrolled stays.
+    let mut shown = None;
+    set_state.update(|hangar| {
+        hangar.form = None;
+        shown = hangar.shown_live();
+    });
+    sessions.focus(shown);
 }
 
 /// Create, or Enter: the folder is looked at first.
@@ -704,6 +735,18 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
                 hangar.open_session(session);
             }
         });
+    })
+}
+
+/// Closes the list of all tabs without a choice: the strip stays where it is,
+/// and the keyboard goes back to the terminal.
+fn close_tab_list((state, set_state): Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        set_state.update(|hangar| hangar.tab_list = false);
+        if let Some(sessions) = &ui {
+            sessions.focus(state.with(Hangar::shown_live));
+        }
     })
 }
 

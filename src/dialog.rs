@@ -26,7 +26,7 @@ const ROW_HEIGHT: f32 = 36.;
 const ROWS_IN_SIGHT: usize = 5;
 
 /// Surface's dark theme with the colors the dialog draws with.
-fn theme() -> &'static Theme {
+pub(crate) fn theme() -> &'static Theme {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME.get_or_init(|| {
         let mut theme = Theme::dark();

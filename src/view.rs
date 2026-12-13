@@ -5,14 +5,15 @@
 //! Surface's Material components keep a 48px touch target, and the design is
 //! drawn with 20px to 36px controls.
 
-use std::sync::OnceLock;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
-use surface::{Align, Color, Insets, Length, Node, Role, Style};
+use surface::{Align, Color, Insets, Length, Node, RasterImage, Role, Style};
 use surface_app::{CursorStyle, View};
 use surface_material::{IconSize, MaterialSymbol, Theme, VectorIcon};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use weave_desktop::Action;
+use weave_desktop::{action, Action};
 
 use crate::live::Live;
 use crate::look::{
@@ -21,12 +22,23 @@ use crate::look::{
     WAITING,
 };
 use crate::sessions::Tab;
+use crate::strip::{self, FADE, GAP};
 use crate::terminal::ExitStatus;
 use crate::{
-    close_tab, open_tab, select, start_again, Hangar, Session, Shared, Status, Ui, Workspace,
+    close_tab, close_tab_list, open_tab, select, start_again, Hangar, Session, Shared, Status, Ui,
+    Workspace,
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
+const TOP_BAR_HEIGHT: f32 = 48.;
+const TAB_BAR_HEIGHT: f32 = 40.;
+const TAB_HEIGHT: f32 = 36.;
+/// The space to the right of the tabs and the terminal.
+const MARGIN: f32 = 8.;
+const COUNT_WIDTH: f32 = 56.;
+const NEW_TAB_SIZE: f32 = 32.;
+const TAB_LIST_WIDTH: f32 = 240.;
+const TAB_ROW_HEIGHT: f32 = 36.;
 
 pub(crate) type V = View<Action>;
 
@@ -204,8 +216,13 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
     .children(
         [top_bar(app), body]
             .into_iter()
-            .chain(dialog(app, state, ui)),
+            .chain(dialog(app, state, ui))
+            .chain(tab_list(app, state, ui)),
     )
+}
+
+fn dialog_theme() -> &'static Theme {
+    crate::dialog::theme()
 }
 
 fn dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
@@ -265,7 +282,7 @@ fn top_bar(app: &Hangar) -> V {
     bar(
         "Title bar",
         "title-bar",
-        48.,
+        TOP_BAR_HEIGHT,
         16.,
         [medium(title, 14., ON_SURFACE), spacer(), inline(8., chips)],
     )
@@ -395,7 +412,7 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let mut children = Vec::new();
     match app.current() {
         Some(workspace) => {
-            children.push(tab_bar(workspace, state, ui));
+            children.push(tab_bar(app, workspace, state, ui));
             match workspace.current() {
                 Some(session) => {
                     children.push(context_row(session, ui));
@@ -420,7 +437,7 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
         .id("main")
         .styled(Style::row().grow(1.).clip(true))
         .shrink_to_fit_width();
-    View::new(main).children([View::new(column).children(children), pad(8.)])
+    View::new(main).children([View::new(column).children(children), pad(MARGIN)])
 }
 
 /// A block above the terminal pane or the pane itself, 8px from the sides.
@@ -592,27 +609,264 @@ fn placeholder(session: &Session) -> V {
     ])
 }
 
-fn tab_bar(workspace: &Workspace, state: Shared, ui: &Ui) -> V {
-    let tabs: Vec<V> = workspace
-        .sessions
-        .iter()
-        .enumerate()
-        .map(|(index, session)| tab(index, session, index == workspace.selected, state, ui))
-        .collect();
-    let list = Node::new(Role::TabList, "Sessions")
-        .id("tabs")
-        .styled(Style::row().gap(6.).align(Align::Center).clip(true))
-        .shrink_to_fit_width();
-    let new = icon_button("new-session", "New tab", 32., MaterialSymbol::Add)
-        .on_press(open_tab(state, ui));
+fn tab_bar(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
+    let count = workspace.sessions.len();
+    let widths: Rc<Vec<f32>> = Rc::new(
+        workspace
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| tab_width(session, index == workspace.selected))
+            .collect(),
+    );
+    // What is left of the window for the strip: the side bar, the margin, a
+    // pad of 2px, the two buttons and the gaps between them are taken.
+    let buttons = if count == 0 {
+        NEW_TAB_SIZE + GAP
+    } else {
+        COUNT_WIDTH + NEW_TAB_SIZE + 2. * GAP
+    };
+    let room = app.window.0 - SIDEBAR_WIDTH - MARGIN - 2. - GAP - buttons;
+    let view = strip::content(&widths).min(room).max(0.);
+    let placed = workspace
+        .strip
+        .get()
+        .placed(&widths, workspace.selected, view, app.moves);
+    workspace.strip.set(placed);
+
+    let mut children = vec![pad(2.)];
+    children.push(tab_strip(workspace, widths, view, placed.offset, state, ui));
+    if count > 0 {
+        children.push(count_button(count, state));
+    }
+    children.push(
+        icon_button("new-session", "New tab", NEW_TAB_SIZE, MaterialSymbol::Add)
+            .on_press(open_tab(state, ui)),
+    );
     group(
         "",
         Style::row()
-            .height(Length::Px(40.))
-            .gap(6.)
+            .height(Length::Px(TAB_BAR_HEIGHT))
+            .gap(GAP)
             .align(Align::Center),
-        [pad(2.), View::new(list).children(tabs), new],
+        children,
     )
+}
+
+/// The tabs, of which the part from `offset` is in sight. The wheel and the
+/// trackpad move it, whichever way they turn.
+fn tab_strip(
+    workspace: &Workspace,
+    widths: Rc<Vec<f32>>,
+    view: f32,
+    offset: f32,
+    (state, set_state): Shared,
+    ui: &Ui,
+) -> V {
+    let top = (TAB_BAR_HEIGHT - TAB_HEIGHT) / 2.;
+    let tabs = workspace
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(index, session)| {
+            let selected = index == workspace.selected;
+            tab(
+                index,
+                session,
+                selected,
+                widths[index],
+                (state, set_state),
+                ui,
+            )
+        });
+    let row = Style::row()
+        .width(Length::Px(strip::content(&widths)))
+        .height(Length::Px(TAB_HEIGHT))
+        .gap(GAP)
+        .absolute(Insets {
+            left: Length::Px(-offset),
+            top: Length::Px(top),
+            right: Length::Auto,
+            bottom: Length::Auto,
+        });
+    let (left, right) = strip::cut(offset, &widths, view);
+    let mut children = vec![group("", row, tabs)];
+    if left {
+        children.push(fade(true));
+    }
+    if right {
+        children.push(fade(false));
+    }
+    let style = Style::default()
+        .width(Length::Px(view))
+        .height(Length::Px(TAB_BAR_HEIGHT))
+        .clip(true);
+    let node = Node::new(Role::TabList, "Sessions")
+        .id("tabs")
+        .styled(style);
+    View::new(node)
+        .children(children)
+        .on_scroll_input(move |input| {
+            let strip = state.with(|hangar| Some(hangar.current()?.strip.get()))?;
+            // A wheel that moves nothing does not rebuild the view.
+            let turned = strip.turned(input.delta, &widths, view)?;
+            Some(action(move || {
+                set_state.update(|hangar| {
+                    if let Some(workspace) = hangar.current() {
+                        workspace.strip.set(turned);
+                    }
+                })
+            }))
+        })
+}
+
+/// The strip fading into the window at a side where tabs are cut off.
+fn fade(left: bool) -> V {
+    static RAMPS: OnceLock<[RasterImage; 2]> = OnceLock::new();
+    let ramps = RAMPS.get_or_init(|| [true, false].map(ramp));
+    let (id, image, inset) = if left {
+        ("fade-left", &ramps[0], (Length::Px(0.), Length::Auto))
+    } else {
+        ("fade-right", &ramps[1], (Length::Auto, Length::Px(0.)))
+    };
+    let style = Style::default()
+        .width(Length::Px(FADE))
+        .height(Length::Px(TAB_HEIGHT))
+        .absolute(Insets {
+            left: inset.0,
+            right: inset.1,
+            top: Length::Px((TAB_BAR_HEIGHT - TAB_HEIGHT) / 2.),
+            bottom: Length::Auto,
+        });
+    let node = Node::new(Role::Group, "")
+        .id(id)
+        .styled(style)
+        .raster_image(image.clone());
+    View::new(node)
+}
+
+/// The color of the window, opaque at the outer side and clear at the inner.
+fn ramp(left: bool) -> RasterImage {
+    let (width, height) = (FADE as u32, TAB_HEIGHT as u32);
+    let Color(red, green, blue, _) = SURFACE;
+    let row: Vec<u8> = (0..width)
+        .flat_map(|x| {
+            let outer = if left { width - 1 - x } else { x };
+            [red, green, blue, (outer * 255 / (width - 1)) as u8]
+        })
+        .collect();
+    let pixels: Arc<[u8]> = row.repeat(height as usize).into();
+    RasterImage::new(width, height, pixels).expect("the size fits the pixels")
+}
+
+/// How wide the tab of `session` is, so that all it shows fits.
+fn tab_width(session: &Session, selected: bool) -> f32 {
+    // The status icon and the pads at both ends.
+    let mut parts = vec![4., 16., strip::text_width(&title(session.name()), 13., 500)];
+    if let Some(branch) = &session.branch {
+        parts.push(strip::text_width(branch, 12., 400));
+    }
+    parts.push(strip::text_width(session.program.label(), 11., 400));
+    if selected {
+        parts.push(20.);
+    }
+    parts.push(4.);
+    let gaps = 8. * (parts.len() - 1) as f32;
+    (parts.iter().sum::<f32>() + gaps + 4.).ceil().max(96.)
+}
+
+/// Stays at the end of the strip, and opens the list of all tabs.
+fn count_button(count: usize, (_, set_state): Shared) -> V {
+    let style = Style::row()
+        .width(Length::Px(COUNT_WIDTH))
+        .height(Length::Px(NEW_TAB_SIZE))
+        .radius(16.)
+        .gap(2.)
+        .align(Align::Center)
+        .justify(Align::Center)
+        .background(SURFACE_HIGH)
+        .state_layer(ON_SURFACE);
+    let parts = [
+        medium(&count.to_string(), 12., ON_SURFACE),
+        symbol(
+            "tab-count-symbol",
+            MaterialSymbol::ExpandMore,
+            ON_SURFACE_VARIANT,
+        ),
+    ];
+    control("tab-count", &format!("All tabs, {count}"), style, parts).on_press(action(move || {
+        set_state.update(|hangar| hangar.tab_list = true)
+    }))
+}
+
+/// All tabs of the workspace, below the count button. It is over the window,
+/// so no key reaches the terminal while it is open.
+fn tab_list(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    let workspace = app.current().filter(|_| app.tab_list)?;
+    let top = TOP_BAR_HEIGHT + TAB_BAR_HEIGHT;
+    let right = MARGIN + NEW_TAB_SIZE + GAP;
+    let left = (app.window.0 - right - TAB_LIST_WIDTH).max(MARGIN);
+    let all = TAB_ROW_HEIGHT * workspace.sessions.len() as f32;
+    // The menu pads its items by 8px; 8px stay free below it.
+    let height = all.min(app.window.1 - top - 24.).max(TAB_ROW_HEIGHT);
+    let rows = workspace
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(index, session)| tab_row(index, session, index == workspace.selected, state, ui));
+    let list = Node::new(Role::Group, "Tabs")
+        .id("tab-list-rows")
+        .styled(Style::column().height(Length::Px(height)).clip(true));
+    let list = View::new(list)
+        .children([group("", Style::column(), rows)])
+        .vertical_touch_scroll()
+        .accessibility_scroll_pages();
+    let menu = dialog_theme().menu_at(
+        "tab-list",
+        "All tabs",
+        (left, top),
+        [list],
+        close_tab_list(state, ui),
+    );
+    Some(menu.modal_initial_focus(format!("tab-row-{}", workspace.selected)))
+}
+
+fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
+    let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
+    let mut style = Style::row()
+        .height(Length::Px(TAB_ROW_HEIGHT))
+        .radius(8.)
+        .gap(8.)
+        .align(Align::Center)
+        .state_layer(ON_SURFACE);
+    let ink = if selected {
+        style = style.background(SECONDARY_CONTAINER);
+        ON_SECONDARY_CONTAINER
+    } else {
+        ON_SURFACE
+    };
+    let name = Node::new(Role::Group, "")
+        .styled(Style::row().grow(1.).clip(true))
+        .shrink_to_fit_width();
+    let parts = [
+        pad(0.),
+        icon(&format!("tab-row-{index}-status"), art, color),
+        View::new(name).children([medium(&title(session.name()), 13., ink)]),
+        text(session.program.label(), 11., OUTLINE),
+        pad(0.),
+    ];
+    let label = format!("{}, {}", session.name(), session.program.label());
+    let id = format!("tab-row-{index}");
+    // The row does not clip: a clip with an ID would take the wheel from the
+    // list around it.
+    let node = Node::new(Role::MenuItem, &label).id(id).styled(style);
+    View::new(node)
+        .children(parts)
+        .cursor(CursorStyle::Pointer)
+        .on_press(select(state.1, ui, move |hangar| {
+            hangar.select_session(index);
+            hangar.tab_list = false;
+        }))
 }
 
 /// A folder name as a tab shows it: a long one must not push the rest of the
@@ -630,7 +884,7 @@ fn title(name: &str) -> String {
     name.to_owned()
 }
 
-fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
+fn tab(index: usize, session: &Session, selected: bool, width: f32, state: Shared, ui: &Ui) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
     let mut parts = vec![
         pad(4.),
@@ -642,10 +896,12 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
     }
     parts.push(text(session.program.label(), 11., OUTLINE));
     let mut style = Style::row()
-        .height(Length::Px(36.))
+        .width(Length::Px(width))
+        .height(Length::Px(TAB_HEIGHT))
         .radius(8.)
         .gap(8.)
         .align(Align::Center)
+        .justify(Align::Center)
         .state_layer(ON_SURFACE);
     if selected {
         style = style.background(SURFACE_HIGH);
@@ -671,13 +927,9 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
             .background(PRIMARY);
         parts.push(group("", indicator, []));
     }
-    let mut node = Node::new(Role::Tab, session.name())
+    let node = Node::new(Role::Tab, session.name())
         .id(format!("session-{index}"))
         .styled(style.clip(true));
-    // With many tabs, the others narrow so that the selected one stays.
-    if !selected {
-        node = node.shrink_to_fit_width();
-    }
     View::new(node)
         .children(parts)
         .on_press(select(state.1, ui, move |hangar| {

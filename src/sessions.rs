@@ -163,8 +163,8 @@ impl Sessions {
     }
 
     /// Returns true when the size is another one.
-    pub fn set_viewport(&self, width: f32, height: f32) -> bool {
-        self.viewport.replace((width, height)) != (width, height)
+    pub fn set_viewport(&self, width: f32, height: f32) {
+        self.viewport.set((width, height));
     }
 
     /// Gives the keyboard to the node `id`.

@@ -383,7 +383,7 @@ fn painted(op: &ExtendedPaintOp) -> Option<&surface::PaintOp> {
 }
 
 /// Cells of 8 by 16 pixels, as the harness measures them.
-struct Metrics;
+pub struct Metrics;
 
 impl TextMeasurer for Metrics {
     fn measure(&mut self, text: &str, _: f32, _: Option<f32>) -> (f32, f32) {

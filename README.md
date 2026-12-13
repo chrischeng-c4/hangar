@@ -12,6 +12,7 @@
 ## 結構
 
 - `src/lib.rs`：模型與狀態操作（不依賴 signal，可單獨測試）、`app()`（範例資料）、`live_app()`（真的 shell）、快捷鍵。
+- `src/strip.rs`：分頁列目前捲到哪裡、文字用 app 的字型量起來多寬。
 - `src/view.rs`：畫主視窗（圖示是 Surface 的 Material Symbols）。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、關閉、哪一個在畫面上。
@@ -79,6 +80,17 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 
 尚未實作：關閉 workspace、git branch 偵測、拖曳到邊緣時自動捲動、
 alternate screen 裡的滾輪、游標閃爍、通知。
+
+## 分頁列
+
+分頁放不下時，分頁列可以用滑鼠滾輪或觸控板左右捲動，被切掉的一側淡出。用快捷鍵、點擊、開關分頁、
+切換 workspace 或改變視窗大小之後，選取的分頁會完整捲進畫面；分頁狀態改變不會移動分頁列。
+分頁列右邊的數字按鈕打開所有分頁的清單：點一列（或用 `↑` `↓` 與 `Enter`）切換，`Esc` 關閉。
+
+分頁寬度用 app 的字型量出來。比整個分頁列還寬的分頁（分支名稱很長時）顯示它的結尾和關閉按鈕。
+
+限制：Surface 不提供捲動位置與節點排好的寬度，所以 hangar 自己記捲動位置，並用 `surface-wgpu` 的
+`TextSystem` 另外量一次文字。清單固定 240px 寬。
 
 ## 建立 workspace
 

@@ -14,6 +14,7 @@ surface = { git = "https://github.com/faberline/surface", rev = "a34c5ca7d7be357
 surface-app = { git = "https://github.com/faberline/surface", rev = "a34c5ca7d7be3576bfa43f552c81978bea9609bd" }
 surface-material = { git = "https://github.com/faberline/surface", rev = "a34c5ca7d7be3576bfa43f552c81978bea9609bd" }
 surface-platform = { git = "https://github.com/faberline/surface", rev = "a34c5ca7d7be3576bfa43f552c81978bea9609bd" }
+surface-wgpu = { git = "https://github.com/faberline/surface", rev = "a34c5ca7d7be3576bfa43f552c81978bea9609bd" }
 # The width of a tab name. Surface and alacritty_terminal build both already.
 unicode-segmentation = "1"
 unicode-width = "0.2"
