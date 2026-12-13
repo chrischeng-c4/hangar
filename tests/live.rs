@@ -1,267 +1,15 @@
-//! The window with a running program: `/bin/sh` with fixed commands, driven
-//! through the Surface runtime as the native host drives it.
+//! The window with a running program. The helpers are in `support`.
+
+mod support;
 
 use std::cell::Cell;
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use hangar::terminal::SpawnOptions;
 use hangar::Launch;
-use surface::{CellGrid, TextMeasurer};
-use surface_app::{Event, Key, KeyPress, Modifiers, Runtime, ScrollInput};
-use surface_platform::Clipboard;
-use weave_desktop::WeaveApp;
-
-const PATIENCE: Duration = Duration::from_secs(20);
-
-/// Cells of 8 by 16 pixels.
-struct Metrics;
-
-impl TextMeasurer for Metrics {
-    fn measure(&mut self, text: &str, _: f32, _: Option<f32>) -> (f32, f32) {
-        (text.chars().count() as f32 * 8., 16.)
-    }
-}
-
-struct Window {
-    runtime: Runtime<WeaveApp>,
-    wakes: Receiver<()>,
-    clipboard: Clipboard,
-    size: (f32, f32),
-}
-
-impl Window {
-    fn open(shell: Result<SpawnOptions, String>) -> Self {
-        Self::launching(move || {
-            shell.clone().map(|options| Launch {
-                options,
-                fallback: false,
-            })
-        })
-    }
-
-    /// A window whose tabs run these scripts, in the order they are opened.
-    /// The last one serves all further tabs.
-    fn tabs(scripts: &[&str]) -> Self {
-        let options: Vec<SpawnOptions> = scripts.iter().map(|script| sh(script)).collect();
-        let next = Cell::new(0);
-        Self::launching(move || {
-            let index = next.get().min(options.len() - 1);
-            next.set(index + 1);
-            Ok(Launch {
-                options: options[index].clone(),
-                fallback: false,
-            })
-        })
-    }
-
-    fn launching(launch: impl Fn() -> Result<Launch, String> + 'static) -> Self {
-        let (sender, wakes) = mpsc::channel();
-        let clipboard = Clipboard::memory();
-        let app = hangar::live_app(
-            move || {
-                let _ = sender.send(());
-            },
-            launch,
-            clipboard.clone(),
-        );
-        let mut window = Self {
-            runtime: Runtime::new(app).expect("the view is valid"),
-            wakes,
-            clipboard,
-            size: (1000., 600.),
-        };
-        // The first layout fits the grid; the second shows the new size.
-        window.draw();
-        window.draw();
-        window
-    }
-
-    fn sh(script: &str) -> Self {
-        Self::open(Ok(sh(script)))
-    }
-
-    fn has(&self, id: &str) -> bool {
-        self.runtime.dom().by_id(id).is_some()
-    }
-
-    fn name(&self, id: &str) -> String {
-        let dom = self.runtime.dom();
-        let node = dom
-            .by_id(id)
-            .unwrap_or_else(|| panic!("no node {id} is shown"));
-        dom.get(node).unwrap().name().to_owned()
-    }
-
-    /// Every text in the window, one on each line.
-    fn texts(&self) -> String {
-        let dom = self.runtime.dom();
-        let mut left = vec![dom.by_id("window").unwrap()];
-        let mut texts = String::new();
-        while let Some(node) = left.pop() {
-            texts.push_str(dom.get(node).unwrap().name());
-            texts.push('\n');
-            left.extend(dom.children(node));
-        }
-        texts
-    }
-
-    /// Takes wakes until `done`.
-    fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
-        let deadline = Instant::now() + PATIENCE;
-        while !done(self) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                self.wakes.recv_timeout(left).is_ok(),
-                "no {what}:\n{}",
-                self.texts()
-            );
-            self.runtime.wake().expect("the view is valid");
-            self.draw();
-        }
-    }
-
-    fn press(&mut self, id: &str) {
-        self.runtime.activate(id).unwrap();
-        self.draw();
-        self.draw();
-    }
-
-    fn chord(&mut self, letter: &str) {
-        let meta = Modifiers {
-            meta: true,
-            ..Modifiers::default()
-        };
-        let press = KeyPress::new(Key::Character(letter.into()), meta);
-        assert!(!self.runtime.key(&press).unwrap(), "the terminal took it");
-        assert!(self.runtime.shortcut(&press).unwrap());
-        self.draw();
-        self.draw();
-    }
-
-    fn draw(&mut self) {
-        let (width, height) = self.size;
-        self.runtime
-            .render(width, height, &mut Metrics)
-            .expect("the view is valid");
-    }
-
-    fn grid(&self) -> CellGrid {
-        self.grid_of(0)
-    }
-
-    fn grid_of(&self, session: u64) -> CellGrid {
-        let dom = self.runtime.dom();
-        let id = dom
-            .by_id(&format!("terminal-grid-{session}"))
-            .expect("a terminal is shown");
-        dom.get(id)
-            .unwrap()
-            .cell_grid_value()
-            .expect("the node has a grid")
-            .clone()
-    }
-
-    fn until(&mut self, what: &str, done: impl Fn(&CellGrid) -> bool) -> CellGrid {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            let grid = self.grid();
-            if done(&grid) {
-                return grid;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                self.wakes.recv_timeout(left).is_ok(),
-                "no {what}; screen:\n{}",
-                grid.text()
-            );
-            self.runtime.wake().expect("the view is valid");
-            self.draw();
-        }
-    }
-
-    fn see(&mut self, text: &str) -> CellGrid {
-        self.until(text, |grid| grid.text().contains(text))
-    }
-
-    fn key(&mut self, key: Key, modifiers: Modifiers) -> bool {
-        self.runtime
-            .key(&KeyPress::new(key, modifiers))
-            .expect("the key is handled")
-    }
-
-    fn type_text(&mut self, text: &str) {
-        self.runtime
-            .dispatch(Event::Text(text.into()))
-            .expect("the text is taken");
-    }
-
-    fn enter(&mut self) {
-        assert!(self.key(Key::Enter, Modifiers::default()));
-    }
-
-    fn command(&mut self, letter: &str) {
-        let meta = Modifiers {
-            meta: true,
-            ..Modifiers::default()
-        };
-        assert!(self.key(Key::Character(letter.into()), meta));
-    }
-
-    /// The top left of the grid in window pixels.
-    fn origin(&self) -> (f32, f32) {
-        let id = self.runtime.dom().by_id("terminal-grid-0").unwrap();
-        let bounds = self.runtime.computed().expect("a layout").nodes[id.index()].bounds;
-        (bounds.x, bounds.y)
-    }
-
-    fn pointer(&mut self, event: fn(f32, f32) -> Event, column: f32, row: f32) {
-        self.draw();
-        let (x, y) = self.origin();
-        self.runtime
-            .dispatch(event(x + column * 8. + 1., y + row * 16. + 1.))
-            .expect("the pointer is taken");
-    }
-}
-
-fn sh(script: &str) -> SpawnOptions {
-    let mut options = SpawnOptions::new("/bin/sh", "/")
-        .args(["-c", script])
-        .env("PATH", "/usr/bin:/bin")
-        .env("PS1", "$ ");
-    options.inherit_env = false;
-    options
-}
-
-/// Whether the process is there, as `kill -0` says.
-fn alive(pid: &str) -> bool {
-    std::process::Command::new("/bin/kill")
-        .args(["-0", pid])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
-}
-
-/// The process id in a line `pid:<number>` of the screen.
-fn pid_on(grid: &CellGrid) -> String {
-    let text = grid.text();
-    let after = text.split("pid:").nth(1).expect("a pid on the screen");
-    after.chars().take_while(char::is_ascii_digit).collect()
-}
-
-fn down(x: f32, y: f32) -> Event {
-    Event::PointerDown { x, y }
-}
-
-fn moved(x: f32, y: f32) -> Event {
-    Event::PointerMove { x, y }
-}
-
-fn up(x: f32, y: f32) -> Event {
-    Event::PointerUp { x, y }
-}
+use support::*;
+use surface::CellGrid;
+use surface_app::{Key, Modifiers, ScrollInput};
 
 #[test]
 fn the_terminal_has_the_keyboard_from_the_start() {
@@ -391,7 +139,7 @@ fn the_wheel_scrolls_back_and_typing_returns() {
         Window::sh("i=0; while [ $i -lt 200 ]; do echo line-$i; i=$((i+1)); done; read x");
     window.see("line-199");
     window.draw();
-    let (x, y) = window.origin();
+    let (x, y) = window.origin_of(0);
     let wheel = |delta| ScrollInput {
         position: (x + 40., y + 40.),
         delta: (0., delta),
@@ -468,11 +216,7 @@ fn new_tabs_run_their_own_shells_and_the_close_button_ends_one() {
     window.press("close-0");
     assert!(!window.has("session-1"), "one tab is left");
     assert!(window.grid_of(1).text().contains("got:two"));
-    let deadline = Instant::now() + PATIENCE;
-    while alive(&first) {
-        assert!(Instant::now() < deadline, "process {first} still runs");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_until_gone(&first);
     assert!(alive(&second));
 }
 
@@ -517,21 +261,8 @@ fn output_of_a_tab_in_the_background_wakes_nobody() {
     window.see("line-");
     window.chord("t");
     // What was on the way arrives.
-    while window
-        .wakes
-        .recv_timeout(Duration::from_millis(200))
-        .is_ok()
-    {
-        window.runtime.wake().unwrap();
-        window.draw();
-    }
-    assert!(
-        window
-            .wakes
-            .recv_timeout(Duration::from_millis(500))
-            .is_err(),
-        "a hidden tab woke the window"
-    );
+    window.settle(Duration::from_millis(200));
+    window.assert_quiet(Duration::from_millis(500), "a hidden tab woke the window");
 
     // Its program went on, and its screen is current again.
     let last = |grid: CellGrid| -> u64 {
@@ -545,29 +276,6 @@ fn output_of_a_tab_in_the_background_wakes_nobody() {
     window.press("session-0");
     let first = last(window.grid_of(0));
     window.wait("new output", |w| last(w.grid_of(0)) > first);
-}
-
-/// An empty folder of its own for one test, removed again at its end.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(test: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("hangar-{test}-{}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("a temporary folder");
-        Self(std::fs::canonicalize(path).expect("it is there"))
-    }
-
-    fn folder(&self, name: &str) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::create_dir(&path).expect("a folder");
-        path
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 #[test]
@@ -603,14 +311,7 @@ fn a_folder_that_was_deleted_keeps_its_name() {
     window.enter();
     window.see("removed");
     // A later read, if there is one, has its time.
-    while window
-        .wakes
-        .recv_timeout(Duration::from_millis(300))
-        .is_ok()
-    {
-        window.runtime.wake().unwrap();
-        window.draw();
-    }
+    window.settle(Duration::from_millis(300));
     assert_eq!(window.name("session-0"), "gone soon");
 }
 
@@ -637,13 +338,7 @@ fn a_tab_in_the_background_takes_its_new_name_once() {
     std::fs::write(&gate, "").unwrap();
     window.wait("new name", |w| w.name("session-0") == "behind");
     // The output goes on, but the name stays, so nothing wakes the window.
-    assert!(
-        window
-            .wakes
-            .recv_timeout(Duration::from_millis(500))
-            .is_err(),
-        "a hidden tab woke the window"
-    );
+    window.assert_quiet(Duration::from_millis(500), "a hidden tab woke the window");
 }
 
 #[test]
