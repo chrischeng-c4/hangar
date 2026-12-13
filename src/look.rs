@@ -95,23 +95,29 @@ pub(crate) const CURSOR: Color = PRIMARY;
 pub(crate) const SELECTION: Color = Color::rgb(0x26, 0x4f, 0x78);
 
 /// The 16 ANSI colors: eight normal, then eight bright.
+///
+/// The terminal has a palette of its own. These are plain values and not
+/// the roles of the interface above, so that a change of the interface does
+/// not change the terminal. The six normal colors from red to cyan are read
+/// as text on the terminal background and also carry the default text as a
+/// background.
 pub(crate) const ANSI: [Color; 16] = [
-    SURFACE_HIGH,
-    ERROR,
-    Color::rgb(0x7d, 0xdb, 0xa3),
-    Color::rgb(0xf2, 0xc3, 0x6b),
-    Color::rgb(0x8e, 0xd0, 0xff),
-    Color::rgb(0xdd, 0xb8, 0xff),
-    Color::rgb(0x7f, 0xd8, 0xdc),
-    Color::rgb(0xbd, 0xc8, 0xd1),
-    ON_SURFACE_VARIANT,
-    Color::rgb(0xff, 0xd2, 0xcc),
-    Color::rgb(0xa6, 0xec, 0xc4),
-    Color::rgb(0xff, 0xda, 0x99),
-    Color::rgb(0xbb, 0xe3, 0xff),
-    Color::rgb(0xec, 0xd6, 0xff),
-    Color::rgb(0xae, 0xea, 0xed),
-    Color::rgb(0xff, 0xff, 0xff),
+    Color::rgb(0x1a, 0x2f, 0x38), // black
+    Color::rgb(0xdf, 0x48, 0x3d), // red
+    Color::rgb(0x22, 0x8f, 0x59), // green
+    Color::rgb(0xa6, 0x75, 0x12), // yellow
+    Color::rgb(0x1e, 0x81, 0xd3), // blue
+    Color::rgb(0xa7, 0x60, 0xca), // magenta
+    Color::rgb(0x15, 0x8c, 0x94), // cyan
+    Color::rgb(0xbd, 0xc8, 0xd1), // white
+    Color::rgb(0x8b, 0x9d, 0xa7), // bright black
+    Color::rgb(0xff, 0x8a, 0x80), // bright red
+    Color::rgb(0x6f, 0xdc, 0x9c), // bright green
+    Color::rgb(0xf2, 0xc1, 0x4e), // bright yellow
+    Color::rgb(0x74, 0xc0, 0xff), // bright blue
+    Color::rgb(0xd3, 0xa4, 0xff), // bright magenta
+    Color::rgb(0x62, 0xd6, 0xdc), // bright cyan
+    Color::rgb(0xff, 0xff, 0xff), // bright white
 ];
 
 #[cfg(test)]
@@ -131,6 +137,37 @@ mod tests {
             assert!(has(file, b"calt"));
             assert!(!has(&loaded, b"calt"));
             assert_eq!(loaded.len(), file.len());
+        }
+    }
+
+    /// The relative luminance of WCAG.
+    fn luminance(color: Color) -> f64 {
+        let linear = |channel: u8| {
+            let part = f64::from(channel) / 255.;
+            if part <= 0.040_45 {
+                part / 12.92
+            } else {
+                ((part + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.0) + 0.7152 * linear(color.1) + 0.0722 * linear(color.2)
+    }
+
+    fn contrast(one: Color, other: Color) -> f64 {
+        let (one, other) = (luminance(one), luminance(other));
+        (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    #[test]
+    fn the_normal_colors_read_as_text_and_as_background() {
+        for (index, color) in ANSI.iter().enumerate().take(7).skip(1) {
+            let text = contrast(*color, TERMINAL_BACKGROUND);
+            assert!(text >= 4.5, "color {index} as text: {text:.2}");
+            let background = contrast(TERMINAL_FOREGROUND, *color);
+            assert!(
+                background >= 3.2,
+                "color {index} as background: {background:.2}"
+            );
         }
     }
 

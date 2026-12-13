@@ -59,6 +59,8 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 
 - 16 色、256 色、truecolor、粗體、淡色、底線、反白、中日韓寬字元、游標。
   斜體和刪除線目前不會畫出來（Surface 的 `CellGrid` 還不支援）。
+- 16 個 ANSI 色是終端機自己的色盤（`src/look.rs`），和介面的 Material 色彩分開。一般的紅到青六色當文字時，
+  與終端機背景的對比至少 4.5:1；當背景時，與預設文字的對比至少 3.2:1。
 - 終端機和路徑用 JetBrains Mono 13 px，其他文字用 Roboto Flex；中文由 Surface 內建的 fallback 字型顯示。
   列高 17 px，是字型自己的行高：`CellGrid` 用字型畫框線和區塊字元，設計稿的 20 px 會讓它們斷開。
 - 終端機不做連字。Surface 沒有 font feature 的設定，所以載入時把記憶體中那份 JetBrains Mono 的
