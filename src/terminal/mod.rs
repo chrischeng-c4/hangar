@@ -64,7 +64,7 @@ pub struct SpawnOptions {
     /// The working folder.
     pub cwd: PathBuf,
     /// Variables set for the program. They win over inherited ones and over
-    /// `TERM`, `COLORTERM`, `TERM_PROGRAM` and `LC_CTYPE` set by hangar.
+    /// `TERM`, `COLORTERM`, `TERM_PROGRAM`, `PWD` and `LC_CTYPE` set by hangar.
     pub env: Vec<(OsString, OsString)>,
     /// Start from hangar's own environment. When false, the program gets
     /// only `env` and the terminal variables.

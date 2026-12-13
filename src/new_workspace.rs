@@ -1,0 +1,518 @@
+//! What the "New workspace" dialog holds, and what it asks of the file
+//! system. The questions run on threads of their own: a folder may be large,
+//! or on a disk that does not answer.
+
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// The most folders that are listed.
+const ROWS: usize = 50;
+
+/// Folders of the home folder that macOS guards. Looking into one can make
+/// it ask the user for access, which a list of names must not do.
+const GUARDED: [&str; 7] = [
+    "desktop",
+    "documents",
+    "downloads",
+    "library",
+    "movies",
+    "music",
+    "pictures",
+];
+
+/// Reads on a thread of its own, one text at a time. While a read goes on,
+/// only the newest of the texts that came after waits, so a disk that does
+/// not answer holds one thread and no more.
+pub(crate) struct Newest {
+    waiting: Arc<Mutex<Waiting>>,
+    read: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+#[derive(Default)]
+struct Waiting {
+    next: Option<String>,
+    /// A thread is there to take `next`.
+    busy: bool,
+}
+
+impl Newest {
+    pub fn new(read: impl Fn(String) + Send + Sync + 'static) -> Self {
+        Self {
+            waiting: Arc::default(),
+            read: Arc::new(read),
+        }
+    }
+
+    pub fn ask(&self, text: String) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.next = Some(text);
+        if std::mem::replace(&mut waiting.busy, true) {
+            return;
+        }
+        let (waiting, read) = (Arc::clone(&self.waiting), Arc::clone(&self.read));
+        std::thread::spawn(move || loop {
+            let text = {
+                let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                let next = waiting.next.take();
+                waiting.busy = next.is_some();
+                match next {
+                    Some(text) => text,
+                    None => return,
+                }
+            };
+            read(text);
+        });
+    }
+}
+
+/// A folder that matches what is typed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    /// The path as the field writes it, with the typed `~`.
+    pub path: String,
+    /// The folder is a git checkout.
+    pub git: bool,
+}
+
+/// An answer to a question about the text `text` of the Folder field.
+pub(crate) enum Answer {
+    Listed {
+        text: String,
+        rows: Vec<Row>,
+    },
+    Checked {
+        text: String,
+        folder: Result<PathBuf, &'static str>,
+    },
+}
+
+/// The open dialog.
+#[derive(Default)]
+pub(crate) struct Form {
+    pub folder: String,
+    /// The name, once the user has edited it.
+    pub name: Option<String>,
+    /// The last list that fit what was typed.
+    pub rows: Vec<Row>,
+    /// The text `rows` are for. They stay in sight while another is read.
+    rows_for: String,
+    /// The row the user went to. It is one of `rows`.
+    chosen: Option<usize>,
+    /// Why the folder cannot be used.
+    pub error: Option<&'static str>,
+    /// Create was asked for and the folder is being looked at.
+    pub checking: bool,
+    /// Changes with each folder taken from the list.
+    taken: bool,
+}
+
+impl Form {
+    /// The ID of the Folder field. A text that the app puts into a field
+    /// leaves the caret where it was, and Surface has no way to move it. A
+    /// field with another ID starts with the caret at the end.
+    pub fn folder_field(&self) -> &'static str {
+        if self.taken {
+            "workspace-folder-taken"
+        } else {
+            "workspace-folder"
+        }
+    }
+
+    /// A folder of the list was taken.
+    pub fn take_folder(&mut self, path: String) {
+        self.taken = !self.taken;
+        self.type_folder(path);
+    }
+
+    /// The Folder field has another text.
+    pub fn type_folder(&mut self, text: String) {
+        if text.is_empty() {
+            self.rows.clear();
+        }
+        self.folder = text;
+        self.error = None;
+        self.checking = false;
+        self.chosen = None;
+    }
+
+    /// The folders for the text that is in the field arrived.
+    pub fn list_arrived(&mut self, rows: Vec<Row>) {
+        self.rows = rows;
+        self.rows_for.clone_from(&self.folder);
+        self.chosen = None;
+    }
+
+    /// The chosen row of the list, if the user went to one.
+    pub fn chosen(&self) -> Option<usize> {
+        self.chosen
+    }
+
+    /// Whether the rows are those of the text in the field.
+    fn rows_fit(&self) -> bool {
+        self.rows_for == self.folder && !self.rows.is_empty()
+    }
+
+    /// Goes to the next row, or to the previous one, around the ends.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for Down and Up, which wait for Surface")
+    )]
+    pub fn choose(&mut self, forward: bool) {
+        if !self.rows_fit() {
+            return;
+        }
+        let count = self.rows.len();
+        self.chosen = Some(match self.chosen {
+            Some(row) => crate::step(row, count, forward),
+            None if forward => 0,
+            None => count - 1,
+        });
+    }
+
+    /// The folder that completing the text takes: that of the chosen row, or
+    /// else of the first one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for Tab, which waits for Surface")
+    )]
+    pub fn completion(&self) -> Option<String> {
+        self.rows_fit()
+            .then(|| self.rows[self.chosen.unwrap_or(0)].path.clone())
+    }
+
+    /// What the Name field shows: the last part of the folder until the user
+    /// writes a name.
+    pub fn name_shown(&self, home: Option<&Path>) -> String {
+        match &self.name {
+            Some(name) => name.clone(),
+            None => expanded(&self.folder, home)
+                .map_or_else(String::new, |path| last_part(&without_dots(&path))),
+        }
+    }
+
+    /// The name of the workspace for `folder`.
+    pub fn name_for(&self, folder: &Path) -> String {
+        match self.name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => name.to_owned(),
+            _ => last_part(folder),
+        }
+    }
+}
+
+fn last_part(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .replace(char::is_control, "?")
+}
+
+/// `path` with each `..` taken out along with the part before it. It reads
+/// nothing, so a link before a `..` can make it differ from the disk; the
+/// workspace takes its folder and name from the disk.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            part => plain.push(part),
+        }
+    }
+    plain
+}
+
+/// The path that `text` names, without the spaces around it. `~` stands for
+/// `home`. `None` for a text that is not a full path.
+fn expanded(text: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let text = text.trim();
+    if text == "~" {
+        return home.map(Path::to_path_buf);
+    }
+    match text.strip_prefix("~/") {
+        Some(rest) => home.map(|home| home.join(rest.trim_start_matches('/'))),
+        None => text.starts_with('/').then(|| PathBuf::from(text)),
+    }
+}
+
+/// The folders that match `text`: those in the folder before its last `/`
+/// whose names start with what follows it. Capitals do not matter.
+pub(crate) fn matching(text: &str, home: Option<&Path>) -> Vec<Row> {
+    let text = text.trim();
+    let text = if text == "~" { "~/" } else { text };
+    let Some(cut) = text.rfind('/') else {
+        return Vec::new();
+    };
+    let (parent, typed) = text.split_at(cut + 1);
+    let Some(entries) = expanded(parent, home).and_then(|path| std::fs::read_dir(path).ok()) else {
+        return Vec::new();
+    };
+    let start = typed.to_lowercase();
+    let mut found: Vec<(String, String, std::fs::DirEntry)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            // A name that the field cannot hold is not offered.
+            let name = entry.file_name().into_string().ok()?;
+            let hidden = name.starts_with('.') && !typed.starts_with('.');
+            let lower = name.to_lowercase();
+            let fits = !hidden && lower.starts_with(&start) && !name.contains(char::is_control);
+            fits.then_some((lower, name, entry))
+        })
+        .collect();
+    found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    found
+        .into_iter()
+        .filter_map(|(_, name, entry)| {
+            let git = git_mark(&entry, home)?;
+            Some(Row {
+                path: format!("{parent}{name}"),
+                git,
+            })
+        })
+        .take(ROWS)
+        .collect()
+}
+
+/// Whether the folder behind `entry` gets the git mark. `None` when there is
+/// no folder behind it. The type that the listing gave is used, so that only
+/// a link is followed, and a guarded folder is not looked into.
+fn git_mark(entry: &std::fs::DirEntry, home: Option<&Path>) -> Option<bool> {
+    let kind = entry.file_type().ok()?;
+    let mut folder = entry.path();
+    let closed = if kind.is_symlink() {
+        folder = std::fs::canonicalize(folder).ok()?;
+        if !folder.is_dir() {
+            return None;
+        }
+        // Where a link leads is not what the user typed.
+        guarded_depth(&folder, home).is_some()
+    } else if kind.is_dir() {
+        // Its contents were asked for when it is deeper than the home folder.
+        guarded_depth(&folder, home).is_some_and(|(depth, name)| depth == 1 || name == "library")
+    } else {
+        return None;
+    };
+    Some(!closed && folder.join(".git").exists())
+}
+
+/// For a folder that is or is inside a guarded one: how many levels below the
+/// home folder it is, and the name of the guarded one. Volumes are guarded
+/// too.
+fn guarded_depth(folder: &Path, home: Option<&Path>) -> Option<(usize, String)> {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let folder = lower(folder);
+    if folder.parent() == Some(Path::new("/volumes")) {
+        return Some((1, String::new()));
+    }
+    let rest = folder.strip_prefix(lower(home?)).ok()?;
+    let first = rest.components().next()?.as_os_str().to_str()?;
+    GUARDED
+        .contains(&first)
+        .then(|| (rest.components().count(), first.to_owned()))
+}
+
+/// The folder that `text` names, if a shell can start in it and its files
+/// can be listed. The error is what the field says.
+pub(crate) fn usable(text: &str, home: Option<&Path>) -> Result<PathBuf, &'static str> {
+    const CLOSED: &str = "This folder cannot be opened.";
+    if text.trim().is_empty() {
+        return Err("Enter a folder.");
+    }
+    let path = expanded(text, home).ok_or("Use a full path, or one that starts with ~.")?;
+    let found = std::fs::metadata(&path).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => "There is no such folder.",
+        ErrorKind::NotADirectory => "This is not a folder.",
+        _ => CLOSED,
+    })?;
+    if !found.is_dir() {
+        return Err("This is not a folder.");
+    }
+    // Entering a folder and listing it are two permissions.
+    std::fs::metadata(path.join(".")).map_err(|_| CLOSED)?;
+    std::fs::read_dir(&path).map_err(|_| CLOSED)?;
+    // The last part of such a path is not the name of the folder.
+    if path.components().any(|part| part == Component::ParentDir) {
+        return std::fs::canonicalize(path).map_err(|_| CLOSED);
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tilde_is_the_given_home() {
+        let home = Some(Path::new("/Users/a"));
+        let path = |text: &str| expanded(text, home);
+        assert_eq!(path("~"), Some("/Users/a".into()));
+        assert_eq!(path("~/dev"), Some("/Users/a/dev".into()));
+        assert_eq!(path("~//dev"), Some("/Users/a/dev".into()));
+        assert_eq!(path("/dev"), Some("/dev".into()));
+        assert_eq!(path("~b"), None);
+        assert_eq!(path("dev"), None);
+        assert_eq!(expanded("~", None), None);
+    }
+
+    #[test]
+    fn a_name_is_the_last_part_of_a_folder() {
+        assert_eq!(last_part(Path::new("/a/b/")), "b");
+        assert_eq!(last_part(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn a_text_without_a_folder_part_lists_nothing() {
+        assert!(matching("", None).is_empty());
+        assert!(matching("dev", None).is_empty());
+        assert!(matching("dev/", None).is_empty());
+        assert!(matching("/no such folder here/", None).is_empty());
+    }
+
+    #[test]
+    fn a_path_through_a_file_is_not_a_folder() {
+        let file = std::env::current_exe().unwrap();
+        let through = format!("{}/x", file.display());
+        assert_eq!(usable(&through, None), Err("This is not a folder."));
+    }
+
+    /// A form in which `text` is typed and these folders are listed for it.
+    fn listed(text: &str, paths: &[&str]) -> Form {
+        let mut form = Form::default();
+        form.type_folder(text.to_owned());
+        form.list_arrived(
+            paths
+                .iter()
+                .map(|path| Row {
+                    path: (*path).to_owned(),
+                    git: false,
+                })
+                .collect(),
+        );
+        form
+    }
+
+    #[test]
+    fn no_row_is_chosen_until_one_is_asked_for() {
+        assert_eq!(listed("/a", &["/ab", "/ac"]).chosen(), None);
+    }
+
+    #[test]
+    fn next_and_previous_go_around_the_rows() {
+        let mut form = listed("/a", &["/ab", "/ac", "/ad"]);
+        let mut seen = Vec::new();
+        for forward in [true, true, true, true, false, false] {
+            form.choose(forward);
+            seen.push(form.chosen().unwrap());
+        }
+        assert_eq!(seen, [0, 1, 2, 0, 2, 1]);
+        let mut from_the_end = listed("/a", &["/ab", "/ac", "/ad"]);
+        from_the_end.choose(false);
+        assert_eq!(from_the_end.chosen(), Some(2));
+    }
+
+    #[test]
+    fn completing_takes_the_chosen_row_or_else_the_first() {
+        let mut form = listed("/a", &["/ab", "/ac"]);
+        assert_eq!(form.completion().as_deref(), Some("/ab"));
+        form.choose(true);
+        form.choose(true);
+        assert_eq!(form.completion().as_deref(), Some("/ac"));
+    }
+
+    #[test]
+    fn without_rows_there_is_nothing_to_choose() {
+        let mut form = listed("/a", &[]);
+        form.choose(true);
+        form.choose(false);
+        assert_eq!(form.chosen(), None);
+        assert_eq!(form.completion(), None);
+    }
+
+    #[test]
+    fn rows_of_another_text_are_not_chosen() {
+        let mut form = listed("/a", &["/ab"]);
+        form.choose(true);
+        form.type_folder("/x".to_owned());
+        assert_eq!(form.chosen(), None, "the choice goes with the text");
+        form.choose(true);
+        assert_eq!(form.chosen(), None, "the list is not there yet");
+        assert_eq!(form.completion(), None);
+    }
+
+    #[test]
+    fn a_new_list_has_no_chosen_row() {
+        let mut form = listed("/a", &["/ab", "/ac"]);
+        form.choose(false);
+        form.list_arrived(Vec::new());
+        assert_eq!(form.chosen(), None);
+    }
+
+    /// A home folder of its own with these folders in it.
+    fn home(test: &str, folders: &[&str]) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("hangar-{test}-{}", std::process::id()));
+        for folder in folders {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        std::fs::canonicalize(home).unwrap()
+    }
+
+    /// The listed folders with whether each has the git mark.
+    fn marks(text: &str, home: &Path) -> Vec<(String, bool)> {
+        matching(text, Some(home))
+            .into_iter()
+            .map(|row| (row.path, row.git))
+            .collect()
+    }
+
+    fn row(path: &str, git: bool) -> (String, bool) {
+        (path.to_owned(), git)
+    }
+
+    #[test]
+    fn no_git_mark_looks_into_a_protected_folder_of_the_home() {
+        let home = home(
+            "protected",
+            &[
+                "Desktop/.git",
+                "documents/.git",
+                "documents/repo/.git",
+                "Downloads/.git",
+                "Library/.git",
+                "Library/Mobile Documents/.git",
+                "plain/.git",
+            ],
+        );
+        std::os::unix::fs::symlink(home.join("documents"), home.join("to-documents")).unwrap();
+        std::os::unix::fs::symlink(home.join("plain"), home.join("to-plain")).unwrap();
+        std::fs::write(home.join("file"), "").unwrap();
+        std::os::unix::fs::symlink(home.join("file"), home.join("to-file")).unwrap();
+        let listed = marks("~/", &home);
+        // The folder that the user typed is one they chose to look into.
+        let inside = marks("~/documents/", &home);
+        let library = marks("~/Library/", &home);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(
+            listed,
+            [
+                row("~/Desktop", false),
+                row("~/documents", false),
+                row("~/Downloads", false),
+                row("~/Library", false),
+                row("~/plain", true),
+                row("~/to-documents", false),
+                row("~/to-plain", true),
+            ]
+        );
+        assert_eq!(inside, [row("~/documents/repo", true)]);
+        assert_eq!(library, [row("~/Library/Mobile Documents", false)]);
+    }
+
+    #[test]
+    fn a_volume_is_guarded_and_what_is_on_it_is_not() {
+        let home = Some(Path::new("/Users/someone"));
+        assert!(guarded_depth(Path::new("/Volumes/disk"), home).is_some());
+        assert!(guarded_depth(Path::new("/Volumes/disk/folder"), home).is_none());
+        assert!(guarded_depth(Path::new("/usr/share"), home).is_none());
+    }
+}

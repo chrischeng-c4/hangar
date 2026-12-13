@@ -593,3 +593,16 @@ fn the_records_of_a_job_that_was_killed_go_away() {
     unsafe { libc::kill(job, libc::SIGKILL) };
     assert_eq!(run.state_at("back"), None);
 }
+
+#[test]
+fn the_program_is_told_the_folder_it_starts_in() {
+    // `awk` is not a shell, so it says what it was given. It then waits for a
+    // line, so it does not end with its output on the way. This process has a
+    // PWD of its own, which is not the folder of the program.
+    let says = || {
+        SpawnOptions::new("/usr/bin/awk", "/usr/share")
+            .args([r#"BEGIN { print ENVIRON["PWD"]; getline }"#])
+    };
+    start(says()).see("/usr/share");
+    start(says().env("PWD", "/as/given")).see("/as/given");
+}

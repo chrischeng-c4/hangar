@@ -6,6 +6,8 @@ use surface::Color;
 
 pub(crate) const SURFACE_LOWEST: Color = Color::rgb(0x09, 0x11, 0x15);
 pub(crate) const SURFACE: Color = Color::rgb(0x0f, 0x1d, 0x23);
+/// Behind the dialog's content.
+pub(crate) const DIALOG: Color = Color::rgb(0x14, 0x25, 0x2c);
 pub(crate) const SURFACE_HIGH: Color = Color::rgb(0x1a, 0x2f, 0x38);
 pub(crate) const SECONDARY_CONTAINER: Color = Color::rgb(0x1e, 0x3a, 0x4a);
 pub(crate) const ON_SECONDARY_CONTAINER: Color = Color::rgb(0xcd, 0xe7, 0xf5);

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hangar::terminal::SpawnOptions;
-use hangar::Launch;
+use hangar::{Launch, Reading};
 use surface::{CellGrid, ExtendedPaintOp, Rect, TextMeasurer};
 use surface_app::{Event, ImeEvent, Key, KeyPress, Modifiers, Runtime};
 use surface_platform::Clipboard;
@@ -69,6 +69,19 @@ impl Window {
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
             hangar::live_app(move || wake.wake(), launch, held)
+        });
+        Self { harness, clipboard }
+    }
+
+    /// [`Window::launching`] with a say before the dialog reads a folder.
+    pub fn reading(
+        launch: impl Fn() -> Result<Launch, String> + 'static,
+        before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
+    ) -> Self {
+        let clipboard = Clipboard::memory();
+        let held = clipboard.clone();
+        let harness = Harness::open(1000., 600., move |wake| {
+            hangar::live_app_reading(move || wake.wake(), launch, held, before_read)
         });
         Self { harness, clipboard }
     }

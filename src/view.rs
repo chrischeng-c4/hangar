@@ -13,7 +13,6 @@ use surface_material::{IconSize, MaterialSymbol, Theme, VectorIcon};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use weave_desktop::Action;
-use weave_reactive::WriteSignal;
 
 use crate::live::Live;
 use crate::look::{
@@ -23,14 +22,13 @@ use crate::look::{
 };
 use crate::sessions::Tab;
 use crate::terminal::ExitStatus;
-use crate::{close_tab, open_tab, select, start_again, Hangar, Session, Status, Ui, Workspace};
+use crate::{
+    close_tab, open_tab, select, start_again, Hangar, Session, Shared, Status, Ui, Workspace,
+};
 
 const SIDEBAR_WIDTH: f32 = 264.;
 
 pub(crate) type V = View<Action>;
-
-/// Where a control writes. The view only reads the state it is given.
-type State = WriteSignal<Hangar>;
 
 /// A decorative icon of 16px. The ID only has to be unique.
 fn icon(id: &str, artwork: &VectorIcon, color: Color) -> V {
@@ -40,7 +38,7 @@ fn icon(id: &str, artwork: &VectorIcon, color: Color) -> V {
         .decorative_icon_with_color(id, artwork, IconSize::Dp16, color)
 }
 
-fn symbol(id: &str, symbol: MaterialSymbol, color: Color) -> V {
+pub(crate) fn symbol(id: &str, symbol: MaterialSymbol, color: Color) -> V {
     icon(id, symbol.icon(), color)
 }
 
@@ -107,11 +105,11 @@ fn medium(content: &str, size: f32, color: Color) -> V {
     )
 }
 
-fn mono(content: &str, size: f32, color: Color) -> V {
+pub(crate) fn mono(content: &str, size: f32, color: Color) -> V {
     styled_text(content, type_style(size, color, FONT_FAMILY))
 }
 
-fn group(name: &str, style: Style, children: impl IntoIterator<Item = V>) -> V {
+pub(crate) fn group(name: &str, style: Style, children: impl IntoIterator<Item = V>) -> V {
     View::new(Node::new(Role::Group, name).styled(style)).children(children)
 }
 
@@ -121,13 +119,13 @@ fn inline(gap: f32, children: impl IntoIterator<Item = V>) -> V {
 }
 
 /// An empty box that takes the free space of its row or column.
-fn spacer() -> V {
+pub(crate) fn spacer() -> V {
     group("", Style::default().grow(1.), [])
 }
 
 /// A fixed-width gap. `Style::padding` is the same on all four sides, so
 /// side margins come from these.
-fn pad(width: f32) -> V {
+pub(crate) fn pad(width: f32) -> V {
     group("", Style::default().width(Length::Px(width)), [])
 }
 
@@ -186,7 +184,7 @@ fn sessions_label(count: usize) -> String {
     }
 }
 
-pub fn window(app: &Hangar, state: State, ui: &Ui) -> V {
+pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
     if let Some(sessions) = ui {
         sessions.show(app.shown_live());
     }
@@ -203,7 +201,37 @@ pub fn window(app: &Hangar, state: State, ui: &Ui) -> V {
                 .foreground(ON_SURFACE),
         ),
     )
-    .children([top_bar(app), body])
+    .children(
+        [top_bar(app), body]
+            .into_iter()
+            .chain(dialog(app, state, ui)),
+    )
+}
+
+fn dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    crate::dialog::new_workspace(app.form.as_ref()?, state, ui.as_ref()?)
+}
+
+/// The round button that opens the "New workspace" dialog.
+fn new_workspace_button(state: Shared, ui: &Ui) -> V {
+    let style = Style::row()
+        .width(Length::Px(36.))
+        .height(Length::Px(36.))
+        .radius(18.)
+        .align(Align::Center)
+        .justify(Align::Center)
+        .background(SURFACE_HIGH)
+        .foreground(ON_SURFACE)
+        .state_layer(ON_SURFACE);
+    let art = symbol("new-workspace-symbol", MaterialSymbol::Add, ON_SURFACE);
+    let button = control("new-workspace", "New workspace", style, [art]);
+    // Sample data has nothing to make a workspace from.
+    match ui {
+        Some(_) => button.on_press(crate::change(state.1, |hangar| {
+            hangar.form.get_or_insert_with(Default::default);
+        })),
+        None => button,
+    }
 }
 
 /// The window keeps the title bar of macOS, so this has no window controls.
@@ -243,7 +271,7 @@ fn top_bar(app: &Hangar) -> V {
     )
 }
 
-fn sidebar(app: &Hangar, state: State, ui: &Ui) -> V {
+fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let input = View::new(
         Node::new(Role::TextInput, "Filter workspaces")
             .id("workspace-filter")
@@ -254,23 +282,31 @@ fn sidebar(app: &Hangar, state: State, ui: &Ui) -> V {
                     .grow(1.),
             ),
     )
-    .on_input(move |text| crate::change(state, move |hangar| hangar.filter.clone_from(&text)))
+    .on_input(move |text| crate::change(state.1, move |hangar| hangar.filter.clone_from(&text)))
     .text_input_placeholder("Filter workspaces", ON_SURFACE_VARIANT)
     .center_single_line_text();
     let search = group(
         "",
         Style::row()
+            .grow(1.)
             .height(Length::Px(36.))
             .radius(18.)
             .gap(8.)
             .align(Align::Center)
-            .background(SURFACE_HIGH),
+            .background(SURFACE_HIGH)
+            .clip(true),
         [
             pad(4.),
             symbol("filter-symbol", MaterialSymbol::Search, ON_SURFACE_VARIANT),
             input,
             pad(4.),
         ],
+    );
+
+    let top = group(
+        "",
+        Style::row().gap(8.).align(Align::Center),
+        [search, new_workspace_button(state, ui)],
     );
 
     let visible = app.visible();
@@ -289,7 +325,7 @@ fn sidebar(app: &Hangar, state: State, ui: &Ui) -> V {
     let column = group(
         "",
         Style::column().grow(1.).clip(true),
-        [gap(4.), search, gap(12.), list],
+        [gap(4.), top, gap(12.), list],
     );
     View::new(
         Node::new(Role::Navigation, "Workspaces")
@@ -299,7 +335,7 @@ fn sidebar(app: &Hangar, state: State, ui: &Ui) -> V {
     .children([pad(12.), column, pad(12.)])
 }
 
-fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: State, ui: &Ui) -> V {
+fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Shared, ui: &Ui) -> V {
     let (name_color, count_color) = if selected {
         (ON_SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
     } else {
@@ -350,12 +386,12 @@ fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Sta
         style,
         [pad(8.), names, summary, pad(8.)],
     )
-    .on_press(select(state, ui, move |hangar| {
+    .on_press(select(state.1, ui, move |hangar| {
         hangar.select_workspace(index)
     }))
 }
 
-fn main_area(app: &Hangar, state: State, ui: &Ui) -> V {
+fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let mut children = Vec::new();
     match app.current() {
         Some(workspace) => {
@@ -393,7 +429,7 @@ fn inset(style: Style, child: V) -> V {
 }
 
 /// The terminal of a session, with what has to be said about its shell.
-fn terminal_area(index: usize, session: &Session, state: State, ui: &Ui) -> Vec<V> {
+fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec<V> {
     let pane = |child: V| {
         let style = Style::row().grow(1.).clip(true);
         [inset(style, child), gap(4.)]
@@ -452,10 +488,10 @@ fn terminal_area(index: usize, session: &Session, state: State, ui: &Ui) -> Vec<
 
 /// The button that closes a notice. It goes away with the focus, so the
 /// keyboard returns to the terminal.
-fn dismiss(notice: &str, state: State, ui: &Ui, apply: impl Fn(&mut Hangar) + 'static) -> V {
+fn dismiss(notice: &str, state: Shared, ui: &Ui, apply: impl Fn(&mut Hangar) + 'static) -> V {
     let id = format!("{notice}-dismiss");
     icon_button(&id, "Dismiss notice", 32., MaterialSymbol::Close)
-        .on_press(select(state, ui, apply))
+        .on_press(select(state.1, ui, apply))
 }
 
 /// A line above the terminal pane, with its actions at the right.
@@ -499,7 +535,7 @@ fn failed(
     index: usize,
     id: Option<crate::live::SessionId>,
     error: &str,
-    state: State,
+    state: Shared,
     ui: &Ui,
 ) -> V {
     let mut again = text_button(
@@ -556,7 +592,7 @@ fn placeholder(session: &Session) -> V {
     ])
 }
 
-fn tab_bar(workspace: &Workspace, state: State, ui: &Ui) -> V {
+fn tab_bar(workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     let tabs: Vec<V> = workspace
         .sessions
         .iter()
@@ -594,7 +630,7 @@ fn title(name: &str) -> String {
     name.to_owned()
 }
 
-fn tab(index: usize, session: &Session, selected: bool, state: State, ui: &Ui) -> V {
+fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
     let mut parts = vec![
         pad(4.),
@@ -644,7 +680,7 @@ fn tab(index: usize, session: &Session, selected: bool, state: State, ui: &Ui) -
     }
     View::new(node)
         .children(parts)
-        .on_press(select(state, ui, move |hangar| {
+        .on_press(select(state.1, ui, move |hangar| {
             hangar.select_session(index)
         }))
         .cursor(CursorStyle::Pointer)

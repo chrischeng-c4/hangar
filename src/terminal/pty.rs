@@ -93,7 +93,9 @@ fn command(options: &SpawnOptions) -> Command {
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("TERM_PROGRAM", "hangar")
-        .env_remove("TERM_PROGRAM_VERSION");
+        .env_remove("TERM_PROGRAM_VERSION")
+        // The inherited one names the folder hangar was started in.
+        .env("PWD", &options.cwd);
     // An app started from Finder has no locale, and then programs do not
     // treat the text as UTF-8.
     let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|&name| {

@@ -9,18 +9,21 @@
 //! view reads that signal.
 
 mod cells;
+mod dialog;
 mod folder;
 mod input;
 mod live;
 mod look;
+mod new_workspace;
 mod sample;
 mod sessions;
 pub mod terminal;
 mod view;
 mod wake;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use surface_app::{Key, Modifiers, Shortcut};
 use surface_platform::Clipboard;
@@ -29,6 +32,7 @@ use weave_reactive::{signal, ReadSignal, WriteSignal};
 
 use live::SessionId;
 pub use look::{fonts, FONT_FAMILY};
+use new_workspace::{Answer, Form};
 use sessions::Sessions;
 use terminal::{default_shell, ExitStatus, ProgramStatus, SpawnOptions, State};
 
@@ -151,6 +155,8 @@ pub struct Workspace {
     pub sessions: Vec<Session>,
     /// The tab shown when this workspace is selected.
     pub selected: usize,
+    /// Where new tabs start. `None` is the folder of the launch.
+    pub folder: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -159,6 +165,7 @@ impl Workspace {
             name: name.to_owned(),
             sessions,
             selected: 0,
+            folder: None,
         }
     }
 
@@ -176,6 +183,8 @@ pub struct Hangar {
     pub selected: usize,
     /// Text of the sidebar filter. It hides rows; it does not change `selected`.
     pub filter: String,
+    /// The "New workspace" dialog, while it is open.
+    form: Option<Form>,
 }
 
 impl Default for Hangar {
@@ -191,11 +200,29 @@ impl Hangar {
             workspaces,
             selected: 0,
             filter: String::new(),
+            form: None,
         }
     }
 
     pub fn current(&self) -> Option<&Workspace> {
         self.workspaces.get(self.selected)
+    }
+
+    /// Where new tabs of the current workspace start.
+    fn folder(&self) -> Option<PathBuf> {
+        self.current()?.folder.clone()
+    }
+
+    /// The same for the workspace with the session `id`.
+    fn folder_of(&self, id: SessionId) -> Option<PathBuf> {
+        let has = |w: &&Workspace| w.sessions.iter().any(|s| s.live == Some(id));
+        self.workspaces.iter().find(has)?.folder.clone()
+    }
+
+    /// Adds a workspace at the end and selects it.
+    fn add_workspace(&mut self, workspace: Workspace) {
+        self.workspaces.push(workspace);
+        self.selected = self.workspaces.len() - 1;
     }
 
     /// Sessions with this status, in all workspaces.
@@ -375,6 +402,9 @@ fn step(index: usize, count: usize, forward: bool) -> usize {
     (index + by) % count
 }
 
+/// The state of the window, as the actions read and change it.
+type Shared = (ReadSignal<Hangar>, WriteSignal<Hangar>);
+
 /// The running sessions. `None` when the window shows sample data.
 type Ui = Option<Rc<Sessions>>;
 
@@ -404,6 +434,15 @@ pub fn shell_launch() -> Result<Launch, String> {
     })
 }
 
+/// What the "New workspace" dialog is about to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// The folders that match what is typed.
+    List,
+    /// The folder that Create asks for.
+    Create,
+}
+
 /// The application with one workspace and one shell tab. `launch` is asked
 /// for each new tab; its error is shown in that tab.
 pub fn live_app(
@@ -411,13 +450,32 @@ pub fn live_app(
     launch: impl Fn() -> Result<Launch, String> + 'static,
     clipboard: Clipboard,
 ) -> WeaveApp {
+    live_app_reading(wake, launch, clipboard, |_, _| {})
+}
+
+/// [`live_app`] that calls `before_read` with the typed text, on the thread
+/// that reads, before the dialog reads a folder. A test holds a read back
+/// there, as a disk that does not answer would.
+pub fn live_app_reading(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
+    clipboard: Clipboard,
+    before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
+) -> WeaveApp {
     WeaveApp::new(wake, |cx| {
         // A terminal calls this from its I/O thread. It only queues the ID of
         // the session and wakes the host.
         let (woken, inbox) = cx.channel::<SessionId>();
-        let sessions = Rc::new(Sessions::new(launch, clipboard, woken));
+        let (answered, answers) = cx.channel::<Answer>();
+        let sessions = Rc::new(Sessions::new(
+            launch,
+            clipboard,
+            woken,
+            answered,
+            Arc::new(before_read),
+        ));
         let mut hangar = Hangar::new(vec![Workspace::new("home", Vec::new())]);
-        hangar.open_session(sessions.open());
+        hangar.open_session(sessions.open(None));
         let first = hangar.shown_live();
         let (state, set_state) = signal(hangar);
         // Output can arrive far more often than the window draws.
@@ -440,6 +498,14 @@ pub fn live_app(
                 set_state.update(|hangar| hangar.session_changed(id, exit, report.as_ref()));
             }
         });
+        let asked = Rc::clone(&sessions);
+        cx.receive(answers, move |answer| {
+            take_answer((state, set_state), &asked, answer)
+        });
+        let sized = Rc::clone(&sessions);
+        cx.viewport_changed(move |width, height| {
+            sized.set_viewport(width, height) && state.with(|hangar| hangar.form.is_some())
+        });
         let fitted = Rc::clone(&sessions);
         cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
         let attached = Rc::clone(&sessions);
@@ -459,7 +525,7 @@ fn view_of(
     cx.title("hangar");
     let shortcut_ui = ui.clone();
     cx.shortcuts(move || shortcuts(state, set_state, &shortcut_ui));
-    move || state.with(|hangar| view::window(hangar, set_state, &ui))
+    move || state.with(|hangar| view::window(hangar, (state, set_state), &ui))
 }
 
 /// An action that applies one change to the state.
@@ -502,30 +568,124 @@ fn select_workspace_at(
     })
 }
 
-/// A new tab: a shell, or a sample one when nothing runs.
-fn new_session(ui: &Ui) -> Session {
+/// Takes the text of the Folder field, and asks which folders match it.
+fn type_folder((_, set_state): Shared, sessions: &Sessions, text: String) {
+    if !text.is_empty() {
+        sessions.list(text.clone());
+    }
+    set_state.update(|hangar| {
+        if let Some(form) = &mut hangar.form {
+            form.type_folder(text);
+        }
+    });
+}
+
+/// Takes a folder of the list. Typing goes on at its end.
+fn take_folder((state, set_state): Shared, sessions: &Sessions, path: String) {
+    sessions.list(path.clone());
+    set_state.update(|hangar| {
+        if let Some(form) = &mut hangar.form {
+            form.take_folder(path);
+        }
+    });
+    if let Some(field) = state.with(|hangar| hangar.form.as_ref().map(Form::folder_field)) {
+        sessions.focus_node(field);
+    }
+}
+
+/// Closes the dialog and gives the keyboard to the terminal that is shown.
+fn close_workspace_dialog((_, set_state): Shared, sessions: &Rc<Sessions>) {
+    let ui = Some(Rc::clone(sessions));
+    show(set_state, &ui, |hangar| hangar.form = None);
+}
+
+/// Create, or Enter: the folder is looked at first.
+fn submit_workspace((_, set_state): Shared, sessions: &Sessions) {
+    set_state.update(|hangar| {
+        // One look at a time: a second Create while it goes on adds nothing.
+        if let Some(form) = hangar.form.as_mut().filter(|form| !form.checking) {
+            form.error = None;
+            form.checking = true;
+            sessions.check(form.folder.clone());
+        }
+    });
+}
+
+/// Takes an answer about the folder. One about a text that is no longer
+/// there is dropped.
+fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answer) {
+    let fits = |text: &str| {
+        state.with(|hangar| hangar.form.as_ref().is_some_and(|form| form.folder == text))
+    };
+    match answer {
+        Answer::Listed { text, rows } => {
+            if fits(&text) {
+                set_state.update(|hangar| {
+                    if let Some(form) = &mut hangar.form {
+                        form.list_arrived(rows);
+                    }
+                });
+            }
+        }
+        Answer::Checked { text, folder } => {
+            let asked = fits(&text)
+                && state.with(|hangar| hangar.form.as_ref().is_some_and(|form| form.checking));
+            if !asked {
+                return;
+            }
+            match folder {
+                Ok(folder) => create_workspace(set_state, sessions, &folder),
+                Err(reason) => set_state.update(|hangar| {
+                    if let Some(form) = &mut hangar.form {
+                        form.error = Some(reason);
+                        form.checking = false;
+                    }
+                }),
+            }
+        }
+    }
+}
+
+/// Closes the dialog and shows a new workspace with one shell in `folder`.
+fn create_workspace(state: WriteSignal<Hangar>, sessions: &Rc<Sessions>, folder: &Path) {
+    let session = sessions.open(Some(folder));
+    let ui = Some(Rc::clone(sessions));
+    show(state, &ui, |hangar| {
+        let Some(form) = hangar.form.take() else {
+            return;
+        };
+        let mut workspace = Workspace::new(&form.name_for(folder), vec![session]);
+        workspace.folder = Some(folder.to_path_buf());
+        hangar.add_workspace(workspace);
+        // So that the side bar shows it.
+        hangar.filter.clear();
+    });
+}
+
+/// A new tab: a shell in `folder`, or a sample one when nothing runs.
+fn new_session(ui: &Ui, folder: Option<PathBuf>) -> Session {
     match ui {
-        Some(sessions) => sessions.open(),
+        Some(sessions) => sessions.open(folder.as_deref()),
         None => Session::new("~", None, Program::Shell, Status::Idle),
     }
 }
 
-fn open_tab(state: WriteSignal<Hangar>, ui: &Ui) -> Action {
+fn open_tab((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        let session = new_session(&ui);
-        show(state, &ui, |hangar| hangar.open_session(session));
+        let session = new_session(&ui, state.with(Hangar::folder));
+        show(set_state, &ui, |hangar| hangar.open_session(session));
     })
 }
 
 /// Closes the tab at `index`, or the selected one. A workspace that runs
 /// shells does not stay without one.
-fn close_tab(state: WriteSignal<Hangar>, ui: &Ui, index: Option<usize>) -> Action {
+fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut closed = None;
         let mut empty = false;
-        state.update(|hangar| {
+        set_state.update(|hangar| {
             let Some(workspace) = hangar.current() else {
                 return;
             };
@@ -538,8 +698,8 @@ fn close_tab(state: WriteSignal<Hangar>, ui: &Ui, index: Option<usize>) -> Actio
                 sessions.close(id);
             }
         }
-        let next = (empty && ui.is_some()).then(|| new_session(&ui));
-        show(state, &ui, |hangar| {
+        let next = (empty && ui.is_some()).then(|| new_session(&ui, state.with(Hangar::folder)));
+        show(set_state, &ui, |hangar| {
             if let Some(session) = next {
                 hangar.open_session(session);
             }
@@ -548,15 +708,15 @@ fn close_tab(state: WriteSignal<Hangar>, ui: &Ui, index: Option<usize>) -> Actio
 }
 
 /// Replaces the program of the session `id` with a new shell, in its tab.
-fn start_again(state: WriteSignal<Hangar>, ui: &Ui, id: SessionId) -> Action {
+fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
     let ui = ui.clone();
     action(move || {
         let Some(sessions) = &ui else {
             return;
         };
         sessions.close(id);
-        let next = sessions.open();
-        show(state, &ui, |hangar| {
+        let next = sessions.open(state.with(|hangar| hangar.folder_of(id)).as_deref());
+        show(set_state, &ui, |hangar| {
             if let Some(session) = hangar.live_session(id) {
                 *session = next;
             }
@@ -583,8 +743,8 @@ fn shortcuts(
     let to = |apply: fn(&mut Hangar)| select(set_state, ui, apply);
     let mut shortcuts = vec![
         Shortcut::new(key("j"), command, to(Hangar::select_next_waiting)),
-        Shortcut::new(key("t"), command, open_tab(set_state, ui)),
-        Shortcut::new(key("w"), command, close_tab(set_state, ui, None)),
+        Shortcut::new(key("t"), command, open_tab((state, set_state), ui)),
+        Shortcut::new(key("w"), command, close_tab((state, set_state), ui, None)),
         Shortcut::new(Key::ArrowLeft, command, to(Hangar::previous_tab)),
         Shortcut::new(Key::ArrowRight, command, to(Hangar::next_tab)),
         Shortcut::new(Key::ArrowUp, command, to(Hangar::previous_workspace)),
@@ -774,6 +934,60 @@ mod tests {
         };
         let press = KeyPress::new(Key::Character(text.to_owned()), modifiers);
         runtime.shortcut(&press).unwrap()
+    }
+
+    #[test]
+    fn sample_data_has_no_workspace_to_make() {
+        let mut ui = runtime(shown_hangar());
+        ui.activate("new-workspace").ok();
+        assert!(ui.dom().by_id("new-workspace-dialog").is_none());
+    }
+
+    /// The window with a shell that does not start and with `form` open.
+    fn with_dialog(form: Form) -> Runtime<WeaveApp> {
+        let app = WeaveApp::new(
+            || {},
+            |cx| {
+                let (woken, _) = cx.channel();
+                let (answered, _) = cx.channel();
+                let sessions = Sessions::new(
+                    || Err("no shell".to_owned()),
+                    Clipboard::memory(),
+                    woken,
+                    answered,
+                    Arc::new(|_, _| {}),
+                );
+                let mut hangar = shown_hangar();
+                hangar.form = Some(form);
+                view_of(cx, signal(hangar), Some(Rc::new(sessions)))
+            },
+        );
+        Runtime::new(app).expect("the view is valid")
+    }
+
+    #[test]
+    fn only_the_chosen_row_of_the_list_is_filled() {
+        let mut form = Form::default();
+        form.type_folder("/a".to_owned());
+        form.list_arrived(
+            ["/ab", "/ac"]
+                .map(|path| new_workspace::Row {
+                    path: path.to_owned(),
+                    git: false,
+                })
+                .into(),
+        );
+        form.choose(false);
+        let ui = with_dialog(form);
+        let fill = |row: &str| {
+            let dom = ui.dom();
+            dom.get(dom.by_id(row).expect("a row"))
+                .unwrap()
+                .style()
+                .background
+        };
+        assert_eq!(fill("folder-row-1"), look::SECONDARY_CONTAINER);
+        assert_ne!(fill("folder-row-0"), look::SECONDARY_CONTAINER);
     }
 
     #[test]

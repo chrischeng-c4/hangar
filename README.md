@@ -15,6 +15,8 @@
 - `src/view.rs`：畫主視窗（圖示是 Surface 的 Material Symbols）。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、關閉、哪一個在畫面上。
+- `src/dialog.rs`：「New workspace」對話框（Surface 的 basic dialog 與 outlined text field）。
+- `src/new_workspace.rs`：對話框的內容，以及列出、檢查資料夾（在自己的 thread 上）。
 - `src/wake.rs`：限制終端機喚醒視窗的頻率。
 - `src/cells.rs`：把畫面快照轉成 Surface 的 `CellGrid`（顏色、樣式、選取範圍）。
 - `src/input.rs`：把按鍵與貼上的文字編碼成送進 PTY 的位元組。
@@ -75,8 +77,25 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 - 文字與輸入法的組字由游標位置的輸入框接收；程式把游標隱藏起來時，仍放在游標所在的位置。
 - 拖曳滑鼠選取，`⌘C` 複製、`⌘V` 貼上；程式開啟 bracketed paste 時會使用它。
 
-尚未實作：新增或關閉 workspace、git branch 偵測、拖曳到邊緣時自動捲動、
+尚未實作：關閉 workspace、git branch 偵測、拖曳到邊緣時自動捲動、
 alternate screen 裡的滾輪、游標閃爍、通知。
+
+## 建立 workspace
+
+側欄篩選欄旁的 `+` 開啟「New workspace」對話框。
+
+- Folder 填完整路徑，`~` 是家目錄。下面列出符合的資料夾（不分大小寫，最多 50 個，清單可捲動），
+  git checkout（包含 `.git` 是檔案的 worktree）標示 `git`。不列檔案；隱藏資料夾只在打了 `.` 時列出。點一列就採用它。
+- Name 跟著資料夾名稱，改過之後就不再跟著；清空時用資料夾名稱。
+- Create 或 Enter 只接受存在且打得開的資料夾，否則欄位顯示原因。Cancel 或 Esc 關閉。
+- 新的 workspace 排在最後並被選取，開一個在該資料夾的 shell。之後的新分頁也從該資料夾開始；
+  家目錄那個 workspace 照舊。
+- 對話框開著時，視窗快捷鍵不作用。
+- 列資料夾和檢查資料夾都在別的 thread，慢的磁碟不會卡住視窗。
+
+限制：還不能用 `↑` `↓` 選取、用 `Tab` 補完（Surface 的文字欄位沒有提供按鍵處理）；關閉對話框後鍵盤回到終端機，
+就算開啟前游標在篩選欄；Create 是文字按鈕，欄位是 Surface 的樣式，和設計稿不完全相同。
+workspace 不能關閉、改名或排序，重開 hangar 後也不保留。
 
 ## Agent 狀態
 
@@ -113,7 +132,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | `⌘↑` `⌘↓` | 上一個、下一個 workspace |
 | `⌘J` | 跳到下一個等待中的 session |
 
-這些按鍵不會送給終端機裡的程式。游標在篩選欄位時也一樣作用，`⌘←` `⌘→` 不會拿來移動欄位裡的文字。
+對話框開著時這些按鍵都不作用。這些按鍵不會送給終端機裡的程式。游標在篩選欄位時也一樣作用，`⌘←` `⌘→` 不會拿來移動欄位裡的文字。
 
 設計稿在 `design/main-window.html`（截圖 `design/main-window.png`），來自 Stitch 專案「Hangar Design」。
 
