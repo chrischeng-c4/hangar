@@ -122,14 +122,17 @@ export CARGO_TARGET_DIR=/tmp/cargo-target/hangar-main
 CARGO_BUILD_JOBS=2 cap cargo run
 ```
 
-第一次建置要抓取 Weave 和 Surface。如果 Cargo 因為 GitHub 認證而抓不到，而這台機器用 SSH 連 GitHub，
-可以只在當次指令改走 SSH：
+第一次建置要抓取 Weave、Surface 和 jet-bridge。三個都是 public repo，Cargo 用 HTTPS 抓取，不需要登入。
 
-```sh
-CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1 \
-  GIT_CONFIG_KEY_0=url.git@github.com:faberline/.insteadOf \
-  GIT_CONFIG_VALUE_0=https://github.com/faberline/ cargo fetch
-```
+## CI 與工具鏈
+
+`.github/workflows/ci.yml` 在每個 pull request 和 `main` 的每次 push 執行 `lint` → `test-workspace` → `gate`，
+依照 [CI standard](https://github.com/faberline/aw/blob/main/docs/standards/ci.md)。
+
+- 工具鏈版本固定在 `rust-toolchain.toml`，和 `ci.yml` 裡的 `toolchain:` 要一致。只有 rustup 的 `cargo` 會讀這個檔案；
+  `PATH` 上先找到別的 `cargo`（例如 Homebrew）時，版本會不同，而且不會有任何提示。
+- hangar 用到只有 macOS 才有的系統呼叫，無法在 Linux 上編譯，所以 `lint` 和 `test-workspace` 在 `macos-26`
+  runner 上執行，只有 `gate` 在 Linux。private repo 的 macOS 分鐘數比 Linux 貴很多。
 
 ## 截圖與自動操作
 

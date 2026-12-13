@@ -1,0 +1,5 @@
+# Keep the version equal to the `toolchain:` inputs in .github/workflows/ci.yml.
+# Only rustup reads this file; a cargo installed by another manager ignores it.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
