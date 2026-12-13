@@ -301,6 +301,7 @@ impl Window {
     pub fn draws(&self, text: &str) -> bool {
         self.frame.ops.iter().any(|op| match op {
             surface::PaintOp::Text { text: run, .. }
+            | surface::PaintOp::StyledText { text: run, .. }
             | surface::PaintOp::EditableText { text: run, .. } => run.contains(text),
             _ => false,
         })

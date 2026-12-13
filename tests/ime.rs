@@ -1,0 +1,285 @@
+//! Input methods, with Zhuyin as the example, and no window: the events go
+//! through the Surface runtime as the native host sends them.
+//!
+//! What the native host and macOS decide themselves is not covered here.
+
+mod support;
+
+use std::time::Duration;
+
+use hangar::terminal::SpawnOptions;
+use support::*;
+use surface::CellFlags;
+use surface_app::{ImeEvent, Key, KeyPress, Modifiers};
+
+/// What is composed before "你" is chosen.
+const PREEDIT: &str = "ㄋㄧˇ";
+
+/// A script that prints the first `count` bytes it gets, in hexadecimal.
+/// Nothing else of its input shows on the screen.
+fn reads(count: usize) -> String {
+    format!("stty -echo -icanon; echo ready; head -c {count} | od -An -tx1; echo end; read x")
+}
+
+/// The bytes that `od` printed, with one space between them.
+fn bytes_on(screen: &str) -> String {
+    let after = screen.split("ready").nth(1).expect("the program is ready");
+    let dump = after.split("end").next().expect("a dump");
+    dump.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The next byte the program of `session` gets is `z`: nothing that was
+/// done before reached it.
+fn assert_nothing_was_sent(window: &mut Window, session: u64) {
+    window.type_text("z");
+    window.wait("the dump", |w| w.grid_of(session).text().contains("end"));
+    assert_eq!(bytes_on(&window.grid_of(session).text()), "7a");
+}
+
+fn commit(text: &str) -> ImeEvent {
+    ImeEvent::Commit(text.to_owned())
+}
+
+/// Nothing of a composition is left.
+fn assert_no_preedit(window: &Window, session: u64) {
+    assert!(!window.composing());
+    let editor = window.runtime.editor(&format!("terminal-input-{session}"));
+    assert!(editor.is_none_or(|editor| editor.composition().is_none()));
+    assert!(!window.draws(PREEDIT), "the preedit is still drawn");
+}
+
+#[test]
+fn a_preedit_is_shown_and_sends_nothing() {
+    let mut window = Window::sh(&reads(1));
+    window.see("ready");
+    let before = window.grid().text();
+    window.preedit(PREEDIT);
+    assert!(window.composing());
+    assert!(window.draws(PREEDIT));
+    assert_eq!(
+        window.runtime.editor("terminal-input-0").unwrap().value(),
+        ""
+    );
+    window.settle(Duration::from_millis(200));
+    assert_eq!(window.grid().text(), before);
+
+    window.ime(ImeEvent::Cancel);
+    assert_nothing_was_sent(&mut window, 0);
+}
+
+#[test]
+fn a_commit_is_sent_once_as_utf_8() {
+    let mut window = Window::sh(&reads(7));
+    window.see("ready");
+    window.preedit(PREEDIT);
+    // The native host gets an empty preedit right before the commit.
+    window.preedit("");
+    window.ime(commit("你好"));
+    assert_no_preedit(&window, 0);
+    // A second copy would come before this.
+    window.type_text(".");
+    window.wait("the dump", |w| w.grid().text().contains("end"));
+    assert_eq!(bytes_on(&window.grid().text()), "e4 bd a0 e5 a5 bd 2e");
+}
+
+#[test]
+fn committed_chinese_takes_two_cells_each() {
+    let mut window = Window::sh("echo ready; read line; read x");
+    window.see("ready");
+    window.preedit(PREEDIT);
+    window.ime(commit("你好"));
+    let grid = window.see("你好");
+    let row = grid.row(1);
+    for (column, character) in [(0, '你'), (2, '好')] {
+        assert_eq!(row[column].character, character);
+        assert!(row[column].flags.contains(CellFlags::WIDE));
+        assert_eq!(row[column + 1].character, '\0');
+    }
+    assert_eq!(grid.cursor_state().expect("a cursor").column, 4);
+}
+
+#[test]
+fn a_cancel_sends_nothing_and_clears_the_preedit() {
+    // Escape in the input method: a cancel, or only an empty preedit.
+    for cancel in [
+        ImeEvent::Cancel,
+        ImeEvent::Preedit {
+            text: String::new(),
+            selection: None,
+        },
+    ] {
+        let mut window = Window::sh(&reads(1));
+        window.see("ready");
+        window.preedit(PREEDIT);
+        window.ime(cancel);
+        assert!(!window.composing());
+        assert!(!window.draws(PREEDIT));
+        assert_nothing_was_sent(&mut window, 0);
+    }
+}
+
+#[test]
+fn the_runtime_keeps_keys_from_the_program_during_a_preedit() {
+    let mut window = Window::sh(&reads(1));
+    window.see("ready");
+    window.preedit(PREEDIT);
+    let control = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    for (key, modifiers) in [
+        (Key::Enter, Modifiers::default()),
+        (Key::Backspace, Modifiers::default()),
+        (Key::Delete, Modifiers::default()),
+        (Key::Escape, Modifiers::default()),
+        (Key::Tab, Modifiers::default()),
+        (Key::ArrowUp, Modifiers::default()),
+        (Key::ArrowDown, Modifiers::default()),
+        (Key::ArrowLeft, Modifiers::default()),
+        (Key::ArrowRight, Modifiers::default()),
+        (Key::Character("c".into()), control),
+    ] {
+        assert!(!window.key(key.clone(), modifiers), "{key:?} was taken");
+    }
+    // Text that is not from the input method is not taken either.
+    window.type_text("q");
+    // Nor do the shortcuts of hangar run.
+    let new_tab = KeyPress::new(
+        Key::Character("t".into()),
+        Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        },
+    );
+    assert!(!window.runtime.shortcut(&new_tab).unwrap());
+    assert!(!window.has("session-1"));
+    assert!(window.composing() && window.draws(PREEDIT));
+
+    window.ime(ImeEvent::Cancel);
+    assert_nothing_was_sent(&mut window, 0);
+}
+
+#[test]
+fn keys_reach_the_program_again_once_the_preedit_is_empty() {
+    let mut window = Window::sh(&reads(1));
+    window.see("ready");
+    window.preedit(PREEDIT);
+    // The last symbol was deleted in the input method.
+    window.preedit("");
+    window.enter();
+    window.wait("the dump", |w| w.grid().text().contains("end"));
+    // Enter is a carriage return; the terminal turns it into a line feed.
+    assert_eq!(bytes_on(&window.grid().text()), "0a");
+}
+
+#[test]
+fn a_tab_switch_drops_the_preedit() {
+    let script = reads(1);
+    let mut window = Window::tabs(&[&script, &script]);
+    window.see("ready");
+    window.chord("t");
+    window.wait("second tab", |w| w.grid_of(1).text().contains("ready"));
+    window.press("session-0");
+    window.preedit(PREEDIT);
+
+    window.press("session-1");
+    assert_eq!(window.runtime.focused(), Some("terminal-input-1"));
+    assert_no_preedit(&window, 1);
+    // The host sends a late commit to the field that composed. It is gone.
+    assert!(!window.ime_for("terminal-input-0", commit("你")));
+    assert_nothing_was_sent(&mut window, 1);
+
+    window.press("session-0");
+    assert_no_preedit(&window, 0);
+    assert_nothing_was_sent(&mut window, 0);
+}
+
+#[test]
+fn output_during_a_preedit_keeps_it() {
+    let scratch = Scratch::new("ime-output");
+    let gate = scratch.0.join("go");
+    let mut options = sh("stty -echo -icanon; echo ready; \
+         while [ ! -e \"$GATE\" ]; do sleep 0.02; done; echo more; \
+         head -c 3 | od -An -tx1; echo end; read x");
+    options.env.push(("GATE".into(), gate.clone().into()));
+    let mut window = Window::open(Ok(options));
+    window.see("ready");
+    window.preedit(PREEDIT);
+    let before = window.caret();
+
+    std::fs::write(&gate, "").unwrap();
+    window.see("more");
+    assert!(window.composing() && window.draws(PREEDIT));
+    // The preedit stays at the cursor, one row further down.
+    let after = window.caret();
+    assert_eq!(after.x, before.x);
+    assert!(after.y > before.y, "{before:?} {after:?}");
+
+    window.ime(commit("你"));
+    window.wait("the dump", |w| w.grid().text().contains("end"));
+    let screen = window.grid().text();
+    let dump = screen.split("more").nth(1).unwrap().split("end").next();
+    let bytes: Vec<&str> = dump.unwrap().split_whitespace().collect();
+    assert_eq!(bytes, ["e4", "bd", "a0"]);
+}
+
+#[test]
+fn the_exit_of_the_shell_leaves_the_preedit_harmless() {
+    let scratch = Scratch::new("ime-exit");
+    let gate = scratch.0.join("go");
+    let mut first: SpawnOptions =
+        sh("echo ready; while [ ! -e \"$GATE\" ]; do sleep 0.02; done; exit 0");
+    first.env.push(("GATE".into(), gate.clone().into()));
+    let mut window = Window::open(Ok(first));
+    window.see("ready");
+    window.preedit(PREEDIT);
+
+    std::fs::write(&gate, "").unwrap();
+    window.wait("exit notice", |w| w.has("shell-exit"));
+    // Nothing ends the composition: the input method still has it.
+    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+    assert!(window.composing() && window.draws(PREEDIT));
+    // The notice takes some rows, so the blank end of the screen is left out.
+    let screen = window.grid().text().trim_end().to_owned();
+    window.ime(commit("你"));
+    assert_no_preedit(&window, 0);
+    assert_eq!(window.grid().text().trim_end(), screen);
+}
+
+/// The height of a row of the grid: hangar asks for it in pixels.
+const ROW: f32 = 17.;
+
+/// The top left of the cell of the terminal cursor, in window pixels.
+fn cursor_at(window: &Window) -> (f32, f32) {
+    let grid = window.grid();
+    let cursor = grid.cursor_state().expect("a cursor");
+    let (x, y) = window.origin_of(0);
+    (x + cursor.column as f32 * 8., y + cursor.row as f32 * ROW)
+}
+
+#[test]
+fn the_candidate_window_follows_the_terminal_cursor() {
+    let mut window = Window::sh("echo one; printf 'two> '; read x; printf '\\033[10;20H'; read x");
+    window.see("two>");
+    let (x, y) = cursor_at(&window);
+    let caret = window.caret();
+    assert_eq!((caret.x, caret.y), (x, y), "at the prompt");
+    assert!(caret.height > 0.);
+
+    // Within a preedit it follows the cursor of the input method.
+    window.preedit(PREEDIT);
+    assert_eq!(window.caret().x, x + 3. * 8.);
+    window.ime(ImeEvent::Preedit {
+        text: PREEDIT.to_owned(),
+        selection: Some((0, 0)),
+    });
+    assert_eq!(window.caret().x, x);
+    window.ime(ImeEvent::Cancel);
+
+    window.enter();
+    window.until("the cursor move", |grid| {
+        grid.cursor_state().is_some_and(|c| c.column == 19)
+    });
+    let caret = window.caret();
+    assert_eq!((caret.x, caret.y), cursor_at(&window), "after the move");
+}
