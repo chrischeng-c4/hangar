@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, View};
 use surface_material::{IconSize, MaterialSymbol, Theme, VectorIcon};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use weave_desktop::Action;
 use weave_reactive::WriteSignal;
 
@@ -590,13 +592,18 @@ fn tab_bar(workspace: &Workspace, state: State, ui: &Ui) -> V {
 }
 
 /// A folder name as a tab shows it: a long one must not push the rest of the
-/// strip out of the window.
+/// strip out of the window. The limit is in columns, as a terminal counts
+/// them, and a character of many code points is kept whole.
 fn title(name: &str) -> String {
     const LONGEST: usize = 28;
-    match name.char_indices().nth(LONGEST) {
-        Some((end, _)) => format!("{}…", &name[..end]),
-        None => name.to_owned(),
+    let mut width = 0;
+    for (start, grapheme) in name.grapheme_indices(true) {
+        width += grapheme.width();
+        if width > LONGEST {
+            return format!("{}…", &name[..start]);
+        }
     }
+    name.to_owned()
 }
 
 fn tab(index: usize, session: &Session, selected: bool, state: State, ui: &Ui) -> V {
@@ -719,4 +726,29 @@ fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
         ));
     }
     bar("Shortcuts", "status-bar", 32., 12., parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title;
+
+    #[test]
+    fn a_long_tab_name_is_cut_by_its_width() {
+        let short = "a".repeat(28);
+        assert_eq!(title(&short), short);
+        assert_eq!(title(&"a".repeat(29)), format!("{short}…"));
+        // A Chinese character takes two columns.
+        let chinese = "專".repeat(14);
+        assert_eq!(title(&chinese), chinese);
+        assert_eq!(title(&"專".repeat(15)), format!("{chinese}…"));
+        assert_eq!(
+            title(&format!("a{chinese}")),
+            format!("a{}…", "專".repeat(13))
+        );
+        // A joined emoji is one character of two columns, and is not split.
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let head = "a".repeat(26);
+        assert_eq!(title(&format!("{head}{family}")), format!("{head}{family}"));
+        assert_eq!(title(&format!("{head}a{family}")), format!("{head}a…"));
+    }
 }

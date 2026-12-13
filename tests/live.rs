@@ -489,3 +489,33 @@ fn the_failed_screen_can_try_again_and_close_the_tab() {
     assert!(window.has("session-0") && !window.has("session-1"));
     assert!(window.has("try-again"), "the last tab is replaced");
 }
+
+#[test]
+fn start_again_names_the_tab_after_the_folder_the_new_shell_starts_in() {
+    let scratch = Scratch::new("again");
+    let start = scratch.folder("start 起點");
+    let elsewhere = scratch.folder("elsewhere");
+    let mut first = sh("read x; cd \"$TO\"; echo moved; read y; exit 0");
+    first.env.push(("TO".into(), elsewhere.into()));
+    first.cwd.clone_from(&start);
+    let mut second = sh("read line");
+    second.cwd.clone_from(&start);
+    let next = Cell::new(0);
+    let mut window = Window::launching(move || {
+        next.set(next.get() + 1);
+        Ok(Launch {
+            options: if next.get() == 1 { &first } else { &second }.clone(),
+            fallback: false,
+        })
+    });
+    window.enter();
+    window.wait("new name", |w| w.name("session-0") == "elsewhere");
+    window.enter();
+    window.wait("exit notice", |w| w.has("shell-exit"));
+
+    // No wake is taken: the name is there with the press itself.
+    window.press("start-again");
+    assert_eq!(window.name("session-0"), "start 起點");
+    let path = start.to_str().unwrap();
+    assert!(window.texts().lines().any(|line| line == path), "{path}");
+}

@@ -48,6 +48,7 @@
 
 分頁標題是它的 shell 目前所在資料夾的名稱（家目錄是 `~`），資訊列顯示完整路徑。路徑是向系統問 shell 行程
 得到的（`proc_pidinfo`），shell 不需要任何設定。只在有輸出時讀取，最多每 0.1 秒一次，名稱改變才重畫。
+分頁上的名稱超過 28 欄（中文字算 2 欄）時截斷並加上「…」。
 限制：`cd` 之後完全沒有輸出的話，要到下一次輸出才更新；在分頁裡另外啟動的子 shell，它的 `cd` 不會反映。
 shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在原分頁開新的 shell；
 啟動失敗時，分頁裡顯示錯誤訊息。
@@ -68,7 +69,7 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 - 用滑鼠滾輪看 scrollback；打字會回到最下方。
 - 按鍵：Enter、Backspace、Delete、Tab、Escape、方向鍵（含 application cursor mode）、Home、End、
   Page Up、Page Down、Ctrl 組合鍵。F1–F12、Insert、Option 當 Meta 還沒有（Surface 尚未傳遞這些鍵）。
-- 文字與輸入法的組字由游標位置的輸入框接收。
+- 文字與輸入法的組字由游標位置的輸入框接收；程式把游標隱藏起來時，仍放在游標所在的位置。
 - 拖曳滑鼠選取，`⌘C` 複製、`⌘V` 貼上；程式開啟 bracketed paste 時會使用它。
 
 尚未實作：新增或關閉 workspace、git branch 偵測、拖曳到邊緣時自動捲動、
@@ -89,7 +90,12 @@ alternate screen 裡的滾輪、游標閃爍、agent 狀態偵測、通知。
   [google/fonts](https://github.com/google/fonts) `ofl/robotoflex` 的可變字型，commit
   `97b86ff6f36da243cc5de16185f9e82eebec2970`，sha256
   `9b523f7d82593df0107173849ebb8c817471a1df4b4fb2c3cbf40cfd810c8281`。用 fontTools 4.66.1 把它固定在
-  字重 400 和 500，其他軸維持預設值；字型名稱沒有改。把原始檔存成 `RobotoFlex.ttf` 後執行：
+  字重 400 和 500，其他軸維持預設值；字型名稱沒有改。產生的兩個檔案的 sha256：
+
+  - `RobotoFlex-Regular.ttf`：`f71bf5b6a8e603312859347d885a08bd00269903ee2ede675da544c2c553a9e8`
+  - `RobotoFlex-Medium.ttf`：`3e680894abc3ac2b018d4d2b42d25c56ecc9dbc8c7b0d0a1b590376d2cf171f1`
+
+  把原始檔存成 `RobotoFlex.ttf` 後執行：
 
   ```sh
   fonttools varLib.instancer --static --no-recalc-timestamp -o RobotoFlex-Regular.ttf RobotoFlex.ttf wght=400

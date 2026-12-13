@@ -13,6 +13,9 @@ surface = { git = "https://github.com/faberline/surface", rev = "11579a911f1b631
 surface-app = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
 surface-material = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
 surface-platform = { git = "https://github.com/faberline/surface", rev = "11579a911f1b6318fb10b932489eaa5de3b076f8" }
+# The width of a tab name. Surface and alacritty_terminal build both already.
+unicode-segmentation = "1"
+unicode-width = "0.2"
 # Weave names the same Surface URL and revision as above. Keep them equal, or
 # Cargo builds two copies of Surface and their types do not match.
 weave-desktop = { git = "https://github.com/faberline/weave", rev = "3541b1648be5aa39fd6fe457c25cfe3a8692a7ee" }
