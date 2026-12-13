@@ -525,3 +525,62 @@ fn start_again_names_the_tab_after_the_folder_the_new_shell_starts_in() {
     let path = start.to_str().unwrap();
     assert!(window.texts().lines().any(|line| line == path), "{path}");
 }
+
+#[test]
+fn the_window_keys_do_not_reach_the_program_and_keep_the_terminal_focused() {
+    // The first bytes each program gets are shown in hexadecimal.
+    let reads = "stty -echo -icanon; echo ready; head -c 1 | od -An -tx1; echo end; read x";
+    let mut window = Window::tabs(&[reads, reads]);
+    window.see("ready");
+    window.chord("t");
+    window.wait("second tab", |w| w.grid_of(1).text().contains("ready"));
+
+    let command = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    for (key, focused) in [
+        (Key::ArrowLeft, "terminal-input-0"),
+        (Key::ArrowRight, "terminal-input-1"),
+        (Key::ArrowUp, "terminal-input-1"),
+        (Key::ArrowDown, "terminal-input-1"),
+        (Key::Character("1".into()), "terminal-input-1"),
+        (Key::Character("9".into()), "terminal-input-1"),
+    ] {
+        assert_eq!(
+            window.key(key.clone(), command),
+            Routed::Shortcut,
+            "{key:?}"
+        );
+        window.draw();
+        window.draw();
+        assert_eq!(window.runtime.focused(), Some(focused), "{key:?}");
+    }
+
+    // From the filter: a switch gives the keyboard to the terminal.
+    window.press("workspace-filter");
+    assert_eq!(
+        window.key(Key::Character("5".into()), command),
+        Routed::Shortcut
+    );
+    window.draw();
+    assert_eq!(
+        window.runtime.focused(),
+        Some("workspace-filter"),
+        "there is no fifth workspace"
+    );
+    assert_eq!(window.key(Key::ArrowLeft, command), Routed::Shortcut);
+    window.draw();
+    window.draw();
+    assert_eq!(window.runtime.focused(), Some("terminal-input-0"));
+
+    // None of those keys reached a program: the first byte is the z.
+    for (session, id) in [(0, "session-0"), (1, "session-1")] {
+        window.press(id);
+        window.type_text("z");
+        window.wait("the dump", |w| w.grid_of(session).text().contains("end"));
+        let screen = window.grid_of(session).text();
+        let dump = screen.split("ready").nth(1).unwrap().split("end").next();
+        assert_eq!(dump.unwrap().trim(), "7a", "tab {session}");
+    }
+}

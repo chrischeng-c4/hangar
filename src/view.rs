@@ -696,10 +696,10 @@ fn context_row(session: &Session, ui: &Ui) -> V {
 
 fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
     let hints = [
-        ("⌘J", "Next waiting"),
         ("⌘T", "New tab"),
-        ("⌘1-9", "Switch tab"),
-        ("⌘⇧[ ]", "Switch workspace"),
+        ("⌘← →", "Switch tab"),
+        ("⌘1-9", "Workspace"),
+        ("⌘J", "Next waiting"),
     ]
     .map(|(keys, action)| {
         let key = group(

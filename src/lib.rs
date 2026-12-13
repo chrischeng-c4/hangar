@@ -277,6 +277,14 @@ impl Hangar {
         }
     }
 
+    pub fn previous_tab(&mut self) {
+        self.step_tab(false);
+    }
+
+    pub fn next_tab(&mut self) {
+        self.step_tab(true);
+    }
+
     pub fn previous_workspace(&mut self) {
         self.step_workspace(false);
     }
@@ -301,13 +309,24 @@ impl Hangar {
             .find(|&(w, s)| self.workspaces[w].sessions[s].status == Status::Waiting)
     }
 
-    fn step_workspace(&mut self, forward: bool) {
-        let count = self.workspaces.len();
-        if count > 0 {
-            let step = if forward { 1 } else { count - 1 };
-            self.selected = (self.selected + step) % count;
+    fn step_tab(&mut self, forward: bool) {
+        if let Some(workspace) = self.workspaces.get_mut(self.selected) {
+            workspace.selected = step(workspace.selected, workspace.sessions.len(), forward);
         }
     }
+
+    fn step_workspace(&mut self, forward: bool) {
+        self.selected = step(self.selected, self.workspaces.len(), forward);
+    }
+}
+
+/// The index one before or after `index` of `count`, around the ends.
+fn step(index: usize, count: usize, forward: bool) -> usize {
+    if count == 0 {
+        return index;
+    }
+    let by = if forward { 1 } else { count - 1 };
+    (index + by) % count
 }
 
 /// The running sessions. `None` when the window shows sample data.
@@ -392,7 +411,7 @@ fn view_of(
 ) -> impl Fn() -> view::V {
     cx.title("hangar");
     let shortcut_ui = ui.clone();
-    cx.shortcuts(move || shortcuts(set_state, &shortcut_ui));
+    cx.shortcuts(move || shortcuts(state, set_state, &shortcut_ui));
     move || state.with(|hangar| view::window(hangar, set_state, &ui))
 }
 
@@ -417,6 +436,23 @@ fn show(state: WriteSignal<Hangar>, ui: &Ui, apply: impl FnOnce(&mut Hangar)) {
 fn select(state: WriteSignal<Hangar>, ui: &Ui, apply: impl Fn(&mut Hangar) + 'static) -> Action {
     let ui = ui.clone();
     action(move || show(state, &ui, &apply))
+}
+
+/// An action that shows the workspace at `index`, counted over all of them
+/// whatever the filter hides. It does nothing, and leaves the keyboard where
+/// it is, when there is none.
+fn select_workspace_at(
+    state: ReadSignal<Hangar>,
+    set_state: WriteSignal<Hangar>,
+    ui: &Ui,
+    index: usize,
+) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        if state.with(|hangar| index < hangar.workspaces.len()) {
+            show(set_state, &ui, |hangar| hangar.select_workspace(index));
+        }
+    })
 }
 
 /// A new tab: a shell, or a sample one when nothing runs.
@@ -481,7 +517,13 @@ fn start_again(state: WriteSignal<Hangar>, ui: &Ui, id: SessionId) -> Action {
     })
 }
 
-fn shortcuts(state: WriteSignal<Hangar>, ui: &Ui) -> Vec<Shortcut<Action>> {
+/// The keys of the window. Command and a digit selects a workspace; Command
+/// and an arrow, or Command, Shift and a bracket, moves between tabs.
+fn shortcuts(
+    state: ReadSignal<Hangar>,
+    set_state: WriteSignal<Hangar>,
+    ui: &Ui,
+) -> Vec<Shortcut<Action>> {
     let command = Modifiers {
         meta: true,
         ..Modifiers::default()
@@ -491,20 +533,21 @@ fn shortcuts(state: WriteSignal<Hangar>, ui: &Ui) -> Vec<Shortcut<Action>> {
         ..command
     };
     let key = |text: &str| Key::Character(text.to_owned());
+    let to = |apply: fn(&mut Hangar)| select(set_state, ui, apply);
     let mut shortcuts = vec![
-        Shortcut::new(
-            key("j"),
-            command,
-            select(state, ui, Hangar::select_next_waiting),
-        ),
-        Shortcut::new(key("t"), command, open_tab(state, ui)),
-        Shortcut::new(key("w"), command, close_tab(state, ui, None)),
+        Shortcut::new(key("j"), command, to(Hangar::select_next_waiting)),
+        Shortcut::new(key("t"), command, open_tab(set_state, ui)),
+        Shortcut::new(key("w"), command, close_tab(set_state, ui, None)),
+        Shortcut::new(Key::ArrowLeft, command, to(Hangar::previous_tab)),
+        Shortcut::new(Key::ArrowRight, command, to(Hangar::next_tab)),
+        Shortcut::new(Key::ArrowUp, command, to(Hangar::previous_workspace)),
+        Shortcut::new(Key::ArrowDown, command, to(Hangar::next_workspace)),
     ];
     for digit in 1..=9 {
         shortcuts.push(Shortcut::new(
             key(&digit.to_string()),
             command,
-            select(state, ui, move |hangar| hangar.select_session(digit - 1)),
+            select_workspace_at(state, set_state, ui, digit - 1),
         ));
     }
     // Shift changes the character the layout reports, so both forms are listed.
@@ -512,12 +555,12 @@ fn shortcuts(state: WriteSignal<Hangar>, ui: &Ui) -> Vec<Shortcut<Action>> {
         shortcuts.push(Shortcut::new(
             key(previous),
             command_shift,
-            select(state, ui, Hangar::previous_workspace),
+            to(Hangar::previous_tab),
         ));
         shortcuts.push(Shortcut::new(
             key(next),
             command_shift,
-            select(state, ui, Hangar::next_workspace),
+            to(Hangar::next_tab),
         ));
     }
     shortcuts
@@ -713,27 +756,117 @@ mod tests {
         }
     }
 
+    /// Sends Command with a named key as the host does: the handler of the
+    /// focused node first, then the shortcuts.
+    fn command_key(runtime: &mut Runtime<WeaveApp>, key: Key) -> bool {
+        let modifiers = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        let press = KeyPress::new(key, modifiers);
+        assert!(!runtime.key(&press).unwrap(), "a handler took it");
+        runtime.shortcut(&press).unwrap()
+    }
+
     #[test]
-    fn command_digits_select_tabs() {
+    fn command_digits_select_workspaces() {
         let mut ui = runtime(shown_hangar());
+        assert!(chord(&mut ui, "3", false));
+        assert_eq!(shown(&ui), "shell in ~/g1");
         assert!(chord(&mut ui, "2", false));
-        assert_eq!(shown(&ui), "shell in ~/a2");
+        assert_eq!(shown(&ui), "shell in ~/b1");
+        chord(&mut ui, "4", false);
         chord(&mut ui, "9", false);
-        assert_eq!(shown(&ui), "shell in ~/a2", "there is no ninth tab");
+        assert_eq!(shown(&ui), "shell in ~/b1", "there is no such workspace");
         assert!(chord(&mut ui, "1", false));
         assert_eq!(shown(&ui), "shell in ~/a1");
     }
 
     #[test]
-    fn command_shift_brackets_step_workspaces() {
+    fn command_arrows_step_tabs_and_workspaces() {
+        let mut ui = runtime(shown_hangar());
+        for (key, expected) in [
+            (Key::ArrowRight, "~/a2"),
+            (Key::ArrowRight, "~/a1"),
+            (Key::ArrowLeft, "~/a2"),
+            // The other workspaces, each with the tab it had.
+            (Key::ArrowDown, "~/b1"),
+            (Key::ArrowRight, "~/b1"),
+            (Key::ArrowDown, "~/g1"),
+            (Key::ArrowDown, "~/a2"),
+            (Key::ArrowUp, "~/g1"),
+        ] {
+            assert!(command_key(&mut ui, key.clone()), "{key:?}");
+            assert_eq!(shown(&ui), format!("shell in {expected}"), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn command_shift_brackets_step_tabs() {
         let mut ui = runtime(shown_hangar());
         for (previous, next) in [("[", "]"), ("{", "}")] {
             assert!(chord(&mut ui, previous, true));
-            assert_eq!(shown(&ui), "shell in ~/g1");
+            assert_eq!(shown(&ui), "shell in ~/a2");
             assert!(chord(&mut ui, next, true));
             assert_eq!(shown(&ui), "shell in ~/a1");
         }
         assert!(!chord(&mut ui, "]", false), "Shift is part of the chord");
+    }
+
+    #[test]
+    fn tab_steps_go_around_more_than_nine_tabs() {
+        let tabs = (0..12).map(|_| session(Status::Idle)).collect();
+        let mut app = Hangar::new(vec![Workspace::new("many", tabs)]);
+        app.previous_tab();
+        assert_eq!(app.workspaces[0].selected, 11);
+        app.next_tab();
+        assert_eq!(app.workspaces[0].selected, 0);
+        let mut none = Hangar::new(Vec::new());
+        none.next_tab();
+        none.previous_tab();
+    }
+
+    #[test]
+    fn a_digit_counts_the_workspaces_the_filter_hides() {
+        let mut ui = runtime(shown_hangar());
+        ui.activate("workspace-filter").unwrap();
+        ui.dispatch(Event::Text("gam".into())).unwrap();
+        assert!(chord(&mut ui, "2", false));
+        assert_eq!(shown(&ui), "shell in ~/b1", "beta is still the second");
+        // The field does not keep Command and an arrow for its text.
+        assert!(command_key(&mut ui, Key::ArrowDown));
+        assert!(command_key(&mut ui, Key::ArrowLeft));
+        assert_eq!(shown(&ui), "shell in ~/g2");
+        assert_eq!(rows(&ui), ["Gamma"], "the filter stays");
+    }
+
+    #[test]
+    fn the_bar_shows_the_keys_in_order() {
+        let ui = runtime(shown_hangar());
+        let dom = ui.dom();
+        let mut left = vec![dom.by_id("status-bar").expect("the bar")];
+        let mut texts = Vec::new();
+        while let Some(node) = left.pop() {
+            let name = dom.get(node).unwrap().name();
+            if !name.is_empty() && name != "Shortcuts" {
+                texts.push(name.to_owned());
+            }
+            let children: Vec<_> = dom.children(node).collect();
+            left.extend(children.into_iter().rev());
+        }
+        assert_eq!(
+            texts,
+            [
+                "⌘T",
+                "New tab",
+                "⌘← →",
+                "Switch tab",
+                "⌘1-9",
+                "Workspace",
+                "⌘J",
+                "Next waiting"
+            ]
+        );
     }
 
     #[test]

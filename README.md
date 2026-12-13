@@ -77,7 +77,17 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 尚未實作：新增或關閉 workspace、git branch 偵測、拖曳到邊緣時自動捲動、
 alternate screen 裡的滾輪、游標閃爍、agent 狀態偵測、通知。
 
-快捷鍵：`⌘T` 開新分頁、`⌘W` 關閉分頁、`⌘J` 跳到下一個等待中的 session、`⌘1..9` 切換分頁、`⌘⇧[` 和 `⌘⇧]` 切換 workspace。
+快捷鍵：
+
+| 按鍵 | 動作 |
+|---|---|
+| `⌘T`、`⌘W` | 開新分頁、關閉分頁 |
+| `⌘←` `⌘→`、`⌘⇧[` `⌘⇧]` | 目前 workspace 的上一個、下一個分頁（頭尾相接） |
+| `⌘1`–`⌘9` | 側欄順序的第 1 到第 9 個 workspace；篩選中也按全部 workspace 計算，沒有那個編號就不動作 |
+| `⌘↑` `⌘↓` | 上一個、下一個 workspace |
+| `⌘J` | 跳到下一個等待中的 session |
+
+這些按鍵不會送給終端機裡的程式。游標在篩選欄位時也一樣作用，`⌘←` `⌘→` 不會拿來移動欄位裡的文字。
 
 設計稿在 `design/main-window.html`（截圖 `design/main-window.png`），來自 Stitch 專案「Hangar Design」。
 
