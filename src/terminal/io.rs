@@ -1,6 +1,7 @@
 //! The I/O thread of one terminal: PTY to screen, input to PTY, and the end
 //! of the program.
 
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::Ordering;
@@ -27,15 +28,18 @@ struct Io {
     buffer: Vec<u8>,
     /// The program side of the PTY is closed.
     closed: bool,
+    /// Our own hold on that side, until the program's output is read.
+    slave: Option<File>,
 }
 
-pub(super) fn run(shared: Arc<Shared>, process: Process) {
+pub(super) fn run(shared: Arc<Shared>, process: Process, slave: File) {
     let mut io = Io {
         shared,
         process,
         parser: Parser::default(),
         buffer: Vec::with_capacity(BATCH),
         closed: false,
+        slave: Some(slave),
     };
     let mut ended = !io.shared.queue.watch_exit(io.process.id());
 
@@ -113,16 +117,23 @@ impl Io {
             .drop_jobs(|job| shell_in_front || !self.process.has_group(job));
     }
 
-    /// The program ended: take its last output, then publish the status.
-    fn finish(&mut self) -> bool {
+    /// Take what is left in the PTY, then let go of the slave side and take
+    /// what came meanwhile. Closing it with output unread would lose that
+    /// output, or wait for a reader that is this thread.
+    fn read_the_rest(&mut self) {
         let mut total = 0;
         while total < LAST_OUTPUT {
             let count = self.read(BATCH);
-            if count == 0 {
+            total += count;
+            if count == 0 && self.slave.take().is_none() {
                 break;
             }
-            total += count;
         }
+    }
+
+    /// The program ended: take its last output, then publish the status.
+    fn finish(&mut self) -> bool {
+        self.read_the_rest();
         let status = match self.process.reap() {
             Ok(status) => match status.code() {
                 Some(code) => ExitStatus::Code(code),
@@ -184,6 +195,7 @@ impl Io {
     fn hang_up(&mut self, mut ended: bool) {
         // Nothing is signalled once something else has reaped the program.
         if !self.process.is_ours() {
+            self.read_the_rest();
             return;
         }
         let job = self.process.foreground_job(&self.shared.master);
@@ -207,5 +219,6 @@ impl Io {
             self.read(BATCH);
             let _ = self.shared.queue.wait(Some(POLL));
         }
+        self.read_the_rest();
     }
 }

@@ -259,7 +259,7 @@ impl Terminal {
         };
         let size = clamp(options.columns, options.rows);
         let queue = pty::Queue::new().map_err(fail)?;
-        let (master, process) = pty::spawn(&options, size).map_err(fail)?;
+        let (master, slave, process) = pty::spawn(&options, size).map_err(fail)?;
         queue.watch_master(&master).map_err(fail)?;
         let pid = process.id() as u32;
         let scrollback = options.scrollback.min(MAX_SCROLLBACK);
@@ -279,7 +279,7 @@ impl Terminal {
             .name(format!("terminal {pid}"))
             .spawn({
                 let shared = Arc::clone(&shared);
-                move || io::run(shared, process)
+                move || io::run(shared, process, slave)
             })
             .map_err(fail)?;
         Ok(Self {

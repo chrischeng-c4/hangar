@@ -112,8 +112,12 @@ fn command(options: &SpawnOptions) -> Command {
 }
 
 /// Start the program as the leader of a new session whose controlling
-/// terminal is a new PTY. Returns the master side.
-pub(super) fn spawn(options: &SpawnOptions, size: Size) -> io::Result<(File, Process)> {
+/// terminal is a new PTY. Returns both sides of it.
+///
+/// Keep the slave side open until the program's output is read. When the last
+/// holder of that side closes it, macOS can drop what is still in the PTY, so
+/// a program that prints and ends at once would lose its output.
+pub(super) fn spawn(options: &SpawnOptions, size: Size) -> io::Result<(File, File, Process)> {
     let _one_at_a_time = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
     let (master, slave) = open(size)?;
     let slave_fd: RawFd = slave.as_raw_fd();
@@ -141,9 +145,7 @@ pub(super) fn spawn(options: &SpawnOptions, size: Size) -> io::Result<(File, Pro
         });
     }
     let child = command.spawn()?;
-    drop(slave);
-    let master = File::from(master);
-    Ok((master, Process::new(child)))
+    Ok((File::from(master), File::from(slave), Process::new(child)))
 }
 
 /// The program hangar started. It leads its own session and process group.

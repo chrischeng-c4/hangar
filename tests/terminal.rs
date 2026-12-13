@@ -606,3 +606,20 @@ fn the_program_is_told_the_folder_it_starts_in() {
     start(says()).see("/usr/share");
     start(says().env("PWD", "/as/given")).see("/as/given");
 }
+
+#[test]
+fn a_background_job_that_holds_the_terminal_does_not_keep_it_open() {
+    // The job ignores the hangup that the end of the program sends it.
+    let run = sh("trap '' HUP; sleep 30 & printf 'pid=%s;\\nlast' $!");
+    let job = number(&run, "pid");
+    let started = Instant::now();
+    let screen = run.end();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "waited for the job"
+    );
+    assert_eq!(screen.row_text(1), "last");
+    // SAFETY: the process that this test started.
+    unsafe { libc::kill(job, libc::SIGKILL) };
+    gone(&[job]);
+}
