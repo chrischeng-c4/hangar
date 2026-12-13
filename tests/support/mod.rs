@@ -73,6 +73,16 @@ impl Window {
         Self { harness, clipboard }
     }
 
+    /// A window that keeps its workspaces in `file`.
+    pub fn keeping(launch: impl Fn() -> Result<Launch, String> + 'static, file: PathBuf) -> Self {
+        let clipboard = Clipboard::memory();
+        let held = clipboard.clone();
+        let harness = Harness::open(1000., 600., move |wake| {
+            hangar::live_app_at(move || wake.wake(), launch, held, file)
+        });
+        Self { harness, clipboard }
+    }
+
     /// [`Window::launching`] with a say before the dialog reads a folder.
     pub fn reading(
         launch: impl Fn() -> Result<Launch, String> + 'static,

@@ -113,13 +113,17 @@ impl Sessions {
             Ok(tab) => tab,
             Err(error) => Tab::Failed(error.into()),
         };
-        let folder = match &tab {
-            Tab::Running { live, .. } => self.shown_folder(&live.folder()),
-            Tab::Failed(_) => folder.map_or_else(|| "~".to_owned(), |f| self.shown_folder(f)),
+        let path = match &tab {
+            Tab::Running { live, .. } => Some(live.folder()),
+            Tab::Failed(_) => folder.map(Path::to_path_buf),
         };
+        let shown = path
+            .as_deref()
+            .map_or_else(|| "~".to_owned(), |path| self.shown_folder(path));
         self.tabs.borrow_mut().insert(id, tab);
-        let mut session = Session::new(&folder, None, Program::Shell, Status::Idle);
+        let mut session = Session::new(&shown, None, Program::Shell, Status::Idle);
         session.live = Some(id);
+        session.path = path;
         session
     }
 

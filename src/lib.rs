@@ -18,6 +18,7 @@ mod look;
 mod new_workspace;
 mod sample;
 mod sessions;
+mod store;
 mod strip;
 pub mod terminal;
 mod view;
@@ -31,12 +32,13 @@ use std::sync::Arc;
 use surface_app::{Key, Modifiers, Shortcut};
 use surface_platform::Clipboard;
 use weave_desktop::{action, Action, Setup, WeaveApp};
-use weave_reactive::{signal, ReadSignal, WriteSignal};
+use weave_reactive::{effect, signal, ReadSignal, WriteSignal};
 
 use live::SessionId;
 pub use look::{fonts, FONT_FAMILY};
 use new_workspace::{Answer, Form};
-use sessions::Sessions;
+use sessions::{Sessions, Tab};
+use store::{Loaded, Saved, SavedTab, SavedWorkspace, Saver};
 use terminal::{default_shell, ExitStatus, ProgramStatus, SpawnOptions, State};
 
 /// What a session is doing now.
@@ -123,8 +125,12 @@ pub struct Session {
     fallback_dismissed: bool,
     /// The user closed the notice about the exit.
     exit_dismissed: bool,
-    /// Names the running program behind the tab. `None` for sample data.
+    /// Names the running program behind the tab. `None` for sample data, and
+    /// for a tab that was not shown since the start: it has no shell yet.
     live: Option<SessionId>,
+    /// `folder` as the system names it, which is what is kept. `None` for
+    /// sample data and for the folder of the launch.
+    path: Option<PathBuf>,
 }
 
 impl Session {
@@ -138,6 +144,7 @@ impl Session {
             fallback_dismissed: false,
             exit_dismissed: false,
             live: None,
+            path: None,
         }
     }
 
@@ -237,6 +244,12 @@ impl Hangar {
         self.workspaces.iter().find(has)?.folder.clone()
     }
 
+    /// The folder of the tab with the session `id`.
+    fn path_of(&self, id: SessionId) -> Option<PathBuf> {
+        let mut all = self.workspaces.iter().flat_map(|w| &w.sessions);
+        all.find(|s| s.live == Some(id))?.path.clone()
+    }
+
     /// Adds a workspace at the end and selects it.
     fn add_workspace(&mut self, workspace: Workspace) {
         self.workspaces.push(workspace);
@@ -301,6 +314,63 @@ impl Hangar {
         Some(session)
     }
 
+    /// What of this is there again after a restart.
+    fn saved(&self) -> Saved {
+        let tab = |session: &Session| SavedTab {
+            folder: session.path.clone(),
+        };
+        let workspace = |workspace: &Workspace| SavedWorkspace {
+            name: workspace.name.clone(),
+            folder: workspace.folder.clone(),
+            selected: workspace.selected,
+            tabs: workspace.sessions.iter().map(tab).collect(),
+        };
+        Saved {
+            selected: self.selected,
+            workspaces: self.workspaces.iter().map(workspace).collect(),
+        }
+    }
+
+    /// The window as `saved` has it, with no shell yet. A place beyond the
+    /// end is the last one, and every workspace has a tab.
+    fn restored(saved: &Saved, shown: impl Fn(&Path) -> String) -> Self {
+        let tab = |path: &Option<PathBuf>| {
+            let folder = path.as_deref().map_or_else(|| "~".to_owned(), &shown);
+            let mut session = Session::new(&folder, None, Program::Shell, Status::Idle);
+            session.path.clone_from(path);
+            session
+        };
+        let workspace = |saved: &SavedWorkspace| {
+            let mut sessions: Vec<Session> =
+                saved.tabs.iter().map(|saved| tab(&saved.folder)).collect();
+            if sessions.is_empty() {
+                sessions.push(tab(&saved.folder));
+            }
+            let mut workspace = Workspace::new(&saved.name, sessions);
+            workspace.folder.clone_from(&saved.folder);
+            workspace.selected = saved.selected.min(workspace.sessions.len() - 1);
+            workspace
+        };
+        let mut hangar = Self::new(saved.workspaces.iter().map(workspace).collect());
+        hangar.selected = saved
+            .selected
+            .min(hangar.workspaces.len().saturating_sub(1));
+        hangar
+    }
+
+    /// Starts the shell of the shown tab, if it has none. Every way to show a
+    /// tab comes through here.
+    fn start_shown(&mut self, sessions: &Sessions) {
+        let Some(workspace) = self.workspaces.get_mut(self.selected) else {
+            return;
+        };
+        if let Some(session) = workspace.sessions.get_mut(workspace.selected) {
+            if session.live.is_none() {
+                *session = sessions.open(session.path.as_deref());
+            }
+        }
+    }
+
     fn shown_live(&self) -> Option<SessionId> {
         self.current()
             .and_then(Workspace::current)
@@ -315,16 +385,17 @@ impl Hangar {
     }
 
     /// Whether the tab of the session `id` shows another folder than this.
-    fn is_elsewhere(&self, id: SessionId, folder: &str) -> bool {
+    fn is_elsewhere(&self, id: SessionId, path: &Path) -> bool {
         self.workspaces
             .iter()
             .flat_map(|workspace| &workspace.sessions)
-            .any(|session| session.live == Some(id) && session.folder != folder)
+            .any(|session| session.live == Some(id) && session.path.as_deref() != Some(path))
     }
 
     /// The shell of a session is in another folder.
-    fn session_moved(&mut self, id: SessionId, folder: String) {
+    fn session_moved(&mut self, id: SessionId, path: PathBuf, folder: String) {
         if let Some(session) = self.live_session(id) {
+            session.path = Some(path);
             session.folder = folder;
         }
     }
@@ -471,6 +542,16 @@ pub fn live_app(
     live_app_reading(wake, launch, clipboard, |_, _| {})
 }
 
+/// [`live_app`] that keeps its workspaces and tabs in `file`.
+pub fn live_app_at(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
+    clipboard: Clipboard,
+    file: PathBuf,
+) -> WeaveApp {
+    window(wake, launch, clipboard, |_, _| {}, Some(file))
+}
+
 /// [`live_app`] that calls `before_read` with the typed text, on the thread
 /// that reads, before the dialog reads a folder. A test holds a read back
 /// there, as a disk that does not answer would.
@@ -479,6 +560,18 @@ pub fn live_app_reading(
     launch: impl Fn() -> Result<Launch, String> + 'static,
     clipboard: Clipboard,
     before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
+) -> WeaveApp {
+    window(wake, launch, clipboard, before_read, None)
+}
+
+/// The window with running shells. It keeps its workspaces in `file`, if one
+/// is given.
+fn window(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
+    clipboard: Clipboard,
+    before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
+    file: Option<PathBuf>,
 ) -> WeaveApp {
     WeaveApp::new(wake, |cx| {
         // A terminal calls this from its I/O thread. It only queues the ID of
@@ -492,10 +585,26 @@ pub fn live_app_reading(
             answered,
             Arc::new(before_read),
         ));
-        let mut hangar = Hangar::new(vec![Workspace::new("home", Vec::new())]);
-        hangar.open_session(sessions.open(None));
+        // Read before the window is there, so it holds up no use of it.
+        let (kept, saver) = match file {
+            Some(file) => keeper(file),
+            None => (None, None),
+        };
+        let mut hangar = match kept {
+            Some(saved) => Hangar::restored(&saved, |path| sessions.shown_folder(path)),
+            None => {
+                let home = Session::new("~", None, Program::Shell, Status::Idle);
+                Hangar::new(vec![Workspace::new("home", vec![home])])
+            }
+        };
+        hangar.start_shown(&sessions);
         let first = hangar.shown_live();
         let (state, set_state) = signal(hangar);
+        if let Some(saver) = saver {
+            // Runs after every change. The saver lives as long as the app,
+            // and writes the last state when the app drops it.
+            effect(move || saver.save(state.with(Hangar::saved)));
+        }
         // Output can arrive far more often than the window draws.
         cx.wake_on_redraw();
 
@@ -506,10 +615,11 @@ pub fn live_app_reading(
                 return;
             };
             live.refresh();
-            let folder = woken_sessions.shown_folder(&live.folder());
+            let path = live.folder();
             // Most wakes are for output, and change nothing of the window.
-            if state.with(|hangar| hangar.is_elsewhere(id, &folder)) {
-                set_state.update(|hangar| hangar.session_moved(id, folder));
+            if state.with(|hangar| hangar.is_elsewhere(id, &path)) {
+                let folder = woken_sessions.shown_folder(&path);
+                set_state.update(|hangar| hangar.session_moved(id, path, folder));
             }
             let (exit, report) = (live.exit(), live.status());
             if state.with(|hangar| hangar.is_outdated(id, exit, report.as_ref())) {
@@ -529,6 +639,23 @@ pub fn live_app_reading(
         });
         view_of(cx, (state, set_state), Some(sessions))
     })
+}
+
+/// What `file` holds, and what writes it from now on. A file that must stay
+/// as it is gets no writer.
+fn keeper(file: PathBuf) -> (Option<Saved>, Option<Saver>) {
+    let kept = match store::load(&file) {
+        Loaded::Nothing => None,
+        Loaded::Saved(saved) => Some(saved),
+        Loaded::LeaveAlone(reason) => {
+            eprintln!("hangar: {} {reason}; changes are not saved", file.display());
+            return (None, None);
+        }
+    };
+    let saver = Saver::new(file, kept.clone())
+        .map_err(|error| eprintln!("hangar: changes are not saved: {error}"))
+        .ok();
+    (kept, saver)
 }
 
 fn view_of(
@@ -563,6 +690,9 @@ fn show(state: WriteSignal<Hangar>, ui: &Ui, apply: impl FnOnce(&mut Hangar)) {
     let mut shown = None;
     state.update(|hangar| {
         apply(hangar);
+        if let Some(sessions) = ui {
+            hangar.start_shown(sessions);
+        }
         hangar.moves += 1;
         shown = hangar.shown_live();
     });
@@ -757,8 +887,13 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
         let Some(sessions) = &ui else {
             return;
         };
+        // A shell that did not start is tried again where it was to start.
+        let folder = match sessions.tab(id) {
+            Some(Tab::Failed(_)) => state.with(|hangar| hangar.path_of(id)),
+            _ => state.with(|hangar| hangar.folder_of(id)),
+        };
         sessions.close(id);
-        let next = sessions.open(state.with(|hangar| hangar.folder_of(id)).as_deref());
+        let next = sessions.open(folder.as_deref());
         show(set_state, &ui, |hangar| {
             if let Some(session) = hangar.live_session(id) {
                 *session = next;
@@ -865,6 +1000,32 @@ mod tests {
         assert_eq!(names(&app), (1, 0));
         app.close_session(0);
         assert_eq!(names(&app), (0, 0));
+    }
+
+    #[test]
+    fn a_restored_tab_has_its_folder_name_and_no_shell() {
+        let saved = Saved {
+            selected: 0,
+            workspaces: vec![SavedWorkspace {
+                name: "a".to_owned(),
+                folder: None,
+                selected: 0,
+                tabs: vec![
+                    SavedTab {
+                        folder: Some("/x/api".into()),
+                    },
+                    SavedTab { folder: None },
+                ],
+            }],
+        };
+        let app = Hangar::restored(&saved, |path| path.display().to_string());
+        let tabs = &app.workspaces[0].sessions;
+        let shown: Vec<_> = tabs.iter().map(|s| (s.name(), s.status, s.live)).collect();
+        assert_eq!(
+            shown,
+            [("api", Status::Idle, None), ("~", Status::Idle, None)]
+        );
+        assert_eq!(app.saved(), saved);
     }
 
     #[test]

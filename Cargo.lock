@@ -843,6 +843,8 @@ dependencies = [
  "alacritty_terminal",
  "base64",
  "libc",
+ "serde",
+ "serde_json",
  "surface",
  "surface-app",
  "surface-material",

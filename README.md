@@ -15,6 +15,7 @@
 - `src/strip.rs`：分頁列目前捲到哪裡、文字用 app 的字型量起來多寬。
 - `src/view.rs`：畫主視窗（圖示是 Surface 的 Material Symbols）。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
+- `src/store.rs`：重新啟動後要保留的內容，寫進檔案與讀回。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、關閉、哪一個在畫面上。
 - `src/dialog.rs`：「New workspace」對話框（Surface 的 basic dialog 與 outlined text field）。
 - `src/new_workspace.rs`：對話框的內容，以及列出、檢查資料夾（在自己的 thread 上）。
@@ -80,6 +81,23 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 
 尚未實作：關閉 workspace、git branch 偵測、拖曳到邊緣時自動捲動、
 alternate screen 裡的滾輪、游標閃爍、通知。
+
+## 重新啟動之後
+
+workspace（名稱、資料夾、順序）、它們的分頁（順序與目前所在資料夾），以及選取的 workspace 與分頁，
+關掉 hangar 再開仍在。執行中的程式、輸出、捲動紀錄、agent 狀態、篩選文字與視窗大小不保存。
+
+每個分頁在原本的資料夾開一個新的 shell，到第一次顯示時才啟動；在那之前分頁只有資料夾名稱，狀態是 Idle。
+資料夾不見了的分頁會顯示「shell 沒有啟動」的畫面，可以重試。
+
+檔案是 `~/Library/Application Support/hangar/workspaces.json`，只有使用者能讀，內含版本號。
+變更後不到一秒就在背景寫入：先寫同一資料夾的暫存檔、同步到磁碟，再改名覆蓋。`--sample` 與 `--smoke`
+不讀也不寫它。
+
+- 檔案損壞時開啟預設視窗，原檔改名為 `workspaces.json.damaged-<時間>` 保留。
+- 較新版本的 hangar 寫的檔案、或讀不了的檔案：開啟預設視窗，不覆蓋，這次的變更不保存（訊息印在 stderr）。
+- 寫入失敗（磁碟滿、沒有權限）不影響視窗，下一次變更再試。
+- 同時開兩個 hangar 視窗時檔案不會損壞，但後寫入的那個蓋掉另一個的內容。
 
 ## 分頁列
 
