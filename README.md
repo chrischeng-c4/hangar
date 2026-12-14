@@ -6,7 +6,7 @@
 ## 模型
 
 - **Workspace**：使用者自己命名的一組 session。hangar 不假設它是 project 或 repo。
-- **Session**：一個分頁，等於一個工作資料夾加上在裡面執行的程式（`claude`、`codex` 或 shell）。
+- **Session**：一個分頁，等於一個工作資料夾加上在裡面執行的程式（`claude`、`codex`、`agy` 或 shell）。
   分頁標題是資料夾名稱；資料夾是 git checkout 時會顯示 branch。
 
 ## 結構
@@ -145,7 +145,7 @@ workspace 不能關閉、改名或排序，重開 hangar 後也不保留。
 | `idle`，或沒有回報 | Idle |
 
 - 一個終端機有多筆紀錄時，最急的那一筆決定分頁：`blocked`、`error`、`done`、`working`、`idle`。
-- 那一筆（或它的上層紀錄）的 `app` 是 `claude-code` 時分頁標示 `claude`，是 `codex`／`codex-cli`／`openai-codex` 時標示 `codex`，其他情況標示 `shell`。
+- 那一筆（或它的上層紀錄）的 `app` 是 `claude-code` 時分頁標示 `claude`，是 `codex`／`codex-cli`／`openai-codex` 時標示 `codex`，是 `agy`／`agy-cli`／`antigravity`／`antigravity-cli` 時標示 `agy`，其他情況標示 `shell`。
 - `done` 和 `error` 在使用者對該終端機按鍵、輸入或貼上後變成 Idle；只切到那個分頁不會。
 - `working`、`blocked`、`idle` 在 shell 提示符號（OSC 133 A）、程式結束時移除。zsh 預設不送 OSC 133，
   所以送出回報的 job 消失、或 shell 回到前景時也會移除。

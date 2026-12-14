@@ -833,3 +833,112 @@ fn shift_enter_uses_csi_u_when_enabled_and_option_sends_meta() {
     window.type_text("|");
     window.see("^[[13;2u^M^[[13;3u^[[112;3u|");
 }
+
+#[test]
+fn codex_and_agy_reports_have_full_parity_with_claude() {
+    for (app, label) in [
+        ("claude-code", "claude"),
+        ("codex", "codex"),
+        ("agy", "agy"),
+    ] {
+        // 1. All 5 states, record urgency ordering, key-press reset of done/error,
+        //    and OSC 133;A prompt cleanup.
+        let idle = report(&format!("state=idle:app={app}"));
+        let working = report(&format!("id=a:state=working:app={app}"));
+        let blocked = report(&format!("id=b:state=blocked:app={app}:kind=permission"));
+        let clear_b = report("id=b:state=clear");
+        let done = report(&format!("state=done:app={app}"));
+        let failed = report(&format!("state=error:app={app}"));
+        let prompt = "printf '\\033]133;A\\033\\\\'";
+
+        let mut window = Window::sh(&format!(
+            "stty -echo; {idle}; echo s1; read x; \
+             {working}; read x; \
+             {blocked}; read x; \
+             {clear_b}; read x; \
+             {done}; read x; \
+             {failed}; read x; \
+             {working}; read x; \
+             {prompt}; read x"
+        ));
+        window.see("s1");
+        window.wait(label, |w| w.texts().lines().any(|line| line == label));
+        assert!(window.texts().contains("0 running"));
+        assert!(window.texts().contains("0 waiting"));
+        assert!(window.texts().contains("0 done"));
+
+        // working -> 1 running
+        window.enter();
+        window.wait("working", |w| w.texts().contains("1 running"));
+        assert!(window.texts().lines().any(|line| line == label));
+
+        // blocked (more urgent than working) -> 1 waiting
+        window.enter();
+        window.wait("blocked", |w| w.texts().contains("1 waiting"));
+
+        // clearing blocked falls back to working -> 1 running
+        window.enter();
+        window.wait("back to working", |w| {
+            w.texts().contains("1 running") && w.texts().contains("0 waiting")
+        });
+
+        // done -> 1 done, then key press acknowledges done while keeping label
+        window.enter();
+        window.wait("done", |w| w.texts().contains("1 done"));
+        assert!(window.texts().lines().any(|line| line == label));
+
+        // error -> 1 waiting, then key press acknowledges error
+        window.enter();
+        window.wait("error", |w| {
+            w.texts().contains("1 waiting") && w.texts().contains("0 done")
+        });
+
+        // working again, then OSC 133;A prompt cleans up back to shell
+        window.enter();
+        window.wait("working again", |w| {
+            w.texts().contains("1 running") && w.texts().contains("0 waiting")
+        });
+        window.enter();
+        window.wait("prompt cleanup", |w| {
+            w.texts().contains("0 running") && w.texts().lines().any(|line| line == "shell")
+        });
+
+        // 2. Foreground job exit cleans up working status back to shell.
+        let job_working = report(&format!("state=working:app={app}"));
+        let mut window = Window::sh(&format!(
+            "set -m; /bin/sh -c \"{}; read x\"; echo back; read y",
+            job_working.replace('\\', "\\\\")
+        ));
+        window.wait("job running", |w| w.texts().contains("1 running"));
+        assert!(window.texts().lines().any(|line| line == label));
+        window.enter();
+        window.wait("job gone", |w| {
+            w.texts().contains("0 running") && w.texts().lines().any(|line| line == "shell")
+        });
+    }
+}
+
+#[test]
+fn command_j_finds_waiting_codex_and_agy_tabs() {
+    let codex_blocked = report("state=blocked:app=codex:kind=permission");
+    let agy_error = report("state=error:app=agy");
+    let mut window = Window::tabs(&[
+        &format!("{codex_blocked}; read x"),
+        &format!("{agy_error}; read x"),
+        "read x",
+    ]);
+    window.wait("codex waiting", |w| w.texts().contains("1 waiting"));
+    window.chord("t");
+    window.wait("both waiting", |w| w.texts().contains("2 waiting"));
+    window.chord("t");
+    assert_eq!(window.runtime().focused(), Some("terminal-input-2"));
+
+    // ⌘J jumps to the first waiting tab (codex) and then the next (agy).
+    window.chord("j");
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    assert!(window.texts().lines().any(|line| line == "codex"));
+
+    window.chord("j");
+    assert_eq!(window.runtime().focused(), Some("terminal-input-1"));
+    assert!(window.texts().lines().any(|line| line == "agy"));
+}

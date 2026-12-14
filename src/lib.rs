@@ -76,6 +76,7 @@ impl Status {
 pub enum Program {
     Claude,
     Codex,
+    Agy,
     Shell,
 }
 
@@ -84,6 +85,7 @@ impl Program {
         match self {
             Program::Claude => "claude",
             Program::Codex => "codex",
+            Program::Agy => "agy",
             Program::Shell => "shell",
         }
     }
@@ -104,6 +106,7 @@ fn shown_state(exit: Option<ExitStatus>, report: Option<&ProgramStatus>) -> (Pro
     let program = match report.app.as_deref() {
         Some("claude-code") => Program::Claude,
         Some("codex" | "codex-cli" | "openai-codex") => Program::Codex,
+        Some("agy" | "agy-cli" | "antigravity" | "antigravity-cli") => Program::Agy,
         _ => Program::Shell,
     };
     let status = match report.state {
@@ -1678,5 +1681,49 @@ mod tests {
         assert!(next_if_changed(&mut last, &hangar).is_some());
         // Repeating with no change triggers no save.
         assert!(next_if_changed(&mut last, &hangar).is_none());
+    }
+
+    #[test]
+    fn shown_state_maps_claude_codex_agy_and_unknown_apps() {
+        assert_eq!(Program::Claude.label(), "claude");
+        assert_eq!(Program::Codex.label(), "codex");
+        assert_eq!(Program::Agy.label(), "agy");
+        assert_eq!(Program::Shell.label(), "shell");
+
+        let report = |app: Option<&str>, state: State| ProgramStatus {
+            state,
+            app: app.map(str::to_owned),
+            title: None,
+            message: None,
+            progress: None,
+        };
+
+        for (app, expected) in [
+            (Some("claude-code"), Program::Claude),
+            (Some("codex"), Program::Codex),
+            (Some("codex-cli"), Program::Codex),
+            (Some("openai-codex"), Program::Codex),
+            (Some("agy"), Program::Agy),
+            (Some("agy-cli"), Program::Agy),
+            (Some("antigravity"), Program::Agy),
+            (Some("antigravity-cli"), Program::Agy),
+            (Some("brew"), Program::Shell),
+            (None, Program::Shell),
+        ] {
+            for (state, expected_status) in [
+                (State::Idle, Status::Idle),
+                (State::Working, Status::Running),
+                (State::Done, Status::Done),
+                (State::Error, Status::Waiting),
+                (State::Blocked, Status::Waiting),
+            ] {
+                let status = report(app, state);
+                assert_eq!(
+                    shown_state(None, Some(&status)),
+                    (expected, expected_status),
+                    "app={app:?} state={state:?}"
+                );
+            }
+        }
     }
 }
