@@ -8,7 +8,7 @@
 //! plain data with no signals; [`app`] puts it in one Weave signal, and the
 //! view reads that signal.
 
-use crate::strip::Strip;
+use crate::strip::StripController;
 mod cells;
 mod dialog;
 mod folder;
@@ -250,8 +250,6 @@ pub struct Workspace {
     pub selected: usize,
     /// Where new tabs start. `None` is the folder of the launch.
     pub folder: Option<PathBuf>,
-    /// Where its tab strip stands. The view places it, so it is a cell.
-    strip: Cell<Strip>,
 }
 
 impl Workspace {
@@ -261,7 +259,6 @@ impl Workspace {
             sessions,
             selected: 0,
             folder: None,
-            strip: Cell::default(),
         }
     }
 
@@ -289,6 +286,10 @@ pub struct Hangar {
     window: (f32, f32),
     /// Counts what the user did to show a tab.
     moves: u64,
+    /// Active `(left, right)` edge fades on `#tabs`, derived from Surface geometry.
+    strip_fade: (bool, bool),
+    /// Controller connecting `#tabs` scroll requests and Surface geometry reports.
+    strip_ctl: StripController,
     /// The list of all tabs is open.
     tab_list: bool,
     /// The "Go to tab" (`⌘P`) modal, while it is open.
@@ -328,6 +329,8 @@ impl Hangar {
             form: None,
             window: WINDOW,
             moves: 0,
+            strip_fade: (false, false),
+            strip_ctl: StripController::default(),
             tab_list: false,
             picker: None,
             telemetry: None,
@@ -666,7 +669,7 @@ type Ui = Option<Rc<Sessions>>;
 /// The application with sample data: no tab runs a program. `wake` must ask
 /// the event loop of the window host to call `Application::wake`.
 pub fn app(wake: impl Fn() + Send + Sync + 'static, hangar: Hangar) -> WeaveApp {
-    WeaveApp::new(wake, |cx| view_of(cx, signal(hangar), None))
+    WeaveApp::new(wake, |cx| view_of(cx, signal(hangar), None, None))
 }
 
 /// The shell to start in a new tab.
@@ -871,12 +874,7 @@ fn window(
         });
         let fitted = Rc::clone(&sessions);
         cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
-        let attached = Rc::clone(&sessions);
-        cx.attach_queue(move |queue| {
-            attached.attach(queue);
-            attached.focus(first);
-        });
-        view_of(cx, (state, set_state), Some(sessions))
+        view_of(cx, (state, set_state), Some(sessions), first)
     })
 }
 
@@ -929,8 +927,32 @@ fn view_of(
     cx: &mut Setup,
     (state, set_state): (ReadSignal<Hangar>, WriteSignal<Hangar>),
     ui: Ui,
+    first: Option<SessionId>,
 ) -> impl Fn() -> view::V {
     cx.title("hangar");
+    let strip = state.with(|hangar| hangar.strip_ctl.clone());
+    let attach_strip = strip.clone();
+    let attach_ui = ui.clone();
+    cx.attach_queue(move |queue| {
+        attach_strip.attach(queue.clone());
+        if let Some(sessions) = &attach_ui {
+            sessions.attach(queue);
+            sessions.focus(first);
+        }
+    });
+    let geo_strip = strip.clone();
+    cx.node_geometry_changed(["tabs", "selected-tab-bounds"], move |id, geo| {
+        let (workspace, moves, current_fade) =
+            state.with(|hangar| (hangar.selected, hangar.moves, hangar.strip_fade));
+        let Some(fade) = geo_strip.geometry_changed(id, geo, workspace, moves) else {
+            return false;
+        };
+        if fade != current_fade {
+            set_state.update(|hangar| hangar.strip_fade = fade);
+            return true;
+        }
+        false
+    });
     let sized = ui.clone();
     cx.viewport_changed(move |width, height| {
         if let Some(sessions) = &sized {
@@ -956,12 +978,23 @@ fn change(state: WriteSignal<Hangar>, apply: impl Fn(&mut Hangar) + 'static) -> 
 fn show(state: WriteSignal<Hangar>, ui: &Ui, apply: impl FnOnce(&mut Hangar)) {
     let mut shown = None;
     state.update(|hangar| {
+        let before = (
+            hangar.selected,
+            hangar.current().map(|w| (w.selected, w.sessions.len())),
+        );
         apply(hangar);
         if let Some(sessions) = ui {
             hangar.start_shown(sessions);
         }
         hangar.moves += 1;
         hangar.filter_focused.set(false);
+        let after = (
+            hangar.selected,
+            hangar.current().map(|w| (w.selected, w.sessions.len())),
+        );
+        if before == after {
+            hangar.strip_ctl.reveal_now(hangar.selected, hangar.moves);
+        }
         shown = hangar.shown_live();
     });
     if let Some(sessions) = ui {
@@ -1857,7 +1890,7 @@ mod tests {
                 );
                 let mut hangar = shown_hangar();
                 hangar.form = Some(form);
-                view_of(cx, signal(hangar), Some(Rc::new(sessions)))
+                view_of(cx, signal(hangar), Some(Rc::new(sessions)), None)
             },
         );
         Runtime::new(app).expect("the view is valid")

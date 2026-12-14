@@ -5,10 +5,9 @@
 //! Surface's Material components keep a 48px touch target, and the design is
 //! drawn with 20px to 36px controls.
 
-use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use surface::{Align, Color, Insets, Length, Node, RasterImage, Role, Style};
+use surface::{Align, Color, EdgeFade, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, View};
 use surface_material::{IconSize, MaterialSymbol, Theme, VectorIcon};
 use unicode_segmentation::UnicodeSegmentation;
@@ -23,7 +22,7 @@ use crate::look::{
 };
 use crate::review::{Finding, ReviewAgent, Severity};
 use crate::sessions::Tab;
-use crate::strip::{self, FADE, GAP};
+use crate::strip::{FADE, GAP};
 use crate::terminal::{BlockKind, ExitStatus};
 use crate::worktree_diff::{DiffBase, DiffLineKind};
 use crate::{
@@ -1117,31 +1116,8 @@ fn placeholder(session: &Session) -> V {
 
 fn tab_bar(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     let count = workspace.sessions.len();
-    let widths: Rc<Vec<f32>> = Rc::new(
-        workspace
-            .sessions
-            .iter()
-            .enumerate()
-            .map(|(index, session)| tab_width(session, index == workspace.selected))
-            .collect(),
-    );
-    // What is left of the window for the strip: the side bar, the margin, a
-    // pad of 2px, the two buttons and the gaps between them are taken.
-    let buttons = if count == 0 {
-        NEW_TAB_SIZE + GAP
-    } else {
-        COUNT_WIDTH + NEW_TAB_SIZE + 2. * GAP
-    };
-    let room = app.window.0 - SIDEBAR_WIDTH - MARGIN - 2. - GAP - buttons;
-    let view = strip::content(&widths).min(room).max(0.);
-    let placed = workspace
-        .strip
-        .get()
-        .placed(&widths, workspace.selected, view, app.moves);
-    workspace.strip.set(placed);
-
     let mut children = vec![pad(2.)];
-    children.push(tab_strip(workspace, widths, view, placed.offset, state, ui));
+    children.push(tab_strip(app, workspace, state, ui));
     if count > 0 {
         children.push(count_button(count, state));
     }
@@ -1159,129 +1135,43 @@ fn tab_bar(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     )
 }
 
-/// The tabs, of which the part from `offset` is in sight. The wheel and the
-/// trackpad move it, whichever way they turn.
-fn tab_strip(
-    workspace: &Workspace,
-    widths: Rc<Vec<f32>>,
-    view: f32,
-    offset: f32,
-    (state, set_state): Shared,
-    ui: &Ui,
-) -> V {
-    let top = (TAB_BAR_HEIGHT - TAB_HEIGHT) / 2.;
+/// The tabs, scrolled horizontally by Surface with native edge fades.
+fn tab_strip(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     let tabs = workspace
         .sessions
         .iter()
         .enumerate()
         .map(|(index, session)| {
             let selected = index == workspace.selected;
-            tab(
-                index,
-                session,
-                selected,
-                widths[index],
-                (state, set_state),
-                ui,
-            )
+            tab(index, session, selected, state, ui)
         });
-    let row = Style::row()
-        .width(Length::Px(strip::content(&widths)))
-        .height(Length::Px(TAB_HEIGHT))
-        .gap(GAP)
-        .absolute(Insets {
-            left: Length::Px(-offset),
-            top: Length::Px(top),
-            right: Length::Auto,
-            bottom: Length::Auto,
-        });
-    let (left, right) = strip::cut(offset, &widths, view);
-    let mut children = vec![group("", row, tabs)];
-    if left {
-        children.push(fade(true));
-    }
-    if right {
-        children.push(fade(false));
-    }
-    let style = Style::default()
-        .width(Length::Px(view))
-        .height(Length::Px(TAB_BAR_HEIGHT))
-        .clip(true);
-    let node = Node::new(Role::TabList, "Sessions")
+    let row = Style::row().height(Length::Px(TAB_HEIGHT)).gap(GAP);
+    let (left, right) = app.strip_fade;
+    let mut node = Node::new(Role::TabList, "Sessions")
         .id("tabs")
-        .styled(style);
+        .shrink_to_fit_width()
+        .styled(
+            Style::row()
+                .height(Length::Px(TAB_BAR_HEIGHT))
+                .align(Align::Center)
+                .clip(true),
+        );
+    if left || right {
+        node = node.edge_fade(EdgeFade::horizontal(
+            if left { FADE } else { 0. },
+            if right { FADE } else { 0. },
+        ));
+    }
+    let strip_ctl = app.strip_ctl.clone();
     View::new(node)
-        .children(children)
+        .children([group("", row, tabs)])
         .on_scroll_input(move |input| {
-            let strip = state.with(|hangar| Some(hangar.current()?.strip.get()))?;
-            // A wheel that moves nothing does not rebuild the view.
-            let turned = strip.turned(input.delta, &widths, view)?;
+            let delta = input.delta;
+            let strip_ctl = strip_ctl.clone();
             Some(action(move || {
-                set_state.update(|hangar| {
-                    if let Some(workspace) = hangar.current() {
-                        workspace.strip.set(turned);
-                    }
-                })
+                strip_ctl.wheel(delta);
             }))
         })
-}
-
-/// The strip fading into the window at a side where tabs are cut off.
-fn fade(left: bool) -> V {
-    static RAMPS: OnceLock<[RasterImage; 2]> = OnceLock::new();
-    let ramps = RAMPS.get_or_init(|| [true, false].map(ramp));
-    let (id, image, inset) = if left {
-        ("fade-left", &ramps[0], (Length::Px(0.), Length::Auto))
-    } else {
-        ("fade-right", &ramps[1], (Length::Auto, Length::Px(0.)))
-    };
-    let style = Style::default()
-        .width(Length::Px(FADE))
-        .height(Length::Px(TAB_HEIGHT))
-        .absolute(Insets {
-            left: inset.0,
-            right: inset.1,
-            top: Length::Px((TAB_BAR_HEIGHT - TAB_HEIGHT) / 2.),
-            bottom: Length::Auto,
-        });
-    let node = Node::new(Role::Group, "")
-        .id(id)
-        .styled(style)
-        .raster_image(image.clone());
-    View::new(node)
-}
-
-/// The color of the window, opaque at the outer side and clear at the inner.
-fn ramp(left: bool) -> RasterImage {
-    let (width, height) = (FADE as u32, TAB_HEIGHT as u32);
-    let Color(red, green, blue, _) = SURFACE;
-    let row: Vec<u8> = (0..width)
-        .flat_map(|x| {
-            let outer = if left { width - 1 - x } else { x };
-            [red, green, blue, (outer * 255 / (width - 1)) as u8]
-        })
-        .collect();
-    let pixels: Arc<[u8]> = row.repeat(height as usize).into();
-    RasterImage::new(width, height, pixels).expect("the size fits the pixels")
-}
-
-/// How wide the tab of `session` is, so that all it shows fits.
-fn tab_width(session: &Session, selected: bool) -> f32 {
-    // The status icon and the pads at both ends.
-    let mut parts = vec![4., 16., strip::text_width(&title(session.name()), 13., 500)];
-    if let Some(branch) = &session.branch {
-        parts.push(strip::text_width(branch, 12., 400));
-    }
-    parts.push(strip::text_width(session.program.label(), 11., 400));
-    if session.status == Status::Failed {
-        parts.push(strip::text_width("Failed", 11., 500) + 12.);
-    }
-    if selected {
-        parts.push(20.);
-    }
-    parts.push(4.);
-    let gaps = 8. * (parts.len() - 1) as f32;
-    (parts.iter().sum::<f32>() + gaps + 4.).ceil().max(96.)
 }
 
 /// Stays at the end of the strip, and opens the list of all tabs.
@@ -1393,10 +1283,10 @@ fn title(name: &str) -> String {
     name.to_owned()
 }
 
-fn tab(index: usize, session: &Session, selected: bool, width: f32, state: Shared, ui: &Ui) -> V {
+fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
     let mut parts = vec![
-        pad(4.),
+        pad(8.),
         icon(&format!("session-{index}-status"), art, color),
         medium(&title(session.name()), 13., ON_SURFACE),
     ];
@@ -1420,7 +1310,6 @@ fn tab(index: usize, session: &Session, selected: bool, width: f32, state: Share
         parts.push(badge);
     }
     let mut style = Style::row()
-        .width(Length::Px(width))
         .height(Length::Px(TAB_HEIGHT))
         .radius(8.)
         .gap(8.)
@@ -1437,7 +1326,7 @@ fn tab(index: usize, session: &Session, selected: bool, width: f32, state: Share
         );
         parts.push(close.on_press(close_tab(state, ui, Some(index))));
     }
-    parts.push(pad(4.));
+    parts.push(pad(8.));
     if selected {
         let indicator_color = if session.status == Status::Failed {
             ERROR
@@ -1455,6 +1344,11 @@ fn tab(index: usize, session: &Session, selected: bool, width: f32, state: Share
             .radius(1.5)
             .background(indicator_color);
         parts.push(group("", indicator, []));
+        parts.push(View::new(
+            Node::new(Role::Group, "")
+                .id("selected-tab-bounds")
+                .styled(Style::default().absolute(Insets::all(0.))),
+        ));
     }
     let node = Node::new(Role::Tab, session.name())
         .id(format!("session-{index}"))

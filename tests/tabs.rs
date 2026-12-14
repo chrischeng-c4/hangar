@@ -59,6 +59,20 @@ impl Sample {
         self.runtime().dom().by_id(id).is_some()
     }
 
+    fn has_fade(&self, left: bool) -> bool {
+        let dom = self.runtime().dom();
+        let Some(node) = dom.by_id("tabs").and_then(|id| dom.get(id).ok()) else {
+            return false;
+        };
+        node.edge_fade_value().is_some_and(|fade| {
+            if left {
+                fade.left > 0.
+            } else {
+                fade.right > 0.
+            }
+        })
+    }
+
     fn bounds(&self, id: &str) -> Rect {
         let node = self
             .runtime()
@@ -146,6 +160,7 @@ fn tabs_that_fit_have_no_fade_and_do_not_move() {
     window.wheel(0., 300.);
     window.wheel(300., 0.);
     assert_eq!(window.bounds("session-0"), before);
+    assert!(!window.has_fade(true) && !window.has_fade(false));
     assert!(!window.has("fade-left") && !window.has("fade-right"));
     assert_eq!(window.name("tab-count"), "All tabs, 1");
     assert!(window.has("new-session"));
@@ -156,6 +171,7 @@ fn a_workspace_without_tabs_has_only_the_new_tab_button() {
     let window = Sample::tabs(0);
     assert!(window.has("new-session"));
     assert!(!window.has("tab-count"));
+    assert!(!window.has_fade(true) && !window.has_fade(false));
     assert!(!window.has("fade-left") && !window.has("fade-right"));
 }
 
@@ -166,12 +182,12 @@ fn many_tabs_keep_their_width_and_the_cut_off_side_fades() {
         let width = window.bounds(&format!("session-{index}")).width;
         assert!(width >= 96., "tab {index} is {width} wide");
     }
-    assert!(window.has("fade-right") && !window.has("fade-left"));
+    assert!(window.has_fade(false) && !window.has_fade(true));
     assert!(window.shown(0) && !window.shown(11));
 
     window.wheel(0., 100_000.);
     assert!(window.shown(11) && !window.shown(0));
-    assert!(window.has("fade-left") && !window.has("fade-right"));
+    assert!(window.has_fade(true) && !window.has_fade(false));
 }
 
 #[test]
@@ -180,7 +196,7 @@ fn the_wheel_and_the_trackpad_both_scroll_the_strip() {
     let start = window.bounds("session-0").x;
     window.wheel(0., 120.);
     assert_eq!(window.bounds("session-0").x, start - 120.);
-    assert!(window.has("fade-left") && window.has("fade-right"));
+    assert!(window.has_fade(true) && window.has_fade(false));
     window.wheel(60., 0.);
     assert_eq!(window.bounds("session-0").x, start - 180.);
     window.wheel(-100_000., 0.);
@@ -541,6 +557,7 @@ fn a_wider_window_shows_more_and_leaves_no_room_at_the_end() {
     assert!((last.x + last.width - (strip.x + strip.width)).abs() < 0.5);
     at(&mut window, 4000.);
     assert!(window.shown(0) && window.shown(11));
+    assert!(!window.has_fade(true) && !window.has_fade(false));
     assert!(!window.has("fade-left") && !window.has("fade-right"));
 }
 
@@ -637,4 +654,28 @@ fn the_arrows_go_through_the_list_and_bring_a_row_into_sight() {
     }
     window.press("tab-row-0");
     assert!(!window.has("tab-list"));
+}
+
+#[test]
+fn tab_strip_uses_surface_scroll_and_native_edge_fade_without_raster_overlays() {
+    let mut window = Sample::tabs(12);
+    let scroll_x = |w: &Sample| {
+        let dom = w.runtime().dom();
+        dom.get(dom.by_id("tabs").unwrap())
+            .unwrap()
+            .style()
+            .scroll_x
+    };
+    assert_eq!(scroll_x(&window), 0.);
+    assert!(!window.has("fade-left") && !window.has("fade-right"));
+    assert!(window.has_fade(false) && !window.has_fade(true));
+
+    window.wheel(150., 0.);
+    assert!(
+        (scroll_x(&window) - 150.).abs() < 0.5,
+        "Surface must own the horizontal scroll offset on #tabs, got {}",
+        scroll_x(&window)
+    );
+    assert!(!window.has("fade-left") && !window.has("fade-right"));
+    assert!(window.has_fade(true) && window.has_fade(false));
 }
