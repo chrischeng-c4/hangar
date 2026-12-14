@@ -47,7 +47,7 @@ const TAB_ROW_HEIGHT: f32 = 36.;
 pub(crate) type V = View<Action>;
 
 /// A decorative icon of 16px. The ID only has to be unique.
-fn icon(id: &str, artwork: &VectorIcon, color: Color) -> V {
+pub(crate) fn icon(id: &str, artwork: &VectorIcon, color: Color) -> V {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME
         .get_or_init(Theme::dark)
@@ -70,7 +70,10 @@ fn status_look(status: Status) -> (&'static VectorIcon, Color) {
 }
 
 /// The icon, color and words for what a session does now.
-fn state_of(session: &Session, tab: Option<&Tab>) -> (&'static VectorIcon, Color, String) {
+pub(crate) fn state_of(
+    session: &Session,
+    tab: Option<&Tab>,
+) -> (&'static VectorIcon, Color, String) {
     let error = MaterialSymbol::Error.icon();
     if matches!(tab, Some(Tab::Failed(_))) {
         return (error, ERROR, "Failed to start".to_owned());
@@ -89,7 +92,7 @@ fn state_of(session: &Session, tab: Option<&Tab>) -> (&'static VectorIcon, Color
     }
 }
 
-fn tab_of(session: &Session, ui: &Ui) -> Option<Tab> {
+pub(crate) fn tab_of(session: &Session, ui: &Ui) -> Option<Tab> {
     ui.as_ref()?.tab(session.live?)
 }
 
@@ -110,12 +113,12 @@ fn type_style(size: f32, color: Color, family: &str) -> Style {
         .foreground(color)
 }
 
-fn text(content: &str, size: f32, color: Color) -> V {
+pub(crate) fn text(content: &str, size: f32, color: Color) -> V {
     styled_text(content, type_style(size, color, UI_FONT_FAMILY))
 }
 
 /// A title: what the design draws in the medium weight.
-fn medium(content: &str, size: f32, color: Color) -> V {
+pub(crate) fn medium(content: &str, size: f32, color: Color) -> V {
     styled_text(
         content,
         type_style(size, color, UI_FONT_FAMILY).font_weight(500),
@@ -131,7 +134,7 @@ pub(crate) fn group(name: &str, style: Style, children: impl IntoIterator<Item =
 }
 
 /// A horizontal run of small items, centred on the cross axis.
-fn inline(gap: f32, children: impl IntoIterator<Item = V>) -> V {
+pub(crate) fn inline(gap: f32, children: impl IntoIterator<Item = V>) -> V {
     group("", Style::row().gap(gap).align(Align::Center), children)
 }
 
@@ -147,7 +150,7 @@ pub(crate) fn pad(width: f32) -> V {
 }
 
 /// A fixed-height gap.
-fn gap(height: f32) -> V {
+pub(crate) fn gap(height: f32) -> V {
     group("", Style::default().height(Length::Px(height)), [])
 }
 
@@ -222,7 +225,8 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
         [top_bar(app, state, ui), body]
             .into_iter()
             .chain(dialog(app, state, ui))
-            .chain(tab_list(app, state, ui)),
+            .chain(tab_list(app, state, ui))
+            .chain(crate::picker::view(app, state, ui)),
     )
 }
 
@@ -1585,6 +1589,7 @@ fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
     let mut hint_pairs = vec![
         ("⌘T", "New tab"),
         ("⌘← →", "Switch tab"),
+        ("⌘P", "Go to tab"),
         ("⌘1-9", "Workspace"),
         ("⌘J", "Next waiting"),
     ];

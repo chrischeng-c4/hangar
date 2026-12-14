@@ -18,6 +18,7 @@ mod live;
 mod look;
 mod new_workspace;
 pub mod notify;
+mod picker;
 pub mod review;
 pub mod rush_bridge;
 mod sample;
@@ -290,6 +291,8 @@ pub struct Hangar {
     moves: u64,
     /// The list of all tabs is open.
     tab_list: bool,
+    /// The "Go to tab" (`⌘P`) modal, while it is open.
+    picker: Option<picker::Picker>,
     /// Latest snapshot from `rush --daemon` (or sample data in `--sample`).
     pub telemetry: Option<TelemetrySnapshot>,
     /// Latest native macOS host + per-session resource snapshot.
@@ -326,6 +329,7 @@ impl Hangar {
             window: WINDOW,
             moves: 0,
             tab_list: false,
+            picker: None,
             telemetry: None,
             sys_metrics: None,
             telemetry_open: false,
@@ -1185,6 +1189,80 @@ fn close_tab_list((state, set_state): Shared, ui: &Ui) -> Action {
     })
 }
 
+/// Toggles the "Go to tab" (`⌘P`) modal.
+fn toggle_picker((state, set_state): Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let is_open = state.with(|hangar| hangar.picker.is_some());
+        if is_open {
+            close_picker((state, set_state), &ui);
+        } else {
+            set_state.update(|hangar| {
+                hangar.tab_list = false;
+                hangar.picker = Some(picker::Picker::default());
+            });
+        }
+    })
+}
+
+/// Closes the "Go to tab" modal and returns keyboard focus to the terminal.
+pub(crate) fn close_picker((_, set_state): Shared, ui: &Ui) {
+    let mut shown = None;
+    set_state.update(|hangar| {
+        hangar.picker = None;
+        shown = hangar.shown_live();
+    });
+    if let Some(sessions) = ui {
+        sessions.focus(shown);
+    }
+}
+
+/// Moves the chosen row in the "Go to tab" modal and scrolls it into view.
+pub(crate) fn step_picker((_, set_state): Shared, ui: &Ui, forward: bool) {
+    let mut target = None;
+    set_state.update(|hangar| {
+        let count = hangar
+            .picker
+            .as_ref()
+            .map_or(0, |p| p.matches(&hangar.workspaces).len());
+        if let Some(picker) = &mut hangar.picker {
+            picker.step(count, forward);
+            target = picker.selected_index(count);
+        }
+    });
+    if let (Some(sessions), Some(index)) = (ui, target) {
+        sessions.scroll_to_child_top("go-to-tab-list", &format!("go-to-tab-row-{index}"));
+    }
+}
+
+/// Confirms the chosen row in the "Go to tab" modal.
+pub(crate) fn confirm_picker((state, set_state): Shared, ui: &Ui) {
+    let selected = state.with(|hangar| {
+        let picker = hangar.picker.as_ref()?;
+        let matches = picker.matches(&hangar.workspaces);
+        let index = picker.selected_index(matches.len())?;
+        let m = &matches[index];
+        Some((m.workspace_index, m.session_index))
+    });
+    if let Some((workspace_index, session_index)) = selected {
+        select_picker_match((state, set_state), ui, workspace_index, session_index);
+    }
+}
+
+/// Closes the "Go to tab" modal and switches to the chosen workspace and tab.
+pub(crate) fn select_picker_match(
+    (_, set_state): Shared,
+    ui: &Ui,
+    workspace_index: usize,
+    session_index: usize,
+) {
+    show(set_state, ui, |hangar| {
+        hangar.picker = None;
+        hangar.select_workspace(workspace_index);
+        hangar.select_session(session_index);
+    });
+}
+
 /// Replaces the program of the session `id` with a new shell, in its tab.
 fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
     let ui = ui.clone();
@@ -1505,6 +1583,7 @@ fn shortcuts(
     let to = |apply: fn(&mut Hangar)| select(set_state, ui, apply);
     let mut shortcuts = vec![
         Shortcut::new(key("j"), command, to(Hangar::select_next_waiting)),
+        Shortcut::new(key("p"), command, toggle_picker((state, set_state), ui)),
         Shortcut::new(key("t"), command, open_tab((state, set_state), ui)),
         Shortcut::new(key("w"), command, close_tab((state, set_state), ui, None)),
         Shortcut::new(
@@ -1516,7 +1595,10 @@ fn shortcuts(
             let ui = ui.clone();
             action(move || {
                 let should_close = state.with(|hangar| {
-                    hangar.telemetry_open && hangar.form.is_none() && !hangar.tab_list
+                    hangar.telemetry_open
+                        && hangar.form.is_none()
+                        && !hangar.tab_list
+                        && hangar.picker.is_none()
                 });
                 if should_close {
                     let mut shown = None;
@@ -1938,6 +2020,8 @@ mod tests {
                 "New tab",
                 "⌘← →",
                 "Switch tab",
+                "⌘P",
+                "Go to tab",
                 "⌘1-9",
                 "Workspace",
                 "⌘J",
