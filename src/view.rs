@@ -21,12 +21,16 @@ use crate::look::{
     PRIMARY, RUNNING, SECONDARY_CONTAINER, SURFACE, SURFACE_HIGH, SURFACE_LOWEST, UI_FONT_FAMILY,
     WAITING,
 };
+use crate::review::{Finding, ReviewAgent, Severity};
 use crate::sessions::Tab;
 use crate::strip::{self, FADE, GAP};
 use crate::terminal::{BlockKind, ExitStatus};
+use crate::worktree_diff::{DiffBase, DiffLineKind};
 use crate::{
-    close_tab, close_tab_list, close_telemetry, open_tab, select, start_again, telemetry_view,
-    Hangar, Session, Shared, Status, Ui, Workspace,
+    archive_finding, close_tab, close_tab_list, close_telemetry, open_tab, paste_finding,
+    run_session_review, select, select_diff_file, set_diff_base, set_review_agent,
+    set_session_view, start_again, telemetry_view, Hangar, Session, SessionView, Shared, Status,
+    Ui, Workspace,
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
@@ -543,7 +547,12 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
             if let Some(strip) = osc7501_status_strip(session) {
                 parts.extend(strip);
             }
-            parts.extend(pane(Live::view(&live)));
+            let body = match session.view {
+                SessionView::Chat => Live::view(&live),
+                SessionView::Diff => worktree_diff_pane(session, state, ui),
+                SessionView::Review => worktree_review_pane(session, state, ui),
+            };
+            parts.extend(pane(body));
             parts
         }
         Some(Tab::Failed(error)) => pane(failed(index, session.live, &error, state, ui)).into(),
@@ -584,6 +593,334 @@ fn notice(
     .chain([pad(0.)]);
     let line = View::new(Node::new(Role::Group, message).id(id).styled(style)).children(parts);
     [inset(Style::row(), line), gap(8.)]
+}
+
+/// `Chat | Diff | Review` segmented control in the session header for git-backed tabs.
+fn view_switcher(active: SessionView, state: Shared, ui: &Ui) -> V {
+    let [chat_btn, diff_btn, review_btn] = [
+        (SessionView::Chat, "view-chat", "Chat"),
+        (SessionView::Diff, "view-diff", "Diff"),
+        (SessionView::Review, "view-review", "Review"),
+    ]
+    .map(|(mode, id, label)| {
+        let selected = active == mode;
+        let (bg, fg) = if selected {
+            (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
+        } else {
+            (Color::TRANSPARENT, ON_SURFACE_VARIANT)
+        };
+        let style = Style::row()
+            .height(Length::Px(24.))
+            .radius(999.)
+            .align(Align::Center)
+            .background(bg)
+            .state_layer(ON_SURFACE);
+        control(
+            id,
+            label,
+            style,
+            [pad(10.), medium(label, 11., fg), pad(10.)],
+        )
+        .on_press(set_session_view(state, ui, mode))
+    });
+    group(
+        "Session views",
+        Style::row()
+            .height(Length::Px(28.))
+            .radius(999.)
+            .gap(2.)
+            .align(Align::Center)
+            .background(SURFACE_HIGH),
+        [pad(2.), chat_btn, diff_btn, review_btn, pad(2.)],
+    )
+}
+
+/// Lock-free Live Diff pane (Stitch screen `20ced9b394b34990808e370208220a66`).
+fn worktree_diff_pane(session: &Session, state: Shared, ui: &Ui) -> V {
+    let [head_btn, merge_btn] = [
+        (DiffBase::Head, "diff-base-head", "Base: HEAD"),
+        (DiffBase::MergeBase, "diff-base-merge", "main (merge-base)"),
+    ]
+    .map(|(base, id, label)| {
+        let selected = session.diff_base == base;
+        let (bg, fg) = if selected {
+            (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
+        } else {
+            (SURFACE_HIGH, ON_SURFACE_VARIANT)
+        };
+        text_button(id, label, bg, fg).on_press(set_diff_base(state, ui, base))
+    });
+
+    let summary_text = match &session.diff {
+        Some(diff) => format!(
+            "+{} −{} across {} files",
+            diff.total_additions,
+            diff.total_deletions,
+            diff.files.len()
+        ),
+        None => "No diff loaded".to_owned(),
+    };
+    let refresh = text_button("diff-refresh", "Refresh", SURFACE_HIGH, ON_SURFACE)
+        .on_press(set_session_view(state, ui, SessionView::Diff));
+    let toolbar = group(
+        "Diff toolbar",
+        Style::row()
+            .height(Length::Px(40.))
+            .gap(8.)
+            .align(Align::Center),
+        [
+            head_btn,
+            merge_btn,
+            mono("Lock-free · GIT_OPTIONAL_LOCKS=0", 11., OUTLINE),
+            spacer(),
+            mono(&summary_text, 12., ON_SURFACE_VARIANT),
+            refresh,
+        ],
+    );
+
+    let (file_rows, diff_rows) = match &session.diff {
+        Some(diff) if !diff.files.is_empty() => {
+            let files: Vec<V> = diff
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, file)| {
+                    let selected = diff.selected_file.as_deref() == Some(file.path.as_str());
+                    let bg = if selected {
+                        SECONDARY_CONTAINER
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    let fg = if selected {
+                        ON_SECONDARY_CONTAINER
+                    } else {
+                        ON_SURFACE
+                    };
+                    let stats = format!("+{} -{}", file.additions, file.deletions);
+                    control(
+                        &format!("diff-file-{i}"),
+                        &file.path,
+                        Style::row()
+                            .height(Length::Px(32.))
+                            .radius(8.)
+                            .gap(6.)
+                            .align(Align::Center)
+                            .background(bg)
+                            .state_layer(ON_SURFACE),
+                        [
+                            pad(8.),
+                            mono(file.status.badge(), 11., WAITING),
+                            mono(&file.path, 12., fg),
+                            spacer(),
+                            mono(&stats, 11., ON_SURFACE_VARIANT),
+                            pad(8.),
+                        ],
+                    )
+                    .on_press(select_diff_file(state, ui, file.path.clone()))
+                })
+                .collect();
+            let lines: Vec<V> = diff
+                .diff_lines
+                .iter()
+                .map(|line| {
+                    let (fg, bg) = match line.kind {
+                        DiffLineKind::Added => (DONE, Color(18, 51, 33, 255)),
+                        DiffLineKind::Removed => (ERROR, Color(59, 22, 27, 255)),
+                        DiffLineKind::Hunk => (PRIMARY, Color(30, 58, 74, 255)),
+                        DiffLineKind::Header => (ON_SURFACE_VARIANT, Color::TRANSPARENT),
+                        DiffLineKind::Context => (ON_SURFACE, Color::TRANSPARENT),
+                    };
+                    group(
+                        "",
+                        Style::row()
+                            .height(Length::Px(20.))
+                            .align(Align::Center)
+                            .background(bg),
+                        [pad(8.), mono(&line.text, 12., fg)],
+                    )
+                })
+                .collect();
+            (files, lines)
+        }
+        _ => (
+            vec![text("Working tree is clean.", 12., ON_SURFACE_VARIANT)],
+            vec![text(
+                "No changes against selected base.",
+                12.,
+                ON_SURFACE_VARIANT,
+            )],
+        ),
+    };
+
+    let rail = View::new(
+        Node::new(Role::Group, "Changed files")
+            .id("diff-file-rail")
+            .styled(
+                Style::column()
+                    .width(Length::Px(248.))
+                    .gap(4.)
+                    .padding(8.)
+                    .radius(12.)
+                    .clip(true)
+                    .background(SURFACE_HIGH),
+            ),
+    )
+    .children(file_rows);
+    let viewer = View::new(
+        Node::new(Role::Group, "Diff content")
+            .id("diff-content")
+            .styled(
+                Style::column()
+                    .grow(1.)
+                    .gap(1.)
+                    .padding(8.)
+                    .radius(12.)
+                    .clip(true)
+                    .background(SURFACE_LOWEST),
+            ),
+    )
+    .children(diff_rows);
+    let split = group(
+        "",
+        Style::row().grow(1.).gap(12.).clip(true),
+        [rail, viewer],
+    );
+
+    View::new(
+        Node::new(Role::Group, "Worktree Diff")
+            .id("worktree-diff-pane")
+            .styled(pane_style().padding(16.).gap(12.)),
+    )
+    .children([toolbar, split])
+}
+
+/// Agent-agnostic Code Review pane (Stitch screen `5ceed44fb5d34ff791f6e8ff953f9d92`).
+fn worktree_review_pane(session: &Session, state: Shared, ui: &Ui) -> V {
+    let [claude_btn, codex_btn, agy_btn] = [
+        (ReviewAgent::Claude, "review-agent-claude"),
+        (ReviewAgent::Codex, "review-agent-codex"),
+        (ReviewAgent::Agy, "review-agent-agy"),
+    ]
+    .map(|(agent, id)| {
+        let selected = session.review.agent == agent;
+        let (bg, fg) = if selected {
+            (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
+        } else {
+            (SURFACE_HIGH, ON_SURFACE_VARIANT)
+        };
+        text_button(id, agent.label(), bg, fg).on_press(set_review_agent(state, agent))
+    });
+
+    let archived_label = format!("Archived ({})", session.review.archived_count());
+    let run_btn = text_button("review-run", "Run Review", PRIMARY, SURFACE_LOWEST)
+        .on_press(run_session_review(state, ui));
+    let toolbar = group(
+        "Review toolbar",
+        Style::row()
+            .height(Length::Px(40.))
+            .gap(8.)
+            .align(Align::Center),
+        [
+            claude_btn,
+            codex_btn,
+            agy_btn,
+            mono(session.review.agent.badge(), 11., OUTLINE),
+            spacer(),
+            text(&archived_label, 12., ON_SURFACE_VARIANT),
+            run_btn,
+        ],
+    );
+
+    let mut body_items: Vec<V> = Vec::new();
+    if let Some(err) = &session.review.error {
+        body_items.push(text(err, 12., ERROR));
+    }
+    let active = session.review.active_findings();
+    if active.is_empty() {
+        body_items.push(text(
+            "No active review findings. Click Run Review to analyze this worktree read-only.",
+            13.,
+            ON_SURFACE_VARIANT,
+        ));
+    } else {
+        for finding in active {
+            body_items.push(finding_card(finding, state, ui));
+        }
+    }
+
+    let list = group("", Style::column().grow(1.).gap(10.).clip(true), body_items);
+    View::new(
+        Node::new(Role::Group, "Code Review")
+            .id("worktree-review-pane")
+            .styled(pane_style().padding(16.).gap(12.)),
+    )
+    .children([toolbar, list])
+}
+
+fn finding_card(finding: &Finding, state: Shared, ui: &Ui) -> V {
+    let (sev_fg, sev_bg) = match finding.severity {
+        Severity::High => (ERROR, Color(147, 0, 10, 255)),
+        Severity::Medium => (WAITING, Color(72, 48, 16, 255)),
+        Severity::Low => (PRIMARY, Color(18, 52, 72, 255)),
+    };
+    let sev_pill = group(
+        "",
+        Style::row()
+            .height(Length::Px(20.))
+            .radius(999.)
+            .align(Align::Center)
+            .background(sev_bg),
+        [
+            pad(8.),
+            medium(finding.severity.label(), 11., sev_fg),
+            pad(8.),
+        ],
+    );
+    let loc = finding.location();
+    let header = group(
+        "",
+        Style::row().gap(8.).align(Align::Center),
+        [
+            sev_pill,
+            mono(&loc, 12., ON_SURFACE_VARIANT),
+            medium(&finding.title, 13., ON_SURFACE),
+        ],
+    );
+    let archive_btn = text_button(
+        &format!("finding-archive-{}", finding.id),
+        "Archive",
+        Color::TRANSPARENT,
+        ON_SURFACE_VARIANT,
+    )
+    .on_press(archive_finding(state, finding.id));
+    let paste_btn = text_button(
+        &format!("finding-paste-{}", finding.id),
+        "Paste to Chat",
+        SECONDARY_CONTAINER,
+        ON_SECONDARY_CONTAINER,
+    )
+    .on_press(paste_finding(state, ui, finding.clone()));
+    let actions = group(
+        "",
+        Style::row().gap(8.).align(Align::Center),
+        [spacer(), archive_btn, paste_btn],
+    );
+    View::new(
+        Node::new(Role::Group, &finding.title)
+            .id(format!("finding-{}", finding.id))
+            .styled(
+                Style::column()
+                    .padding(12.)
+                    .radius(12.)
+                    .gap(6.)
+                    .background(SURFACE_HIGH),
+            ),
+    )
+    .children([
+        header,
+        text(&finding.rationale, 12., ON_SURFACE_VARIANT),
+        actions,
+    ])
 }
 
 /// 44 px OSC 7501 detail strip (Stitch screen `d206cd9cbb684503bf7b1e3307fb4e10`):
@@ -1135,6 +1472,8 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
             )
             .children([pad(10.), medium(branch, 11., ON_SURFACE), pad(10.)]),
         );
+        parts.push(pad(8.));
+        parts.push(view_switcher(session.view, state, ui));
     }
     let session_id = session
         .live

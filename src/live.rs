@@ -353,20 +353,27 @@ impl Live {
 
     pub fn paste(&self) {
         match self.clipboard.get_text() {
-            // Refused before it is copied again: the terminal cannot take it.
-            Ok(Some(text)) if text.len() > INPUT_LIMIT - PASTE_MARKS => {
-                eprintln!(
-                    "hangar: not pasted: {} bytes are more than the {INPUT_LIMIT} a paste takes",
-                    text.len()
-                );
-            }
-            Ok(Some(text)) if !text.is_empty() => {
-                let bracketed = self.shown.borrow().snapshot.bracketed_paste;
-                self.send(&input::paste(&text, bracketed));
-            }
-            Ok(_) => {}
+            Ok(Some(text)) => self.paste_text(&text),
+            Ok(None) => {}
             Err(error) => eprintln!("hangar: {error}"),
         }
+    }
+
+    /// Sends `text` to the terminal using bracketed paste when the program
+    /// enabled it, respecting `INPUT_LIMIT`.
+    pub fn paste_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if text.len() > INPUT_LIMIT - PASTE_MARKS {
+            eprintln!(
+                "hangar: not pasted: {} bytes are more than the {INPUT_LIMIT} a paste takes",
+                text.len()
+            );
+            return;
+        }
+        let bracketed = self.shown.borrow().snapshot.bracketed_paste;
+        self.send(&input::paste(text, bracketed));
     }
 
     /// What a key press does, or `None` when it is not for the terminal.

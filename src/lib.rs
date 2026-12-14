@@ -18,6 +18,7 @@ mod live;
 mod look;
 mod new_workspace;
 pub mod notify;
+pub mod review;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
@@ -28,6 +29,7 @@ mod telemetry_view;
 pub mod terminal;
 mod view;
 mod wake;
+pub mod worktree_diff;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -151,6 +153,15 @@ fn shown_summary(report: Option<&ProgramStatus>) -> (Option<String>, Option<u8>)
     (summary, report.progress)
 }
 
+/// Active sub-view inside a git-backed session tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionView {
+    #[default]
+    Chat,
+    Diff,
+    Review,
+}
+
 /// One tab: a working folder and the program that runs in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -160,6 +171,14 @@ pub struct Session {
     pub branch: Option<String>,
     pub program: Program,
     pub status: Status,
+    /// Active view mode (`Chat`, `Diff`, or `Review`) for git-backed tabs.
+    pub view: SessionView,
+    /// Base ref for lock-free diff inspection (`HEAD` or `main` merge-base).
+    pub diff_base: worktree_diff::DiffBase,
+    /// Latest lock-free diff snapshot for this session's worktree.
+    pub diff: Option<worktree_diff::WorktreeDiff>,
+    /// Agent-agnostic code review findings and runner selection.
+    pub review: review::ReviewState,
     /// Current OSC 7501 block kind (`permission`, `question`, `auth`), when reported.
     pub block_kind: Option<BlockKind>,
     /// Current OSC 7501 task title, when reported.
@@ -193,6 +212,10 @@ impl Session {
             branch: branch.map(str::to_owned),
             program,
             status,
+            view: SessionView::Chat,
+            diff_base: worktree_diff::DiffBase::Head,
+            diff: None,
+            review: review::ReviewState::default(),
             block_kind: None,
             task_title: None,
             task_message: None,
@@ -247,6 +270,10 @@ impl Workspace {
 
     pub fn current(&self) -> Option<&Session> {
         self.sessions.get(self.selected)
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut Session> {
+        self.sessions.get_mut(self.selected)
     }
 }
 
@@ -305,6 +332,10 @@ impl Hangar {
 
     pub fn current(&self) -> Option<&Workspace> {
         self.workspaces.get(self.selected)
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut Workspace> {
+        self.workspaces.get_mut(self.selected)
     }
 
     /// Where new tabs of the current workspace start.
@@ -1164,6 +1195,172 @@ fn close_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
         if let Some(sessions) = &ui {
             sessions.set_telemetry_open(false);
             sessions.focus(shown);
+        }
+    })
+}
+
+fn active_folder(hangar: &Hangar, ui: &Ui) -> Option<PathBuf> {
+    let session = hangar.current()?.current()?;
+    if let (Some(sessions), Some(id)) = (ui, session.live) {
+        if let Some(live) = sessions.live(id) {
+            return Some(live.folder());
+        }
+    }
+    session.path.clone()
+}
+
+pub(crate) fn set_session_view((state, set_state): Shared, ui: &Ui, view: SessionView) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let refresh = if view == SessionView::Diff {
+            state.with(|hangar| {
+                let folder = active_folder(hangar, &ui)?;
+                let session = hangar.current()?.current()?;
+                let selected = session.diff.as_ref().and_then(|d| d.selected_file.clone());
+                Some((folder, session.diff_base, selected))
+            })
+        } else {
+            None
+        };
+        let next_diff = refresh.and_then(|(folder, base, selected)| {
+            worktree_diff::inspect(&folder, base, selected.as_deref()).ok()
+        });
+        set_state.update(|hangar| {
+            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
+                session.view = view;
+                if let Some(diff) = next_diff {
+                    session.diff = Some(diff);
+                }
+            }
+        });
+        if view == SessionView::Chat {
+            if let Some(sessions) = &ui {
+                sessions.focus(state.with(Hangar::shown_live));
+            }
+        }
+    })
+}
+
+pub(crate) fn set_diff_base(
+    (state, set_state): Shared,
+    ui: &Ui,
+    base: worktree_diff::DiffBase,
+) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let folder = state.with(|hangar| active_folder(hangar, &ui));
+        let next_diff = folder.and_then(|dir| worktree_diff::inspect(&dir, base, None).ok());
+        set_state.update(|hangar| {
+            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
+                session.diff_base = base;
+                session.diff = next_diff;
+            }
+        });
+    })
+}
+
+pub(crate) fn select_diff_file((state, set_state): Shared, ui: &Ui, path: String) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let info = state.with(|hangar| {
+            let folder = active_folder(hangar, &ui)?;
+            let base = hangar.current()?.current()?.diff_base;
+            Some((folder, base))
+        });
+        let next_diff =
+            info.and_then(|(folder, base)| worktree_diff::inspect(&folder, base, Some(&path)).ok());
+        set_state.update(|hangar| {
+            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
+                if let Some(diff) = next_diff {
+                    session.diff = Some(diff);
+                }
+            }
+        });
+    })
+}
+
+pub(crate) fn set_review_agent((_, set_state): Shared, agent: review::ReviewAgent) -> Action {
+    action(move || {
+        set_state.update(|hangar| {
+            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
+                session.review.agent = agent;
+            }
+        });
+    })
+}
+
+pub(crate) fn run_session_review((state, set_state): Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let info = state.with(|hangar| {
+            let folder = active_folder(hangar, &ui)?;
+            let session = hangar.current()?.current()?;
+            Some((folder, session.review.agent, session.diff_base))
+        });
+        let Some((folder, agent, base)) = info else {
+            return;
+        };
+        let summary = worktree_diff::inspect(&folder, base, None)
+            .map(|d| {
+                d.diff_lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        let outcome = review::run_review(agent, &folder, &summary);
+        set_state.update(|hangar| {
+            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
+                match outcome {
+                    Ok(raw) => {
+                        let mut next_id = session.review.next_id.max(1);
+                        let findings = review::parse_findings(&raw, &mut next_id);
+                        session.review.next_id = next_id;
+                        session.review.replace_round(findings);
+                        session.review.error = None;
+                    }
+                    Err(err) => {
+                        session.review.error = Some(err);
+                    }
+                }
+            }
+        });
+    })
+}
+
+pub(crate) fn archive_finding((_, set_state): Shared, id: u64) -> Action {
+    action(move || {
+        set_state.update(|hangar| {
+            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
+                session.review.archive(id);
+            }
+        });
+    })
+}
+
+pub(crate) fn paste_finding(
+    (state, set_state): Shared,
+    ui: &Ui,
+    finding: review::Finding,
+) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let prompt = review::format_paste_prompt(&finding);
+        if let Some(sessions) = &ui {
+            if let Some(id) = state.with(Hangar::shown_live) {
+                if let Some(live) = sessions.live(id) {
+                    live.paste_text(&prompt);
+                }
+            }
+        }
+        set_state.update(|hangar| {
+            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
+                session.view = SessionView::Chat;
+            }
+        });
+        if let Some(sessions) = &ui {
+            sessions.focus(state.with(Hangar::shown_live));
         }
     })
 }
