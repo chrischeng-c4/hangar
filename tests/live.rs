@@ -683,7 +683,7 @@ fn command_j_finds_a_tab_that_reported_while_it_was_hidden() {
     });
     window.chord("t");
     std::fs::write(&gate, "").unwrap();
-    window.wait("waiting", |w| w.texts().contains("1 waiting"));
+    window.wait("failed", |w| w.texts().contains("1 failed"));
     window.chord("j");
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
 }
@@ -752,10 +752,10 @@ fn enter_and_a_paste_see_a_result_too() {
     let mut window = Window::sh(&format!(
         "stty -echo; {failed}; read a; {done}; read b; read c"
     ));
-    window.wait("failed", |w| w.texts().contains("1 waiting"));
+    window.wait("failed", |w| w.texts().contains("1 failed"));
     window.enter();
     window.wait("done", |w| w.texts().contains("1 done"));
-    assert!(window.texts().contains("0 waiting"));
+    assert!(!window.texts().contains("1 failed"));
     window.clipboard.set_text("pasted").unwrap();
     window.command("v");
     window.wait("seen", |w| w.texts().contains("0 done"));
@@ -887,16 +887,16 @@ fn codex_and_agy_reports_have_full_parity_with_claude() {
         window.wait("done", |w| w.texts().contains("1 done"));
         assert!(window.texts().lines().any(|line| line == label));
 
-        // error -> 1 waiting, then key press acknowledges error
+        // error -> 1 failed (distinct from waiting), then key press acknowledges error
         window.enter();
         window.wait("error", |w| {
-            w.texts().contains("1 waiting") && w.texts().contains("0 done")
+            w.texts().contains("1 failed") && w.texts().contains("0 done")
         });
 
         // working again, then OSC 133;A prompt cleans up back to shell
         window.enter();
         window.wait("working again", |w| {
-            w.texts().contains("1 running") && w.texts().contains("0 waiting")
+            w.texts().contains("1 running") && !w.texts().contains("1 failed")
         });
         window.enter();
         window.wait("prompt cleanup", |w| {
@@ -929,11 +929,13 @@ fn command_j_finds_waiting_codex_and_agy_tabs() {
     ]);
     window.wait("codex waiting", |w| w.texts().contains("1 waiting"));
     window.chord("t");
-    window.wait("both waiting", |w| w.texts().contains("2 waiting"));
+    window.wait("both need attention", |w| {
+        w.texts().contains("1 waiting") && w.texts().contains("1 failed")
+    });
     window.chord("t");
     assert_eq!(window.runtime().focused(), Some("terminal-input-2"));
 
-    // ⌘J jumps to the first waiting tab (codex) and then the next (agy).
+    // ⌘J jumps to the first waiting tab (codex) and then the failed tab (agy).
     window.chord("j");
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
     assert!(window.texts().lines().any(|line| line == "codex"));
@@ -941,6 +943,9 @@ fn command_j_finds_waiting_codex_and_agy_tabs() {
     window.chord("j");
     assert_eq!(window.runtime().focused(), Some("terminal-input-1"));
     assert!(window.texts().lines().any(|line| line == "agy"));
+    assert!(window.has("agent-error"));
+    assert!(window.has("session-1-failed"));
+    assert!(window.texts().lines().any(|line| line == "Failed"));
 }
 
 #[test]

@@ -55,6 +55,8 @@ pub enum Status {
     Running,
     /// The agent waits for an answer from the user.
     Waiting,
+    /// The agent reported an error via OSC 7501.
+    Failed,
     /// The agent finished its task.
     Done,
     /// No agent state, for example a shell at its prompt.
@@ -66,9 +68,15 @@ impl Status {
         match self {
             Status::Running => "Running",
             Status::Waiting => "Waiting for reply",
+            Status::Failed => "Failed",
             Status::Done => "Done",
             Status::Idle => "Idle",
         }
+    }
+
+    /// Whether `⌘J` visits a session in this state.
+    pub fn needs_attention(self) -> bool {
+        matches!(self, Status::Waiting | Status::Failed)
     }
 }
 
@@ -111,9 +119,8 @@ fn shown_state(exit: Option<ExitStatus>, report: Option<&ProgramStatus>) -> (Pro
         _ => Program::Shell,
     };
     let status = match report.state {
-        // A failed program has no look of its own yet. As one that waits,
-        // `⌘J` finds it.
-        State::Blocked | State::Error => Status::Waiting,
+        State::Blocked => Status::Waiting,
+        State::Error => Status::Failed,
         State::Done => Status::Done,
         State::Working => Status::Running,
         State::Idle => Status::Idle,
@@ -588,7 +595,7 @@ impl Hangar {
         let start = all.iter().position(|&at| at == here).map_or(0, |i| i + 1);
         (0..all.len())
             .map(|step| all[(start + step) % all.len()])
-            .find(|&(w, s)| self.workspaces[w].sessions[s].status == Status::Waiting)
+            .find(|&(w, s)| self.workspaces[w].sessions[s].status.needs_attention())
     }
 
     fn step_tab(&mut self, forward: bool) {
@@ -1811,7 +1818,7 @@ mod tests {
                 (State::Idle, Status::Idle),
                 (State::Working, Status::Running),
                 (State::Done, Status::Done),
-                (State::Error, Status::Waiting),
+                (State::Error, Status::Failed),
                 (State::Blocked, Status::Waiting),
             ] {
                 let status = report(app, state);
@@ -1822,5 +1829,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn failed_status_has_distinct_label_and_is_included_in_command_j_cycle() {
+        assert_eq!(Status::Failed.label(), "Failed");
+        let mut hangar = Hangar::new(vec![Workspace::new(
+            "api",
+            vec![
+                Session::new("~/a", None, Program::Shell, Status::Idle),
+                Session::new("~/b", None, Program::Agy, Status::Failed),
+                Session::new("~/c", None, Program::Codex, Status::Waiting),
+            ],
+        )]);
+        assert_eq!(hangar.count(Status::Failed), 1);
+        assert_eq!(hangar.count(Status::Waiting), 1);
+        hangar.select_next_waiting();
+        assert_eq!(hangar.workspaces[0].selected, 1, "⌘J visits Failed tab");
+        hangar.select_next_waiting();
+        assert_eq!(hangar.workspaces[0].selected, 2, "⌘J visits Waiting tab");
+        hangar.select_next_waiting();
+        assert_eq!(hangar.workspaces[0].selected, 1, "⌘J wraps back to Failed");
     }
 }

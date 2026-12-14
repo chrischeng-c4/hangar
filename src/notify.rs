@@ -109,7 +109,7 @@ impl NotificationTracker {
         let current = session.status;
         entry.last_status = current;
 
-        let notifiable = matches!(current, Status::Waiting | Status::Done);
+        let notifiable = matches!(current, Status::Waiting | Status::Failed | Status::Done);
         if !notifiable || previous == current {
             return None;
         }
@@ -128,6 +128,7 @@ impl NotificationTracker {
         let reason = match (current, session.block_kind) {
             (Status::Waiting, Some(kind)) => kind.label(),
             (Status::Waiting, None) => "Waiting",
+            (Status::Failed, _) => "Failed",
             (Status::Done, _) => "Done",
             _ => unreachable!(),
         };
@@ -143,6 +144,7 @@ impl NotificationTracker {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| match current {
                 Status::Waiting => "Waiting for reply".to_owned(),
+                Status::Failed => "Agent reported error".to_owned(),
                 Status::Done => "Session finished".to_owned(),
                 _ => String::new(),
             });

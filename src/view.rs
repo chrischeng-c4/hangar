@@ -57,6 +57,7 @@ pub(crate) fn symbol(id: &str, symbol: MaterialSymbol, color: Color) -> V {
 /// How a status looks: its icon and color.
 fn status_look(status: Status) -> (&'static VectorIcon, Color) {
     match status {
+        Status::Failed => (MaterialSymbol::Error.icon(), ERROR),
         Status::Waiting => (MaterialSymbol::HourglassEmpty.icon(), WAITING),
         Status::Running => (MaterialSymbol::PlayArrow.icon(), RUNNING),
         Status::Done => (MaterialSymbol::CheckCircle.icon(), DONE),
@@ -254,33 +255,55 @@ fn new_workspace_button(state: Shared, ui: &Ui) -> V {
 /// The window keeps the title bar of macOS, so this has no window controls.
 fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let title = app.current().map_or("hangar", |w| w.name.as_str());
-    let mut right: Vec<V> = [
-        (Status::Waiting, "waiting"),
-        (Status::Running, "running"),
-        (Status::Done, "done"),
-    ]
-    .map(|(status, word)| {
-        let (art, color) = status_look(status);
-        let label = format!("{} {word}", app.count(status));
+    let mut right: Vec<V> = Vec::new();
+    let failed_count = app.count(Status::Failed);
+    if failed_count > 0 {
+        let (art, color) = status_look(Status::Failed);
+        let label = format!("{failed_count} failed");
         let style = Style::row()
             .height(Length::Px(32.))
             .radius(16.)
             .gap(6.)
             .align(Align::Center)
-            .background(SURFACE_HIGH);
-        group(
+            .background(Color(147, 0, 10, 255));
+        right.push(group(
             "",
             style,
             [
                 pad(6.),
-                icon(&format!("chip-{word}"), art, color),
-                medium(&label, 12., ON_SURFACE),
+                icon("chip-failed", art, color),
+                medium(&label, 12., ERROR),
                 pad(6.),
             ],
-        )
-    })
-    .into_iter()
-    .collect();
+        ));
+    }
+    right.extend(
+        [
+            (Status::Waiting, "waiting"),
+            (Status::Running, "running"),
+            (Status::Done, "done"),
+        ]
+        .map(|(status, word)| {
+            let (art, color) = status_look(status);
+            let label = format!("{} {word}", app.count(status));
+            let style = Style::row()
+                .height(Length::Px(32.))
+                .radius(16.)
+                .gap(6.)
+                .align(Align::Center)
+                .background(SURFACE_HIGH);
+            group(
+                "",
+                style,
+                [
+                    pad(6.),
+                    icon(&format!("chip-{word}"), art, color),
+                    medium(&label, 12., ON_SURFACE),
+                    pad(6.),
+                ],
+            )
+        }),
+    );
     right.push(telemetry_view::sys_capsule(app, state, ui));
     right.push(telemetry_view::top_capsule(app, state, ui));
     bar(
@@ -370,23 +393,28 @@ fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Sha
             text(&sessions_label(workspace.sessions.len()), 11., count_color),
         ],
     );
-    let counters: Vec<V> = [Status::Waiting, Status::Running, Status::Done]
-        .into_iter()
-        .filter_map(|status| {
-            let count = workspace.count(status);
-            let (art, color) = status_look(status);
-            let id = format!("workspace-{index}-{}", status.label());
-            (count > 0).then(|| {
-                inline(
-                    0.,
-                    [
-                        icon(&id, art, color),
-                        medium(&count.to_string(), 11., color),
-                    ],
-                )
-            })
+    let counters: Vec<V> = [
+        Status::Failed,
+        Status::Waiting,
+        Status::Running,
+        Status::Done,
+    ]
+    .into_iter()
+    .filter_map(|status| {
+        let count = workspace.count(status);
+        let (art, color) = status_look(status);
+        let id = format!("workspace-{index}-{}", status.label());
+        (count > 0).then(|| {
+            inline(
+                0.,
+                [
+                    icon(&id, art, color),
+                    medium(&count.to_string(), 11., color),
+                ],
+            )
         })
-        .collect();
+    })
+    .collect();
     let summary = if counters.is_empty() {
         text("idle", 11., OUTLINE)
     } else {
@@ -503,6 +531,14 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                     }
                 });
                 parts.extend(notice("shell-exit", kind, &message, [again, close]));
+            }
+            if session.status == Status::Failed && session.exit.is_none() {
+                parts.extend(notice(
+                    "agent-error",
+                    (MaterialSymbol::Error, ERROR),
+                    "Agent reported error via OSC 7501 · Included in ⌘J attention cycle",
+                    [],
+                ));
             }
             if let Some(strip) = osc7501_status_strip(session) {
                 parts.extend(strip);
@@ -888,6 +924,9 @@ fn tab_width(session: &Session, selected: bool) -> f32 {
         parts.push(strip::text_width(branch, 12., 400));
     }
     parts.push(strip::text_width(session.program.label(), 11., 400));
+    if session.status == Status::Failed {
+        parts.push(strip::text_width("Failed", 11., 500) + 12.);
+    }
     if selected {
         parts.push(20.);
     }
@@ -1016,6 +1055,21 @@ fn tab(index: usize, session: &Session, selected: bool, width: f32, state: Share
         parts.push(text(branch, 12., ON_SURFACE_VARIANT));
     }
     parts.push(text(session.program.label(), 11., OUTLINE));
+    if session.status == Status::Failed {
+        let badge = View::new(
+            Node::new(Role::Group, "Failed")
+                .id(format!("session-{index}-failed"))
+                .styled(
+                    Style::row()
+                        .height(Length::Px(18.))
+                        .radius(999.)
+                        .align(Align::Center)
+                        .background(Color(147, 0, 10, 255)),
+                ),
+        )
+        .children([pad(6.), medium("Failed", 11., ERROR), pad(6.)]);
+        parts.push(badge);
+    }
     let mut style = Style::row()
         .width(Length::Px(width))
         .height(Length::Px(TAB_HEIGHT))
@@ -1036,6 +1090,11 @@ fn tab(index: usize, session: &Session, selected: bool, width: f32, state: Share
     }
     parts.push(pad(4.));
     if selected {
+        let indicator_color = if session.status == Status::Failed {
+            ERROR
+        } else {
+            PRIMARY
+        };
         let indicator = Style::default()
             .absolute(Insets {
                 left: Length::Px(12.),
@@ -1045,7 +1104,7 @@ fn tab(index: usize, session: &Session, selected: bool, width: f32, state: Share
             })
             .height(Length::Px(3.))
             .radius(1.5)
-            .background(PRIMARY);
+            .background(indicator_color);
         parts.push(group("", indicator, []));
     }
     let node = Node::new(Role::Tab, session.name())
