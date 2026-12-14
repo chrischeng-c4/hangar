@@ -18,7 +18,7 @@ fn main() -> Result<(), HostError> {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let file = kept_file(&args, std::env::var_os("HOME"));
-    let mut config = HostConfig::new(options).with_option_as_meta();
+    let mut config = HostConfig::new(options).with_left_option_as_meta();
     for font in hangar::fonts() {
         config = config.with_font(font);
     }

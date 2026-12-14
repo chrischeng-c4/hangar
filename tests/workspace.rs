@@ -206,7 +206,6 @@ fn cancel_and_escape_change_nothing_and_give_the_keyboard_back() {
 }
 
 #[test]
-#[ignore = "a press on the + button takes the focus, and Surface does not say where it was"]
 fn the_keyboard_returns_to_the_filter_when_it_was_there() {
     let mut window = started();
     click(&mut window, "workspace-filter");
@@ -214,6 +213,14 @@ fn the_keyboard_returns_to_the_filter_when_it_was_there() {
     click(&mut window, "new-workspace");
     escape(&mut window);
     assert_eq!(focused(&window), Some("workspace-filter"));
+
+    // Clicking back into the terminal clears the filter focus, so a later
+    // dialog Escape returns focus to the terminal instead of the filter.
+    click(&mut window, "terminal-screen-0");
+    assert_eq!(focused(&window), Some("terminal-input-0"));
+    click(&mut window, "new-workspace");
+    escape(&mut window);
+    assert_eq!(focused(&window), Some("terminal-input-0"));
 }
 
 #[test]
@@ -832,4 +839,43 @@ fn a_path_that_ends_in_two_dots_is_named_after_the_folder_it_is() {
     window.draw();
     let name = scratch.0.file_name().unwrap().to_str().unwrap();
     assert_eq!(value(&window, NAME), name);
+}
+
+#[test]
+fn down_up_and_tab_navigate_and_complete_folder_rows() {
+    let scratch = scratch_tree("dialog-keys");
+    let mut window = open_dialog();
+    // Key hint of the design is visible.
+    assert!(window.has("workspace-dialog-hint"));
+
+    window.type_text(&at(&scratch, "check"));
+    let expected = ["check-tools", "checkout-docs", "checkout-platform"].map(|n| at(&scratch, n));
+    wait_for_rows(&mut window, &expected);
+
+    // Down twice chooses row 1 ("checkout-docs"); Up wraps back to row 0 then row 2.
+    assert_eq!(
+        window.key(Key::ArrowDown, Modifiers::default()),
+        Routed::Handler
+    );
+    window.draw();
+    assert_eq!(
+        window.key(Key::ArrowDown, Modifiers::default()),
+        Routed::Handler
+    );
+    window.draw();
+    // Tab completes the Folder field with the chosen row and leaves caret at end.
+    assert_eq!(window.key(Key::Tab, Modifiers::default()), Routed::Handler);
+    window.draw();
+    assert_eq!(value(&window, FOLDER), expected[1]);
+    assert_eq!(focused(&window), Some(FOLDER));
+    window.type_text("/sub");
+    assert_eq!(value(&window, FOLDER), format!("{}/sub", expected[1]));
+
+    // When no rows match, the key handler does not consume Tab so focus can
+    // move to the next field.
+    let mut window = open_dialog();
+    window.type_text(&at(&scratch, "no-such-folder-xyz"));
+    window.settle(A_WHILE);
+    assert!(rows(&window).is_empty());
+    assert_eq!(window.key(Key::Tab, Modifiers::default()), Routed::Field);
 }

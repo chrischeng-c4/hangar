@@ -249,9 +249,7 @@ fn new_workspace_button(state: Shared, ui: &Ui) -> V {
     let button = control("new-workspace", "New workspace", style, [art]);
     // Sample data has nothing to make a workspace from.
     match ui {
-        Some(_) => button.on_press(crate::change(state.1, |hangar| {
-            hangar.form.get_or_insert_with(Default::default);
-        })),
+        Some(_) => button.on_press(crate::open_workspace_dialog(state)),
         None => button,
     }
 }
@@ -330,7 +328,15 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
                     .grow(1.),
             ),
     )
-    .on_input(move |text| crate::change(state.1, move |hangar| hangar.filter.clone_from(&text)))
+    .on_press(action(move || {
+        state.0.with(|hangar| hangar.filter_focused.set(true));
+    }))
+    .on_input(move |text| {
+        crate::change(state.1, move |hangar| {
+            hangar.filter_focused.set(true);
+            hangar.filter.clone_from(&text);
+        })
+    })
     .text_input_placeholder("Filter workspaces", ON_SURFACE_VARIANT)
     .center_single_line_text();
     let search = group(
@@ -548,7 +554,9 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 parts.extend(strip);
             }
             let body = match session.view {
-                SessionView::Chat => Live::view(&live),
+                SessionView::Chat => Live::view(&live, move || {
+                    state.0.with(|hangar| hangar.filter_focused.set(false));
+                }),
                 SessionView::Diff => worktree_diff_pane(session, state, ui),
                 SessionView::Review => worktree_review_pane(session, state, ui),
             };

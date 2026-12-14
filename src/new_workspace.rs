@@ -103,25 +103,26 @@ pub(crate) struct Form {
     pub error: Option<&'static str>,
     /// Create was asked for and the folder is being looked at.
     pub checking: bool,
-    /// Changes with each folder taken from the list.
-    taken: bool,
+    /// Where keyboard focus was before opening the dialog (e.g. `workspace-filter`).
+    pub return_focus_to: Option<String>,
 }
 
 impl Form {
-    /// The ID of the Folder field. A text that the app puts into a field
-    /// leaves the caret where it was, and Surface has no way to move it. A
-    /// field with another ID starts with the caret at the end.
-    pub fn folder_field(&self) -> &'static str {
-        if self.taken {
-            "workspace-folder-taken"
-        } else {
-            "workspace-folder"
+    pub fn with_return_focus(return_focus_to: Option<String>) -> Self {
+        Self {
+            return_focus_to,
+            ..Self::default()
         }
+    }
+
+    /// The stable ID of the Folder field (`caret_at_end_on_value_change` keeps
+    /// the caret at the end after completion without swapping IDs).
+    pub fn folder_field(&self) -> &'static str {
+        "workspace-folder"
     }
 
     /// A folder of the list was taken.
     pub fn take_folder(&mut self, path: String) {
-        self.taken = !self.taken;
         self.type_folder(path);
     }
 
@@ -154,10 +155,6 @@ impl Form {
     }
 
     /// Goes to the next row, or to the previous one, around the ends.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for Down and Up, which wait for Surface")
-    )]
     pub fn choose(&mut self, forward: bool) {
         if !self.rows_fit() {
             return;
@@ -172,10 +169,6 @@ impl Form {
 
     /// The folder that completing the text takes: that of the chosen row, or
     /// else of the first one.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for Tab, which waits for Surface")
-    )]
     pub fn completion(&self) -> Option<String> {
         self.rows_fit()
             .then(|| self.rows[self.chosen.unwrap_or(0)].path.clone())

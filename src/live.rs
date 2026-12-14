@@ -472,7 +472,8 @@ impl Live {
 
     /// The terminal area: the grid, the input at the cursor over it, and on
     /// top the layer that takes the pointer.
-    pub fn view(self: &Rc<Self>) -> V {
+    pub fn view(self: &Rc<Self>, on_terminal_focus: impl Fn() + 'static) -> V {
+        let on_terminal_focus = Rc::new(on_terminal_focus);
         let shown = self.shown.borrow();
         let fill = Insets::all(0.);
         let mut children = Vec::new();
@@ -499,7 +500,11 @@ impl Live {
                 .cursor(CursorStyle::Text)
                 .on_point_drag_with_bounds(self.drag.clone(), move |drag, bounds| {
                     let live = Rc::clone(&pointer);
-                    Some(action(move || live.pointer(drag, bounds)))
+                    let clear = Rc::clone(&on_terminal_focus);
+                    Some(action(move || {
+                        clear();
+                        live.pointer(drag, bounds);
+                    }))
                 })
                 .on_scroll_input(move |wheeled: ScrollInput| {
                     let live = Rc::clone(&wheel);

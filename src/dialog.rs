@@ -5,10 +5,11 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use surface::{Align, Length, Node, Role, Style};
-use surface_app::{CursorStyle, ModalDismissal, View};
+use surface_app::{CursorStyle, DisplayContrast, Key, ModalDismissal, View};
 use surface_material::shape::LayoutDirection;
 use surface_material::{
-    BasicDialogContent, BasicDialogOptions, MaterialSymbol, OutlinedTextFieldOptions, Theme,
+    BasicDialogConfirmOptions, BasicDialogConfirmStyle, BasicDialogContent, BasicDialogOptions,
+    MaterialSymbol, OutlinedTextFieldOptions, TextFieldAdornments, TextFieldAppearance, Theme,
 };
 use weave_desktop::action;
 
@@ -48,8 +49,6 @@ pub(crate) fn theme() -> &'static Theme {
 /// that has no size.
 pub(crate) fn new_workspace(form: &Form, state: Shared, sessions: &Rc<Sessions>) -> Option<V> {
     let theme = theme();
-    // The press that opened the dialog took the keyboard to its button, and
-    // Surface does not say where it was before. It goes to the terminal.
     let close = || {
         let sessions = Rc::clone(sessions);
         action(move || crate::close_workspace_dialog(state, &sessions))
@@ -62,18 +61,54 @@ pub(crate) fn new_workspace(form: &Form, state: Shared, sessions: &Rc<Sessions>)
         }
     };
 
-    let mut folder = OutlinedTextFieldOptions::new(form.folder_field(), "Folder", &form.folder);
-    folder.error = form.error;
+    let mut folder_opts =
+        OutlinedTextFieldOptions::new(form.folder_field(), "Folder", &form.folder);
+    folder_opts.error = form.error;
     let typed = Rc::clone(sessions);
+    let key_sessions = Rc::clone(sessions);
     let enter = submit.clone();
-    let folder = theme.outlined_text_field_with_submit(
-        folder,
-        move |text| {
-            let sessions = Rc::clone(&typed);
-            action(move || crate::type_folder(state, &sessions, text.clone()))
-        },
-        move || Some(enter()),
-    )?;
+    let folder = theme
+        .text_fields_for(DisplayContrast::Normal)
+        .caret_at_end_on_value_change()
+        .with_key_handler(move |press| {
+            if !press.modifiers.is_empty() {
+                return None;
+            }
+            match press.key {
+                Key::ArrowDown => {
+                    let sessions = Rc::clone(&key_sessions);
+                    Some(action(move || crate::choose_folder(state, &sessions, true)))
+                }
+                Key::ArrowUp => {
+                    let sessions = Rc::clone(&key_sessions);
+                    Some(action(move || {
+                        crate::choose_folder(state, &sessions, false)
+                    }))
+                }
+                Key::Tab => {
+                    let has_rows = state
+                        .0
+                        .with(|hangar| hangar.form.as_ref().is_some_and(|f| !f.rows.is_empty()));
+                    if !has_rows {
+                        return None;
+                    }
+                    let sessions = Rc::clone(&key_sessions);
+                    Some(action(move || crate::complete_folder(state, &sessions)))
+                }
+                _ => None,
+            }
+        })
+        .single_line(
+            TextFieldAppearance::Outlined,
+            folder_opts,
+            TextFieldAdornments::default(),
+            None,
+            move |text| {
+                let sessions = Rc::clone(&typed);
+                action(move || crate::type_folder(state, &sessions, text.clone()))
+            },
+            move || Some(enter()),
+        )?;
 
     let name = form.name_shown(sessions.home());
     let enter = submit.clone();
@@ -91,13 +126,28 @@ pub(crate) fn new_workspace(form: &Form, state: Shared, sessions: &Rc<Sessions>)
         move || Some(enter()),
     )?;
 
+    let hint = View::new(
+        Node::new(
+            Role::Group,
+            "↑↓ choose · Tab complete · Enter create · Esc cancel",
+        )
+        .id("workspace-dialog-hint")
+        .styled(Style::row().height(Length::Px(18.)).align(Align::Center)),
+    )
+    .children([mono(
+        "↑↓ choose · Tab complete · Enter create · Esc cancel",
+        11.,
+        ON_SURFACE_VARIANT,
+    )]);
+
     let mut extra = vec![folder];
     if !form.rows.is_empty() {
         extra.push(list(form, state, sessions));
     }
     extra.push(name);
+    extra.push(hint);
 
-    theme.basic_dialog(
+    theme.basic_dialog_with_confirm(
         BasicDialogOptions {
             id: "new-workspace-dialog",
             label: "New workspace",
@@ -117,6 +167,10 @@ pub(crate) fn new_workspace(form: &Form, state: Shared, sessions: &Rc<Sessions>)
             confirm: ("Create", submit()),
             cancel: Some(("Cancel", close())),
             on_dismiss: close(),
+        },
+        BasicDialogConfirmOptions {
+            style: BasicDialogConfirmStyle::Filled,
+            disabled: form.checking,
         },
     )
 }

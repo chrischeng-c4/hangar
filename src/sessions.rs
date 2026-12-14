@@ -264,6 +264,13 @@ impl Sessions {
         }
     }
 
+    /// Scrolls `container` so `child` is brought into view.
+    pub fn scroll_to_child_top(&self, container: &str, child: &str) {
+        if let Some(queue) = &*self.queue.borrow() {
+            queue.scroll_to_child_top(container, child, 0.);
+        }
+    }
+
     pub fn tab(&self, id: SessionId) -> Option<Tab> {
         self.tabs.borrow().get(&id).cloned()
     }

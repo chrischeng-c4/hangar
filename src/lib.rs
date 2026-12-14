@@ -296,6 +296,9 @@ pub struct Hangar {
     pub sys_metrics: Option<SystemMetrics>,
     /// Whether the Telemetry & Gate Control panel is open.
     pub telemetry_open: bool,
+    /// Whether `workspace-filter` currently holds keyboard focus (set on filter
+    /// press/input, cleared on tab/workspace/terminal focus so Esc/Cancel restores it).
+    filter_focused: Cell<bool>,
     /// Row scroll offset into `telemetry.top_forms` for fixed-slot virtualization.
     pub telemetry_scroll: usize,
 }
@@ -326,6 +329,7 @@ impl Hangar {
             telemetry: None,
             sys_metrics: None,
             telemetry_open: false,
+            filter_focused: Cell::new(false),
             telemetry_scroll: 0,
         }
     }
@@ -953,6 +957,7 @@ fn show(state: WriteSignal<Hangar>, ui: &Ui, apply: impl FnOnce(&mut Hangar)) {
             hangar.start_shown(sessions);
         }
         hangar.moves += 1;
+        hangar.filter_focused.set(false);
         shown = hangar.shown_live();
     });
     if let Some(sessions) = ui {
@@ -1009,14 +1014,55 @@ fn take_folder((state, set_state): Shared, sessions: &Sessions, path: String) {
 }
 
 /// Closes the dialog and gives the keyboard to the terminal that is shown.
+pub(crate) fn open_workspace_dialog((_, set_state): Shared) -> Action {
+    action(move || {
+        set_state.update(|hangar| {
+            let return_focus_to = hangar
+                .filter_focused
+                .get()
+                .then(|| "workspace-filter".to_owned());
+            hangar
+                .form
+                .get_or_insert_with(|| Form::with_return_focus(return_focus_to));
+        });
+    })
+}
+
+pub(crate) fn choose_folder((_, set_state): Shared, sessions: &Rc<Sessions>, forward: bool) {
+    let mut target = None;
+    set_state.update(|hangar| {
+        if let Some(form) = &mut hangar.form {
+            form.choose(forward);
+            target = form.chosen();
+        }
+    });
+    if let Some(index) = target {
+        sessions.scroll_to_child_top("folder-list", &format!("folder-row-{index}"));
+    }
+}
+
+pub(crate) fn complete_folder(state: Shared, sessions: &Rc<Sessions>) {
+    let path = state
+        .0
+        .with(|hangar| hangar.form.as_ref().and_then(Form::completion));
+    if let Some(path) = path {
+        take_folder(state, sessions, path);
+    }
+}
+
 fn close_workspace_dialog((_, set_state): Shared, sessions: &Rc<Sessions>) {
     // Not a move of the user: a strip that was scrolled stays.
     let mut shown = None;
+    let mut restore = None;
     set_state.update(|hangar| {
-        hangar.form = None;
+        restore = hangar.form.take().and_then(|form| form.return_focus_to);
         shown = hangar.shown_live();
     });
-    sessions.focus(shown);
+    if let Some(id) = restore {
+        sessions.focus_node(&id);
+    } else {
+        sessions.focus(shown);
+    }
 }
 
 /// Create, or Enter: the folder is looked at first.
