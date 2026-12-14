@@ -189,6 +189,7 @@ mod tests {
             alternate_screen: false,
             bracketed_paste: false,
             application_cursor: false,
+            keyboard_flags: terminal::KeyboardFlags::NONE,
             history: 10,
             scroll_offset: 3,
             exit: None,

@@ -106,17 +106,19 @@ impl Io {
         count
     }
 
-    /// Drops what a job reported when it is gone or the shell has the
-    /// terminal again. A shell without OSC 133 does not say so itself.
+    /// Drops what a job reported (and resets main-screen Kitty keyboard flags
+    /// it enabled) when it is gone or the shell has the terminal again.
     fn drop_gone_jobs(&mut self) {
         let mut screen = self.shared.screen.lock();
-        if !screen.records.has_jobs() {
+        if !screen.records.has_jobs() && !screen.keyboard.has_main_owner() {
             return;
         }
         let shell_in_front = self.process.foreground_job(&self.shared.master).is_none();
-        screen
-            .records
-            .drop_jobs(|job| shell_in_front || !self.process.has_group(job));
+        let gone = |job| shell_in_front || !self.process.has_group(job);
+        screen.records.drop_jobs(gone);
+        if screen.keyboard.drop_gone_job(gone) {
+            screen.invalidate();
+        }
     }
 
     /// Take what is left in the PTY, then let go of the slave side and take
@@ -148,6 +150,7 @@ impl Io {
         let replies = screen.end_sync(&mut self.parser);
         screen.set_exit(status);
         screen.records.end_of_work();
+        screen.keyboard.reset_all();
         drop(screen);
         self.shared.queue_replies(&replies);
         true

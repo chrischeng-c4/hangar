@@ -305,3 +305,30 @@ fn a_hidden_cursor_still_places_the_candidate_window() {
     let caret = window.caret();
     assert_eq!((caret.x, caret.y), (x + 5. * 8., y + ROW));
 }
+
+#[test]
+fn shift_enter_and_option_chords_do_not_bypass_active_composition() {
+    let mut window = Window::sh(&format!("printf '\\033[>1u'; {}", reads(1)));
+    window.see("ready");
+    window.preedit(PREEDIT);
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(window.key(Key::Enter, shift), Routed::Composing);
+    assert_eq!(window.key(Key::Enter, alt), Routed::Composing);
+    assert_eq!(
+        window.key(Key::Character("p".into()), alt),
+        Routed::Composing
+    );
+    assert_eq!(
+        window.key(Key::Character("j".into()), alt),
+        Routed::Composing
+    );
+    window.ime(ImeEvent::Cancel);
+    assert_nothing_was_sent(&mut window, 0);
+}

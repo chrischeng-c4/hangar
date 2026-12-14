@@ -387,8 +387,14 @@ impl Live {
                 _ => None,
             };
         }
-        let application_cursor = self.shown.borrow().snapshot.application_cursor;
-        let bytes = input::encode(press, application_cursor)?;
+        let (application_cursor, keyboard_flags) = {
+            let shown = self.shown.borrow();
+            (
+                shown.snapshot.application_cursor,
+                shown.snapshot.keyboard_flags,
+            )
+        };
+        let bytes = input::encode(press, application_cursor, keyboard_flags)?;
         Some(action(move || live.send(&bytes)))
     }
 

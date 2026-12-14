@@ -51,6 +51,65 @@ impl std::ops::BitOrAssign for CellFlags {
     }
 }
 
+/// Kitty keyboard protocol progressive enhancement flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeyboardFlags(u8);
+
+impl KeyboardFlags {
+    pub const NONE: Self = Self(0);
+    /// Bit 1 (1): disambiguate escape codes (e.g. Shift+Enter -> `ESC [ 13 ; 2 u`).
+    pub const DISAMBIGUATE: Self = Self(1 << 0);
+    /// Bit 2 (2): report event types.
+    pub const REPORT_EVENTS: Self = Self(1 << 1);
+    /// Bit 3 (4): report alternate keys.
+    pub const REPORT_ALTERNATE: Self = Self(1 << 2);
+    /// Bit 4 (8): report all keys as escape codes.
+    pub const REPORT_ALL_KEYS: Self = Self(1 << 3);
+    /// Bit 5 (16): report associated text.
+    pub const REPORT_TEXT: Self = Self(1 << 4);
+    /// All flags recognized by this terminal.
+    pub const SUPPORTED: Self = Self(0b1_1111);
+
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::SUPPORTED.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+impl std::ops::BitOr for KeyboardFlags {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOrAssign for KeyboardFlags {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+impl std::ops::BitAnd for KeyboardFlags {
+    type Output = Self;
+    fn bitand(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+}
+
+impl std::ops::Not for KeyboardFlags {
+    type Output = Self;
+    fn not(self) -> Self {
+        Self(!self.0 & Self::SUPPORTED.0)
+    }
+}
+
 /// One character cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
@@ -136,6 +195,8 @@ pub struct Snapshot {
     pub bracketed_paste: bool,
     /// Send arrow keys as `ESC O x` and not `ESC [ x`.
     pub application_cursor: bool,
+    /// Active Kitty keyboard protocol flags (`NONE` when disabled).
+    pub keyboard_flags: KeyboardFlags,
     /// Lines that can be scrolled back to.
     pub history: usize,
     /// Lines the view is scrolled up from the bottom.

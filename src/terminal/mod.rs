@@ -45,8 +45,8 @@ use alacritty_terminal::sync::FairMutex;
 
 pub use shell::{default_shell, resolve_shell, Shell, ShellError, SHELL_VARIABLE};
 pub use snapshot::{
-    Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, Position, Size,
-    Snapshot,
+    Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
+    Position, Size, Snapshot,
 };
 pub use status::{ProgramStatus, State};
 

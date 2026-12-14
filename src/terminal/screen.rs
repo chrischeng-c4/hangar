@@ -10,8 +10,8 @@ use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{self, Color as TermColor, NamedColor, Rgb};
 
 use super::snapshot::{
-    Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, Position, Size,
-    Snapshot,
+    Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
+    Position, Size, Snapshot,
 };
 use super::status::{self, ProgramStatus, Records, Signal};
 
@@ -56,6 +56,146 @@ impl Dimensions for Size {
     }
 }
 
+const KEYBOARD_STACK_LIMIT: usize = 64;
+
+/// Kitty keyboard protocol stacks for the main and alternate screens.
+#[derive(Default)]
+pub(super) struct KeyboardStack {
+    main: Vec<KeyboardFlags>,
+    alt: Vec<KeyboardFlags>,
+    in_alt: bool,
+    /// Foreground job PGID that enabled non-zero flags on the main screen.
+    main_owner: Option<i32>,
+}
+
+impl KeyboardStack {
+    pub(super) fn active(&self) -> KeyboardFlags {
+        self.current()
+            .last()
+            .copied()
+            .unwrap_or(KeyboardFlags::NONE)
+    }
+
+    pub(super) fn reply(&self) -> Vec<u8> {
+        format!("\x1b[?{}u", self.active().bits()).into_bytes()
+    }
+
+    pub(super) fn push(&mut self, raw: u8, sender: Option<i32>) {
+        let flags = KeyboardFlags::from_bits_truncate(raw);
+        let in_alt = self.in_alt;
+        let stack = self.current_mut();
+        if stack.len() >= KEYBOARD_STACK_LIMIT {
+            stack.remove(0);
+        }
+        stack.push(flags);
+        if !in_alt {
+            self.main_owner = if self.active() == KeyboardFlags::NONE {
+                None
+            } else {
+                sender.or(self.main_owner)
+            };
+        }
+    }
+
+    pub(super) fn pop(&mut self, count: usize) {
+        let in_alt = self.in_alt;
+        let stack = self.current_mut();
+        let new_len = stack.len().saturating_sub(count);
+        stack.truncate(new_len);
+        if !in_alt && self.active() == KeyboardFlags::NONE {
+            self.main_owner = None;
+        }
+    }
+
+    pub(super) fn set(&mut self, raw: u8, mode: u8, sender: Option<i32>) {
+        let flags = KeyboardFlags::from_bits_truncate(raw);
+        let in_alt = self.in_alt;
+        let stack = self.current_mut();
+        match mode {
+            1 => {
+                if let Some(top) = stack.last_mut() {
+                    *top = flags;
+                } else {
+                    stack.push(flags);
+                }
+            }
+            2 => {
+                if let Some(top) = stack.last_mut() {
+                    *top |= flags;
+                } else {
+                    stack.push(flags);
+                }
+            }
+            3 => {
+                if let Some(top) = stack.last_mut() {
+                    *top = *top & !flags;
+                }
+            }
+            _ => return,
+        }
+        if !in_alt {
+            self.main_owner = if self.active() == KeyboardFlags::NONE {
+                None
+            } else {
+                sender.or(self.main_owner)
+            };
+        }
+    }
+
+    pub(super) fn sync_alt_screen(&mut self, alt_screen: bool) {
+        if self.in_alt != alt_screen {
+            if !alt_screen {
+                // Clear the alternate screen stack on exit so a program that
+                // crashed or forgot to pop cannot leak flags to the next one.
+                self.alt.clear();
+            }
+            self.in_alt = alt_screen;
+        }
+    }
+
+    pub(super) fn reset_main(&mut self) {
+        self.main.clear();
+        self.main_owner = None;
+    }
+
+    pub(super) fn reset_all(&mut self) {
+        self.main.clear();
+        self.alt.clear();
+        self.main_owner = None;
+    }
+
+    pub(super) fn has_main_owner(&self) -> bool {
+        self.main_owner.is_some()
+    }
+
+    pub(super) fn drop_gone_job(&mut self, gone: impl Fn(i32) -> bool) -> bool {
+        if let Some(owner) = self.main_owner {
+            if gone(owner) {
+                self.main.clear();
+                self.main_owner = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn current(&self) -> &Vec<KeyboardFlags> {
+        if self.in_alt {
+            &self.alt
+        } else {
+            &self.main
+        }
+    }
+
+    fn current_mut(&mut self) -> &mut Vec<KeyboardFlags> {
+        if self.in_alt {
+            &mut self.alt
+        } else {
+            &mut self.main
+        }
+    }
+}
+
 pub(super) struct Screen {
     term: Term<Events>,
     events: Events,
@@ -64,6 +204,7 @@ pub(super) struct Screen {
     bells: u64,
     exit: Option<ExitStatus>,
     pub records: Records,
+    pub keyboard: KeyboardStack,
     /// The status that was last passed on.
     told: Option<ProgramStatus>,
     colors: Option<DefaultColors>,
@@ -88,6 +229,7 @@ impl Screen {
             bells: 0,
             exit: None,
             records: Records::default(),
+            keyboard: KeyboardStack::default(),
             told: None,
             colors,
             cached: None,
@@ -109,13 +251,27 @@ impl Screen {
             // among those of the terminal.
             let (count, signal) = parser.status.read(bytes);
             parser.ansi.advance(&mut self.term, &bytes[..count]);
+            self.keyboard
+                .sync_alt_screen(self.term.mode().contains(TermMode::ALT_SCREEN));
             self.cached = None;
             replies.extend(self.handle_events());
             match signal {
                 Some(Signal::Query) => replies.extend_from_slice(status::REPLY),
                 Some(Signal::Report(report)) => self.records.apply(report, sender()),
-                Some(Signal::Prompt) => self.records.end_of_work(),
-                Some(Signal::Reset) => self.records.reset(),
+                Some(Signal::Prompt) => {
+                    self.records.end_of_work();
+                    self.keyboard.reset_main();
+                }
+                Some(Signal::Reset) => {
+                    self.records.reset();
+                    self.keyboard.reset_all();
+                }
+                Some(Signal::KeyboardQuery) => replies.extend(self.keyboard.reply()),
+                Some(Signal::KeyboardPush(flags)) => self.keyboard.push(flags, sender()),
+                Some(Signal::KeyboardPop(count)) => self.keyboard.pop(count),
+                Some(Signal::KeyboardSet { flags, mode }) => {
+                    self.keyboard.set(flags, mode, sender());
+                }
                 None => {}
             }
             bytes = &bytes[count..];
@@ -210,6 +366,10 @@ impl Screen {
         self.cached = None;
     }
 
+    pub(super) fn invalidate(&mut self) {
+        self.cached = None;
+    }
+
     pub(super) fn set_exit(&mut self, status: ExitStatus) {
         self.exit = Some(status);
         self.cached = None;
@@ -247,6 +407,7 @@ impl Screen {
             alternate_screen: mode.contains(TermMode::ALT_SCREEN),
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
             application_cursor: mode.contains(TermMode::APP_CURSOR),
+            keyboard_flags: self.keyboard.active(),
             history: grid.history_size(),
             scroll_offset: offset,
             exit: self.exit,

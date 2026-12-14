@@ -31,7 +31,7 @@ fn the_terminal_has_the_keyboard_from_the_start() {
 
 #[test]
 fn keys_reach_the_program() {
-    let mut window = Window::sh("stty -echo -icanon; echo ready; exec cat -v");
+    let mut window = Window::sh("stty -echo -icanon -icrnl; echo ready; exec cat -v");
     window.see("ready");
     let control = Modifiers {
         control: true,
@@ -117,7 +117,7 @@ fn output_during_a_drag_does_not_move_where_it_started() {
 
 #[test]
 fn a_paste_the_terminal_cannot_take_is_left_out() {
-    let mut window = Window::sh("stty -echo -icanon; echo ready; exec cat -v");
+    let mut window = Window::sh("stty -echo -icanon -icrnl; echo ready; exec cat -v");
     window.see("ready");
     let huge = "x".repeat(hangar::terminal::INPUT_LIMIT + 1);
     window.clipboard.set_text(&huge).unwrap();
@@ -796,4 +796,40 @@ fn a_hidden_tab_that_changes_all_the_time_wakes_at_a_limited_rate() {
     let wakes = window.wakes_within(span);
     // One each tenth of a second, and one more at each end.
     assert!((1..=12).contains(&wakes), "{wakes} wakes in {span:?}");
+}
+
+#[test]
+fn shift_enter_uses_csi_u_when_enabled_and_option_sends_meta() {
+    let mut window = Window::sh("stty -echo -icanon -icrnl; echo ready; exec cat -v");
+    window.see("ready");
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+
+    // With CSI u disabled, Shift+Enter stays CR and Option sends ESC-prefixed Meta.
+    assert_eq!(window.key(Key::Enter, shift), Routed::Handler);
+    assert_eq!(window.key(Key::Character("p".into()), alt), Routed::Handler);
+    assert_eq!(window.key(Key::Character("j".into()), alt), Routed::Handler);
+    assert_eq!(window.key(Key::Enter, alt), Routed::Handler);
+    window.type_text("|");
+    window.see("^M^[p^[j^[^M|");
+
+    // Enable CSI u disambiguation from the program.
+    let mut window =
+        Window::sh("stty -echo -icanon -icrnl; printf '\\033[>1u'; echo ready; exec cat -v");
+    window.see("ready");
+    assert_eq!(window.key(Key::Enter, shift), Routed::Handler);
+    assert_eq!(
+        window.key(Key::Enter, Modifiers::default()),
+        Routed::Handler
+    );
+    assert_eq!(window.key(Key::Enter, alt), Routed::Handler);
+    assert_eq!(window.key(Key::Character("p".into()), alt), Routed::Handler);
+    window.type_text("|");
+    window.see("^[[13;2u^M^[[13;3u^[[112;3u|");
 }

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hangar::terminal::{
-    CellFlags, Color, CursorShape, DefaultColors, ExitStatus, Position, Size, Snapshot, SpawnError,
-    SpawnOptions, State, Terminal,
+    CellFlags, Color, CursorShape, DefaultColors, ExitStatus, KeyboardFlags, Position, Size,
+    Snapshot, SpawnError, SpawnOptions, State, Terminal,
 };
 
 /// Far above what a test needs, so a loaded machine does not fail it.
@@ -622,4 +622,86 @@ fn a_background_job_that_holds_the_terminal_does_not_keep_it_open() {
     // SAFETY: the process that this test started.
     unsafe { libc::kill(job, libc::SIGKILL) };
     gone(&[job]);
+}
+
+#[test]
+fn kitty_keyboard_protocol_query_push_pop_set_and_ris_reset() {
+    let run = sh(concat!(
+        "stty raw -echo; ",
+        "ask() { printf '\\033[?u'; r=$(dd bs=1 count=5 2>/dev/null); ",
+        "printf '%s=' \"$1\"; printf %s \"$r\" | od -An -c | tr -d ' \\n'; printf ';\\r\\n'; }; ",
+        "ask init; ",
+        "printf '\\033[>1u'; ask push1; ",
+        "printf '\\033[>9u'; ask push9; ",
+        "printf '\\033[<u'; ask pop1; ",
+        "printf '\\033[=3;2u'; ask or3; ",
+        "printf '\\033[=2;3u'; ask clear2; ",
+        "printf '\\033[=0;1u'; ask zero; ",
+        "printf '\\033[>1u'; echo pre-ris; dd bs=1 count=1 >/dev/null 2>&1; ",
+        "printf '\\033c'; ask ris; ",
+        "stty sane; echo done; read x"
+    ));
+    let before_ris = run.see("pre-ris");
+    let text = before_ris.text();
+    for expected in [
+        "init=033[?0u;",
+        "push1=033[?1u;",
+        "push9=033[?9u;",
+        "pop1=033[?1u;",
+        "or3=033[?3u;",
+        "clear2=033[?1u;",
+        "zero=033[?0u;",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in:\n{text}");
+    }
+    assert_eq!(before_ris.keyboard_flags, KeyboardFlags::DISAMBIGUATE);
+
+    run.input("\r");
+    let after_ris = run.see("done");
+    let after_text = after_ris.text();
+    assert!(
+        after_text.contains("ris=033[?0u;"),
+        "missing ris=033[?0u; in:\n{after_text}"
+    );
+    assert_eq!(after_ris.keyboard_flags, KeyboardFlags::NONE);
+}
+
+#[test]
+fn kitty_keyboard_protocol_resets_on_alt_screen_exit_prompt_and_job_exit() {
+    // 1. Alternate screen isolation and cleanup on exit, plus OSC 133;A reset.
+    let run = sh(concat!(
+        "printf '\\033[>1u'; echo main1; read a; ",
+        "printf '\\033[?1049h'; echo alt0; read b; ",
+        "printf '\\033[>3u'; echo alt3; read c; ",
+        "printf '\\033[?1049l'; echo back1; read d; ",
+        "printf '\\033[?1049h'; echo alt_clean; read e; ",
+        "printf '\\033[?1049l\\033]133;A\\033\\\\'; echo prompt0; read f"
+    ));
+    assert_eq!(run.see("main1").keyboard_flags, KeyboardFlags::DISAMBIGUATE);
+    run.input("\r");
+    assert_eq!(run.see("alt0").keyboard_flags, KeyboardFlags::NONE);
+    run.input("\r");
+    assert_eq!(
+        run.see("alt3").keyboard_flags,
+        KeyboardFlags::DISAMBIGUATE | KeyboardFlags::REPORT_EVENTS
+    );
+    run.input("\r");
+    assert_eq!(run.see("back1").keyboard_flags, KeyboardFlags::DISAMBIGUATE);
+    run.input("\r");
+    assert_eq!(run.see("alt_clean").keyboard_flags, KeyboardFlags::NONE);
+    run.input("\r");
+    assert_eq!(run.see("prompt0").keyboard_flags, KeyboardFlags::NONE);
+    run.input("\r");
+
+    // 2. Foreground job that crashes/exits without popping does not leak flags.
+    let run = sh(concat!(
+        "set -m; /bin/sh -c \"printf '\\033[>1u'; echo job-on; read x\"; ",
+        "echo job-gone; read y"
+    ));
+    assert_eq!(
+        run.see("job-on").keyboard_flags,
+        KeyboardFlags::DISAMBIGUATE
+    );
+    run.input("\r");
+    assert_eq!(run.see("job-gone").keyboard_flags, KeyboardFlags::NONE);
 }

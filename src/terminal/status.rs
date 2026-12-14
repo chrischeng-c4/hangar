@@ -17,6 +17,7 @@ pub(super) const REPLY: &[u8] = b"\x1b]7501;?\x1b\\";
 
 /// The bytes of one sequence, from OSC through its terminator.
 const SEQUENCE_LIMIT: usize = 4096;
+const CSI_LIMIT: usize = 32;
 const RECORD_LIMIT: usize = 256;
 const KEY_LIMIT: usize = 16;
 const APP_LIMIT: usize = 32;
@@ -59,7 +60,7 @@ pub struct ProgramStatus {
     pub progress: Option<u8>,
 }
 
-/// A sequence that matters to the records.
+/// A sequence that matters to the records or keyboard protocol.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Signal {
     /// The feature detection query.
@@ -69,6 +70,17 @@ pub(super) enum Signal {
     Prompt,
     /// A full reset (RIS).
     Reset,
+    /// Kitty keyboard protocol query (`CSI ? u`).
+    KeyboardQuery,
+    /// Kitty keyboard protocol push (`CSI > flags u`).
+    KeyboardPush(u8),
+    /// Kitty keyboard protocol pop (`CSI < count u`).
+    KeyboardPop(usize),
+    /// Kitty keyboard protocol set (`CSI = flags [; mode] u`).
+    KeyboardSet {
+        flags: u8,
+        mode: u8,
+    },
 }
 
 /// A report that is within the limits.
@@ -91,6 +103,8 @@ enum Scan {
     Escape,
     /// An escape sequence with intermediate bytes, which is not RIS.
     Intermediate,
+    /// A CSI sequence (`ESC [ ...`).
+    Csi,
     Osc,
     /// ESC in an OSC: the first byte of ST, or of another sequence.
     OscEscape,
@@ -106,6 +120,8 @@ pub(super) struct Reader {
     scan: Scan,
     osc: Vec<u8>,
     too_long: bool,
+    csi: Vec<u8>,
+    csi_too_long: bool,
 }
 
 impl Reader {
@@ -157,6 +173,27 @@ impl Reader {
             (_, ESC) => Scan::Escape,
             // A control character acts and the sequence goes on.
             (scan, 0x00..=0x1f | 0x7f) => scan,
+            (Scan::Escape, b'[') => {
+                self.csi.clear();
+                self.csi_too_long = false;
+                Scan::Csi
+            }
+            (Scan::Csi, 0x20..=0x3f) => {
+                if self.csi.len() < CSI_LIMIT {
+                    self.csi.push(byte);
+                } else {
+                    self.csi_too_long = true;
+                }
+                Scan::Csi
+            }
+            (Scan::Csi, 0x40..=0x7e) => {
+                self.scan = Scan::Ground;
+                if byte == b'u' {
+                    return self.finish_csi();
+                }
+                Scan::Ground
+            }
+            (Scan::Csi, _) => Scan::Ground,
             (Scan::Escape, b']') => {
                 self.osc.clear();
                 self.too_long = false;
@@ -189,6 +226,80 @@ impl Reader {
         let prompt = self.osc == b"133;A" || self.osc.starts_with(b"133;A;");
         prompt.then_some(Signal::Prompt)
     }
+
+    /// Parse a Kitty keyboard protocol sequence (`CSI ... u`).
+    fn finish_csi(&self) -> Option<Signal> {
+        if self.csi_too_long {
+            return None;
+        }
+        match self.csi.as_slice() {
+            b"?" => Some(Signal::KeyboardQuery),
+            [b'>', rest @ ..] => {
+                let flags = if rest.is_empty() {
+                    0
+                } else {
+                    parse_decimal_u8(rest)?
+                };
+                Some(Signal::KeyboardPush(flags))
+            }
+            [b'<', rest @ ..] => {
+                let count = if rest.is_empty() {
+                    1
+                } else {
+                    parse_decimal_usize(rest)?.max(1)
+                };
+                Some(Signal::KeyboardPop(count))
+            }
+            [b'=', rest @ ..] => {
+                let mut parts = rest.split(|&b| b == b';');
+                let flags_part = parts.next()?;
+                let flags = if flags_part.is_empty() {
+                    0
+                } else {
+                    parse_decimal_u8(flags_part)?
+                };
+                let mode = match parts.next() {
+                    None | Some([]) => 1,
+                    Some(mode_part) => {
+                        let m = parse_decimal_u8(mode_part)?;
+                        if !(1..=3).contains(&m) {
+                            return None;
+                        }
+                        m
+                    }
+                };
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(Signal::KeyboardSet { flags, mode })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn parse_decimal_u8(bytes: &[u8]) -> Option<u8> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut value: u16 = 0;
+    for &b in bytes {
+        value = value.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+    }
+    Some(value.min(u16::from(u8::MAX)) as u8)
+}
+
+fn parse_decimal_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut value: usize = 0;
+    for &b in bytes {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(usize::from(b - b'0'));
+    }
+    Some(value)
 }
 
 /// The report in `body`, or `None` when it is to be ignored: it breaks a
