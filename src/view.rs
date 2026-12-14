@@ -25,8 +25,8 @@ use crate::sessions::Tab;
 use crate::strip::{self, FADE, GAP};
 use crate::terminal::ExitStatus;
 use crate::{
-    close_tab, close_tab_list, open_tab, select, start_again, Hangar, Session, Shared, Status, Ui,
-    Workspace,
+    close_tab, close_tab_list, close_telemetry, open_tab, select, start_again, telemetry_view,
+    Hangar, Session, Shared, Status, Ui, Workspace,
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
@@ -214,7 +214,7 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
         ),
     )
     .children(
-        [top_bar(app), body]
+        [top_bar(app, state, ui), body]
             .into_iter()
             .chain(dialog(app, state, ui))
             .chain(tab_list(app, state, ui)),
@@ -252,9 +252,9 @@ fn new_workspace_button(state: Shared, ui: &Ui) -> V {
 }
 
 /// The window keeps the title bar of macOS, so this has no window controls.
-fn top_bar(app: &Hangar) -> V {
+fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let title = app.current().map_or("hangar", |w| w.name.as_str());
-    let chips = [
+    let mut right: Vec<V> = [
         (Status::Waiting, "waiting"),
         (Status::Running, "running"),
         (Status::Done, "done"),
@@ -278,13 +278,17 @@ fn top_bar(app: &Hangar) -> V {
                 pad(6.),
             ],
         )
-    });
+    })
+    .into_iter()
+    .collect();
+    right.push(telemetry_view::sys_capsule(app, state, ui));
+    right.push(telemetry_view::top_capsule(app, state, ui));
     bar(
         "Title bar",
         "title-bar",
         TOP_BAR_HEIGHT,
         16.,
-        [medium(title, 14., ON_SURFACE), spacer(), inline(8., chips)],
+        [medium(title, 14., ON_SURFACE), spacer(), inline(8., right)],
     )
 }
 
@@ -415,8 +419,13 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
             children.push(tab_bar(app, workspace, state, ui));
             match workspace.current() {
                 Some(session) => {
-                    children.push(context_row(session, ui));
-                    children.extend(terminal_area(workspace.selected, session, state, ui));
+                    children.push(context_row(app, session, state, ui));
+                    if app.telemetry_open {
+                        children.push(telemetry_view::panel(app, state, ui));
+                        children.push(gap(4.));
+                    } else {
+                        children.extend(terminal_area(workspace.selected, session, state, ui));
+                    }
                 }
                 None => children.push(text(
                     "This workspace has no session.",
@@ -938,7 +947,7 @@ fn tab(index: usize, session: &Session, selected: bool, width: f32, state: Share
         .cursor(CursorStyle::Pointer)
 }
 
-fn context_row(session: &Session, ui: &Ui) -> V {
+fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
     let mut parts = vec![mono(&session.folder, 12., ON_SURFACE_VARIANT)];
     if let Some(branch) = &session.branch {
         let style = Style::row()
@@ -947,11 +956,83 @@ fn context_row(session: &Session, ui: &Ui) -> V {
             .align(Align::Center)
             .background(SURFACE_HIGH);
         parts.push(pad(4.));
-        parts.push(group(
-            "",
-            style,
-            [pad(10.), medium(branch, 11., ON_SURFACE), pad(10.)],
-        ));
+        parts.push(
+            View::new(
+                Node::new(Role::Group, branch)
+                    .id("info-branch")
+                    .styled(style),
+            )
+            .children([pad(10.), medium(branch, 11., ON_SURFACE), pad(10.)]),
+        );
+    }
+    let session_id = session
+        .live
+        .map_or_else(|| "0".to_owned(), |id| id.to_string());
+    let active_cmds = app
+        .telemetry
+        .as_ref()
+        .map_or(0, |snap| snap.active_cmds_for(&session_id));
+    if active_cmds > 0 {
+        let cmds_label = if active_cmds == 1 {
+            "1 active cmd".to_owned()
+        } else {
+            format!("{active_cmds} active cmds")
+        };
+        let style = Style::row()
+            .height(Length::Px(24.))
+            .radius(8.)
+            .align(Align::Center)
+            .background(SECONDARY_CONTAINER);
+        parts.push(pad(4.));
+        parts.push(
+            View::new(
+                Node::new(Role::Group, &cmds_label)
+                    .id("info-active-cmds")
+                    .styled(style),
+            )
+            .children([
+                pad(8.),
+                medium(&cmds_label, 11., ON_SECONDARY_CONTAINER),
+                pad(8.),
+            ]),
+        );
+    }
+    let live_id = session.live.unwrap_or(0);
+    if let Some(tree_badge) = app
+        .sys_metrics
+        .as_ref()
+        .and_then(|sys| sys.session(live_id))
+        .and_then(crate::sys_metrics::format_session_badge)
+    {
+        let style = Style::row()
+            .height(Length::Px(24.))
+            .radius(8.)
+            .align(Align::Center)
+            .background(SURFACE_HIGH);
+        parts.push(pad(4.));
+        parts.push(
+            View::new(
+                Node::new(Role::Group, &tree_badge)
+                    .id("info-sys-tree")
+                    .styled(style),
+            )
+            .children([pad(8.), mono(&tree_badge, 11., ON_SURFACE_VARIANT), pad(8.)]),
+        );
+    }
+    if let Some(summary) = &session.task_summary {
+        let label = match session.progress {
+            Some(pct) => format!("{summary} ({pct}%)"),
+            None => summary.clone(),
+        };
+        parts.push(pad(8.));
+        parts.push(
+            View::new(
+                Node::new(Role::Group, &label)
+                    .id("info-task-summary")
+                    .styled(Style::row().align(Align::Center).clip(true)),
+            )
+            .children([text(&label, 12., ON_SURFACE)]),
+        );
     }
     let (art, color, label) = state_of(session, tab_of(session, ui).as_ref());
     let label_color = if color == ERROR {
@@ -967,28 +1048,46 @@ fn context_row(session: &Session, ui: &Ui) -> V {
             text(&label, 12., label_color),
         ],
     ));
+    if app.telemetry_open {
+        parts.push(pad(8.));
+        parts.push(
+            text_button(
+                "telemetry-close",
+                "Back to Terminal",
+                SECONDARY_CONTAINER,
+                ON_SECONDARY_CONTAINER,
+            )
+            .on_press(close_telemetry(state, ui)),
+        );
+    }
     bar("Session", "info", 36., 12., parts)
 }
 
 fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
-    let hints = [
+    let mut hint_pairs = vec![
         ("⌘T", "New tab"),
         ("⌘← →", "Switch tab"),
         ("⌘1-9", "Workspace"),
         ("⌘J", "Next waiting"),
-    ]
-    .map(|(keys, action)| {
-        let key = group(
-            "",
-            Style::row()
-                .height(Length::Px(18.))
-                .radius(4.)
-                .align(Align::Center)
-                .background(SURFACE_HIGH),
-            [pad(6.), mono(keys, 11., ON_SURFACE), pad(6.)],
-        );
-        inline(6., [key, text(action, 11., ON_SURFACE_VARIANT)])
-    });
+    ];
+    if app.telemetry_open {
+        hint_pairs.push(("Esc", "Terminal"));
+    }
+    let hints: Vec<V> = hint_pairs
+        .into_iter()
+        .map(|(keys, action)| {
+            let key = group(
+                "",
+                Style::row()
+                    .height(Length::Px(18.))
+                    .radius(4.)
+                    .align(Align::Center)
+                    .background(SURFACE_HIGH),
+                [pad(6.), mono(keys, 11., ON_SURFACE), pad(6.)],
+            );
+            inline(6., [key, text(action, 11., ON_SURFACE_VARIANT)])
+        })
+        .collect();
     let size = app
         .shown_live()
         .and_then(|id| ui.as_ref()?.live(id))

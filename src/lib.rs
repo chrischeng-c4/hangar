@@ -12,14 +12,18 @@ use crate::strip::Strip;
 mod cells;
 mod dialog;
 mod folder;
+mod git_head;
 mod input;
 mod live;
 mod look;
 mod new_workspace;
+pub mod rush_bridge;
 mod sample;
 mod sessions;
 mod store;
 mod strip;
+pub mod sys_metrics;
+mod telemetry_view;
 pub mod terminal;
 mod view;
 mod wake;
@@ -37,8 +41,10 @@ use weave_reactive::{effect, signal, ReadSignal, WriteSignal};
 use live::SessionId;
 pub use look::{fonts, FONT_FAMILY};
 use new_workspace::{Answer, Form};
+use rush_bridge::TelemetrySnapshot;
 use sessions::{Sessions, Tab};
 use store::{Loaded, Saved, SavedTab, SavedWorkspace, Saver};
+use sys_metrics::SystemMetrics;
 use terminal::{default_shell, ExitStatus, ProgramStatus, SpawnOptions, State};
 
 /// What a session is doing now.
@@ -97,6 +103,7 @@ fn shown_state(exit: Option<ExitStatus>, report: Option<&ProgramStatus>) -> (Pro
     };
     let program = match report.app.as_deref() {
         Some("claude-code") => Program::Claude,
+        Some("codex" | "codex-cli" | "openai-codex") => Program::Codex,
         _ => Program::Shell,
     };
     let status = match report.state {
@@ -110,6 +117,29 @@ fn shown_state(exit: Option<ExitStatus>, report: Option<&ProgramStatus>) -> (Pro
     (program, status)
 }
 
+fn shown_summary(report: Option<&ProgramStatus>) -> (Option<String>, Option<u8>) {
+    let Some(report) = report else {
+        return (None, None);
+    };
+    let title = report
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let msg = report
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let summary = match (title, msg) {
+        (Some(t), Some(m)) if t != m => Some(format!("{t} — {m}")),
+        (Some(t), _) => Some(t.to_owned()),
+        (None, Some(m)) => Some(m.to_owned()),
+        (None, None) => None,
+    };
+    (summary, report.progress)
+}
+
 /// One tab: a working folder and the program that runs in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -119,6 +149,10 @@ pub struct Session {
     pub branch: Option<String>,
     pub program: Program,
     pub status: Status,
+    /// Current OSC 7501 task summary (`title` / `msg`), when reported.
+    pub task_summary: Option<String>,
+    /// Current OSC 7501 progress percentage (`0..=100`), when reported.
+    pub progress: Option<u8>,
     /// How the program of the session ended.
     pub exit: Option<ExitStatus>,
     /// The user closed the notice about the fallback shell.
@@ -140,6 +174,8 @@ impl Session {
             branch: branch.map(str::to_owned),
             program,
             status,
+            task_summary: None,
+            progress: None,
             exit: None,
             fallback_dismissed: false,
             exit_dismissed: false,
@@ -204,6 +240,14 @@ pub struct Hangar {
     moves: u64,
     /// The list of all tabs is open.
     tab_list: bool,
+    /// Latest snapshot from `rush --daemon` (or sample data in `--sample`).
+    pub telemetry: Option<TelemetrySnapshot>,
+    /// Latest native macOS host + per-session resource snapshot.
+    pub sys_metrics: Option<SystemMetrics>,
+    /// Whether the Telemetry & Gate Control panel is open.
+    pub telemetry_open: bool,
+    /// Row scroll offset into `telemetry.top_forms` for fixed-slot virtualization.
+    pub telemetry_scroll: usize,
 }
 
 /// The size of the window until the host says another.
@@ -212,7 +256,10 @@ const WINDOW: (f32, f32) = (1000., 640.);
 impl Default for Hangar {
     /// Sample data, for [`app`]. [`live_app`] does not use it.
     fn default() -> Self {
-        Self::new(sample::workspaces())
+        let mut hangar = Self::new(sample::workspaces());
+        hangar.telemetry = Some(sample::telemetry());
+        hangar.sys_metrics = Some(sample::sys_metrics());
+        hangar
     }
 }
 
@@ -226,6 +273,10 @@ impl Hangar {
             window: WINDOW,
             moves: 0,
             tab_list: false,
+            telemetry: None,
+            sys_metrics: None,
+            telemetry_open: false,
+            telemetry_scroll: 0,
         }
     }
 
@@ -384,19 +435,30 @@ impl Hangar {
             .find(|session| session.live == Some(id))
     }
 
-    /// Whether the tab of the session `id` shows another folder than this.
-    fn is_elsewhere(&self, id: SessionId, path: &Path) -> bool {
+    /// Whether the tab of the session `id` shows another folder or branch than this.
+    fn is_elsewhere(&self, id: SessionId, path: &Path, branch: Option<&str>) -> bool {
         self.workspaces
             .iter()
             .flat_map(|workspace| &workspace.sessions)
-            .any(|session| session.live == Some(id) && session.path.as_deref() != Some(path))
+            .any(|session| {
+                session.live == Some(id)
+                    && (session.path.as_deref() != Some(path)
+                        || session.branch.as_deref() != branch)
+            })
     }
 
-    /// The shell of a session is in another folder.
-    fn session_moved(&mut self, id: SessionId, path: PathBuf, folder: String) {
+    /// The shell of a session is in another folder or branch.
+    fn session_moved(
+        &mut self,
+        id: SessionId,
+        path: PathBuf,
+        folder: String,
+        branch: Option<String>,
+    ) {
         if let Some(session) = self.live_session(id) {
             session.path = Some(path);
             session.folder = folder;
+            session.branch = branch;
         }
     }
 
@@ -409,12 +471,18 @@ impl Hangar {
         report: Option<&ProgramStatus>,
     ) -> bool {
         let now = shown_state(exit, report);
+        let (summary, progress) = shown_summary(report);
         self.workspaces
             .iter()
             .flat_map(|workspace| &workspace.sessions)
             .any(|session| {
                 session.live == Some(id)
-                    && (session.exit, (session.program, session.status)) != (exit, now)
+                    && (
+                        session.exit,
+                        (session.program, session.status),
+                        session.task_summary.as_deref(),
+                        session.progress,
+                    ) != (exit, now, summary.as_deref(), progress)
             })
     }
 
@@ -428,6 +496,7 @@ impl Hangar {
         if let Some(session) = self.live_session(id) {
             session.exit = exit;
             (session.program, session.status) = shown_state(exit, report);
+            (session.task_summary, session.progress) = shown_summary(report);
         }
     }
 
@@ -578,11 +647,15 @@ fn window(
         // the session and wakes the host.
         let (woken, inbox) = cx.channel::<SessionId>();
         let (answered, answers) = cx.channel::<Answer>();
+        let (telemetry_tx, telemetry_rx) = cx.channel::<TelemetrySnapshot>();
+        let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
         let sessions = Rc::new(Sessions::new(
             launch,
             clipboard,
             woken,
             answered,
+            telemetry_tx,
+            sys_tx,
             Arc::new(before_read),
         ));
         // Read before the window is there, so it holds up no use of it.
@@ -590,6 +663,7 @@ fn window(
             Some(file) => keeper(file),
             None => (None, None),
         };
+        let kept_for_dedupe = kept.clone();
         let mut hangar = match kept {
             Some(saved) => Hangar::restored(&saved, |path| sessions.shown_folder(path)),
             None => {
@@ -601,9 +675,15 @@ fn window(
         let first = hangar.shown_live();
         let (state, set_state) = signal(hangar);
         if let Some(saver) = saver {
-            // Runs after every change. The saver lives as long as the app,
-            // and writes the last state when the app drops it.
-            effect(move || saver.save(state.with(Hangar::saved)));
+            // Runs after every change, but only forwards to the background
+            // Saver when the persisted workspace/tab state actually changed.
+            let last = std::cell::RefCell::new(kept_for_dedupe);
+            effect(move || {
+                let next = state.with(|hangar| next_if_changed(&mut last.borrow_mut(), hangar));
+                if let Some(next) = next {
+                    saver.save(next);
+                }
+            });
         }
         // Output can arrive far more often than the window draws.
         cx.wake_on_redraw();
@@ -614,12 +694,17 @@ fn window(
             let Some(live) = woken_sessions.live(id) else {
                 return;
             };
-            live.refresh();
+            // Only rebuild `CellGrid` for the currently displayed tab. Hidden
+            // tabs refresh on demand when switched back into view.
+            if state.with(|hangar| hangar.shown_live() == Some(id)) {
+                live.refresh();
+            }
             let path = live.folder();
+            let branch = live.branch();
             // Most wakes are for output, and change nothing of the window.
-            if state.with(|hangar| hangar.is_elsewhere(id, &path)) {
+            if state.with(|hangar| hangar.is_elsewhere(id, &path, branch.as_deref())) {
                 let folder = woken_sessions.shown_folder(&path);
-                set_state.update(|hangar| hangar.session_moved(id, path, folder));
+                set_state.update(|hangar| hangar.session_moved(id, path, folder, branch));
             }
             let (exit, report) = (live.exit(), live.status());
             if state.with(|hangar| hangar.is_outdated(id, exit, report.as_ref())) {
@@ -630,6 +715,16 @@ fn window(
         cx.receive(answers, move |answer| {
             take_answer((state, set_state), &asked, answer)
         });
+        cx.receive(telemetry_rx, move |snapshot| {
+            set_state.update(|hangar| {
+                hangar.telemetry = Some(snapshot);
+            });
+        });
+        cx.receive(sys_rx, move |snapshot| {
+            set_state.update(|hangar| {
+                hangar.sys_metrics = Some(snapshot);
+            });
+        });
         let fitted = Rc::clone(&sessions);
         cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
         let attached = Rc::clone(&sessions);
@@ -639,6 +734,34 @@ fn window(
         });
         view_of(cx, (state, set_state), Some(sessions))
     })
+}
+
+/// Returns the new [`Saved`] snapshot only when it differs from `last`,
+/// avoiding redundant background `Saver` traffic on transient UI/status updates.
+fn next_if_changed(last: &mut Option<Saved>, hangar: &Hangar) -> Option<Saved> {
+    let next = hangar.saved();
+    if last.as_ref() == Some(&next) {
+        return None;
+    }
+    *last = Some(next.clone());
+    Some(next)
+}
+
+#[cfg(test)]
+fn apply_wake_for_test(hangar: &mut Hangar, id: SessionId, live: &live::Live) {
+    if hangar.shown_live() == Some(id) {
+        live.refresh();
+    }
+    let path = live.folder();
+    let branch = live.branch();
+    if hangar.is_elsewhere(id, &path, branch.as_deref()) {
+        let folder = path.display().to_string();
+        hangar.session_moved(id, path, folder, branch);
+    }
+    let (exit, report) = (live.exit(), live.status());
+    if hangar.is_outdated(id, exit, report.as_ref()) {
+        hangar.session_changed(id, exit, report.as_ref());
+    }
 }
 
 /// What `file` holds, and what writes it from now on. A file that must stay
@@ -902,6 +1025,119 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
     })
 }
 
+/// Toggles the Telemetry & Concurrency Gate Control panel.
+fn toggle_telemetry((state, set_state): Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut open = false;
+        let mut shown = None;
+        set_state.update(|hangar| {
+            hangar.telemetry_open = !hangar.telemetry_open;
+            hangar.telemetry_scroll = 0;
+            open = hangar.telemetry_open;
+            shown = hangar.shown_live();
+        });
+        if let Some(sessions) = &ui {
+            sessions.set_telemetry_open(open);
+            if !open {
+                sessions.focus(shown);
+            }
+        }
+        let _ = state;
+    })
+}
+
+/// Closes the Telemetry panel and returns keyboard focus to the terminal.
+fn close_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut shown = None;
+        set_state.update(|hangar| {
+            hangar.telemetry_open = false;
+            shown = hangar.shown_live();
+        });
+        if let Some(sessions) = &ui {
+            sessions.set_telemetry_open(false);
+            sessions.focus(shown);
+        }
+    })
+}
+
+/// Adjusts the Heavy Build Gate concurrency limit by `delta` (`-1` or `+1`).
+fn adjust_gate((_, set_state): Shared, ui: &Ui, delta: i32) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut next_limit = None;
+        set_state.update(|hangar| {
+            let snap = hangar.telemetry.get_or_insert_with(Default::default);
+            let current = snap.gate_limit.max(1) as i32;
+            let updated = (current + delta).clamp(1, 64) as usize;
+            snap.gate_limit = updated;
+            next_limit = Some(updated);
+        });
+        if let (Some(sessions), Some(limit)) = (&ui, next_limit) {
+            sessions.set_gate(limit);
+        }
+    })
+}
+
+/// Toggles per-session debug trace in `rush --daemon` (or sample state).
+fn toggle_debug_trace((_, set_state): Shared, ui: &Ui, session_id: String) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut next_enabled = false;
+        set_state.update(|hangar| {
+            let snap = hangar.telemetry.get_or_insert_with(Default::default);
+            if let Some(entry) = snap.sessions.iter_mut().find(|s| s.id == session_id) {
+                entry.debug_trace = !entry.debug_trace;
+                next_enabled = entry.debug_trace;
+            } else {
+                next_enabled = true;
+                snap.sessions.push(rush_bridge::SessionTelemetry {
+                    id: session_id.clone(),
+                    active_cmds: 0,
+                    total_calls: 0,
+                    debug_trace: true,
+                });
+            }
+        });
+        if let Some(sessions) = &ui {
+            sessions.set_debug(&session_id, next_enabled);
+        }
+    })
+}
+
+/// Resets aggregated telemetry counters in `rush --daemon` (or sample state).
+fn reset_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        set_state.update(|hangar| {
+            if let Some(snap) = &mut hangar.telemetry {
+                snap.total_calls = 0;
+                snap.rush_inproc_calls = 0;
+                snap.rush_daemon_calls = 0;
+                snap.rush_ext_calls = 0;
+                snap.fallback_zsh_calls = 0;
+                snap.fallback_bash_calls = 0;
+                snap.fallback_sh_calls = 0;
+                snap.blocked_calls = 0;
+                snap.m1_no_shell_pct = 0.0;
+                snap.m2_inproc_pct = 0.0;
+                snap.total_cpu_us = 0;
+                snap.total_wall_us = 0;
+                snap.estimated_saved_cpu_us = 0;
+                snap.total_gate_wait_us = 0;
+                snap.top_forms.clear();
+                snap.top_fallbacks.clear();
+            }
+            hangar.telemetry_scroll = 0;
+        });
+        if let Some(sessions) = &ui {
+            sessions.reset_stats();
+        }
+    })
+}
+
 /// The keys of the window. Command and a digit selects a workspace; Command
 /// and an arrow, or Command, Shift and a bracket, moves between tabs.
 fn shortcuts(
@@ -923,6 +1159,30 @@ fn shortcuts(
         Shortcut::new(key("j"), command, to(Hangar::select_next_waiting)),
         Shortcut::new(key("t"), command, open_tab((state, set_state), ui)),
         Shortcut::new(key("w"), command, close_tab((state, set_state), ui, None)),
+        Shortcut::new(
+            key("m"),
+            command_shift,
+            toggle_telemetry((state, set_state), ui),
+        ),
+        Shortcut::new(Key::Escape, Modifiers::default(), {
+            let ui = ui.clone();
+            action(move || {
+                let should_close = state.with(|hangar| {
+                    hangar.telemetry_open && hangar.form.is_none() && !hangar.tab_list
+                });
+                if should_close {
+                    let mut shown = None;
+                    set_state.update(|hangar| {
+                        hangar.telemetry_open = false;
+                        shown = hangar.shown_live();
+                    });
+                    if let Some(sessions) = &ui {
+                        sessions.set_telemetry_open(false);
+                        sessions.focus(shown);
+                    }
+                }
+            })
+        }),
         Shortcut::new(Key::ArrowLeft, command, to(Hangar::previous_tab)),
         Shortcut::new(Key::ArrowRight, command, to(Hangar::next_tab)),
         Shortcut::new(Key::ArrowUp, command, to(Hangar::previous_workspace)),
@@ -1154,11 +1414,15 @@ mod tests {
             |cx| {
                 let (woken, _) = cx.channel();
                 let (answered, _) = cx.channel();
+                let (telemetry_tx, _) = cx.channel();
+                let (sys_tx, _) = cx.channel();
                 let sessions = Sessions::new(
                     || Err("no shell".to_owned()),
                     Clipboard::memory(),
                     woken,
                     answered,
+                    telemetry_tx,
+                    sys_tx,
                     Arc::new(|_, _| {}),
                 );
                 let mut hangar = shown_hangar();
@@ -1346,5 +1610,73 @@ mod tests {
         assert_eq!(shown(&ui), "shell in ~/a2");
         ui.dispatch(Event::Text("x".into())).unwrap();
         assert!(rows(&ui).is_empty());
+    }
+
+    #[test]
+    fn hidden_tab_wake_updates_metadata_without_rebuilding_cell_grid() {
+        let mut options = SpawnOptions::new("/bin/sh", "/")
+            .args([
+                "-c",
+                "echo initial; printf '\\033]7501;state=working:app=claude-code\\033\\\\'; echo more; read x",
+            ])
+            .env("PATH", "/usr/bin:/bin");
+        options.inherit_env = false;
+        let live = live::Live::start(0, options, Clipboard::memory(), |_| {}).unwrap();
+        // Wait until status is reported.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while live.status().is_none() {
+            assert!(std::time::Instant::now() < deadline, "status never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        live.set_visible(false);
+        let before = live.redraw_count();
+        // Simulate receiving a wake for a hidden session: must not rebuild CellGrid.
+        let mut hangar = Hangar::new(vec![Workspace::new(
+            "w",
+            vec![
+                {
+                    let mut s = Session::new("/", None, Program::Shell, Status::Idle);
+                    s.live = Some(0);
+                    s
+                },
+                {
+                    let mut s = Session::new("/", None, Program::Shell, Status::Idle);
+                    s.live = Some(1);
+                    s
+                },
+            ],
+        )]);
+        hangar.workspaces[0].selected = 1; // tab 0 is hidden!
+        apply_wake_for_test(&mut hangar, 0, &live);
+        assert_eq!(
+            live.redraw_count(),
+            before,
+            "hidden tab must not rebuild CellGrid on wake"
+        );
+        assert_eq!(hangar.workspaces[0].sessions[0].status, Status::Running);
+        assert_eq!(hangar.workspaces[0].sessions[0].program, Program::Claude);
+        // Switching back to tab 0 refreshes its grid on demand.
+        live.set_visible(true);
+        assert!(live.redraw_count() > before);
+    }
+
+    #[test]
+    fn transient_changes_do_not_trigger_redundant_saves() {
+        let mut hangar = shown_hangar();
+        let mut last = Some(hangar.saved());
+        // Transient UI/status updates must not trigger a save.
+        hangar.filter = "gam".into();
+        assert!(next_if_changed(&mut last, &hangar).is_none());
+        hangar.window = (1200., 800.);
+        assert!(next_if_changed(&mut last, &hangar).is_none());
+        hangar.workspaces[0].sessions[0].status = Status::Done;
+        assert!(next_if_changed(&mut last, &hangar).is_none());
+        hangar.sys_metrics = Some(SystemMetrics::default());
+        assert!(next_if_changed(&mut last, &hangar).is_none());
+        // Persistent change (selecting another tab) triggers one save.
+        hangar.select_session(1);
+        assert!(next_if_changed(&mut last, &hangar).is_some());
+        // Repeating with no change triggers no save.
+        assert!(next_if_changed(&mut last, &hangar).is_none());
     }
 }

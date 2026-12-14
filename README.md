@@ -19,7 +19,11 @@
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、關閉、哪一個在畫面上。
 - `src/dialog.rs`：「New workspace」對話框（Surface 的 basic dialog 與 outlined text field）。
 - `src/new_workspace.rs`：對話框的內容，以及列出、檢查資料夾（在自己的 thread 上）。
-- `src/wake.rs`：限制終端機喚醒視窗的頻率。
+- `src/wake.rs`：以單一共用背景計時器（`SharedWaker`）限制終端機喚醒視窗的頻率，避免每個分頁各自開啟睡眠執行緒。
+- `src/git_head.rs`：不啟動子行程、直接讀取 `.git/HEAD`（含 worktree `gitdir:`）並以 `(dev, ino, mtime)` 快取偵測 git branch。
+- `src/rush_bridge.rs`：自動監管 `rush --daemon`、建立 `shims/` 並注入多 agent 環境變數，以及透過 `rpc.sock`（與 Seatbelt POSIX FIFO 後備）輪詢遙測與控制並行閘門（gate）。
+- `src/sys_metrics.rs`：不啟動子行程、直接呼叫 macOS Mach／IOKit（快取 `IOAccelerator` 與 `IOBlockStorageDriver` handle）／`statvfs`／`libproc` 每 2 秒取樣主機資源與各分頁程序樹（詳見 `docs/system-metrics.md`）。
+- `src/telemetry_view.rs`：頂部列 `sys-capsule` 與 `rush` 膠囊，以及採用固定槽位虛擬化（fixed-slot virtualization）的主機資源、分頁程序樹與 Rush 遙測面板。
 - `src/cells.rs`：把畫面快照轉成 Surface 的 `CellGrid`（顏色、樣式、選取範圍）。
 - `src/input.rs`：把按鍵與貼上的文字編碼成送進 PTY 的位元組。
 - `src/look.rs`：所有顏色與字型。要改配色或字型，改這個檔案。
@@ -79,7 +83,7 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 - 文字與輸入法的組字由游標位置的輸入框接收；程式把游標隱藏起來時，仍放在游標所在的位置。
 - 拖曳滑鼠選取，`⌘C` 複製、`⌘V` 貼上；程式開啟 bracketed paste 時會使用它。
 
-尚未實作：關閉 workspace、git branch 偵測、拖曳到邊緣時自動捲動、
+尚未實作：關閉 workspace、拖曳到邊緣時自動捲動、
 alternate screen 裡的滾輪、游標閃爍、通知。
 
 ## 重新啟動之後
@@ -141,13 +145,20 @@ workspace 不能關閉、改名或排序，重開 hangar 後也不保留。
 | `idle`，或沒有回報 | Idle |
 
 - 一個終端機有多筆紀錄時，最急的那一筆決定分頁：`blocked`、`error`、`done`、`working`、`idle`。
-- 那一筆（或它的上層紀錄）的 `app` 是 `claude-code` 時，分頁標示 `claude`，其他情況標示 `shell`。
-  還沒有 Codex：找不到它實際送出的 `app` 名稱。
+- 那一筆（或它的上層紀錄）的 `app` 是 `claude-code` 時分頁標示 `claude`，是 `codex`／`codex-cli`／`openai-codex` 時標示 `codex`，其他情況標示 `shell`。
 - `done` 和 `error` 在使用者對該終端機按鍵、輸入或貼上後變成 Idle；只切到那個分頁不會。
 - `working`、`blocked`、`idle` 在 shell 提示符號（OSC 133 A）、程式結束時移除。zsh 預設不送 OSC 133，
   所以送出回報的 job 消失、或 shell 回到前景時也會移除。
 - 回報是不可信的輸入：超過規格限制、base64 解不開或含控制字元的回報整筆丟棄；寫回 PTY 的只有查詢回覆。
-  `msg`、`title`、`progress` 目前只檢查，不顯示。
+  `title`、`msg`、`progress` 驗證後會顯示在資訊列。
+
+## Rush 加速與遙測面板
+
+當分頁使用 `rush` 作為 shell 時，hangar 會自動在 `/tmp/hangar-rush-<uid>`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `HANGAR_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
+
+- 頂部列右側的 `sys-capsule`（`CPU · Mem`，GPU ≥ 20% 或可用磁碟 < 60 GB 時動態追加）與 `rush` 膠囊均可點擊或按 `⌘⇧M` 切換遙測面板（按 `Esc` 回到終端機）；主機資源採 2 秒週期與 deadband 節流，不觸發非必要重繪或磁碟寫入。
+- 資訊列會顯示資料夾路徑、git branch、目前分頁執行中的子命令數量、程序樹資源（程序數／CPU%／記憶體），以及 OSC 7501 任務摘要／進度。
+- 遙測面板的 Host Hardware（CPU／Apple GPU／Memory／Disk）、Session Swarm Resources（固定 6 列）、Top Command Forms（固定 10 列）與 Fallback Reasons（固定 5 列）皆採用固定節點槽位虛擬化，捲動或即時更新時不改變 MicroDOM 拓撲。
 
 限制：判斷「哪個 job 送的」用的是讀到回報當下的前景 process group。送完回報立刻結束的程式可能被算成
 shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
@@ -161,6 +172,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | `⌘1`–`⌘9` | 側欄順序的第 1 到第 9 個 workspace；篩選中也按全部 workspace 計算，沒有那個編號就不動作 |
 | `⌘↑` `⌘↓` | 上一個、下一個 workspace |
 | `⌘J` | 跳到下一個等待中的 session |
+| `⌘⇧M` | 開啟／關閉 Rush 遙測與閘門面板（開啟時按 `Esc` 關閉） |
 
 對話框開著時這些按鍵都不作用。這些按鍵不會送給終端機裡的程式。游標在篩選欄位時也一樣作用，`⌘←` `⌘→` 不會拿來移動欄位裡的文字。
 

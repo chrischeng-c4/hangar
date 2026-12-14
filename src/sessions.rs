@@ -13,7 +13,9 @@ use weave_desktop::{Action, Sender};
 
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, Newest};
-use crate::{folder, Launch, Program, Reading, Session, Status};
+use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
+use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
+use crate::{folder, git_head, Launch, Program, Reading, Session, Status};
 
 /// Called before the dialog reads a folder.
 pub(crate) type BeforeRead = Arc<dyn Fn(Reading, &str) + Send + Sync>;
@@ -60,6 +62,12 @@ pub(crate) struct Sessions {
     /// The size of the window, for the dialog.
     viewport: Cell<(f32, f32)>,
     queue: RefCell<Option<Queue<Action>>>,
+    /// Automatic `rush --daemon` supervision & telemetry bridge (initialized on
+    /// first non-fallback `rush` shell launch).
+    rush: RefCell<Option<RushBridge>>,
+    telemetry: Sender<TelemetrySnapshot>,
+    /// Native macOS host + per-session process-tree metrics sampler.
+    sys_metrics: Option<SysMetricsSampler>,
 }
 
 impl Sessions {
@@ -68,6 +76,8 @@ impl Sessions {
         clipboard: Clipboard,
         woken: Sender<SessionId>,
         answered: Sender<Answer>,
+        telemetry: Sender<TelemetrySnapshot>,
+        sys_metrics_tx: Sender<SystemMetrics>,
         before_read: BeforeRead,
     ) -> Self {
         // As [`Self::home`], for the threads.
@@ -90,6 +100,10 @@ impl Sessions {
                 answered.send(Answer::Checked { text, folder });
             })
         };
+        let sys_metrics = SysMetricsSampler::start(move |snap| {
+            sys_metrics_tx.send(snap);
+        })
+        .ok();
         Self {
             tabs: RefCell::default(),
             next: Cell::new(0),
@@ -101,6 +115,9 @@ impl Sessions {
             checks,
             viewport: Cell::new((1000., 640.)),
             queue: RefCell::new(None),
+            rush: RefCell::new(None),
+            telemetry,
+            sys_metrics,
         }
     }
 
@@ -113,15 +130,20 @@ impl Sessions {
             Ok(tab) => tab,
             Err(error) => Tab::Failed(error.into()),
         };
-        let path = match &tab {
-            Tab::Running { live, .. } => Some(live.folder()),
-            Tab::Failed(_) => folder.map(Path::to_path_buf),
+        let (path, branch) = match &tab {
+            Tab::Running { live, .. } => (Some(live.folder()), live.branch()),
+            Tab::Failed(_) => {
+                let path = folder.map(Path::to_path_buf);
+                let branch = path.as_deref().and_then(git_head::branch_for);
+                (path, branch)
+            }
         };
         let shown = path
             .as_deref()
             .map_or_else(|| "~".to_owned(), |path| self.shown_folder(path));
         self.tabs.borrow_mut().insert(id, tab);
-        let mut session = Session::new(&shown, None, Program::Shell, Status::Idle);
+        self.sync_sys_roots();
+        let mut session = Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
         session.live = Some(id);
         session.path = path;
         session
@@ -137,6 +159,12 @@ impl Sessions {
         if let Some(folder) = folder {
             launch.options.cwd = folder.to_path_buf();
         }
+        if !launch.fallback && rush_bridge::is_rush_program(&launch.options.program) {
+            self.ensure_rush_bridge(&launch.options.program);
+            if let Some(bridge) = self.rush.borrow().as_ref() {
+                bridge.inject_session_env(id, &mut launch.options);
+            }
+        }
         let fallback = launch.fallback.then(|| launch.options.program.clone());
         let woken = self.woken.clone();
         let live = Live::start(id, launch.options, self.clipboard.clone(), move |id| {
@@ -146,6 +174,64 @@ impl Sessions {
             live.attach(queue.clone());
         }
         Ok(Tab::Running { live, fallback })
+    }
+
+    fn ensure_rush_bridge(&self, rush_program: &Path) {
+        if self.rush.borrow().is_some() {
+            return;
+        }
+        let tx = self.telemetry.clone();
+        let runtime_dir = rush_bridge::default_runtime_dir();
+        if let Ok(bridge) =
+            RushBridge::start(rush_program.to_path_buf(), runtime_dir, move |snap| {
+                tx.send(snap);
+            })
+        {
+            *self.rush.borrow_mut() = Some(bridge);
+        }
+    }
+
+    pub fn set_telemetry_open(&self, open: bool) {
+        if let Some(bridge) = self.rush.borrow().as_ref() {
+            bridge.set_panel_open(open);
+        }
+        if let Some(sampler) = &self.sys_metrics {
+            sampler.set_panel_open(open);
+        }
+    }
+
+    fn sync_sys_roots(&self) {
+        let Some(sampler) = &self.sys_metrics else {
+            return;
+        };
+        let roots: Vec<(SessionId, u32)> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|(&id, tab)| match tab {
+                Tab::Running { live, .. } => Some((id, live.pid())),
+                Tab::Failed(_) => None,
+            })
+            .collect();
+        sampler.set_roots(roots);
+    }
+
+    pub fn set_gate(&self, limit: usize) {
+        if let Some(bridge) = self.rush.borrow().as_ref() {
+            bridge.set_gate(limit);
+        }
+    }
+
+    pub fn set_debug(&self, session_id: &str, enabled: bool) {
+        if let Some(bridge) = self.rush.borrow().as_ref() {
+            bridge.set_debug(session_id, enabled);
+        }
+    }
+
+    pub fn reset_stats(&self) {
+        if let Some(bridge) = self.rush.borrow().as_ref() {
+            bridge.reset_stats();
+        }
     }
 
     pub fn home(&self) -> Option<&Path> {
@@ -216,6 +302,9 @@ impl Sessions {
 
     /// Says which session the window shows.
     pub fn show(&self, visible: Option<SessionId>) {
+        if let Some(sampler) = &self.sys_metrics {
+            sampler.set_shown(visible);
+        }
         let shown = visible.and_then(|id| self.live(id));
         for live in self.all_live() {
             live.set_visible(shown.as_ref().is_some_and(|shown| Rc::ptr_eq(shown, &live)));
@@ -233,6 +322,7 @@ impl Sessions {
     /// Ends the program of `id` and forgets the session.
     pub fn close(&self, id: SessionId) {
         let tab = self.tabs.borrow_mut().remove(&id);
+        self.sync_sys_roots();
         if let Some(Tab::Running { live, .. }) = tab {
             live.end();
         }

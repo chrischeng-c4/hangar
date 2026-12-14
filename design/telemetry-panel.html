@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Hangar — Rush Shell Telemetry &amp; Concurrency Gate</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Public+Sans:wght@400;500;600;700&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            "primary": "#38BDF8",
+            "background-light": "#f5f7f8",
+            "background-dark": "#0f1d23",
+          },
+          fontFamily: {
+            "display": ["Public Sans"]
+          },
+          borderRadius: {"DEFAULT": "0.5rem", "lg": "1rem", "xl": "1.5rem", "full": "9999px"},
+        },
+      },
+    }
+  </script>
+<style>
+    :root {
+      --md-surface-lowest: #0a1419;
+      --md-surface-low: #111e24;
+      --md-surface: #15242b;
+      --md-surface-high: #1d2f38;
+      --md-surface-highest: #253b46;
+      --md-on-surface: #e1eef4;
+      --md-on-surface-variant: #94adb8;
+      --md-outline: #516873;
+      --md-secondary-container: #1f3c4a;
+      --md-on-secondary-container: #b8e4f7;
+      --md-status-waiting: #FFB95F;
+      --md-status-done: #4EE6AA;
+      --md-status-error: #FFB4AB;
+      --md-term-green: #7DDBA3;
+      --md-term-yellow: #F2C36B;
+      --md-term-magenta: #DDB8FF;
+      --md-term-cyan: #7FD8DC;
+    }
+
+    body {
+      font-family: "Roboto Flex", "Public Sans", system-ui, -apple-system, sans-serif;
+      background-color: var(--md-surface-low);
+      color: var(--md-on-surface);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .font-mono-term {
+      font-family: "JetBrains Mono", monospace;
+    }
+
+    .surface-lowest { background-color: var(--md-surface-lowest); }
+    .surface-low { background-color: var(--md-surface-low); }
+    .surface-base { background-color: var(--md-surface); }
+    .surface-high { background-color: var(--md-surface-high); }
+    .surface-highest { background-color: var(--md-surface-highest); }
+
+    .text-on-surface { color: var(--md-on-surface); }
+    .text-on-surface-variant { color: var(--md-on-surface-variant); }
+    .text-outline { color: var(--md-outline); }
+
+    .bg-secondary-container { background-color: var(--md-secondary-container); }
+    .text-on-secondary-container { color: var(--md-on-secondary-container); }
+
+    .status-waiting { color: var(--md-status-waiting); }
+    .bg-status-waiting-tint { background-color: rgba(255, 185, 95, 0.14); }
+    .status-done { color: var(--md-status-done); }
+    .bg-status-done-tint { background-color: rgba(78, 230, 170, 0.14); }
+    .status-error { color: var(--md-status-error); }
+    .bg-status-error-tint { background-color: rgba(255, 180, 171, 0.14); }
+
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 20px;
+      line-height: 1;
+      vertical-align: middle;
+    }
+
+    .material-symbols-fill {
+      font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+
+    .focus-ring:focus-visible {
+      outline: 3px solid var(--md-on-secondary-container);
+      outline-offset: 2px;
+    }
+
+    /* Hide scrollbars cleanly */
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden flex flex-col select-none">
+<!-- 1. Top Application Bar -->
+<header class="surface-low flex items-center justify-between w-full px-4 h-12 shrink-0">
+<!-- Left: macOS Traffic Lights + Product Name -->
+<div class="flex items-center gap-4">
+<div aria-label="Window controls" class="flex items-center gap-2">
+<span class="w-3 h-3 rounded-full inline-block" style="background-color: #FF5F57;"></span>
+<span class="w-3 h-3 rounded-full inline-block" style="background-color: #FEBC2E;"></span>
+<span class="w-3 h-3 rounded-full inline-block" style="background-color: #28C840;"></span>
+</div>
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary">terminal</span>
+<span class="text-sm font-medium text-on-surface tracking-tight">Hangar</span>
+</div>
+</div>
+<!-- Center-Left: Workspace Status Summary Badges -->
+<div class="hidden md:flex items-center gap-2 text-xs">
+<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-primary/10 text-primary font-medium">
+<span class="material-symbols-outlined text-[16px]">play_arrow</span>
+<span>6 running</span>
+</span>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-status-waiting-tint status-waiting font-medium">
+<span class="material-symbols-outlined text-[16px]">hourglass_empty</span>
+<span>2 waiting</span>
+</span>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-status-done-tint status-done font-medium">
+<span class="material-symbols-outlined text-[16px]">check_circle</span>
+<span>11 done</span>
+</span>
+</div>
+<!-- Right: Active Toggleable Rush Status Pill -->
+<div class="flex items-center gap-2">
+<button class="focus-ring inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-status-waiting-tint status-waiting text-xs font-medium transition-colors hover:bg-primary/15" id="system-health-pill" type="button"><span class="material-symbols-outlined text-[16px]">warning</span><span>CPU 38% · Mem 46.2G · Disk 49.6G</span></button><button aria-pressed="true" class="focus-ring inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-secondary-container text-on-secondary-container text-xs font-medium transition-colors hover:bg-primary/20" id="rush-pill-btn" type="button">
+<span class="material-symbols-outlined material-symbols-fill text-primary text-[16px]">bolt</span>
+<span id="rush-pill-text">rush 97.2% · Gate 3/6 · 1 queued</span>
+</button>
+</div>
+</header>
+<!-- Main Workspace Shell -->
+<div class="flex flex-1 min-h-0 overflow-hidden">
+<!-- 2. Left Navigation Drawer -->
+<aside class="surface-low w-64 shrink-0 flex flex-col justify-between h-full px-3 py-3">
+<div class="flex flex-col gap-3 min-h-0">
+<!-- Filter Search + New Workspace Button -->
+<div class="flex items-center gap-2">
+<div class="relative flex-1">
+<span class="material-symbols-outlined text-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 text-[18px]">search</span>
+<input aria-label="Filter workspaces" class="focus-ring w-full h-9 pl-8 pr-3 rounded-full surface-high text-xs text-on-surface placeholder:text-on-surface-variant border-0 focus:ring-0" placeholder="Filter workspaces" type="text"/>
+</div>
+<button class="focus-ring h-9 w-9 rounded-full surface-high text-on-surface-variant hover:text-on-surface flex items-center justify-center shrink-0 transition-colors" title="New Workspace" type="button">
+<span class="material-symbols-outlined text-[18px]">add</span>
+</button>
+</div>
+<!-- Drawer Header -->
+<div class="px-2 pt-1 flex items-center justify-between">
+<span class="text-[11px] font-medium text-on-surface-variant tracking-wide">Workspaces</span>
+<span class="text-[11px] text-outline">4 active sessions</span>
+</div>
+<!-- Selectable Workspace Rows -->
+<nav aria-label="Workspaces" class="flex flex-col gap-1">
+<button class="workspace-row focus-ring flex items-center justify-between bg-secondary-container text-on-secondary-container rounded-full px-3.5 py-2 text-sm font-medium transition-colors" type="button">
+<span class="flex items-center gap-2.5 truncate">
+<span class="material-symbols-outlined text-[18px]">terminal</span>
+<span class="truncate">hangar</span>
+</span>
+<span class="flex items-center gap-1 text-[11px]">
+<span class="px-1.5 py-0.5 rounded-full bg-primary/20 text-primary">3</span>
+<span class="px-1.5 py-0.5 rounded-full bg-status-waiting-tint status-waiting">1</span>
+<span class="px-1.5 py-0.5 rounded-full bg-status-done-tint status-done">5</span>
+</span>
+</button>
+<button class="workspace-row focus-ring flex items-center justify-between text-on-surface-variant hover:bg-primary/10 hover:text-on-surface rounded-full px-3.5 py-2 text-sm transition-colors" type="button">
+<span class="flex items-center gap-2.5 truncate">
+<span class="material-symbols-outlined text-[18px]">dns</span>
+<span class="truncate">rush</span>
+</span>
+<span class="flex items-center gap-1 text-[11px]">
+<span class="px-1.5 py-0.5 rounded-full bg-primary/15 text-primary">2</span>
+<span class="px-1.5 py-0.5 rounded-full bg-status-done-tint status-done">4</span>
+</span>
+</button>
+<button class="workspace-row focus-ring flex items-center justify-between text-on-surface-variant hover:bg-primary/10 hover:text-on-surface rounded-full px-3.5 py-2 text-sm transition-colors" type="button">
+<span class="flex items-center gap-2.5 truncate">
+<span class="material-symbols-outlined text-[18px]">security</span>
+<span class="truncate">weave</span>
+</span>
+<span class="flex items-center gap-1 text-[11px]">
+<span class="px-1.5 py-0.5 rounded-full bg-primary/15 text-primary">1</span>
+<span class="px-1.5 py-0.5 rounded-full bg-status-waiting-tint status-waiting">1</span>
+</span>
+</button>
+<button class="workspace-row focus-ring flex items-center justify-between text-on-surface-variant hover:bg-primary/10 hover:text-on-surface rounded-full px-3.5 py-2 text-sm transition-colors" type="button">
+<span class="flex items-center gap-2.5 truncate">
+<span class="material-symbols-outlined text-[18px]">description</span>
+<span class="truncate">surface</span>
+</span>
+<span class="flex items-center gap-1 text-[11px]">
+<span class="px-1.5 py-0.5 rounded-full bg-status-done-tint status-done">2</span>
+</span>
+</button>
+</nav>
+</div>
+<!-- Footer Tab -->
+<div class="pt-2">
+<button class="focus-ring w-full flex items-center gap-3 text-on-surface-variant hover:text-on-surface rounded-full px-3.5 py-2 text-sm transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+<span>Settings</span>
+</button>
+</div>
+</aside>
+<!-- Main Content Column -->
+<div class="flex-1 flex flex-col min-w-0 min-h-0 pr-2 pb-2">
+<!-- 3. Session Tab Bar & Context Metadata Row -->
+<div class="flex flex-col gap-1.5 px-2 pb-2 shrink-0">
+<!-- Session Tab Strip -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+<button class="focus-ring inline-flex items-center gap-2 h-9 px-3.5 rounded-full bg-secondary-container text-on-secondary-container text-xs font-medium shrink-0" type="button">
+<span class="material-symbols-outlined text-primary text-[16px]">play_arrow</span>
+<span>spawn_hundreds_agents</span>
+<span class="material-symbols-outlined text-[14px] text-on-surface-variant hover:text-on-surface ml-1">close</span>
+</button>
+<button class="focus-ring inline-flex items-center gap-2 h-9 px-3.5 rounded-full surface-high text-on-surface-variant hover:text-on-surface text-xs shrink-0 transition-colors" type="button">
+<span class="material-symbols-outlined status-waiting text-[16px]">hourglass_empty</span>
+<span>daemon-rpc</span>
+<span class="material-symbols-outlined text-[14px] text-outline hover:text-on-surface ml-1">close</span>
+</button>
+<button class="focus-ring inline-flex items-center gap-2 h-9 px-3.5 rounded-full surface-high text-on-surface-variant hover:text-on-surface text-xs shrink-0 transition-colors" type="button">
+<span class="material-symbols-outlined status-done text-[16px]">check_circle</span>
+<span>gh-pool</span>
+<span class="material-symbols-outlined text-[14px] text-outline hover:text-on-surface ml-1">close</span>
+</button>
+<button class="focus-ring h-8 w-8 rounded-full surface-high text-on-surface-variant hover:text-on-surface flex items-center justify-center shrink-0 transition-colors" title="New Tab" type="button">
+<span class="material-symbols-outlined text-[18px]">add</span>
+</button>
+</div>
+<button class="focus-ring h-8 px-2.5 rounded-full surface-high text-on-surface-variant text-xs font-medium shrink-0 flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[16px]">layers</span>
+<span>3</span>
+</button>
+</div>
+<!-- Enriched Single-Line Context Metadata Row -->
+<div class="flex items-center justify-between gap-3 px-2 py-1 text-xs">
+<div class="flex items-center gap-2.5 min-w-0 overflow-hidden">
+<span class="font-mono-term text-on-surface-variant truncate">~/worktrees/hangar/spawn_hundreds_agents</span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full surface-high text-on-secondary-container shrink-0">
+<span class="material-symbols-outlined text-[14px]">fork_right</span>
+<span>spawn_hundreds_agents</span>
+</span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary/15 text-primary font-medium shrink-0">
+<span>4 active cmds</span>
+</span><span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full surface-high text-on-surface-variant font-mono-term shrink-0">14 procs · 142% CPU · 1.8G</span>
+<span class="text-on-surface truncate hidden xl:inline">claude · Running cargo test (18/24)</span>
+</div>
+<button class="focus-ring inline-flex items-center gap-1.5 h-8 px-3 rounded-full surface-high text-on-surface hover:bg-primary/15 hover:text-primary text-xs font-medium shrink-0 transition-colors" type="button">
+<span class="material-symbols-outlined text-[16px]">terminal</span>
+<span>Back to Terminal</span>
+</button>
+</div>
+</div>
+<!-- 4. Primary Content Area (Rush Telemetry & Concurrency Gate Panel) -->
+<main class="surface-lowest rounded-lg flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4">
+<!-- Summary Metrics Row (4 Equal-Width Tonal Metric Cards) -->
+<section aria-label="Host Hardware" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3"><div class="surface-low rounded-lg p-3.5 flex flex-col justify-between gap-1.5"><div class="flex items-center justify-between"><span class="text-xs font-medium text-on-surface-variant">Host CPU</span><span class="material-symbols-outlined text-primary text-[18px]">developer_board</span></div><div class="text-xl font-semibold text-on-surface tracking-tight">38%</div><div class="text-xs text-on-surface-variant">26% user · 12% sys</div></div><div class="surface-low rounded-lg p-3.5 flex flex-col justify-between gap-1.5"><div class="flex items-center justify-between"><span class="text-xs font-medium text-on-surface-variant">Apple GPU</span><span class="material-symbols-outlined status-done text-[18px]">memory</span></div><div class="text-xl font-semibold text-on-surface tracking-tight">14%</div><div class="text-xs text-on-surface-variant">1.2 GB wired · Idle &lt;20%</div></div><div class="surface-low rounded-lg p-3.5 flex flex-col justify-between gap-1.5"><div class="flex items-center justify-between"><span class="text-xs font-medium text-on-surface-variant">Memory</span><span class="material-symbols-outlined text-primary text-[18px]">sd_storage</span></div><div class="text-xl font-semibold text-on-surface tracking-tight">46.2 / 64 GB</div><div class="text-xs text-on-surface-variant">Swap 0.4 GB · Pressure Normal</div></div><div class="surface-low rounded-lg p-3.5 flex flex-col justify-between gap-1.5"><div class="flex items-center justify-between"><span class="text-xs font-medium text-on-surface-variant">Disk</span><span class="material-symbols-outlined status-waiting text-[18px]">hard_drive</span></div><div class="text-xl font-semibold status-waiting tracking-tight">49.6 GB free</div><div class="text-xs text-on-surface-variant">Read 184 MB/s · Write 92 MB/s</div></div></section><section aria-label="Rush Telemetry Summary" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+<!-- Card 1 -->
+<div class="surface-low rounded-lg p-4 flex flex-col justify-between gap-2">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-on-surface-variant">Shell-Free M1 Rate</span>
+<span class="material-symbols-outlined text-primary text-[18px]">bolt</span>
+</div>
+<div class="text-2xl font-semibold text-on-surface tracking-tight">97.2%</div>
+<div class="text-xs text-on-surface-variant">1,380 / 1,420 calls bypassed zsh</div>
+</div>
+<!-- Card 2 -->
+<div class="surface-low rounded-lg p-4 flex flex-col justify-between gap-2">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-on-surface-variant">In-Process M2 Rate</span>
+<span class="material-symbols-outlined status-done text-[18px]">memory</span>
+</div>
+<div class="text-2xl font-semibold text-on-surface tracking-tight">89.4%</div>
+<div class="text-xs text-on-surface-variant">980 builtins &amp; tools · 180 pooled gh</div>
+</div>
+<!-- Card 3 -->
+<div class="surface-low rounded-lg p-4 flex flex-col justify-between gap-2">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-on-surface-variant">CPU Time Saved</span>
+<span class="material-symbols-outlined text-primary text-[18px]">speed</span>
+</div>
+<div class="text-2xl font-semibold text-on-surface tracking-tight">16.8 s</div>
+<div class="text-xs text-on-surface-variant">3.4 s actual CPU · 2.4 ms median wall</div>
+</div>
+<!-- Card 4 -->
+<div class="surface-low rounded-lg p-4 flex flex-col justify-between gap-2">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-on-surface-variant">Heavy Build Gate</span>
+<div class="flex items-center gap-1">
+<button aria-label="Decrease concurrency limit" class="focus-ring h-6 w-6 rounded-full surface-high text-on-surface hover:text-primary flex items-center justify-center text-xs font-medium" id="gate-dec" type="button">-</button>
+<button aria-label="Increase concurrency limit" class="focus-ring h-6 w-6 rounded-full surface-high text-on-surface hover:text-primary flex items-center justify-center text-xs font-medium" id="gate-inc" type="button">+</button>
+</div>
+</div>
+<div class="text-2xl font-semibold text-on-surface tracking-tight" id="gate-metric">3 / 6 active</div>
+<div class="flex items-center justify-between gap-2">
+<span class="text-xs status-waiting">1 queued · 420 ms wait</span>
+<button class="focus-ring text-xs text-primary hover:underline font-medium" id="reset-stats-btn" type="button">Reset Stats</button>
+</div>
+</div>
+</section>
+<!-- Command Forms & Fallback Tables (Split Two-Column Fixed-Row Data Section) -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-3 flex-1 min-h-0">
+<!-- Left Wider Card: Top Command Forms (10 rows) -->
+<div class="lg:col-span-8 surface-low rounded-lg p-4 flex flex-col min-h-0">
+<div class="flex items-center justify-between pb-3">
+<h2 class="text-sm font-medium text-on-surface">Top Command Forms</h2>
+<span class="text-[11px] text-on-surface-variant">Last 1,420 invocations</span>
+</div>
+<div class="overflow-x-auto flex-1">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="text-[11px] text-on-surface-variant font-medium">
+<th class="pb-2 pr-3 font-medium">Command Shape</th>
+<th class="pb-2 px-2 font-medium">Route</th>
+<th class="pb-2 px-2 font-medium text-right">Calls</th>
+<th class="pb-2 px-2 font-medium text-right">Total CPU</th>
+<th class="pb-2 pl-2 font-medium text-right">Max Wall</th>
+</tr>
+</thead>
+<tbody class="text-xs">
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">grep -rn | head -n</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full bg-status-done-tint status-done text-[11px]">in-proc</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">412</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">184 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">4.2 ms</td>
+</tr>
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">gh pr checks --json</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full bg-primary/15 text-primary text-[11px]">daemon</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">180</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">620 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">38.0 ms</td>
+</tr>
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">git status --short</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full bg-status-done-tint status-done text-[11px]">in-proc</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">164</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">92 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">3.1 ms</td>
+</tr>
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">cargo test --tests</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full surface-high text-on-surface-variant text-[11px]">ext</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">94</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">1,410 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">420.0 ms</td>
+</tr>
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">shasum -a 256</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full bg-status-done-tint status-done text-[11px]">in-proc</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">88</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">41 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">1.8 ms</td>
+</tr>
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">rg --files-with-matches</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full bg-primary/15 text-primary text-[11px]">daemon</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">76</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">118 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">6.4 ms</td>
+</tr>
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">jq -r '.[] | .name'</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full bg-status-done-tint status-done text-[11px]">in-proc</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">62</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">29 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">1.4 ms</td>
+</tr>
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">sed -n '1,40p'</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full bg-status-done-tint status-done text-[11px]">in-proc</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">54</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">16 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">0.9 ms</td>
+</tr>
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">wc -l src/**/*.rs</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full bg-status-waiting-tint status-waiting text-[11px]">zsh</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">40</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">310 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">24.5 ms</td>
+</tr>
+<tr class="h-9 hover:bg-primary/5 rounded">
+<td class="pr-3 font-mono-term text-on-surface">cargo clippy --all-targets</td>
+<td class="px-2"><span class="px-2 py-0.5 rounded-full surface-high text-on-surface-variant text-[11px]">ext</span></td>
+<td class="px-2 text-right font-mono-term text-on-surface">28</td>
+<td class="px-2 text-right font-mono-term text-on-surface-variant">580 ms</td>
+<td class="pl-2 text-right font-mono-term text-on-surface-variant">310.0 ms</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<!-- Right Narrower Card: Fallback Reasons & Session Debug -->
+<div class="lg:col-span-4 flex flex-col gap-3 min-h-0"><div class="surface-low rounded-lg p-4 flex flex-col gap-2.5"><div class="flex items-center justify-between"><h2 class="text-sm font-medium text-on-surface">Session Swarm Resources</h2><span class="text-[11px] text-on-surface-variant">6 slots</span></div><div class="flex flex-col gap-1.5 text-xs font-mono-term"><div class="flex items-center justify-between px-3 py-1.5 rounded-lg surface-high text-on-surface"><span class="truncate">spawn_hundreds_agents</span><span class="text-primary shrink-0">14p · 142% · 1.8G</span></div><div class="flex items-center justify-between px-3 py-1.5 rounded-lg surface-high text-on-surface"><span class="truncate">daemon-rpc</span><span class="status-waiting shrink-0">6p · 48% · 0.7G</span></div><div class="flex items-center justify-between px-3 py-1.5 rounded-lg surface-high text-on-surface"><span class="truncate">gh-pool</span><span class="status-done shrink-0">2p · 4% · 0.2G</span></div><div class="flex items-center justify-between px-3 py-1.5 rounded-lg surface-high/50 text-outline"><span>idle slot</span><span>—</span></div><div class="flex items-center justify-between px-3 py-1.5 rounded-lg surface-high/50 text-outline"><span>idle slot</span><span>—</span></div><div class="flex items-center justify-between px-3 py-1.5 rounded-lg surface-high/50 text-outline"><span>idle slot</span><span>—</span></div></div></div>
+<!-- Top: Fallback Reasons -->
+<div class="surface-low rounded-lg p-4 flex flex-col gap-3">
+<div class="flex items-center justify-between">
+<h2 class="text-sm font-medium text-on-surface">Fallback Reasons</h2>
+<span class="text-[11px] status-waiting font-medium">40 total</span>
+</div>
+<div class="flex flex-col gap-2 text-xs">
+<div class="flex items-center justify-between px-3 py-2 rounded-lg surface-high">
+<span class="text-on-surface">zsh parameter expansion flags</span>
+<span class="font-mono-term status-waiting font-medium">18</span>
+</div>
+<div class="flex items-center justify-between px-3 py-2 rounded-lg surface-high">
+<span class="text-on-surface">unproven bash array</span>
+<span class="font-mono-term status-waiting font-medium">7</span>
+</div>
+<div class="flex items-center justify-between px-3 py-2 rounded-lg surface-high">
+<span class="text-on-surface">hook /bin/sh</span>
+<span class="font-mono-term status-waiting font-medium">5</span>
+</div>
+</div>
+</div>
+<!-- Bottom: Session Debug Trace -->
+<div class="surface-low rounded-lg p-4 flex flex-col justify-between gap-3 flex-1">
+<div class="flex flex-col gap-2">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]">bug_report</span>
+<h2 class="text-sm font-medium text-on-surface">Session Debug Trace</h2>
+</div>
+<button aria-checked="false" class="focus-ring px-3 py-1 rounded-full surface-high text-on-surface-variant text-xs font-medium transition-colors" id="debug-toggle-btn" role="switch" type="button">
+                    OFF
+                  </button>
+</div>
+<p class="text-xs text-on-surface-variant leading-relaxed">
+                  Capture live AST routing decisions and gate wait timings for <span class="font-mono-term text-on-surface">spawn_hundreds_agents</span>.
+                </p>
+</div>
+<div class="flex items-start gap-2 px-3 py-2.5 rounded-lg surface-high text-[11px] text-on-surface-variant">
+<span class="material-symbols-outlined text-primary text-[16px] shrink-0">shield</span>
+<span>Anonymized shapes only by default; tokens redacted</span>
+</div>
+</div>
+</div>
+</section>
+</main>
+</div>
+</div>
+<!-- 5. Bottom Shortcut Bar -->
+<footer class="surface-low h-8 px-4 flex items-center justify-between text-[11px] text-on-surface-variant shrink-0">
+<div class="flex items-center gap-4 overflow-x-auto no-scrollbar">
+<span class="inline-flex items-center gap-1.5 shrink-0"><kbd class="px-1.5 py-0.5 rounded surface-high text-on-surface font-mono-term text-[10px]">⌘T</kbd> New tab</span>
+<span class="inline-flex items-center gap-1.5 shrink-0"><kbd class="px-1.5 py-0.5 rounded surface-high text-on-surface font-mono-term text-[10px]">⌘W</kbd> Close</span>
+<span class="inline-flex items-center gap-1.5 shrink-0"><kbd class="px-1.5 py-0.5 rounded surface-high text-on-surface font-mono-term text-[10px]">⌘1–9</kbd> Workspace</span>
+<span class="inline-flex items-center gap-1.5 shrink-0"><kbd class="px-1.5 py-0.5 rounded surface-high text-on-surface font-mono-term text-[10px]">⌘J</kbd> Next waiting</span>
+<span class="inline-flex items-center gap-1.5 shrink-0"><kbd class="px-1.5 py-0.5 rounded surface-high text-on-surface font-mono-term text-[10px]">Esc</kbd> Terminal</span>
+</div>
+<span class="hidden sm:inline text-outline">rushd v0.9.4 · M1/M2 active</span>
+</footer>
+<script>
+    (function () {
+      let gateLimit = 6;
+      const gateMetric = document.getElementById('gate-metric');
+      const rushPillText = document.getElementById('rush-pill-text');
+      const decBtn = document.getElementById('gate-dec');
+      const incBtn = document.getElementById('gate-inc');
+
+      function updateGate() {
+        gateMetric.textContent = `3 / ${gateLimit} active`;
+        rushPillText.textContent = `rush 97.2% · Gate 3/${gateLimit} · 1 queued`;
+      }
+
+      decBtn.addEventListener('click', () => {
+        if (gateLimit > 2) {
+          gateLimit -= 1;
+          updateGate();
+        }
+      });
+
+      incBtn.addEventListener('click', () => {
+        if (gateLimit < 16) {
+          gateLimit += 1;
+          updateGate();
+        }
+      });
+
+      const debugBtn = document.getElementById('debug-toggle-btn');
+      debugBtn.addEventListener('click', () => {
+        const isOn = debugBtn.getAttribute('aria-checked') === 'true';
+        debugBtn.setAttribute('aria-checked', String(!isOn));
+        debugBtn.textContent = isOn ? 'OFF' : 'ON';
+        debugBtn.classList.toggle('bg-secondary-container', !isOn);
+        debugBtn.classList.toggle('text-on-secondary-container', !isOn);
+        debugBtn.classList.toggle('surface-high', isOn);
+        debugBtn.classList.toggle('text-on-surface-variant', isOn);
+      });
+
+      const resetBtn = document.getElementById('reset-stats-btn');
+      resetBtn.addEventListener('click', () => {
+        const original = resetBtn.textContent;
+        resetBtn.textContent = 'Stats Cleared';
+        setTimeout(() => {
+          resetBtn.textContent = original;
+        }, 1200);
+      });
+    })();
+  </script>
+</body></html>

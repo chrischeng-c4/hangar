@@ -22,7 +22,7 @@ use crate::terminal::{
     DefaultColors, ExitStatus, Position, ProgramStatus, Snapshot, SpawnOptions, Terminal,
     INPUT_LIMIT,
 };
-use crate::{folder, input, look, wake};
+use crate::{folder, git_head, input, look, wake};
 
 /// The least time between two wakes for a changed status of a program.
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
@@ -69,6 +69,8 @@ struct Shown {
     cell: CellMetrics,
     /// Wheel movement that did not add up to a line yet, in pixels.
     wheel: f32,
+    /// Number of times `CellGrid` was rebuilt after initial creation.
+    redraws: u64,
 }
 
 impl Shown {
@@ -83,11 +85,13 @@ impl Shown {
                 height: look::LINE_HEIGHT,
             },
             wheel: 0.,
+            redraws: 0,
         }
     }
 
     fn redraw(&mut self) {
         self.grid = cells::grid(&self.snapshot, self.selection);
+        self.redraws += 1;
     }
 }
 
@@ -97,6 +101,8 @@ pub(crate) struct Live {
     visible: Arc<AtomicBool>,
     /// Where the shell is, as last read.
     folder: Arc<Mutex<PathBuf>>,
+    /// The git branch of `folder`, as last read without spawning subprocesses.
+    branch: Arc<Mutex<Option<String>>>,
     terminal: Terminal,
     shown: RefCell<Shown>,
     clipboard: Clipboard,
@@ -128,20 +134,32 @@ impl Live {
         let wake = Arc::new(wake);
         // The system reports a folder with its links resolved.
         let start = std::fs::canonicalize(&options.cwd).unwrap_or_else(|_| options.cwd.clone());
+        let start_branch = git_head::branch_for(&start);
         let folder = Arc::new(Mutex::new(start));
+        let branch = Arc::new(Mutex::new(start_branch));
         let pid = Arc::new(AtomicU32::new(0));
-        // Reads the folder of the shell, and wakes only when it is another.
-        // The last output is followed by a read, so a `cd` is not missed.
+        // Reads the folder and git HEAD of the shell, and wakes only when
+        // either changed. The last output is followed by a read, so a `cd` or
+        // `git checkout` is not missed.
         let names = wake::Limiter::new(folder::INTERVAL, {
-            let (wake, folder, pid) = (Arc::clone(&wake), Arc::clone(&folder), Arc::clone(&pid));
+            let (wake, folder, branch, pid) = (
+                Arc::clone(&wake),
+                Arc::clone(&folder),
+                Arc::clone(&branch),
+                Arc::clone(&pid),
+            );
             move || {
                 // Held over the read, so that an older read cannot win.
                 let mut last = folder.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some(now) = folder::of_process(pid.load(Ordering::SeqCst)) else {
                     return;
                 };
-                if *last != now {
+                let next_branch = git_head::branch_for(&now);
+                let mut last_branch = branch.lock().unwrap_or_else(PoisonError::into_inner);
+                if *last != now || *last_branch != next_branch {
                     *last = now;
+                    *last_branch = next_branch;
+                    drop(last_branch);
                     drop(last);
                     wake(session);
                 }
@@ -180,6 +198,7 @@ impl Live {
             ids: NodeIds::new(session),
             visible,
             folder,
+            branch,
             terminal,
             shown,
             clipboard,
@@ -200,9 +219,20 @@ impl Live {
         }
     }
 
-    /// How the program ended, as of the last [`Live::refresh`].
+    /// The process id of the shell running in this session.
+    pub fn pid(&self) -> u32 {
+        self.terminal.pid()
+    }
+
+    /// How the program ended. Reads terminal state directly so hidden tabs
+    /// do not need to rebuild a `CellGrid` just to report an exit.
     pub fn exit(&self) -> Option<ExitStatus> {
-        self.shown.borrow().snapshot.exit
+        self.terminal.exit_status()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn redraw_count(&self) -> u64 {
+        self.shown.borrow().redraws
     }
 
     /// What the program reports of itself.
@@ -213,6 +243,14 @@ impl Live {
     /// The folder the shell is in, or was in when it could last be read.
     pub fn folder(&self) -> PathBuf {
         self.folder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The git branch of the shell's folder, if any.
+    pub fn branch(&self) -> Option<String> {
+        self.branch
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()

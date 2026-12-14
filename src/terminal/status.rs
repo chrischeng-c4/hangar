@@ -51,6 +51,12 @@ pub struct ProgramStatus {
     pub state: State,
     /// The program's name for itself, its own or that of a parent record.
     pub app: Option<String>,
+    /// Optional decoded `title` from the active record.
+    pub title: Option<String>,
+    /// Optional decoded `msg` from the active record.
+    pub message: Option<String>,
+    /// Optional `progress` percentage (`0..=100`) from the active record.
+    pub progress: Option<u8>,
 }
 
 /// A sequence that matters to the records.
@@ -73,6 +79,9 @@ pub(super) struct Report {
     /// `None` clears the record and all beneath it.
     state: Option<State>,
     app: Option<String>,
+    title: Option<String>,
+    message: Option<String>,
+    progress: Option<u8>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -190,6 +199,7 @@ impl Reader {
 /// All else is judged on the last value of a key, which is the one it has.
 fn parse(body: &[u8]) -> Option<Report> {
     let (mut id, mut state, mut app) = (None, None, None);
+    let (mut title, mut message, mut progress) = (None, None, None);
     let (mut message_readable, mut title_readable) = (true, true);
     for pair in body.split(|&byte| byte == b':') {
         let Some(at) = pair.iter().position(|&byte| byte == b'=') else {
@@ -226,8 +236,32 @@ fn parse(body: &[u8]) -> Option<Report> {
                 }
                 app = name(value);
             }
-            b"msg" => message_readable = readable(value, MESSAGE_LIMIT)?,
-            b"title" => title_readable = readable(value, TITLE_LIMIT)?,
+            b"msg" => match decode_text(value, MESSAGE_LIMIT)? {
+                Some(text) => {
+                    message = Some(text);
+                    message_readable = true;
+                }
+                None => {
+                    message = None;
+                    message_readable = false;
+                }
+            },
+            b"title" => match decode_text(value, TITLE_LIMIT)? {
+                Some(text) => {
+                    title = Some(text);
+                    title_readable = true;
+                }
+                None => {
+                    title = None;
+                    title_readable = false;
+                }
+            },
+            b"progress" => {
+                progress = std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .filter(|&p| p <= 100);
+            }
             _ => {}
         }
     }
@@ -247,7 +281,14 @@ fn parse(body: &[u8]) -> Option<Report> {
         b"clear" => None,
         _ => return None,
     };
-    Some(Report { id, state, app })
+    Some(Report {
+        id,
+        state,
+        app,
+        title,
+        message,
+        progress,
+    })
 }
 
 /// `value` as a name of `[A-Za-z0-9_.+-]`, or `None` when it is not one.
@@ -275,9 +316,11 @@ fn record_id(value: &[u8]) -> Option<String> {
     valid.then(|| String::from_utf8_lossy(value).into_owned())
 }
 
-/// Whether `value` is base64 of UTF-8 text without control characters.
-/// `None` when it is over a limit, encoded or decoded.
-fn readable(value: &[u8], (encoded, decoded): (usize, usize)) -> Option<bool> {
+/// Decodes base64 UTF-8 text without control characters.
+/// - `None`: value exceeds encoded or decoded byte limit (drops whole report).
+/// - `Some(None)`: invalid base64, invalid UTF-8, or contains control chars.
+/// - `Some(Some(text))`: valid decoded text.
+fn decode_text(value: &[u8], (encoded, decoded): (usize, usize)) -> Option<Option<String>> {
     const BASE64: GeneralPurpose = GeneralPurpose::new(
         &STANDARD,
         GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
@@ -285,17 +328,28 @@ fn readable(value: &[u8], (encoded, decoded): (usize, usize)) -> Option<bool> {
     if value.len() > encoded {
         return None;
     }
-    let Ok(text) = BASE64.decode(value) else {
-        return Some(false);
+    let Ok(bytes) = BASE64.decode(value) else {
+        return Some(None);
     };
-    (text.len() <= decoded)
-        .then(|| std::str::from_utf8(&text).is_ok_and(|text| !text.chars().any(char::is_control)))
+    if bytes.len() > decoded {
+        return None;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Some(None);
+    };
+    if text.chars().any(char::is_control) {
+        return Some(None);
+    }
+    Some(Some(text))
 }
 
 struct Record {
     id: String,
     state: State,
     app: Option<String>,
+    title: Option<String>,
+    message: Option<String>,
+    progress: Option<u8>,
     /// The job that sent the report. `None` for the shell itself.
     sender: Option<i32>,
     updated: u64,
@@ -311,7 +365,14 @@ pub(super) struct Records {
 impl Records {
     /// Stores a report that the job `sender` sent.
     pub fn apply(&mut self, report: Report, sender: Option<i32>) {
-        let Report { id, state, app } = report;
+        let Report {
+            id,
+            state,
+            app,
+            title,
+            message,
+            progress,
+        } = report;
         let Some(state) = state else {
             self.list.retain(|record| {
                 let beneath = record
@@ -327,6 +388,9 @@ impl Records {
             id,
             state,
             app,
+            title,
+            message,
+            progress,
             sender,
             updated: self.reports,
         };
@@ -382,6 +446,9 @@ impl Records {
         Some(ProgramStatus {
             state: record.state,
             app: self.app_of(&record.id),
+            title: record.title.clone(),
+            message: record.message.clone(),
+            progress: record.progress,
         })
     }
 
@@ -423,6 +490,9 @@ mod tests {
             id: id.to_owned(),
             state,
             app: app.map(str::to_owned),
+            title: None,
+            message: None,
+            progress: None,
         }
     }
 
@@ -691,5 +761,24 @@ mod tests {
         assert!(!all.has_jobs());
         let left: Vec<&str> = all.list.iter().map(|record| record.id.as_str()).collect();
         assert_eq!(left, ["result", "shell"]);
+    }
+
+    #[test]
+    fn title_msg_and_progress_are_exposed_on_program_status() {
+        let encode = |text: &str| base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let title = encode("Refactoring checkout");
+        let msg = encode("Running cart tests");
+        let body = format!("state=working:app=codex:title={title}:msg={msg}:progress=65");
+        let all = records(&[&body]);
+        let status = all.shown().expect("status");
+        assert_eq!(status.state, State::Working);
+        assert_eq!(status.app.as_deref(), Some("codex"));
+        assert_eq!(status.title.as_deref(), Some("Refactoring checkout"));
+        assert_eq!(status.message.as_deref(), Some("Running cart tests"));
+        assert_eq!(status.progress, Some(65));
+
+        // Out-of-range progress is ignored cleanly.
+        let bad = records(&["state=working:progress=150"]);
+        assert_eq!(bad.shown().unwrap().progress, None);
     }
 }
