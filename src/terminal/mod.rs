@@ -39,6 +39,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use alacritty_terminal::sync::FairMutex;
 
@@ -77,6 +78,8 @@ pub struct SpawnOptions {
     /// default foreground or background gets these. Without them it gets no
     /// answer.
     pub colors: Option<DefaultColors>,
+    /// How long the program gets after SIGHUP before SIGKILL on termination.
+    pub hangup_grace: Duration,
 }
 
 impl SpawnOptions {
@@ -91,6 +94,7 @@ impl SpawnOptions {
             rows: 24,
             scrollback: 10_000,
             colors: None,
+            hangup_grace: io::HANGUP_GRACE,
         }
     }
 
@@ -275,11 +279,12 @@ impl Terminal {
             exited: Box::new(exited),
             status: Box::new(status),
         });
+        let hangup_grace = options.hangup_grace;
         let thread = std::thread::Builder::new()
             .name(format!("terminal {pid}"))
             .spawn({
                 let shared = Arc::clone(&shared);
-                move || io::run(shared, process, slave)
+                move || io::run(shared, process, slave, hangup_grace)
             })
             .map_err(fail)?;
         Ok(Self {

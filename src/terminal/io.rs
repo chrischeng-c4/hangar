@@ -18,7 +18,7 @@ const BATCH: usize = 64 * 1024;
 /// must not delay the exit status for ever.
 const LAST_OUTPUT: usize = 4 * 1024 * 1024;
 /// How long the processes get after SIGHUP before SIGKILL.
-const HANGUP_GRACE: Duration = Duration::from_millis(500);
+pub(super) const HANGUP_GRACE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(10);
 
 struct Io {
@@ -30,9 +30,10 @@ struct Io {
     closed: bool,
     /// Our own hold on that side, until the program's output is read.
     slave: Option<File>,
+    hangup_grace: Duration,
 }
 
-pub(super) fn run(shared: Arc<Shared>, process: Process, slave: File) {
+pub(super) fn run(shared: Arc<Shared>, process: Process, slave: File, hangup_grace: Duration) {
     let mut io = Io {
         shared,
         process,
@@ -40,6 +41,7 @@ pub(super) fn run(shared: Arc<Shared>, process: Process, slave: File) {
         buffer: Vec::with_capacity(BATCH),
         closed: false,
         slave: Some(slave),
+        hangup_grace,
     };
     let mut ended = !io.shared.queue.watch_exit(io.process.id());
 
@@ -206,7 +208,7 @@ impl Io {
             }
         }
         // Keep reading: a process cannot finish while its output is stuck.
-        let deadline = Instant::now() + HANGUP_GRACE;
+        let deadline = Instant::now() + self.hangup_grace;
         while Instant::now() < deadline && (!ended || job.is_some_and(pty::group_exists)) {
             self.read(BATCH);
             ended |= self.shared.queue.wait(Some(POLL)).unwrap_or(false);

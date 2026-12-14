@@ -230,19 +230,46 @@ fn new_tabs_run_their_own_shells_and_the_close_button_ends_one() {
 
 #[test]
 fn closing_the_last_tab_opens_a_new_shell_and_does_not_wait() {
-    // This program ignores the hang-up, so ending it takes a while.
-    let mut window = Window::tabs(&["trap \"\" HUP; echo ready; sleep 100", "read line"]);
-    window.see("ready");
-    let start = Instant::now();
+    // This program ignores SIGHUP and gets a long hang-up grace period so that
+    // any blocking close would wait for SIGKILL and reap it before returning,
+    // regardless of how busy the machine is.
+    let mut first = sh("trap '' HUP; echo \"pid:$$.\"; exec sleep 100");
+    first.hangup_grace = PATIENCE;
+    let second = sh("read line; echo \"got:$line\"; read x");
+    let next = Cell::new(0);
+    let mut window = Window::launching(move || {
+        next.set(next.get() + 1);
+        Ok(Launch {
+            options: if next.get() == 1 { &first } else { &second }.clone(),
+            fallback: false,
+        })
+    });
+    window.wait("pid", |w| w.grid_of(0).text().contains("pid:"));
+    let pid = pid_on(&window.grid_of(0));
+
     window.chord("w");
-    assert!(
-        start.elapsed() < Duration::from_millis(300),
-        "closing took {:?}",
-        start.elapsed()
-    );
     assert!(window.has("terminal-grid-1"));
     assert!(window.has("session-0") && !window.has("session-1"));
     assert_eq!(window.runtime().focused(), Some("terminal-input-1"));
+    assert!(
+        alive(&pid),
+        "closing waited for the old shell ({pid}) to end"
+    );
+
+    // The replacement shell is already interactive while the old one is still
+    // in its hang-up grace period.
+    window.type_text("ready");
+    window.enter();
+    window.wait("new shell", |w| w.grid_of(1).text().contains("got:ready"));
+    assert!(
+        alive(&pid),
+        "old shell ({pid}) ended before its hang-up grace period"
+    );
+
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-9", &pid])
+        .status();
+    wait_until_gone(&pid);
 }
 
 #[test]
