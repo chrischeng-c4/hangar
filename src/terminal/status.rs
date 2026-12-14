@@ -46,18 +46,40 @@ impl State {
     }
 }
 
+/// Why a program says it is blocked waiting on the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+impl BlockKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BlockKind::Permission => "Permission",
+            BlockKind::Question => "Question",
+            BlockKind::Auth => "Auth",
+        }
+    }
+}
+
 /// The most urgent record of a terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramStatus {
     pub state: State,
     /// The program's name for itself, its own or that of a parent record.
     pub app: Option<String>,
+    /// Optional block kind (`permission`, `question`, `auth`) on the active record.
+    pub kind: Option<BlockKind>,
     /// Optional decoded `title` from the active record.
     pub title: Option<String>,
     /// Optional decoded `msg` from the active record.
     pub message: Option<String>,
     /// Optional `progress` percentage (`0..=100`) from the active record.
     pub progress: Option<u8>,
+    /// Number of active sub-task (non-root) records tracked for this terminal.
+    pub subtasks: usize,
 }
 
 /// A sequence that matters to the records or keyboard protocol.
@@ -91,6 +113,7 @@ pub(super) struct Report {
     /// `None` clears the record and all beneath it.
     state: Option<State>,
     app: Option<String>,
+    kind: Option<BlockKind>,
     title: Option<String>,
     message: Option<String>,
     progress: Option<u8>,
@@ -309,7 +332,7 @@ fn parse_decimal_usize(bytes: &[u8]) -> Option<usize> {
 /// breaks it drops the report, also when a later pair has the same key.
 /// All else is judged on the last value of a key, which is the one it has.
 fn parse(body: &[u8]) -> Option<Report> {
-    let (mut id, mut state, mut app) = (None, None, None);
+    let (mut id, mut state, mut app, mut kind) = (None, None, None, None);
     let (mut title, mut message, mut progress) = (None, None, None);
     let (mut message_readable, mut title_readable) = (true, true);
     for pair in body.split(|&byte| byte == b':') {
@@ -346,6 +369,14 @@ fn parse(body: &[u8]) -> Option<Report> {
                     return None;
                 }
                 app = name(value);
+            }
+            b"kind" => {
+                kind = match value {
+                    b"permission" => Some(BlockKind::Permission),
+                    b"question" => Some(BlockKind::Question),
+                    b"auth" => Some(BlockKind::Auth),
+                    _ => None,
+                };
             }
             b"msg" => match decode_text(value, MESSAGE_LIMIT)? {
                 Some(text) => {
@@ -396,6 +427,7 @@ fn parse(body: &[u8]) -> Option<Report> {
         id,
         state,
         app,
+        kind,
         title,
         message,
         progress,
@@ -458,6 +490,7 @@ struct Record {
     id: String,
     state: State,
     app: Option<String>,
+    kind: Option<BlockKind>,
     title: Option<String>,
     message: Option<String>,
     progress: Option<u8>,
@@ -480,6 +513,7 @@ impl Records {
             id,
             state,
             app,
+            kind,
             title,
             message,
             progress,
@@ -499,6 +533,7 @@ impl Records {
             id,
             state,
             app,
+            kind,
             title,
             message,
             progress,
@@ -554,12 +589,15 @@ impl Records {
             .list
             .iter()
             .max_by_key(|record| (record.state, record.updated))?;
+        let subtasks = self.list.iter().filter(|r| !r.id.is_empty()).count();
         Some(ProgramStatus {
             state: record.state,
             app: self.app_of(&record.id),
+            kind: record.kind,
             title: record.title.clone(),
             message: record.message.clone(),
             progress: record.progress,
+            subtasks,
         })
     }
 
@@ -601,6 +639,7 @@ mod tests {
             id: id.to_owned(),
             state,
             app: app.map(str::to_owned),
+            kind: None,
             title: None,
             message: None,
             progress: None,
@@ -891,5 +930,40 @@ mod tests {
         // Out-of-range progress is ignored cleanly.
         let bad = records(&["state=working:progress=150"]);
         assert_eq!(bad.shown().unwrap().progress, None);
+    }
+
+    #[test]
+    fn block_kind_subtasks_and_control_char_rejection() {
+        let encode = |text: &str| base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        for (raw, expected) in [
+            ("permission", Some(BlockKind::Permission)),
+            ("question", Some(BlockKind::Question)),
+            ("auth", Some(BlockKind::Auth)),
+            ("unknown", None),
+        ] {
+            let body = format!("state=blocked:app=agy:kind={raw}");
+            let all = records(&[&body]);
+            assert_eq!(all.shown().unwrap().kind, expected, "kind={raw}");
+        }
+
+        // Sub-task records are counted alongside the winning record.
+        let title = encode("Deploy pipeline");
+        let msg = encode("Allow git push?");
+        let all = records(&[
+            &format!("state=working:app=agy:title={title}:progress=68"),
+            "id=sub1:state=working",
+            &format!("id=sub2:state=blocked:kind=permission:msg={msg}"),
+        ]);
+        let shown = all.shown().expect("status");
+        assert_eq!(shown.state, State::Blocked);
+        assert_eq!(shown.kind, Some(BlockKind::Permission));
+        assert_eq!(shown.message.as_deref(), Some("Allow git push?"));
+        assert_eq!(shown.subtasks, 2);
+
+        // Control characters in base64 title/msg drop the whole report.
+        let ctrl_msg = encode("hello\x1b[31mworld");
+        let ctrl_title = encode("bad\ntitle");
+        assert!(parsed(&format!("state=blocked:msg={ctrl_msg}")).is_none());
+        assert!(parsed(&format!("state=working:title={ctrl_title}")).is_none());
     }
 }

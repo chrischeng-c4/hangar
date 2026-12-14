@@ -48,7 +48,7 @@ pub use snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
     Position, Size, Snapshot,
 };
-pub use status::{ProgramStatus, State};
+pub use status::{BlockKind, ProgramStatus, State};
 
 /// Input waiting for the program to read it. [`Terminal::write`] takes no
 /// more than this.

@@ -23,7 +23,7 @@ use crate::look::{
 };
 use crate::sessions::Tab;
 use crate::strip::{self, FADE, GAP};
-use crate::terminal::ExitStatus;
+use crate::terminal::{BlockKind, ExitStatus};
 use crate::{
     close_tab, close_tab_list, close_telemetry, open_tab, select, start_again, telemetry_view,
     Hangar, Session, Shared, Status, Ui, Workspace,
@@ -504,6 +504,9 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 });
                 parts.extend(notice("shell-exit", kind, &message, [again, close]));
             }
+            if let Some(strip) = osc7501_status_strip(session) {
+                parts.extend(strip);
+            }
             parts.extend(pane(Live::view(&live)));
             parts
         }
@@ -545,6 +548,115 @@ fn notice(
     .chain([pad(0.)]);
     let line = View::new(Node::new(Role::Group, message).id(id).styled(style)).children(parts);
     [inset(Style::row(), line), gap(8.)]
+}
+
+/// 44 px OSC 7501 detail strip (Stitch screen `d206cd9cbb684503bf7b1e3307fb4e10`):
+/// shows block kind pill (`Permission` / `Question` / `Auth`), `title`, `msg`,
+/// determinate `#38bdf8` progress bar + `%`, and active sub-task count.
+fn osc7501_status_strip(session: &Session) -> Option<[V; 2]> {
+    let has_details = session.block_kind.is_some()
+        || session.task_title.is_some()
+        || session.task_message.is_some()
+        || session.progress.is_some()
+        || session.subtasks > 0;
+    if !has_details {
+        return None;
+    }
+
+    let mut parts: Vec<V> = vec![pad(8.)];
+    if let Some(kind) = session.block_kind {
+        let (fg, bg) = match kind {
+            BlockKind::Permission => (Color(255, 185, 95, 255), Color(72, 48, 16, 255)),
+            BlockKind::Question => (Color(56, 189, 248, 255), Color(18, 52, 72, 255)),
+            BlockKind::Auth => (Color(221, 184, 255, 255), Color(58, 34, 82, 255)),
+        };
+        let pill = View::new(
+            Node::new(Role::Group, kind.label())
+                .id("osc7501-kind")
+                .styled(
+                    Style::row()
+                        .height(Length::Px(22.))
+                        .radius(999.)
+                        .align(Align::Center)
+                        .background(bg),
+                ),
+        )
+        .children([pad(8.), medium(kind.label(), 11., fg), pad(8.)]);
+        parts.push(pill);
+    }
+    if let Some(title) = &session.task_title {
+        parts.push(medium(title, 13., ON_SURFACE));
+    }
+    if let Some(msg) = &session.task_message {
+        if session.task_title.as_deref() != Some(msg.as_str()) {
+            parts.push(text(msg, 12., ON_SURFACE_VARIANT));
+        }
+    }
+    parts.push(spacer());
+    if let Some(pct) = session.progress {
+        let clamped = pct.min(100);
+        let fill_width = (f32::from(clamped) / 100.0) * 80.0;
+        let fill = View::new(
+            Node::new(Role::Group, "").styled(
+                Style::row()
+                    .width(Length::Px(fill_width))
+                    .height(Length::Px(6.))
+                    .radius(3.)
+                    .background(Color(56, 189, 248, 255)),
+            ),
+        );
+        let track = View::new(
+            Node::new(Role::Group, format!("{clamped}%"))
+                .id("osc7501-progress")
+                .styled(
+                    Style::row()
+                        .width(Length::Px(80.))
+                        .height(Length::Px(6.))
+                        .radius(3.)
+                        .clip(true)
+                        .background(SURFACE_LOWEST),
+                ),
+        )
+        .children([fill]);
+        parts.push(track);
+        parts.push(mono(&format!("{clamped}%"), 11., ON_SURFACE_VARIANT));
+    }
+    if session.subtasks > 0 {
+        let label = if session.subtasks == 1 {
+            "1 sub-task".to_owned()
+        } else {
+            format!("{} sub-tasks", session.subtasks)
+        };
+        let chip = View::new(
+            Node::new(Role::Group, &label)
+                .id("osc7501-subtasks")
+                .styled(
+                    Style::row()
+                        .height(Length::Px(22.))
+                        .radius(999.)
+                        .align(Align::Center)
+                        .background(SECONDARY_CONTAINER),
+                ),
+        )
+        .children([pad(8.), text(&label, 11., ON_SECONDARY_CONTAINER), pad(8.)]);
+        parts.push(chip);
+    }
+    parts.push(pad(8.));
+
+    let style = Style::row()
+        .grow(1.)
+        .height(Length::Px(44.))
+        .radius(12.)
+        .gap(8.)
+        .align(Align::Center)
+        .background(SURFACE_HIGH);
+    let strip = View::new(
+        Node::new(Role::Group, "Session status details")
+            .id("osc7501-status-strip")
+            .styled(style),
+    )
+    .children(parts);
+    Some([inset(Style::row(), strip), gap(8.)])
 }
 
 /// The look of the terminal pane where there is no terminal.

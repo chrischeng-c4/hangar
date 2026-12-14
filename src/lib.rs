@@ -17,6 +17,7 @@ mod input;
 mod live;
 mod look;
 mod new_workspace;
+pub mod notify;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
@@ -45,7 +46,7 @@ use rush_bridge::TelemetrySnapshot;
 use sessions::{Sessions, Tab};
 use store::{Loaded, Saved, SavedTab, SavedWorkspace, Saver};
 use sys_metrics::SystemMetrics;
-use terminal::{default_shell, ExitStatus, ProgramStatus, SpawnOptions, State};
+use terminal::{default_shell, BlockKind, ExitStatus, ProgramStatus, SpawnOptions, State};
 
 /// What a session is doing now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,10 +153,18 @@ pub struct Session {
     pub branch: Option<String>,
     pub program: Program,
     pub status: Status,
+    /// Current OSC 7501 block kind (`permission`, `question`, `auth`), when reported.
+    pub block_kind: Option<BlockKind>,
+    /// Current OSC 7501 task title, when reported.
+    pub task_title: Option<String>,
+    /// Current OSC 7501 detail message, when reported.
+    pub task_message: Option<String>,
     /// Current OSC 7501 task summary (`title` / `msg`), when reported.
     pub task_summary: Option<String>,
     /// Current OSC 7501 progress percentage (`0..=100`), when reported.
     pub progress: Option<u8>,
+    /// Number of active OSC 7501 sub-task records.
+    pub subtasks: usize,
     /// How the program of the session ended.
     pub exit: Option<ExitStatus>,
     /// The user closed the notice about the fallback shell.
@@ -177,8 +186,12 @@ impl Session {
             branch: branch.map(str::to_owned),
             program,
             status,
+            block_kind: None,
+            task_title: None,
+            task_message: None,
             task_summary: None,
             progress: None,
+            subtasks: 0,
             exit: None,
             fallback_dismissed: false,
             exit_dismissed: false,
@@ -475,6 +488,16 @@ impl Hangar {
     ) -> bool {
         let now = shown_state(exit, report);
         let (summary, progress) = shown_summary(report);
+        let kind = report.and_then(|r| r.kind);
+        let title = report
+            .and_then(|r| r.title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = report
+            .and_then(|r| r.message.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let subtasks = report.map_or(0, |r| r.subtasks);
         self.workspaces
             .iter()
             .flat_map(|workspace| &workspace.sessions)
@@ -483,9 +506,22 @@ impl Hangar {
                     && (
                         session.exit,
                         (session.program, session.status),
+                        session.block_kind,
+                        session.task_title.as_deref(),
+                        session.task_message.as_deref(),
                         session.task_summary.as_deref(),
                         session.progress,
-                    ) != (exit, now, summary.as_deref(), progress)
+                        session.subtasks,
+                    ) != (
+                        exit,
+                        now,
+                        kind,
+                        title,
+                        message,
+                        summary.as_deref(),
+                        progress,
+                        subtasks,
+                    )
             })
     }
 
@@ -499,7 +535,19 @@ impl Hangar {
         if let Some(session) = self.live_session(id) {
             session.exit = exit;
             (session.program, session.status) = shown_state(exit, report);
+            session.block_kind = report.and_then(|r| r.kind);
+            session.task_title = report
+                .and_then(|r| r.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            session.task_message = report
+                .and_then(|r| r.message.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             (session.task_summary, session.progress) = shown_summary(report);
+            session.subtasks = report.map_or(0, |r| r.subtasks);
         }
     }
 
@@ -621,7 +669,26 @@ pub fn live_app_at(
     clipboard: Clipboard,
     file: PathBuf,
 ) -> WeaveApp {
-    window(wake, launch, clipboard, |_, _| {}, Some(file))
+    window(
+        wake,
+        launch,
+        clipboard,
+        |_, _| {},
+        Some(file),
+        Arc::new(notify::NoopNotifier),
+    )
+}
+
+/// [`live_app`] with an explicit background notification sink and optional
+/// workspace persistence file.
+pub fn live_app_with_notifier(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+) -> WeaveApp {
+    window(wake, launch, clipboard, |_, _| {}, file, notifier)
 }
 
 /// [`live_app`] that calls `before_read` with the typed text, on the thread
@@ -633,7 +700,14 @@ pub fn live_app_reading(
     clipboard: Clipboard,
     before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
 ) -> WeaveApp {
-    window(wake, launch, clipboard, before_read, None)
+    window(
+        wake,
+        launch,
+        clipboard,
+        before_read,
+        None,
+        Arc::new(notify::NoopNotifier),
+    )
 }
 
 /// The window with running shells. It keeps its workspaces in `file`, if one
@@ -644,6 +718,7 @@ fn window(
     clipboard: Clipboard,
     before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
     file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
 ) -> WeaveApp {
     WeaveApp::new(wake, |cx| {
         // A terminal calls this from its I/O thread. It only queues the ID of
@@ -692,9 +767,14 @@ fn window(
         cx.wake_on_redraw();
 
         let woken_sessions = Rc::clone(&sessions);
+        let notify_tracker = Rc::new(std::cell::RefCell::new(
+            notify::NotificationTracker::default(),
+        ));
+        let notify_sink = Arc::clone(&notifier);
         cx.receive(inbox, move |id| {
             // A closed session may still have a wake on the way.
             let Some(live) = woken_sessions.live(id) else {
+                notify_tracker.borrow_mut().forget(id);
                 return;
             };
             // Only rebuild `CellGrid` for the currently displayed tab. Hidden
@@ -711,7 +791,22 @@ fn window(
             }
             let (exit, report) = (live.exit(), live.status());
             if state.with(|hangar| hangar.is_outdated(id, exit, report.as_ref())) {
-                set_state.update(|hangar| hangar.session_changed(id, exit, report.as_ref()));
+                let mut pending = None;
+                set_state.update(|hangar| {
+                    hangar.session_changed(id, exit, report.as_ref());
+                    let is_active = hangar.shown_live() == Some(id);
+                    if let Some(session) = hangar.live_session(id) {
+                        pending = notify_tracker.borrow_mut().check(
+                            id,
+                            is_active,
+                            session,
+                            std::time::Instant::now(),
+                        );
+                    }
+                });
+                if let Some(notification) = pending {
+                    notify_sink.send(&notification);
+                }
             }
         });
         let asked = Rc::clone(&sessions);
@@ -1693,9 +1788,11 @@ mod tests {
         let report = |app: Option<&str>, state: State| ProgramStatus {
             state,
             app: app.map(str::to_owned),
+            kind: None,
             title: None,
             message: None,
             progress: None,
+            subtasks: 0,
         };
 
         for (app, expected) in [

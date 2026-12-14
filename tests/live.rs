@@ -942,3 +942,100 @@ fn command_j_finds_waiting_codex_and_agy_tabs() {
     assert_eq!(window.runtime().focused(), Some("terminal-input-1"));
     assert!(window.texts().lines().any(|line| line == "agy"));
 }
+
+#[test]
+fn osc7501_status_strip_shows_kind_title_msg_progress_and_subtasks() {
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+    let title = b64("Auth migration");
+    let msg = b64("Allow running cargo test?");
+    let root = report(&format!("state=working:app=agy:title={title}:progress=68"));
+    let sub1 = report("id=lint:state=working");
+    let sub2 = report(&format!(
+        "id=approve:state=blocked:kind=permission:title={title}:msg={msg}:progress=68"
+    ));
+    let clear = report("state=clear");
+
+    let mut window = Window::sh(&format!(
+        "stty -echo; {root}; {sub1}; {sub2}; read a; {clear}; read b"
+    ));
+    window.wait("status strip", |w| w.has("osc7501-status-strip"));
+    let texts = window.texts();
+    assert!(
+        texts.contains("Permission"),
+        "missing Permission pill:\n{texts}"
+    );
+    assert!(texts.contains("Auth migration"), "missing title:\n{texts}");
+    assert!(
+        texts.contains("Allow running cargo test?"),
+        "missing msg:\n{texts}"
+    );
+    assert!(texts.contains("68%"), "missing progress:\n{texts}");
+    assert!(texts.contains("2 sub-tasks"), "missing subtasks:\n{texts}");
+
+    window.enter();
+    window.wait("strip cleared", |w| !w.has("osc7501-status-strip"));
+}
+
+#[test]
+fn background_tab_transition_delivers_notification_via_notifier() {
+    use hangar::notify::{Notification, Notifier};
+    use std::sync::{Arc, Mutex};
+
+    struct Spy(Mutex<Vec<Notification>>);
+    impl Notifier for Spy {
+        fn send(&self, notification: &Notification) {
+            self.0.lock().unwrap().push(notification.clone());
+        }
+    }
+
+    let spy = Arc::new(Spy(Mutex::new(Vec::new())));
+    let sink: Arc<dyn Notifier> = Arc::clone(&spy) as Arc<dyn Notifier>;
+    let scratch = Scratch::new("notify");
+    let gate = scratch.0.join("go");
+    let blocked = report("state=blocked:app=agy:kind=permission");
+    let mut first = sh(&format!(
+        "while [ ! -e \"$GATE\" ]; do sleep 0.02; done; {blocked}; read x"
+    ));
+    first.env.push(("GATE".into(), gate.clone().into()));
+    let second = sh("read line");
+    let next = Cell::new(0);
+    let clipboard = surface_platform::Clipboard::memory();
+    let held = clipboard.clone();
+    let mut harness = weave_desktop::testing::Harness::open(1000., 600., move |wake| {
+        let sink = Arc::clone(&sink);
+        hangar::live_app_with_notifier(
+            move || wake.wake(),
+            move || {
+                next.set(next.get() + 1);
+                Ok(Launch {
+                    options: if next.get() == 1 { &first } else { &second }.clone(),
+                    fallback: false,
+                })
+            },
+            held,
+            None,
+            sink,
+        )
+    });
+    // Open second tab so tab 0 is hidden.
+    harness.runtime_mut().activate("new-session").unwrap();
+    harness.draw();
+    harness.draw();
+    assert!(spy.0.lock().unwrap().is_empty());
+
+    // Trigger blocked report on hidden tab 0.
+    std::fs::write(&gate, "").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while spy.0.lock().unwrap().is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(harness.take_wake(left), "notification never delivered");
+    }
+    let notes = spy.0.lock().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].title.contains("(agy) · Permission"),
+        "{:?}",
+        notes[0]
+    );
+}

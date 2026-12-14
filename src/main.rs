@@ -27,10 +27,14 @@ fn main() -> Result<(), HostError> {
         let (launch, clipboard) = (hangar::shell_launch, Clipboard::system());
         let app = if sample {
             hangar::app(wake, hangar::Hangar::default())
-        } else if let Some(file) = file {
-            hangar::live_app_at(wake, launch, clipboard, file)
         } else {
-            hangar::live_app(wake, launch, clipboard)
+            hangar::live_app_with_notifier(
+                wake,
+                launch,
+                clipboard,
+                file,
+                std::sync::Arc::new(hangar::notify::MacOsNotifier),
+            )
         };
         let runtime = Runtime::new(app).map_err(|error| HostError::new(error.to_string()))?;
         Ok(Rc::new(RefCell::new(runtime)))
