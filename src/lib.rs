@@ -2504,4 +2504,155 @@ mod tests {
         hangar.select_next_waiting();
         assert_eq!(hangar.workspaces[0].selected, 1, "⌘J wraps back to Failed");
     }
+
+    #[test]
+    fn review_and_diff_panes_render_findings_archive_paste_and_escape_closes_telemetry() {
+        let mut s = Session::new(
+            "~/dev/repo",
+            Some("feature/cov"),
+            Program::Claude,
+            Status::Waiting,
+        );
+        s.live = Some(0);
+        s.view = SessionView::Review;
+        s.review = review::ReviewState {
+            agent: review::ReviewAgent::Claude,
+            findings: vec![
+                review::Finding {
+                    id: 1,
+                    severity: review::Severity::High,
+                    file: "src/a.rs".into(),
+                    line: Some(12),
+                    title: "Race condition".into(),
+                    rationale: "Unlocked state".into(),
+                    prompt: "Lock it".into(),
+                    archived: false,
+                },
+                review::Finding {
+                    id: 2,
+                    severity: review::Severity::Medium,
+                    file: "src/b.rs".into(),
+                    line: None,
+                    title: "Minor style".into(),
+                    rationale: String::new(),
+                    prompt: "Clean up".into(),
+                    archived: false,
+                },
+                review::Finding {
+                    id: 3,
+                    severity: review::Severity::Low,
+                    file: "src/c.rs".into(),
+                    line: Some(4),
+                    title: "Typo".into(),
+                    rationale: "Spelling".into(),
+                    prompt: "Fix".into(),
+                    archived: false,
+                },
+            ],
+            next_id: 4,
+            running: false,
+            error: Some("runner failed".into()),
+        };
+
+        let mut app_state = Hangar::new(vec![Workspace::new("dev", vec![s])]);
+        app_state.telemetry_open = true;
+
+        let weave_app = WeaveApp::new(
+            || {},
+            move |cx| {
+                let (woken, _) = cx.channel();
+                let (answered, _) = cx.channel();
+                let (telemetry_tx, _) = cx.channel();
+                let (sys_tx, _) = cx.channel();
+                let sessions = Rc::new(Sessions::new(
+                    || {
+                        let mut opts = SpawnOptions::new("/bin/sh", "/")
+                            .args(["-c", "echo ok; read x"])
+                            .env("PATH", "/usr/bin:/bin");
+                        opts.inherit_env = false;
+                        Ok(Launch {
+                            options: opts,
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken,
+                    answered,
+                    telemetry_tx,
+                    sys_tx,
+                    Arc::new(|_, _| {}),
+                ));
+                let opened = sessions.open(None, "dev");
+                let mut h = app_state;
+                h.workspaces[0].sessions[0].live = opened.live;
+                h.workspaces[0].sessions[0].path = Some(PathBuf::from("/"));
+                h.workspaces[0].sessions[0].auto_nudge_notice = Some(auto_nudge::AutoNudgeNotice {
+                    reason: "explicit_choice_prompt".into(),
+                    debounce_ms: 1500,
+                });
+                let (st, set_st) = signal(h);
+                view_of(cx, (st, set_st), Some(sessions), opened.live)
+            },
+        );
+
+        let mut rt = Runtime::new(weave_app).unwrap();
+        // Escape closes open telemetry panel.
+        let esc = KeyPress::new(Key::Escape, Modifiers::default());
+        assert!(rt.shortcut(&esc).unwrap());
+        assert!(rt.dom().by_id("telemetry-panel").is_none());
+
+        // Review pane renders findings (High, Medium, Low), error banner, archive & paste buttons.
+        assert!(rt.dom().by_id("worktree-review-pane").is_some());
+        assert!(rt.dom().by_id("finding-1").is_some());
+        assert!(rt.dom().by_id("finding-2").is_some());
+        assert!(rt.dom().by_id("finding-3").is_some());
+        rt.activate("finding-archive-1").unwrap();
+        assert!(rt.dom().by_id("finding-1").is_none());
+        rt.activate("finding-paste-2").unwrap();
+        // Paste switches back to Chat view.
+        assert!(rt.dom().by_id("worktree-review-pane").is_none());
+
+        // Switch to Diff on clean / non-git dir exercises empty diff pane state.
+        rt.activate("view-diff").unwrap();
+        assert!(rt.dom().by_id("worktree-diff-pane").is_some());
+        rt.activate("view-review").unwrap();
+        // Triggering review run on non-existent agent records an error cleanly.
+        rt.activate("review-agent-agy").unwrap();
+        rt.activate("review-run").unwrap();
+    }
+
+    #[test]
+    fn reattach_from_daemon_without_layout_groups_sessions_by_workspace() {
+        let sock = PathBuf::from(format!(
+            "/tmp/hg-reattach-nolayout-{}.sock",
+            std::process::id()
+        ));
+        let server = daemon::DaemonServer::start(&sock).unwrap();
+        let client = Arc::new(DaemonClient::connect(&sock).unwrap());
+        let mut opts = SpawnOptions::new("/bin/sh", "/")
+            .args(["-c", "echo hi; read x"])
+            .env("PATH", "/usr/bin:/bin");
+        opts.inherit_env = false;
+        let req = daemon::SpawnSessionRequest::from_options("ws-one".into(), opts, true);
+        let _s = client.spawn_session(req).unwrap();
+
+        let status = client.status().unwrap();
+        assert!(status.layout.is_none());
+
+        let weave_app = live_app_auto_daemon(
+            || {},
+            || Err("should not spawn".into()),
+            Clipboard::memory(),
+            None,
+            Arc::new(notify::NoopNotifier),
+            sock.clone(),
+        );
+        let rt = Runtime::new(weave_app).unwrap();
+        assert!(rt.dom().by_id("hangard-badge").is_some());
+        assert!(rt.dom().by_id("workspace-0").is_some());
+        drop(rt);
+
+        client.shutdown().unwrap();
+        server.join();
+    }
 }

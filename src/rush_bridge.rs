@@ -847,4 +847,285 @@ mod tests {
         assert!(leftovers.is_empty(), "leftover reply fifos: {leftovers:?}");
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn uds_rpc_server_and_rush_bridge_lifecycle_and_helpers() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = PathBuf::from(format!("/tmp/hg-rush-cov-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. TelemetrySnapshot helper methods + default_runtime_dir + parse_status_line error.
+        let mut snap = TelemetrySnapshot::default();
+        snap.sessions.push(SessionTelemetry {
+            id: "7".into(),
+            active_cmds: 3,
+            total_calls: 10,
+            debug_trace: true,
+        });
+        assert_eq!(snap.active_cmds_for("7"), 3);
+        assert_eq!(snap.active_cmds_for("999"), 0);
+        assert!(snap.debug_trace_for("7"));
+        assert!(!snap.debug_trace_for("999"));
+        assert!(default_runtime_dir()
+            .to_string_lossy()
+            .contains("/tmp/hangar-rush-"));
+        assert!(parse_status_line("not-json").is_err());
+        assert!(path_cstring(Path::new("/tmp/a\0b")).is_err());
+
+        // 2. setup_shims replaces stale symlink & regular file; inject_env avoids duplicate PATH.
+        let shims = dir.join("shims");
+        fs::create_dir_all(&shims).unwrap();
+        symlink(Path::new("/old/rush"), shims.join("sh")).unwrap();
+        fs::write(shims.join("bash"), "regular").unwrap();
+        let shims_dir = setup_shims(&dir, Path::new("/bin/sh")).unwrap();
+        assert_eq!(
+            fs::read_link(shims_dir.join("sh")).unwrap(),
+            Path::new("/bin/sh")
+        );
+        assert_eq!(
+            fs::read_link(shims_dir.join("bash")).unwrap(),
+            Path::new("/bin/sh")
+        );
+        // Second call hits the already-matching symlink fast path.
+        setup_shims(&dir, Path::new("/bin/sh")).unwrap();
+
+        let mut opts = SpawnOptions::new("/bin/sh", "/");
+        let prefixed = OsString::from(format!("{}:/usr/bin", shims_dir.display()));
+        inject_env(
+            &mut opts,
+            2,
+            &dir,
+            &shims_dir,
+            Path::new("/bin/sh"),
+            Some(&prefixed),
+            None,
+        );
+        let path_val = opts
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .unwrap()
+            .1
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(path_val, prefixed.to_string_lossy());
+        let login_val = opts
+            .env
+            .iter()
+            .find(|(k, _)| k == "RUSH_LOGIN_SHELL")
+            .unwrap()
+            .1
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(login_val, "/bin/zsh");
+
+        // 3. rpc_on_stream empty EOF error.
+        let (c_eof, s_eof) = UnixStream::pair().unwrap();
+        drop(s_eof);
+        assert!(rpc_on_stream(c_eof, "{\"op\":\"status\"}").is_err());
+
+        // 4. Live mock UDS `rpc.sock` server driving `RushBridge::start`, `poll_loop`,
+        //    `set_panel_open`, `set_gate`, `set_debug`, `reset_stats`, `inject_session_env`,
+        //    and clean `Drop`.
+        let sock_path = dir.join("rpc.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let seen_ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_ops_bg = Arc::clone(&seen_ops);
+        let gate_val = Arc::new(AtomicU64::new(4));
+        let gate_val_bg = Arc::clone(&gate_val);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                                let op = v["op"].as_str().unwrap_or("").to_owned();
+                                seen_ops_bg.lock().unwrap().push(op.clone());
+                                if op == "set_gate" {
+                                    if let Some(lim) = v["limit"].as_u64() {
+                                        gate_val_bg.store(lim, Ordering::Relaxed);
+                                    }
+                                }
+                                let g = gate_val_bg.load(Ordering::Relaxed);
+                                let resp = if op == "status" {
+                                    format!(
+                                        r#"{{"ok":true,"daemon_pid":55,"uptime_secs":3,"total_calls":10,"m1_no_shell_pct":95.0,"gate_limit":{g},"gate_active":1,"gate_queued":0,"sessions":[{{"id":"0","active_cmds":1,"total_calls":10,"debug_trace":false}}]}}"#
+                                    )
+                                } else {
+                                    r#"{"ok":true}"#.to_owned()
+                                };
+                                let _ = writeln!(stream, "{resp}");
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let updates: Arc<Mutex<Vec<TelemetrySnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let updates_bg = Arc::clone(&updates);
+        let bridge = RushBridge::start(PathBuf::from("/bin/sh"), dir.clone(), move |snap| {
+            updates_bg.lock().unwrap().push(snap);
+        })
+        .unwrap();
+
+        let mut env_opts = SpawnOptions::new("/bin/sh", "/");
+        bridge.inject_session_env(0, &mut env_opts);
+        assert!(env_opts.env.iter().any(|(k, _)| k == "RUSH_DAEMON_DIR"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while updates.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "initial telemetry update never arrived"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        bridge.set_panel_open(true);
+        bridge.set_gate(8);
+        bridge.set_debug("0", true);
+        bridge.reset_stats();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !updates.lock().unwrap().iter().any(|u| u.gate_limit == 8) {
+            assert!(
+                Instant::now() < deadline,
+                "updated gate_limit=8 never arrived"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        drop(bridge);
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let ops = seen_ops.lock().unwrap().clone();
+        assert!(ops.contains(&"status".to_owned()));
+        assert!(ops.contains(&"set_gate".to_owned()));
+        assert!(ops.contains(&"set_debug".to_owned()));
+        assert!(ops.contains(&"reset_stats".to_owned()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_stream_and_fifo_edge_cases_and_ensure_daemon_spawn() {
+        // `rpc_on_stream` returns UnexpectedEof when peer reads the request then closes cleanly.
+        let (srv, cli) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            let mut r = BufReader::new(srv);
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+        });
+        let err = rpc_on_stream(cli, "{\"op\":\"status\"}").unwrap_err();
+        peer.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // `inject_env` with already-prefixed shims_dir does not duplicate it,
+        // and `None` inherited PATH uses shims_dir directly.
+        let shims = PathBuf::from("/tmp/fake-shims");
+        let mut opts1 = SpawnOptions::new("/bin/sh", "/");
+        inject_env(
+            &mut opts1,
+            1,
+            Path::new("/tmp/fake-rt"),
+            &shims,
+            Path::new("/usr/bin/rush"),
+            Some(OsStr::new("/tmp/fake-shims:/usr/bin")),
+            None,
+        );
+        let p1 = opts1
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .unwrap()
+            .1
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(p1, "/tmp/fake-shims:/usr/bin");
+
+        let mut opts2 = SpawnOptions::new("/bin/sh", "/");
+        inject_env(
+            &mut opts2,
+            2,
+            Path::new("/tmp/fake-rt"),
+            &shims,
+            Path::new("/usr/bin/rush"),
+            None,
+            Some(OsStr::new("/bin/sh")),
+        );
+        let p2 = opts2
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .unwrap()
+            .1
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(p2, "/tmp/fake-shims");
+
+        // `ensure_daemon` spawns the configured binary when neither rpc.sock nor rpc.fifo exists.
+        let dir = PathBuf::from(format!("/tmp/hg-rush-ed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        ensure_daemon(&dir, Path::new("/usr/bin/true"));
+
+        // Mock UDS server covers `set_gate` and `set_debug` directly.
+        let sock = dir.join("rpc.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let mock = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let _ = r.read_line(&mut line);
+                let _ = s.write_all(b"{\"ok\":true}\n");
+            }
+        });
+        set_gate(&dir, 4).unwrap();
+        set_debug(&dir, "7", true).unwrap();
+        mock.join().unwrap();
+        let _ = fs::remove_file(&sock);
+
+        // FIFO reply edge cases: blank newline -> UnexpectedEof, no reply -> TimedOut.
+        let fifo_path = dir.join("rpc.fifo");
+        mkfifo_0600(&fifo_path).unwrap();
+        let req_f = open_fifo_rdwr(&fifo_path).unwrap();
+        let dir_bg = dir.clone();
+        let reader_thread = thread::spawn(move || {
+            let mut r = BufReader::new(req_f.try_clone().unwrap());
+            // 1. Reply with whitespace-only line -> `UnexpectedEof`.
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let reply_name = val["reply"].as_str().unwrap();
+            let mut wf = open_fifo_wronly_nonblock(&dir_bg.join(reply_name)).unwrap();
+            wf.write_all(b"   \n").unwrap();
+            drop(wf);
+
+            // 2. Consume second request without replying -> `TimedOut`.
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            drop(req_f);
+        });
+        let empty_err = rpc_roundtrip(&dir, &serde_json::json!({ "op": "status" })).unwrap_err();
+        assert_eq!(empty_err.kind(), io::ErrorKind::UnexpectedEof);
+        let timeout_err = rpc_roundtrip(&dir, &serde_json::json!({ "op": "status" })).unwrap_err();
+        assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
+        reader_thread.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

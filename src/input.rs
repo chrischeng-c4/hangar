@@ -442,4 +442,64 @@ mod tests {
             b"\x1b[200~rm[201~ -rf\r\x1b[201~"
         );
     }
+
+    #[test]
+    fn remaining_control_and_alt_key_sequences() {
+        let off = KeyboardFlags::NONE;
+        assert_eq!(
+            encode(
+                &press(Key::Backspace, false, true, false, false),
+                false,
+                off
+            ),
+            Some(b"\x08".to_vec())
+        );
+        assert_eq!(
+            encode(&press(Key::Tab, false, false, true, false), false, off),
+            Some(b"\x1b\t".to_vec())
+        );
+        assert_eq!(
+            encode(&press(Key::Escape, false, false, true, false), false, off),
+            Some(b"\x1b\x1b".to_vec())
+        );
+        assert_eq!(
+            encode(&press(Key::Space, false, true, false, false), false, off),
+            Some(b"\0".to_vec())
+        );
+        // Punctuation control codes: @, \, ], ^, _, /
+        for (ch, byte) in [
+            ("@", 0x00u8),
+            ("\\", 0x1c),
+            ("]", 0x1d),
+            ("^", 0x1e),
+            ("_", 0x1f),
+            ("/", 0x1f),
+        ] {
+            assert_eq!(
+                encode(
+                    &press(Key::Character(ch.into()), false, true, false, false),
+                    false,
+                    off
+                ),
+                Some(vec![byte])
+            );
+        }
+        // Multi-character strings return None for both single_ascii_graphic and control_code.
+        assert_eq!(
+            encode(
+                &press(Key::Character("ab".into()), false, true, false, false),
+                false,
+                off
+            ),
+            None
+        );
+        assert_eq!(
+            encode(
+                &press(Key::Character("ab".into()), false, false, true, false),
+                false,
+                off
+            ),
+            None
+        );
+    }
 }

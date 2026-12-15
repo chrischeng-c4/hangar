@@ -553,3 +553,168 @@ impl SessionTransport for DaemonSessionTransport {
             .unwrap_or(0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn client_handles_unexpected_responses_reconnect_and_transport_fallbacks() {
+        let sock = PathBuf::from(format!("/tmp/hg-dc-mock-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_bg = Arc::clone(&conn_count);
+
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let cnum = conn_count_bg.fetch_add(1, Ordering::Relaxed);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let req: DaemonRequest = match serde_json::from_str(line.trim()) {
+                                Ok(r) => r,
+                                Err(_) => break,
+                            };
+                            let m = mode_bg.load(Ordering::Relaxed);
+                            if (m == 1 && cnum == 1) || m == 4 {
+                                // Simulate broken pipe / dropped daemon connection.
+                                break;
+                            }
+                            let resp = match req {
+                                DaemonRequest::Hello { .. } if m == 0 => {
+                                    DaemonResponse::Hello(HelloInfo {
+                                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                                        daemon_pid: 42,
+                                        uptime_secs: 1,
+                                        session_count: 0,
+                                    })
+                                }
+                                // Mode 2: return wrong variant (`Ok` for typed ops, `Hello` for ok ops).
+                                _ if m == 2 => match req {
+                                    DaemonRequest::Scroll { .. } => DaemonResponse::Error {
+                                        message: "err".into(),
+                                    },
+                                    DaemonRequest::ScrollToBottom { .. } => {
+                                        DaemonResponse::ShutdownAck
+                                    }
+                                    DaemonRequest::Shutdown => {
+                                        DaemonResponse::Resize { changed: false }
+                                    }
+                                    _ => DaemonResponse::Ok,
+                                },
+                                // Mode 3: return Error variant for typed ops.
+                                _ if m == 3 => DaemonResponse::Error {
+                                    message: "forced-error".into(),
+                                },
+                                _ => DaemonResponse::Ok,
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            if stream.write_all(&out).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Connect & connect_or_spawn fast path against already-running mock socket.
+        let client = Arc::new(DaemonClient::connect_or_spawn(&sock).unwrap());
+
+        // Mode 2: unexpected response variants across typed methods.
+        mode.store(2, Ordering::Relaxed);
+        assert!(client.hello(1).is_err());
+        assert!(client.status().is_err());
+        let dummy_opts = crate::terminal::SpawnOptions::new("/bin/sh", "/");
+        assert!(client
+            .spawn_session(SpawnSessionRequest::from_options(
+                "w".into(),
+                dummy_opts.clone(),
+                false
+            ))
+            .is_err());
+        assert!(client.resize(0, 80, 24, 8, 16).is_err());
+        assert!(client.snapshot(0).is_err());
+        assert!(client.tail_lines(0, 5).is_err());
+        assert!(client
+            .text_between(
+                0,
+                Position { line: 0, column: 0 },
+                Position { line: 0, column: 1 }
+            )
+            .is_err());
+        assert!(client.program_status(0).is_err());
+        assert!(client.telemetry_snapshot().is_err());
+        assert!(client.scroll(0, 1).is_err());
+        assert!(client.scroll_to_bottom(0).is_err());
+        assert!(client.shutdown().is_err());
+
+        // Mode 3: DaemonResponse::Error across typed methods + DaemonSessionTransport fallbacks.
+        mode.store(3, Ordering::Relaxed);
+        assert!(client.status().is_err());
+        assert!(client
+            .spawn_session(SpawnSessionRequest::from_options(
+                "w".into(),
+                dummy_opts,
+                false
+            ))
+            .is_err());
+        assert!(client.telemetry_snapshot().is_err());
+        assert!(client.shutdown().is_err());
+
+        let transport = DaemonSessionTransport::new(Arc::clone(&client), 99);
+        assert_eq!(transport.snapshot().size.columns, 80);
+        assert!(transport.tail_lines(10).is_empty());
+        assert!(transport
+            .text_between(
+                Position { line: 0, column: 0 },
+                Position { line: 0, column: 1 }
+            )
+            .is_empty());
+        assert_eq!(transport.program_status(), (None, None));
+        assert_eq!(transport.pid(), None);
+        assert_eq!(transport.user_input_seq(), 0);
+        drop(transport);
+        drop(client);
+
+        // Mode 1: reconnect after EOF on a non-shutdown RPC.
+        let reconnect_client = {
+            mode.store(0, Ordering::Relaxed);
+            let c = DaemonClient::connect_or_spawn(&sock).unwrap();
+            mode.store(1, Ordering::Relaxed);
+            c
+        };
+        assert!(reconnect_client.scroll(0, 1).is_ok());
+
+        // Drop the peer connection and unlink the socket so `shutdown()` (no retry)
+        // and `status()` (reconnect fails) hit their clean error paths immediately.
+        mode.store(4, Ordering::Relaxed);
+        let _ = std::fs::remove_file(&sock);
+        assert!(reconnect_client.shutdown().is_err());
+        assert!(reconnect_client.status().is_err());
+        drop(reconnect_client);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+    }
+}

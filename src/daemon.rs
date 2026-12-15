@@ -1388,3 +1388,156 @@ fn write_json_line<T: Serialize>(writer: &mut UnixStream, value: &T) -> io::Resu
     writer.write_all(&payload)?;
     writer.flush()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::sync::atomic::AtomicU64;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/hg-dm-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn subscriber_loop_pushes_initial_and_live_telemetry_and_cleans_up_closed_peers() {
+        let state = Arc::new(DaemonState::default());
+
+        // Seed an initial telemetry snapshot so `run_subscriber_loop` sends it immediately.
+        let snap1 = TelemetrySnapshot {
+            m1_no_shell_pct: 91.5,
+            gate_limit: 4,
+            ..Default::default()
+        };
+        state.push_telemetry_to_subscribers(snap1.clone());
+        assert_eq!(state.telemetry_snapshot().as_ref(), Some(&snap1));
+
+        // Register a closed subscriber to verify `push_telemetry_to_subscribers` prunes it.
+        let closed_sub = state.register_subscriber();
+        closed_sub.close();
+
+        // Start a live subscriber over a UnixStream pair.
+        let (srv_stream, cli_stream) = UnixStream::pair().unwrap();
+        let state_bg = Arc::clone(&state);
+        let sub_thread = thread::spawn(move || {
+            run_subscriber_loop(srv_stream, state_bg);
+        });
+
+        let mut reader = BufReader::new(cli_stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let initial: DaemonPush = serde_json::from_str(line.trim()).unwrap();
+        assert!(
+            matches!(initial, DaemonPush::Telemetry { ref snapshot } if snapshot.gate_limit == 4)
+        );
+
+        // Push a second live telemetry snapshot and verify the subscriber receives it.
+        let snap2 = TelemetrySnapshot {
+            m1_no_shell_pct: 97.0,
+            gate_limit: 8,
+            ..Default::default()
+        };
+        state.push_telemetry_to_subscribers(snap2);
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let live: DaemonPush = serde_json::from_str(line.trim()).unwrap();
+        assert!(matches!(live, DaemonPush::Telemetry { ref snapshot } if snapshot.gate_limit == 8));
+
+        // Drop the client reader and trigger another push so write fails and cleans up cleanly.
+        drop(reader);
+        state.push_telemetry_to_subscribers(TelemetrySnapshot {
+            gate_limit: 12,
+            ..Default::default()
+        });
+        sub_thread.join().unwrap();
+
+        // Initial telemetry write failure on an already-closed peer exits cleanly without panic.
+        let (broken_srv, broken_cli) = UnixStream::pair().unwrap();
+        drop(broken_cli);
+        run_subscriber_loop(broken_srv, Arc::clone(&state));
+    }
+
+    #[test]
+    fn dispatch_and_connection_handle_edge_cases_and_rush_bridge_controls() {
+        let state = Arc::new(DaemonState::default());
+
+        // Direct `dispatch_request` for `Subscribe` returns `Ok`.
+        assert!(matches!(
+            dispatch_request(&state, DaemonRequest::Subscribe),
+            DaemonResponse::Ok
+        ));
+
+        // Attach an isolated RushBridge backed by a mock UDS server so
+        // `set_telemetry_open`, `set_gate`, `set_debug`, and `reset_stats` execute live.
+        let rush_dir = tmp_dir("rush");
+        let sock_path = rush_dir.join("rpc.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_mock = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_mock);
+        let mock_srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let mut buf = String::new();
+                        let mut r = BufReader::new(s.try_clone().unwrap());
+                        let _ = r.read_line(&mut buf);
+                        let _ = s.write_all(b"{\"m1_no_shell_pct\":95.0,\"gate_limit\":6}\n");
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let bridge = RushBridge::start(PathBuf::from("/bin/sh"), rush_dir.clone(), |_| {}).unwrap();
+        *state.rush.lock().unwrap() = Some(bridge);
+        state.set_telemetry_open(true);
+        state.set_gate(6);
+        state.set_debug("1", true);
+        state.reset_stats();
+        state.set_telemetry_open(false);
+        *state.rush.lock().unwrap() = None;
+        stop_mock.store(true, Ordering::Relaxed);
+        let _ = mock_srv.join();
+        let _ = fs::remove_dir_all(&rush_dir);
+
+        // `handle_connection` skips blank lines, handles malformed JSON, and serves valid RPCs.
+        let (srv_stream, mut cli_stream) = UnixStream::pair().unwrap();
+        let state_bg = Arc::clone(&state);
+        let sock_dummy = PathBuf::from("/tmp/hg-dm-unused.sock");
+        let conn_thread = thread::spawn(move || {
+            handle_connection(srv_stream, state_bg, sock_dummy);
+        });
+        cli_stream.write_all(b"\n   \n").unwrap();
+        let status_req = serde_json::to_string(&DaemonRequest::Status).unwrap();
+        writeln!(cli_stream, "{status_req}").unwrap();
+        cli_stream.flush().unwrap();
+        let mut reader = BufReader::new(cli_stream.try_clone().unwrap());
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).unwrap();
+        let resp: DaemonResponse = serde_json::from_str(resp_line.trim()).unwrap();
+        assert!(matches!(resp, DaemonResponse::Status(_)));
+        drop(reader);
+        drop(cli_stream);
+        conn_thread.join().unwrap();
+
+        // Shut down state and verify `SpawnSession` dispatch returns `DaemonResponse::Error`.
+        state.shutdown();
+        let req = SpawnSessionRequest::from_options(
+            "ws".into(),
+            SpawnOptions::new("/bin/sh", "/tmp").args(["-c", "echo hi"]),
+            false,
+        );
+        assert!(matches!(
+            dispatch_request(&state, DaemonRequest::SpawnSession { request: req }),
+            DaemonResponse::Error { .. }
+        ));
+    }
+}

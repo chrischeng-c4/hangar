@@ -199,4 +199,18 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(bin).unwrap();
     }
+
+    #[test]
+    fn shell_error_display_and_default_shell_resolution() {
+        let not_exec = ShellError::NotExecutable("/no/such/shell".into()).to_string();
+        assert!(not_exec.contains(SHELL_VARIABLE));
+        assert!(not_exec.contains("/no/such/shell"));
+
+        let not_found = ShellError::NotFound.to_string();
+        assert!(not_found.contains(DEFAULT_SHELL));
+        assert!(not_found.contains(SHELL_VARIABLE));
+
+        // `default_shell()` reads the current environment and returns either a valid shell or ShellError.
+        let _ = default_shell();
+    }
 }

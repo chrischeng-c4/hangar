@@ -967,4 +967,45 @@ mod tests {
         assert!(parsed(&format!("state=blocked:msg={ctrl_msg}")).is_none());
         assert!(parsed(&format!("state=working:title={ctrl_title}")).is_none());
     }
+
+    #[test]
+    fn kitty_keyboard_csi_u_sequences_and_error_cases() {
+        let scan_all = |mut bytes: &[u8]| {
+            let mut r = Reader::default();
+            let mut out = Vec::new();
+            while !bytes.is_empty() {
+                let (used, sig) = r.read(bytes);
+                if let Some(s) = sig {
+                    out.push(s);
+                }
+                bytes = &bytes[used..];
+            }
+            out
+        };
+
+        assert_eq!(scan_all(b"\x1b[?u"), vec![Signal::KeyboardQuery]);
+        assert_eq!(scan_all(b"\x1b[>u"), vec![Signal::KeyboardPush(0)]);
+        assert_eq!(scan_all(b"\x1b[>5u"), vec![Signal::KeyboardPush(5)]);
+        assert_eq!(scan_all(b"\x1b[<u"), vec![Signal::KeyboardPop(1)]);
+        assert_eq!(scan_all(b"\x1b[<3u"), vec![Signal::KeyboardPop(3)]);
+        assert_eq!(
+            scan_all(b"\x1b[=;2u"),
+            vec![Signal::KeyboardSet { flags: 0, mode: 2 }]
+        );
+        assert_eq!(
+            scan_all(b"\x1b[=3;1u"),
+            vec![Signal::KeyboardSet { flags: 3, mode: 1 }]
+        );
+
+        // Invalid Kitty CSI forms are ignored cleanly.
+        assert!(scan_all(b"\x1b[=1;9u").is_empty());
+        assert!(scan_all(b"\x1b[=1;2;3u").is_empty());
+        assert!(scan_all(b"\x1b[>abcu").is_empty());
+        assert!(scan_all(b"\x1b[<abcu").is_empty());
+        assert!(scan_all(b"\x1b[99u").is_empty());
+        // Over-length CSI parameter sequence and non-CSI control byte abort cleanly.
+        let long_csi = format!("\x1b[>{}u", "1".repeat(CSI_LIMIT + 8));
+        assert!(scan_all(long_csi.as_bytes()).is_empty());
+        assert!(scan_all(b"\x1b[1\x01u").is_empty());
+    }
 }
