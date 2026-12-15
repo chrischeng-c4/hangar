@@ -1,0 +1,1390 @@
+//! `hangard`: background PTY & session owner over a `0600` Unix domain socket
+//! (`/tmp/hangar-pty-<uid>.sock`, overridable via `HANGAR_PTY_SOCKET`).
+//!
+//! `hangard` owns all PTY master FDs, `Terminal` screen/scrollback state,
+//! OSC 7501 status tracking, `user_input_seq`, and `RushBridge` supervision so
+//! `Hangar.app` can detach, upgrade, or restart with zero `SIGHUP` and seamless
+//! re-attach.
+//!
+//! Shared [`DaemonState`] exposes an `Arc<DaemonState>` extension boundary
+//! (`list_sessions`, `get_transport`, `status_notifier` `Condvar`, and
+//! `add_event_listener`) so Control Plane (`#34`) and auto-nudge (`#36`) plug
+//! directly into `hangard`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+
+use crate::live::SessionId;
+use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
+use crate::terminal::{
+    DefaultColors, ExitStatus, Position, ProgramStatus, Snapshot, SpawnOptions, Terminal,
+};
+use crate::transport::{self, InProcessTransport, SessionTransport};
+use crate::{folder, git_head, look, wake};
+
+/// Wire protocol version negotiated by the `Hello` handshake.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+
+/// Minimum interval between status notifications per session.
+const STATUS_INTERVAL: Duration = Duration::from_millis(100);
+/// Write timeout for subscriber push sockets so a stalled GUI never blocks `hangard`.
+const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Read/write timeout for synchronous RPC connections.
+const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Resolves the PTY daemon UDS socket path using `override_env` when non-empty,
+/// falling back to `/tmp/hangar-pty-<euid>.sock`.
+pub fn resolve_pty_socket_path(override_env: Option<&OsStr>) -> PathBuf {
+    if let Some(path) = override_env.filter(|v| !v.is_empty()) {
+        return PathBuf::from(path);
+    }
+    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/hangar-pty-{uid}.sock"))
+}
+
+/// Returns the PTY daemon UDS socket path for this user (honoring
+/// `HANGAR_PTY_SOCKET` when set and non-empty).
+pub fn default_pty_socket_path() -> PathBuf {
+    resolve_pty_socket_path(std::env::var_os("HANGAR_PTY_SOCKET").as_deref())
+}
+
+/// Serializable representation of [`SpawnOptions`] sent over the daemon socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireSpawnOptions {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub inherit_env: bool,
+    pub columns: u16,
+    pub rows: u16,
+    pub scrollback: usize,
+    pub colors: Option<DefaultColors>,
+    pub hangup_grace_ms: u64,
+}
+
+impl From<&SpawnOptions> for WireSpawnOptions {
+    fn from(opts: &SpawnOptions) -> Self {
+        Self {
+            program: opts.program.clone(),
+            args: opts
+                .args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+            cwd: opts.cwd.clone(),
+            env: opts
+                .env
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
+            inherit_env: opts.inherit_env,
+            columns: opts.columns,
+            rows: opts.rows,
+            scrollback: opts.scrollback,
+            colors: opts.colors,
+            hangup_grace_ms: opts.hangup_grace.as_millis().min(u128::from(u64::MAX)) as u64,
+        }
+    }
+}
+
+impl WireSpawnOptions {
+    pub fn into_spawn_options(self) -> SpawnOptions {
+        SpawnOptions {
+            program: self.program,
+            args: self.args.into_iter().map(OsString::from).collect(),
+            cwd: self.cwd,
+            env: self
+                .env
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect(),
+            inherit_env: self.inherit_env,
+            columns: self.columns,
+            rows: self.rows,
+            scrollback: self.scrollback,
+            colors: self.colors,
+            hangup_grace: Duration::from_millis(self.hangup_grace_ms),
+        }
+    }
+}
+
+/// Parameters to spawn a new session inside `hangard`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnSessionRequest {
+    pub workspace: String,
+    pub options: WireSpawnOptions,
+    pub fallback: bool,
+}
+
+impl SpawnSessionRequest {
+    pub fn from_options(workspace: String, options: SpawnOptions, fallback: bool) -> Self {
+        Self {
+            workspace,
+            options: WireSpawnOptions::from(&options),
+            fallback,
+        }
+    }
+}
+
+/// Metadata snapshot for one live or exited daemon-owned session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub workspace: String,
+    pub folder: PathBuf,
+    pub branch: Option<String>,
+    pub fallback: Option<PathBuf>,
+    pub pid: Option<u32>,
+    pub exit: Option<ExitStatus>,
+    pub status: Option<ProgramStatus>,
+    pub user_input_seq: u64,
+}
+
+/// Persisted tab placement synced from GUI to daemon for seamless re-attach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonTabLayout {
+    pub folder: Option<PathBuf>,
+    pub live: Option<SessionId>,
+}
+
+/// Persisted workspace layout synced from GUI to daemon for seamless re-attach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonWorkspaceLayout {
+    pub name: String,
+    pub folder: Option<PathBuf>,
+    pub selected: usize,
+    pub tabs: Vec<DaemonTabLayout>,
+}
+
+/// Full GUI workspace/tab layout held by `hangard` across detach/re-attach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonLayout {
+    pub selected: usize,
+    pub workspaces: Vec<DaemonWorkspaceLayout>,
+}
+
+/// Handshake response from `hangard`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloInfo {
+    pub protocol_version: u32,
+    pub daemon_pid: u32,
+    pub uptime_secs: u64,
+    pub session_count: usize,
+}
+
+/// Full daemon status snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub protocol_version: u32,
+    pub daemon_pid: u32,
+    pub uptime_secs: u64,
+    pub sessions: Vec<SessionInfo>,
+    pub layout: Option<DaemonLayout>,
+}
+
+/// Session status, metadata, and `user_input_seq` reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusReply {
+    pub exit: Option<ExitStatus>,
+    pub status: Option<ProgramStatus>,
+    pub user_input_seq: u64,
+    pub folder: PathBuf,
+    pub branch: Option<String>,
+    pub pid: Option<u32>,
+}
+
+/// Client-to-daemon JSON-line RPC request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum DaemonRequest {
+    Hello {
+        client_protocol: u32,
+    },
+    Status,
+    SaveLayout {
+        layout: DaemonLayout,
+    },
+    SpawnSession {
+        request: SpawnSessionRequest,
+    },
+    WriteUser {
+        id: SessionId,
+        bytes_b64: String,
+    },
+    SendControlInput {
+        id: SessionId,
+        text: String,
+        submit: bool,
+    },
+    Resize {
+        id: SessionId,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+    },
+    Scroll {
+        id: SessionId,
+        delta_lines: i32,
+    },
+    ScrollToBottom {
+        id: SessionId,
+    },
+    Snapshot {
+        id: SessionId,
+    },
+    TailLines {
+        id: SessionId,
+        max_lines: usize,
+    },
+    TextBetween {
+        id: SessionId,
+        start: Position,
+        end: Position,
+    },
+    ProgramStatus {
+        id: SessionId,
+    },
+    AcknowledgeStatus {
+        id: SessionId,
+    },
+    CloseSession {
+        id: SessionId,
+    },
+    TelemetrySnapshot,
+    TelemetrySetOpen {
+        open: bool,
+    },
+    TelemetrySetGate {
+        limit: usize,
+    },
+    TelemetrySetDebug {
+        session_id: String,
+        enabled: bool,
+    },
+    TelemetryReset,
+    Subscribe,
+    Shutdown,
+}
+
+/// Daemon-to-client JSON-line RPC response.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum DaemonResponse {
+    Ok,
+    Error { message: String },
+    Hello(HelloInfo),
+    Status(DaemonStatus),
+    SessionSpawned { session: SessionInfo },
+    Resize { changed: bool },
+    Snapshot { snapshot: Snapshot },
+    TailLines { lines: Vec<String> },
+    Text { text: String },
+    ProgramStatus(ProgramStatusReply),
+    Telemetry { snapshot: Option<TelemetrySnapshot> },
+    ShutdownAck,
+}
+
+/// Asynchronous server-push notifications delivered on a `Subscribe` stream.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DaemonPush {
+    Wake { session_id: SessionId },
+    Telemetry { snapshot: Box<TelemetrySnapshot> },
+    Shutdown,
+}
+
+/// In-process lifecycle & status events delivered to registered [`DaemonState`]
+/// extension hooks (used by Control Plane `#34` and auto-nudge `#36`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DaemonEvent {
+    SessionOpened {
+        id: SessionId,
+        workspace: String,
+    },
+    Output {
+        id: SessionId,
+    },
+    StatusChanged {
+        id: SessionId,
+        exit: Option<ExitStatus>,
+        status: Option<ProgramStatus>,
+    },
+    FolderChanged {
+        id: SessionId,
+        folder: PathBuf,
+        branch: Option<String>,
+    },
+    SessionClosed {
+        id: SessionId,
+    },
+    ShuttingDown,
+}
+
+pub type DaemonEventListener = Arc<dyn Fn(DaemonEvent) + Send + Sync>;
+
+struct ManagedSession {
+    id: SessionId,
+    workspace: String,
+    fallback: Option<PathBuf>,
+    folder: Arc<Mutex<PathBuf>>,
+    branch: Arc<Mutex<Option<String>>>,
+    last_resize: Mutex<Option<(u16, u16, u16, u16)>>,
+    transport: Arc<InProcessTransport>,
+    /// Keeps per-session rate limiters alive until the session is closed.
+    _output_limiter: Arc<wake::Limiter>,
+    _status_limiter: Arc<wake::Limiter>,
+    _folder_limiter: Arc<wake::Limiter>,
+}
+
+impl ManagedSession {
+    fn info(&self) -> SessionInfo {
+        let (exit, status) = self.transport.program_status();
+        SessionInfo {
+            id: self.id,
+            workspace: self.workspace.clone(),
+            folder: self
+                .folder
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            branch: self
+                .branch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            fallback: self.fallback.clone(),
+            pid: self.transport.pid(),
+            exit,
+            status,
+            user_input_seq: self.transport.user_input_seq(),
+        }
+    }
+
+    fn status_reply(&self) -> ProgramStatusReply {
+        let (exit, status) = self.transport.program_status();
+        ProgramStatusReply {
+            exit,
+            status,
+            user_input_seq: self.transport.user_input_seq(),
+            folder: self
+                .folder
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            branch: self
+                .branch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            pid: self.transport.pid(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SubscriberPending {
+    dirty_sessions: BTreeSet<SessionId>,
+    telemetry: Option<TelemetrySnapshot>,
+    shutdown: bool,
+    closed: bool,
+}
+
+struct Subscriber {
+    pending: Mutex<SubscriberPending>,
+    cv: Condvar,
+}
+
+impl Subscriber {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(SubscriberPending::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn wake_session(&self, id: SessionId) {
+        let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if p.closed {
+            return;
+        }
+        p.dirty_sessions.insert(id);
+        self.cv.notify_one();
+    }
+
+    fn push_telemetry(&self, snap: TelemetrySnapshot) {
+        let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if p.closed {
+            return;
+        }
+        p.telemetry = Some(snap);
+        self.cv.notify_one();
+    }
+
+    fn signal_shutdown(&self) {
+        let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        p.shutdown = true;
+        self.cv.notify_one();
+    }
+
+    fn close(&self) {
+        let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        p.closed = true;
+        self.cv.notify_one();
+    }
+}
+
+/// Shared, thread-safe state owned by `hangard`.
+///
+/// Designed as the central extension hook so Control Plane (`#34`) and
+/// auto-nudge (`#36`) attach directly onto `Arc<DaemonState>` without
+/// duplicating PTY or session ownership.
+pub struct DaemonState {
+    sessions: Mutex<BTreeMap<SessionId, Arc<ManagedSession>>>,
+    next_id: AtomicU64,
+    started_at: Instant,
+    layout: Mutex<Option<DaemonLayout>>,
+    status_notifier: Arc<(Mutex<u64>, Condvar)>,
+    listeners: Mutex<Vec<DaemonEventListener>>,
+    subscribers: Mutex<Vec<Arc<Subscriber>>>,
+    rush: Mutex<Option<RushBridge>>,
+    latest_telemetry: Mutex<Option<TelemetrySnapshot>>,
+    shutting_down: AtomicBool,
+}
+
+impl Default for DaemonState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DaemonState {
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(BTreeMap::new()),
+            next_id: AtomicU64::new(0),
+            started_at: Instant::now(),
+            layout: Mutex::new(None),
+            status_notifier: Arc::new((Mutex::new(0), Condvar::new())),
+            listeners: Mutex::new(Vec::new()),
+            subscribers: Mutex::new(Vec::new()),
+            rush: Mutex::new(None),
+            latest_telemetry: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns a `(Mutex<u64>, Condvar)` pair whose monotonic version counter
+    /// increments and calls `notify_all()` on every session open, close,
+    /// OSC 7501 status transition, process exit, folder/branch change, and
+    /// daemon shutdown.
+    pub fn status_notifier(&self) -> Arc<(Mutex<u64>, Condvar)> {
+        Arc::clone(&self.status_notifier)
+    }
+
+    /// Registers an in-process listener for [`DaemonEvent`] notifications.
+    pub fn add_event_listener(&self, listener: DaemonEventListener) {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(listener);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub fn hello_info(&self) -> HelloInfo {
+        let session_count = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        HelloInfo {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            daemon_pid: std::process::id(),
+            uptime_secs: self.uptime_secs(),
+            session_count,
+        }
+    }
+
+    pub fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            daemon_pid: std::process::id(),
+            uptime_secs: self.uptime_secs(),
+            sessions: self.list_sessions(),
+            layout: self.layout(),
+        }
+    }
+
+    pub fn list_sessions(&self) -> Vec<SessionInfo> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.values().map(|s| s.info()).collect()
+    }
+
+    pub fn get_session_info(&self, id: SessionId) -> Option<SessionInfo> {
+        self.get_managed(id).map(|s| s.info())
+    }
+
+    pub fn get_transport(&self, id: SessionId) -> Option<Arc<dyn SessionTransport>> {
+        self.get_managed(id)
+            .map(|s| s.transport.clone() as Arc<dyn SessionTransport>)
+    }
+
+    pub fn save_layout(&self, layout: DaemonLayout) {
+        *self.layout.lock().unwrap_or_else(PoisonError::into_inner) = Some(layout);
+    }
+
+    pub fn layout(&self) -> Option<DaemonLayout> {
+        self.layout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn get_managed(&self, id: SessionId) -> Option<Arc<ManagedSession>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+    }
+
+    fn bump_status_notifier(&self) {
+        let (lock, cv) = &*self.status_notifier;
+        let mut version = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *version = version.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    fn emit_event(&self, event: DaemonEvent) {
+        let listeners: Vec<DaemonEventListener> = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for listener in listeners {
+            listener(event.clone());
+        }
+    }
+
+    fn wake_subscribers(&self, id: SessionId) {
+        let mut subs = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        subs.retain(|sub| {
+            let closed = sub
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closed;
+            if !closed {
+                sub.wake_session(id);
+            }
+            !closed
+        });
+    }
+
+    fn push_telemetry_to_subscribers(&self, snap: TelemetrySnapshot) {
+        *self
+            .latest_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(snap.clone());
+        let mut subs = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        subs.retain(|sub| {
+            let closed = sub
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closed;
+            if !closed {
+                sub.push_telemetry(snap.clone());
+            }
+            !closed
+        });
+    }
+
+    fn ensure_rush_bridge(self: &Arc<Self>, rush_program: &Path) {
+        let mut guard = self.rush.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let runtime_dir = rush_bridge::default_runtime_dir();
+        if let Ok(bridge) =
+            RushBridge::start(rush_program.to_path_buf(), runtime_dir, move |snap| {
+                if let Some(state) = weak.upgrade() {
+                    state.push_telemetry_to_subscribers(snap);
+                }
+            })
+        {
+            *guard = Some(bridge);
+        }
+    }
+
+    /// Spawns a new PTY session owned by `hangard`.
+    pub fn spawn_session(
+        self: &Arc<Self>,
+        req: SpawnSessionRequest,
+    ) -> Result<SessionInfo, String> {
+        if self.is_shutting_down() {
+            return Err("hangard is shutting down".to_owned());
+        }
+        let id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let mut options = req.options.into_spawn_options();
+        if options.colors.is_none() {
+            options.colors = Some(DefaultColors {
+                foreground: (
+                    look::TERMINAL_FOREGROUND.0,
+                    look::TERMINAL_FOREGROUND.1,
+                    look::TERMINAL_FOREGROUND.2,
+                ),
+                background: (
+                    look::TERMINAL_BACKGROUND.0,
+                    look::TERMINAL_BACKGROUND.1,
+                    look::TERMINAL_BACKGROUND.2,
+                ),
+            });
+        }
+        // Unconditionally inject Hangar session identity & control socket env.
+        if !options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
+            options.env.push((
+                "HANGAR_SOCKET".into(),
+                transport::default_control_socket_path().into_os_string(),
+            ));
+        }
+        options
+            .env
+            .push(("HANGAR_WORKSPACE".into(), req.workspace.clone().into()));
+        options
+            .env
+            .push(("HANGAR_SESSION_ID".into(), id.to_string().into()));
+
+        if !req.fallback && rush_bridge::is_rush_program(&options.program) {
+            self.ensure_rush_bridge(&options.program);
+            if let Some(bridge) = self
+                .rush
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                bridge.inject_session_env(id, &mut options);
+            }
+        }
+
+        let fallback = req.fallback.then(|| options.program.clone());
+        let start_dir = fs::canonicalize(&options.cwd).unwrap_or_else(|_| options.cwd.clone());
+        let start_branch = git_head::branch_for(&start_dir);
+        let folder = Arc::new(Mutex::new(start_dir));
+        let branch = Arc::new(Mutex::new(start_branch));
+        let pid_atomic = Arc::new(AtomicU32::new(0));
+
+        let limiter_err = |err: io::Error| format!("cannot start limiter thread: {err}");
+
+        // 16.67ms (60 Hz) output frame coalescing per session.
+        let output_limiter = Arc::new(
+            wake::Limiter::new(wake::INTERVAL, {
+                let weak = Arc::downgrade(self);
+                move || {
+                    if let Some(state) = weak.upgrade() {
+                        state.wake_subscribers(id);
+                        state.emit_event(DaemonEvent::Output { id });
+                    }
+                }
+            })
+            .map_err(limiter_err)?,
+        );
+
+        let status_limiter = Arc::new(
+            wake::Limiter::new(STATUS_INTERVAL, {
+                let weak = Arc::downgrade(self);
+                move || {
+                    if let Some(state) = weak.upgrade() {
+                        let (exit, status) = state
+                            .get_managed(id)
+                            .map(|s| s.transport.program_status())
+                            .unwrap_or((None, None));
+                        state.bump_status_notifier();
+                        state.wake_subscribers(id);
+                        state.emit_event(DaemonEvent::StatusChanged { id, exit, status });
+                    }
+                }
+            })
+            .map_err(limiter_err)?,
+        );
+
+        let folder_limiter = Arc::new(
+            wake::Limiter::new(folder::INTERVAL, {
+                let weak = Arc::downgrade(self);
+                let folder = Arc::clone(&folder);
+                let branch = Arc::clone(&branch);
+                let pid = Arc::clone(&pid_atomic);
+                move || {
+                    let mut last_dir = folder.lock().unwrap_or_else(PoisonError::into_inner);
+                    let Some(now_dir) = folder::of_process(pid.load(Ordering::SeqCst)) else {
+                        return;
+                    };
+                    let next_branch = git_head::branch_for(&now_dir);
+                    let mut last_branch = branch.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *last_dir != now_dir || *last_branch != next_branch {
+                        *last_dir = now_dir.clone();
+                        *last_branch = next_branch.clone();
+                        drop(last_branch);
+                        drop(last_dir);
+                        if let Some(state) = weak.upgrade() {
+                            state.bump_status_notifier();
+                            state.wake_subscribers(id);
+                            state.emit_event(DaemonEvent::FolderChanged {
+                                id,
+                                folder: now_dir,
+                                branch: next_branch,
+                            });
+                        }
+                    }
+                }
+            })
+            .map_err(limiter_err)?,
+        );
+
+        let out_cb = Arc::clone(&output_limiter);
+        let dir_cb = Arc::clone(&folder_limiter);
+        let status_cb = Arc::clone(&status_limiter);
+        let exited_weak = Arc::downgrade(self);
+
+        let terminal = Terminal::spawn_watched(
+            options,
+            move || out_cb.request(),
+            move |process| {
+                pid_atomic.store(process, Ordering::SeqCst);
+                dir_cb.request();
+            },
+            move || {
+                if let Some(state) = exited_weak.upgrade() {
+                    let (exit, status) = state
+                        .get_managed(id)
+                        .map(|s| s.transport.program_status())
+                        .unwrap_or((None, None));
+                    state.bump_status_notifier();
+                    state.wake_subscribers(id);
+                    state.emit_event(DaemonEvent::StatusChanged { id, exit, status });
+                }
+            },
+            move || status_cb.request(),
+        )
+        .map_err(|err| err.to_string())?;
+
+        let transport = Arc::new(InProcessTransport::new(terminal));
+        let managed = Arc::new(ManagedSession {
+            id,
+            workspace: req.workspace.clone(),
+            fallback,
+            folder,
+            branch,
+            last_resize: Mutex::new(None),
+            transport,
+            _output_limiter: output_limiter,
+            _status_limiter: status_limiter,
+            _folder_limiter: folder_limiter,
+        });
+        let info = managed.info();
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, managed);
+        self.bump_status_notifier();
+        self.emit_event(DaemonEvent::SessionOpened {
+            id,
+            workspace: req.workspace,
+        });
+        Ok(info)
+    }
+
+    /// Resizes a session with `(cols, rows, cell_w, cell_h)` deduplication so
+    /// repeated identical sizes never send spurious `SIGWINCH`.
+    pub fn resize_session(
+        &self,
+        id: SessionId,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+    ) -> io::Result<bool> {
+        let session = self.get_managed(id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("unknown session {id}"))
+        })?;
+        let next = (cols, rows, cell_w, cell_h);
+        let mut last = session
+            .last_resize
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *last == Some(next) {
+            return Ok(false);
+        }
+        session.transport.resize(cols, rows, cell_w, cell_h)?;
+        *last = Some(next);
+        Ok(true)
+    }
+
+    /// Terminates and removes a single session.
+    pub fn close_session(&self, id: SessionId) {
+        let removed = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        if let Some(session) = removed {
+            session.transport.terminate();
+            self.bump_status_notifier();
+            self.emit_event(DaemonEvent::SessionClosed { id });
+        }
+    }
+
+    pub fn telemetry_snapshot(&self) -> Option<TelemetrySnapshot> {
+        self.latest_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_telemetry_open(&self, open: bool) {
+        if let Some(bridge) = self
+            .rush
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            bridge.set_panel_open(open);
+        }
+    }
+
+    pub fn set_gate(&self, limit: usize) {
+        if let Some(bridge) = self
+            .rush
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            bridge.set_gate(limit);
+        }
+    }
+
+    pub fn set_debug(&self, session_id: &str, enabled: bool) {
+        if let Some(bridge) = self
+            .rush
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            bridge.set_debug(session_id, enabled);
+        }
+    }
+
+    pub fn reset_stats(&self) {
+        if let Some(bridge) = self
+            .rush
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            bridge.reset_stats();
+        }
+    }
+
+    /// Cleanly terminates all owned session process groups (concurrently,
+    /// waiting for reaping so zero orphans/zombies remain), stops `RushBridge`,
+    /// and notifies all subscribers & listeners.
+    pub fn shutdown(&self) {
+        let first = !self.shutting_down.swap(true, Ordering::AcqRel);
+        let drained: Vec<Arc<ManagedSession>> = {
+            let mut map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        // Signal all sessions first so stubborn ones share one hangup grace window.
+        for session in &drained {
+            session.transport.terminate();
+        }
+        for session in &drained {
+            session.transport.wait();
+        }
+        let _ = self
+            .rush
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        {
+            let subs = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for sub in subs.iter() {
+                sub.signal_shutdown();
+            }
+        }
+        self.bump_status_notifier();
+        if first {
+            self.emit_event(DaemonEvent::ShuttingDown);
+        }
+    }
+
+    fn register_subscriber(&self) -> Arc<Subscriber> {
+        let sub = Subscriber::new();
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&sub));
+        sub
+    }
+}
+
+/// Running `hangard` Unix domain socket server.
+pub struct DaemonServer {
+    socket_path: PathBuf,
+    state: Arc<DaemonState>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl DaemonServer {
+    /// Starts `hangard` listening on `socket_path` with `0600` permissions.
+    pub fn start(socket_path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::start_with_state(socket_path, Arc::new(DaemonState::new()))
+    }
+
+    /// Starts `hangard` using a caller-constructed [`Arc<DaemonState>`] so
+    /// additional subsystems (e.g. Control Plane `#34`, auto-nudge `#36`) can
+    /// share the same daemon state.
+    pub fn start_with_state(
+        socket_path: impl AsRef<Path>,
+        state: Arc<DaemonState>,
+    ) -> io::Result<Self> {
+        let socket_path = socket_path.as_ref().to_path_buf();
+        if let Some(parent) = socket_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        if socket_path.exists() {
+            if UnixStream::connect(&socket_path).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("hangard is already running at {}", socket_path.display()),
+                ));
+            }
+            let _ = fs::remove_file(&socket_path);
+        }
+
+        let listener = UnixListener::bind(&socket_path)?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+
+        let server_state = Arc::clone(&state);
+        let server_path = socket_path.clone();
+        let accept_thread =
+            thread::Builder::new()
+                .name("hangard-accept".into())
+                .spawn(move || {
+                    accept_loop(listener, server_state, server_path);
+                })?;
+
+        Ok(Self {
+            socket_path,
+            state,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub fn state(&self) -> &Arc<DaemonState> {
+        &self.state
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Requests a clean shutdown of the daemon and wakes the accept loop.
+    pub fn shutdown(&self) {
+        self.state.shutdown();
+        wake_accept_loop(&self.socket_path);
+    }
+
+    /// Blocks until the daemon accept loop exits, all sessions are reaped, and
+    /// the socket file has been unlinked.
+    pub fn join(mut self) {
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DaemonServer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.accept_thread.take() {
+            self.state.shutdown();
+            wake_accept_loop(&self.socket_path);
+            let _ = handle.join();
+        }
+    }
+}
+
+fn wake_accept_loop(socket_path: &Path) {
+    let _ = UnixStream::connect(socket_path);
+}
+
+fn accept_loop(listener: UnixListener, state: Arc<DaemonState>, socket_path: PathBuf) {
+    while !state.is_shutting_down() {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                if state.is_shutting_down() {
+                    break;
+                }
+                let conn_state = Arc::clone(&state);
+                let conn_path = socket_path.clone();
+                let _ = thread::Builder::new()
+                    .name("hangard-conn".into())
+                    .spawn(move || {
+                        handle_connection(stream, conn_state, conn_path);
+                    });
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if state.is_shutting_down() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+    state.shutdown();
+    let _ = fs::remove_file(&socket_path);
+}
+
+fn handle_connection(stream: UnixStream, state: Arc<DaemonState>, socket_path: PathBuf) {
+    let _ = stream.set_read_timeout(Some(RPC_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(RPC_IO_TIMEOUT));
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let mut writer = writer_stream;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if state.is_shutting_down() {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: DaemonRequest = match serde_json::from_str(trimmed) {
+            Ok(req) => req,
+            Err(err) => {
+                let _ = write_json_line(
+                    &mut writer,
+                    &DaemonResponse::Error {
+                        message: format!("invalid request: {err}"),
+                    },
+                );
+                continue;
+            }
+        };
+
+        if matches!(req, DaemonRequest::Subscribe) {
+            if write_json_line(&mut writer, &DaemonResponse::Ok).is_ok() {
+                drop(reader);
+                run_subscriber_loop(writer, state);
+            }
+            return;
+        }
+
+        let is_shutdown = matches!(req, DaemonRequest::Shutdown);
+        let resp = dispatch_request(&state, req);
+        if write_json_line(&mut writer, &resp).is_err() {
+            break;
+        }
+        if is_shutdown {
+            state.shutdown();
+            wake_accept_loop(&socket_path);
+            return;
+        }
+    }
+}
+
+fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonResponse {
+    match req {
+        DaemonRequest::Hello { client_protocol } => {
+            if client_protocol != DAEMON_PROTOCOL_VERSION {
+                return DaemonResponse::Error {
+                    message: format!(
+                        "protocol version mismatch: client={client_protocol}, daemon={DAEMON_PROTOCOL_VERSION}"
+                    ),
+                };
+            }
+            DaemonResponse::Hello(state.hello_info())
+        }
+        DaemonRequest::Status => DaemonResponse::Status(state.status()),
+        DaemonRequest::SaveLayout { layout } => {
+            state.save_layout(layout);
+            DaemonResponse::Ok
+        }
+        DaemonRequest::SpawnSession { request } => match state.spawn_session(request) {
+            Ok(session) => DaemonResponse::SessionSpawned { session },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::WriteUser { id, bytes_b64 } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            let bytes = match BASE64.decode(bytes_b64.as_bytes()) {
+                Ok(b) => b,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        message: format!("invalid base64 payload: {err}"),
+                    };
+                }
+            };
+            match session.transport.write_user(&bytes) {
+                Ok(()) => DaemonResponse::Ok,
+                Err(err) => DaemonResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        DaemonRequest::SendControlInput { id, text, submit } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            match session.transport.send_control_input(&text, submit) {
+                Ok(()) => DaemonResponse::Ok,
+                Err(err) => DaemonResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        DaemonRequest::Resize {
+            id,
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+        } => match state.resize_session(id, cols, rows, cell_w, cell_h) {
+            Ok(changed) => DaemonResponse::Resize { changed },
+            Err(err) => DaemonResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        DaemonRequest::Scroll { id, delta_lines } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            session.transport.scroll(delta_lines);
+            DaemonResponse::Ok
+        }
+        DaemonRequest::ScrollToBottom { id } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            session.transport.scroll_to_bottom();
+            DaemonResponse::Ok
+        }
+        DaemonRequest::Snapshot { id } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            let snapshot = (*session.transport.snapshot()).clone();
+            DaemonResponse::Snapshot { snapshot }
+        }
+        DaemonRequest::TailLines { id, max_lines } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            let lines = session.transport.tail_lines(max_lines);
+            DaemonResponse::TailLines { lines }
+        }
+        DaemonRequest::TextBetween { id, start, end } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            let text = session.transport.text_between(start, end);
+            DaemonResponse::Text { text }
+        }
+        DaemonRequest::ProgramStatus { id } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            DaemonResponse::ProgramStatus(session.status_reply())
+        }
+        DaemonRequest::AcknowledgeStatus { id } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            session.transport.acknowledge_status();
+            DaemonResponse::Ok
+        }
+        DaemonRequest::CloseSession { id } => {
+            state.close_session(id);
+            DaemonResponse::Ok
+        }
+        DaemonRequest::TelemetrySnapshot => DaemonResponse::Telemetry {
+            snapshot: state.telemetry_snapshot(),
+        },
+        DaemonRequest::TelemetrySetOpen { open } => {
+            state.set_telemetry_open(open);
+            DaemonResponse::Ok
+        }
+        DaemonRequest::TelemetrySetGate { limit } => {
+            state.set_gate(limit);
+            DaemonResponse::Ok
+        }
+        DaemonRequest::TelemetrySetDebug {
+            session_id,
+            enabled,
+        } => {
+            state.set_debug(&session_id, enabled);
+            DaemonResponse::Ok
+        }
+        DaemonRequest::TelemetryReset => {
+            state.reset_stats();
+            DaemonResponse::Ok
+        }
+        DaemonRequest::Subscribe => DaemonResponse::Ok,
+        DaemonRequest::Shutdown => DaemonResponse::ShutdownAck,
+    }
+}
+
+fn run_subscriber_loop(mut writer: UnixStream, state: Arc<DaemonState>) {
+    let _ = writer.set_write_timeout(Some(SUBSCRIBER_WRITE_TIMEOUT));
+    let sub = state.register_subscriber();
+
+    // Send latest telemetry immediately if already available.
+    if let Some(snap) = state.telemetry_snapshot() {
+        if write_json_line(
+            &mut writer,
+            &DaemonPush::Telemetry {
+                snapshot: Box::new(snap),
+            },
+        )
+        .is_err()
+        {
+            sub.close();
+            return;
+        }
+    }
+
+    loop {
+        let (dirty_sessions, telemetry, shutdown) = {
+            let mut pending = sub.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            while pending.dirty_sessions.is_empty()
+                && pending.telemetry.is_none()
+                && !pending.shutdown
+                && !pending.closed
+            {
+                pending = sub.cv.wait(pending).unwrap_or_else(PoisonError::into_inner);
+            }
+            if pending.closed {
+                return;
+            }
+            let sessions = std::mem::take(&mut pending.dirty_sessions);
+            let telemetry = pending.telemetry.take();
+            let shutdown = pending.shutdown;
+            (sessions, telemetry, shutdown)
+        };
+
+        for session_id in dirty_sessions {
+            if write_json_line(&mut writer, &DaemonPush::Wake { session_id }).is_err() {
+                sub.close();
+                return;
+            }
+        }
+        if let Some(snapshot) = telemetry {
+            if write_json_line(
+                &mut writer,
+                &DaemonPush::Telemetry {
+                    snapshot: Box::new(snapshot),
+                },
+            )
+            .is_err()
+            {
+                sub.close();
+                return;
+            }
+        }
+        if shutdown {
+            let _ = write_json_line(&mut writer, &DaemonPush::Shutdown);
+            sub.close();
+            return;
+        }
+    }
+}
+
+fn write_json_line<T: Serialize>(writer: &mut UnixStream, value: &T) -> io::Result<()> {
+    let mut payload =
+        serde_json::to_vec(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    payload.push(b'\n');
+    writer.write_all(&payload)?;
+    writer.flush()
+}

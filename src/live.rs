@@ -251,12 +251,24 @@ impl Live {
         self.transport.program_status().0
     }
 
+    /// Reads both exit status and OSC 7501 program status in one transport call.
+    pub fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+        self.transport.program_status()
+    }
+
+    /// Updates cached folder and git branch (used when backed by `hangard`).
+    pub fn update_location(&self, folder: PathBuf, branch: Option<String>) {
+        *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = folder;
+        *self.branch.lock().unwrap_or_else(PoisonError::into_inner) = branch;
+    }
+
     #[cfg(test)]
     pub(crate) fn redraw_count(&self) -> u64 {
         self.shown.borrow().redraws
     }
 
     /// What the program reports of itself.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn status(&self) -> Option<ProgramStatus> {
         self.transport.program_status().1
     }

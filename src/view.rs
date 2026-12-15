@@ -224,6 +224,7 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
         [top_bar(app, state, ui), body]
             .into_iter()
             .chain(dialog(app, state, ui))
+            .chain(crate::dialog::quit_dialog(app, state, ui))
             .chain(tab_list(app, state, ui))
             .chain(crate::picker::view(app, state, ui)),
     )
@@ -260,6 +261,32 @@ fn new_workspace_button(state: Shared, ui: &Ui) -> V {
 /// The window keeps the title bar of macOS, so this has no window controls.
 fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let title = app.current().map_or("hangar", |w| w.name.as_str());
+    let mut left: Vec<V> = vec![medium(title, 14., ON_SURFACE)];
+    if app.daemon_connected {
+        let dot = group(
+            "",
+            Style::default()
+                .width(Length::Px(6.))
+                .height(Length::Px(6.))
+                .radius(3.)
+                .background(DONE),
+            [],
+        );
+        let badge = View::new(
+            Node::new(Role::Group, "hangard • live")
+                .id("hangard-badge")
+                .styled(
+                    Style::row()
+                        .height(Length::Px(24.))
+                        .radius(12.)
+                        .gap(6.)
+                        .align(Align::Center)
+                        .background(SURFACE_HIGH),
+                ),
+        )
+        .children([pad(8.), dot, mono("hangard • live", 11., DONE), pad(8.)]);
+        left.push(badge);
+    }
     let mut right: Vec<V> = Vec::new();
     let failed_count = app.count(Status::Failed);
     if failed_count > 0 {
@@ -316,7 +343,7 @@ fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
         "title-bar",
         TOP_BAR_HEIGHT,
         16.,
-        [medium(title, 14., ON_SURFACE), spacer(), inline(8., right)],
+        [inline(10., left), spacer(), inline(8., right)],
     )
 }
 

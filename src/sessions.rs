@@ -4,27 +4,36 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use surface::CellGridFit;
 use surface_app::Queue;
 use surface_platform::Clipboard;
 use weave_desktop::{Action, Sender};
 
+use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
+use crate::daemon_client::{DaemonClient, DaemonSessionTransport, SubscriptionHandle};
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, Newest};
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
-use crate::transport;
-use crate::{folder, git_head, Launch, Program, Reading, Session, Status};
+use crate::transport::{self, SessionTransport};
+use crate::{
+    folder, git_head, shown_state, shown_summary, Launch, Program, Reading, Session, Status,
+};
 
 /// Called before the dialog reads a folder.
 pub(crate) type BeforeRead = Arc<dyn Fn(Reading, &str) + Send + Sync>;
 
-/// The window closes. All programs are told to end before any is waited for,
-/// so that ones that ignore SIGHUP cost half a second together, not each.
+/// The window closes. In-process programs are told to end before any is waited
+/// for, so that ones that ignore SIGHUP cost half a second together, not each.
+/// When backed by `hangard`, dropping detaches cleanly without sending SIGHUP.
 impl Drop for Sessions {
     fn drop(&mut self) {
+        if self.daemon.is_some() {
+            return;
+        }
         let live = self.all_live();
         for live in &live {
             live.end();
@@ -33,6 +42,12 @@ impl Drop for Sessions {
             live.wait_for_end();
         }
     }
+}
+
+struct DaemonRuntime {
+    client: Arc<DaemonClient>,
+    _subscription: SubscriptionHandle,
+    daemon_pid: u32,
 }
 
 /// What is behind a tab.
@@ -69,9 +84,12 @@ pub(crate) struct Sessions {
     telemetry: Sender<TelemetrySnapshot>,
     /// Native macOS host + per-session process-tree metrics sampler.
     sys_metrics: Option<SysMetricsSampler>,
+    /// Optional connection to a `hangard` background PTY daemon.
+    daemon: Option<DaemonRuntime>,
 }
 
 impl Sessions {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         launch: impl Fn() -> Result<Launch, String> + 'static,
         clipboard: Clipboard,
@@ -80,6 +98,29 @@ impl Sessions {
         telemetry: Sender<TelemetrySnapshot>,
         sys_metrics_tx: Sender<SystemMetrics>,
         before_read: BeforeRead,
+    ) -> Self {
+        Self::new_with_daemon(
+            launch,
+            clipboard,
+            woken,
+            answered,
+            telemetry,
+            sys_metrics_tx,
+            before_read,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_daemon(
+        launch: impl Fn() -> Result<Launch, String> + 'static,
+        clipboard: Clipboard,
+        woken: Sender<SessionId>,
+        answered: Sender<Answer>,
+        telemetry: Sender<TelemetrySnapshot>,
+        sys_metrics_tx: Sender<SystemMetrics>,
+        before_read: BeforeRead,
+        daemon_client: Option<Arc<DaemonClient>>,
     ) -> Self {
         // As [`Self::home`], for the threads.
         let home = std::env::var_os("HOME")
@@ -105,6 +146,31 @@ impl Sessions {
             sys_metrics_tx.send(snap);
         })
         .ok();
+        let daemon = daemon_client.and_then(|client| {
+            let daemon_pid = client
+                .hello(crate::daemon::DAEMON_PROTOCOL_VERSION)
+                .ok()
+                .map(|h| h.daemon_pid)
+                .unwrap_or(0);
+            let sub_woken = woken.clone();
+            let sub_telemetry = telemetry.clone();
+            let sub = client
+                .subscribe(move |push| match push {
+                    DaemonPush::Wake { session_id } => {
+                        let _ = sub_woken.send(session_id);
+                    }
+                    DaemonPush::Telemetry { snapshot } => {
+                        let _ = sub_telemetry.send(*snapshot);
+                    }
+                    DaemonPush::Shutdown => {}
+                })
+                .ok()?;
+            Some(DaemonRuntime {
+                client,
+                _subscription: sub,
+                daemon_pid,
+            })
+        });
         Self {
             tabs: RefCell::default(),
             next: Cell::new(0),
@@ -119,12 +185,130 @@ impl Sessions {
             rush: RefCell::new(None),
             telemetry,
             sys_metrics,
+            daemon,
+        }
+    }
+
+    pub fn is_daemon_connected(&self) -> bool {
+        self.daemon.is_some()
+    }
+
+    pub fn daemon_pid(&self) -> Option<u32> {
+        self.daemon.as_ref().map(|d| d.daemon_pid)
+    }
+
+    pub fn daemon_status(&self) -> Option<DaemonStatus> {
+        self.daemon.as_ref()?.client.status().ok()
+    }
+
+    pub fn save_daemon_layout(&self, layout: DaemonLayout) {
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.client.save_layout(layout);
+        }
+    }
+
+    /// Re-attaches an already-running daemon session to a local [`Live`] view.
+    pub fn attach_existing(&self, info: &SessionInfo) -> Session {
+        let Some(daemon) = &self.daemon else {
+            return Session::new(
+                &self.shown_folder(&info.folder),
+                info.branch.as_deref(),
+                Program::Shell,
+                Status::Idle,
+            );
+        };
+        let next = self.next.get().max(info.id + 1);
+        self.next.set(next);
+
+        let transport: Arc<dyn SessionTransport> = Arc::new(DaemonSessionTransport::new(
+            Arc::clone(&daemon.client),
+            info.id,
+        ));
+        let live = Live::from_transport(
+            info.id,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(info.folder.clone())),
+            Arc::new(Mutex::new(info.branch.clone())),
+            transport,
+            self.clipboard.clone(),
+        );
+        if let Some(queue) = &*self.queue.borrow() {
+            live.attach(queue.clone());
+        }
+        let tab = Tab::Running {
+            live,
+            fallback: info.fallback.clone(),
+        };
+        self.tabs.borrow_mut().insert(info.id, tab);
+        self.sync_sys_roots();
+
+        let shown = self.shown_folder(&info.folder);
+        let (program, status) = shown_state(info.exit, info.status.as_ref());
+        let (task_summary, progress) = shown_summary(info.status.as_ref());
+        let mut session = Session::new(&shown, info.branch.as_deref(), program, status);
+        session.live = Some(info.id);
+        session.path = Some(info.folder.clone());
+        session.exit = info.exit;
+        session.block_kind = info.status.as_ref().and_then(|r| r.kind);
+        session.task_title = info.status.as_ref().and_then(|r| r.title.clone());
+        session.task_message = info.status.as_ref().and_then(|r| r.message.clone());
+        session.task_summary = task_summary;
+        session.progress = progress;
+        session.subtasks = info.status.as_ref().map_or(0, |r| r.subtasks);
+        session
+    }
+
+    /// Syncs remote folder/branch metadata for a daemon-backed session on wake.
+    pub fn sync_remote_location(&self, id: SessionId) {
+        let Some(daemon) = &self.daemon else {
+            return;
+        };
+        let Some(live) = self.live(id) else {
+            return;
+        };
+        if let Ok(reply) = daemon.client.program_status(id) {
+            live.update_location(reply.folder, reply.branch);
+        }
+    }
+
+    /// Number of running sessions whose underlying program has not yet exited.
+    pub fn live_session_count(&self) -> usize {
+        self.all_live()
+            .into_iter()
+            .filter(|live| live.exit().is_none())
+            .count()
+    }
+
+    /// Requests the window host to close immediately without re-invoking
+    /// `close_requested`.
+    pub fn close_window(&self) {
+        if let Some(queue) = &*self.queue.borrow() {
+            queue.close();
+        }
+    }
+
+    /// Explicitly terminates all live sessions: sends `daemon.shutdown` when
+    /// connected to `hangard`, or terminates and reaps all in-process sessions.
+    pub fn shutdown_all(&self) {
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.client.shutdown();
+            return;
+        }
+        let live = self.all_live();
+        for item in &live {
+            item.end();
+        }
+        for item in &live {
+            item.wait_for_end();
         }
     }
 
     /// Starts a shell, in `folder` if one is given, and returns the tab that
     /// shows it.
     pub fn open(&self, folder: Option<&Path>, workspace: &str) -> Session {
+        if self.daemon.is_some() {
+            return self.open_in_daemon(folder, workspace);
+        }
         let id = self.next.get();
         self.next.set(id + 1);
         let tab = match self.start(id, folder, workspace) {
@@ -148,6 +332,44 @@ impl Sessions {
         session.live = Some(id);
         session.path = path;
         session
+    }
+
+    fn open_in_daemon(&self, folder: Option<&Path>, workspace: &str) -> Session {
+        let Some(daemon) = &self.daemon else {
+            unreachable!("checked by caller");
+        };
+        let result = (self.launch)().and_then(|mut launch| {
+            if let Some(folder) = folder {
+                launch.options.cwd = folder.to_path_buf();
+            }
+            let req = SpawnSessionRequest::from_options(
+                workspace.to_owned(),
+                launch.options,
+                launch.fallback,
+            );
+            daemon
+                .client
+                .spawn_session(req)
+                .map_err(|err| err.to_string())
+        });
+        match result {
+            Ok(info) => self.attach_existing(&info),
+            Err(error) => {
+                let id = self.next.get();
+                self.next.set(id + 1);
+                let path = folder.map(Path::to_path_buf);
+                let branch = path.as_deref().and_then(git_head::branch_for);
+                let shown = path
+                    .as_deref()
+                    .map_or_else(|| "~".to_owned(), |path| self.shown_folder(path));
+                self.tabs.borrow_mut().insert(id, Tab::Failed(error.into()));
+                let mut session =
+                    Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
+                session.live = Some(id);
+                session.path = path;
+                session
+            }
+        }
     }
 
     /// A folder as a tab writes it, with `~` for the home folder.
@@ -209,7 +431,9 @@ impl Sessions {
     }
 
     pub fn set_telemetry_open(&self, open: bool) {
-        if let Some(bridge) = self.rush.borrow().as_ref() {
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.client.set_telemetry_open(open);
+        } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.set_panel_open(open);
         }
         if let Some(sampler) = &self.sys_metrics {
@@ -234,19 +458,25 @@ impl Sessions {
     }
 
     pub fn set_gate(&self, limit: usize) {
-        if let Some(bridge) = self.rush.borrow().as_ref() {
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.client.set_gate(limit);
+        } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.set_gate(limit);
         }
     }
 
     pub fn set_debug(&self, session_id: &str, enabled: bool) {
-        if let Some(bridge) = self.rush.borrow().as_ref() {
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.client.set_debug(session_id, enabled);
+        } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.set_debug(session_id, enabled);
         }
     }
 
     pub fn reset_stats(&self) {
-        if let Some(bridge) = self.rush.borrow().as_ref() {
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.client.reset_stats();
+        } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.reset_stats();
         }
     }

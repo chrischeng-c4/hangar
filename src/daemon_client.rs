@@ -1,0 +1,555 @@
+//! Client & [`SessionTransport`] implementation for connecting `Hangar.app`
+//! (or CLI subcommands) to a running `hangard` daemon over UDS.
+//!
+//! Dropping [`DaemonSessionTransport`] or [`DaemonClient`] closes only the UDS
+//! client connection and NEVER sends `SIGHUP` or terminates daemon-owned PTYs.
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+
+use crate::daemon::{
+    DaemonLayout, DaemonPush, DaemonRequest, DaemonResponse, DaemonStatus, HelloInfo,
+    ProgramStatusReply, SessionInfo, SpawnSessionRequest, DAEMON_PROTOCOL_VERSION,
+};
+use crate::live::SessionId;
+use crate::rush_bridge::TelemetrySnapshot;
+use crate::terminal::{ExitStatus, KeyboardFlags, Position, ProgramStatus, Size, Snapshot};
+use crate::transport::SessionTransport;
+
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
+
+struct RpcConn {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+impl RpcConn {
+    fn connect(socket_path: &Path) -> io::Result<Self> {
+        let stream = UnixStream::connect(socket_path)?;
+        stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        let writer = stream.try_clone()?;
+        Ok(Self {
+            reader: BufReader::new(stream),
+            writer,
+        })
+    }
+
+    fn call(&mut self, req: &DaemonRequest) -> io::Result<DaemonResponse> {
+        let mut payload = serde_json::to_vec(req)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        payload.push(b'\n');
+        self.writer.write_all(&payload)?;
+        self.writer.flush()?;
+
+        let mut line = String::new();
+        let count = self.reader.read_line(&mut line)?;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "hangard closed RPC connection",
+            ));
+        }
+        serde_json::from_str(line.trim())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+}
+
+/// Handle to a background subscription reader thread. Dropping it closes the
+/// subscription UDS stream cleanly without affecting any daemon sessions.
+pub struct SubscriptionHandle {
+    stream: UnixStream,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for SubscriptionHandle {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Some(handle) = self.thread.take() {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Thread-safe client connected to a `hangard` PTY daemon over UDS.
+pub struct DaemonClient {
+    socket_path: PathBuf,
+    conn: Mutex<RpcConn>,
+}
+
+impl DaemonClient {
+    /// Connects to an existing `hangard` at `socket_path` and validates the
+    /// protocol version handshake.
+    pub fn connect(socket_path: impl AsRef<Path>) -> io::Result<Self> {
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let conn = RpcConn::connect(&socket_path)?;
+        let client = Self {
+            socket_path,
+            conn: Mutex::new(conn),
+        };
+        let _ = client.hello(DAEMON_PROTOCOL_VERSION)?;
+        Ok(client)
+    }
+
+    /// Connects to `hangard` at `socket_path`, spawning a detached background
+    /// `hangar daemon serve --socket <socket_path>` process if none is running.
+    pub fn connect_or_spawn(socket_path: impl AsRef<Path>) -> io::Result<Self> {
+        let socket_path = socket_path.as_ref();
+        if let Ok(client) = Self::connect(socket_path) {
+            return Ok(client);
+        }
+
+        let exe = std::env::current_exe()?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("daemon")
+            .arg("serve")
+            .arg("--socket")
+            .arg(socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid` is async-signal-safe and detaches `hangard` into its
+        // own session so GUI exit never signals the daemon.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let _child = cmd.spawn()?;
+
+        let deadline = Instant::now() + AUTO_SPAWN_TIMEOUT;
+        loop {
+            match Self::connect(socket_path) {
+                Ok(client) => return Ok(client),
+                Err(err) => {
+                    if Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    thread::sleep(AUTO_SPAWN_POLL);
+                }
+            }
+        }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    fn request(&self, req: DaemonRequest) -> io::Result<DaemonResponse> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        match conn.call(&req) {
+            Ok(resp) => Ok(resp),
+            Err(first_err) => {
+                // Retry once on transient broken-pipe / reconnect except for Shutdown.
+                if matches!(req, DaemonRequest::Shutdown) {
+                    return Err(first_err);
+                }
+                if let Ok(mut fresh) = RpcConn::connect(&self.socket_path) {
+                    let result = fresh.call(&req);
+                    *conn = fresh;
+                    result
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+
+    pub fn hello(&self, client_protocol: u32) -> io::Result<HelloInfo> {
+        match self.request(DaemonRequest::Hello { client_protocol })? {
+            DaemonResponse::Hello(info) => Ok(info),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected hello response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn status(&self) -> io::Result<DaemonStatus> {
+        match self.request(DaemonRequest::Status)? {
+            DaemonResponse::Status(status) => Ok(status),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected status response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn save_layout(&self, layout: DaemonLayout) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::SaveLayout { layout })?)
+    }
+
+    pub fn spawn_session(&self, request: SpawnSessionRequest) -> io::Result<SessionInfo> {
+        match self.request(DaemonRequest::SpawnSession { request })? {
+            DaemonResponse::SessionSpawned { session } => Ok(session),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected spawn response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn write_user(&self, id: SessionId, bytes: &[u8]) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::WriteUser {
+            id,
+            bytes_b64: BASE64.encode(bytes),
+        })?)
+    }
+
+    pub fn send_control_input(&self, id: SessionId, text: &str, submit: bool) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::SendControlInput {
+            id,
+            text: text.to_owned(),
+            submit,
+        })?)
+    }
+
+    pub fn resize(
+        &self,
+        id: SessionId,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+    ) -> io::Result<bool> {
+        match self.request(DaemonRequest::Resize {
+            id,
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+        })? {
+            DaemonResponse::Resize { changed } => Ok(changed),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected resize response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn scroll(&self, id: SessionId, delta_lines: i32) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::Scroll { id, delta_lines })?)
+    }
+
+    pub fn scroll_to_bottom(&self, id: SessionId) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::ScrollToBottom { id })?)
+    }
+
+    pub fn snapshot(&self, id: SessionId) -> io::Result<Snapshot> {
+        match self.request(DaemonRequest::Snapshot { id })? {
+            DaemonResponse::Snapshot { snapshot } => Ok(snapshot),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected snapshot response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn tail_lines(&self, id: SessionId, max_lines: usize) -> io::Result<Vec<String>> {
+        match self.request(DaemonRequest::TailLines { id, max_lines })? {
+            DaemonResponse::TailLines { lines } => Ok(lines),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected tail_lines response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn text_between(
+        &self,
+        id: SessionId,
+        start: Position,
+        end: Position,
+    ) -> io::Result<String> {
+        match self.request(DaemonRequest::TextBetween { id, start, end })? {
+            DaemonResponse::Text { text } => Ok(text),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected text_between response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn program_status(&self, id: SessionId) -> io::Result<ProgramStatusReply> {
+        match self.request(DaemonRequest::ProgramStatus { id })? {
+            DaemonResponse::ProgramStatus(reply) => Ok(reply),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected program_status response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn acknowledge_status(&self, id: SessionId) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::AcknowledgeStatus { id })?)
+    }
+
+    pub fn close_session(&self, id: SessionId) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::CloseSession { id })?)
+    }
+
+    pub fn telemetry_snapshot(&self) -> io::Result<Option<TelemetrySnapshot>> {
+        match self.request(DaemonRequest::TelemetrySnapshot)? {
+            DaemonResponse::Telemetry { snapshot } => Ok(snapshot),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected telemetry response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn set_telemetry_open(&self, open: bool) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::TelemetrySetOpen { open })?)
+    }
+
+    pub fn set_gate(&self, limit: usize) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::TelemetrySetGate { limit })?)
+    }
+
+    pub fn set_debug(&self, session_id: &str, enabled: bool) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::TelemetrySetDebug {
+            session_id: session_id.to_owned(),
+            enabled,
+        })?)
+    }
+
+    pub fn reset_stats(&self) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::TelemetryReset)?)
+    }
+
+    /// Requests a full daemon shutdown: terminates all session process groups
+    /// and removes the UDS socket.
+    pub fn shutdown(&self) -> io::Result<()> {
+        match self.request(DaemonRequest::Shutdown)? {
+            DaemonResponse::ShutdownAck | DaemonResponse::Ok => Ok(()),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected shutdown response: {other:?}"),
+            )),
+        }
+    }
+
+    /// Opens a dedicated subscription stream that pushes coalesced wake and
+    /// telemetry events from `hangard` to `on_push`.
+    pub fn subscribe(
+        &self,
+        on_push: impl Fn(DaemonPush) + Send + 'static,
+    ) -> io::Result<SubscriptionHandle> {
+        let mut stream = UnixStream::connect(&self.socket_path)?;
+        stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        let mut payload = serde_json::to_vec(&DaemonRequest::Subscribe)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        payload.push(b'\n');
+        stream.write_all(&payload)?;
+        stream.flush()?;
+
+        let reader_stream = stream.try_clone()?;
+        let mut reader = BufReader::new(reader_stream);
+        let mut ack = String::new();
+        reader.read_line(&mut ack)?;
+        let resp: DaemonResponse = serde_json::from_str(ack.trim())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        expect_ok(resp)?;
+
+        let handle = thread::Builder::new()
+            .name("hangard-sub".into())
+            .spawn(move || {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(push) = serde_json::from_str::<DaemonPush>(trimmed) {
+                                let done = matches!(push, DaemonPush::Shutdown);
+                                on_push(push);
+                                if done {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(SubscriptionHandle {
+            stream,
+            thread: Some(handle),
+        })
+    }
+}
+
+fn expect_ok(resp: DaemonResponse) -> io::Result<()> {
+    match resp {
+        DaemonResponse::Ok => Ok(()),
+        DaemonResponse::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected daemon response: {other:?}"),
+        )),
+    }
+}
+
+fn empty_snapshot() -> Snapshot {
+    Snapshot {
+        size: Size {
+            columns: 80,
+            rows: 24,
+        },
+        cells: Vec::new().into(),
+        cursor: None,
+        cursor_cell: None,
+        title: None,
+        bells: 0,
+        alternate_screen: false,
+        bracketed_paste: false,
+        application_cursor: false,
+        keyboard_flags: KeyboardFlags::NONE,
+        history: 0,
+        scroll_offset: 0,
+        exit: None,
+    }
+}
+
+/// [`SessionTransport`] backed by a remote `hangard` daemon over UDS.
+///
+/// Dropping this handle detaches cleanly without sending `SIGHUP` or closing
+/// the remote session.
+pub struct DaemonSessionTransport {
+    client: Arc<DaemonClient>,
+    id: SessionId,
+    cached_snapshot: Mutex<Arc<Snapshot>>,
+    cached_pid: Mutex<Option<u32>>,
+}
+
+impl DaemonSessionTransport {
+    pub fn new(client: Arc<DaemonClient>, id: SessionId) -> Self {
+        let initial = client.snapshot(id).unwrap_or_else(|_| empty_snapshot());
+        let initial_pid = client.program_status(id).ok().and_then(|r| r.pid);
+        Self {
+            client,
+            id,
+            cached_snapshot: Mutex::new(Arc::new(initial)),
+            cached_pid: Mutex::new(initial_pid),
+        }
+    }
+
+    pub fn session_id(&self) -> SessionId {
+        self.id
+    }
+}
+
+impl SessionTransport for DaemonSessionTransport {
+    fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
+        self.client.write_user(self.id, bytes)
+    }
+
+    fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
+        self.client.send_control_input(self.id, text, submit)
+    }
+
+    fn resize(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> io::Result<()> {
+        let _ = self.client.resize(self.id, cols, rows, cell_w, cell_h)?;
+        Ok(())
+    }
+
+    fn scroll(&self, delta_lines: i32) {
+        let _ = self.client.scroll(self.id, delta_lines);
+    }
+
+    fn scroll_to_bottom(&self) {
+        let _ = self.client.scroll_to_bottom(self.id);
+    }
+
+    fn snapshot(&self) -> Arc<Snapshot> {
+        let mut cached = self
+            .cached_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Ok(fresh) = self.client.snapshot(self.id) {
+            if **cached != fresh {
+                *cached = Arc::new(fresh);
+            }
+        }
+        Arc::clone(&cached)
+    }
+
+    fn tail_lines(&self, max_lines: usize) -> Vec<String> {
+        self.client
+            .tail_lines(self.id, max_lines)
+            .unwrap_or_default()
+    }
+
+    fn text_between(&self, start: Position, end: Position) -> String {
+        self.client
+            .text_between(self.id, start, end)
+            .unwrap_or_default()
+    }
+
+    fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+        self.client
+            .program_status(self.id)
+            .map(|r| (r.exit, r.status))
+            .unwrap_or((None, None))
+    }
+
+    fn acknowledge_status(&self) {
+        let _ = self.client.acknowledge_status(self.id);
+    }
+
+    fn pid(&self) -> Option<u32> {
+        let mut cached = self
+            .cached_pid
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pid) = *cached {
+            return Some(pid);
+        }
+        let pid = self.client.program_status(self.id).ok().and_then(|r| r.pid);
+        *cached = pid;
+        pid
+    }
+
+    fn terminate(&self) {
+        let _ = self.client.close_session(self.id);
+    }
+
+    fn user_input_seq(&self) -> u64 {
+        self.client
+            .program_status(self.id)
+            .map(|r| r.user_input_seq)
+            .unwrap_or(0)
+    }
+}

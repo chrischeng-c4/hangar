@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use surface::{Align, Length, Node, Role, Style};
+use surface::{Align, Color, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, DisplayContrast, Key, ModalDismissal, View};
 use surface_material::shape::LayoutDirection;
 use surface_material::{
@@ -14,13 +14,13 @@ use surface_material::{
 use weave_desktop::action;
 
 use crate::look::{
-    DIALOG, ERROR, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY,
-    SECONDARY_CONTAINER, SURFACE_HIGH,
+    DIALOG, DONE, ERROR, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY,
+    SECONDARY_CONTAINER, SURFACE_HIGH, SURFACE_LOWEST,
 };
 use crate::new_workspace::Form;
 use crate::sessions::Sessions;
-use crate::view::{group, mono, pad, spacer, symbol, V};
-use crate::Shared;
+use crate::view::{gap, group, inline, medium, mono, pad, spacer, symbol, text, V};
+use crate::{Hangar, Shared, Ui};
 
 const ROW_HEIGHT: f32 = 36.;
 /// The rows in sight; the list scrolls to the others.
@@ -237,4 +237,171 @@ fn list(form: &Form, state: Shared, sessions: &Rc<Sessions>) -> V {
     .children([column])
     .vertical_touch_scroll()
     .accessibility_scroll_pages()
+}
+
+/// Material 3 Quit Choice Dialog (`⌘Q` / window close) aligned with Stitch
+/// screen `2fd783aba7f2439891285dff2286e494` (`Hangar Material: Quit & Daemon
+/// Detach Dialog`).
+pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    let dialog = app.quit_dialog.as_ref()?;
+    let sessions = ui.as_ref()?;
+
+    let cancel_sessions = Rc::clone(sessions);
+    let cancel_action = move || {
+        let sessions = Rc::clone(&cancel_sessions);
+        action(move || crate::close_quit_dialog(state, &sessions))
+    };
+
+    let stop_sessions = Rc::clone(sessions);
+    let stop_action = action(move || crate::quit_stop_all(state, &stop_sessions));
+
+    let detach_sessions = Rc::clone(sessions);
+    let detach_action = action(move || crate::quit_detach(state, &detach_sessions));
+
+    let summary_text = if dialog.daemon_connected {
+        match dialog.daemon_pid {
+            Some(pid) => format!(
+                "hangard • live (PID {pid}) · {} 個執行中 Sessions",
+                dialog.live_sessions
+            ),
+            None => format!(
+                "hangard • live · {} 個執行中 Sessions",
+                dialog.live_sessions
+            ),
+        }
+    } else {
+        format!("{} 個執行中 Sessions", dialog.live_sessions)
+    };
+
+    let dot = group(
+        "",
+        Style::default()
+            .width(Length::Px(8.))
+            .height(Length::Px(8.))
+            .radius(4.)
+            .background(if dialog.daemon_connected {
+                DONE
+            } else {
+                PRIMARY
+            }),
+        [],
+    );
+    let status_chip = View::new(
+        Node::new(Role::Group, &summary_text)
+            .id("quit-dialog-summary")
+            .styled(
+                Style::row()
+                    .height(Length::Px(32.))
+                    .radius(16.)
+                    .gap(8.)
+                    .align(Align::Center)
+                    .background(SURFACE_HIGH),
+            ),
+    )
+    .children([
+        pad(12.),
+        dot,
+        mono(&summary_text, 12., ON_SURFACE),
+        pad(12.),
+    ]);
+
+    let headline = medium("離開 Hangar？", 20., ON_SURFACE);
+    let supporting = text(
+        "目前有執行中的終端機 session。選擇「僅關閉視窗」會讓 hangard 在背景保持所有程式運作，下次啟動 Hangar 時自動無縫接回。",
+        13.,
+        ON_SURFACE_VARIANT,
+    );
+
+    let cancel_btn = View::new(
+        Node::new(Role::Button, "取消").id("quit-cancel").styled(
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .foreground(ON_SURFACE_VARIANT)
+                .state_layer(ON_SURFACE),
+        ),
+    )
+    .children([pad(14.), medium("取消", 13., ON_SURFACE_VARIANT), pad(14.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(cancel_action());
+
+    let stop_btn = View::new(
+        Node::new(Role::Button, "全部停止並離開")
+            .id("quit-stop-all")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .border(1., ERROR)
+                    .foreground(ERROR)
+                    .state_layer(ERROR),
+            ),
+    )
+    .children([pad(14.), medium("全部停止並離開", 13., ERROR), pad(14.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(stop_action);
+
+    let detach_btn = View::new(
+        Node::new(Role::Button, "僅關閉視窗（保留 Sessions）")
+            .id("quit-detach")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .background(PRIMARY)
+                    .foreground(SURFACE_LOWEST)
+                    .state_layer(SURFACE_LOWEST),
+            ),
+    )
+    .children([
+        pad(16.),
+        medium("僅關閉視窗（保留 Sessions）", 13., SURFACE_LOWEST),
+        pad(16.),
+    ])
+    .cursor(CursorStyle::Pointer)
+    .on_press(detach_action);
+
+    let actions = inline(8., [cancel_btn, spacer(), stop_btn, detach_btn]);
+
+    let width = 540_f32.min((app.window.0 - 32.).max(360.));
+    let left = ((app.window.0 - width) / 2.).max(16.);
+    let top = ((app.window.1 - 240.) / 2.).max(48.);
+    let panel_style = Style::column()
+        .width(Length::Px(width))
+        .padding(24.)
+        .gap(14.)
+        .radius(28.)
+        .background(DIALOG)
+        .foreground(ON_SURFACE)
+        .absolute(Insets {
+            left: Length::Px(left),
+            top: Length::Px(top),
+            right: Length::Auto,
+            bottom: Length::Auto,
+        });
+
+    let panel = View::new(
+        Node::new(Role::Dialog, "離開 Hangar？")
+            .id("quit-dialog")
+            .styled(panel_style),
+    )
+    .children([headline, supporting, status_chip, gap(4.), actions]);
+
+    let backdrop = Node::new(Role::Group, "")
+        .id("quit-dialog-backdrop")
+        .styled(
+            Style::default()
+                .background(Color(0, 0, 0, 153))
+                .absolute(Insets::all(0.)),
+        );
+
+    Some(
+        panel
+            .modal_with_backdrop(backdrop, cancel_action())
+            .modal_dismissal(ModalDismissal::Escape)
+            .modal_initial_focus("quit-detach"),
+    )
 }

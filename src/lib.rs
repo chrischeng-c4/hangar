@@ -10,6 +10,8 @@
 
 use crate::strip::StripController;
 mod cells;
+pub mod daemon;
+pub mod daemon_client;
 mod dialog;
 mod folder;
 mod git_head;
@@ -38,11 +40,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use surface_app::{Key, Modifiers, Shortcut};
+use surface_app::{CloseDecision, Key, Modifiers, Shortcut};
 use surface_platform::Clipboard;
 use weave_desktop::{action, Action, Setup, WeaveApp};
 use weave_reactive::{effect, signal, ReadSignal, WriteSignal};
 
+use daemon::{DaemonLayout, DaemonStatus, DaemonTabLayout, DaemonWorkspaceLayout};
+use daemon_client::DaemonClient;
 use live::SessionId;
 pub use look::{fonts, FONT_FAMILY};
 use new_workspace::{Answer, Form};
@@ -276,6 +280,14 @@ impl Workspace {
     }
 }
 
+/// State of the Material 3 Quit Choice Dialog (`⌘Q` / window close).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuitDialog {
+    pub live_sessions: usize,
+    pub daemon_connected: bool,
+    pub daemon_pid: Option<u32>,
+}
+
 pub struct Hangar {
     pub workspaces: Vec<Workspace>,
     pub selected: usize,
@@ -283,6 +295,14 @@ pub struct Hangar {
     pub filter: String,
     /// The "New workspace" dialog, while it is open.
     form: Option<Form>,
+    /// The Material 3 Quit Choice Dialog, while it is open.
+    pub(crate) quit_dialog: Option<QuitDialog>,
+    /// True once the user confirmed quitting via the Quit Choice Dialog.
+    quit_confirmed: bool,
+    /// Whether this window is connected to a live `hangard` background daemon.
+    pub daemon_connected: bool,
+    /// PID of the connected `hangard` daemon, if any.
+    pub daemon_pid: Option<u32>,
     /// The size of the window.
     window: (f32, f32),
     /// Counts what the user did to show a tab.
@@ -328,6 +348,10 @@ impl Hangar {
             selected: 0,
             filter: String::new(),
             form: None,
+            quit_dialog: None,
+            quit_confirmed: false,
+            daemon_connected: false,
+            daemon_pid: None,
             window: WINDOW,
             moves: 0,
             strip_fade: (false, false),
@@ -429,6 +453,91 @@ impl Hangar {
             .selected
             .min(workspace.sessions.len().saturating_sub(1));
         Some(session)
+    }
+
+    /// Workspace & tab layout synced to `hangard` so a future GUI re-attach
+    /// restores exact workspace ordering, selection, and live session IDs.
+    fn daemon_layout(&self) -> DaemonLayout {
+        DaemonLayout {
+            selected: self.selected,
+            workspaces: self
+                .workspaces
+                .iter()
+                .map(|w| DaemonWorkspaceLayout {
+                    name: w.name.clone(),
+                    folder: w.folder.clone(),
+                    selected: w.selected,
+                    tabs: w
+                        .sessions
+                        .iter()
+                        .map(|s| DaemonTabLayout {
+                            folder: s.path.clone(),
+                            live: s.live,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Reconstructs workspaces and seamlessly re-attaches all live sessions
+    /// currently owned by `hangard`.
+    fn reattach_from_daemon(status: &DaemonStatus, sessions: &Sessions) -> Self {
+        let mut by_id: std::collections::BTreeMap<SessionId, &daemon::SessionInfo> =
+            status.sessions.iter().map(|s| (s.id, s)).collect();
+        let mut workspaces: Vec<Workspace> = Vec::new();
+        let mut selected = 0usize;
+
+        if let Some(layout) = &status.layout {
+            for ws_layout in &layout.workspaces {
+                let mut ws_sessions = Vec::new();
+                for tab in &ws_layout.tabs {
+                    if let Some(id) = tab.live {
+                        if let Some(info) = by_id.remove(&id) {
+                            ws_sessions.push(sessions.attach_existing(info));
+                            continue;
+                        }
+                    }
+                    let shown = tab
+                        .folder
+                        .as_deref()
+                        .map_or_else(|| "~".to_owned(), |p| sessions.shown_folder(p));
+                    let mut placeholder = Session::new(&shown, None, Program::Shell, Status::Idle);
+                    placeholder.path.clone_from(&tab.folder);
+                    ws_sessions.push(placeholder);
+                }
+                if !ws_sessions.is_empty() {
+                    let mut ws = Workspace::new(&ws_layout.name, ws_sessions);
+                    ws.folder.clone_from(&ws_layout.folder);
+                    ws.selected = ws_layout.selected.min(ws.sessions.len().saturating_sub(1));
+                    workspaces.push(ws);
+                }
+            }
+            selected = layout.selected;
+        }
+
+        // Attach any live sessions not present in the saved layout (e.g. spawned via CLI).
+        for info in by_id.into_values() {
+            let attached = sessions.attach_existing(info);
+            if let Some(ws) = workspaces.iter_mut().find(|w| w.name == info.workspace) {
+                ws.sessions.push(attached);
+            } else {
+                let name = if info.workspace.is_empty() {
+                    "home".to_owned()
+                } else {
+                    info.workspace.clone()
+                };
+                let mut ws = Workspace::new(&name, vec![attached]);
+                ws.folder = Some(info.folder.clone());
+                workspaces.push(ws);
+            }
+        }
+
+        let mut hangar = Self::new(workspaces);
+        hangar.selected = selected.min(hangar.workspaces.len().saturating_sub(1));
+        hangar.daemon_connected = true;
+        hangar.daemon_pid = Some(status.daemon_pid);
+        hangar
     }
 
     /// What of this is there again after a restart.
@@ -727,6 +836,7 @@ pub fn live_app_at(
         |_, _| {},
         Some(file),
         Arc::new(notify::NoopNotifier),
+        None,
     )
 }
 
@@ -739,7 +849,44 @@ pub fn live_app_with_notifier(
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
 ) -> WeaveApp {
-    window(wake, launch, clipboard, |_, _| {}, file, notifier)
+    window(wake, launch, clipboard, |_, _| {}, file, notifier, None)
+}
+
+/// [`live_app`] connected to an existing `hangard` daemon at `socket_path`
+/// (re-attaching live sessions on startup and detaching cleanly on exit).
+pub fn live_app_with_daemon(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+    socket_path: PathBuf,
+) -> WeaveApp {
+    let client = DaemonClient::connect(&socket_path).ok().map(Arc::new);
+    window(wake, launch, clipboard, |_, _| {}, file, notifier, client)
+}
+
+/// [`live_app`] that connects to or auto-spawns `hangard` at `socket_path`,
+/// falling back to in-process sessions if the daemon cannot be started.
+pub fn live_app_auto_daemon(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+    socket_path: PathBuf,
+) -> WeaveApp {
+    let client = match DaemonClient::connect_or_spawn(&socket_path) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(err) => {
+            eprintln!(
+                "hangar: cannot connect or spawn hangard at {}: {err}; using in-process sessions",
+                socket_path.display()
+            );
+            None
+        }
+    };
+    window(wake, launch, clipboard, |_, _| {}, file, notifier, client)
 }
 
 /// [`live_app`] that calls `before_read` with the typed text, on the thread
@@ -758,6 +905,7 @@ pub fn live_app_reading(
         before_read,
         None,
         Arc::new(notify::NoopNotifier),
+        None,
     )
 }
 
@@ -770,6 +918,7 @@ fn window(
     before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
+    daemon_client: Option<Arc<DaemonClient>>,
 ) -> WeaveApp {
     WeaveApp::new(wake, |cx| {
         // A terminal calls this from its I/O thread. It only queues the ID of
@@ -778,7 +927,7 @@ fn window(
         let (answered, answers) = cx.channel::<Answer>();
         let (telemetry_tx, telemetry_rx) = cx.channel::<TelemetrySnapshot>();
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
-        let sessions = Rc::new(Sessions::new(
+        let sessions = Rc::new(Sessions::new_with_daemon(
             launch,
             clipboard,
             woken,
@@ -786,6 +935,7 @@ fn window(
             telemetry_tx,
             sys_tx,
             Arc::new(before_read),
+            daemon_client,
         ));
         // Read before the window is there, so it holds up no use of it.
         let (kept, saver) = match file {
@@ -793,16 +943,39 @@ fn window(
             None => (None, None),
         };
         let kept_for_dedupe = kept.clone();
-        let mut hangar = match kept {
-            Some(saved) => Hangar::restored(&saved, |path| sessions.shown_folder(path)),
-            None => {
-                let home = Session::new("~", None, Program::Shell, Status::Idle);
-                Hangar::new(vec![Workspace::new("home", vec![home])])
-            }
+        let daemon_status = sessions.daemon_status();
+        let mut hangar = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
+            Hangar::reattach_from_daemon(&status, &sessions)
+        } else {
+            let mut h = match kept {
+                Some(saved) => Hangar::restored(&saved, |path| sessions.shown_folder(path)),
+                None => {
+                    let home = Session::new("~", None, Program::Shell, Status::Idle);
+                    Hangar::new(vec![Workspace::new("home", vec![home])])
+                }
+            };
+            h.daemon_connected = sessions.is_daemon_connected();
+            h.daemon_pid = sessions.daemon_pid();
+            h
         };
         hangar.start_shown(&sessions);
         let first = hangar.shown_live();
+        if sessions.is_daemon_connected() {
+            sessions.save_daemon_layout(hangar.daemon_layout());
+        }
         let (state, set_state) = signal(hangar);
+        if sessions.is_daemon_connected() {
+            let layout_sessions = Rc::clone(&sessions);
+            let last_layout = std::cell::RefCell::new(None::<DaemonLayout>);
+            effect(move || {
+                let next = state.with(Hangar::daemon_layout);
+                let mut last = last_layout.borrow_mut();
+                if last.as_ref() != Some(&next) {
+                    *last = Some(next.clone());
+                    layout_sessions.save_daemon_layout(next);
+                }
+            });
+        }
         if let Some(saver) = saver {
             // Runs after every change, but only forwards to the background
             // Saver when the persisted workspace/tab state actually changed.
@@ -833,6 +1006,7 @@ fn window(
             if state.with(|hangar| hangar.shown_live() == Some(id)) {
                 live.refresh();
             }
+            woken_sessions.sync_remote_location(id);
             let path = live.folder();
             let branch = live.branch();
             // Most wakes are for output, and change nothing of the window.
@@ -840,7 +1014,7 @@ fn window(
                 let folder = woken_sessions.shown_folder(&path);
                 set_state.update(|hangar| hangar.session_moved(id, path, folder, branch));
             }
-            let (exit, report) = (live.exit(), live.status());
+            let (exit, report) = live.program_status();
             if state.with(|hangar| hangar.is_outdated(id, exit, report.as_ref())) {
                 let mut pending = None;
                 set_state.update(|hangar| {
@@ -966,9 +1140,61 @@ fn view_of(
         }
         changed
     });
+    let close_ui = ui.clone();
+    cx.close_requested(move || {
+        if state.with(|hangar| hangar.quit_confirmed) {
+            return CloseDecision::Allow;
+        }
+        let Some(sessions) = &close_ui else {
+            return CloseDecision::Allow;
+        };
+        let live_sessions = sessions.live_session_count();
+        if live_sessions == 0 {
+            return CloseDecision::Allow;
+        }
+        let daemon_connected = sessions.is_daemon_connected();
+        let daemon_pid = sessions.daemon_pid();
+        set_state.update(|hangar| {
+            hangar.tab_list = false;
+            hangar.picker = None;
+            hangar.form = None;
+            hangar.quit_dialog = Some(QuitDialog {
+                live_sessions,
+                daemon_connected,
+                daemon_pid,
+            });
+        });
+        CloseDecision::Cancel
+    });
     let shortcut_ui = ui.clone();
     cx.shortcuts(move || shortcuts(state, set_state, &shortcut_ui));
     move || state.with(|hangar| view::window(hangar, (state, set_state), &ui))
+}
+
+pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>) {
+    let mut shown = None;
+    set_state.update(|hangar| {
+        hangar.quit_dialog = None;
+        shown = hangar.shown_live();
+    });
+    sessions.focus(shown);
+}
+
+pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
+    set_state.update(|hangar| {
+        hangar.quit_dialog = None;
+        hangar.quit_confirmed = true;
+    });
+    sessions.close_window();
+}
+
+pub(crate) fn quit_stop_all((_, set_state): Shared, sessions: &Rc<Sessions>) {
+    set_state.update(|hangar| {
+        hangar.quit_dialog = None;
+        hangar.quit_confirmed = true;
+    });
+    sessions.shutdown_all();
+    sessions.close_window();
 }
 
 /// An action that applies one change to the state.
@@ -1664,6 +1890,7 @@ fn shortcuts(
                         && hangar.form.is_none()
                         && !hangar.tab_list
                         && hangar.picker.is_none()
+                        && hangar.quit_dialog.is_none()
                 });
                 if should_close {
                     let mut shown = None;
