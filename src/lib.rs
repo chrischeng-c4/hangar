@@ -10,6 +10,8 @@
 
 use crate::strip::StripController;
 mod cells;
+pub mod cli;
+pub mod control;
 pub mod daemon;
 pub mod daemon_client;
 mod dialog;
@@ -18,6 +20,7 @@ mod git_head;
 mod input;
 mod live;
 mod look;
+pub mod mcp;
 mod new_workspace;
 pub mod notify;
 mod picker;
@@ -110,7 +113,10 @@ impl Program {
 
 /// What a tab with a shell shows: what its program reports, and without a
 /// report what is known of the shell.
-fn shown_state(exit: Option<ExitStatus>, report: Option<&ProgramStatus>) -> (Program, Status) {
+pub(crate) fn shown_state(
+    exit: Option<ExitStatus>,
+    report: Option<&ProgramStatus>,
+) -> (Program, Status) {
     let Some(report) = report else {
         let ended_well = exit.is_some_and(ExitStatus::success);
         let status = if ended_well {
@@ -136,7 +142,7 @@ fn shown_state(exit: Option<ExitStatus>, report: Option<&ProgramStatus>) -> (Pro
     (program, status)
 }
 
-fn shown_summary(report: Option<&ProgramStatus>) -> (Option<String>, Option<u8>) {
+pub(crate) fn shown_summary(report: Option<&ProgramStatus>) -> (Option<String>, Option<u8>) {
     let Some(report) = report else {
         return (None, None);
     };

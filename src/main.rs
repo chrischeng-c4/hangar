@@ -6,8 +6,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use hangar::cli::{self, CallerContext, Command};
+use hangar::control::{attach_control_plane, default_socket_path, ControlClient};
 use hangar::daemon::{default_pty_socket_path, DaemonServer};
 use hangar::daemon_client::DaemonClient;
+use hangar::mcp;
 use surface_app::Runtime;
 use surface_platform::{Clipboard, HostConfig, HostError, Options};
 
@@ -24,6 +27,37 @@ fn main() -> ExitCode {
 
     if args.get(1).map(String::as_str) == Some("daemon") {
         return run_daemon_cli(&args[2..]);
+    }
+
+    match cli::parse_args(&args[1..]) {
+        Ok(Some(Command::Mcp)) => match mcp::serve_stdio() {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hangar mcp: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Ok(Some(cmd)) => {
+            let client = ControlClient::from_env();
+            let caller = CallerContext::from_env();
+            match cli::execute(cmd, &client, &caller) {
+                Ok(out) => {
+                    if !out.is_empty() {
+                        println!("{out}");
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                Err(err) => {
+                    eprintln!("hangar: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("hangar: {err}");
+            return ExitCode::from(2);
+        }
     }
 
     match run_gui(&args) {
@@ -74,6 +108,17 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 Err(err) => {
                     eprintln!("hangard: failed to start at {}: {err}", socket.display());
                     return ExitCode::FAILURE;
+                }
+            };
+            let ctl_socket = default_socket_path();
+            let _ctl_server = match attach_control_plane(server.state().clone(), &ctl_socket) {
+                Ok(ctl) => Some(ctl),
+                Err(err) => {
+                    eprintln!(
+                        "hangard: warning: failed to bind control plane at {}: {err}",
+                        ctl_socket.display()
+                    );
+                    None
                 }
             };
             let state = server.state().clone();
