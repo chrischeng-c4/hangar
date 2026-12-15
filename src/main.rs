@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use hangar::auto_nudge::{attach_auto_nudge, AutoNudgeConfig};
 use hangar::cli::{self, CallerContext, Command};
 use hangar::control::{attach_control_plane, default_socket_path, ControlClient};
 use hangar::daemon::{default_pty_socket_path, DaemonServer};
@@ -121,6 +122,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                     None
                 }
             };
+            let _auto_nudge = attach_auto_nudge(server.state().clone(), AutoNudgeConfig::default());
             let state = server.state().clone();
             let watch_socket = socket.clone();
             let _watcher = std::thread::Builder::new()

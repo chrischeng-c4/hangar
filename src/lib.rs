@@ -9,7 +9,9 @@
 //! view reads that signal.
 
 use crate::strip::StripController;
+pub mod auto_nudge;
 mod cells;
+pub mod claude_session;
 pub mod cli;
 pub mod control;
 pub mod daemon;
@@ -203,6 +205,8 @@ pub struct Session {
     pub progress: Option<u8>,
     /// Number of active OSC 7501 sub-task records.
     pub subtasks: usize,
+    /// Inline notice shown when Hangar auto-nudged this Claude Code tab (#36).
+    pub auto_nudge_notice: Option<auto_nudge::AutoNudgeNotice>,
     /// How the program of the session ended.
     pub exit: Option<ExitStatus>,
     /// The user closed the notice about the fallback shell.
@@ -234,6 +238,7 @@ impl Session {
             task_summary: None,
             progress: None,
             subtasks: 0,
+            auto_nudge_notice: None,
             exit: None,
             fallback_dismissed: false,
             exit_dismissed: false,
@@ -332,6 +337,8 @@ pub struct Hangar {
     filter_focused: Cell<bool>,
     /// Row scroll offset into `telemetry.top_forms` for fixed-slot virtualization.
     pub telemetry_scroll: usize,
+    /// Global toggle for Claude Code Auto-Ask (`AskUserQuestion`) auto-nudge (#36).
+    pub auto_nudge_enabled: bool,
 }
 
 /// The size of the window until the host says another.
@@ -369,6 +376,7 @@ impl Hangar {
             telemetry_open: false,
             filter_focused: Cell::new(false),
             telemetry_scroll: 0,
+            auto_nudge_enabled: true,
         }
     }
 
@@ -1460,6 +1468,26 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         show(set_state, &ui, |hangar| {
             if let Some(session) = next {
                 hangar.open_session(session);
+            }
+        });
+    })
+}
+
+/// Toggles Claude Code Auto-Ask auto-nudge globally in the UI (#36).
+pub(crate) fn toggle_auto_nudge((_, set_state): Shared) -> Action {
+    action(move || {
+        set_state.update(|hangar| {
+            hangar.auto_nudge_enabled = !hangar.auto_nudge_enabled;
+        });
+    })
+}
+
+/// Dismisses the active tab's inline auto-nudge notice strip (#36).
+pub(crate) fn dismiss_auto_nudge_notice((_, set_state): Shared) -> Action {
+    action(move || {
+        set_state.update(|hangar| {
+            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
+                session.auto_nudge_notice = None;
             }
         });
     })

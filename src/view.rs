@@ -26,10 +26,10 @@ use crate::strip::{FADE, GAP};
 use crate::terminal::{BlockKind, ExitStatus};
 use crate::worktree_diff::{DiffBase, DiffLineKind};
 use crate::{
-    archive_finding, close_tab, close_tab_list, close_telemetry, open_tab, paste_finding,
-    run_session_review, select, select_diff_file, set_diff_base, set_review_agent,
-    set_session_view, start_again, telemetry_view, Hangar, Session, SessionView, Shared, Status,
-    Ui, Workspace,
+    archive_finding, close_tab, close_tab_list, close_telemetry, dismiss_auto_nudge_notice,
+    open_tab, paste_finding, run_session_review, select, select_diff_file, set_diff_base,
+    set_review_agent, set_session_view, start_again, telemetry_view, toggle_auto_nudge, Hangar,
+    Session, SessionView, Shared, Status, Ui, Workspace,
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
@@ -583,6 +583,9 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
             if let Some(strip) = osc7501_status_strip(session) {
                 parts.extend(strip);
             }
+            if let Some(strip) = auto_nudge_strip(session, state) {
+                parts.extend(strip);
+            }
             let body = match session.view {
                 SessionView::Chat => Live::view(&live, move || {
                     state.0.with(|hangar| hangar.filter_focused.set(false));
@@ -594,7 +597,14 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
             parts
         }
         Some(Tab::Failed(error)) => pane(failed(index, session.live, &error, state, ui)).into(),
-        None => pane(placeholder(session)).into(),
+        None => {
+            let mut parts = Vec::new();
+            if let Some(strip) = auto_nudge_strip(session, state) {
+                parts.extend(strip);
+            }
+            parts.extend(pane(placeholder(session)));
+            parts
+        }
     }
 }
 
@@ -1070,6 +1080,60 @@ fn osc7501_status_strip(session: &Session) -> Option<[V; 2]> {
     Some([inset(Style::row(), strip), gap(8.)])
 }
 
+/// 40px inline auto-nudge status strip (Stitch Screen `c63ede278bcb4b7792ba368670c0f8aa`):
+/// displays `Auto-nudged → AskUserQuestion (1.5s)`, `anti-loop 1/1`, and dismiss `×`.
+fn auto_nudge_strip(session: &Session, state: Shared) -> Option<[V; 2]> {
+    let notice = session.auto_nudge_notice.as_ref()?;
+    let secs = notice.debounce_ms as f32 / 1000.0;
+    let label = format!("Auto-nudged → AskUserQuestion ({secs:.1}s)");
+    let chip = View::new(
+        Node::new(Role::Group, "anti-loop 1/1")
+            .id("auto-nudge-antiloop")
+            .styled(
+                Style::row()
+                    .height(Length::Px(22.))
+                    .radius(999.)
+                    .align(Align::Center)
+                    .background(SECONDARY_CONTAINER),
+            ),
+    )
+    .children([
+        pad(8.),
+        mono("anti-loop 1/1", 11., ON_SECONDARY_CONTAINER),
+        pad(8.),
+    ]);
+    let dismiss = icon_button(
+        "auto-nudge-dismiss",
+        "Dismiss auto-nudge notice",
+        24.,
+        MaterialSymbol::Close,
+    )
+    .on_press(dismiss_auto_nudge_notice(state));
+
+    let style = Style::row()
+        .grow(1.)
+        .height(Length::Px(40.))
+        .radius(12.)
+        .gap(8.)
+        .align(Align::Center)
+        .background(SURFACE_HIGH);
+    let strip = View::new(
+        Node::new(Role::Group, &label)
+            .id("auto-nudge-strip")
+            .styled(style),
+    )
+    .children([
+        pad(10.),
+        symbol("auto-nudge-icon", MaterialSymbol::Bolt, PRIMARY),
+        medium(&label, 12., ON_SURFACE),
+        chip,
+        spacer(),
+        dismiss,
+        pad(8.),
+    ]);
+    Some([inset(Style::row(), strip), gap(8.)])
+}
+
 /// The look of the terminal pane where there is no terminal.
 fn pane_style() -> Style {
     Style::column()
@@ -1484,6 +1548,26 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
         ON_SURFACE_VARIANT
     };
     parts.push(spacer());
+    let (auto_label, auto_bg, auto_fg) = if app.auto_nudge_enabled {
+        ("Auto-Ask ON", SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
+    } else {
+        ("Auto-Ask OFF", SURFACE_HIGH, ON_SURFACE_VARIANT)
+    };
+    let auto_pill = control(
+        "info-auto-nudge",
+        auto_label,
+        Style::row()
+            .height(Length::Px(28.))
+            .radius(14.)
+            .align(Align::Center)
+            .background(auto_bg)
+            .foreground(auto_fg)
+            .state_layer(auto_fg),
+        [pad(10.), medium(auto_label, 11., auto_fg), pad(10.)],
+    )
+    .on_press(toggle_auto_nudge(state));
+    parts.push(auto_pill);
+    parts.push(pad(8.));
     parts.push(inline(
         6.,
         [
