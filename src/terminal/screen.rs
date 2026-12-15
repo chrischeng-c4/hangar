@@ -343,6 +343,55 @@ impl Screen {
         self.term.bounds_to_string(point(start), point(end))
     }
 
+    /// Reads up to `max_lines` logical bottom lines across scrollback history
+    /// and the active screen (independent of `display_offset`), trimming
+    /// trailing whitespace on each line and omitting unused blank screen rows
+    /// below the last non-empty line.
+    pub(super) fn tail_lines(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let screen_lines = self.size.screen_lines() as i32;
+        let cols = self.size.columns();
+        let mut lines = Vec::new();
+        let mut started = false;
+        let mut row_idx = screen_lines - 1;
+        let oldest = -history;
+        while row_idx >= oldest && lines.len() < max_lines {
+            let row = &grid[Line(row_idx)];
+            let mut text = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                if cell.flags.contains(Flags::HIDDEN) || cell.c == '\t' {
+                    text.push(' ');
+                } else {
+                    text.push(cell.c);
+                }
+            }
+            let trimmed = text.trim_end();
+            if !started {
+                if trimmed.is_empty() {
+                    row_idx -= 1;
+                    continue;
+                }
+                started = true;
+            }
+            lines.push(trimmed.to_owned());
+            row_idx -= 1;
+        }
+        lines.reverse();
+        lines
+    }
+
+    pub(super) fn bracketed_paste_enabled(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
     pub(super) fn size(&self) -> Size {
         self.size
     }

@@ -28,6 +28,7 @@ mod strip;
 pub mod sys_metrics;
 mod telemetry_view;
 pub mod terminal;
+pub mod transport;
 mod view;
 mod wake;
 pub mod worktree_diff;
@@ -480,9 +481,10 @@ impl Hangar {
         let Some(workspace) = self.workspaces.get_mut(self.selected) else {
             return;
         };
+        let workspace_name = workspace.name.clone();
         if let Some(session) = workspace.sessions.get_mut(workspace.selected) {
             if session.live.is_none() {
-                *session = sessions.open(session.path.as_deref());
+                *session = sessions.open(session.path.as_deref(), &workspace_name);
             }
         }
     }
@@ -1137,7 +1139,7 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
                 return;
             }
             match folder {
-                Ok(folder) => create_workspace(set_state, sessions, &folder),
+                Ok(folder) => create_workspace((state, set_state), sessions, &folder),
                 Err(reason) => set_state.update(|hangar| {
                     if let Some(form) = &mut hangar.form {
                         form.error = Some(reason);
@@ -1150,10 +1152,17 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
 }
 
 /// Closes the dialog and shows a new workspace with one shell in `folder`.
-fn create_workspace(state: WriteSignal<Hangar>, sessions: &Rc<Sessions>, folder: &Path) {
-    let session = sessions.open(Some(folder));
+fn create_workspace((state, set_state): Shared, sessions: &Rc<Sessions>, folder: &Path) {
+    let workspace_name = state.with(|hangar| {
+        hangar
+            .form
+            .as_ref()
+            .map(|form| form.name_for(folder))
+            .unwrap_or_default()
+    });
+    let session = sessions.open(Some(folder), &workspace_name);
     let ui = Some(Rc::clone(sessions));
-    show(state, &ui, |hangar| {
+    show(set_state, &ui, |hangar| {
         let Some(form) = hangar.form.take() else {
             return;
         };
@@ -1166,9 +1175,9 @@ fn create_workspace(state: WriteSignal<Hangar>, sessions: &Rc<Sessions>, folder:
 }
 
 /// A new tab: a shell in `folder`, or a sample one when nothing runs.
-fn new_session(ui: &Ui, folder: Option<PathBuf>) -> Session {
+fn new_session(ui: &Ui, folder: Option<PathBuf>, workspace: &str) -> Session {
     match ui {
-        Some(sessions) => sessions.open(folder.as_deref()),
+        Some(sessions) => sessions.open(folder.as_deref(), workspace),
         None => Session::new("~", None, Program::Shell, Status::Idle),
     }
 }
@@ -1176,7 +1185,13 @@ fn new_session(ui: &Ui, folder: Option<PathBuf>) -> Session {
 fn open_tab((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        let session = new_session(&ui, state.with(Hangar::folder));
+        let (folder, workspace) = state.with(|hangar| {
+            (
+                hangar.folder(),
+                hangar.current().map(|w| w.name.clone()).unwrap_or_default(),
+            )
+        });
+        let session = new_session(&ui, folder, &workspace);
         show(set_state, &ui, |hangar| hangar.open_session(session));
     })
 }
@@ -1201,7 +1216,15 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
                 sessions.close(id);
             }
         }
-        let next = (empty && ui.is_some()).then(|| new_session(&ui, state.with(Hangar::folder)));
+        let next = (empty && ui.is_some()).then(|| {
+            let (folder, workspace) = state.with(|hangar| {
+                (
+                    hangar.folder(),
+                    hangar.current().map(|w| w.name.clone()).unwrap_or_default(),
+                )
+            });
+            new_session(&ui, folder, &workspace)
+        });
         show(set_state, &ui, |hangar| {
             if let Some(session) = next {
                 hangar.open_session(session);
@@ -1304,12 +1327,21 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             return;
         };
         // A shell that did not start is tried again where it was to start.
-        let folder = match sessions.tab(id) {
-            Some(Tab::Failed(_)) => state.with(|hangar| hangar.path_of(id)),
-            _ => state.with(|hangar| hangar.folder_of(id)),
-        };
+        let (folder, workspace) = state.with(|hangar| {
+            let folder = match sessions.tab(id) {
+                Some(Tab::Failed(_)) => hangar.path_of(id),
+                _ => hangar.folder_of(id),
+            };
+            let workspace = hangar
+                .workspaces
+                .iter()
+                .find(|w| w.sessions.iter().any(|s| s.live == Some(id)))
+                .map(|w| w.name.clone())
+                .unwrap_or_default();
+            (folder, workspace)
+        });
         sessions.close(id);
-        let next = sessions.open(folder.as_deref());
+        let next = sessions.open(folder.as_deref(), &workspace);
         show(set_state, &ui, |hangar| {
             if let Some(session) = hangar.live_session(id) {
                 *session = next;

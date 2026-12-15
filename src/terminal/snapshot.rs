@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 /// A color as the program asked for it. The theme resolves it later.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Color {
     /// The default foreground or background of the theme.
     #[default]
@@ -14,7 +16,7 @@ pub enum Color {
 }
 
 /// Attributes of one cell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CellFlags(u8);
 
 impl CellFlags {
@@ -52,7 +54,7 @@ impl std::ops::BitOrAssign for CellFlags {
 }
 
 /// Kitty keyboard protocol progressive enhancement flags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KeyboardFlags(u8);
 
 impl KeyboardFlags {
@@ -111,7 +113,7 @@ impl std::ops::Not for KeyboardFlags {
 }
 
 /// One character cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
     /// `'\0'` in the second column of a wide character. Combining marks and
     /// the other parts of a joined emoji are not kept.
@@ -121,7 +123,7 @@ pub struct Cell {
     pub flags: CellFlags,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CursorShape {
     #[default]
     Block,
@@ -130,7 +132,7 @@ pub enum CursorShape {
     Underline,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub column: u16,
     pub row: u16,
@@ -140,7 +142,7 @@ pub struct Cursor {
 }
 
 /// The size of a terminal in character cells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
     pub columns: u16,
     pub rows: u16,
@@ -149,21 +151,21 @@ pub struct Size {
 /// A cell of the screen or of the history. Line 0 is the oldest line of the
 /// history, so a position keeps naming the same text while new output
 /// arrives, until the history is full.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Position {
     pub line: usize,
     pub column: u16,
 }
 
 /// The red, green and blue of the default colors of a terminal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultColors {
     pub foreground: (u8, u8, u8),
     pub background: (u8, u8, u8),
 }
 
 /// How the program in the terminal ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExitStatus {
     Code(i32),
     Signal(i32),
@@ -176,10 +178,11 @@ impl ExitStatus {
 }
 
 /// The visible screen at one moment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub size: Size,
     /// `columns * rows` cells in row order.
+    #[serde(with = "arc_cells")]
     pub cells: Arc<[Cell]>,
     /// `None` when the program hid the cursor or the view is scrolled away
     /// from it.
@@ -187,6 +190,7 @@ pub struct Snapshot {
     /// The column and row of the cursor, also when the program hid it: an
     /// input method writes there. `None` when the view is scrolled away.
     pub cursor_cell: Option<(u16, u16)>,
+    #[serde(with = "opt_arc_str")]
     pub title: Option<Arc<str>>,
     /// Bells since the start. Compare with the last value seen.
     pub bells: u64,
@@ -228,5 +232,44 @@ impl Snapshot {
     pub fn text(&self) -> String {
         let rows: Vec<String> = (0..self.size.rows).map(|row| self.row_text(row)).collect();
         rows.join("\n")
+    }
+}
+
+mod arc_cells {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::Cell;
+
+    pub fn serialize<S: Serializer>(cells: &Arc<[Cell]>, serializer: S) -> Result<S::Ok, S::Error> {
+        cells.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<[Cell]>, D::Error> {
+        let vec = Vec::<Cell>::deserialize(deserializer)?;
+        Ok(vec.into())
+    }
+}
+
+mod opt_arc_str {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        text: &Option<Arc<str>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        text.as_deref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<str>>, D::Error> {
+        let text = Option::<String>::deserialize(deserializer)?;
+        Ok(text.map(Into::into))
     }
 }

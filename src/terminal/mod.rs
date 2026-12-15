@@ -385,6 +385,19 @@ impl Terminal {
         self.shared.screen.lock().text_between(start, end)
     }
 
+    /// Reads up to `max_lines` logical bottom lines across scrollback history
+    /// and the active screen, trimming trailing whitespace on each line.
+    pub fn tail_lines(&self, max_lines: usize) -> Vec<String> {
+        self.shared.screen.lock().tail_lines(max_lines)
+    }
+
+    /// Whether the running program currently has bracketed paste mode
+    /// (`DECSET 2004`) enabled. Thread-safe and reads live terminal state
+    /// directly rather than any cached UI snapshot.
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.shared.screen.lock().bracketed_paste_enabled()
+    }
+
     /// What the programs in the terminal report of themselves with OSC 7501,
     /// of the most urgent record. `None` without a report.
     pub fn program_status(&self) -> Option<ProgramStatus> {

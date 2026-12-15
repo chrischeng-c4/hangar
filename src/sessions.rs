@@ -15,6 +15,7 @@ use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, Newest};
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
+use crate::transport;
 use crate::{folder, git_head, Launch, Program, Reading, Session, Status};
 
 /// Called before the dialog reads a folder.
@@ -123,10 +124,10 @@ impl Sessions {
 
     /// Starts a shell, in `folder` if one is given, and returns the tab that
     /// shows it.
-    pub fn open(&self, folder: Option<&Path>) -> Session {
+    pub fn open(&self, folder: Option<&Path>, workspace: &str) -> Session {
         let id = self.next.get();
         self.next.set(id + 1);
-        let tab = match self.start(id, folder) {
+        let tab = match self.start(id, folder, workspace) {
             Ok(tab) => tab,
             Err(error) => Tab::Failed(error.into()),
         };
@@ -154,11 +155,27 @@ impl Sessions {
         folder::shown(path, self.home.as_deref())
     }
 
-    fn start(&self, id: SessionId, folder: Option<&Path>) -> Result<Tab, String> {
+    fn start(&self, id: SessionId, folder: Option<&Path>, workspace: &str) -> Result<Tab, String> {
         let mut launch = (self.launch)()?;
         if let Some(folder) = folder {
             launch.options.cwd = folder.to_path_buf();
         }
+        // Unconditionally inject Hangar session identity & control-plane socket
+        // into every spawned PTY (including `$SHELL` fallback).
+        if !launch.options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
+            launch.options.env.push((
+                "HANGAR_SOCKET".into(),
+                transport::default_control_socket_path().into_os_string(),
+            ));
+        }
+        launch
+            .options
+            .env
+            .push(("HANGAR_WORKSPACE".into(), workspace.into()));
+        launch
+            .options
+            .env
+            .push(("HANGAR_SESSION_ID".into(), id.to_string().into()));
         if !launch.fallback && rush_bridge::is_rush_program(&launch.options.program) {
             self.ensure_rush_bridge(&launch.options.program);
             if let Some(bridge) = self.rush.borrow().as_ref() {
@@ -209,7 +226,7 @@ impl Sessions {
             .borrow()
             .iter()
             .filter_map(|(&id, tab)| match tab {
-                Tab::Running { live, .. } => Some((id, live.pid())),
+                Tab::Running { live, .. } => live.pid().map(|pid| (id, pid)),
                 Tab::Failed(_) => None,
             })
             .collect();

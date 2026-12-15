@@ -10,6 +10,7 @@
 use base64::alphabet::STANDARD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 
 /// The answer to the feature detection query. It names no states and no
 /// kinds, which means those of revision 0.4.
@@ -29,7 +30,7 @@ const MESSAGE_LIMIT: (usize, usize) = (2732, 2048);
 const TITLE_LIMIT: (usize, usize) = (256, 192);
 
 /// What a program says it does. A later state is more urgent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum State {
     Idle,
     Working,
@@ -47,7 +48,7 @@ impl State {
 }
 
 /// Why a program says it is blocked waiting on the user.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Permission,
     Question,
@@ -65,7 +66,7 @@ impl BlockKind {
 }
 
 /// The most urgent record of a terminal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatus {
     pub state: State,
     /// The program's name for itself, its own or that of a parent record.

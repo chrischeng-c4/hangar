@@ -1,0 +1,205 @@
+//! UI-independent session transport boundary.
+//!
+//! [`SessionTransport`] decouples [`crate::live::Live`] and control-plane
+//! callers from whether a session's PTY lives in-process ([`InProcessTransport`])
+//! or in a background `hangard` daemon process.
+
+use std::ffi::OsStr;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::input;
+use crate::terminal::{ExitStatus, Position, ProgramStatus, Snapshot, Terminal};
+
+/// Delay between pasting control-plane input and sending the trailing `\r`
+/// submit byte, so Ink / Claude Code / Codex TUIs finish ingesting multi-line
+/// bracketed pastes before treating `\r` as submit.
+pub const CONTROL_SUBMIT_DELAY: Duration = Duration::from_millis(35);
+
+/// Resolves the Control Plane UDS socket path using an explicit `HANGAR_SOCKET`
+/// override when non-empty, falling back to `/tmp/hangar-ctl-<euid>.sock`.
+pub fn resolve_control_socket_path(override_env: Option<&OsStr>) -> PathBuf {
+    if let Some(path) = override_env.filter(|v| !v.is_empty()) {
+        return PathBuf::from(path);
+    }
+    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/hangar-ctl-{uid}.sock"))
+}
+
+/// Returns the Control Plane UDS socket path for this user (honoring
+/// `HANGAR_SOCKET` when set and non-empty).
+pub fn default_control_socket_path() -> PathBuf {
+    resolve_control_socket_path(std::env::var_os("HANGAR_SOCKET").as_deref())
+}
+
+/// Abstract transport to a single running terminal session.
+///
+/// Implementations must be `Send + Sync` and strictly free of GUI types so
+/// both the in-process GUI and headless background daemon / control-plane
+/// services can share one boundary.
+pub trait SessionTransport: Send + Sync {
+    /// Sends bytes originating from human keyboard/clipboard input.
+    ///
+    /// Increments [`Self::user_input_seq`] monotonically on success for
+    /// non-empty writes.
+    fn write_user(&self, bytes: &[u8]) -> io::Result<()>;
+
+    /// Sends programmatic input (e.g. from the Control Plane or auto-nudge).
+    ///
+    /// Checks live bracketed-paste mode, encodes `text` with
+    /// [`crate::input::paste`], NEVER calls [`Self::acknowledge_status`], and
+    /// NEVER increments [`Self::user_input_seq`]. When `submit` is `true`,
+    /// writes a trailing `\r` after [`CONTROL_SUBMIT_DELAY`] (35 ms) so TUI
+    /// apps reliably submit multi-line bracketed pastes.
+    fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()>;
+
+    /// Resizes the terminal grid to `cols` × `rows` with optional cell pixel
+    /// dimensions `(cell_w, cell_h)`.
+    fn resize(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> io::Result<()>;
+
+    /// Scrolls the viewport into scrollback history. Positive `delta_lines`
+    /// scrolls up.
+    fn scroll(&self, delta_lines: i32);
+
+    /// Returns the viewport to the live bottom of the terminal.
+    fn scroll_to_bottom(&self);
+
+    /// Returns the latest immutable screen snapshot.
+    fn snapshot(&self) -> Arc<Snapshot>;
+
+    /// Returns up to `max_lines` logical bottom lines across scrollback
+    /// history and visible screen rows, with trailing whitespace trimmed.
+    fn tail_lines(&self, max_lines: usize) -> Vec<String>;
+
+    /// Extracts text between two scrollback/screen positions (inclusive).
+    fn text_between(&self, start: Position, end: Position) -> String;
+
+    /// Returns `(exit_status, program_status)` for this session.
+    fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>);
+
+    /// Marks terminal `Done` / `Error` OSC 7501 results as seen by the user.
+    fn acknowledge_status(&self);
+
+    /// Returns the OS PID of the root shell/program, if known.
+    fn pid(&self) -> Option<u32>;
+
+    /// Requests termination of the session without blocking.
+    fn terminate(&self);
+
+    /// Waits until a terminated session has finished exiting. Default is a
+    /// no-op for remote transports that do not own the child process directly.
+    fn wait(&self) {}
+
+    /// Monotonic counter incremented ONLY on [`Self::write_user`], never on
+    /// [`Self::send_control_input`].
+    fn user_input_seq(&self) -> u64;
+}
+
+/// In-process [`SessionTransport`] backed directly by a local [`Terminal`].
+pub struct InProcessTransport {
+    terminal: Arc<Terminal>,
+    user_input_seq: AtomicU64,
+}
+
+impl InProcessTransport {
+    pub fn new(terminal: Terminal) -> Self {
+        Self::from_arc(Arc::new(terminal))
+    }
+
+    pub fn from_arc(terminal: Arc<Terminal>) -> Self {
+        Self {
+            terminal,
+            user_input_seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn terminal(&self) -> &Arc<Terminal> {
+        &self.terminal
+    }
+}
+
+impl SessionTransport for InProcessTransport {
+    fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
+        self.terminal.write(bytes)?;
+        if !bytes.is_empty() {
+            self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
+        if text.is_empty() {
+            if submit {
+                self.terminal.write(b"\r")?;
+            }
+            return Ok(());
+        }
+        let bracketed = self.terminal.bracketed_paste_enabled();
+        let bytes = input::paste(text, bracketed);
+        self.terminal.write(&bytes)?;
+        if submit {
+            let weak = Arc::downgrade(&self.terminal);
+            let _ = std::thread::Builder::new()
+                .name("hangar-control-submit".into())
+                .spawn(move || {
+                    std::thread::sleep(CONTROL_SUBMIT_DELAY);
+                    if let Some(terminal) = weak.upgrade() {
+                        let _ = terminal.write(b"\r");
+                    }
+                });
+        }
+        Ok(())
+    }
+
+    fn resize(&self, cols: u16, rows: u16, _cell_w: u16, _cell_h: u16) -> io::Result<()> {
+        self.terminal.resize(cols, rows)
+    }
+
+    fn scroll(&self, delta_lines: i32) {
+        self.terminal.scroll(delta_lines);
+    }
+
+    fn scroll_to_bottom(&self) {
+        self.terminal.scroll_to_bottom();
+    }
+
+    fn snapshot(&self) -> Arc<Snapshot> {
+        self.terminal.snapshot()
+    }
+
+    fn tail_lines(&self, max_lines: usize) -> Vec<String> {
+        self.terminal.tail_lines(max_lines)
+    }
+
+    fn text_between(&self, start: Position, end: Position) -> String {
+        self.terminal.text_between(start, end)
+    }
+
+    fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+        (self.terminal.exit_status(), self.terminal.program_status())
+    }
+
+    fn acknowledge_status(&self) {
+        self.terminal.acknowledge_status();
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.terminal.pid())
+    }
+
+    fn terminate(&self) {
+        self.terminal.terminate();
+    }
+
+    fn wait(&self) {
+        self.terminal.wait();
+    }
+
+    fn user_input_seq(&self) -> u64 {
+        self.user_input_seq.load(Ordering::Acquire)
+    }
+}

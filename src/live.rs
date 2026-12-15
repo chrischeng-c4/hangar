@@ -22,6 +22,7 @@ use crate::terminal::{
     DefaultColors, ExitStatus, Position, ProgramStatus, Snapshot, SpawnOptions, Terminal,
     INPUT_LIMIT,
 };
+use crate::transport::{InProcessTransport, SessionTransport};
 use crate::{folder, git_head, input, look, wake};
 
 /// The least time between two wakes for a changed status of a program.
@@ -103,7 +104,7 @@ pub(crate) struct Live {
     folder: Arc<Mutex<PathBuf>>,
     /// The git branch of `folder`, as last read without spawning subprocesses.
     branch: Arc<Mutex<Option<String>>>,
-    terminal: Terminal,
+    transport: Arc<dyn SessionTransport>,
     shown: RefCell<Shown>,
     clipboard: Clipboard,
     drag: PointDragSession,
@@ -193,18 +194,38 @@ impl Live {
             move || statuses.request(),
         )
         .map_err(|error| error.to_string())?;
-        let shown = RefCell::new(Shown::new(terminal.snapshot()));
-        Ok(Rc::new(Self {
+        let transport: Arc<dyn SessionTransport> = Arc::new(InProcessTransport::new(terminal));
+        Ok(Self::from_transport(
+            session, visible, folder, branch, transport, clipboard,
+        ))
+    }
+
+    /// Constructs a [`Live`] view handle backed by any [`SessionTransport`].
+    pub fn from_transport(
+        session: SessionId,
+        visible: Arc<AtomicBool>,
+        folder: Arc<Mutex<PathBuf>>,
+        branch: Arc<Mutex<Option<String>>>,
+        transport: Arc<dyn SessionTransport>,
+        clipboard: Clipboard,
+    ) -> Rc<Self> {
+        let shown = RefCell::new(Shown::new(transport.snapshot()));
+        Rc::new(Self {
             ids: NodeIds::new(session),
             visible,
             folder,
             branch,
-            terminal,
+            transport,
             shown,
             clipboard,
             drag: PointDragSession::new(),
             queue: RefCell::new(None),
-        }))
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn transport(&self) -> &Arc<dyn SessionTransport> {
+        &self.transport
     }
 
     pub fn attach(&self, queue: Queue<Action>) {
@@ -219,15 +240,15 @@ impl Live {
         }
     }
 
-    /// The process id of the shell running in this session.
-    pub fn pid(&self) -> u32 {
-        self.terminal.pid()
+    /// The process id of the shell running in this session, if known.
+    pub fn pid(&self) -> Option<u32> {
+        self.transport.pid()
     }
 
-    /// How the program ended. Reads terminal state directly so hidden tabs
+    /// How the program ended. Reads transport state directly so hidden tabs
     /// do not need to rebuild a `CellGrid` just to report an exit.
     pub fn exit(&self) -> Option<ExitStatus> {
-        self.terminal.exit_status()
+        self.transport.program_status().0
     }
 
     #[cfg(test)]
@@ -237,7 +258,7 @@ impl Live {
 
     /// What the program reports of itself.
     pub fn status(&self) -> Option<ProgramStatus> {
-        self.terminal.program_status()
+        self.transport.program_status().1
     }
 
     /// The folder the shell is in, or was in when it could last be read.
@@ -264,12 +285,12 @@ impl Live {
 
     /// Ends the program without waiting for it.
     pub fn end(&self) {
-        self.terminal.terminate();
+        self.transport.terminate();
     }
 
     /// Waits until a program that was told to end is gone.
     pub fn wait_for_end(&self) {
-        self.terminal.wait();
+        self.transport.wait();
     }
 
     /// Asks for the keyboard focus, when the terminal is in the next view.
@@ -285,7 +306,7 @@ impl Live {
 
     /// Takes the screen as it is now.
     pub fn refresh(&self) {
-        let snapshot = self.terminal.snapshot();
+        let snapshot = self.transport.snapshot();
         let mut shown = self.shown.borrow_mut();
         if !Arc::ptr_eq(&snapshot, &shown.snapshot) {
             shown.snapshot = snapshot;
@@ -297,9 +318,15 @@ impl Live {
     /// must be built again.
     pub fn fit(&self, fit: CellGridFit) -> bool {
         let side = |count: u32| u16::try_from(count).unwrap_or(u16::MAX);
+        let px = |value: f32| value.round().clamp(0.0, f32::from(u16::MAX)) as u16;
         self.shown.borrow_mut().cell = fit.cell;
         let before = self.shown.borrow().snapshot.size;
-        if let Err(error) = self.terminal.resize(side(fit.columns), side(fit.rows)) {
+        if let Err(error) = self.transport.resize(
+            side(fit.columns),
+            side(fit.rows),
+            px(fit.cell.width),
+            px(fit.cell.height),
+        ) {
             eprintln!("hangar: cannot resize the terminal: {error}");
         }
         self.refresh();
@@ -316,9 +343,9 @@ impl Live {
     /// Sends what the user typed: the view returns to the bottom and the
     /// selection goes away.
     fn send(&self, bytes: &[u8]) {
-        self.terminal.acknowledge_status();
+        self.transport.acknowledge_status();
         // A program that ended or stopped reading takes no input.
-        if self.terminal.write(bytes).is_err() {
+        if self.transport.write_user(bytes).is_err() {
             return;
         }
         let (scrolled, selected) = {
@@ -331,7 +358,7 @@ impl Live {
             shown.redraw();
         }
         if scrolled {
-            self.terminal.scroll_to_bottom();
+            self.transport.scroll_to_bottom();
             self.refresh();
         }
     }
@@ -342,7 +369,7 @@ impl Live {
             return;
         };
         let (start, end) = selection.ordered();
-        let text = self.terminal.text_between(start, end);
+        let text = self.transport.text_between(start, end);
         if text.is_empty() {
             return;
         }
@@ -465,7 +492,7 @@ impl Live {
             lines as i32
         };
         if lines != 0 {
-            self.terminal.scroll(lines);
+            self.transport.scroll(lines);
             self.refresh();
         }
     }
