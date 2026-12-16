@@ -335,3 +335,47 @@ fn ime_composition_works_and_enter_committing_composition_does_not_select() {
         "Enter that commits an IME composition must not select or close"
     );
 }
+
+#[test]
+fn searches_and_displays_session_name_alongside_folder_and_branch() {
+    let mut named = Session::new(
+        "~/dev/test-platform",
+        Some("feat/console"),
+        Program::Claude,
+        Status::Running,
+    );
+    named.session_name = Some("qa:console".to_owned());
+    let other = Session::new("~/dev/billing", Some("main"), Program::Codex, Status::Idle);
+
+    let hangar = Hangar::new(vec![Workspace::new("Platform", vec![named, other])]);
+    let mut ui = Runtime::new(hangar::app(|| {}, hangar)).unwrap();
+    chord(&mut ui, "p");
+
+    assert_eq!(rows(&ui), ["qa:console", "billing"]);
+    let row0 = row_texts(&ui, "go-to-tab-row-0");
+    assert!(row0.iter().any(|t| t == "qa:console"), "{row0:?}");
+    assert!(row0.iter().any(|t| t == "~/dev/test-platform"), "{row0:?}");
+    assert!(row0.iter().any(|t| t == "feat/console"), "{row0:?}");
+    assert!(row0.iter().any(|t| t == "claude"), "{row0:?}");
+
+    // Search by session_name highlights the matched range.
+    ui.dispatch(Event::Text("QA:CON".into())).unwrap();
+    assert_eq!(rows(&ui), ["qa:console"]);
+    let match_node = ui
+        .dom()
+        .by_id("go-to-tab-match-0")
+        .expect("session_name match is highlighted");
+    assert_eq!(ui.dom().get(match_node).unwrap().name(), "qa:con");
+
+    // Search by folder basename still finds the named tab.
+    chord(&mut ui, "p");
+    chord(&mut ui, "p");
+    ui.dispatch(Event::Text("test-platform".into())).unwrap();
+    assert_eq!(rows(&ui), ["qa:console"]);
+
+    // Search by branch still finds the named tab.
+    chord(&mut ui, "p");
+    chord(&mut ui, "p");
+    ui.dispatch(Event::Text("feat/console".into())).unwrap();
+    assert_eq!(rows(&ui), ["qa:console"]);
+}

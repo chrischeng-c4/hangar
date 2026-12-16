@@ -46,7 +46,7 @@ use alacritty_terminal::sync::FairMutex;
 pub use shell::{default_shell, resolve_shell, Shell, ShellError, SHELL_VARIABLE};
 pub use snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
-    Position, Size, Snapshot,
+    LineSpan, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
 };
 pub use status::{BlockKind, ProgramStatus, State};
 
@@ -215,6 +215,34 @@ impl Shared {
         input.closed = true;
         input.bytes = VecDeque::new();
     }
+
+    fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut input = self.input();
+        if input.closed {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        if input.bytes.len() + bytes.len() > INPUT_LIMIT {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        input.bytes.extend(bytes);
+        drop(input);
+        self.queue.wake();
+        Ok(())
+    }
+}
+
+/// Lightweight cloneable handle for writing input bytes to a running terminal
+/// from background threads without owning [`Terminal`].
+#[derive(Clone)]
+pub struct TerminalWriter {
+    shared: Arc<Shared>,
+}
+
+impl TerminalWriter {
+    /// Queues `bytes` for the PTY without blocking.
+    pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.shared.write(bytes)
+    }
 }
 
 /// A running program and its screen. Dropping it terminates the program.
@@ -328,17 +356,14 @@ impl Terminal {
     /// when the program side is closed, or with `WouldBlock` when the program
     /// has left 16 MiB unread.
     pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let mut input = self.shared.input();
-        if input.closed {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
+        self.shared.write(bytes)
+    }
+
+    /// Returns a lightweight cloneable writer handle for asynchronous PTY writes.
+    pub fn writer(&self) -> TerminalWriter {
+        TerminalWriter {
+            shared: Arc::clone(&self.shared),
         }
-        if input.bytes.len() + bytes.len() > INPUT_LIMIT {
-            return Err(std::io::ErrorKind::WouldBlock.into());
-        }
-        input.bytes.extend(bytes);
-        drop(input);
-        self.shared.queue.wake();
-        Ok(())
     }
 
     /// Change the size of the PTY and of the screen. At least 2 columns and
@@ -376,6 +401,34 @@ impl Terminal {
 
     pub fn scroll_to_bottom(&self) {
         self.shared.screen.lock().scroll_to_bottom();
+    }
+
+    /// Clears saved scrollback history and returns the viewport to the bottom.
+    /// Take a new snapshot afterwards; the wake function is not called.
+    pub fn clear_scrollback(&self) {
+        self.shared.screen.lock().clear_scrollback();
+    }
+
+    /// Searches across history and screen lines using smart-case matching.
+    pub fn search(&self, query: &str) -> Vec<SearchMatch> {
+        self.shared.screen.lock().search(query)
+    }
+
+    /// Scrolls the viewport so `pos.line` is visible (centered when possible).
+    /// Take a new snapshot afterwards; the wake function is not called.
+    pub fn scroll_to_position(&self, pos: Position) {
+        self.shared.screen.lock().scroll_to_position(pos);
+    }
+
+    /// Reads one physical row (0 = oldest line of history) with wide-char
+    /// spacers omitted and each character mapped to its inclusive grid span.
+    pub fn line_span(&self, line: usize) -> Option<LineSpan> {
+        self.shared.screen.lock().line_span(line)
+    }
+
+    /// Reconstructs the wrapped logical line containing `line`.
+    pub fn logical_line(&self, line: usize) -> Option<LogicalLine> {
+        self.shared.screen.lock().logical_line(line)
     }
 
     /// The text from `start` to `end`, both included, on the screen or in
@@ -426,10 +479,163 @@ impl Drop for Terminal {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn snapshot_from_vt(columns: u16, rows: u16, bytes: &[u8]) -> Snapshot {
+    let mut screen = screen::Screen::new(clamp(columns, rows), 0, None);
+    let mut parser = screen::Parser::default();
+    screen.advance(&mut parser, bytes, || None);
+    (*screen.snapshot()).clone()
+}
+
 impl fmt::Debug for Terminal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Terminal")
             .field("pid", &self.pid)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn spawn_sh(script: &str, cols: u16, rows: u16) -> (Terminal, mpsc::Receiver<()>) {
+        let mut opts = SpawnOptions::new("/bin/sh", "/")
+            .args(["-c", script])
+            .env("PATH", "/usr/bin:/bin")
+            .size(cols, rows);
+        opts.inherit_env = false;
+        let (tx, rx) = mpsc::channel();
+        let terminal = Terminal::spawn(opts, move || {
+            let _ = tx.send(());
+        })
+        .expect("spawn");
+        (terminal, rx)
+    }
+
+    fn wait_for(
+        terminal: &Terminal,
+        rx: &mpsc::Receiver<()>,
+        pred: impl Fn(&Snapshot) -> bool,
+    ) -> Arc<Snapshot> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let snap = terminal.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                rx.recv_timeout(left).is_ok(),
+                "timed out; exit={:?}\n{}",
+                snap.exit,
+                snap.text()
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_tracks_mouse_sgr_alternate_scroll_and_kitty_keyboard_modes() {
+        let script = "printf '\\033[?1000h\\033[?1006h\\033[>1uREADY1\\n'; \
+                      read x; \
+                      printf '\\033[?1002hREADY2\\n'; \
+                      read x; \
+                      printf '\\033[?1003h\\033[?1007lREADY3\\n'; \
+                      read x";
+        let (term, rx) = spawn_sh(script, 80, 10);
+
+        let snap = wait_for(&term, &rx, |s| s.text().contains("READY1"));
+        assert_eq!(snap.mouse_mode, MouseMode::Click);
+        assert!(snap.sgr_mouse);
+        assert!(snap.alternate_scroll);
+        assert!(snap.keyboard_flags.contains(KeyboardFlags::DISAMBIGUATE));
+
+        term.write(b"\r").unwrap();
+        let snap = wait_for(&term, &rx, |s| s.text().contains("READY2"));
+        assert_eq!(snap.mouse_mode, MouseMode::Drag);
+        assert!(snap.sgr_mouse);
+
+        term.write(b"\r").unwrap();
+        let snap = wait_for(&term, &rx, |s| s.text().contains("READY3"));
+        assert_eq!(snap.mouse_mode, MouseMode::Motion);
+        assert!(!snap.alternate_scroll);
+    }
+
+    #[test]
+    fn clear_scrollback_clears_history_and_returns_to_bottom() {
+        let script = "i=0; while [ $i -lt 40 ]; do echo row-$i; i=$((i+1)); done; echo DONE";
+        let (term, rx) = spawn_sh(script, 40, 8);
+        let snap = wait_for(&term, &rx, |s| {
+            s.exit.is_some() && s.text().contains("DONE")
+        });
+        assert!(snap.history > 0, "expected scrollback history");
+
+        term.scroll(10);
+        let scrolled = term.snapshot();
+        assert!(scrolled.scroll_offset > 0);
+
+        term.clear_scrollback();
+        let cleared = term.snapshot();
+        assert_eq!(cleared.history, 0);
+        assert_eq!(cleared.scroll_offset, 0);
+        assert!(cleared.text().contains("DONE"));
+    }
+
+    #[test]
+    fn search_is_smart_case_handles_wide_chars_and_scroll_to_position_centers() {
+        let script = "echo 'Alpha beta'; \
+                      echo 'a中b alpha'; \
+                      i=0; while [ $i -lt 30 ]; do echo filler-$i; i=$((i+1)); done; \
+                      echo 'ALPHA end'";
+        let (term, rx) = spawn_sh(script, 40, 8);
+        let snap = wait_for(&term, &rx, |s| {
+            s.exit.is_some() && s.text().contains("ALPHA end")
+        });
+        assert!(snap.history > 10);
+
+        // Lowercase query -> case-insensitive smart-case.
+        let lower = term.search("alpha");
+        assert_eq!(lower.len(), 3, "matches: {lower:?}");
+        assert!(lower[0].start < lower[1].start && lower[1].start < lower[2].start);
+
+        // Uppercase query -> case-sensitive smart-case.
+        let upper = term.search("ALPHA");
+        assert_eq!(upper.len(), 1, "matches: {upper:?}");
+        assert_eq!(upper[0].start.line, lower[2].start.line);
+
+        // Wide character match spans both cells of `中` (column 1..=2).
+        let wide = term.search("中b");
+        assert_eq!(wide.len(), 1, "wide matches: {wide:?}");
+        assert_eq!(wide[0].start.column, 1);
+        assert_eq!(wide[0].end.column, 3);
+
+        // Scrolling to the earliest match in scrollback brings it into view.
+        term.scroll_to_position(lower[0].start);
+        let scrolled = term.snapshot();
+        assert!(scrolled.scroll_offset > 0);
+        assert!(scrolled.text().contains("Alpha beta"));
+    }
+
+    #[test]
+    fn line_span_and_logical_line_reconstruct_wrapped_rows() {
+        let script = "printf '0123456789abcdefghijKLMNO\\nshort\\n'";
+        let (term, rx) = spawn_sh(script, 10, 8);
+        let snap = wait_for(&term, &rx, |s| {
+            s.exit.is_some() && s.text().contains("short")
+        });
+
+        let first_line = snap.history;
+        let span0 = term.line_span(first_line).unwrap();
+        assert!(span0.wrapped);
+        assert_eq!(span0.text, "0123456789");
+
+        let logical = term.logical_line(first_line + 1).unwrap();
+        assert_eq!(logical.start_line, first_line);
+        assert_eq!(logical.end_line, first_line + 2);
+        assert_eq!(logical.text, "0123456789abcdefghijKLMNO");
+        assert_eq!(logical.cells.len(), logical.text.len());
     }
 }

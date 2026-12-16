@@ -5,14 +5,20 @@
 //! Surface's Material components keep a 48px touch target, and the design is
 //! drawn with 20px to 36px controls.
 
+use std::rc::Rc;
 use std::sync::OnceLock;
 
-use surface::{Align, Color, EdgeFade, Insets, Length, Node, Role, Style};
-use surface_app::{CursorStyle, View};
+use surface::{Align, Color, EdgeFade, Insets, Length, Node, Rect, Role, Style};
+use surface_app::{CursorStyle, Key, Modifiers, View};
 use surface_material::{IconSize, MaterialSymbol, Theme, VectorIcon};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use weave_desktop::{action, Action};
+use weave_surface::desktop::{
+    context_menu, context_menu_custom, menu_separator, place_menu, BannerSeverity, BannerView,
+    Density, DesktopMenuItem, LayoutDirection, MenuAnchor, MenuAtOptions, SegmentedChoice,
+    SegmentedControl,
+};
 
 use crate::live::Live;
 use crate::look::{
@@ -22,14 +28,21 @@ use crate::look::{
 };
 use crate::review::{Finding, ReviewAgent, Severity};
 use crate::sessions::Tab;
+use crate::sort::SortOrder;
 use crate::strip::{FADE, GAP};
 use crate::terminal::{BlockKind, ExitStatus};
 use crate::worktree_diff::{DiffBase, DiffLineKind};
 use crate::{
-    archive_finding, close_tab, close_tab_list, close_telemetry, dismiss_auto_nudge_notice,
-    open_tab, paste_finding, run_session_review, select, select_diff_file, set_diff_base,
-    set_review_agent, set_session_view, start_again, telemetry_view, toggle_auto_nudge, Hangar,
-    Session, SessionView, Shared, Status, Ui, Workspace,
+    archive_finding, close_search, close_tab, close_tab_list, close_tab_menu, close_telemetry,
+    close_workspace_menu, close_workspace_sort_menu, dismiss_auto_nudge_notice,
+    move_selected_workspace, move_tab_at, move_workspace_at, open_app_settings,
+    open_quick_tab_picker, open_tab, open_tab_menu, open_tab_settings, open_workspace_menu,
+    open_workspace_settings, open_workspace_settings_for, paste_finding, reopen_closed_tab,
+    request_close_workspace, request_close_workspace_at, run_session_review, select,
+    select_diff_file, set_current_tab_sort, set_diff_base, set_review_agent, set_session_view,
+    set_workspace_sort_action, start_again, step_search, telemetry_view, toggle_pin_tab,
+    toggle_pin_workspace, toggle_workspace_sort_menu, update_search_query, AutoNudgeSource, Hangar,
+    Program, Session, SessionView, Shared, Status, Ui, Workspace,
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
@@ -39,9 +52,33 @@ const TAB_HEIGHT: f32 = 36.;
 /// The space to the right of the tabs and the terminal.
 const MARGIN: f32 = 8.;
 const COUNT_WIDTH: f32 = 56.;
+const COUNT_SORTED_WIDTH: f32 = 72.;
 const NEW_TAB_SIZE: f32 = 32.;
-const TAB_LIST_WIDTH: f32 = 240.;
+const QUICK_TAB_SIZE: f32 = 28.;
+const TAB_LIST_WIDTH: f32 = 280.;
+const TAB_LIST_REOPEN_FOOTER_HEIGHT: f32 = 37.;
+const TAB_MENU_WIDTH: f32 = 176.;
+const WORKSPACE_MENU_WIDTH: f32 = 196.;
+const WORKSPACE_SORT_MENU_WIDTH: f32 = 188.;
 const TAB_ROW_HEIGHT: f32 = 36.;
+
+fn menu_compact_padding() -> f32 {
+    use weave_surface::desktop::tokens::components::menu as tok;
+    dialog_theme().density.scale_padding(
+        tok::CONTAINER_PADDING_BLOCK,
+        tok::MIN_CONTAINER_PADDING_BLOCK,
+    )
+}
+
+fn tab_list_sort_header_height() -> f32 {
+    use weave_surface::desktop::tokens::components::segmented_button as tok;
+    // Dense segmented face height + 2×5 dp exterior focus outset + 4 dp gap + 1 dp divider.
+    const SEGMENTED_FOCUS_OUTSET: f32 = 5.;
+    Density::Dense.scale_height(tok::HEIGHT, tok::MIN_VISUAL_HEIGHT)
+        + 2. * SEGMENTED_FOCUS_OUTSET
+        + 4.
+        + 1.
+}
 
 pub(crate) type V = View<Action>;
 
@@ -57,6 +94,16 @@ pub(crate) fn symbol(id: &str, symbol: MaterialSymbol, color: Color) -> V {
     icon(id, symbol.icon(), color)
 }
 
+/// How an agent / program looks: its Material Symbol icon and subtle distinct tint.
+pub(crate) fn agent_look(program: Program) -> (MaterialSymbol, Color) {
+    match program {
+        Program::Claude => (MaterialSymbol::Star, Color(232, 145, 108, 255)),
+        Program::Codex => (MaterialSymbol::Code, Color(82, 209, 138, 255)),
+        Program::Agy => (MaterialSymbol::Bolt, Color(168, 139, 250, 255)),
+        Program::Shell => (MaterialSymbol::Terminal, ON_SURFACE_VARIANT),
+    }
+}
+
 /// How a status looks: its icon and color.
 fn status_look(status: Status) -> (&'static VectorIcon, Color) {
     match status {
@@ -64,7 +111,7 @@ fn status_look(status: Status) -> (&'static VectorIcon, Color) {
         Status::Waiting => (MaterialSymbol::HourglassEmpty.icon(), WAITING),
         Status::Running => (MaterialSymbol::PlayArrow.icon(), RUNNING),
         Status::Done => (MaterialSymbol::CheckCircle.icon(), DONE),
-        Status::Idle => (MaterialSymbol::Terminal.icon(), OUTLINE),
+        Status::Idle => (MaterialSymbol::Remove.icon(), OUTLINE),
     }
 }
 
@@ -168,15 +215,25 @@ fn control(id: &str, name: &str, style: Style, children: impl IntoIterator<Item 
 }
 
 fn icon_button(id: &str, name: &str, diameter: f32, artwork: MaterialSymbol) -> V {
+    icon_button_colored(id, name, diameter, artwork, ON_SURFACE_VARIANT)
+}
+
+fn icon_button_colored(
+    id: &str,
+    name: &str,
+    diameter: f32,
+    artwork: MaterialSymbol,
+    color: Color,
+) -> V {
     let style = Style::row()
         .width(Length::Px(diameter))
         .height(Length::Px(diameter))
         .radius(diameter / 2.)
         .align(Align::Center)
         .justify(Align::Center)
-        .foreground(ON_SURFACE_VARIANT)
+        .foreground(color)
         .state_layer(ON_SURFACE);
-    let art = symbol(&format!("{id}-symbol"), artwork, ON_SURFACE_VARIANT);
+    let art = symbol(&format!("{id}-symbol"), artwork, color);
     control(id, name, style, [art])
 }
 
@@ -224,8 +281,13 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
         [top_bar(app, state, ui), body]
             .into_iter()
             .chain(dialog(app, state, ui))
+            .chain(crate::dialog::app_settings_dialog(app, state, ui))
+            .chain(crate::dialog::tab_settings_dialog(app, state, ui))
             .chain(crate::dialog::quit_dialog(app, state, ui))
             .chain(tab_list(app, state, ui))
+            .chain(tab_context_menu(app, state, ui))
+            .chain(workspace_sort_menu(app, state, ui))
+            .chain(workspace_context_menu(app, state, ui))
             .chain(crate::picker::view(app, state, ui)),
     )
 }
@@ -235,7 +297,17 @@ fn dialog_theme() -> &'static Theme {
 }
 
 fn dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
-    crate::dialog::new_workspace(app.form.as_ref()?, state, ui.as_ref()?)
+    if let Some(form) = app.form.as_ref() {
+        return crate::dialog::workspace_dialog(form, app.window, state, ui);
+    }
+    if let Some(picker) = app.quick_tab_picker.as_ref() {
+        return crate::dialog::quick_tab_picker(picker, app.window, state, ui);
+    }
+    if let Some(index) = app.close_confirm {
+        let workspace = app.workspaces.get(index)?;
+        return crate::dialog::close_workspace_confirm(workspace, app.window, state, ui);
+    }
+    None
 }
 
 /// The round button that opens the "New workspace" dialog.
@@ -253,7 +325,12 @@ fn new_workspace_button(state: Shared, ui: &Ui) -> V {
     let button = control("new-workspace", "New workspace", style, [art]);
     // Sample data has nothing to make a workspace from.
     match ui {
-        Some(_) => button.on_press(crate::open_workspace_dialog(state)),
+        Some(sessions) => {
+            let sessions = Rc::clone(sessions);
+            button.on_press(action(move || {
+                crate::open_workspace_dialog(state, &sessions)
+            }))
+        }
         None => button,
     }
 }
@@ -261,7 +338,61 @@ fn new_workspace_button(state: Shared, ui: &Ui) -> V {
 /// The window keeps the title bar of macOS, so this has no window controls.
 fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let title = app.current().map_or("hangar", |w| w.name.as_str());
-    let mut left: Vec<V> = vec![medium(title, 14., ON_SURFACE)];
+    let mut left_items: Vec<V> = if let Some(current_ws) = app.current() {
+        let can_move_up = app.can_move_workspace(app.selected, -1);
+        let can_move_down = app.can_move_workspace(app.selected, 1);
+        let settings = icon_button(
+            "rename-workspace",
+            "Workspace settings",
+            24.,
+            MaterialSymbol::Edit,
+        )
+        .on_press(open_workspace_settings(state, ui));
+        let move_up = icon_button_colored(
+            "move-workspace-up",
+            "Move workspace up",
+            24.,
+            MaterialSymbol::KeyboardArrowUp,
+            if can_move_up {
+                ON_SURFACE_VARIANT
+            } else {
+                OUTLINE
+            },
+        )
+        .on_press(move_selected_workspace(state, ui, -1));
+        let move_down = icon_button_colored(
+            "move-workspace-down",
+            "Move workspace down",
+            24.,
+            MaterialSymbol::KeyboardArrowDown,
+            if can_move_down {
+                ON_SURFACE_VARIANT
+            } else {
+                OUTLINE
+            },
+        )
+        .on_press(move_selected_workspace(state, ui, 1));
+        let mut items = vec![
+            medium(title, 14., ON_SURFACE),
+            pad(4.),
+            settings,
+            move_up,
+            move_down,
+        ];
+        if !current_ws.pinned {
+            let close = icon_button(
+                "close-workspace",
+                "Close workspace",
+                24.,
+                MaterialSymbol::Close,
+            )
+            .on_press(request_close_workspace(state, ui));
+            items.push(close);
+        }
+        items
+    } else {
+        vec![medium(title, 14., ON_SURFACE)]
+    };
     if app.daemon_connected {
         let dot = group(
             "",
@@ -285,8 +416,10 @@ fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
                 ),
         )
         .children([pad(8.), dot, mono("hangard • live", 11., DONE), pad(8.)]);
-        left.push(badge);
+        left_items.push(pad(6.));
+        left_items.push(badge);
     }
+    let left = inline(4., left_items);
     let mut right: Vec<V> = Vec::new();
     let failed_count = app.count(Status::Failed);
     if failed_count > 0 {
@@ -343,7 +476,7 @@ fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
         "title-bar",
         TOP_BAR_HEIGHT,
         16.,
-        [inline(10., left), spacer(), inline(8., right)],
+        [left, spacer(), inline(8., right)],
     )
 }
 
@@ -387,29 +520,93 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
         ],
     );
 
+    let sort_btn = icon_button_colored(
+        "workspace-sort",
+        "Sort workspaces",
+        32.,
+        MaterialSymbol::Sort,
+        if app.workspace_sort != SortOrder::Manual {
+            PRIMARY
+        } else {
+            ON_SURFACE_VARIANT
+        },
+    )
+    .on_press(toggle_workspace_sort_menu(state));
+
     let top = group(
         "",
-        Style::row().gap(8.).align(Align::Center),
-        [search, new_workspace_button(state, ui)],
+        Style::row().gap(6.).align(Align::Center),
+        [search, sort_btn, new_workspace_button(state, ui)],
     );
 
     let visible = app.visible();
     let rows: Vec<V> = if visible.is_empty() {
         vec![text("No workspace matches.", 12., ON_SURFACE_VARIANT)]
     } else {
-        visible
-            .into_iter()
-            .map(|index| {
-                let selected = index == app.selected;
-                workspace_row(index, &app.workspaces[index], selected, state, ui)
-            })
-            .collect()
+        let mut pinned_rows = Vec::new();
+        let mut unpinned_rows = Vec::new();
+        for index in visible {
+            let selected = index == app.selected;
+            let row = workspace_row(index, &app.workspaces[index], selected, state, ui);
+            if app.workspaces[index].pinned {
+                pinned_rows.push(row);
+            } else {
+                unpinned_rows.push(row);
+            }
+        }
+        let mut out = Vec::with_capacity(pinned_rows.len() + unpinned_rows.len() + 1);
+        let has_both = !pinned_rows.is_empty() && !unpinned_rows.is_empty();
+        out.extend(pinned_rows);
+        if has_both {
+            out.push(pinned_workspaces_divider());
+        }
+        out.extend(unpinned_rows);
+        out
     };
     let list = group("", Style::column().gap(4.), rows);
+    let settings_bg = if app.app_settings_open {
+        SECONDARY_CONTAINER
+    } else {
+        Color(0, 0, 0, 0)
+    };
+    let settings_fg = if app.app_settings_open {
+        ON_SECONDARY_CONTAINER
+    } else {
+        ON_SURFACE_VARIANT
+    };
+    let settings_btn = control(
+        "app-settings-button",
+        "App settings",
+        Style::row()
+            .height(Length::Px(36.))
+            .radius(10.)
+            .gap(8.)
+            .align(Align::Center)
+            .background(settings_bg)
+            .foreground(settings_fg)
+            .state_layer(ON_SURFACE),
+        [
+            pad(10.),
+            symbol("app-settings-icon", MaterialSymbol::Settings, settings_fg),
+            medium("Settings", 12., settings_fg),
+            spacer(),
+            mono("⌘,", 11., ON_SURFACE_VARIANT),
+            pad(10.),
+        ],
+    )
+    .on_press(open_app_settings(state, ui));
     let column = group(
         "",
         Style::column().grow(1.).clip(true),
-        [gap(4.), top, gap(12.), list],
+        [
+            gap(4.),
+            top,
+            gap(12.),
+            list,
+            spacer(),
+            settings_btn,
+            gap(8.),
+        ],
     );
     View::new(
         Node::new(Role::Navigation, "Workspaces")
@@ -419,17 +616,55 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
     .children([pad(12.), column, pad(12.)])
 }
 
+fn pinned_workspaces_divider() -> V {
+    let line = View::new(
+        Node::new(Role::Group, "")
+            .id("pinned-workspaces-divider")
+            .styled(
+                Style::default()
+                    .grow(1.)
+                    .height(Length::Px(1.))
+                    .background(Color(255, 255, 255, 36)),
+            ),
+    );
+    group(
+        "",
+        Style::row().height(Length::Px(9.)).align(Align::Center),
+        [pad(8.), line, pad(8.)],
+    )
+}
+
 fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Shared, ui: &Ui) -> V {
     let (name_color, count_color) = if selected {
         (ON_SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
     } else {
         (ON_SURFACE, ON_SURFACE_VARIANT)
     };
+    let title_row = if workspace.pinned {
+        let pin_color = if selected {
+            ON_SECONDARY_CONTAINER
+        } else {
+            PRIMARY
+        };
+        inline(
+            4.,
+            [
+                symbol(
+                    &format!("workspace-{index}-pin"),
+                    MaterialSymbol::Bookmark,
+                    pin_color,
+                ),
+                medium(&workspace.name, 13., name_color),
+            ],
+        )
+    } else {
+        medium(&workspace.name, 13., name_color)
+    };
     let names = group(
         "",
         Style::column().grow(1.).justify(Align::Center).clip(true),
         [
-            medium(&workspace.name, 13., name_color),
+            title_row,
             text(&sessions_label(workspace.sessions.len()), 11., count_color),
         ],
     );
@@ -469,6 +704,7 @@ fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Sha
     if selected {
         style = style.background(SECONDARY_CONTAINER);
     }
+    let set_state = state.1;
     control(
         &format!("workspace-{index}"),
         &workspace.name,
@@ -478,6 +714,110 @@ fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Sha
     .on_press(select(state.1, ui, move |hangar| {
         hangar.select_workspace(index)
     }))
+    .on_context_menu(move |pt| open_workspace_menu(set_state, index, (pt.x, pt.y)))
+}
+
+/// Popover menu for choosing the sidebar workspace sort order (`#workspace-sort-menu`).
+fn workspace_sort_menu(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    if !app.workspace_sort_menu {
+        return None;
+    }
+    let ids: Vec<(SortOrder, String)> = SortOrder::ALL
+        .into_iter()
+        .map(|order| (order, format!("workspace-sort-{}", order.as_str())))
+        .collect();
+    let entries = ids.iter().map(|(order, id)| {
+        DesktopMenuItem::new(
+            id.as_str(),
+            order.label(),
+            set_workspace_sort_action(state, ui, *order),
+        )
+        .checked(app.workspace_sort == *order)
+        .into_entry()
+    });
+    let left = (SIDEBAR_WIDTH - WORKSPACE_SORT_MENU_WIDTH - 12.).max(MARGIN);
+    let anchor_y = TOP_BAR_HEIGHT + 40.;
+    let options = MenuAtOptions::new("workspace-sort-menu", "Sort workspaces", (left, anchor_y))
+        .with_viewport(app.window.0, app.window.1)
+        .with_preferred_width(WORKSPACE_SORT_MENU_WIDTH);
+    let menu = context_menu(
+        dialog_theme(),
+        options,
+        entries,
+        close_workspace_sort_menu(state, ui),
+    );
+    Some(menu.modal_initial_focus(format!("workspace-sort-{}", app.workspace_sort.as_str())))
+}
+
+/// Right-click context menu for a workspace row (`#workspace-menu`).
+fn workspace_context_menu(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    let menu_state = app.workspace_menu?;
+    let workspace = app.workspaces.get(menu_state.index)?;
+    let index = menu_state.index;
+
+    let pin_label = if workspace.pinned {
+        "Unpin workspace"
+    } else {
+        "Pin workspace"
+    };
+    let can_move_up = app.can_move_workspace(index, -1);
+    let can_move_down = app.can_move_workspace(index, 1);
+
+    let mut entries = vec![
+        DesktopMenuItem::new(
+            "workspace-menu-pin",
+            pin_label,
+            toggle_pin_workspace(state, ui, index),
+        )
+        .leading_symbol(MaterialSymbol::Bookmark)
+        .checked(workspace.pinned)
+        .into_entry(),
+        DesktopMenuItem::new(
+            "workspace-menu-settings",
+            "Workspace settings",
+            open_workspace_settings_for(state, ui, Some(index)),
+        )
+        .leading_symbol(MaterialSymbol::Edit)
+        .into_entry(),
+        DesktopMenuItem::new(
+            "workspace-menu-move-up",
+            "Move up",
+            move_workspace_at(state, ui, index, -1),
+        )
+        .leading_symbol(MaterialSymbol::KeyboardArrowUp)
+        .disabled(!can_move_up)
+        .into_entry(),
+        DesktopMenuItem::new(
+            "workspace-menu-move-down",
+            "Move down",
+            move_workspace_at(state, ui, index, 1),
+        )
+        .leading_symbol(MaterialSymbol::KeyboardArrowDown)
+        .disabled(!can_move_down)
+        .into_entry(),
+    ];
+    if !workspace.pinned {
+        entries.push(menu_separator("workspace-menu-sep"));
+        entries.push(
+            DesktopMenuItem::new(
+                "workspace-menu-close",
+                "Close workspace",
+                request_close_workspace_at(state, ui, Some(index)),
+            )
+            .leading_symbol(MaterialSymbol::Close)
+            .into_entry(),
+        );
+    }
+
+    let options = MenuAtOptions::new("workspace-menu", "Workspace actions", menu_state.position)
+        .with_viewport(app.window.0, app.window.1)
+        .with_preferred_width(WORKSPACE_MENU_WIDTH);
+    Some(context_menu(
+        dialog_theme(),
+        options,
+        entries,
+        close_workspace_menu(state, ui),
+    ))
 }
 
 fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
@@ -492,6 +832,9 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
                         children.push(telemetry_view::panel(app, state, ui));
                         children.push(gap(4.));
                     } else {
+                        if app.search_open {
+                            children.extend(terminal_search_bar(app, state, ui));
+                        }
                         children.extend(terminal_area(workspace.selected, session, state, ui));
                     }
                 }
@@ -522,6 +865,103 @@ fn inset(style: Style, child: V) -> V {
     group("", style, [pad(8.), child, pad(8.)])
 }
 
+/// Compact terminal search bar (`⌘F`) shown above the terminal pane.
+fn terminal_search_bar(app: &Hangar, state: Shared, ui: &Ui) -> [V; 2] {
+    let input_ui = ui.clone();
+    let key_ui = ui.clone();
+    let input = View::new(
+        Node::new(Role::TextInput, "Find in terminal")
+            .id("terminal-search-input")
+            .text(app.search_query.as_str())
+            .styled(
+                type_style(13., ON_SURFACE, UI_FONT_FAMILY)
+                    .height(Length::Px(24.))
+                    .grow(1.),
+            ),
+    )
+    .on_input(move |text| {
+        let ui = input_ui.clone();
+        action(move || update_search_query(state, &ui, text.clone()))
+    })
+    .on_key(move |press| match (&press.key, press.modifiers) {
+        (Key::Enter, modifiers) if modifiers == Modifiers::default() => {
+            Some(step_search(state, &key_ui, true))
+        }
+        (Key::Enter, modifiers)
+            if modifiers
+                == Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                } =>
+        {
+            Some(step_search(state, &key_ui, false))
+        }
+        (Key::Escape, modifiers) if modifiers == Modifiers::default() => {
+            Some(close_search(state, &key_ui))
+        }
+        _ => None,
+    })
+    .text_input_placeholder("Find in terminal", ON_SURFACE_VARIANT)
+    .center_single_line_text();
+
+    let count_text = format!("{} / {}", app.search_match.0, app.search_match.1);
+    let count = View::new(
+        Node::new(Role::Text, &count_text)
+            .id("terminal-search-count")
+            .text(&count_text)
+            .styled(type_style(12., ON_SURFACE_VARIANT, FONT_FAMILY)),
+    );
+    let prev = icon_button(
+        "terminal-search-prev",
+        "Previous match",
+        28.,
+        MaterialSymbol::KeyboardArrowUp,
+    )
+    .on_press(step_search(state, ui, false));
+    let next = icon_button(
+        "terminal-search-next",
+        "Next match",
+        28.,
+        MaterialSymbol::KeyboardArrowDown,
+    )
+    .on_press(step_search(state, ui, true));
+    let close = icon_button(
+        "terminal-search-close",
+        "Close search",
+        28.,
+        MaterialSymbol::Close,
+    )
+    .on_press(close_search(state, ui));
+
+    let style = Style::row()
+        .grow(1.)
+        .height(Length::Px(36.))
+        .radius(12.)
+        .gap(6.)
+        .align(Align::Center)
+        .background(SURFACE_HIGH);
+    let bar_node = View::new(
+        Node::new(Role::Group, "Find in terminal")
+            .id("terminal-search-bar")
+            .styled(style),
+    )
+    .children([
+        pad(4.),
+        symbol(
+            "terminal-search-symbol",
+            MaterialSymbol::Search,
+            ON_SURFACE_VARIANT,
+        ),
+        input,
+        count,
+        prev,
+        next,
+        close,
+        pad(2.),
+    ]);
+    [inset(Style::row(), bar_node), gap(6.)]
+}
+
 /// The terminal of a session, with what has to be said about its shell.
 fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec<V> {
     let pane = |child: V| {
@@ -537,51 +977,58 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                     "rush was not found at ~/.local/bin/rush or on PATH. This tab uses {}.",
                     shell.display()
                 );
-                let close = dismiss("shell-fallback", state, ui, move |hangar| {
-                    if let Some(session) = hangar.live_session(id) {
-                        session.fallback_dismissed = true;
-                    }
-                });
-                parts.extend(notice(
-                    "shell-fallback",
-                    (MaterialSymbol::Warning, WAITING),
-                    &message,
-                    [close],
-                ));
+                let banner = BannerView::new("shell-fallback", &message)
+                    .severity(BannerSeverity::Warning)
+                    .symbol(MaterialSymbol::Warning)
+                    .dismiss_label("Dismiss notice")
+                    .on_dismiss(select(state.1, ui, move |hangar| {
+                        if let Some(session) = hangar.live_session(id) {
+                            session.fallback_dismissed = true;
+                        }
+                    }))
+                    .build(dialog_theme());
+                parts.extend(banner_inset(banner));
             }
             if let (Some(exit), Some(id), false) = (session.exit, id, session.exit_dismissed) {
-                let (kind, message) = match exit {
-                    ExitStatus::Code(0) => {
-                        ((MaterialSymbol::Info, DONE), "The shell ended.".to_owned())
-                    }
+                let (severity, sym, message) = match exit {
+                    ExitStatus::Code(0) => (
+                        BannerSeverity::Info,
+                        MaterialSymbol::Info,
+                        "The shell ended.".to_owned(),
+                    ),
                     ExitStatus::Code(code) => (
-                        (MaterialSymbol::Error, ERROR),
+                        BannerSeverity::Error,
+                        MaterialSymbol::Error,
                         format!("The shell ended with code {code}."),
                     ),
                     ExitStatus::Signal(signal) => (
-                        (MaterialSymbol::Error, ERROR),
+                        BannerSeverity::Error,
+                        MaterialSymbol::Error,
                         format!("The shell ended by signal {signal}."),
                     ),
                 };
-                let again = text_button("start-again", "Start again", Color::TRANSPARENT, PRIMARY)
-                    .on_press(start_again(state, ui, id));
-                let close = dismiss("shell-exit", state, ui, move |hangar| {
-                    if let Some(session) = hangar.live_session(id) {
-                        session.exit_dismissed = true;
-                    }
-                });
-                parts.extend(notice("shell-exit", kind, &message, [again, close]));
+                let banner = BannerView::new("shell-exit", &message)
+                    .severity(severity)
+                    .symbol(sym)
+                    .action("start-again", "Start again", start_again(state, ui, id))
+                    .dismiss_label("Dismiss notice")
+                    .on_dismiss(select(state.1, ui, move |hangar| {
+                        if let Some(session) = hangar.live_session(id) {
+                            session.exit_dismissed = true;
+                        }
+                    }))
+                    .build(dialog_theme());
+                parts.extend(banner_inset(banner));
             }
             if session.status == Status::Failed && session.exit.is_none() {
-                parts.extend(notice(
+                let banner = BannerView::new(
                     "agent-error",
-                    (MaterialSymbol::Error, ERROR),
                     "Agent reported error via OSC 7501 · Included in ⌘J attention cycle",
-                    [],
-                ));
-            }
-            if let Some(strip) = osc7501_status_strip(session) {
-                parts.extend(strip);
+                )
+                .severity(BannerSeverity::Error)
+                .symbol(MaterialSymbol::Error)
+                .build(dialog_theme());
+                parts.extend(banner_inset(banner));
             }
             if let Some(strip) = auto_nudge_strip(session, state) {
                 parts.extend(strip);
@@ -608,39 +1055,16 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
     }
 }
 
-/// The button that closes a notice. It goes away with the focus, so the
-/// keyboard returns to the terminal.
-fn dismiss(notice: &str, state: Shared, ui: &Ui, apply: impl Fn(&mut Hangar) + 'static) -> V {
-    let id = format!("{notice}-dismiss");
-    icon_button(&id, "Dismiss notice", 32., MaterialSymbol::Close)
-        .on_press(select(state.1, ui, apply))
-}
-
-/// A line above the terminal pane, with its actions at the right.
-fn notice(
-    id: &str,
-    (kind, color): (MaterialSymbol, Color),
-    message: &str,
-    actions: impl IntoIterator<Item = V>,
-) -> [V; 2] {
-    let style = Style::row()
-        .grow(1.)
-        .height(Length::Px(40.))
-        .radius(12.)
-        .gap(8.)
-        .align(Align::Center)
-        .background(SURFACE_HIGH);
-    let parts = [
-        pad(4.),
-        symbol(&format!("{id}-kind"), kind, color),
-        text(message, 13., ON_SURFACE),
-        spacer(),
-    ]
-    .into_iter()
-    .chain(actions)
-    .chain([pad(0.)]);
-    let line = View::new(Node::new(Role::Group, message).id(id).styled(style)).children(parts);
-    [inset(Style::row(), line), gap(8.)]
+/// Wraps a full-width MD3 `BannerView` inside Hangar's 8px horizontal inset
+/// above the terminal pane so `width: 100%` never overflows the side margins.
+fn banner_inset(banner: V) -> [V; 2] {
+    let wrap = View::new(
+        Node::new(Role::Group, "")
+            .styled(Style::column().grow(1.))
+            .shrink_to_fit_width(),
+    )
+    .children([banner]);
+    [inset(Style::row(), wrap), gap(8.)]
 }
 
 /// `Chat | Diff | Review` segmented control in the session header for git-backed tabs.
@@ -881,7 +1305,12 @@ fn worktree_review_pane(session: &Session, state: Shared, ui: &Ui) -> V {
 
     let mut body_items: Vec<V> = Vec::new();
     if let Some(err) = &session.review.error {
-        body_items.push(text(err, 12., ERROR));
+        body_items.push(
+            BannerView::new("review-error", err)
+                .severity(BannerSeverity::Error)
+                .symbol(MaterialSymbol::Error)
+                .build(dialog_theme()),
+        );
     }
     let active = session.review.active_findings();
     if active.is_empty() {
@@ -971,169 +1400,28 @@ fn finding_card(finding: &Finding, state: Shared, ui: &Ui) -> V {
     ])
 }
 
-/// 44 px OSC 7501 detail strip (Stitch screen `d206cd9cbb684503bf7b1e3307fb4e10`):
-/// shows block kind pill (`Permission` / `Question` / `Auth`), `title`, `msg`,
-/// determinate `#38bdf8` progress bar + `%`, and active sub-task count.
-fn osc7501_status_strip(session: &Session) -> Option<[V; 2]> {
-    let has_details = session.block_kind.is_some()
-        || session.task_title.is_some()
-        || session.task_message.is_some()
-        || session.progress.is_some()
-        || session.subtasks > 0;
-    if !has_details {
-        return None;
-    }
-
-    let mut parts: Vec<V> = vec![pad(8.)];
-    if let Some(kind) = session.block_kind {
-        let (fg, bg) = match kind {
-            BlockKind::Permission => (Color(255, 185, 95, 255), Color(72, 48, 16, 255)),
-            BlockKind::Question => (Color(56, 189, 248, 255), Color(18, 52, 72, 255)),
-            BlockKind::Auth => (Color(221, 184, 255, 255), Color(58, 34, 82, 255)),
-        };
-        let pill = View::new(
-            Node::new(Role::Group, kind.label())
-                .id("osc7501-kind")
-                .styled(
-                    Style::row()
-                        .height(Length::Px(22.))
-                        .radius(999.)
-                        .align(Align::Center)
-                        .background(bg),
-                ),
-        )
-        .children([pad(8.), medium(kind.label(), 11., fg), pad(8.)]);
-        parts.push(pill);
-    }
-    if let Some(title) = &session.task_title {
-        parts.push(medium(title, 13., ON_SURFACE));
-    }
-    if let Some(msg) = &session.task_message {
-        if session.task_title.as_deref() != Some(msg.as_str()) {
-            parts.push(text(msg, 12., ON_SURFACE_VARIANT));
-        }
-    }
-    parts.push(spacer());
-    if let Some(pct) = session.progress {
-        let clamped = pct.min(100);
-        let fill_width = (f32::from(clamped) / 100.0) * 80.0;
-        let fill = View::new(
-            Node::new(Role::Group, "").styled(
-                Style::row()
-                    .width(Length::Px(fill_width))
-                    .height(Length::Px(6.))
-                    .radius(3.)
-                    .background(Color(56, 189, 248, 255)),
-            ),
-        );
-        let track = View::new(
-            Node::new(Role::Group, format!("{clamped}%"))
-                .id("osc7501-progress")
-                .styled(
-                    Style::row()
-                        .width(Length::Px(80.))
-                        .height(Length::Px(6.))
-                        .radius(3.)
-                        .clip(true)
-                        .background(SURFACE_LOWEST),
-                ),
-        )
-        .children([fill]);
-        parts.push(track);
-        parts.push(mono(&format!("{clamped}%"), 11., ON_SURFACE_VARIANT));
-    }
-    if session.subtasks > 0 {
-        let label = if session.subtasks == 1 {
-            "1 sub-task".to_owned()
-        } else {
-            format!("{} sub-tasks", session.subtasks)
-        };
-        let chip = View::new(
-            Node::new(Role::Group, &label)
-                .id("osc7501-subtasks")
-                .styled(
-                    Style::row()
-                        .height(Length::Px(22.))
-                        .radius(999.)
-                        .align(Align::Center)
-                        .background(SECONDARY_CONTAINER),
-                ),
-        )
-        .children([pad(8.), text(&label, 11., ON_SECONDARY_CONTAINER), pad(8.)]);
-        parts.push(chip);
-    }
-    parts.push(pad(8.));
-
-    let style = Style::row()
-        .grow(1.)
-        .height(Length::Px(44.))
-        .radius(12.)
-        .gap(8.)
-        .align(Align::Center)
-        .background(SURFACE_HIGH);
-    let strip = View::new(
-        Node::new(Role::Group, "Session status details")
-            .id("osc7501-status-strip")
-            .styled(style),
-    )
-    .children(parts);
-    Some([inset(Style::row(), strip), gap(8.)])
-}
-
-/// 40px inline auto-nudge status strip (Stitch Screen `c63ede278bcb4b7792ba368670c0f8aa`):
-/// displays `Auto-nudged → AskUserQuestion (1.5s)`, `anti-loop 1/1`, and dismiss `×`.
+/// MD3 Compact inline auto-nudge banner (Stitch Screen `8aa7466daae548b5a076f6df17113f1a`):
+/// displays `Auto-nudged → AskUserQuestion (1.5s) · anti-loop 1/1` with `MaterialSymbol::Bolt`
+/// and dismiss `×` (`#auto-nudge-dismiss`) inside `#auto-nudge-strip`.
 fn auto_nudge_strip(session: &Session, state: Shared) -> Option<[V; 2]> {
     let notice = session.auto_nudge_notice.as_ref()?;
     let secs = notice.debounce_ms as f32 / 1000.0;
-    let label = format!("Auto-nudged → AskUserQuestion ({secs:.1}s)");
-    let chip = View::new(
-        Node::new(Role::Group, "anti-loop 1/1")
-            .id("auto-nudge-antiloop")
-            .styled(
-                Style::row()
-                    .height(Length::Px(22.))
-                    .radius(999.)
-                    .align(Align::Center)
-                    .background(SECONDARY_CONTAINER),
-            ),
-    )
-    .children([
-        pad(8.),
-        mono("anti-loop 1/1", 11., ON_SECONDARY_CONTAINER),
-        pad(8.),
-    ]);
-    let dismiss = icon_button(
-        "auto-nudge-dismiss",
-        "Dismiss auto-nudge notice",
-        24.,
-        MaterialSymbol::Close,
-    )
-    .on_press(dismiss_auto_nudge_notice(state));
-
-    let style = Style::row()
-        .grow(1.)
-        .height(Length::Px(40.))
-        .radius(12.)
-        .gap(8.)
-        .align(Align::Center)
-        .background(SURFACE_HIGH);
+    let message = format!("Auto-nudged → AskUserQuestion ({secs:.1}s) · anti-loop 1/1");
+    let banner = BannerView::new("auto-nudge", &message)
+        .severity(BannerSeverity::Info)
+        .symbol(MaterialSymbol::Bolt)
+        .dismiss_label("Dismiss auto-nudge notice")
+        .on_dismiss(dismiss_auto_nudge_notice(state))
+        .build(dialog_theme());
     let strip = View::new(
-        Node::new(Role::Group, &label)
+        Node::new(Role::Group, &message)
             .id("auto-nudge-strip")
-            .styled(style),
+            .styled(Style::column().grow(1.))
+            .shrink_to_fit_width(),
     )
-    .children([
-        pad(10.),
-        symbol("auto-nudge-icon", MaterialSymbol::Bolt, PRIMARY),
-        medium(&label, 12., ON_SURFACE),
-        chip,
-        spacer(),
-        dismiss,
-        pad(8.),
-    ]);
+    .children([banner]);
     Some([inset(Style::row(), strip), gap(8.)])
 }
-
 /// The look of the terminal pane where there is no terminal.
 fn pane_style() -> Style {
     Style::column()
@@ -1207,14 +1495,33 @@ fn placeholder(session: &Session) -> V {
 
 fn tab_bar(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     let count = workspace.sessions.len();
+    let pinned_count = workspace.pinned_count();
+    let unpinned_count = count.saturating_sub(pinned_count);
     let mut children = vec![pad(2.)];
-    children.push(tab_strip(app, workspace, state, ui));
+    if pinned_count > 0 {
+        children.push(pinned_tab_strip(workspace, pinned_count, state, ui));
+        if unpinned_count > 0 {
+            children.push(pinned_divider());
+        }
+    }
+    if unpinned_count > 0 || pinned_count == 0 {
+        children.push(tab_strip(app, workspace, pinned_count, state, ui));
+    }
     if count > 0 {
-        children.push(count_button(count, state));
+        children.push(count_button(count, workspace.tab_sort, state));
     }
     children.push(
         icon_button("new-session", "New tab", NEW_TAB_SIZE, MaterialSymbol::Add)
             .on_press(open_tab(state, ui)),
+    );
+    children.push(
+        icon_button(
+            "quick-open-tab",
+            "Quick open tab",
+            QUICK_TAB_SIZE,
+            MaterialSymbol::ArrowDropDown,
+        )
+        .on_press(open_quick_tab_picker(state, ui)),
     );
     group(
         "",
@@ -1226,12 +1533,53 @@ fn tab_bar(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     )
 }
 
-/// The tabs, scrolled horizontally by Surface with native edge fades.
-fn tab_strip(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
+/// Pinned tabs fixed to the left of `#tabs`, outside the horizontal scroll container.
+fn pinned_tab_strip(workspace: &Workspace, pinned_count: usize, state: Shared, ui: &Ui) -> V {
     let tabs = workspace
         .sessions
         .iter()
         .enumerate()
+        .take(pinned_count)
+        .map(|(index, session)| {
+            let selected = index == workspace.selected;
+            tab(index, session, selected, state, ui)
+        });
+    let node = Node::new(Role::TabList, "Pinned sessions")
+        .id("pinned-tabs")
+        .styled(
+            Style::row()
+                .height(Length::Px(TAB_HEIGHT))
+                .gap(GAP)
+                .align(Align::Center),
+        );
+    View::new(node).children(tabs)
+}
+
+/// Subtle vertical divider between `#pinned-tabs` and `#tabs`.
+fn pinned_divider() -> V {
+    View::new(
+        Node::new(Role::Group, "").id("pinned-tabs-divider").styled(
+            Style::default()
+                .width(Length::Px(1.))
+                .height(Length::Px(20.))
+                .background(Color(255, 255, 255, 36)),
+        ),
+    )
+}
+
+/// The unpinned tabs, scrolled horizontally by Surface with native edge fades.
+fn tab_strip(
+    app: &Hangar,
+    workspace: &Workspace,
+    pinned_count: usize,
+    state: Shared,
+    ui: &Ui,
+) -> V {
+    let tabs = workspace
+        .sessions
+        .iter()
+        .enumerate()
+        .skip(pinned_count)
         .map(|(index, session)| {
             let selected = index == workspace.selected;
             tab(index, session, selected, state, ui)
@@ -1266,9 +1614,15 @@ fn tab_strip(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
 }
 
 /// Stays at the end of the strip, and opens the list of all tabs.
-fn count_button(count: usize, (_, set_state): Shared) -> V {
+fn count_button(count: usize, tab_sort: SortOrder, (_, set_state): Shared) -> V {
+    let sorted = tab_sort != SortOrder::Manual;
+    let width = if sorted {
+        COUNT_SORTED_WIDTH
+    } else {
+        COUNT_WIDTH
+    };
     let style = Style::row()
-        .width(Length::Px(COUNT_WIDTH))
+        .width(Length::Px(width))
         .height(Length::Px(NEW_TAB_SIZE))
         .radius(16.)
         .gap(2.)
@@ -1276,29 +1630,153 @@ fn count_button(count: usize, (_, set_state): Shared) -> V {
         .justify(Align::Center)
         .background(SURFACE_HIGH)
         .state_layer(ON_SURFACE);
-    let parts = [
-        medium(&count.to_string(), 12., ON_SURFACE),
-        symbol(
-            "tab-count-symbol",
-            MaterialSymbol::ExpandMore,
-            ON_SURFACE_VARIANT,
-        ),
-    ];
+    let mut parts = Vec::with_capacity(3);
+    if sorted {
+        parts.push(symbol("tab-count-sort", MaterialSymbol::Sort, PRIMARY));
+    }
+    parts.push(medium(&count.to_string(), 12., ON_SURFACE));
+    parts.push(symbol(
+        "tab-count-symbol",
+        MaterialSymbol::ExpandMore,
+        ON_SURFACE_VARIANT,
+    ));
     control("tab-count", &format!("All tabs, {count}"), style, parts).on_press(action(move || {
-        set_state.update(|hangar| hangar.tab_list = true)
+        set_state.update(|hangar| {
+            hangar.tab_menu = None;
+            hangar.workspace_menu = None;
+            hangar.workspace_sort_menu = false;
+            hangar.tab_list = true;
+        })
     }))
 }
 
-/// All tabs of the workspace, below the count button. It is over the window,
-/// so no key reaches the terminal while it is open.
+/// Compact MD3 segmented sort order switcher rendered at the top of `#tab-list`.
+fn tab_list_sort_header(active: SortOrder, width: f32, state: Shared) -> V {
+    let ids: Vec<(SortOrder, String)> = SortOrder::ALL
+        .into_iter()
+        .map(|order| (order, format!("tab-sort-{}", order.as_str())))
+        .collect();
+    let selected_id = format!("tab-sort-{}", active.as_str());
+    let choices = ids.iter().map(|(order, id)| {
+        SegmentedChoice::new(
+            id.as_str(),
+            order.short_label(),
+            set_current_tab_sort(state, *order),
+        )
+    });
+    let bar = SegmentedControl::new("tab-sort-bar", "Tab sort")
+        .width(width)
+        .density(Density::Dense)
+        .text_scale(0.8)
+        .show_selected_icon(false)
+        .single_line_labels(true)
+        .choices(choices)
+        .single(dialog_theme(), &selected_id)
+        .unwrap_or_else(|| group("", Style::row(), []));
+    let divider = group(
+        "",
+        Style::default()
+            .height(Length::Px(1.))
+            .background(Color(255, 255, 255, 24)),
+        [],
+    );
+    group("", Style::column().gap(4.), [bar, divider])
+}
+
+/// Compact footer action row rendered at the bottom of `#tab-list` when at
+/// least one recently closed tab is available to reopen.
+fn tab_list_reopen_footer(state: Shared, ui: &Ui) -> V {
+    let divider = group(
+        "",
+        Style::default()
+            .height(Length::Px(1.))
+            .background(Color(255, 255, 255, 24)),
+        [],
+    );
+    let row_style = Style::row()
+        .height(Length::Px(32.))
+        .radius(8.)
+        .gap(6.)
+        .align(Align::Center)
+        .state_layer(ON_SURFACE);
+    let node = Node::new(Role::MenuItem, "Reopen closed tab  ⌘⇧T")
+        .id("reopen-closed-tab")
+        .styled(row_style);
+    let row = View::new(node)
+        .children([
+            pad(4.),
+            symbol(
+                "reopen-closed-tab-icon",
+                MaterialSymbol::History,
+                ON_SURFACE_VARIANT,
+            ),
+            medium("Reopen closed tab", 12.5, ON_SURFACE),
+            spacer(),
+            mono("⌘⇧T", 11., ON_SURFACE_VARIANT),
+            pad(4.),
+        ])
+        .cursor(CursorStyle::Pointer)
+        .on_press(reopen_closed_tab(state, ui));
+    group(
+        "",
+        Style::column()
+            .height(Length::Px(TAB_LIST_REOPEN_FOOTER_HEIGHT))
+            .gap(4.),
+        [divider, row],
+    )
+}
+
+/// All tabs of the workspace, placed viewport-safely via `MenuAnchor` and
+/// `place_menu` below `#tab-count`. It is over the window, so no key reaches
+/// the terminal while it is open.
 fn tab_list(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     let workspace = app.current().filter(|_| app.tab_list)?;
-    let top = TOP_BAR_HEIGHT + TAB_BAR_HEIGHT;
-    let right = MARGIN + NEW_TAB_SIZE + GAP;
-    let left = (app.window.0 - right - TAB_LIST_WIDTH).max(MARGIN);
-    let all = TAB_ROW_HEIGHT * workspace.sessions.len() as f32;
-    // The menu pads its items by 8px; 8px stay free below it.
-    let height = all.min(app.window.1 - top - 24.).max(TAB_ROW_HEIGHT);
+    let trigger_w = if workspace.tab_sort != SortOrder::Manual {
+        COUNT_SORTED_WIDTH
+    } else {
+        COUNT_WIDTH
+    };
+    let trigger_x =
+        (app.window.0 - MARGIN - QUICK_TAB_SIZE - GAP - NEW_TAB_SIZE - GAP - trigger_w).max(MARGIN);
+    let trigger_y = TOP_BAR_HEIGHT + (TAB_BAR_HEIGHT - NEW_TAB_SIZE) / 2.;
+    let trigger = Rect::new(trigger_x, trigger_y, trigger_w, NEW_TAB_SIZE);
+    let viewport = Rect::new(0., 0., app.window.0, app.window.1);
+    let all = TAB_ROW_HEIGHT * workspace.sessions.len().max(1) as f32;
+    let has_closed = !app.closed_tabs.is_empty();
+    let footer_height = if has_closed {
+        TAB_LIST_REOPEN_FOOTER_HEIGHT
+    } else {
+        0.
+    };
+    let menu_padding = menu_compact_padding();
+    let sort_header_height = tab_list_sort_header_height();
+    let desired_height = 2. * menu_padding + sort_header_height + all + footer_height;
+    let bounds = MenuAnchor::from_rect(trigger, viewport)
+        .and_then(|anchor| {
+            place_menu(
+                anchor,
+                (TAB_LIST_WIDTH, desired_height),
+                LayoutDirection::LeftToRight,
+            )
+        })
+        .map_or_else(
+            || {
+                let top = TOP_BAR_HEIGHT + TAB_BAR_HEIGHT;
+                let left =
+                    (app.window.0 - (MARGIN + NEW_TAB_SIZE + GAP) - TAB_LIST_WIDTH).max(MARGIN);
+                Rect::new(
+                    left,
+                    top,
+                    TAB_LIST_WIDTH,
+                    (app.window.1 - top - MARGIN).max(120.),
+                )
+            },
+            |layout| layout.bounds,
+        );
+    let inner_width = (bounds.width - 2. * menu_padding).max(112.);
+    let max_rows = (bounds.height - 2. * menu_padding - sort_header_height - footer_height)
+        .max(TAB_ROW_HEIGHT);
+    let height = all.min(max_rows).max(TAB_ROW_HEIGHT);
     let rows = workspace
         .sessions
         .iter()
@@ -1311,11 +1789,27 @@ fn tab_list(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
         .children([group("", Style::column(), rows)])
         .vertical_touch_scroll()
         .accessibility_scroll_pages();
-    let menu = dialog_theme().menu_at(
-        "tab-list",
-        "All tabs",
-        (left, top),
-        [list],
+    let mut sections = vec![
+        tab_list_sort_header(workspace.tab_sort, inner_width, state),
+        list,
+    ];
+    if has_closed {
+        sections.push(tab_list_reopen_footer(state, ui));
+    }
+    let content_height = sort_header_height + height + footer_height;
+    let content = group(
+        "",
+        Style::column().height(Length::Px(content_height)),
+        sections,
+    );
+    let anchor_y = (bounds.y - 5.).max(0.);
+    let options = MenuAtOptions::new("tab-list", "All tabs", (bounds.x, anchor_y))
+        .with_viewport(app.window.0, app.window.1)
+        .with_preferred_width(bounds.width);
+    let menu = context_menu_custom(
+        dialog_theme(),
+        options,
+        [content],
         close_tab_list(state, ui),
     );
     Some(menu.modal_initial_focus(format!("tab-row-{}", workspace.selected)))
@@ -1323,10 +1817,11 @@ fn tab_list(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
 
 fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
+    let (agent_sym, agent_color) = agent_look(session.program);
     let mut style = Style::row()
         .height(Length::Px(TAB_ROW_HEIGHT))
         .radius(8.)
-        .gap(8.)
+        .gap(6.)
         .align(Align::Center)
         .state_layer(ON_SURFACE);
     let ink = if selected {
@@ -1335,17 +1830,52 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
     } else {
         ON_SURFACE
     };
-    let name = Node::new(Role::Group, "")
-        .styled(Style::row().grow(1.).clip(true))
-        .shrink_to_fit_width();
-    let parts = [
-        pad(0.),
+    let sub_ink = if selected {
+        ON_SECONDARY_CONTAINER
+    } else {
+        ON_SURFACE_VARIANT
+    };
+    let mut parts = vec![
+        pad(2.),
         icon(&format!("tab-row-{index}-status"), art, color),
-        View::new(name).children([medium(&title(session.name()), 13., ink)]),
-        text(session.program.label(), 11., OUTLINE),
-        pad(0.),
     ];
-    let label = format!("{}, {}", session.name(), session.program.label());
+    if session.pinned {
+        parts.push(symbol(
+            &format!("tab-row-{index}-pin"),
+            MaterialSymbol::Bookmark,
+            PRIMARY,
+        ));
+    }
+    parts.push(symbol(
+        &format!("tab-row-{index}-agent"),
+        agent_sym,
+        agent_color,
+    ));
+    let has_session_name = session
+        .session_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let body = if has_session_name {
+        let sub_meta = match &session.branch {
+            Some(branch) => format!("{} · {branch}", session.name()),
+            None => session.name().to_owned(),
+        };
+        let col = Node::new(Role::Group, "")
+            .styled(Style::column().grow(1.).justify(Align::Center).clip(true))
+            .shrink_to_fit_width();
+        View::new(col).children([
+            medium(&title(session.display_name()), 12.5, ink),
+            mono(&title_max(&sub_meta, 34), 10., sub_ink),
+        ])
+    } else {
+        let name = Node::new(Role::Group, "")
+            .styled(Style::row().grow(1.).clip(true))
+            .shrink_to_fit_width();
+        View::new(name).children([medium(&title(session.name()), 13., ink)])
+    };
+    parts.extend([body, text(session.program.label(), 11., OUTLINE), pad(2.)]);
+    let label = format!("{}, {}", session.display_name(), session.program.label());
     let id = format!("tab-row-{index}");
     // The row does not clip: a clip with an ID would take the wheel from the
     // list around it.
@@ -1359,15 +1889,80 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
         }))
 }
 
-/// A folder name as a tab shows it: a long one must not push the rest of the
-/// strip out of the window. The limit is in columns, as a terminal counts
-/// them, and a character of many code points is kept whole.
+/// Right-click context menu for a tab (`Pin tab` / `Unpin tab`, `Move left` /
+/// `Move right` within its pin zone, and `Close tab` for unpinned tabs).
+fn tab_context_menu(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    let menu_state = app.tab_menu?;
+    let workspace = app.current()?;
+    let session = workspace.sessions.get(menu_state.index)?;
+    let index = menu_state.index;
+
+    let pin_label = if session.pinned {
+        "Unpin tab"
+    } else {
+        "Pin tab"
+    };
+    let can_move_left = workspace.can_move_session(index, -1);
+    let can_move_right = workspace.can_move_session(index, 1);
+
+    let mut entries = vec![
+        DesktopMenuItem::new("tab-menu-pin", pin_label, toggle_pin_tab(state, ui, index))
+            .leading_symbol(MaterialSymbol::Bookmark)
+            .checked(session.pinned)
+            .into_entry(),
+        DesktopMenuItem::new(
+            "tab-menu-move-left",
+            "Move left",
+            move_tab_at(state, ui, index, -1),
+        )
+        .leading_symbol(MaterialSymbol::ChevronLeft)
+        .disabled(!can_move_left)
+        .into_entry(),
+        DesktopMenuItem::new(
+            "tab-menu-move-right",
+            "Move right",
+            move_tab_at(state, ui, index, 1),
+        )
+        .leading_symbol(MaterialSymbol::ChevronRight)
+        .disabled(!can_move_right)
+        .into_entry(),
+    ];
+    if !session.pinned {
+        entries.push(menu_separator("tab-menu-sep"));
+        entries.push(
+            DesktopMenuItem::new(
+                "tab-menu-close",
+                "Close tab",
+                close_tab(state, ui, Some(index)),
+            )
+            .leading_symbol(MaterialSymbol::Close)
+            .into_entry(),
+        );
+    }
+
+    let options = MenuAtOptions::new("tab-context-menu", "Tab actions", menu_state.position)
+        .with_viewport(app.window.0, app.window.1)
+        .with_preferred_width(TAB_MENU_WIDTH);
+    Some(context_menu(
+        dialog_theme(),
+        options,
+        entries,
+        close_tab_menu(state, ui),
+    ))
+}
+
+/// A tab title as the compact Option C strip shows it: a long one must not
+/// push the rest of the strip out of the window. The limit is in columns, as a
+/// terminal counts them, and a character of many code points is kept whole.
 fn title(name: &str) -> String {
-    const LONGEST: usize = 28;
+    title_max(name, 22)
+}
+
+fn title_max(name: &str, max_cols: usize) -> String {
     let mut width = 0;
     for (start, grapheme) in name.grapheme_indices(true) {
         width += grapheme.width();
-        if width > LONGEST {
+        if width > max_cols {
             return format!("{}…", &name[..start]);
         }
     }
@@ -1376,15 +1971,33 @@ fn title(name: &str) -> String {
 
 fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
-    let mut parts = vec![
-        pad(8.),
-        icon(&format!("session-{index}-status"), art, color),
-        medium(&title(session.name()), 13., ON_SURFACE),
-    ];
-    if let Some(branch) = &session.branch {
-        parts.push(text(branch, 12., ON_SURFACE_VARIANT));
-    }
-    parts.push(text(session.program.label(), 11., OUTLINE));
+    let (agent_sym, agent_color) = agent_look(session.program);
+    let display = session.display_name();
+    let mut parts = if session.pinned {
+        let pin_color = if selected {
+            PRIMARY
+        } else {
+            ON_SURFACE_VARIANT
+        };
+        vec![
+            pad(6.),
+            icon(&format!("session-{index}-status"), art, color),
+            symbol(
+                &format!("session-{index}-pin"),
+                MaterialSymbol::Bookmark,
+                pin_color,
+            ),
+            symbol(&format!("session-{index}-agent"), agent_sym, agent_color),
+            medium(&title_max(display, 14), 12.5, ON_SURFACE),
+        ]
+    } else {
+        vec![
+            pad(8.),
+            icon(&format!("session-{index}-status"), art, color),
+            symbol(&format!("session-{index}-agent"), agent_sym, agent_color),
+            medium(&title(display), 12.5, ON_SURFACE),
+        ]
+    };
     if session.status == Status::Failed {
         let badge = View::new(
             Node::new(Role::Group, "Failed")
@@ -1403,21 +2016,23 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
     let mut style = Style::row()
         .height(Length::Px(TAB_HEIGHT))
         .radius(8.)
-        .gap(8.)
+        .gap(if session.pinned { 5. } else { 6. })
         .align(Align::Center)
         .justify(Align::Center)
         .state_layer(ON_SURFACE);
     if selected {
         style = style.background(SURFACE_HIGH);
-        let close = icon_button(
-            &format!("close-{index}"),
-            "Close tab",
-            20.,
-            MaterialSymbol::Close,
-        );
-        parts.push(close.on_press(close_tab(state, ui, Some(index))));
+        if !session.pinned {
+            let close = icon_button(
+                &format!("close-{index}"),
+                "Close tab",
+                20.,
+                MaterialSymbol::Close,
+            );
+            parts.push(close.on_press(close_tab(state, ui, Some(index))));
+        }
     }
-    parts.push(pad(8.));
+    parts.push(pad(if session.pinned { 6. } else { 8. }));
     if selected {
         let indicator_color = if session.status == Status::Failed {
             ERROR
@@ -1435,20 +2050,24 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
             .radius(1.5)
             .background(indicator_color);
         parts.push(group("", indicator, []));
-        parts.push(View::new(
-            Node::new(Role::Group, "")
-                .id("selected-tab-bounds")
-                .styled(Style::default().absolute(Insets::all(0.))),
-        ));
+        if !session.pinned {
+            parts.push(View::new(
+                Node::new(Role::Group, "")
+                    .id("selected-tab-bounds")
+                    .styled(Style::default().absolute(Insets::all(0.))),
+            ));
+        }
     }
-    let node = Node::new(Role::Tab, session.name())
+    let node = Node::new(Role::Tab, display)
         .id(format!("session-{index}"))
         .styled(style.clip(true));
+    let set_state = state.1;
     View::new(node)
         .children(parts)
         .on_press(select(state.1, ui, move |hangar| {
             hangar.select_session(index)
         }))
+        .on_context_menu(move |pt| open_tab_menu(set_state, index, (pt.x, pt.y)))
         .cursor(CursorStyle::Pointer)
 }
 
@@ -1471,6 +2090,54 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
         );
         parts.push(pad(8.));
         parts.push(view_switcher(session.view, state, ui));
+    }
+    let (agent_sym, agent_color) = agent_look(session.program);
+    let agent_style = Style::row()
+        .height(Length::Px(24.))
+        .radius(8.)
+        .gap(4.)
+        .align(Align::Center)
+        .background(SURFACE_HIGH);
+    parts.push(pad(4.));
+    parts.push(
+        View::new(
+            Node::new(Role::Group, session.program.label())
+                .id("info-agent")
+                .styled(agent_style),
+        )
+        .children([
+            pad(6.),
+            symbol("info-agent-icon", agent_sym, agent_color),
+            medium(session.program.label(), 11., agent_color),
+            pad(8.),
+        ]),
+    );
+    if let Some(session_name) = session
+        .session_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let name_style = Style::row()
+            .height(Length::Px(24.))
+            .radius(8.)
+            .gap(4.)
+            .align(Align::Center)
+            .background(SECONDARY_CONTAINER);
+        parts.push(pad(4.));
+        parts.push(
+            View::new(
+                Node::new(Role::Group, session_name)
+                    .id("info-session-name")
+                    .styled(name_style),
+            )
+            .children([
+                pad(6.),
+                symbol("info-session-name-icon", MaterialSymbol::Label, PRIMARY),
+                medium(session_name, 11., ON_SECONDARY_CONTAINER),
+                pad(8.),
+            ]),
+        );
     }
     let session_id = session
         .live
@@ -1526,9 +2193,31 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
             .children([pad(8.), mono(&tree_badge, 11., ON_SURFACE_VARIANT), pad(8.)]),
         );
     }
+    if let Some(kind) = session.block_kind {
+        let (fg, bg) = match kind {
+            BlockKind::Permission => (Color(255, 185, 95, 255), Color(72, 48, 16, 255)),
+            BlockKind::Question => (Color(56, 189, 248, 255), Color(18, 52, 72, 255)),
+            BlockKind::Auth => (Color(221, 184, 255, 255), Color(58, 34, 82, 255)),
+        };
+        parts.push(pad(6.));
+        parts.push(
+            View::new(
+                Node::new(Role::Group, kind.label())
+                    .id("osc7501-kind")
+                    .styled(
+                        Style::row()
+                            .height(Length::Px(22.))
+                            .radius(999.)
+                            .align(Align::Center)
+                            .background(bg),
+                    ),
+            )
+            .children([pad(8.), medium(kind.label(), 11., fg), pad(8.)]),
+        );
+    }
     if let Some(summary) = &session.task_summary {
         let label = match session.progress {
-            Some(pct) => format!("{summary} ({pct}%)"),
+            Some(pct) => format!("{summary} ({}%)", pct.min(100)),
             None => summary.clone(),
         };
         parts.push(pad(8.));
@@ -1540,6 +2229,17 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
             )
             .children([text(&label, 12., ON_SURFACE)]),
         );
+    } else if let Some(pct) = session.progress {
+        let label = format!("{}%", pct.min(100));
+        parts.push(pad(8.));
+        parts.push(
+            View::new(
+                Node::new(Role::Group, &label)
+                    .id("osc7501-progress")
+                    .styled(Style::row().align(Align::Center)),
+            )
+            .children([mono(&label, 11., ON_SURFACE_VARIANT)]),
+        );
     }
     let (art, color, label) = state_of(session, tab_of(session, ui).as_ref());
     let label_color = if color == ERROR {
@@ -1548,24 +2248,64 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
         ON_SURFACE_VARIANT
     };
     parts.push(spacer());
-    let (auto_label, auto_bg, auto_fg) = if app.auto_nudge_enabled {
-        ("Auto-Ask ON", SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
+    if session.subtasks > 0 {
+        let subtasks_label = if session.subtasks == 1 {
+            "1 sub-task".to_owned()
+        } else {
+            format!("{} sub-tasks", session.subtasks)
+        };
+        parts.push(
+            View::new(
+                Node::new(Role::Group, &subtasks_label)
+                    .id("osc7501-subtasks")
+                    .styled(
+                        Style::row()
+                            .height(Length::Px(22.))
+                            .radius(999.)
+                            .align(Align::Center)
+                            .background(SECONDARY_CONTAINER),
+                    ),
+            )
+            .children([
+                pad(8.),
+                text(&subtasks_label, 11., ON_SECONDARY_CONTAINER),
+                pad(8.),
+            ]),
+        );
+        parts.push(pad(8.));
+    }
+    let tab_idx = app.current().map_or(0, |ws| ws.selected);
+    let (auto_eff, auto_src) = app.resolve_auto_nudge(app.selected, tab_idx);
+    let auto_label = match (auto_eff, auto_src) {
+        (true, AutoNudgeSource::Tab) => "Auto-Ask · ON",
+        (false, AutoNudgeSource::Tab) => "Auto-Ask · OFF",
+        (true, _) => "Auto-Ask · Inherit (ON)",
+        (false, _) => "Auto-Ask · Inherit (OFF)",
+    };
+    let (auto_bg, auto_fg, bolt_color) = if auto_eff {
+        (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER, PRIMARY)
     } else {
-        ("Auto-Ask OFF", SURFACE_HIGH, ON_SURFACE_VARIANT)
+        (SURFACE_HIGH, ON_SURFACE_VARIANT, ON_SURFACE_VARIANT)
     };
     let auto_pill = control(
         "info-auto-nudge",
-        auto_label,
+        "Tab settings",
         Style::row()
-            .height(Length::Px(28.))
-            .radius(14.)
+            .height(Length::Px(26.))
+            .radius(13.)
+            .gap(4.)
             .align(Align::Center)
             .background(auto_bg)
             .foreground(auto_fg)
             .state_layer(auto_fg),
-        [pad(10.), medium(auto_label, 11., auto_fg), pad(10.)],
+        [
+            pad(8.),
+            symbol("info-auto-nudge-icon", MaterialSymbol::Bolt, bolt_color),
+            medium(auto_label, 11., auto_fg),
+            pad(8.),
+        ],
     )
-    .on_press(toggle_auto_nudge(state));
+    .on_press(open_tab_settings(state, ui));
     parts.push(auto_pill);
     parts.push(pad(8.));
     parts.push(inline(
@@ -1597,9 +2337,12 @@ fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
         ("⌘P", "Go to tab"),
         ("⌘1-9", "Workspace"),
         ("⌘J", "Next waiting"),
+        ("⌘F", "Find"),
     ];
     if app.telemetry_open {
         hint_pairs.push(("Esc", "Terminal"));
+    } else if app.search_open {
+        hint_pairs.push(("Esc", "Close find"));
     }
     let hints: Vec<V> = hint_pairs
         .into_iter()
@@ -1637,20 +2380,20 @@ mod tests {
 
     #[test]
     fn a_long_tab_name_is_cut_by_its_width() {
-        let short = "a".repeat(28);
+        let short = "a".repeat(22);
         assert_eq!(title(&short), short);
-        assert_eq!(title(&"a".repeat(29)), format!("{short}…"));
+        assert_eq!(title(&"a".repeat(23)), format!("{short}…"));
         // A Chinese character takes two columns.
-        let chinese = "專".repeat(14);
+        let chinese = "專".repeat(11);
         assert_eq!(title(&chinese), chinese);
-        assert_eq!(title(&"專".repeat(15)), format!("{chinese}…"));
+        assert_eq!(title(&"專".repeat(12)), format!("{chinese}…"));
         assert_eq!(
             title(&format!("a{chinese}")),
-            format!("a{}…", "專".repeat(13))
+            format!("a{}…", "專".repeat(10))
         );
         // A joined emoji is one character of two columns, and is not split.
         let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
-        let head = "a".repeat(26);
+        let head = "a".repeat(20);
         assert_eq!(title(&format!("{head}{family}")), format!("{head}{family}"));
         assert_eq!(title(&format!("{head}a{family}")), format!("{head}a…"));
     }

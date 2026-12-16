@@ -9,26 +9,36 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use surface::{
-    CellGrid, CellGridFit, CellMetrics, Color, FontFamily, Insets, Length, Node, Rect, Role, Style,
+    Align, CellGrid, CellGridFit, CellMetrics, Color, FontFamily, Insets, Length, Node, Role, Style,
 };
 use surface_app::{
-    CursorStyle, Key, KeyPress, Modifiers, PointDrag, PointDragSession, Queue, ScrollInput, View,
+    CursorStyle, GesturePhase, Key, KeyPress, MagnifyInput, Modifiers, PointDrag, PointDragSession,
+    PointerButton, PointerInput, PointerPhase, Queue, ScrollInput, View,
 };
+use surface_material::MaterialSymbol;
 use surface_platform::Clipboard;
 use weave_desktop::{action, Action};
 
-use crate::cells::{self, Selection};
+use crate::cells::{self, SearchHighlight, Selection};
+use crate::claude_session::ClaudeSessionInfo;
 use crate::terminal::{
-    DefaultColors, ExitStatus, Position, ProgramStatus, Snapshot, SpawnOptions, Terminal,
-    INPUT_LIMIT,
+    DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
+    SpawnOptions, Terminal, INPUT_LIMIT,
 };
 use crate::transport::{InProcessTransport, SessionTransport};
-use crate::{folder, git_head, input, look, wake};
+use crate::{folder, git_head, input, links, look, wake};
 
 /// The least time between two wakes for a changed status of a program.
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 /// The bytes that mark a bracketed paste.
 const PASTE_MARKS: usize = 12;
+/// Allowed range for dynamic terminal font size zoom.
+const MIN_FONT_SIZE: f32 = 9.0;
+const MAX_FONT_SIZE: f32 = 28.0;
+/// Pinch magnification delta required to step font size by 1px.
+const PINCH_STEP: f64 = 0.08;
+/// Maximum lines per edge auto-scroll tick during local drag selection.
+const MAX_EDGE_SCROLL_LINES: i32 = 5;
 
 /// Names a session for as long as it lives. It does not change when a tab
 /// moves.
@@ -58,45 +68,107 @@ impl NodeIds {
 
 type V = View<Action>;
 
+/// Granularity of an active local text selection drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionMode {
+    Char,
+    Word,
+    Line,
+}
+
+/// Active raw pointer interaction started on [`PointerPhase::Down`].
+#[derive(Clone, Copy, Debug)]
+enum PointerGesture {
+    /// Primary `⌘+Click` on a detected link; activates on `Up` unless dragged away.
+    CmdClick { origin: (f32, f32), pos: Position },
+    /// Deferred primary press in Claude Code or click-only mouse mode:
+    /// dragging promotes to local text selection, while releasing without
+    /// dragging sends SGR/X10 Press + Release to the PTY.
+    ClickOrSelect {
+        origin: (f32, f32),
+        pos: Position,
+        col: u16,
+        row: u16,
+        button: u8,
+        modifiers: Modifiers,
+        sgr_mouse: bool,
+    },
+    /// Forwarding button events to the PTY (SGR or X10 mouse reporting).
+    MouseReport { button: u8, last_cell: (u16, u16) },
+    /// Local text selection drag with an anchor span fixed on `Down` (0px slop).
+    Select {
+        mode: SelectionMode,
+        anchor_span: (Position, Position),
+        dragged: bool,
+    },
+}
+
 /// What the window shows. It changes only through [`Live`].
 struct Shown {
     snapshot: Arc<Snapshot>,
     grid: Option<CellGrid>,
     selection: Option<Selection>,
-    /// Where the drag that goes on now started: the point in the window, and
-    /// the cell it was on then. Output can move the text under the point.
-    anchor: Option<((f32, f32), Position)>,
+    /// Active raw pointer interaction between `Down` and `Up`/`Cancel`.
+    gesture: Option<PointerGesture>,
+    /// Last hover cell reported in `MouseMode::Motion` (`?1003h`), to avoid duplicates.
+    last_hover_cell: Option<(u16, u16)>,
     /// The size of a cell, known after the first layout.
     cell: CellMetrics,
+    /// Dynamic terminal font size (clamped to `MIN_FONT_SIZE..=MAX_FONT_SIZE`).
+    font_size: f32,
+    /// Active search query and matched spans across history and screen.
+    search_query: String,
+    search_matches: Vec<SearchMatch>,
+    search_current: Option<usize>,
+    /// Accumulated trackpad pinch delta toward the next font size step.
+    pinch_delta: f64,
     /// Wheel movement that did not add up to a line yet, in pixels.
     wheel: f32,
+    /// Visible `! <cmd>` blocks in `snapshot`, cached across frames.
+    bang_blocks: Vec<links::VisibleBangBlock>,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
 }
 
 impl Shown {
     fn new(snapshot: Arc<Snapshot>) -> Self {
+        let font_size = look::FONT_SIZE;
+        let bang_blocks = links::visible_bang_blocks(&snapshot);
         Self {
-            grid: cells::grid(&snapshot, None),
+            grid: cells::grid_with_options(&snapshot, None, SearchHighlight::default(), font_size),
             snapshot,
             selection: None,
-            anchor: None,
+            gesture: None,
+            last_hover_cell: None,
             cell: CellMetrics {
-                width: look::FONT_SIZE * 0.6,
-                height: look::LINE_HEIGHT,
+                width: font_size * 0.6,
+                height: cells::line_height(font_size),
             },
+            font_size,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_current: None,
+            pinch_delta: 0.0,
             wheel: 0.,
+            bang_blocks,
             redraws: 0,
         }
     }
 
     fn redraw(&mut self) {
-        self.grid = cells::grid(&self.snapshot, self.selection);
+        let search = SearchHighlight {
+            matches: &self.search_matches,
+            current: self.search_current,
+        };
+        self.grid =
+            cells::grid_with_options(&self.snapshot, self.selection, search, self.font_size);
+        self.bang_blocks = links::visible_bang_blocks(&self.snapshot);
         self.redraws += 1;
     }
 }
 
 pub(crate) struct Live {
+    session_id: SessionId,
     ids: NodeIds,
     /// The window shows this session. Output of a hidden one wakes nobody.
     visible: Arc<AtomicBool>,
@@ -104,10 +176,13 @@ pub(crate) struct Live {
     folder: Arc<Mutex<PathBuf>>,
     /// The git branch of `folder`, as last read without spawning subprocesses.
     branch: Arc<Mutex<Option<String>>>,
+    /// The active Claude Code session info (`sessionId` + optional `name`)
+    /// under the shell process tree, if any.
+    claude_session: Arc<Mutex<Option<ClaudeSessionInfo>>>,
     transport: Arc<dyn SessionTransport>,
     shown: RefCell<Shown>,
-    clipboard: Clipboard,
     drag: PointDragSession,
+    clipboard: Clipboard,
     queue: RefCell<Option<Queue<Action>>>,
 }
 
@@ -121,10 +196,24 @@ impl Live {
     /// `session`: about 60 times a second at most for output of a visible
     /// session, once more when the program ends, and when the shell is in
     /// another folder or a program reports another status, visible or not.
+    #[cfg(test)]
     pub fn start(
+        session: SessionId,
+        options: SpawnOptions,
+        clipboard: Clipboard,
+        wake: impl Fn(SessionId) + Send + Sync + 'static,
+    ) -> Result<Rc<Self>, String> {
+        Self::start_with_visibility(session, options, clipboard, true, wake)
+    }
+
+    /// Starts the program of `session` with an explicit initial visibility flag.
+    /// Hidden background tabs (`initially_visible = false`) stay silent until
+    /// shown, avoiding wasted redraws while background sessions resume.
+    pub fn start_with_visibility(
         session: SessionId,
         mut options: SpawnOptions,
         clipboard: Clipboard,
+        initially_visible: bool,
         wake: impl Fn(SessionId) + Send + Sync + 'static,
     ) -> Result<Rc<Self>, String> {
         options.colors = Some(DefaultColors {
@@ -138,30 +227,45 @@ impl Live {
         let start_branch = git_head::branch_for(&start);
         let folder = Arc::new(Mutex::new(start));
         let branch = Arc::new(Mutex::new(start_branch));
+        let claude_session = Arc::new(Mutex::new(None));
         let pid = Arc::new(AtomicU32::new(0));
-        // Reads the folder and git HEAD of the shell, and wakes only when
-        // either changed. The last output is followed by a read, so a `cd` or
-        // `git checkout` is not missed.
+        // Reads the folder, git HEAD, and active Claude Code session info of
+        // the shell, and wakes only when something changed. The last output is
+        // followed by a read, so a `cd`, `git checkout`, `claude` start/exit,
+        // or `/rename` is not missed.
         let names = wake::Limiter::new(folder::INTERVAL, {
-            let (wake, folder, branch, pid) = (
+            let (wake, folder, branch, claude_session, pid) = (
                 Arc::clone(&wake),
                 Arc::clone(&folder),
                 Arc::clone(&branch),
+                Arc::clone(&claude_session),
                 Arc::clone(&pid),
             );
             move || {
                 // Held over the read, so that an older read cannot win.
                 let mut last = folder.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(now) = folder::of_process(pid.load(Ordering::SeqCst)) else {
-                    return;
-                };
-                let next_branch = git_head::branch_for(&now);
-                let mut last_branch = branch.lock().unwrap_or_else(PoisonError::into_inner);
-                if *last != now || *last_branch != next_branch {
-                    *last = now;
-                    *last_branch = next_branch;
-                    drop(last_branch);
-                    drop(last);
+                let shell_pid = pid.load(Ordering::SeqCst);
+                let mut changed = false;
+                if let Some(now) = folder::of_process(shell_pid) {
+                    let next_branch = git_head::branch_for(&now);
+                    let mut last_branch = branch.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *last != now || *last_branch != next_branch {
+                        *last = now;
+                        *last_branch = next_branch;
+                        changed = true;
+                    }
+                }
+                let next_claude = crate::claude_session::for_process_tree(shell_pid);
+                let mut last_claude = claude_session
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *last_claude != next_claude {
+                    *last_claude = next_claude;
+                    changed = true;
+                }
+                drop(last_claude);
+                drop(last);
+                if changed {
                     wake(session);
                 }
             }
@@ -175,7 +279,7 @@ impl Live {
         let wakes = wake::Limiter::new(wake::INTERVAL, move || wake(session)).map_err(limiter)?;
         let wakes = Arc::new(wakes);
         let ended = Arc::clone(&wakes);
-        let visible = Arc::new(AtomicBool::new(true));
+        let visible = Arc::new(AtomicBool::new(initially_visible));
         let seen = Arc::clone(&visible);
         // The terminal stays quiet after a wake until a snapshot is taken,
         // so a hidden session is silent from its first output on.
@@ -195,9 +299,15 @@ impl Live {
         )
         .map_err(|error| error.to_string())?;
         let transport: Arc<dyn SessionTransport> = Arc::new(InProcessTransport::new(terminal));
-        Ok(Self::from_transport(
-            session, visible, folder, branch, transport, clipboard,
-        ))
+        let live = Self::from_transport(session, visible, folder, branch, transport, clipboard);
+        *live
+            .claude_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = claude_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Ok(live)
     }
 
     /// Constructs a [`Live`] view handle backed by any [`SessionTransport`].
@@ -211,14 +321,16 @@ impl Live {
     ) -> Rc<Self> {
         let shown = RefCell::new(Shown::new(transport.snapshot()));
         Rc::new(Self {
+            session_id: session,
             ids: NodeIds::new(session),
             visible,
             folder,
             branch,
+            claude_session: Arc::new(Mutex::new(None)),
             transport,
             shown,
-            clipboard,
             drag: PointDragSession::new(),
+            clipboard,
             queue: RefCell::new(None),
         })
     }
@@ -289,6 +401,107 @@ impl Live {
             .clone()
     }
 
+    /// The active Claude Code session info (`sessionId` + optional `name`)
+    /// detected under this tab's shell, if any.
+    pub fn claude_session(&self) -> Option<ClaudeSessionInfo> {
+        self.claude_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The active Claude Code session ID detected under this tab's shell, if any.
+    #[allow(dead_code)]
+    pub fn claude_session_id(&self) -> Option<String> {
+        self.claude_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|info| info.id.clone())
+    }
+
+    /// The active Claude Code session name (e.g. from `/rename`) detected under
+    /// this tab's shell, if any.
+    #[allow(dead_code)]
+    pub fn claude_session_name(&self) -> Option<String> {
+        self.claude_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|info| info.name.clone())
+    }
+
+    /// Writes raw bytes directly to the session's PTY input queue.
+    pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        self.transport.acknowledge_status();
+        self.transport
+            .write_user(bytes)
+            .map_err(|err| format!("failed to write to terminal: {err}"))
+    }
+
+    /// Sends text (and optional Enter) from the Control Plane (`tab.send`).
+    ///
+    /// For non-empty messages with `enter = true` sent to TUI agents (such as
+    /// Claude Code) or long/pasted bursts, the trailing `\r` is written as a
+    /// separate PTY write after a brief delay so TUI input parsers (e.g. Ink)
+    /// do not swallow Enter as part of the paste burst.
+    pub fn send_control_input(
+        &self,
+        text: &str,
+        enter: bool,
+        paste: bool,
+    ) -> Result<usize, String> {
+        let claude = self.is_claude_code();
+        let bracketed_active = self.shown.borrow().snapshot.bracketed_paste;
+        let use_bracketed =
+            paste || (claude && bracketed_active && (text.contains('\n') || text.len() > 32));
+        let payload = if text.is_empty() {
+            Vec::new()
+        } else if use_bracketed {
+            input::paste(text, true)
+        } else {
+            text.as_bytes().to_vec()
+        };
+
+        let total = payload.len() + usize::from(enter);
+        if payload.is_empty() {
+            if enter {
+                self.write_bytes(b"\r")?;
+            }
+            return Ok(total);
+        }
+
+        self.write_bytes(&payload)?;
+        if enter {
+            if claude || paste || payload.len() > 32 {
+                let delay = if payload.len() > 256 {
+                    Duration::from_millis(80)
+                } else {
+                    Duration::from_millis(50)
+                };
+                let transport = Arc::clone(&self.transport);
+                let spawned = std::thread::Builder::new()
+                    .name("hangar-send-enter".to_owned())
+                    .spawn(move || {
+                        std::thread::sleep(delay);
+                        let _ = transport.write_user(b"\r");
+                    });
+                if spawned.is_err() {
+                    let _ = self.transport.write_user(b"\r");
+                }
+            } else {
+                self.write_bytes(b"\r")?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Returns up to the last `limit` lines of terminal output (scrollback + screen),
+    /// with trailing blank lines trimmed.
+    pub fn tail_lines(&self, limit: usize) -> Vec<String> {
+        self.transport.tail_lines(limit)
+    }
+
     /// The columns and rows of the terminal.
     pub fn size(&self) -> (u16, u16) {
         let size = self.shown.borrow().snapshot.size;
@@ -319,11 +532,153 @@ impl Live {
     /// Takes the screen as it is now.
     pub fn refresh(&self) {
         let snapshot = self.transport.snapshot();
+        let query = {
+            let shown = self.shown.borrow();
+            if Arc::ptr_eq(&snapshot, &shown.snapshot) {
+                return;
+            }
+            (!shown.search_query.is_empty()).then(|| shown.search_query.clone())
+        };
+        let refreshed_matches = query.as_deref().map(|q| self.transport.search(q));
         let mut shown = self.shown.borrow_mut();
-        if !Arc::ptr_eq(&snapshot, &shown.snapshot) {
-            shown.snapshot = snapshot;
-            shown.redraw();
+        shown.snapshot = snapshot;
+        if let Some(matches) = refreshed_matches {
+            shown.search_current = if matches.is_empty() {
+                None
+            } else {
+                Some(
+                    shown
+                        .search_current
+                        .unwrap_or(matches.len() - 1)
+                        .min(matches.len() - 1),
+                )
+            };
+            shown.search_matches = matches;
         }
+        shown.redraw();
+    }
+
+    /// Sets the terminal font size (clamped to `9.0..=28.0`) and redraws.
+    pub fn set_font_size(&self, size: f32) {
+        if !size.is_finite() {
+            return;
+        }
+        let clamped = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        let mut shown = self.shown.borrow_mut();
+        if (clamped - shown.font_size).abs() <= f32::EPSILON {
+            return;
+        }
+        shown.font_size = clamped;
+        shown.cell = CellMetrics {
+            width: clamped * 0.6,
+            height: cells::line_height(clamped),
+        };
+        shown.redraw();
+    }
+
+    /// Current terminal font size in logical pixels.
+    #[allow(dead_code)]
+    pub fn font_size(&self) -> f32 {
+        self.shown.borrow().font_size
+    }
+
+    /// Searches scrollback and screen for `query`, scrolls to the latest match,
+    /// highlights all matches, and returns `(current_1based, total)`.
+    pub fn set_search(&self, query: &str) -> (usize, usize) {
+        if query.is_empty() {
+            self.clear_search();
+            return (0, 0);
+        }
+        let matches = self.transport.search(query);
+        let total = matches.len();
+        if total == 0 {
+            let mut shown = self.shown.borrow_mut();
+            shown.search_query = query.to_owned();
+            shown.search_matches = Vec::new();
+            shown.search_current = None;
+            shown.redraw();
+            return (0, 0);
+        }
+        let idx = total - 1;
+        let target = matches[idx].start;
+        self.transport.scroll_to_position(target);
+        let snapshot = self.transport.snapshot();
+        let mut shown = self.shown.borrow_mut();
+        shown.snapshot = snapshot;
+        shown.search_query = query.to_owned();
+        shown.search_matches = matches;
+        shown.search_current = Some(idx);
+        shown.redraw();
+        (idx + 1, total)
+    }
+
+    /// Moves to the next (`forward = true`) or previous (`forward = false`)
+    /// search match, wrapping around, scrolls to it, and returns
+    /// `(current_1based, total)`.
+    pub fn step_search(&self, forward: bool) -> (usize, usize) {
+        let next_target = {
+            let mut shown = self.shown.borrow_mut();
+            let total = shown.search_matches.len();
+            if total == 0 {
+                return (0, 0);
+            }
+            let next = match (shown.search_current, forward) {
+                (Some(i), true) => (i + 1) % total,
+                (None, true) => 0,
+                (Some(i), false) => (i + total - 1) % total,
+                (None, false) => total - 1,
+            };
+            shown.search_current = Some(next);
+            (next, total, shown.search_matches[next].start)
+        };
+        let (next, total, pos) = next_target;
+        self.transport.scroll_to_position(pos);
+        let snapshot = self.transport.snapshot();
+        let mut shown = self.shown.borrow_mut();
+        shown.snapshot = snapshot;
+        shown.redraw();
+        (next + 1, total)
+    }
+
+    /// Clears active search highlights and query.
+    pub fn clear_search(&self) {
+        let mut shown = self.shown.borrow_mut();
+        if shown.search_query.is_empty()
+            && shown.search_matches.is_empty()
+            && shown.search_current.is_none()
+        {
+            return;
+        }
+        shown.search_query.clear();
+        shown.search_matches.clear();
+        shown.search_current = None;
+        shown.redraw();
+    }
+
+    /// Clears saved scrollback history and redraws at the bottom of the screen.
+    pub fn clear_scrollback(&self) {
+        self.transport.clear_scrollback();
+        let snapshot = self.transport.snapshot();
+        let query = {
+            let shown = self.shown.borrow();
+            (!shown.search_query.is_empty()).then(|| shown.search_query.clone())
+        };
+        let refreshed = query.as_deref().map(|q| self.transport.search(q));
+        let mut shown = self.shown.borrow_mut();
+        shown.snapshot = snapshot;
+        shown.selection = None;
+        shown.gesture = None;
+        if let Some(matches) = refreshed {
+            shown.search_current = (!matches.is_empty()).then_some(matches.len().saturating_sub(1));
+            shown.search_matches = matches;
+        }
+        shown.redraw();
+    }
+
+    fn is_claude_code(&self) -> bool {
+        self.status()
+            .and_then(|s| s.app)
+            .is_some_and(|app| app == "claude-code")
     }
 
     /// Resizes the program to the cells that fit. Returns true when the view
@@ -346,19 +701,19 @@ impl Live {
         if changed {
             let mut shown = self.shown.borrow_mut();
             shown.selection = None;
-            shown.anchor = None;
+            shown.gesture = None;
             shown.redraw();
         }
         changed
     }
 
     /// Sends what the user typed: the view returns to the bottom and the
-    /// selection goes away.
-    fn send(&self, bytes: &[u8]) {
+    /// selection goes away. Returns `true` when the bytes were accepted.
+    fn send(&self, bytes: &[u8]) -> bool {
         self.transport.acknowledge_status();
         // A program that ended or stopped reading takes no input.
         if self.transport.write_user(bytes).is_err() {
-            return;
+            return false;
         }
         let (scrolled, selected) = {
             let shown = self.shown.borrow();
@@ -373,6 +728,60 @@ impl Live {
             self.transport.scroll_to_bottom();
             self.refresh();
         }
+        true
+    }
+
+    /// Runs an extracted `! <cmd>` shell command in the active terminal.
+    ///
+    /// Inside Claude Code, sends a standalone `b"!"` immediately so Ink enters
+    /// native Bash Mode, waits 35ms off the UI thread before pasting `cmd`, and
+    /// waits 20ms before sending `b"\r"` to execute. Outside Claude Code, writes
+    /// `paste(cmd, bracketed)` + `b"\r"` synchronously.
+    pub fn run_bang_command(&self, cmd: &str) {
+        if cmd.trim().is_empty() {
+            self.focus();
+            return;
+        }
+        if cmd.len() > INPUT_LIMIT - PASTE_MARKS - 4 {
+            eprintln!(
+                "hangar: command not run: {} bytes are more than the {INPUT_LIMIT} limit",
+                cmd.len()
+            );
+            self.focus();
+            return;
+        }
+        let bracketed = self.shown.borrow().snapshot.bracketed_paste;
+        if self.is_claude_code() {
+            if self.send(b"!") {
+                let transport = Arc::clone(&self.transport);
+                let payload = input::paste(cmd, bracketed);
+                let _ = std::thread::Builder::new()
+                    .name("hangar-bang-run".to_owned())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(35));
+                        if transport.write_user(&payload).is_ok() {
+                            std::thread::sleep(Duration::from_millis(20));
+                            let _ = transport.write_user(b"\r");
+                        }
+                    });
+            }
+        } else {
+            let mut bytes = input::paste(cmd, bracketed);
+            bytes.push(b'\r');
+            self.send(&bytes);
+        }
+        self.focus();
+    }
+
+    /// Copies an extracted `! <cmd>` shell command to the clipboard and restores
+    /// keyboard focus to the terminal.
+    pub fn copy_bang_command(&self, cmd: &str) {
+        if !cmd.is_empty() {
+            if let Err(error) = self.clipboard.set_text(cmd) {
+                eprintln!("hangar: {error}");
+            }
+        }
+        self.focus();
     }
 
     pub fn copy(&self) {
@@ -392,8 +801,19 @@ impl Live {
 
     pub fn paste(&self) {
         match self.clipboard.get_text() {
-            Ok(Some(text)) => self.paste_text(&text),
-            Ok(None) => {}
+            // Refused before it is copied again: the terminal cannot take it.
+            Ok(Some(text)) if text.len() > INPUT_LIMIT - PASTE_MARKS => {
+                eprintln!(
+                    "hangar: not pasted: {} bytes are more than the {INPUT_LIMIT} a paste takes",
+                    text.len()
+                );
+            }
+            Ok(Some(text)) if !text.is_empty() => {
+                let bracketed = self.shown.borrow().snapshot.bracketed_paste;
+                let claude_code = self.is_claude_code();
+                self.send(&input::paste_for_app(&text, bracketed, claude_code));
+            }
+            Ok(_) => {}
             Err(error) => eprintln!("hangar: {error}"),
         }
     }
@@ -441,7 +861,9 @@ impl Live {
             )
         };
         let bytes = input::encode(press, application_cursor, keyboard_flags)?;
-        Some(action(move || live.send(&bytes)))
+        Some(action(move || {
+            live.send(&bytes);
+        }))
     }
 
     /// Text that was typed or that an input method committed.
@@ -451,62 +873,592 @@ impl Live {
         }
     }
 
-    /// A tap or a drag on the screen. `bounds` are those of the screen.
-    pub fn pointer(&self, drag: PointDrag, bounds: Rect) {
-        let mut shown = self.shown.borrow_mut();
-        let at = |shown: &Shown, point: (f32, f32)| {
-            let (row, column) = cells::cell_at(
+    /// Whether the terminal screen should accept `input` through raw pointer
+    /// capture instead of letting it fall back to ordinary pointer routing.
+    fn accepts_pointer_input(&self, input: PointerInput) -> bool {
+        let shown = self.shown.borrow();
+        let bypass = input.modifiers.alt || input.modifiers.shift;
+        match input.phase {
+            PointerPhase::Down => match input.button {
+                Some(PointerButton::Primary) => true,
+                Some(PointerButton::Middle | PointerButton::Secondary) => {
+                    shown.snapshot.mouse_mode != MouseMode::None && !bypass
+                }
+                _ => false,
+            },
+            PointerPhase::Move => {
+                if shown.gesture.is_some() {
+                    true
+                } else if shown.snapshot.mouse_mode == MouseMode::Motion && !bypass {
+                    let (row, col) = cells::cell_at(
+                        &shown.snapshot,
+                        shown.cell,
+                        input.position.0 - input.bounds.x,
+                        input.position.1 - input.bounds.y,
+                    );
+                    shown.last_hover_cell != Some((col, row))
+                } else {
+                    false
+                }
+            }
+            PointerPhase::Up | PointerPhase::Cancel => shown.gesture.is_some(),
+        }
+    }
+
+    /// Zero-slop raw pointer handler for the terminal screen: immediate anchor
+    /// on `Down`, double-click word & triple-click logical-line selection,
+    /// direct `Modifiers.meta` `⌘+Click` link detection, `Alt`/`Shift` TUI
+    /// mouse bypass, and immediate SGR/X10 button/drag/motion reporting.
+    pub fn pointer_input(&self, input: PointerInput) {
+        match input.phase {
+            PointerPhase::Down => self.pointer_down(input),
+            PointerPhase::Move => self.pointer_move(input),
+            PointerPhase::Up => self.pointer_up(input),
+            PointerPhase::Cancel => self.pointer_cancel(input),
+        }
+    }
+
+    fn pointer_down(&self, input: PointerInput) {
+        let (pos, col, row, mouse_mode, sgr_mouse) = {
+            let shown = self.shown.borrow();
+            let (row, col) = cells::cell_at(
                 &shown.snapshot,
                 shown.cell,
-                point.0 - bounds.x,
-                point.1 - bounds.y,
+                input.position.0 - input.bounds.x,
+                input.position.1 - input.bounds.y,
             );
-            cells::position(&shown.snapshot, row, column)
+            let pos = cells::position(&shown.snapshot, row, col);
+            (
+                pos,
+                col,
+                row,
+                shown.snapshot.mouse_mode,
+                shown.snapshot.sgr_mouse,
+            )
         };
-        let (origin, position, goes_on) = match drag {
-            PointDrag::Move { origin, position } => (origin, Some(position), true),
-            PointDrag::End { origin, position } => (origin, Some(position), false),
-            PointDrag::Tap { origin, .. } => (origin, None, false),
-            _ => {
-                shown.anchor = None;
+
+        // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
+        // even inside a TUI with mouse reporting enabled.
+        if input.modifiers.meta
+            && input.button == Some(PointerButton::Primary)
+            && links::detect_at(self.transport.as_ref(), &self.folder(), pos).is_some()
+        {
+            let mut shown = self.shown.borrow_mut();
+            shown.gesture = Some(PointerGesture::CmdClick {
+                origin: input.position,
+                pos,
+            });
+            shown.last_hover_cell = None;
+            drop(shown);
+            self.focus();
+            return;
+        }
+
+        // TUI mouse reporting (unless Alt or Shift is held to bypass for local selection).
+        let bypass = input.modifiers.alt || input.modifiers.shift;
+        if mouse_mode != MouseMode::None && !bypass {
+            let prefer_local_drag = input.button == Some(PointerButton::Primary)
+                && (self.is_claude_code() || mouse_mode == MouseMode::Click);
+            if prefer_local_drag {
+                if input.click_count < 2 {
+                    let Some(button) = encode_pointer_button(input.button) else {
+                        return;
+                    };
+                    {
+                        let mut shown = self.shown.borrow_mut();
+                        shown.gesture = Some(PointerGesture::ClickOrSelect {
+                            origin: input.position,
+                            pos,
+                            col,
+                            row,
+                            button,
+                            modifiers: input.modifiers,
+                            sgr_mouse,
+                        });
+                        shown.last_hover_cell = None;
+                        if shown.selection.take().is_some() {
+                            shown.redraw();
+                        }
+                    }
+                    self.focus();
+                    return;
+                }
+                // Double/triple click falls through to local word/line selection below.
+            } else {
+                let Some(button) = encode_pointer_button(input.button) else {
+                    return;
+                };
+                let bytes = input::encode_mouse(
+                    input::MouseEventKind::Press,
+                    button,
+                    col,
+                    row,
+                    input.modifiers,
+                    sgr_mouse,
+                );
+                {
+                    let mut shown = self.shown.borrow_mut();
+                    shown.gesture = Some(PointerGesture::MouseReport {
+                        button,
+                        last_cell: (col, row),
+                    });
+                    shown.last_hover_cell = None;
+                    if shown.selection.take().is_some() {
+                        shown.redraw();
+                    }
+                }
+                let _ = self.transport.write_user(&bytes);
+                self.focus();
                 return;
             }
+        }
+
+        // Local text selection (Primary button only).
+        if input.button != Some(PointerButton::Primary) {
+            return;
+        }
+
+        let snapshot = Arc::clone(&self.shown.borrow().snapshot);
+        let (mode, anchor_span, selection, dragged) = if input.click_count >= 3 {
+            let span = line_bounds(self.transport.as_ref(), &snapshot, pos);
+            (
+                SelectionMode::Line,
+                span,
+                Some(Selection {
+                    anchor: span.0,
+                    head: span.1,
+                }),
+                true,
+            )
+        } else if input.click_count == 2 {
+            let span = word_bounds(self.transport.as_ref(), pos);
+            (
+                SelectionMode::Word,
+                span,
+                Some(Selection {
+                    anchor: span.0,
+                    head: span.1,
+                }),
+                true,
+            )
+        } else {
+            (SelectionMode::Char, (pos, pos), None, false)
         };
-        let selection = position.map(|position| {
-            // Surface does not report the press itself, so the first move
-            // of a drag fixes the cell it started on.
-            let anchor = match shown.anchor {
-                Some((point, anchor)) if point == origin => anchor,
-                _ => at(&shown, origin),
-            };
-            let head = at(&shown, position);
-            Selection { anchor, head }
+
+        {
+            let mut shown = self.shown.borrow_mut();
+            shown.gesture = Some(PointerGesture::Select {
+                mode,
+                anchor_span,
+                dragged,
+            });
+            shown.last_hover_cell = None;
+            if selection != shown.selection {
+                shown.selection = selection;
+                shown.redraw();
+            }
+        }
+        self.focus();
+    }
+
+    fn pointer_move(&self, input: PointerInput) {
+        let gesture = self.shown.borrow().gesture;
+        match gesture {
+            Some(PointerGesture::CmdClick { origin, .. }) => {
+                if (input.position.0 - origin.0).hypot(input.position.1 - origin.1) > 6.0 {
+                    self.shown.borrow_mut().gesture = None;
+                }
+            }
+            Some(PointerGesture::MouseReport { button, last_cell }) => {
+                let packet = {
+                    let mut shown = self.shown.borrow_mut();
+                    let snap = &shown.snapshot;
+                    if !matches!(snap.mouse_mode, MouseMode::Drag | MouseMode::Motion) {
+                        return;
+                    }
+                    let (row, col) = cells::cell_at(
+                        snap,
+                        shown.cell,
+                        input.position.0 - input.bounds.x,
+                        input.position.1 - input.bounds.y,
+                    );
+                    if (col, row) == last_cell {
+                        return;
+                    }
+                    let bytes = input::encode_mouse(
+                        input::MouseEventKind::Drag,
+                        button,
+                        col,
+                        row,
+                        input.modifiers,
+                        snap.sgr_mouse,
+                    );
+                    shown.gesture = Some(PointerGesture::MouseReport {
+                        button,
+                        last_cell: (col, row),
+                    });
+                    bytes
+                };
+                let _ = self.transport.write_user(&packet);
+            }
+            Some(PointerGesture::ClickOrSelect {
+                origin,
+                pos,
+                col,
+                row,
+                ..
+            }) => {
+                let moved_cell = {
+                    let shown = self.shown.borrow();
+                    let (cur_row, cur_col) = cells::cell_at(
+                        &shown.snapshot,
+                        shown.cell,
+                        input.position.0 - input.bounds.x,
+                        input.position.1 - input.bounds.y,
+                    );
+                    (cur_col, cur_row) != (col, row)
+                };
+                let moved_px =
+                    (input.position.0 - origin.0).hypot(input.position.1 - origin.1) > 3.0;
+                if moved_cell || moved_px {
+                    self.update_selection_move(input, SelectionMode::Char, (pos, pos), true);
+                }
+            }
+            Some(PointerGesture::Select {
+                mode,
+                anchor_span,
+                dragged,
+            }) => {
+                self.update_selection_move(input, mode, anchor_span, dragged);
+            }
+            None => {
+                // Hover motion in DEC ?1003h (`MouseMode::Motion`) with no button pressed.
+                let bypass = input.modifiers.alt || input.modifiers.shift;
+                if bypass {
+                    return;
+                }
+                let packet = {
+                    let mut shown = self.shown.borrow_mut();
+                    let (sgr_mouse, col, row) = {
+                        let snap = &shown.snapshot;
+                        if snap.mouse_mode != MouseMode::Motion {
+                            return;
+                        }
+                        let (row, col) = cells::cell_at(
+                            snap,
+                            shown.cell,
+                            input.position.0 - input.bounds.x,
+                            input.position.1 - input.bounds.y,
+                        );
+                        (snap.sgr_mouse, col, row)
+                    };
+                    if shown.last_hover_cell == Some((col, row)) {
+                        return;
+                    }
+                    shown.last_hover_cell = Some((col, row));
+                    input::encode_mouse(
+                        input::MouseEventKind::Move,
+                        3,
+                        col,
+                        row,
+                        input.modifiers,
+                        sgr_mouse,
+                    )
+                };
+                let _ = self.transport.write_user(&packet);
+            }
+        }
+    }
+
+    fn update_selection_move(
+        &self,
+        input: PointerInput,
+        mode: SelectionMode,
+        anchor_span: (Position, Position),
+        dragged: bool,
+    ) {
+        // Auto-scroll proportionally when drag-selecting past top/bottom edges.
+        let cell_height = self.shown.borrow().cell.height.max(1.0);
+        let scroll_lines = if input.position.1 < input.bounds.y {
+            let overshoot = input.bounds.y - input.position.1;
+            ((overshoot / cell_height).ceil() as i32).clamp(1, MAX_EDGE_SCROLL_LINES)
+        } else if input.position.1 > input.bounds.y + input.bounds.height {
+            let overshoot = input.position.1 - (input.bounds.y + input.bounds.height);
+            -((overshoot / cell_height).ceil() as i32).clamp(1, MAX_EDGE_SCROLL_LINES)
+        } else {
+            0
+        };
+        if scroll_lines != 0 {
+            self.transport.scroll(scroll_lines);
+            let snapshot = self.transport.snapshot();
+            let mut shown = self.shown.borrow_mut();
+            if !Arc::ptr_eq(&snapshot, &shown.snapshot) {
+                shown.snapshot = snapshot;
+                shown.redraw();
+            }
+        }
+
+        let (snapshot, pos) = {
+            let shown = self.shown.borrow();
+            let (row, col) = cells::cell_at(
+                &shown.snapshot,
+                shown.cell,
+                input.position.0 - input.bounds.x,
+                input.position.1 - input.bounds.y,
+            );
+            (
+                Arc::clone(&shown.snapshot),
+                cells::position(&shown.snapshot, row, col),
+            )
+        };
+        let head_span = match mode {
+            SelectionMode::Char => (pos, pos),
+            SelectionMode::Word => word_bounds(self.transport.as_ref(), pos),
+            SelectionMode::Line => line_bounds(self.transport.as_ref(), &snapshot, pos),
+        };
+        let next_selection = extend_span(anchor_span, head_span);
+        let now_dragged =
+            dragged || mode != SelectionMode::Char || scroll_lines != 0 || pos != anchor_span.0;
+        let mut shown = self.shown.borrow_mut();
+        shown.gesture = Some(PointerGesture::Select {
+            mode,
+            anchor_span,
+            dragged: now_dragged,
         });
-        shown.anchor = selection
-            .filter(|_| goes_on)
-            .map(|selection| (origin, selection.anchor));
+        let selection = now_dragged.then_some(next_selection);
         if selection != shown.selection {
             shown.selection = selection;
             shown.redraw();
         }
-        drop(shown);
-        // A drag keeps the focus it had, which may be a tab or the filter.
-        self.focus();
     }
 
-    /// Moves through the history. `pixels` is positive towards the bottom.
-    pub fn wheel(&self, pixels: f32) {
-        let lines = {
+    fn pointer_up(&self, input: PointerInput) {
+        let gesture = self.shown.borrow_mut().gesture.take();
+        match gesture {
+            Some(PointerGesture::CmdClick { pos, .. }) => {
+                if let Some(target) = links::detect_at(self.transport.as_ref(), &self.folder(), pos)
+                {
+                    match target {
+                        links::LinkTarget::BangCommand(cmd) => {
+                            let bracketed = self.shown.borrow().snapshot.bracketed_paste;
+                            let claude_code = self.is_claude_code();
+                            let bytes = input::encode_bang_command(&cmd, bracketed, claude_code);
+                            self.send(&bytes);
+                        }
+                        other => links::open_target(&other),
+                    }
+                }
+                self.focus();
+            }
+            Some(PointerGesture::ClickOrSelect {
+                col,
+                row,
+                button,
+                modifiers,
+                sgr_mouse,
+                ..
+            }) => {
+                let mut bytes = input::encode_mouse(
+                    input::MouseEventKind::Press,
+                    button,
+                    col,
+                    row,
+                    modifiers,
+                    sgr_mouse,
+                );
+                bytes.extend_from_slice(&input::encode_mouse(
+                    input::MouseEventKind::Release,
+                    button,
+                    col,
+                    row,
+                    modifiers,
+                    sgr_mouse,
+                ));
+                let _ = self.transport.write_user(&bytes);
+                self.focus();
+            }
+            Some(PointerGesture::MouseReport { button, .. }) => {
+                let bytes = {
+                    let shown = self.shown.borrow();
+                    let snap = &shown.snapshot;
+                    let (row, col) = cells::cell_at(
+                        snap,
+                        shown.cell,
+                        input.position.0 - input.bounds.x,
+                        input.position.1 - input.bounds.y,
+                    );
+                    input::encode_mouse(
+                        input::MouseEventKind::Release,
+                        button,
+                        col,
+                        row,
+                        input.modifiers,
+                        snap.sgr_mouse,
+                    )
+                };
+                let _ = self.transport.write_user(&bytes);
+                self.focus();
+            }
+            Some(PointerGesture::Select {
+                mode,
+                anchor_span,
+                dragged,
+            }) => {
+                let (snapshot, pos) = {
+                    let shown = self.shown.borrow();
+                    let (row, col) = cells::cell_at(
+                        &shown.snapshot,
+                        shown.cell,
+                        input.position.0 - input.bounds.x,
+                        input.position.1 - input.bounds.y,
+                    );
+                    (
+                        Arc::clone(&shown.snapshot),
+                        cells::position(&shown.snapshot, row, col),
+                    )
+                };
+                let head_span = match mode {
+                    SelectionMode::Char => (pos, pos),
+                    SelectionMode::Word => word_bounds(self.transport.as_ref(), pos),
+                    SelectionMode::Line => line_bounds(self.transport.as_ref(), &snapshot, pos),
+                };
+                let selection = (dragged || mode != SelectionMode::Char || pos != anchor_span.0)
+                    .then(|| extend_span(anchor_span, head_span));
+                {
+                    let mut shown = self.shown.borrow_mut();
+                    if selection != shown.selection {
+                        shown.selection = selection;
+                        shown.redraw();
+                    }
+                }
+                self.focus();
+            }
+            None => {}
+        }
+    }
+
+    fn pointer_cancel(&self, input: PointerInput) {
+        let gesture = self.shown.borrow_mut().gesture.take();
+        if let Some(PointerGesture::MouseReport {
+            button,
+            last_cell: (col, row),
+        }) = gesture
+        {
+            let sgr_mouse = self.shown.borrow().snapshot.sgr_mouse;
+            let bytes = input::encode_mouse(
+                input::MouseEventKind::Release,
+                button,
+                col,
+                row,
+                input.modifiers,
+                sgr_mouse,
+            );
+            let _ = self.transport.write_user(&bytes);
+        }
+    }
+
+    fn clear_selection(&self) {
+        let mut shown = self.shown.borrow_mut();
+        if shown.selection.take().is_some() {
+            shown.redraw();
+        }
+    }
+
+    fn select_points(&self, origin: (f32, f32), position: (f32, f32), bounds: surface::Rect) {
+        let mut shown = self.shown.borrow_mut();
+        let (r0, c0) = cells::cell_at(
+            &shown.snapshot,
+            shown.cell,
+            origin.0 - bounds.x,
+            origin.1 - bounds.y,
+        );
+        let (r1, c1) = cells::cell_at(
+            &shown.snapshot,
+            shown.cell,
+            position.0 - bounds.x,
+            position.1 - bounds.y,
+        );
+        let next = Some(Selection {
+            anchor: cells::position(&shown.snapshot, r0, c0),
+            head: cells::position(&shown.snapshot, r1, c1),
+        });
+        if shown.selection != next {
+            shown.selection = next;
+            shown.redraw();
+        }
+    }
+
+    /// Handles trackpad/mouse wheel input: routes to PTY mouse wheel reporting,
+    /// alternate-screen cursor scroll (`?1007h`), or local scrollback history.
+    pub fn scroll_input(&self, input: ScrollInput) {
+        let (lines, snapshot, cell) = {
             let mut shown = self.shown.borrow_mut();
-            shown.wheel -= pixels;
-            let lines = (shown.wheel / shown.cell.height).trunc();
-            shown.wheel -= lines * shown.cell.height;
-            lines as i32
+            shown.wheel -= input.delta.1;
+            let lines = (shown.wheel / shown.cell.height.max(1.0)).trunc();
+            shown.wheel -= lines * shown.cell.height.max(1.0);
+            (lines as i32, Arc::clone(&shown.snapshot), shown.cell)
         };
-        if lines != 0 {
+        if lines == 0 {
+            return;
+        }
+        if snapshot.mouse_mode != MouseMode::None && !input.modifiers.alt {
+            let (row, col) = cells::cell_at(&snapshot, cell, input.position.0, input.position.1);
+            let kind = if lines > 0 {
+                input::MouseEventKind::WheelUp
+            } else {
+                input::MouseEventKind::WheelDown
+            };
+            let packet =
+                input::encode_mouse(kind, 0, col, row, input.modifiers, snapshot.sgr_mouse);
+            let count = lines.unsigned_abs().min(32) as usize;
+            let mut bytes = Vec::with_capacity(packet.len() * count);
+            for _ in 0..count {
+                bytes.extend_from_slice(&packet);
+            }
+            let _ = self.transport.write_user(&bytes);
+        } else if snapshot.alternate_screen && snapshot.alternate_scroll && !input.modifiers.alt {
+            let bytes = input::encode_alternate_scroll(lines, snapshot.application_cursor);
+            let _ = self.transport.write_user(&bytes);
+        } else {
             self.transport.scroll(lines);
             self.refresh();
         }
+    }
+
+    /// Moves through the history. `pixels` is positive towards the bottom.
+    #[allow(dead_code)]
+    pub fn wheel(&self, pixels: f32) {
+        self.scroll_input(ScrollInput {
+            position: (0., 0.),
+            delta: (0., pixels),
+            modifiers: Modifiers::default(),
+        });
+    }
+
+    /// Handles trackpad pinch-to-zoom gestures on the terminal screen.
+    pub fn magnify(&self, input: MagnifyInput) {
+        let next_size = {
+            let mut shown = self.shown.borrow_mut();
+            match input.phase {
+                GesturePhase::Started => {
+                    shown.pinch_delta = input.delta;
+                }
+                GesturePhase::Moved => {
+                    shown.pinch_delta += input.delta;
+                }
+                GesturePhase::Ended | GesturePhase::Cancelled => {
+                    shown.pinch_delta = 0.0;
+                    return;
+                }
+            }
+            let steps = (shown.pinch_delta / PINCH_STEP).trunc();
+            if steps == 0.0 {
+                return;
+            }
+            shown.pinch_delta -= steps * PINCH_STEP;
+            shown.font_size + steps as f32
+        };
+        self.set_font_size(next_size);
     }
 
     /// The terminal area: the grid, the input at the cursor over it, and on
@@ -527,7 +1479,11 @@ impl Live {
         children.push(self.input_view(&shown));
 
         let pointer = Rc::clone(self);
+        let drag_pointer = Rc::clone(self);
+        let drag_clear = Rc::clone(&on_terminal_focus);
         let wheel = Rc::clone(self);
+        let pinch = Rc::clone(self);
+        let screen_keys = Rc::clone(self);
         let screen = Node::new(Role::Group, "Terminal screen")
             .id(&self.ids.screen)
             // Only a focusable node takes a press from the input under it.
@@ -537,19 +1493,76 @@ impl Live {
         children.push(
             View::new(screen)
                 .cursor(CursorStyle::Text)
-                .on_point_drag_with_bounds(self.drag.clone(), move |drag, bounds| {
+                .on_key(move |press: &KeyPress| {
+                    if let Some(act) = screen_keys.key(press) {
+                        let live = Rc::clone(&screen_keys);
+                        return Some(action(move || {
+                            live.focus();
+                            act();
+                        }));
+                    }
+                    if !press.modifiers.meta && !press.modifiers.control {
+                        let text = match &press.key {
+                            Key::Space => Some(" ".to_owned()),
+                            Key::Character(c) if !c.is_empty() => Some(c.clone()),
+                            _ => None,
+                        };
+                        if let Some(text) = text {
+                            let live = Rc::clone(&screen_keys);
+                            return Some(action(move || {
+                                live.focus();
+                                live.text(&text);
+                            }));
+                        }
+                    }
+                    None
+                })
+                .on_pointer_input(move |input: PointerInput| {
+                    if !pointer.accepts_pointer_input(input) {
+                        return None;
+                    }
                     let live = Rc::clone(&pointer);
                     let clear = Rc::clone(&on_terminal_focus);
                     Some(action(move || {
+                        if input.phase == PointerPhase::Down {
+                            clear();
+                        }
+                        live.pointer_input(input);
+                    }))
+                })
+                .on_point_drag_with_bounds(self.drag.clone(), move |drag, bounds| {
+                    let live = Rc::clone(&drag_pointer);
+                    let clear = Rc::clone(&drag_clear);
+                    Some(action(move || {
                         clear();
-                        live.pointer(drag, bounds);
+                        match drag {
+                            PointDrag::Tap { .. } => {
+                                live.clear_selection();
+                                live.focus();
+                            }
+                            PointDrag::Move { origin, position }
+                            | PointDrag::End { origin, position } => {
+                                live.select_points(origin, position, bounds);
+                                if matches!(drag, PointDrag::End { .. }) {
+                                    live.focus();
+                                }
+                            }
+                            _ => {}
+                        }
                     }))
                 })
                 .on_scroll_input(move |wheeled: ScrollInput| {
                     let live = Rc::clone(&wheel);
-                    Some(action(move || live.wheel(wheeled.delta.1)))
+                    Some(action(move || live.scroll_input(wheeled)))
+                })
+                .on_magnify(move |magnify: MagnifyInput| {
+                    let live = Rc::clone(&pinch);
+                    Some(action(move || live.magnify(magnify)))
                 }),
         );
+        for (idx, block) in shown.bang_blocks.iter().enumerate() {
+            children.push(self.bang_overlay_view(idx, block, shown.cell.height));
+        }
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
         )
@@ -586,7 +1599,7 @@ impl Live {
             .width(Length::Px(f32::from(columns) * cell.width))
             .height(Length::Px(cell.height))
             .font_family(FontFamily::Named(look::FONT_FAMILY.to_owned()))
-            .font_size(look::FONT_SIZE)
+            .font_size(shown.font_size)
             .foreground(look::TERMINAL_FOREGROUND);
         let keys = Rc::clone(self);
         let text = Rc::clone(self);
@@ -604,5 +1617,954 @@ impl Live {
             let live = Rc::clone(&text);
             action(move || live.text(&typed))
         })
+    }
+
+    /// Floating Run (`▷`) and Copy (`❐`) action pill anchored to the right edge
+    /// of a visible `! <cmd>` block, painted above `terminal-screen` so plain
+    /// single clicks activate the buttons cleanly.
+    fn bang_overlay_view(
+        self: &Rc<Self>,
+        idx: usize,
+        block: &links::VisibleBangBlock,
+        cell_height: f32,
+    ) -> V {
+        let session = self.session_id;
+        let pill_height = cell_height.clamp(22.0, 28.0);
+        let btn_size = (pill_height - 4.0).max(18.0);
+        let block_rows = f32::from(block.end_row.saturating_sub(block.start_row) + 1);
+        let block_center_y = (f32::from(block.start_row) + block_rows * 0.5) * cell_height;
+        let top = (block_center_y - pill_height * 0.5).max(0.0);
+        let button_style = |color: Color| {
+            Style::row()
+                .width(Length::Px(btn_size))
+                .height(Length::Px(btn_size))
+                .radius(btn_size * 0.5)
+                .align(Align::Center)
+                .justify(Align::Center)
+                .foreground(color)
+                .state_layer(look::ON_SURFACE)
+        };
+
+        let run_id = format!("bang-run-{session}-{idx}");
+        let run_icon = crate::view::symbol(
+            &format!("bang-run-symbol-{session}-{idx}"),
+            MaterialSymbol::PlayArrow,
+            look::PRIMARY,
+        );
+        let run_live = Rc::clone(self);
+        let run_cmd = block.command.clone();
+        let run_button = View::new(
+            Node::new(Role::Button, "Run command")
+                .id(&run_id)
+                .styled(button_style(look::PRIMARY)),
+        )
+        .children([run_icon])
+        .cursor(CursorStyle::Pointer)
+        .on_press(action(move || run_live.run_bang_command(&run_cmd)));
+
+        let copy_id = format!("bang-copy-{session}-{idx}");
+        let copy_icon = crate::view::symbol(
+            &format!("bang-copy-symbol-{session}-{idx}"),
+            MaterialSymbol::ContentCopy,
+            look::ON_SURFACE_VARIANT,
+        );
+        let copy_live = Rc::clone(self);
+        let copy_cmd = block.command.clone();
+        let copy_button = View::new(
+            Node::new(Role::Button, "Copy command")
+                .id(&copy_id)
+                .styled(button_style(look::ON_SURFACE_VARIANT)),
+        )
+        .children([copy_icon])
+        .cursor(CursorStyle::Pointer)
+        .on_press(action(move || copy_live.copy_bang_command(&copy_cmd)));
+
+        View::new(
+            Node::new(Role::Group, "Command actions")
+                .id(format!("bang-overlay-{session}-{idx}"))
+                .styled(
+                    Style::row()
+                        .absolute(Insets {
+                            top: Length::Px(top),
+                            right: Length::Px(8.),
+                            left: Length::Auto,
+                            bottom: Length::Auto,
+                        })
+                        .background(look::SURFACE_HIGH)
+                        .radius(8.)
+                        .gap(2.)
+                        .padding(2.)
+                        .align(Align::Center),
+                ),
+        )
+        .children([run_button, copy_button])
+    }
+}
+
+fn encode_pointer_button(button: Option<PointerButton>) -> Option<u8> {
+    match button {
+        Some(PointerButton::Primary) => Some(0),
+        Some(PointerButton::Middle) => Some(1),
+        Some(PointerButton::Secondary) => Some(2),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Space,
+    Punct,
+}
+
+fn char_class(ch: char) -> CharClass {
+    if ch.is_whitespace() {
+        CharClass::Space
+    } else if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+/// Inclusive cell bounds of the word (or contiguous space/punctuation run)
+/// containing `pos` on its logical line.
+fn word_bounds(transport: &dyn SessionTransport, pos: Position) -> (Position, Position) {
+    let Some(logical) = transport.logical_line(pos.line) else {
+        return (pos, pos);
+    };
+    let Some(idx) = logical
+        .cells
+        .iter()
+        .position(|&(start, end)| start <= pos && pos <= end)
+    else {
+        return (pos, pos);
+    };
+    let classes: Vec<CharClass> = logical.text.chars().map(char_class).collect();
+    if idx >= classes.len() {
+        return (pos, pos);
+    }
+    let target = classes[idx];
+    let mut start_idx = idx;
+    while start_idx > 0 && classes[start_idx - 1] == target {
+        start_idx -= 1;
+    }
+    let mut end_idx = idx;
+    while end_idx + 1 < classes.len() && classes[end_idx + 1] == target {
+        end_idx += 1;
+    }
+    (logical.cells[start_idx].0, logical.cells[end_idx].1)
+}
+
+/// Inclusive cell bounds of the entire logical line (across wrapped rows)
+/// containing `pos`.
+fn line_bounds(
+    transport: &dyn SessionTransport,
+    snapshot: &Snapshot,
+    pos: Position,
+) -> (Position, Position) {
+    let last_col = snapshot.size.columns.saturating_sub(1);
+    if let Some(logical) = transport.logical_line(pos.line) {
+        (
+            Position {
+                line: logical.start_line,
+                column: 0,
+            },
+            Position {
+                line: logical.end_line,
+                column: last_col,
+            },
+        )
+    } else {
+        (
+            Position {
+                line: pos.line,
+                column: 0,
+            },
+            Position {
+                line: pos.line,
+                column: last_col,
+            },
+        )
+    }
+}
+
+/// Extends an anchor span symmetrically toward a head span so dragging forward
+/// or backward keeps the entire anchor word/line selected.
+fn extend_span(anchor: (Position, Position), head: (Position, Position)) -> Selection {
+    if head.0 < anchor.0 {
+        Selection {
+            anchor: anchor.1,
+            head: head.0,
+        }
+    } else if head.1 > anchor.1 {
+        Selection {
+            anchor: anchor.0,
+            head: head.1,
+        }
+    } else {
+        Selection {
+            anchor: anchor.0,
+            head: anchor.1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use surface::Rect;
+
+    fn raw_pointer(
+        phase: PointerPhase,
+        button: Option<PointerButton>,
+        position: (f32, f32),
+        bounds: Rect,
+        modifiers: Modifiers,
+        click_count: u8,
+    ) -> PointerInput {
+        PointerInput {
+            phase,
+            button,
+            position,
+            bounds,
+            modifiers,
+            click_count,
+        }
+    }
+
+    fn start_live(script: &str, cols: u16, rows: u16) -> (Rc<Live>, mpsc::Receiver<SessionId>) {
+        let mut opts = SpawnOptions::new("/bin/sh", "/")
+            .args(["-c", script])
+            .env("PATH", "/usr/bin:/bin")
+            .size(cols, rows);
+        opts.inherit_env = false;
+        let (tx, rx) = mpsc::channel();
+        let live = Live::start(0, opts, Clipboard::memory(), move |id| {
+            let _ = tx.send(id);
+        })
+        .expect("start live");
+        (live, rx)
+    }
+
+    fn wait_text(live: &Live, rx: &mpsc::Receiver<SessionId>, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            live.refresh();
+            let text = live.shown.borrow().snapshot.text();
+            if text.contains(needle) {
+                return text;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                rx.recv_timeout(left).is_ok(),
+                "timed out waiting for {needle:?}; screen:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn sgr_mouse_click_drag_wheel_and_option_bypass_in_pty() {
+        let script = "stty -echo -icanon; printf '\\033[?1002h\\033[?1006hREADY\\n'; exec cat -v";
+        let (live, rx) = start_live(script, 160, 12);
+        wait_text(&live, &rx, "READY");
+
+        // Configure predictable 10x20 cell metrics and screen bounds.
+        let bounds = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 1600.0,
+            height: 240.0,
+        };
+        live.shown.borrow_mut().cell = CellMetrics {
+            width: 10.0,
+            height: 20.0,
+        };
+        let none = Modifiers::default();
+
+        // Immediate 0px-slop Primary Down at cell (col=2, row=1) -> SGR Press arrives before Up!
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Primary),
+            (125.0, 75.0),
+            bounds,
+            none,
+            1,
+        ));
+        wait_text(&live, &rx, "^[[<0;3;2M");
+        live.pointer_input(raw_pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Primary),
+            (125.0, 75.0),
+            bounds,
+            none,
+            0,
+        ));
+        wait_text(&live, &rx, "^[[<0;3;2M^[[<0;3;2m");
+
+        // Middle (button 1) and Secondary (button 2) clicks report their exact SGR button codes.
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Middle),
+            (115.0, 55.0),
+            bounds,
+            none,
+            1,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Middle),
+            (115.0, 55.0),
+            bounds,
+            none,
+            0,
+        ));
+        wait_text(&live, &rx, "^[[<1;2;1M^[[<1;2;1m");
+
+        let ctrl = Modifiers {
+            control: true,
+            ..none
+        };
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Secondary),
+            (135.0, 55.0),
+            bounds,
+            ctrl,
+            1,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Secondary),
+            (135.0, 55.0),
+            bounds,
+            ctrl,
+            0,
+        ));
+        // Secondary (2) | Control (16) = 18.
+        wait_text(&live, &rx, "^[[<18;4;1M^[[<18;4;1m");
+
+        // Drag from cell (0, 0) -> (4, 1) -> Press (1,1), Drag (5,2), Release (5,2).
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Primary),
+            (105.0, 55.0),
+            bounds,
+            none,
+            1,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Move,
+            Some(PointerButton::Primary),
+            (145.0, 75.0),
+            bounds,
+            none,
+            0,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Primary),
+            (145.0, 75.0),
+            bounds,
+            none,
+            0,
+        ));
+        wait_text(&live, &rx, "^[[<0;1;1M^[[<32;5;2M^[[<0;5;2m");
+
+        // Wheel up at node-local (25, 45) -> cell (col=2, row=2) -> 1-based (3, 3).
+        live.scroll_input(ScrollInput {
+            position: (25.0, 45.0),
+            delta: (0.0, -20.0),
+            modifiers: none,
+        });
+        wait_text(&live, &rx, "^[[<64;3;3M");
+
+        // Holding Option or Shift bypasses mouse reporting and selects locally instead!
+        for bypass in [
+            Modifiers { alt: true, ..none },
+            Modifiers {
+                shift: true,
+                ..none
+            },
+        ] {
+            live.clipboard.set_text("").unwrap();
+            live.pointer_input(raw_pointer(
+                PointerPhase::Down,
+                Some(PointerButton::Primary),
+                (101.0, 51.0),
+                bounds,
+                bypass,
+                1,
+            ));
+            live.pointer_input(raw_pointer(
+                PointerPhase::Move,
+                Some(PointerButton::Primary),
+                (141.0, 51.0),
+                bounds,
+                bypass,
+                0,
+            ));
+            live.pointer_input(raw_pointer(
+                PointerPhase::Up,
+                Some(PointerButton::Primary),
+                (141.0, 51.0),
+                bounds,
+                bypass,
+                0,
+            ));
+            live.copy();
+            assert_eq!(
+                live.clipboard.get_text(),
+                Ok(Some("READY".into())),
+                "bypass modifiers: {bypass:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn double_click_word_and_triple_click_logical_line_selection() {
+        // Width 16 so the long line wraps across 2 physical rows.
+        let script = "printf 'hello_world, ok!\\n0123456789abcdefWRAP\\nDONE\\n'; read x";
+        let (live, rx) = start_live(script, 16, 8);
+        wait_text(&live, &rx, "DONE");
+
+        let bounds = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 160.0,
+            height: 160.0,
+        };
+        live.shown.borrow_mut().cell = CellMetrics {
+            width: 10.0,
+            height: 20.0,
+        };
+        let none = Modifiers::default();
+
+        // Double-click inside `hello_world` (row 0, col 3) selects the whole identifier.
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Primary),
+            (45.0, 25.0),
+            bounds,
+            none,
+            2,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Primary),
+            (45.0, 25.0),
+            bounds,
+            none,
+            0,
+        ));
+        live.copy();
+        assert_eq!(live.clipboard.get_text(), Ok(Some("hello_world".into())));
+
+        // Double-click on `hello_world` and drag to `ok` extends selection by whole words.
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Primary),
+            (25.0, 25.0),
+            bounds,
+            none,
+            2,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Move,
+            Some(PointerButton::Primary),
+            (145.0, 25.0),
+            bounds,
+            none,
+            0,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Primary),
+            (145.0, 25.0),
+            bounds,
+            none,
+            0,
+        ));
+        live.copy();
+        assert_eq!(
+            live.clipboard.get_text(),
+            Ok(Some("hello_world, ok".into()))
+        );
+
+        // Triple-click on the wrapped continuation row (row 2, `WRAP`) selects the full logical line!
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Primary),
+            (25.0, 65.0),
+            bounds,
+            none,
+            3,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Primary),
+            (25.0, 65.0),
+            bounds,
+            none,
+            0,
+        ));
+        live.copy();
+        assert_eq!(
+            live.clipboard.get_text(),
+            Ok(Some("0123456789abcdefWRAP".into()))
+        );
+    }
+
+    #[test]
+    fn alternate_screen_scroll_sends_cursor_keys_to_pty() {
+        let script =
+            "stty -echo -icanon; printf '\\033[?1049h\\033[?1007h\\033[?1hALTREADY\\n'; exec cat -v";
+        let (live, rx) = start_live(script, 80, 12);
+        wait_text(&live, &rx, "ALTREADY");
+
+        live.shown.borrow_mut().cell = CellMetrics {
+            width: 10.0,
+            height: 20.0,
+        };
+
+        // Scroll up 2 lines (-40px) in app-cursor alternate screen -> `^[OA^[OA`.
+        live.scroll_input(ScrollInput {
+            position: (20.0, 20.0),
+            delta: (0.0, -40.0),
+            modifiers: Modifiers::default(),
+        });
+        wait_text(&live, &rx, "^[OA^[OA");
+
+        // Scroll down 1 line (+20px) -> `^[OB`.
+        live.scroll_input(ScrollInput {
+            position: (20.0, 20.0),
+            delta: (0.0, 20.0),
+            modifiers: Modifiers::default(),
+        });
+        wait_text(&live, &rx, "^[OB");
+    }
+
+    #[test]
+    fn live_key_sends_shift_enter_and_option_word_keys() {
+        let script = "stty -echo -icanon -icrnl; echo KREADY; exec cat -v";
+        let (live, rx) = start_live(script, 80, 12);
+        wait_text(&live, &rx, "KREADY");
+
+        let opt_left = KeyPress::new(
+            Key::ArrowLeft,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        (live.key(&opt_left).expect("option+left handled"))();
+        wait_text(&live, &rx, "^[b");
+
+        let csi_u_script =
+            "stty -echo -icanon -icrnl; printf '\\033[>1u'; echo UREADY; exec cat -v";
+        let (csi_live, csi_rx) = start_live(csi_u_script, 80, 12);
+        wait_text(&csi_live, &csi_rx, "UREADY");
+
+        let shift_enter = KeyPress::new(
+            Key::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        (csi_live.key(&shift_enter).expect("shift+enter handled"))();
+        wait_text(&csi_live, &csi_rx, "^[[13;2u");
+    }
+
+    #[test]
+    fn search_step_clear_and_clear_scrollback_work_on_live() {
+        let script =
+            "echo 'needle first'; i=0; while [ $i -lt 30 ]; do echo row-$i; i=$((i+1)); done; \
+             echo 'needle last'; read x";
+        let (live, rx) = start_live(script, 40, 8);
+        wait_text(&live, &rx, "needle last");
+
+        // set_search finds both matches and focuses the latest (2 of 2).
+        assert_eq!(live.set_search("needle"), (2, 2));
+        // Step backward moves to match 1 of 2 and scrolls history into view!
+        assert_eq!(live.step_search(false), (1, 2));
+        assert!(live.shown.borrow().snapshot.text().contains("needle first"));
+        // Verify active highlight is rendered on the grid.
+        let has_current = live
+            .shown
+            .borrow()
+            .grid
+            .as_ref()
+            .unwrap()
+            .cells()
+            .iter()
+            .any(|c| c.background == cells::SEARCH_CURRENT);
+        assert!(has_current, "expected bright highlight on active match");
+
+        // Step forward wraps back to match 2 of 2.
+        assert_eq!(live.step_search(true), (2, 2));
+        assert!(live.shown.borrow().snapshot.text().contains("needle last"));
+
+        live.clear_search();
+        let has_any_highlight = live
+            .shown
+            .borrow()
+            .grid
+            .as_ref()
+            .unwrap()
+            .cells()
+            .iter()
+            .any(|c| c.background == cells::SEARCH_CURRENT || c.background == cells::SEARCH_MATCH);
+        assert!(!has_any_highlight);
+
+        assert!(live.shown.borrow().snapshot.history > 0);
+        live.clear_scrollback();
+        assert_eq!(live.shown.borrow().snapshot.history, 0);
+        assert_eq!(live.shown.borrow().snapshot.scroll_offset, 0);
+    }
+
+    #[test]
+    fn edge_auto_scroll_extends_local_drag_into_scrollback() {
+        let script =
+            "i=0; while [ $i -lt 40 ]; do echo item-$i; i=$((i+1)); done; echo BOTTOM; read x";
+        let (live, rx) = start_live(script, 40, 8);
+        wait_text(&live, &rx, "BOTTOM");
+
+        let bounds = Rect {
+            x: 0.0,
+            y: 100.0,
+            width: 320.0,
+            height: 160.0,
+        };
+        live.shown.borrow_mut().cell = CellMetrics {
+            width: 8.0,
+            height: 20.0,
+        };
+        assert_eq!(live.shown.borrow().snapshot.scroll_offset, 0);
+
+        // Start drag inside bounds, then drag 50px above bounds.y -> auto-scrolls up ~3 lines.
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Primary),
+            (10.0, 200.0),
+            bounds,
+            Modifiers::default(),
+            1,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Move,
+            Some(PointerButton::Primary),
+            (10.0, 50.0),
+            bounds,
+            Modifiers::default(),
+            0,
+        ));
+        let offset = live.shown.borrow().snapshot.scroll_offset;
+        assert!(
+            (1..=5).contains(&offset),
+            "expected proportional edge scroll 1..=5, got {offset}"
+        );
+        assert!(live.shown.borrow().selection.is_some());
+    }
+
+    #[test]
+    fn dynamic_font_size_clamps_and_pinch_magnify_zooms() {
+        let (live, _rx) = start_live("read x", 40, 8);
+        assert_eq!(live.font_size(), look::FONT_SIZE);
+
+        live.set_font_size(18.0);
+        assert_eq!(live.font_size(), 18.0);
+        assert_eq!(live.shown.borrow().grid.as_ref().unwrap().size(), 18.0);
+
+        live.set_font_size(99.0);
+        assert_eq!(live.font_size(), MAX_FONT_SIZE);
+
+        live.set_font_size(2.0);
+        assert_eq!(live.font_size(), MIN_FONT_SIZE);
+
+        live.set_font_size(13.0);
+        live.magnify(MagnifyInput {
+            position: (10.0, 10.0),
+            delta: 0.16,
+            phase: GesturePhase::Started,
+        });
+        assert_eq!(live.font_size(), 15.0);
+
+        live.magnify(MagnifyInput {
+            position: (10.0, 10.0),
+            delta: -0.09,
+            phase: GesturePhase::Moved,
+        });
+        assert_eq!(live.font_size(), 14.0);
+    }
+
+    #[test]
+    fn claude_code_bang_paste_and_cmd_click_inject_native_bash_mode() {
+        // Advertise OSC 7501 app=claude-code, enable bracketed paste (?2004h),
+        // render a wrapped `! <cmd>` block, then echo raw stdin via `cat -v`.
+        let script = "stty -echo -icanon; \
+                      printf '\\033]7501;app=claude-code:state=blocked\\007\\033[?2004h'; \
+                      printf '  ! for g in hitl_59fe9c17-1234-4abc-9def-\\n'; \
+                      printf '    0123456789ab; do echo $g; done\\n\\nCREADY\\n'; \
+                      exec cat -v";
+        let (live, rx) = start_live(script, 200, 14);
+        wait_text(&live, &rx, "CREADY");
+        assert!(live.is_claude_code());
+
+        // 1. Smart paste of a wrapped `! ` command sends `!` + bracketed paste.
+        live.clipboard
+            .set_text(
+                "  ! for g in hitl_0cfc211c-1111-4abc-9def-\n    222233334444; do echo ok; done\n",
+            )
+            .unwrap();
+        live.paste();
+        wait_text(
+            &live,
+            &rx,
+            "!^[[200~for g in hitl_0cfc211c-1111-4abc-9def-222233334444; do echo ok; done^[[201~",
+        );
+
+        // 2. ⌘+Click on row 1 (continuation row of the rendered `! ` block) injects it.
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 280.0,
+        };
+        live.shown.borrow_mut().cell = CellMetrics {
+            width: 10.0,
+            height: 20.0,
+        };
+        let meta = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Primary),
+            (65.0, 25.0),
+            bounds,
+            meta,
+            1,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Primary),
+            (65.0, 25.0),
+            bounds,
+            meta,
+            0,
+        ));
+        wait_text(
+            &live,
+            &rx,
+            "!^[[200~for g in hitl_59fe9c17-1234-4abc-9def-0123456789ab; do echo $g; done^[[201~",
+        );
+    }
+
+    #[test]
+    fn hover_motion_deduplicates_pointer_acceptance_within_same_cell() {
+        let script = "stty -echo -icanon; printf '\\033[?1003h\\033[?1006hMREADY\\n'; exec cat -v";
+        let (live, rx) = start_live(script, 80, 12);
+        wait_text(&live, &rx, "MREADY");
+
+        let bounds = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 800.0,
+            height: 240.0,
+        };
+        live.shown.borrow_mut().cell = CellMetrics {
+            width: 10.0,
+            height: 20.0,
+        };
+        let none = Modifiers::default();
+
+        // First move into cell (col=2, row=1) is accepted and records last_hover_cell.
+        let move_same_cell_1 = raw_pointer(PointerPhase::Move, None, (31.0, 41.0), bounds, none, 0);
+        assert!(live.accepts_pointer_input(move_same_cell_1));
+        live.pointer_input(move_same_cell_1);
+
+        // Moving inside the same cell is rejected before triggering a view rebuild.
+        let move_same_cell_2 = raw_pointer(PointerPhase::Move, None, (38.0, 58.0), bounds, none, 0);
+        assert!(!live.accepts_pointer_input(move_same_cell_2));
+
+        // Moving to a different cell is accepted again.
+        let move_next_cell = raw_pointer(PointerPhase::Move, None, (41.0, 41.0), bounds, none, 0);
+        assert!(live.accepts_pointer_input(move_next_cell));
+    }
+
+    #[test]
+    fn claude_code_run_bang_command_enters_bash_mode_and_executes_async() {
+        let script = "stty -echo -icanon -icrnl; \
+                      printf '\\033]7501;app=claude-code:state=blocked\\007\\033[?2004h'; \
+                      printf '  ! echo claude_ok\\nREADY\\n'; \
+                      exec cat -v";
+        let (live, rx) = start_live(script, 160, 10);
+        wait_text(&live, &rx, "READY");
+        assert!(live.is_claude_code());
+        assert_eq!(
+            live.shown.borrow().bang_blocks,
+            vec![links::VisibleBangBlock {
+                start_row: 0,
+                end_row: 0,
+                command: "echo claude_ok".into(),
+            }]
+        );
+
+        let started = Instant::now();
+        live.run_bang_command("echo claude_ok");
+        assert!(
+            started.elapsed() < Duration::from_millis(30),
+            "run_bang_command must not block the UI thread"
+        );
+        wait_text(&live, &rx, "!^[[200~echo claude_ok^[[201~^M");
+    }
+
+    #[test]
+    fn selection_pointer_cancel_wheel_and_accessors() {
+        let script = "stty -echo -icanon -icrnl; \
+                      printf '\\033[?1000h\\033[?1006halpha beta\\ngamma delta\\nREADY\\n'; \
+                      exec cat -v";
+        let (live, rx) = start_live(script, 80, 10);
+        wait_text(&live, &rx, "READY");
+
+        // Accessors: transport, claude_session_id, claude_session_name.
+        assert!(live.transport().pid().is_some());
+        assert!(live.claude_session_id().is_none());
+        assert!(live.claude_session_name().is_none());
+        *live.claude_session.lock().unwrap() = Some(crate::claude_session::ClaudeSessionInfo {
+            id: "sess-123".into(),
+            name: Some("my-session".into()),
+        });
+        assert_eq!(live.claude_session_id().as_deref(), Some("sess-123"));
+        assert_eq!(live.claude_session_name().as_deref(), Some("my-session"));
+
+        let bounds = surface::Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 800.0,
+            height: 200.0,
+        };
+        live.shown.borrow_mut().cell = CellMetrics {
+            width: 10.0,
+            height: 20.0,
+        };
+
+        // `select_points` sets selection and `clear_selection` clears it.
+        live.select_points((15.0, 25.0), (65.0, 25.0), bounds);
+        assert!(live.shown.borrow().selection.is_some());
+        live.clear_selection();
+        assert!(live.shown.borrow().selection.is_none());
+
+        // `pointer_cancel` emits a mouse release sequence when cancelling a MouseReport gesture.
+        live.shown.borrow_mut().gesture = Some(PointerGesture::MouseReport {
+            button: 0,
+            last_cell: (3, 2),
+        });
+        live.pointer_cancel(raw_pointer(
+            PointerPhase::Cancel,
+            None,
+            (40.0, 60.0),
+            bounds,
+            Modifiers::default(),
+            0,
+        ));
+        assert!(live.shown.borrow().gesture.is_none());
+        wait_text(&live, &rx, "^[[<0;4;3m");
+
+        // `wheel()` forwards through `scroll_input` (mouse wheel when ?1000h is active).
+        live.wheel(-40.0);
+        live.wheel(40.0);
+
+        // `send_control_input` with empty text + enter=true writes `\r`.
+        live.send_control_input("", true, false).unwrap();
+
+        // Search edge cases: 0 matches, `step_search` when current is None (forward & backward),
+        // `clear_scrollback` while search is active, and `clear_search` when already empty.
+        assert_eq!(live.set_search("definitely_not_on_screen_xyz"), (0, 0));
+        assert_eq!(live.step_search(true), (0, 0));
+        let (cur, tot) = live.set_search("alpha");
+        assert!(tot >= 1 && cur >= 1);
+        live.shown.borrow_mut().search_current = None;
+        assert_eq!(live.step_search(true), (1, tot));
+        live.shown.borrow_mut().search_current = None;
+        assert_eq!(live.step_search(false), (tot, tot));
+        live.clear_scrollback();
+        live.clear_search();
+        live.clear_search();
+
+        // CmdClick gesture move & downward drag overshoot.
+        let cmd_mod = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        live.shown.borrow_mut().gesture = Some(PointerGesture::CmdClick {
+            origin: (20.0, 30.0),
+            pos: Position { line: 0, column: 0 },
+        });
+        live.pointer_input(raw_pointer(
+            PointerPhase::Move,
+            None,
+            (80.0, 90.0),
+            bounds,
+            cmd_mod,
+            0,
+        ));
+        live.shown.borrow_mut().gesture = Some(PointerGesture::Select {
+            mode: SelectionMode::Char,
+            anchor_span: (
+                Position { line: 0, column: 0 },
+                Position { line: 0, column: 0 },
+            ),
+            dragged: true,
+        });
+        live.pointer_input(raw_pointer(
+            PointerPhase::Move,
+            None,
+            (20.0, bounds.y + bounds.height + 30.0),
+            bounds,
+            Modifiers::default(),
+            0,
+        ));
+        live.pointer_input(raw_pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Primary),
+            (20.0, bounds.y + bounds.height + 30.0),
+            bounds,
+            Modifiers::default(),
+            0,
+        ));
+
+        // `line_bounds` fallback when `logical_line` returns None + `extend_span` directions.
+        let snap = live.shown.borrow().snapshot.clone();
+        let (lb_start, lb_end) = line_bounds(
+            live.transport.as_ref(),
+            &snap,
+            Position {
+                line: 9999,
+                column: 3,
+            },
+        );
+        assert_eq!(lb_start.line, 9999);
+        assert_eq!(lb_end.line, 9999);
+        let anchor = (
+            Position { line: 1, column: 2 },
+            Position { line: 1, column: 5 },
+        );
+        let before = (
+            Position { line: 1, column: 0 },
+            Position { line: 1, column: 1 },
+        );
+        let after = (
+            Position { line: 1, column: 6 },
+            Position { line: 1, column: 9 },
+        );
+        assert_eq!(extend_span(anchor, before).head, before.0);
+        assert_eq!(extend_span(anchor, after).head, after.1);
+        assert_eq!(extend_span(anchor, anchor).anchor, anchor.0);
     }
 }

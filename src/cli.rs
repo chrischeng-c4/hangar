@@ -1,597 +1,2335 @@
-//! CLI client for Hangar's local Control Plane (`hangar tab ...`, `hangar msg ...`, `hangar mcp`).
+//! Zero-dependency CLI frontend and Unix-socket client for controlling a
+//! running Hangar instance.
+//!
+//! When invoked without a recognized subcommand (for example `hangar`,
+//! `hangar --sample`, or `hangar --smoke`), [`maybe_run`] returns `None` so
+//! `main` proceeds to launch the GUI window normally.
 
-use serde_json::{json, Value};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::control::{
-    ControlClient, ControlError, DEFAULT_HISTORY_LIMIT, DEFAULT_READ_LINES,
-    DEFAULT_WAIT_TIMEOUT_SEC,
-};
+use serde_json::{json, Map, Value};
 
-/// Caller identity automatically read from Hangar-injected environment variables.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CallerContext {
-    pub workspace: Option<String>,
-    pub session_id: Option<u64>,
-    pub from_label: Option<String>,
+use crate::sort::SortOrder;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default Unix domain socket path for the current user:
+/// `/tmp/hangar-ctl-<euid>.sock`.
+pub fn default_socket_path() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/hangar-ctl-{uid}.sock"))
 }
 
-impl CallerContext {
-    pub fn from_env() -> Self {
-        let workspace = std::env::var("HANGAR_WORKSPACE")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let session_id = std::env::var("HANGAR_SESSION_ID")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let from_label = workspace.clone();
-        Self {
-            workspace,
-            session_id,
-            from_label,
+/// Resolves the Hangar control socket path from `HANGAR_SOCKET` (when set and
+/// non-empty) or falls back to [`default_socket_path`].
+pub fn socket_path() -> PathBuf {
+    std::env::var_os("HANGAR_SOCKET")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path)
+}
+
+fn env_default_workspace() -> Option<String> {
+    std::env::var("HANGAR_WORKSPACE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Sends a single newline-delimited JSON-RPC request over the Hangar control
+/// Unix socket and returns the `result` value on success.
+pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
+    let mut stream = UnixStream::connect(socket).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => format!(
+            "Hangar is not running (could not connect to {}). Launch Hangar.app first.",
+            socket.display()
+        ),
+        _ => format!(
+            "Hangar is not running (could not connect to {}: {err}). Launch Hangar.app first.",
+            socket.display()
+        ),
+    })?;
+
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|err| format!("Failed to configure socket read timeout: {err}"))?;
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(|err| format!("Failed to configure socket write timeout: {err}"))?;
+
+    let payload = json!({
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let mut encoded = serde_json::to_string(&payload)
+        .map_err(|err| format!("Failed to encode control request: {err}"))?;
+    encoded.push('\n');
+
+    stream
+        .write_all(encoded.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|err| format!("Failed to write control request to Hangar: {err}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let bytes = reader
+        .read_line(&mut line)
+        .map_err(|err| format!("Failed to read response from Hangar: {err}"))?;
+    if bytes == 0 {
+        return Err("Hangar closed the control connection before replying.".to_owned());
+    }
+
+    let response: Value = serde_json::from_str(line.trim())
+        .map_err(|err| format!("Invalid JSON response from Hangar: {err}"))?;
+
+    match response.get("ok").and_then(Value::as_bool) {
+        Some(true) => Ok(response.get("result").cloned().unwrap_or(Value::Null)),
+        Some(false) => {
+            let message = response
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error from Hangar");
+            Err(message.to_owned())
         }
+        None => Err(format!(
+            "Malformed response from Hangar (missing boolean 'ok' field): {}",
+            line.trim()
+        )),
     }
 }
 
-/// Parsed CLI command.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Command {
-    TabList {
-        json: bool,
-    },
-    TabStatus {
-        target: String,
-        json: bool,
-    },
-    TabRead {
-        target: String,
-        lines: usize,
-        json: bool,
-    },
-    TabSend {
-        target: String,
-        text: String,
-        submit: bool,
-        json: bool,
-    },
-    TabWait {
-        target: String,
-        states: Vec<String>,
-        timeout_sec: u64,
-        json: bool,
-    },
-    MsgSend {
-        to: String,
-        message: String,
-        when_idle: bool,
-        json: bool,
-    },
-    MsgHistory {
-        workspace: Option<String>,
-        session_id: Option<u64>,
-        limit: usize,
-        json: bool,
-    },
+/// Which help text to display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpTopic {
+    Main,
+    Workspace,
+    Tab,
     Mcp,
 }
 
-/// Parses CLI arguments (excluding `argv[0]`). Returns `Ok(None)` when the
-/// arguments belong to the GUI launcher rather than a CLI subcommand.
-pub fn parse_args(args: &[String]) -> Result<Option<Command>, String> {
-    let Some(first) = args.first().map(String::as_str) else {
-        return Ok(None);
-    };
-    match first {
-        "mcp" => {
-            if args.len() > 1 {
-                return Err(format!("unexpected argument for `hangar mcp`: {}", args[1]));
-            }
-            Ok(Some(Command::Mcp))
-        }
-        "tab" => parse_tab(&args[1..]).map(Some),
-        "msg" => parse_msg(&args[1..]).map(Some),
-        _ => Ok(None),
-    }
+/// A parsed RPC invocation ready to send to the control socket.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RpcCall {
+    pub method: &'static str,
+    pub params: Value,
+    pub json: bool,
 }
 
-fn parse_tab(args: &[String]) -> Result<Command, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Err("usage: hangar tab <list|status|read|send|wait> ...".to_owned());
-    };
-    let rest = &args[1..];
-    match sub {
-        "list" => {
-            let mut json = false;
-            for arg in rest {
-                if arg == "--json" {
-                    json = true;
-                } else {
-                    return Err(format!("unknown flag for `hangar tab list`: {arg}"));
-                }
-            }
-            Ok(Command::TabList { json })
-        }
-        "status" => {
-            let mut target = None;
-            let mut json = false;
-            for arg in rest {
-                if arg == "--json" {
-                    json = true;
-                } else if arg.starts_with("--") {
-                    return Err(format!("unknown flag for `hangar tab status`: {arg}"));
-                } else if target.is_none() {
-                    target = Some(arg.clone());
-                } else {
-                    return Err(format!("unexpected positional argument: {arg}"));
-                }
-            }
-            let target = target.ok_or("usage: hangar tab status <target> [--json]")?;
-            Ok(Command::TabStatus { target, json })
-        }
-        "read" => {
-            let mut target = None;
-            let mut lines = DEFAULT_READ_LINES;
-            let mut json = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--json" => json = true,
-                    "--lines" => {
-                        i += 1;
-                        let val = rest.get(i).ok_or("--lines requires a number")?;
-                        lines = val
-                            .parse()
-                            .map_err(|_| format!("invalid --lines value: {val}"))?;
-                    }
-                    flag if flag.starts_with("--") => {
-                        return Err(format!("unknown flag for `hangar tab read`: {flag}"));
-                    }
-                    pos if target.is_none() => target = Some(pos.to_owned()),
-                    pos => return Err(format!("unexpected positional argument: {pos}")),
-                }
-                i += 1;
-            }
-            let target = target.ok_or("usage: hangar tab read <target> [--lines N] [--json]")?;
-            Ok(Command::TabRead {
-                target,
-                lines,
-                json,
-            })
-        }
-        "send" => {
-            let mut positionals = Vec::new();
-            let mut submit = true;
-            let mut json = false;
-            for arg in rest {
-                match arg.as_str() {
-                    "--json" => json = true,
-                    "--no-submit" => submit = false,
-                    flag if flag.starts_with("--") => {
-                        return Err(format!("unknown flag for `hangar tab send`: {flag}"));
-                    }
-                    pos => positionals.push(pos.to_owned()),
-                }
-            }
-            if positionals.len() < 2 {
-                return Err(
-                    "usage: hangar tab send <target> <text> [--no-submit] [--json]".to_owned(),
-                );
-            }
-            let target = positionals.remove(0);
-            let text = positionals.join(" ");
-            Ok(Command::TabSend {
-                target,
-                text,
-                submit,
-                json,
-            })
-        }
-        "wait" => {
-            let mut target = None;
-            let mut states = Vec::new();
-            let mut timeout_sec = DEFAULT_WAIT_TIMEOUT_SEC;
-            let mut json = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--json" => json = true,
-                    "--states" => {
-                        i += 1;
-                        let val = rest.get(i).ok_or("--states requires a comma list")?;
-                        states = val
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect();
-                    }
-                    "--timeout" => {
-                        i += 1;
-                        let val = rest.get(i).ok_or("--timeout requires seconds")?;
-                        timeout_sec = val
-                            .parse()
-                            .map_err(|_| format!("invalid --timeout value: {val}"))?;
-                    }
-                    flag if flag.starts_with("--") => {
-                        return Err(format!("unknown flag for `hangar tab wait`: {flag}"));
-                    }
-                    pos if target.is_none() => target = Some(pos.to_owned()),
-                    pos => return Err(format!("unexpected positional argument: {pos}")),
-                }
-                i += 1;
-            }
-            let target = target.ok_or(
-                "usage: hangar tab wait <target> [--states done,waiting,failed] [--timeout 300] [--json]",
-            )?;
-            Ok(Command::TabWait {
-                target,
-                states,
-                timeout_sec,
-                json,
-            })
-        }
-        other => Err(format!(
-            "unknown `hangar tab` subcommand {other:?}; expected list, status, read, send, or wait"
+/// Parsed CLI command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Help(HelpTopic),
+    Version { json: bool },
+    Mcp,
+    Rpc(RpcCall),
+}
+
+/// Dispatches CLI subcommands when present.
+///
+/// Returns `None` when `args` does not invoke a CLI subcommand (e.g.
+/// `["hangar"]`, `["hangar", "--sample"]`, `["hangar", "--smoke"]`), allowing
+/// the caller to start the GUI normally.
+pub fn maybe_run(args: &[String]) -> Option<i32> {
+    let default_ws = env_default_workspace();
+    let parsed = parse_command(args, default_ws.as_deref())?;
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    match parsed {
+        Ok(Command::Mcp) => Some(crate::mcp::run_stdio()),
+        other => Some(execute_parsed(
+            other,
+            &socket_path(),
+            &mut stdout,
+            &mut stderr,
         )),
     }
 }
 
-fn parse_msg(args: &[String]) -> Result<Command, String> {
+/// Runs the CLI against an explicit socket path, default workspace, and I/O
+/// writers. Useful for integration tests without mutating global env vars.
+pub fn run_with_io<W: Write, E: Write>(
+    args: &[String],
+    socket: &Path,
+    default_workspace: Option<&str>,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Option<i32> {
+    let parsed = parse_command(args, default_workspace)?;
+    Some(execute_parsed(parsed, socket, stdout, stderr))
+}
+
+fn execute_parsed<W: Write, E: Write>(
+    parsed: Result<Command, String>,
+    socket: &Path,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> i32 {
+    match parsed {
+        Ok(Command::Help(topic)) => {
+            let _ = write!(stdout, "{}", help_text(topic));
+            0
+        }
+        Ok(Command::Version { json }) => {
+            let version = env!("CARGO_PKG_VERSION");
+            let sha = env!("HANGAR_GIT_SHA");
+            if json {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({ "name": "hangar", "version": version, "git_sha": sha })
+                );
+            } else {
+                let _ = writeln!(stdout, "hangar {version} ({sha})");
+            }
+            0
+        }
+        Ok(Command::Mcp) => crate::mcp::run_stdio(),
+        Ok(Command::Rpc(call)) => execute_rpc(&call, socket, stdout, stderr),
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            2
+        }
+    }
+}
+
+/// Parses `args` (with `args[0]` as binary name) into a CLI [`Command`].
+///
+/// Returns `None` when `args` should fall through to GUI launch.
+pub fn parse_command(
+    args: &[String],
+    default_workspace: Option<&str>,
+) -> Option<Result<Command, String>> {
+    let sub = args.get(1)?.as_str();
+    let rest = &args[2..];
+    let default_ws = default_workspace.map(str::trim).filter(|s| !s.is_empty());
+
+    match sub {
+        "help" | "--help" | "-h" => Some(parse_help(rest)),
+        "version" | "--version" | "-V" => Some(parse_version(rest)),
+        "mcp" => Some(parse_mcp(rest)),
+        "config" => Some(parse_config(rest)),
+        "msg" => Some(parse_msg(rest, default_ws)),
+        "ws" | "workspace" => Some(parse_ws(rest, default_ws)),
+        "tab" => Some(parse_tab(rest, default_ws)),
+        _ => None,
+    }
+}
+
+fn parse_version(args: &[String]) -> Result<Command, String> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for 'hangar --version'."
+                ));
+            }
+        }
+    }
+    Ok(Command::Version { json })
+}
+
+fn parse_help(args: &[String]) -> Result<Command, String> {
+    match args.first().map(String::as_str) {
+        None => Ok(Command::Help(HelpTopic::Main)),
+        Some("ws" | "workspace") if args.len() == 1 => Ok(Command::Help(HelpTopic::Workspace)),
+        Some("tab") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tab)),
+        Some("mcp") if args.len() == 1 => Ok(Command::Help(HelpTopic::Mcp)),
+        Some(other) => Err(format!(
+            "unknown help topic '{other}'. Run 'hangar --help' for usage."
+        )),
+    }
+}
+
+fn parse_mcp(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(Command::Help(HelpTopic::Mcp));
+    }
+    if let Some(arg) = args.first() {
+        return Err(format!(
+            "unexpected argument '{arg}' for 'hangar mcp'. Run 'hangar mcp --help' for usage."
+        ));
+    }
+    Ok(Command::Mcp)
+}
+
+fn parse_ws(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("usage: hangar msg <send|history> ...".to_owned());
+        return Err(format!(
+            "missing workspace subcommand.\n\n{}",
+            help_text(HelpTopic::Workspace)
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "help" | "--help" | "-h" => Ok(Command::Help(HelpTopic::Workspace)),
+        "list" => parse_ws_list(rest),
+        "create" => parse_ws_create(rest),
+        "update" => parse_ws_update(rest, default_ws),
+        "select" => parse_ws_select(rest),
+        "pin" => parse_ws_pin(rest, false),
+        "unpin" => parse_ws_pin(rest, true),
+        "move" => parse_ws_move(rest),
+        "sort" => parse_ws_sort(rest),
+        "discover" => parse_ws_discover(rest, default_ws),
+        other => Err(format!(
+            "unknown workspace subcommand '{other}'.\n\n{}",
+            help_text(HelpTopic::Workspace)
+        )),
+    }
+}
+
+fn parse_tab(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(format!(
+            "missing tab subcommand.\n\n{}",
+            help_text(HelpTopic::Tab)
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "help" | "--help" | "-h" => Ok(Command::Help(HelpTopic::Tab)),
+        "list" => parse_tab_list(rest),
+        "open" => parse_tab_open(rest, default_ws),
+        "focus" => parse_tab_id_only(rest, "tab.focus", "focus"),
+        "pin" => parse_tab_pin(rest, false),
+        "unpin" => parse_tab_pin(rest, true),
+        "move" => parse_tab_move(rest),
+        "sort" => parse_tab_sort(rest, default_ws),
+        "close" => parse_tab_close(rest),
+        "reopen" => parse_tab_no_args(rest, "tab.reopen", "reopen"),
+        "closed" => parse_tab_no_args(rest, "tab.closed", "closed"),
+        "status" => parse_tab_id_only(rest, "tab.status", "status"),
+        "read" => parse_tab_read(rest),
+        "send" => parse_tab_send(rest),
+        "wait" => parse_tab_wait(rest, default_ws),
+        "auto-nudge" => parse_tab_auto_nudge(rest, default_ws),
+        other => Err(format!(
+            "unknown tab subcommand '{other}'.\n\n{}",
+            help_text(HelpTopic::Tab)
+        )),
+    }
+}
+
+fn parse_ws_list(args: &[String]) -> Result<Command, String> {
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
+            "--json" => json_out = true,
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for 'hangar ws list'. Usage: hangar ws list [--json]"
+                ));
+            }
+        }
+    }
+    Ok(Command::Rpc(RpcCall {
+        method: "workspace.list",
+        params: json!({}),
+        json: json_out,
+    }))
+}
+
+fn parse_ws_create(args: &[String]) -> Result<Command, String> {
+    let mut folder: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut bg = false;
+    let mut json_out = false;
+    let mut end_of_flags = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_of_flags {
+            match arg {
+                "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
+                "--" => {
+                    end_of_flags = true;
+                    i += 1;
+                    continue;
+                }
+                "--json" => {
+                    json_out = true;
+                    i += 1;
+                    continue;
+                }
+                "--bg" => {
+                    bg = true;
+                    i += 1;
+                    continue;
+                }
+                "--name" => {
+                    name = Some(take_value(args, &mut i, "--name")?);
+                    continue;
+                }
+                _ if arg.starts_with("--name=") => {
+                    name = Some(arg["--name=".len()..].to_owned());
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!(
+                        "unknown flag '{arg}' for 'hangar ws create'. Usage: hangar ws create <folder> [--name <name>] [--bg] [--json]"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        if folder.is_none() {
+            folder = Some(arg.to_owned());
+        } else {
+            return Err(format!(
+                "unexpected positional argument '{arg}' for 'hangar ws create'. Usage: hangar ws create <folder> [--name <name>] [--bg] [--json]"
+            ));
+        }
+        i += 1;
+    }
+
+    let folder = folder.ok_or_else(|| {
+        "missing required argument <folder>. Usage: hangar ws create <folder> [--name <name>] [--bg] [--json]".to_owned()
+    })?;
+    if folder.trim().is_empty() {
+        return Err("<folder> cannot be empty.".to_owned());
+    }
+
+    let mut params = Map::new();
+    params.insert("folder".to_owned(), Value::String(folder));
+    if let Some(name) = name {
+        params.insert("name".to_owned(), Value::String(name));
+    }
+    if bg {
+        params.insert("select".to_owned(), Value::Bool(false));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "workspace.create",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_ws_update(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
+    let mut workspace: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut folder: Option<String> = None;
+    let mut auto_nudge: Option<String> = None;
+    let mut json_out = false;
+    let mut end_of_flags = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_of_flags {
+            match arg {
+                "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
+                "--" => {
+                    end_of_flags = true;
+                    i += 1;
+                    continue;
+                }
+                "--json" => {
+                    json_out = true;
+                    i += 1;
+                    continue;
+                }
+                "--ws" | "--workspace" => {
+                    let value = take_value(args, &mut i, arg)?;
+                    set_workspace_once(&mut workspace, value, "hangar ws update")?;
+                    continue;
+                }
+                "--name" => {
+                    name = Some(take_value(args, &mut i, "--name")?);
+                    continue;
+                }
+                "--folder" => {
+                    folder = Some(take_value(args, &mut i, "--folder")?);
+                    continue;
+                }
+                _ if arg.starts_with("--ws=") => {
+                    let value = arg["--ws=".len()..].to_owned();
+                    set_workspace_once(&mut workspace, value, "hangar ws update")?;
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with("--workspace=") => {
+                    let value = arg["--workspace=".len()..].to_owned();
+                    set_workspace_once(&mut workspace, value, "hangar ws update")?;
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with("--name=") => {
+                    name = Some(arg["--name=".len()..].to_owned());
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with("--folder=") => {
+                    folder = Some(arg["--folder=".len()..].to_owned());
+                    i += 1;
+                    continue;
+                }
+                "--auto-nudge" => {
+                    let value = take_value(args, &mut i, arg)?;
+                    auto_nudge = Some(value);
+                    continue;
+                }
+                _ if arg.starts_with("--auto-nudge=") => {
+                    auto_nudge = Some(arg["--auto-nudge=".len()..].to_owned());
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!(
+                        "unknown flag '{arg}' for 'hangar ws update'. Usage: hangar ws update [workspace] [--name <name>] [--folder <dir>] [--auto-nudge inherit|on|off] [--json]"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        set_workspace_once(&mut workspace, arg.to_owned(), "hangar ws update")?;
+        i += 1;
+    }
+
+    if name.is_none() && folder.is_none() && auto_nudge.is_none() {
+        return Err(
+            "missing update flag: specify at least one of --name <name>, --folder <dir>, or --auto-nudge <inherit|on|off>."
+                .to_owned(),
+        );
+    }
+    if let Some(ref dir) = folder {
+        if dir.trim().is_empty() {
+            return Err("--folder cannot be empty.".to_owned());
+        }
+    }
+
+    let resolved = workspace.or_else(|| default_ws.map(str::to_owned));
+    let mut params = Map::new();
+    if let Some(ws) = resolved {
+        params.insert("workspace".to_owned(), workspace_param(&ws));
+    }
+    if let Some(name) = name {
+        params.insert("name".to_owned(), Value::String(name));
+    }
+    if let Some(folder) = folder {
+        params.insert("folder".to_owned(), Value::String(folder));
+    }
+    if let Some(mode) = auto_nudge {
+        params.insert("auto_nudge".to_owned(), Value::String(mode));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "workspace.update",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_ws_select(args: &[String]) -> Result<Command, String> {
+    let mut workspace: Option<String> = None;
+    let mut json_out = false;
+    let mut end_of_flags = false;
+
+    for arg in args {
+        let s = arg.as_str();
+        if !end_of_flags {
+            match s {
+                "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
+                "--" => {
+                    end_of_flags = true;
+                    continue;
+                }
+                "--json" => {
+                    json_out = true;
+                    continue;
+                }
+                _ if s.starts_with('-') => {
+                    return Err(format!(
+                        "unknown flag '{s}' for 'hangar ws select'. Usage: hangar ws select <workspace> [--json]"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if workspace.is_none() {
+            workspace = Some(s.to_owned());
+        } else {
+            return Err(format!(
+                "unexpected positional argument '{s}' for 'hangar ws select'. Usage: hangar ws select <workspace> [--json]"
+            ));
+        }
+    }
+
+    let workspace = workspace.ok_or_else(|| {
+        "missing required argument <workspace>. Usage: hangar ws select <workspace> [--json]"
+            .to_owned()
+    })?;
+    if workspace.is_empty() {
+        return Err("<workspace> cannot be empty.".to_owned());
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "workspace.select",
+        params: json!({ "workspace": workspace_param(&workspace) }),
+        json: json_out,
+    }))
+}
+
+fn parse_ws_pin(args: &[String], unpin_default: bool) -> Result<Command, String> {
+    let verb = if unpin_default { "unpin" } else { "pin" };
+    let usage = if unpin_default {
+        "hangar ws unpin <workspace> [--json]"
+    } else {
+        "hangar ws pin <workspace> [--unpin | --toggle] [--json]"
+    };
+    let mut workspace: Option<String> = None;
+    let mut pinned: Option<bool> = Some(!unpin_default);
+    let mut json_out = false;
+    let mut end_of_flags = false;
+
+    for arg in args {
+        let s = arg.as_str();
+        if !end_of_flags {
+            match s {
+                "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
+                "--" => {
+                    end_of_flags = true;
+                    continue;
+                }
+                "--json" => {
+                    json_out = true;
+                    continue;
+                }
+                "--unpin" if !unpin_default => {
+                    pinned = Some(false);
+                    continue;
+                }
+                "--toggle" if !unpin_default => {
+                    pinned = None;
+                    continue;
+                }
+                _ if s.starts_with('-') => {
+                    return Err(format!(
+                        "unknown flag '{s}' for 'hangar ws {verb}'. Usage: {usage}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if workspace.is_some() {
+            return Err(format!(
+                "unexpected positional argument '{s}' for 'hangar ws {verb}'. Usage: {usage}"
+            ));
+        }
+        workspace = Some(s.to_owned());
+    }
+
+    let workspace = workspace
+        .ok_or_else(|| format!("missing required argument <workspace>. Usage: {usage}"))?;
+    if workspace.is_empty() {
+        return Err("<workspace> cannot be empty.".to_owned());
+    }
+
+    let mut params = Map::new();
+    params.insert("workspace".to_owned(), workspace_param(&workspace));
+    if let Some(pinned) = pinned {
+        params.insert("pinned".to_owned(), Value::Bool(pinned));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "workspace.pin",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_ws_move(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str = "hangar ws move <workspace> (--up | --down | --to <index>) [--json]";
+    let mut workspace: Option<String> = None;
+    let mut delta: Option<isize> = None;
+    let mut target: Option<usize> = None;
+    let mut json_out = false;
+    let mut end_of_flags = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_of_flags {
+            match arg {
+                "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
+                "--" => {
+                    end_of_flags = true;
+                    i += 1;
+                    continue;
+                }
+                "--json" => {
+                    json_out = true;
+                    i += 1;
+                    continue;
+                }
+                "--up" => {
+                    if delta.is_some() || target.is_some() {
+                        return Err(format!(
+                            "specify only one of --up, --down, or --to. Usage: {USAGE}"
+                        ));
+                    }
+                    delta = Some(-1);
+                    i += 1;
+                    continue;
+                }
+                "--down" => {
+                    if delta.is_some() || target.is_some() {
+                        return Err(format!(
+                            "specify only one of --up, --down, or --to. Usage: {USAGE}"
+                        ));
+                    }
+                    delta = Some(1);
+                    i += 1;
+                    continue;
+                }
+                "--to" => {
+                    if delta.is_some() || target.is_some() {
+                        return Err(format!(
+                            "specify only one of --up, --down, or --to. Usage: {USAGE}"
+                        ));
+                    }
+                    let raw = take_value(args, &mut i, "--to")?;
+                    target = Some(parse_non_negative_index(&raw, "--to")?);
+                    continue;
+                }
+                _ if arg.starts_with("--to=") => {
+                    if delta.is_some() || target.is_some() {
+                        return Err(format!(
+                            "specify only one of --up, --down, or --to. Usage: {USAGE}"
+                        ));
+                    }
+                    target = Some(parse_non_negative_index(&arg["--to=".len()..], "--to")?);
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!(
+                        "unknown flag '{arg}' for 'hangar ws move'. Usage: {USAGE}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if workspace.is_some() {
+            return Err(format!(
+                "unexpected positional argument '{arg}' for 'hangar ws move'. Usage: {USAGE}"
+            ));
+        }
+        workspace = Some(arg.to_owned());
+        i += 1;
+    }
+
+    let workspace = workspace
+        .ok_or_else(|| format!("missing required argument <workspace>. Usage: {USAGE}"))?;
+    if workspace.is_empty() {
+        return Err("<workspace> cannot be empty.".to_owned());
+    }
+
+    let mut params = Map::new();
+    params.insert("workspace".to_owned(), workspace_param(&workspace));
+    match (delta, target) {
+        (Some(d), None) => {
+            params.insert("delta".to_owned(), Value::from(d));
+        }
+        (None, Some(idx)) => {
+            params.insert("index".to_owned(), Value::from(idx));
+        }
+        _ => {
+            return Err(format!(
+                "missing direction: specify one of --up, --down, or --to <index>. Usage: {USAGE}"
+            ));
+        }
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "workspace.move",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_ws_sort(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str = "hangar ws sort <manual|status|name|recent> [--json]";
+    let mut order: Option<SortOrder> = None;
+    let mut json_out = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
+            "--json" => json_out = true,
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{other}' for 'hangar ws sort'. Usage: {USAGE}"
+                ));
+            }
+            other => {
+                if order.is_some() {
+                    return Err(format!(
+                        "unexpected argument '{other}' for 'hangar ws sort'. Usage: {USAGE}"
+                    ));
+                }
+                order = Some(parse_sort_order(other, USAGE)?);
+            }
+        }
+    }
+
+    let order =
+        order.ok_or_else(|| format!("missing required argument <order>. Usage: {USAGE}"))?;
+    Ok(Command::Rpc(RpcCall {
+        method: "workspace.sort",
+        params: json!({ "order": order.as_str() }),
+        json: json_out,
+    }))
+}
+
+fn parse_ws_discover(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
+    let mut workspace: Option<String> = None;
+    let mut json_out = false;
+    let mut end_of_flags = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_of_flags {
+            match arg {
+                "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
+                "--" => {
+                    end_of_flags = true;
+                    i += 1;
+                    continue;
+                }
+                "--json" => {
+                    json_out = true;
+                    i += 1;
+                    continue;
+                }
+                "--ws" | "--workspace" => {
+                    let value = take_value(args, &mut i, arg)?;
+                    set_workspace_once(&mut workspace, value, "hangar ws discover")?;
+                    continue;
+                }
+                _ if arg.starts_with("--ws=") => {
+                    let value = arg["--ws=".len()..].to_owned();
+                    set_workspace_once(&mut workspace, value, "hangar ws discover")?;
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with("--workspace=") => {
+                    let value = arg["--workspace=".len()..].to_owned();
+                    set_workspace_once(&mut workspace, value, "hangar ws discover")?;
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(format!(
+                        "unknown flag '{arg}' for 'hangar ws discover'. Usage: hangar ws discover [workspace] [--json]"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        set_workspace_once(&mut workspace, arg.to_owned(), "hangar ws discover")?;
+        i += 1;
+    }
+
+    let resolved = workspace.or_else(|| default_ws.map(str::to_owned));
+    let mut params = Map::new();
+    if let Some(ws) = resolved {
+        params.insert("workspace".to_owned(), workspace_param(&ws));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "workspace.discover",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_list(args: &[String]) -> Result<Command, String> {
+    let mut workspace: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ws" | "--workspace" => {
+                let value = take_value(args, &mut i, arg)?;
+                if value.is_empty() {
+                    return Err(format!("{arg} cannot be empty."));
+                }
+                workspace = Some(value);
+            }
+            _ if arg.starts_with("--ws=") => {
+                let value = arg["--ws=".len()..].to_owned();
+                if value.is_empty() {
+                    return Err("--ws cannot be empty.".to_owned());
+                }
+                workspace = Some(value);
+                i += 1;
+            }
+            _ if arg.starts_with("--workspace=") => {
+                let value = arg["--workspace=".len()..].to_owned();
+                if value.is_empty() {
+                    return Err("--workspace cannot be empty.".to_owned());
+                }
+                workspace = Some(value);
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for 'hangar tab list'. Usage: hangar tab list [--ws <ws>] [--json]"
+                ));
+            }
+        }
+    }
+
+    let mut params = Map::new();
+    if let Some(ws) = workspace {
+        params.insert("workspace".to_owned(), workspace_param(&ws));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.list",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
+    let mut workspace: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut worktree: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut cmd: Option<String> = None;
+    let mut reuse = false;
+    let mut bg = false;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--reuse" => {
+                reuse = true;
+                i += 1;
+            }
+            "--bg" => {
+                bg = true;
+                i += 1;
+            }
+            "--ws" | "--workspace" => {
+                let value = take_value(args, &mut i, arg)?;
+                if value.is_empty() {
+                    return Err(format!("{arg} cannot be empty."));
+                }
+                workspace = Some(value);
+            }
+            "--cwd" => {
+                cwd = Some(take_value(args, &mut i, "--cwd")?);
+            }
+            "--worktree" => {
+                worktree = Some(take_value(args, &mut i, "--worktree")?);
+            }
+            "--branch" => {
+                branch = Some(take_value(args, &mut i, "--branch")?);
+            }
+            "--base" => {
+                base = Some(take_value(args, &mut i, "--base")?);
+            }
+            "--cmd" => {
+                cmd = Some(take_value(args, &mut i, "--cmd")?);
+            }
+            _ if arg.starts_with("--ws=") => {
+                let value = arg["--ws=".len()..].to_owned();
+                if value.is_empty() {
+                    return Err("--ws cannot be empty.".to_owned());
+                }
+                workspace = Some(value);
+                i += 1;
+            }
+            _ if arg.starts_with("--workspace=") => {
+                let value = arg["--workspace=".len()..].to_owned();
+                if value.is_empty() {
+                    return Err("--workspace cannot be empty.".to_owned());
+                }
+                workspace = Some(value);
+                i += 1;
+            }
+            _ if arg.starts_with("--cwd=") => {
+                cwd = Some(arg["--cwd=".len()..].to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--worktree=") => {
+                worktree = Some(arg["--worktree=".len()..].to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--branch=") => {
+                branch = Some(arg["--branch=".len()..].to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--base=") => {
+                base = Some(arg["--base=".len()..].to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--cmd=") => {
+                cmd = Some(arg["--cmd=".len()..].to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for 'hangar tab open'. Usage: hangar tab open [--ws <ws>] [--cwd <dir>] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--reuse] [--bg] [--json]"
+                ));
+            }
+        }
+    }
+
+    let resolved_ws = workspace.or_else(|| default_ws.map(str::to_owned));
+    let mut params = Map::new();
+    if let Some(ws) = resolved_ws {
+        params.insert("workspace".to_owned(), workspace_param(&ws));
+    }
+    if let Some(cwd) = cwd {
+        params.insert("cwd".to_owned(), Value::String(cwd));
+    }
+    if let Some(worktree) = worktree {
+        params.insert("worktree".to_owned(), Value::String(worktree));
+    }
+    if let Some(branch) = branch {
+        params.insert("branch".to_owned(), Value::String(branch));
+    }
+    if let Some(base) = base {
+        params.insert("base".to_owned(), Value::String(base));
+    }
+    if let Some(cmd) = cmd {
+        params.insert("cmd".to_owned(), Value::String(cmd));
+    }
+    if bg {
+        params.insert("focus".to_owned(), Value::Bool(false));
+    }
+    if reuse {
+        params.insert("reuse_existing".to_owned(), Value::Bool(true));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.open",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_id_only(args: &[String], method: &'static str, verb: &str) -> Result<Command, String> {
+    let mut session_id: Option<u64> = None;
+    let mut json_out = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" => json_out = true,
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{other}' for 'hangar tab {verb}'. Usage: hangar tab {verb} <id> [--json]"
+                ));
+            }
+            other => {
+                if session_id.is_some() {
+                    return Err(format!(
+                        "unexpected argument '{other}' for 'hangar tab {verb}'. Usage: hangar tab {verb} <id> [--json]"
+                    ));
+                }
+                session_id = Some(parse_session_id(other, verb)?);
+            }
+        }
+    }
+
+    let session_id = session_id.ok_or_else(|| {
+        format!("missing required argument <id>. Usage: hangar tab {verb} <id> [--json]")
+    })?;
+
+    Ok(Command::Rpc(RpcCall {
+        method,
+        params: json!({ "session_id": session_id }),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_close(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str = "hangar tab close <id> [--force] [--json]";
+    let mut session_id: Option<u64> = None;
+    let mut force = false;
+    let mut json_out = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" => json_out = true,
+            "--force" => force = true,
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{other}' for 'hangar tab close'. Usage: {USAGE}"
+                ));
+            }
+            other => {
+                if session_id.is_some() {
+                    return Err(format!(
+                        "unexpected argument '{other}' for 'hangar tab close'. Usage: {USAGE}"
+                    ));
+                }
+                session_id = Some(parse_session_id(other, "close")?);
+            }
+        }
+    }
+
+    let session_id =
+        session_id.ok_or_else(|| format!("missing required argument <id>. Usage: {USAGE}"))?;
+    let mut params = Map::new();
+    params.insert("session_id".to_owned(), Value::from(session_id));
+    if force {
+        params.insert("force".to_owned(), Value::Bool(true));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.close",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_no_args(args: &[String], method: &'static str, verb: &str) -> Result<Command, String> {
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" => json_out = true,
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for 'hangar tab {verb}'. Usage: hangar tab {verb} [--json]"
+                ));
+            }
+        }
+    }
+    Ok(Command::Rpc(RpcCall {
+        method,
+        params: json!({}),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_pin(args: &[String], unpin_default: bool) -> Result<Command, String> {
+    let verb = if unpin_default { "unpin" } else { "pin" };
+    let mut session_id: Option<u64> = None;
+    let mut pinned: Option<bool> = Some(!unpin_default);
+    let mut json_out = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" => json_out = true,
+            "--unpin" if !unpin_default => pinned = Some(false),
+            "--toggle" if !unpin_default => pinned = None,
+            other if other.starts_with('-') => {
+                let usage = if unpin_default {
+                    "hangar tab unpin <id> [--json]"
+                } else {
+                    "hangar tab pin <id> [--unpin | --toggle] [--json]"
+                };
+                return Err(format!(
+                    "unknown flag '{other}' for 'hangar tab {verb}'. Usage: {usage}"
+                ));
+            }
+            other => {
+                if session_id.is_some() {
+                    let usage = if unpin_default {
+                        "hangar tab unpin <id> [--json]"
+                    } else {
+                        "hangar tab pin <id> [--unpin | --toggle] [--json]"
+                    };
+                    return Err(format!(
+                        "unexpected argument '{other}' for 'hangar tab {verb}'. Usage: {usage}"
+                    ));
+                }
+                session_id = Some(parse_session_id(other, verb)?);
+            }
+        }
+    }
+
+    let session_id = session_id.ok_or_else(|| {
+        if unpin_default {
+            "missing required argument <id>. Usage: hangar tab unpin <id> [--json]".to_owned()
+        } else {
+            "missing required argument <id>. Usage: hangar tab pin <id> [--unpin | --toggle] [--json]"
+                .to_owned()
+        }
+    })?;
+
+    let mut params = Map::new();
+    params.insert("session_id".to_owned(), Value::from(session_id));
+    if let Some(pinned) = pinned {
+        params.insert("pinned".to_owned(), Value::Bool(pinned));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.pin",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_move(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str = "hangar tab move <id> (--left | --right | --to <index>) [--json]";
+    let mut session_id: Option<u64> = None;
+    let mut delta: Option<isize> = None;
+    let mut target: Option<usize> = None;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--left" => {
+                if delta.is_some() || target.is_some() {
+                    return Err(format!(
+                        "specify only one of --left, --right, or --to. Usage: {USAGE}"
+                    ));
+                }
+                delta = Some(-1);
+                i += 1;
+            }
+            "--right" => {
+                if delta.is_some() || target.is_some() {
+                    return Err(format!(
+                        "specify only one of --left, --right, or --to. Usage: {USAGE}"
+                    ));
+                }
+                delta = Some(1);
+                i += 1;
+            }
+            "--to" => {
+                if delta.is_some() || target.is_some() {
+                    return Err(format!(
+                        "specify only one of --left, --right, or --to. Usage: {USAGE}"
+                    ));
+                }
+                let raw = take_value(args, &mut i, "--to")?;
+                target = Some(parse_non_negative_index(&raw, "--to")?);
+            }
+            _ if arg.starts_with("--to=") => {
+                if delta.is_some() || target.is_some() {
+                    return Err(format!(
+                        "specify only one of --left, --right, or --to. Usage: {USAGE}"
+                    ));
+                }
+                target = Some(parse_non_negative_index(&arg["--to=".len()..], "--to")?);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{other}' for 'hangar tab move'. Usage: {USAGE}"
+                ));
+            }
+            other => {
+                if session_id.is_some() {
+                    return Err(format!(
+                        "unexpected argument '{other}' for 'hangar tab move'. Usage: {USAGE}"
+                    ));
+                }
+                session_id = Some(parse_session_id(other, "move")?);
+                i += 1;
+            }
+        }
+    }
+
+    let session_id =
+        session_id.ok_or_else(|| format!("missing required argument <id>. Usage: {USAGE}"))?;
+    let mut params = Map::new();
+    params.insert("session_id".to_owned(), Value::from(session_id));
+    match (delta, target) {
+        (Some(d), None) => {
+            params.insert("delta".to_owned(), Value::from(d));
+        }
+        (None, Some(idx)) => {
+            params.insert("index".to_owned(), Value::from(idx));
+        }
+        _ => {
+            return Err(format!(
+                "missing direction: specify one of --left, --right, or --to <index>. Usage: {USAGE}"
+            ));
+        }
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.move",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_sort(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
+    const USAGE: &str = "hangar tab sort [--ws <ws>] <manual|status|name|recent> [--json]";
+    let mut workspace: Option<String> = None;
+    let mut order: Option<SortOrder> = None;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--ws" | "--workspace" => {
+                let value = take_value(args, &mut i, arg)?;
+                set_workspace_once(&mut workspace, value, "hangar tab sort")?;
+            }
+            _ if arg.starts_with("--ws=") => {
+                let value = arg["--ws=".len()..].to_owned();
+                set_workspace_once(&mut workspace, value, "hangar tab sort")?;
+                i += 1;
+            }
+            _ if arg.starts_with("--workspace=") => {
+                let value = arg["--workspace=".len()..].to_owned();
+                set_workspace_once(&mut workspace, value, "hangar tab sort")?;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{other}' for 'hangar tab sort'. Usage: {USAGE}"
+                ));
+            }
+            other => {
+                if order.is_some() {
+                    return Err(format!(
+                        "unexpected argument '{other}' for 'hangar tab sort'. Usage: {USAGE}"
+                    ));
+                }
+                order = Some(parse_sort_order(other, USAGE)?);
+                i += 1;
+            }
+        }
+    }
+
+    let order =
+        order.ok_or_else(|| format!("missing required argument <order>. Usage: {USAGE}"))?;
+    let resolved_ws = workspace.or_else(|| default_ws.map(str::to_owned));
+    let mut params = Map::new();
+    if let Some(ws) = resolved_ws {
+        params.insert("workspace".to_owned(), workspace_param(&ws));
+    }
+    params.insert("order".to_owned(), Value::String(order.as_str().to_owned()));
+
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.sort",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_read(args: &[String]) -> Result<Command, String> {
+    let mut session_id: Option<u64> = None;
+    let mut lines: Option<usize> = None;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--lines" | "-n" => {
+                let raw = take_value(args, &mut i, arg)?;
+                lines = Some(parse_lines(&raw)?);
+            }
+            _ if arg.starts_with("--lines=") => {
+                lines = Some(parse_lines(&arg["--lines=".len()..])?);
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{other}' for 'hangar tab read'. Usage: hangar tab read <id> [--lines <n>] [--json]"
+                ));
+            }
+            other => {
+                if session_id.is_some() {
+                    return Err(format!(
+                        "unexpected argument '{other}' for 'hangar tab read'. Usage: hangar tab read <id> [--lines <n>] [--json]"
+                    ));
+                }
+                session_id = Some(parse_session_id(other, "read")?);
+                i += 1;
+            }
+        }
+    }
+
+    let session_id = session_id.ok_or_else(|| {
+        "missing required argument <id>. Usage: hangar tab read <id> [--lines <n>] [--json]"
+            .to_owned()
+    })?;
+
+    let mut params = Map::new();
+    params.insert("session_id".to_owned(), Value::from(session_id));
+    if let Some(lines) = lines {
+        params.insert("lines".to_owned(), Value::from(lines));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.read",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_send(args: &[String]) -> Result<Command, String> {
+    let mut session_id: Option<u64> = None;
+    let mut text: Option<String> = None;
+    let mut no_enter = false;
+    let mut paste = false;
+    let mut json_out = false;
+    let mut end_of_flags = false;
+
+    for arg in args {
+        let s = arg.as_str();
+        if !end_of_flags {
+            match s {
+                "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
+                "--" => {
+                    end_of_flags = true;
+                    continue;
+                }
+                "--json" => {
+                    json_out = true;
+                    continue;
+                }
+                "--no-enter" => {
+                    no_enter = true;
+                    continue;
+                }
+                "--paste" => {
+                    paste = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!(
+                        "unknown flag '{other}' for 'hangar tab send'. Usage: hangar tab send <id> <text> [--no-enter] [--paste] [--json]"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        if session_id.is_none() {
+            session_id = Some(parse_session_id(s, "send")?);
+        } else if text.is_none() {
+            text = Some(s.to_owned());
+        } else {
+            return Err(format!(
+                "unexpected positional argument '{s}' for 'hangar tab send'. Usage: hangar tab send <id> <text> [--no-enter] [--paste] [--json]"
+            ));
+        }
+    }
+
+    let session_id = session_id.ok_or_else(|| {
+        "missing required argument <id>. Usage: hangar tab send <id> <text> [--no-enter] [--paste] [--json]".to_owned()
+    })?;
+    let text = text.ok_or_else(|| {
+        "missing required argument <text>. Usage: hangar tab send <id> <text> [--no-enter] [--paste] [--json]".to_owned()
+    })?;
+
+    let mut params = Map::new();
+    params.insert("session_id".to_owned(), Value::from(session_id));
+    params.insert("text".to_owned(), Value::String(text));
+    if no_enter {
+        params.insert("enter".to_owned(), Value::Bool(false));
+    }
+    if paste {
+        params.insert("paste".to_owned(), Value::Bool(true));
+    }
+
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.send",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
+    let next = *index + 1;
+    let Some(value) = args.get(next) else {
+        return Err(format!("flag '{flag}' requires a value."));
+    };
+    *index += 2;
+    Ok(value.clone())
+}
+
+fn set_workspace_once(
+    slot: &mut Option<String>,
+    value: String,
+    command: &str,
+) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("workspace cannot be empty.".to_owned());
+    }
+    if slot.is_some() {
+        return Err(format!(
+            "unexpected extra workspace argument '{value}' for '{command}'."
+        ));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_session_id(raw: &str, verb: &str) -> Result<u64, String> {
+    raw.parse::<u64>().map_err(|_| {
+        format!("invalid session id '{raw}' for 'hangar tab {verb}': expected a positive integer.")
+    })
+}
+
+fn parse_lines(raw: &str) -> Result<usize, String> {
+    let value = raw
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --lines value '{raw}': expected a positive integer."))?;
+    if value == 0 {
+        return Err("invalid --lines value '0': must be at least 1.".to_owned());
+    }
+    Ok(value)
+}
+
+fn parse_non_negative_index(raw: &str, flag: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid {flag} value '{raw}': expected a non-negative integer."))
+}
+
+fn parse_sort_order(raw: &str, usage: &str) -> Result<SortOrder, String> {
+    SortOrder::parse(raw).ok_or_else(|| {
+        format!(
+            "invalid sort order '{raw}': expected one of manual, status, name, recent. Usage: {usage}"
+        )
+    })
+}
+
+/// Encodes a CLI workspace selector as a JSON number if it is a non-negative
+/// decimal index, or a JSON string otherwise.
+pub fn workspace_param(raw: &str) -> Value {
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(index) = raw.parse::<usize>() {
+            return Value::from(index);
+        }
+    }
+    Value::String(raw.to_owned())
+}
+
+fn parse_config(args: &[String]) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("Usage: hangar config auto-nudge [on|off] [--json]".to_owned());
+    };
+    if sub != "auto-nudge" {
+        return Err(format!(
+            "unknown config key '{sub}'. Usage: hangar config auto-nudge [on|off] [--json]"
+        ));
+    }
+    let mut enabled: Option<String> = None;
+    let mut json_out = false;
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            "on" | "off" => enabled = Some(arg.clone()),
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for 'hangar config auto-nudge'. Expected 'on' or 'off'."
+                ));
+            }
+        }
+    }
+    let mut params = Map::new();
+    if let Some(val) = enabled {
+        params.insert("enabled".to_owned(), Value::String(val));
+    }
+    Ok(Command::Rpc(RpcCall {
+        method: "config.auto_nudge",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_auto_nudge(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut json_out = false;
+    for arg in args {
+        if arg == "--json" {
+            json_out = true;
+        } else {
+            pos.push(arg.clone());
+        }
+    }
+    if pos.len() != 2 {
+        return Err("Usage: hangar tab auto-nudge <target> <inherit|on|off> [--json]".to_owned());
+    }
+    let mut params = Map::new();
+    params.insert("target".to_owned(), Value::String(pos[0].clone()));
+    params.insert("mode".to_owned(), Value::String(pos[1].clone()));
+    if let Some(ws) = default_ws {
+        params.insert("caller_workspace".to_owned(), Value::String(ws.to_owned()));
+    }
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.auto_nudge",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_tab_wait(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
+    let mut target: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--states" | "--timeout" => {
+                let flag = args[i].as_str();
+                let _ = take_value(args, &mut i, flag)?;
+            }
+            other if !other.starts_with('-') => {
+                target = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                return Err(format!("unknown flag '{other}' for 'hangar tab wait'."));
+            }
+        }
+    }
+    let target = target.ok_or_else(|| "Usage: hangar tab wait <target> [--json]".to_owned())?;
+    let mut params = Map::new();
+    params.insert("target".to_owned(), Value::String(target));
+    if let Some(ws) = default_ws {
+        params.insert("caller_workspace".to_owned(), Value::String(ws.to_owned()));
+    }
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.wait",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
+fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("Usage: hangar msg <send|history> ...".to_owned());
     };
     let rest = &args[1..];
     match sub {
         "send" => {
-            let mut positionals = Vec::new();
+            let mut pos = Vec::new();
+            let mut json_out = false;
             let mut when_idle = false;
-            let mut json = false;
             for arg in rest {
                 match arg.as_str() {
+                    "--json" => json_out = true,
                     "--when-idle" => when_idle = true,
-                    "--json" => json = true,
-                    flag if flag.starts_with("--") => {
-                        return Err(format!("unknown flag for `hangar msg send`: {flag}"));
-                    }
-                    pos => positionals.push(pos.to_owned()),
+                    _ => pos.push(arg.clone()),
                 }
             }
-            if positionals.len() < 2 {
+            if pos.len() < 2 {
                 return Err(
-                    "usage: hangar msg send <to> <message> [--when-idle] [--json]".to_owned(),
+                    "Usage: hangar msg send <to> <message> [--when-idle] [--json]".to_owned(),
                 );
             }
-            let to = positionals.remove(0);
-            let message = positionals.join(" ");
-            Ok(Command::MsgSend {
-                to,
-                message,
-                when_idle,
-                json,
-            })
+            let mut params = Map::new();
+            params.insert("to".to_owned(), Value::String(pos[0].clone()));
+            params.insert("message".to_owned(), Value::String(pos[1..].join(" ")));
+            if when_idle {
+                params.insert(
+                    "deliver_when".to_owned(),
+                    Value::String("when_idle".to_owned()),
+                );
+            }
+            if let Some(ws) = default_ws {
+                params.insert("caller_workspace".to_owned(), Value::String(ws.to_owned()));
+            }
+            if let Ok(sid) = std::env::var("HANGAR_SESSION_ID") {
+                if let Ok(id) = sid.parse::<u64>() {
+                    params.insert("from_session_id".to_owned(), Value::from(id));
+                }
+            }
+            Ok(Command::Rpc(RpcCall {
+                method: "msg.send",
+                params: Value::Object(params),
+                json: json_out,
+            }))
         }
         "history" => {
-            let mut workspace = None;
-            let mut session_id = None;
-            let mut limit = DEFAULT_HISTORY_LIMIT;
-            let mut json = false;
+            let mut ws: Option<String> = None;
+            let mut session_id: Option<u64> = None;
+            let mut limit: Option<u64> = None;
+            let mut json_out = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--json" => json = true,
-                    "--ws" | "--workspace" => {
+                    "--json" => {
+                        json_out = true;
                         i += 1;
-                        let val = rest.get(i).ok_or("--ws requires a workspace name")?;
-                        workspace = Some(val.clone());
+                    }
+                    "--ws" | "--workspace" => {
+                        let flag = rest[i].as_str();
+                        ws = Some(take_value(rest, &mut i, flag)?);
                     }
                     "--session" => {
-                        i += 1;
-                        let val = rest.get(i).ok_or("--session requires a session id")?;
+                        let raw = take_value(rest, &mut i, "--session")?;
                         session_id = Some(
-                            val.parse()
-                                .map_err(|_| format!("invalid --session value: {val}"))?,
+                            raw.parse::<u64>()
+                                .map_err(|_| format!("invalid --session '{raw}'"))?,
                         );
                     }
                     "--limit" => {
-                        i += 1;
-                        let val = rest.get(i).ok_or("--limit requires a number")?;
-                        limit = val
-                            .parse()
-                            .map_err(|_| format!("invalid --limit value: {val}"))?;
+                        let raw = take_value(rest, &mut i, "--limit")?;
+                        limit = Some(
+                            raw.parse::<u64>()
+                                .map_err(|_| format!("invalid --limit '{raw}'"))?,
+                        );
                     }
-                    flag => {
-                        return Err(format!("unknown flag for `hangar msg history`: {flag}"));
+                    other => {
+                        return Err(format!("unknown flag '{other}' for 'hangar msg history'."));
                     }
                 }
-                i += 1;
             }
-            Ok(Command::MsgHistory {
-                workspace,
-                session_id,
-                limit,
-                json,
-            })
+            let mut params = Map::new();
+            if let Some(w) = ws {
+                params.insert("workspace".to_owned(), Value::String(w));
+            }
+            if let Some(id) = session_id {
+                params.insert("session_id".to_owned(), Value::from(id));
+            }
+            if let Some(lim) = limit {
+                params.insert("limit".to_owned(), Value::from(lim));
+            }
+            Ok(Command::Rpc(RpcCall {
+                method: "msg.history",
+                params: Value::Object(params),
+                json: json_out,
+            }))
         }
         other => Err(format!(
-            "unknown `hangar msg` subcommand {other:?}; expected send or history"
+            "unknown msg subcommand '{other}'. Usage: hangar msg <send|history>"
         )),
     }
 }
 
-/// Executes a parsed CLI command against `client` and returns formatted stdout.
-pub fn execute(
-    cmd: Command,
-    client: &ControlClient,
-    caller: &CallerContext,
-) -> Result<String, ControlError> {
-    match cmd {
-        Command::TabList { json } => {
-            let value = client.call("tab.list", json!({}))?;
-            Ok(format_output(json, &value, format_tab_list))
-        }
-        Command::TabStatus { target, json } => {
-            let value = client.call(
-                "tab.status",
-                json!({
-                    "target": target,
-                    "caller_workspace": caller.workspace,
-                }),
-            )?;
-            Ok(format_output(json, &value, format_single_tab))
-        }
-        Command::TabRead {
-            target,
-            lines,
-            json,
-        } => {
-            let value = client.call(
-                "tab.read",
-                json!({
-                    "target": target,
-                    "lines": lines,
-                    "caller_workspace": caller.workspace,
-                }),
-            )?;
-            Ok(format_output(json, &value, |v| {
-                v.get("lines")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default()
-            }))
-        }
-        Command::TabSend {
-            target,
-            text,
-            submit,
-            json,
-        } => {
-            let value = client.call(
-                "tab.send",
-                json!({
-                    "target": target,
-                    "text": text,
-                    "submit": submit,
-                    "caller_workspace": caller.workspace,
-                }),
-            )?;
-            Ok(format_output(json, &value, |v| {
-                let id = v["tab"]["session_id"].as_u64().unwrap_or(0);
-                format!("sent to #{id}")
-            }))
-        }
-        Command::TabWait {
-            target,
-            states,
-            timeout_sec,
-            json,
-        } => {
-            let value = client.call(
-                "tab.wait",
-                json!({
-                    "target": target,
-                    "states": states,
-                    "timeout_sec": timeout_sec,
-                    "caller_workspace": caller.workspace,
-                }),
-            )?;
-            Ok(format_output(json, &value, |v| {
-                let timed_out = v["timed_out"].as_bool().unwrap_or(false);
-                let tab = &v["tab"];
-                let status = tab["status"].as_str().unwrap_or("unknown");
-                let id = tab["session_id"].as_u64().unwrap_or(0);
-                if timed_out {
-                    format!("timed out waiting for #{id} (status: {status})")
-                } else {
-                    format!("#{id} reached {status}")
+fn execute_rpc<W: Write, E: Write>(
+    call: &RpcCall,
+    socket: &Path,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> i32 {
+    match send_request(socket, call.method, call.params.clone()) {
+        Ok(result) => {
+            if call.json {
+                match serde_json::to_string_pretty(&result) {
+                    Ok(text) => {
+                        let _ = writeln!(stdout, "{text}");
+                    }
+                    Err(err) => {
+                        let _ = writeln!(stderr, "error: failed to format JSON output: {err}");
+                        return 1;
+                    }
                 }
-            }))
+            } else {
+                format_human_result(call.method, &result, stdout);
+            }
+            0
         }
-        Command::MsgSend {
-            to,
-            message,
-            when_idle,
-            json,
-        } => {
-            let value = client.call(
-                "msg.send",
-                json!({
-                    "to": to,
-                    "message": message,
-                    "from_session_id": caller.session_id,
-                    "from_label": caller.from_label,
-                    "caller_workspace": caller.workspace,
-                    "deliver_when": if when_idle { "when_idle" } else { "immediate" },
-                }),
-            )?;
-            Ok(format_output(json, &value, |v| {
-                let Some(arr) = v.get("deliveries").and_then(Value::as_array) else {
-                    return String::new();
-                };
-                arr.iter()
-                    .map(|d| {
-                        format!(
-                            "{} -> {}:{} (#{})",
-                            d["delivery_state"].as_str().unwrap_or("unknown"),
-                            d["to_workspace"].as_str().unwrap_or(""),
-                            d["to_name"].as_str().unwrap_or(""),
-                            d["to_session_id"].as_u64().unwrap_or(0),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }))
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            1
         }
-        Command::MsgHistory {
-            workspace,
-            session_id,
-            limit,
-            json,
-        } => {
-            let value = client.call(
-                "msg.history",
-                json!({
-                    "workspace": workspace,
-                    "session_id": session_id,
-                    "limit": limit,
-                }),
-            )?;
-            Ok(format_output(json, &value, |v| {
-                let Some(arr) = v.get("messages").and_then(Value::as_array) else {
-                    return String::new();
-                };
-                arr.iter()
-                    .map(|m| {
-                        format!(
-                            "#{} [{}] -> {}:{} (#{}): {}",
-                            m["id"].as_u64().unwrap_or(0),
-                            m["delivery_state"].as_str().unwrap_or(""),
-                            m["to_workspace"].as_str().unwrap_or(""),
-                            m["to_name"].as_str().unwrap_or(""),
-                            m["to_session_id"].as_u64().unwrap_or(0),
-                            m["message"].as_str().unwrap_or(""),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }))
-        }
-        Command::Mcp => Err(ControlError::invalid_params(
-            "run `hangar mcp` via mcp::serve_stdio",
-        )),
     }
 }
 
-fn format_output(as_json: bool, value: &Value, human: impl FnOnce(&Value) -> String) -> String {
-    if as_json {
-        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-    } else {
-        human(value)
+fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
+    match method {
+        "workspace.list" => format_workspace_list(result, out),
+        "workspace.create" => format_workspace_create(result, out),
+        "workspace.update" => format_workspace_update(result, out),
+        "workspace.select" => format_workspace_select(result, out),
+        "workspace.pin" => format_workspace_pin(result, out),
+        "workspace.move" => format_workspace_move(result, out),
+        "workspace.sort" => format_workspace_sort(result, out),
+        "workspace.discover" => format_workspace_discover(result, out),
+        "tab.list" => format_tab_list(result, out),
+        "tab.open" => format_tab_open(result, out),
+        "tab.focus" => format_tab_action("Focused", result, out),
+        "tab.pin" => format_tab_pin(result, out),
+        "tab.move" => format_tab_move(result, out),
+        "tab.sort" => format_tab_sort(result, out),
+        "tab.close" => format_tab_action("Closed", result, out),
+        "tab.reopen" => format_tab_reopen(result, out),
+        "tab.closed" => format_tab_closed(result, out),
+        "tab.status" => format_tab_status(result, out),
+        "tab.read" => format_tab_read(result, out),
+        "tab.send" => format_tab_action("Sent input to", result, out),
+        _ => write_pretty_fallback(result, out),
     }
 }
 
-fn format_tab_list(v: &Value) -> String {
-    let Some(arr) = v.get("tabs").and_then(Value::as_array) else {
-        return String::new();
+fn format_workspace_list<W: Write>(result: &Value, out: &mut W) {
+    let Some(workspaces) = result.get("workspaces").and_then(Value::as_array) else {
+        write_pretty_fallback(result, out);
+        return;
     };
-    arr.iter()
-        .map(format_tab_line)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn format_single_tab(v: &Value) -> String {
-    format_tab_line(&v["tab"])
-}
-
-fn format_tab_line(t: &Value) -> String {
-    format!(
-        "#{:<3} {}:{}  [{} / {}]  {}",
-        t["session_id"].as_u64().unwrap_or(0),
-        t["workspace"].as_str().unwrap_or(""),
-        t["name"].as_str().unwrap_or(""),
-        t["program"].as_str().unwrap_or(""),
-        t["status"].as_str().unwrap_or(""),
-        t["folder"].as_str().unwrap_or(""),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn s(items: &[&str]) -> Vec<String> {
-        items.iter().map(|v| (*v).to_owned()).collect()
+    if workspaces.is_empty() {
+        let _ = writeln!(out, "(no workspaces)");
+        return;
     }
+    for ws in workspaces {
+        let marker = if ws.get("selected").and_then(Value::as_bool).unwrap_or(false) {
+            "*"
+        } else {
+            " "
+        };
+        let index = ws.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let name = ws.get("name").and_then(Value::as_str).unwrap_or("?");
+        let folder = ws.get("folder").and_then(Value::as_str).unwrap_or("~");
+        let pinned = ws.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+        let pin_tag = if pinned { "  [pin]" } else { "" };
+        let tabs = ws.get("tab_count").and_then(Value::as_u64).unwrap_or(0);
+        let running = ws.get("running").and_then(Value::as_u64).unwrap_or(0);
+        let waiting = ws.get("waiting").and_then(Value::as_u64).unwrap_or(0);
+        let kind = ws.get("kind").and_then(Value::as_str);
 
-    #[test]
-    fn parses_all_cli_subcommands_and_flags() {
-        assert_eq!(parse_args(&s(&[])).unwrap(), None);
-        assert_eq!(parse_args(&s(&["--sample"])).unwrap(), None);
-        assert_eq!(parse_args(&s(&["mcp"])).unwrap(), Some(Command::Mcp));
-        assert_eq!(
-            parse_args(&s(&["tab", "list", "--json"])).unwrap(),
-            Some(Command::TabList { json: true })
+        let mut counts = vec![format!("{tabs} tab{}", if tabs == 1 { "" } else { "s" })];
+        if running > 0 {
+            counts.push(format!("{running} running"));
+        }
+        if waiting > 0 {
+            counts.push(format!("{waiting} waiting"));
+        }
+        if let Some(kind) = kind {
+            let _ = writeln!(
+                out,
+                "{marker} [{index}] {name}{pin_tag}  {folder}  [{kind}]  ({})",
+                counts.join(", ")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{marker} [{index}] {name}{pin_tag}  {folder}  ({})",
+                counts.join(", ")
+            );
+        }
+    }
+}
+
+fn format_workspace_create<W: Write>(result: &Value, out: &mut W) {
+    let name = result.get("name").and_then(Value::as_str);
+    let index = result.get("index").and_then(Value::as_u64);
+    let folder = result.get("folder").and_then(Value::as_str);
+    match (name, index, folder) {
+        (Some(name), Some(index), Some(folder)) => {
+            let _ = writeln!(out, "Created workspace '{name}' [{index}] at {folder}");
+        }
+        (Some(name), Some(index), None) => {
+            let _ = writeln!(out, "Created workspace '{name}' [{index}]");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_workspace_update<W: Write>(result: &Value, out: &mut W) {
+    let name = result.get("name").and_then(Value::as_str);
+    let index = result.get("index").and_then(Value::as_u64);
+    let folder = result.get("folder").and_then(Value::as_str);
+    match (name, index, folder) {
+        (Some(name), Some(index), Some(folder)) => {
+            let _ = writeln!(out, "Updated workspace '{name}' [{index}] at {folder}");
+        }
+        (Some(name), Some(index), None) => {
+            let _ = writeln!(out, "Updated workspace '{name}' [{index}]");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_workspace_select<W: Write>(result: &Value, out: &mut W) {
+    let name = result.get("name").and_then(Value::as_str);
+    let index = result.get("index").and_then(Value::as_u64);
+    match (name, index) {
+        (Some(name), Some(index)) => {
+            let _ = writeln!(out, "Selected workspace '{name}' [{index}]");
+        }
+        (Some(name), None) => {
+            let _ = writeln!(out, "Selected workspace '{name}'");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_workspace_pin<W: Write>(result: &Value, out: &mut W) {
+    let name = result.get("name").and_then(Value::as_str);
+    let index = result.get("index").and_then(Value::as_u64);
+    let pinned = result.get("pinned").and_then(Value::as_bool);
+    match (name, index, pinned) {
+        (Some(name), Some(index), Some(true)) => {
+            let _ = writeln!(out, "Pinned workspace '{name}' [{index}]");
+        }
+        (Some(name), Some(index), Some(false)) => {
+            let _ = writeln!(out, "Unpinned workspace '{name}' [{index}]");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_workspace_move<W: Write>(result: &Value, out: &mut W) {
+    let name = result.get("name").and_then(Value::as_str);
+    let index = result.get("index").and_then(Value::as_u64);
+    let moved = result.get("moved").and_then(Value::as_bool).unwrap_or(true);
+    match (name, index) {
+        (Some(name), Some(index)) if moved => {
+            let _ = writeln!(out, "Moved workspace '{name}' to [{index}]");
+        }
+        (Some(name), Some(index)) => {
+            let _ = writeln!(out, "Workspace '{name}' stayed at [{index}]");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_workspace_sort<W: Write>(result: &Value, out: &mut W) {
+    if let Some(order) = result
+        .get("order")
+        .or_else(|| result.get("workspace_sort"))
+        .and_then(Value::as_str)
+    {
+        let _ = writeln!(out, "Sorted workspaces by {order}");
+    } else {
+        write_pretty_fallback(result, out);
+    }
+}
+
+fn format_workspace_discover<W: Write>(result: &Value, out: &mut W) {
+    let Some(kind) = result.get("kind").and_then(Value::as_str) else {
+        write_pretty_fallback(result, out);
+        return;
+    };
+    let root = result
+        .get("root")
+        .or_else(|| result.get("folder"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let _ = writeln!(out, "kind: {kind}");
+    if !root.is_empty() {
+        let _ = writeln!(out, "root: {root}");
+    }
+    if let Some(worktrees) = result.get("worktrees").and_then(Value::as_array) {
+        for wt in worktrees {
+            format_discovery_entry("worktree", wt, out);
+        }
+    }
+    if let Some(repos) = result.get("repos").and_then(Value::as_array) {
+        for repo in repos {
+            format_discovery_entry("repo", repo, out);
+        }
+    }
+}
+
+fn format_discovery_entry<W: Write>(label: &str, entry: &Value, out: &mut W) {
+    let name = entry.get("name").and_then(Value::as_str).unwrap_or("?");
+    let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
+    let branch = entry.get("branch").and_then(Value::as_str).unwrap_or("-");
+    let sessions: Vec<String> = entry
+        .get("open_session_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .map(|id| format!("#{id}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if sessions.is_empty() {
+        let _ = writeln!(out, "  {label}  {name}  ({branch})  {path}");
+    } else {
+        let _ = writeln!(
+            out,
+            "  {label}  {name}  ({branch})  {path}  [open: {}]",
+            sessions.join(", ")
         );
-        assert_eq!(
-            parse_args(&s(&[
-                "tab",
-                "wait",
-                "devops:terraform",
-                "--states",
-                "done,waiting,failed",
-                "--timeout",
-                "45",
-                "--json"
-            ]))
-            .unwrap(),
-            Some(Command::TabWait {
-                target: "devops:terraform".into(),
-                states: vec!["done".into(), "waiting".into(), "failed".into()],
-                timeout_sec: 45,
-                json: true,
-            })
+    }
+}
+
+fn format_tab_list<W: Write>(result: &Value, out: &mut W) {
+    let Some(tabs) = result.get("tabs").and_then(Value::as_array) else {
+        write_pretty_fallback(result, out);
+        return;
+    };
+    if tabs.is_empty() {
+        let _ = writeln!(out, "(no tabs)");
+        return;
+    }
+    for tab in tabs {
+        let marker = if tab.get("active").and_then(Value::as_bool).unwrap_or(false) {
+            "*"
+        } else {
+            " "
+        };
+        let id = tab
+            .get("session_id")
+            .and_then(Value::as_u64)
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "#-".to_owned());
+        let workspace = tab.get("workspace").and_then(Value::as_str).unwrap_or("?");
+        let index = tab.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let program = tab
+            .get("program")
+            .and_then(Value::as_str)
+            .unwrap_or("shell");
+        let status = tab.get("status").and_then(Value::as_str).unwrap_or("Idle");
+        let branch = tab.get("branch").and_then(Value::as_str).unwrap_or("-");
+        let folder = tab.get("folder").and_then(Value::as_str).unwrap_or("~");
+        let pinned = tab.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+        let pin_tag = if pinned { "  [pin]" } else { "" };
+        let session_name = tab
+            .get("session_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name_tag = session_name.map(|n| format!("  {n}")).unwrap_or_default();
+        let summary = tab.get("task_summary").and_then(Value::as_str);
+
+        if let Some(summary) = summary {
+            let _ = writeln!(
+                out,
+                "{marker} {id}  [{workspace}:{index}]{pin_tag}  {program}  {status}{name_tag}  ({branch})  {folder}  — {summary}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{marker} {id}  [{workspace}:{index}]{pin_tag}  {program}  {status}{name_tag}  ({branch})  {folder}"
+            );
+        }
+    }
+}
+
+fn format_tab_open<W: Write>(result: &Value, out: &mut W) {
+    let id = result.get("session_id").and_then(Value::as_u64);
+    let workspace = result.get("workspace").and_then(Value::as_str);
+    let folder = result.get("folder").and_then(Value::as_str);
+    let reused = result
+        .get("reused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let verb = if reused { "Reused" } else { "Opened" };
+    match (id, workspace, folder) {
+        (Some(id), Some(workspace), Some(folder)) => {
+            let _ = writeln!(out, "{verb} tab #{id} in '{workspace}' ({folder})");
+        }
+        (Some(id), _, _) => {
+            let _ = writeln!(out, "{verb} tab #{id}");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_tab_pin<W: Write>(result: &Value, out: &mut W) {
+    let id = result.get("session_id").and_then(Value::as_u64);
+    let pinned = result.get("pinned").and_then(Value::as_bool);
+    match (id, pinned) {
+        (Some(id), Some(true)) => {
+            let _ = writeln!(out, "Pinned tab #{id}");
+        }
+        (Some(id), Some(false)) => {
+            let _ = writeln!(out, "Unpinned tab #{id}");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_tab_move<W: Write>(result: &Value, out: &mut W) {
+    let id = result.get("session_id").and_then(Value::as_u64);
+    let index = result.get("index").and_then(Value::as_u64);
+    let moved = result.get("moved").and_then(Value::as_bool).unwrap_or(true);
+    match (id, index) {
+        (Some(id), Some(index)) if moved => {
+            let _ = writeln!(out, "Moved tab #{id} to index {index}");
+        }
+        (Some(id), Some(index)) => {
+            let _ = writeln!(out, "Tab #{id} stayed at index {index}");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_tab_sort<W: Write>(result: &Value, out: &mut W) {
+    let order = result
+        .get("order")
+        .or_else(|| result.get("tab_sort"))
+        .and_then(Value::as_str);
+    let workspace = result.get("workspace").and_then(Value::as_str);
+    match (workspace, order) {
+        (Some(ws), Some(order)) => {
+            let _ = writeln!(out, "Sorted tabs in '{ws}' by {order}");
+        }
+        (None, Some(order)) => {
+            let _ = writeln!(out, "Sorted tabs by {order}");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_tab_action<W: Write>(verb: &str, result: &Value, out: &mut W) {
+    if let Some(id) = result.get("session_id").and_then(Value::as_u64) {
+        let _ = writeln!(out, "{verb} tab #{id}");
+    } else {
+        write_pretty_fallback(result, out);
+    }
+}
+
+fn format_tab_reopen<W: Write>(result: &Value, out: &mut W) {
+    let id = result.get("session_id").and_then(Value::as_u64);
+    let workspace = result.get("workspace").and_then(Value::as_str);
+    let revived = result
+        .get("revived_live")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let resumed = result
+        .get("resumed_claude")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mode = if revived {
+        "live"
+    } else if resumed {
+        "resumed claude"
+    } else {
+        "cold"
+    };
+    match (id, workspace) {
+        (Some(id), Some(ws)) => {
+            let _ = writeln!(out, "Reopened tab #{id} in '{ws}' ({mode})");
+        }
+        (Some(id), None) => {
+            let _ = writeln!(out, "Reopened tab #{id} ({mode})");
+        }
+        _ => write_pretty_fallback(result, out),
+    }
+}
+
+fn format_tab_closed<W: Write>(result: &Value, out: &mut W) {
+    let Some(closed) = result.get("closed").and_then(Value::as_array) else {
+        write_pretty_fallback(result, out);
+        return;
+    };
+    if closed.is_empty() {
+        let _ = writeln!(out, "(no closed tabs)");
+        return;
+    }
+    for entry in closed {
+        let index = entry.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let workspace = entry
+            .get("workspace")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let folder = entry.get("folder").and_then(Value::as_str).unwrap_or("~");
+        let live = entry.get("live").and_then(Value::as_bool).unwrap_or(false);
+        let state = if live { "live" } else { "cold" };
+        let secs = entry
+            .get("seconds_ago")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let name_tag = entry
+            .get("session_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("  {n}"))
+            .unwrap_or_default();
+        let claude_tag = entry
+            .get("claude_session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|id| format!("  (claude:{id})"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "[{index}]  [{workspace}]  {state}  {secs}s ago{name_tag}  {folder}{claude_tag}"
         );
-        assert_eq!(
-            parse_args(&s(&[
-                "msg",
-                "send",
-                "ui-platform",
-                "please",
-                "rebase",
-                "--when-idle",
-                "--json"
-            ]))
-            .unwrap(),
-            Some(Command::MsgSend {
-                to: "ui-platform".into(),
-                message: "please rebase".into(),
-                when_idle: true,
-                json: true,
-            })
-        );
-        assert_eq!(
-            parse_args(&s(&[
-                "msg",
-                "history",
-                "--ws",
-                "devops",
-                "--session",
-                "19",
-                "--limit",
-                "20"
-            ]))
-            .unwrap(),
-            Some(Command::MsgHistory {
-                workspace: Some("devops".into()),
-                session_id: Some(19),
-                limit: 20,
-                json: false,
-            })
-        );
+    }
+}
+
+fn format_tab_status<W: Write>(result: &Value, out: &mut W) {
+    let Some(obj) = result.as_object() else {
+        write_pretty_fallback(result, out);
+        return;
+    };
+    let fields = [
+        "session_id",
+        "workspace",
+        "index",
+        "name",
+        "session_name",
+        "folder",
+        "path",
+        "branch",
+        "program",
+        "status",
+        "task_summary",
+        "exit",
+        "active",
+        "pinned",
+    ];
+    let mut wrote_any = false;
+    for key in fields {
+        if let Some(val) = obj.get(key) {
+            if !val.is_null() {
+                wrote_any = true;
+                match val {
+                    Value::String(s) => {
+                        let _ = writeln!(out, "{key}: {s}");
+                    }
+                    other => {
+                        let _ = writeln!(out, "{key}: {other}");
+                    }
+                }
+            }
+        }
+    }
+    if !wrote_any {
+        write_pretty_fallback(result, out);
+    }
+}
+
+fn format_tab_read<W: Write>(result: &Value, out: &mut W) {
+    if let Some(text) = result.get("text").and_then(Value::as_str) {
+        if !text.is_empty() {
+            let _ = write!(out, "{text}");
+            if !text.ends_with('\n') {
+                let _ = writeln!(out);
+            }
+        }
+        return;
+    }
+    if let Some(lines) = result.get("lines").and_then(Value::as_array) {
+        for line in lines {
+            if let Some(s) = line.as_str() {
+                let _ = writeln!(out, "{s}");
+            }
+        }
+        return;
+    }
+    write_pretty_fallback(result, out);
+}
+
+fn write_pretty_fallback<W: Write>(result: &Value, out: &mut W) {
+    if let Ok(text) = serde_json::to_string_pretty(result) {
+        let _ = writeln!(out, "{text}");
+    }
+}
+
+/// Returns usage text for the given [`HelpTopic`].
+pub fn help_text(topic: HelpTopic) -> &'static str {
+    match topic {
+        HelpTopic::Main => concat!(
+            "hangar — terminal for running many AI coding agents side by side\n\n",
+            "USAGE:\n",
+            "  hangar                          Launch the Hangar GUI\n",
+            "  hangar ws <subcommand>          Manage workspaces (alias: workspace)\n",
+            "  hangar tab <subcommand>         Manage terminal tabs\n",
+            "  hangar mcp                      Run MCP JSON-RPC 2.0 server over stdio\n",
+            "  hangar help [ws|tab|mcp]        Show help\n\n",
+            "WORKSPACE COMMANDS:\n",
+            "  hangar ws list [--json]\n",
+            "  hangar ws create <folder> [--name <name>] [--bg] [--json]\n",
+            "  hangar ws update [workspace] [--name <name>] [--folder <dir>] [--json]\n",
+            "  hangar ws select <workspace> [--json]\n",
+            "  hangar ws pin <workspace> [--unpin | --toggle] [--json]\n",
+            "  hangar ws unpin <workspace> [--json]\n",
+            "  hangar ws move <workspace> (--up | --down | --to <index>) [--json]\n",
+            "  hangar ws sort <manual|status|name|recent> [--json]\n",
+            "  hangar ws discover [workspace] [--json]\n\n",
+            "TAB COMMANDS:\n",
+            "  hangar tab list [--ws <ws>] [--json]\n",
+            "  hangar tab open [--ws <ws>] [--cwd <dir>] [--worktree <name>]\n",
+            "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
+            "                  [--reuse] [--bg] [--json]\n",
+            "  hangar tab focus <id> [--json]\n",
+            "  hangar tab pin <id> [--unpin | --toggle] [--json]\n",
+            "  hangar tab unpin <id> [--json]\n",
+            "  hangar tab move <id> (--left | --right | --to <index>) [--json]\n",
+            "  hangar tab sort [--ws <ws>] <manual|status|name|recent> [--json]\n",
+            "  hangar tab close <id> [--force] [--json]\n",
+            "  hangar tab reopen [--json]\n",
+            "  hangar tab closed [--json]\n",
+            "  hangar tab status <id> [--json]\n",
+            "  hangar tab read <id> [--lines <n>] [--json]\n",
+            "  hangar tab send <id> <text> [--no-enter] [--paste] [--json]\n\n",
+            "ENVIRONMENT:\n",
+            "  HANGAR_SOCKET     Control socket path (default: /tmp/hangar-ctl-<uid>.sock)\n",
+            "  HANGAR_WORKSPACE  Default workspace for 'ws update', 'ws discover', 'tab open', and 'tab sort'\n",
+        ),
+        HelpTopic::Workspace => concat!(
+            "USAGE:\n",
+            "  hangar ws list [--json]\n",
+            "  hangar ws create <folder> [--name <name>] [--bg] [--json]\n",
+            "  hangar ws update [workspace] [--name <name>] [--folder <dir>] [--json]\n",
+            "  hangar ws select <workspace> [--json]\n",
+            "  hangar ws pin <workspace> [--unpin | --toggle] [--json]\n",
+            "  hangar ws unpin <workspace> [--json]\n",
+            "  hangar ws move <workspace> (--up | --down | --to <index>) [--json]\n",
+            "  hangar ws sort <manual|status|name|recent> [--json]\n",
+            "  hangar ws discover [workspace] [--json]\n",
+        ),
+        HelpTopic::Tab => concat!(
+            "USAGE:\n",
+            "  hangar tab list [--ws <ws>] [--json]\n",
+            "  hangar tab open [--ws <ws>] [--cwd <dir>] [--worktree <name>]\n",
+            "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
+            "                  [--reuse] [--bg] [--json]\n",
+            "  hangar tab focus <id> [--json]\n",
+            "  hangar tab pin <id> [--unpin | --toggle] [--json]\n",
+            "  hangar tab unpin <id> [--json]\n",
+            "  hangar tab move <id> (--left | --right | --to <index>) [--json]\n",
+            "  hangar tab sort [--ws <ws>] <manual|status|name|recent> [--json]\n",
+            "  hangar tab close <id> [--force] [--json]\n",
+            "  hangar tab reopen [--json]\n",
+            "  hangar tab closed [--json]\n",
+            "  hangar tab status <id> [--json]\n",
+            "  hangar tab read <id> [--lines <n>] [--json]\n",
+            "  hangar tab send <id> <text> [--no-enter] [--paste] [--json]\n",
+        ),
+        HelpTopic::Mcp => concat!(
+            "USAGE:\n",
+            "  hangar mcp\n\n",
+            "Runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdin/stdout,\n",
+            "forwarding tool calls to the running Hangar instance via HANGAR_SOCKET\n",
+            "(default: /tmp/hangar-ctl-<uid>.sock).\n",
+        ),
     }
 }

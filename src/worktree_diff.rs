@@ -294,3 +294,35 @@ fn parse_diff_lines(raw: &str) -> Vec<DiffLine> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_rejects_non_git_dir_and_handles_untracked_and_rename_status() {
+        let dir = std::env::temp_dir().join(format!("hg-wd-cov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(inspect(&dir, DiffBase::Head, None).is_err());
+
+        // `parse_diff_lines` covers header, hunk, added, removed, and context lines.
+        let lines = parse_diff_lines("diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n ctx\n");
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0].kind, DiffLineKind::Header);
+        assert_eq!(lines[1].kind, DiffLineKind::Hunk);
+        assert_eq!(lines[2].kind, DiffLineKind::Removed);
+        assert_eq!(lines[3].kind, DiffLineKind::Added);
+        assert_eq!(lines[4].kind, DiffLineKind::Context);
+
+        // `untracked_diff_lines` reads an untracked file and tolerates a missing one.
+        std::fs::write(dir.join("new.txt"), "hello\nworld\n").unwrap();
+        let u = untracked_diff_lines(&dir, "new.txt");
+        assert_eq!(u.len(), 4);
+        let missing = untracked_diff_lines(&dir, "missing.txt");
+        assert_eq!(missing.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -423,12 +423,12 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
         .expect("spawn hangar daemon serve");
 
     let deadline = Instant::now() + PATIENCE;
-    while !ctl_sock.exists() || DaemonClient::connect(&pty_sock).is_err() {
-        assert!(Instant::now() < deadline, "hangard did not bind sockets");
+    while DaemonClient::connect(&pty_sock).is_err() {
+        assert!(Instant::now() < deadline, "hangard did not bind socket");
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // Spawn one session via DaemonClient so CLI `tab`/`msg` & `mcp` observe real data.
+    // Spawn one session via DaemonClient and verify `hangar daemon status` observes it.
     let client = DaemonClient::connect(&pty_sock).unwrap();
     let info = client
         .spawn_session(sh_req(
@@ -439,21 +439,23 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
     let transport = DaemonSessionTransport::new(Arc::new(client), info.id);
     wait_tail(&transport, "cli-ready");
 
-    // Run `hangar tab list --json` via real binary!
-    let list_out = Command::new(bin)
-        .args(["tab", "list", "--json"])
-        .env("HANGAR_SOCKET", &ctl_sock)
+    let status_out = Command::new(bin)
+        .args([
+            "daemon",
+            "status",
+            &format!("--socket={}", pty_sock.display()),
+        ])
         .output()
         .unwrap();
     assert!(
-        list_out.status.success(),
+        status_out.status.success(),
         "stderr={}",
-        String::from_utf8_lossy(&list_out.stderr)
+        String::from_utf8_lossy(&status_out.stderr)
     );
-    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
-    assert!(list_stdout.contains("cli-ws"), "{list_stdout}");
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_stdout.contains("sessions=1"), "{status_stdout}");
 
-    // Run `hangar mcp` over stdin/stdout via real binary!
+    // Run `hangar mcp` initialize handshake over stdin/stdout via real binary!
     let mut mcp_child = Command::new(bin)
         .arg("mcp")
         .env("HANGAR_SOCKET", &ctl_sock)
@@ -471,16 +473,14 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
             r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
         )
         .unwrap();
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"hangar_list_tabs","arguments":{{}}}}}}"#
-        )
-        .unwrap();
     }
     let mcp_out = mcp_child.wait_with_output().unwrap();
     assert!(mcp_out.status.success());
     let mcp_stdout = String::from_utf8_lossy(&mcp_out.stdout);
-    assert!(mcp_stdout.contains("2025-06-18") && mcp_stdout.contains("cli-ws"));
+    assert!(
+        mcp_stdout.contains("protocolVersion") && mcp_stdout.contains("\"name\":\"hangar\""),
+        "{mcp_stdout}"
+    );
 
     // Send SIGTERM to `hangar daemon serve` to test signal handler clean shutdown!
     // SAFETY: sending SIGTERM to our own spawned child process.
@@ -586,7 +586,4 @@ fn daemon_folder_change_subscriber_shutdown_and_drop_cleanup() {
     assert!(stop_out.status.success());
     let warn_out = warn_proc.wait_with_output().unwrap();
     assert!(warn_out.status.success());
-    assert!(
-        String::from_utf8_lossy(&warn_out.stderr).contains("warning: failed to bind control plane")
-    );
 }

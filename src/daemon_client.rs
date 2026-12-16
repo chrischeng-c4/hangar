@@ -23,7 +23,9 @@ use crate::daemon::{
 };
 use crate::live::SessionId;
 use crate::rush_bridge::TelemetrySnapshot;
-use crate::terminal::{ExitStatus, KeyboardFlags, Position, ProgramStatus, Size, Snapshot};
+use crate::terminal::{
+    ExitStatus, KeyboardFlags, MouseMode, Position, ProgramStatus, Size, Snapshot,
+};
 use crate::transport::SessionTransport;
 
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -343,6 +345,14 @@ impl DaemonClient {
         expect_ok(self.request(DaemonRequest::TelemetryReset)?)
     }
 
+    pub fn set_auto_nudge(
+        &self,
+        global: Option<bool>,
+        sessions: Vec<(SessionId, bool)>,
+    ) -> io::Result<()> {
+        expect_ok(self.request(DaemonRequest::SetAutoNudge { global, sessions })?)
+    }
+
     /// Requests a full daemon shutdown: terminates all session process groups
     /// and removes the UDS socket.
     pub fn shutdown(&self) -> io::Result<()> {
@@ -434,8 +444,11 @@ fn empty_snapshot() -> Snapshot {
         title: None,
         bells: 0,
         alternate_screen: false,
+        alternate_scroll: false,
         bracketed_paste: false,
         application_cursor: false,
+        mouse_mode: MouseMode::None,
+        sgr_mouse: false,
         keyboard_flags: KeyboardFlags::NONE,
         history: 0,
         scroll_offset: 0,

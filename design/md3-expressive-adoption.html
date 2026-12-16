@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Hangar — MD3 Expressive Compact (Density -2) Adoption via weave_surface::desktop</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            "primary": "#38BDF8",
+            "background-light": "#f5f7f8",
+            "background-dark": "#0f1d23",
+          },
+          fontFamily: {
+            "display": ["Public Sans"]
+          },
+          borderRadius: {"DEFAULT": "0.5rem", "lg": "1rem", "xl": "1.5rem", "full": "9999px"},
+        },
+      },
+    }
+  </script>
+<style>
+    :root {
+      --hangar-canvas: #111318;
+      --hangar-surface: #1D2024;
+      --hangar-surface-high: #282B30;
+      --hangar-surface-highest: #33373D;
+      --hangar-terminal: #0c0e11;
+      --hangar-accent: #A8C7FA;
+      --hangar-on-accent: #062E6F;
+      --hangar-secondary-container: #334966;
+      --hangar-on-secondary-container: #D3E3FD;
+      --hangar-on-surface: #E2E2E6;
+      --hangar-on-surface-variant: #C4C6D0;
+      --hangar-outline: #44474E;
+      --hangar-error: #ffb4ab;
+      --hangar-error-container: rgba(255, 180, 171, 0.12);
+      --hangar-green: #4EE6AA;
+      --hangar-amber: #FFB95F;
+      --hangar-diff-add: rgba(125, 219, 163, 0.12);
+      --hangar-diff-del: rgba(255, 180, 171, 0.12);
+    }
+
+    body {
+      background-color: var(--hangar-canvas);
+      color: var(--hangar-on-surface);
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .font-mono-code {
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+      user-select: none;
+    }
+
+    .surface-canvas { background-color: var(--hangar-canvas); }
+    .surface-elevated { background-color: var(--hangar-surface); }
+    .surface-high { background-color: var(--hangar-surface-high); }
+    .surface-terminal { background-color: var(--hangar-terminal); }
+    .text-accent { color: var(--hangar-accent); }
+    .bg-accent { background-color: var(--hangar-accent); color: var(--hangar-on-accent); }
+    .text-muted { color: var(--hangar-on-surface-variant); }
+    .text-error-coral { color: var(--hangar-error); }
+    .bg-error-tint { background-color: var(--hangar-error-container); }
+    .border-subtle { border-color: var(--hangar-outline); }
+
+    /* MD3 Compact Segmented Button (32px height, squarish pressed morph, 3px focus-visible ring) */
+    .md3-segmented-group {
+      display: inline-flex;
+      height: 32px;
+      border-radius: 9999px;
+      border: 1px solid var(--hangar-outline);
+      overflow: hidden;
+      background-color: transparent;
+    }
+
+    .md3-segment {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 100%;
+      padding: 0 12px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--hangar-on-surface-variant);
+      background-color: transparent;
+      border-right: 1px solid var(--hangar-outline);
+      cursor: pointer;
+      transition: background-color 140ms ease, border-radius 120ms cubic-bezier(0.2, 0, 0, 1), color 140ms ease;
+      white-space: nowrap;
+    }
+
+    .md3-segment:last-child {
+      border-right: none;
+    }
+
+    .md3-segment:hover:not(.is-selected) {
+      background-color: rgba(226, 226, 230, 0.08);
+      color: var(--hangar-on-surface);
+    }
+
+    .md3-segment.is-selected {
+      background-color: var(--hangar-secondary-container);
+      color: var(--hangar-on-secondary-container);
+    }
+
+    /* M3 Expressive squarish pressed corner morph */
+    .md3-segment:active {
+      border-radius: 6px;
+      transform: scale(0.98);
+    }
+
+    /* 3px :focus-visible keyboard ring with 2px offset */
+    .md3-segment:focus-visible,
+    .md3-focus-demo {
+      outline: 3px solid var(--hangar-accent);
+      outline-offset: 2px;
+      z-index: 10;
+      border-radius: 6px;
+    }
+
+    /* MD3 Density -2 Menu */
+    .md3-menu {
+      background-color: var(--hangar-surface);
+      border-radius: 12px;
+      padding: 4px;
+      border: 1px solid rgba(68, 71, 78, 0.55);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+
+    .md3-menu-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      color: var(--hangar-on-surface);
+      cursor: pointer;
+      transition: background-color 120ms ease;
+    }
+
+    .md3-menu-item:hover,
+    .md3-menu-item.is-roving {
+      background-color: var(--hangar-surface-high);
+    }
+
+    .md3-menu-divider {
+      height: 1px;
+      background-color: rgba(68, 71, 78, 0.5);
+      margin: 4px 6px;
+    }
+
+    /* Terminal block cursor */
+    @keyframes cursor-blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0.15; }
+    }
+    .terminal-cursor {
+      display: inline-block;
+      width: 7px;
+      height: 14px;
+      background-color: var(--hangar-accent);
+      vertical-align: middle;
+      animation: cursor-blink 1.1s infinite;
+    }
+  </style>
+</head>
+<body class="min-h-screen surface-canvas flex flex-col">
+<!-- Top Specification Header Bar -->
+<header class="w-full surface-elevated px-6 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+<div class="flex items-center gap-3">
+<div class="w-8 h-8 rounded-lg bg-accent flex items-center justify-center font-bold text-sm tracking-tight">
+        H
+      </div>
+<div>
+<h1 class="text-base sm:text-lg font-semibold tracking-tight text-white">
+          Hangar — MD3 Expressive Compact (Density -2) Adoption via weave_surface::desktop
+        </h1>
+<p class="text-xs text-muted">
+          Desktop UI specification board · Feature flags, anchored context menus, and terminal pane banners
+        </p>
+</div>
+</div>
+<div class="flex flex-wrap items-center gap-2">
+<span class="px-2.5 py-1 rounded-full text-xs font-medium surface-high text-accent border border-subtle">
+        MD3 Expressive
+      </span>
+<span class="px-2.5 py-1 rounded-full text-xs font-medium surface-high text-muted border border-subtle">
+        Density -2
+      </span>
+<span class="px-2.5 py-1 rounded-full text-xs font-medium surface-high text-muted border border-subtle font-mono-code">
+        weave_surface::desktop
+      </span>
+</div>
+</header>
+<!-- Main 3-Column Specification Grid -->
+<main class="flex-1 p-6 grid grid-cols-1 xl:grid-cols-3 gap-6 items-start">
+<!-- COLUMN 1: Settings Feature Flags Dialogs -->
+<section class="flex flex-col gap-4">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-xs font-semibold uppercase tracking-wider text-accent">01</span>
+<h2 class="text-sm font-semibold text-white">Settings Feature Flags Dialogs</h2>
+</div>
+<span class="text-xs text-muted">2 stacked modal cards</span>
+</div>
+<!-- Card 1: App Settings -->
+<div class="surface-elevated rounded-xl p-5 border border-subtle flex flex-col gap-4">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-accent">tune</span>
+<h3 class="text-sm font-semibold text-white">App Settings</h3>
+</div>
+<span class="text-xs text-muted px-2 py-0.5 rounded-full surface-high">Global</span>
+</div>
+<div class="flex flex-col gap-2">
+<span class="text-xs font-medium text-muted">Automation</span>
+<div class="surface-high rounded-lg p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+<div class="flex flex-col">
+<span class="text-xs font-medium text-white">Auto-Ask Nudge (AskUserQuestion)</span>
+<span class="text-xs text-muted">Automatically nudge idle agent prompts after 1.5s</span>
+</div>
+<!-- Genuine MD3 Compact SegmentedButton (2 segments) -->
+<div aria-label="App Auto-Ask Nudge" class="md3-segmented-group shrink-0" role="group">
+<button class="md3-segment is-selected" data-group="app-nudge" onclick="selectSegment(this)" type="button">
+<span class="material-symbols-outlined check-icon" style="font-size:15px;">check</span>
+<span>Off</span>
+</button>
+<button class="md3-segment md3-focus-demo" data-group="app-nudge" onclick="selectSegment(this)" type="button">
+<span>On</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<!-- Card 2: Tab Settings -->
+<div class="surface-elevated rounded-xl p-5 border border-subtle flex flex-col gap-4">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-accent">tab</span>
+<h3 class="text-sm font-semibold text-white">Tab Settings</h3>
+</div>
+<span class="px-2.5 py-1 rounded-full text-xs font-mono-code surface-high text-accent border border-subtle">
+            hangar · main · Claude
+          </span>
+</div>
+<div class="flex flex-col gap-2">
+<span class="text-xs font-semibold tracking-wider text-muted">FEATURE FLAGS</span>
+<div class="surface-high rounded-lg p-3.5 flex flex-col gap-3">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-white">Auto-Ask Nudge</span>
+<span class="text-xs text-muted">Overrides workspace default</span>
+</div>
+<!-- Genuine MD3 Compact SegmentedButton (3 segments) -->
+<div aria-label="Tab Auto-Ask Nudge" class="md3-segmented-group w-full" role="group">
+<button class="md3-segment is-selected flex-1" data-group="tab-nudge" onclick="selectSegment(this)" type="button">
+<span class="material-symbols-outlined check-icon" style="font-size:15px;">check</span>
+<span>Inherit (Workspace: Off)</span>
+</button>
+<button class="md3-segment flex-1" data-group="tab-nudge" onclick="selectSegment(this)" type="button">
+<span>On</span>
+</button>
+<button class="md3-segment flex-1" data-group="tab-nudge" onclick="selectSegment(this)" type="button">
+<span>Off</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<!-- Spec Callout Annotation -->
+<div class="rounded-lg px-3.5 py-2.5 surface-high border border-subtle flex items-start gap-2.5">
+<span class="material-symbols-outlined text-accent mt-0.5" style="font-size:16px;">info</span>
+<p class="text-xs text-muted leading-relaxed">
+<span class="text-white font-medium">Spec:</span> 32px height · active checkmark · 3px <code class="font-mono-code text-accent">:focus-visible</code> ring (2px offset) · squarish pressed morph on click.
+        </p>
+</div>
+</section>
+<!-- COLUMN 2: Four MD3 Anchored & Context Menus (Density -2) -->
+<section class="flex flex-col gap-4">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-xs font-semibold uppercase tracking-wider text-accent">02</span>
+<h2 class="text-sm font-semibold text-white">Four MD3 Anchored &amp; Context Menus (Density -2)</h2>
+</div>
+<span class="text-xs text-muted">32px row · 12px radius</span>
+</div>
+<!-- Realistic Hangar Window Corner / Viewport Frame -->
+<div class="surface-terminal rounded-xl border border-subtle p-4 flex flex-col gap-4 relative overflow-hidden">
+<div class="flex items-center justify-between text-xs text-muted pb-2 border-b border-subtle">
+<span class="font-mono-code">viewport_bounds: 1280×800</span>
+<span class="px-2 py-0.5 rounded-full bg-accent font-medium text-xs">
+            Typeahead: "we"
+          </span>
+</div>
+<!-- Top Row: Workspace Right-Click & Tab Right-Click -->
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+<!-- Menu 1: Workspace right-click menu -->
+<div class="flex flex-col gap-1.5">
+<span class="text-xs font-medium text-muted">Workspace right-click</span>
+<div class="md3-menu">
+<div class="md3-menu-item">
+<span>New Tab</span>
+<span class="text-xs text-muted font-mono-code">⌘T</span>
+</div>
+<div class="md3-menu-item">
+<span>Rename Workspace</span>
+</div>
+<div class="md3-menu-item is-roving">
+<span>Workspace Settings…</span>
+<span class="material-symbols-outlined text-accent" style="font-size:15px;">keyboard_return</span>
+</div>
+<div class="md3-menu-divider"></div>
+<div class="md3-menu-item">
+<span>Close All Tabs</span>
+</div>
+<div class="md3-menu-item text-error-coral">
+<span>Remove Workspace</span>
+</div>
+</div>
+</div>
+<!-- Menu 2: Tab right-click menu -->
+<div class="flex flex-col gap-1.5">
+<span class="text-xs font-medium text-muted">Tab right-click</span>
+<div class="md3-menu">
+<div class="md3-menu-item">
+<span>Duplicate Tab</span>
+</div>
+<div class="md3-menu-item">
+<span>Tab Settings…</span>
+</div>
+<div class="md3-menu-item">
+<span>Move to Workspace ▸</span>
+</div>
+<div class="md3-menu-divider"></div>
+<div class="md3-menu-item">
+<span>Close Tab</span>
+<span class="text-xs text-muted font-mono-code">⌘W</span>
+</div>
+<div class="md3-menu-item">
+<span>Close Other Tabs</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Bottom Row: Workspace Sort & Tab List (with Edge Flip & Typeahead) -->
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+<!-- Menu 3: Workspace Sort menu -->
+<div class="flex flex-col gap-1.5">
+<span class="text-xs font-medium text-muted">Workspace Sort</span>
+<div class="md3-menu">
+<div class="md3-menu-item">
+<span>Manual Order</span>
+</div>
+<div class="md3-menu-item is-roving">
+<span class="text-accent font-medium">Most Waiting First</span>
+<span class="material-symbols-outlined text-accent" style="font-size:16px;">check</span>
+</div>
+<div class="md3-menu-item">
+<span>Alphabetical (A–Z)</span>
+</div>
+<div class="md3-menu-item">
+<span>Recently Active</span>
+</div>
+</div>
+</div>
+<!-- Menu 4: Tab List menu (with Edge Flip indicator) -->
+<div class="flex flex-col gap-1.5 relative">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-muted">Tab List (Flipped ↑←)</span>
+<span class="text-xs text-accent font-mono-code">edge-flip</span>
+</div>
+<div class="md3-menu border-dashed" style="border-color: var(--hangar-accent);">
+<div class="md3-menu-item">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full" style="background-color: var(--hangar-green);"></span>
+<span class="font-mono-code text-xs">api-gateway</span>
+</div>
+</div>
+<div class="md3-menu-item is-roving">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full" style="background-color: var(--hangar-amber);"></span>
+<span class="font-mono-code text-xs"><mark class="bg-accent rounded px-0.5">we</mark>b-checkout</span>
+</div>
+<span class="text-xs text-muted">500ms</span>
+</div>
+<div class="md3-menu-item">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full" style="background-color: var(--hangar-accent);"></span>
+<span class="font-mono-code text-xs">payments-worker</span>
+</div>
+</div>
+<div class="md3-menu-item">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full" style="background-color: var(--hangar-error);"></span>
+<span class="font-mono-code text-xs">auth-service</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Spec Callout Annotation -->
+<div class="rounded-lg px-3.5 py-2.5 surface-high border border-subtle flex items-start gap-2.5">
+<span class="material-symbols-outlined text-accent mt-0.5" style="font-size:16px;">flip</span>
+<p class="text-xs text-muted leading-relaxed">
+<span class="text-white font-medium">Behavior:</span> Automatic upward/inward viewport edge flip · roving keyboard highlight (<code class="font-mono-code text-white">surface-container-high</code>) · 500ms typeahead buffer.
+        </p>
+</div>
+</section>
+<!-- COLUMN 3: Terminal Pane Header (MD3 Compact Banners) -->
+<section class="flex flex-col gap-4">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="text-xs font-semibold uppercase tracking-wider text-accent">03</span>
+<h2 class="text-sm font-semibold text-white">Terminal Pane Header (MD3 Compact Banners)</h2>
+</div>
+<button class="text-xs text-accent hover:underline" onclick="resetBanners()" type="button">
+          Reset Banners
+        </button>
+</div>
+<!-- Realistic Hangar Terminal Pane -->
+<div class="surface-terminal rounded-xl border border-subtle p-3 flex flex-col gap-2.5">
+<!-- Terminal Tab Header -->
+<div class="flex items-center justify-between px-2 py-1 text-xs text-muted">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-accent" style="font-size:15px;">terminal</span>
+<span class="font-mono-code text-white">hangar-core · zsh</span>
+</div>
+<span class="font-mono-code">80×24</span>
+</div>
+<!-- Stacked MD3 Compact Banners -->
+<div class="flex flex-col gap-2" id="banner-stack">
+<!-- Banner 1: Auto-Ask Nudge Fired -->
+<div class="surface-high rounded-xl h-10 px-3 flex items-center justify-between gap-2 transition-all duration-150">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-accent shrink-0">bolt</span>
+<span class="text-xs text-white truncate">
+                Auto-nudged → AskUserQuestion (1.5s) · anti-loop 1/1
+              </span>
+</div>
+<button class="px-2.5 py-1 rounded-full text-xs font-medium text-accent hover:bg-white/10 shrink-0 transition-colors" onclick="dismissBanner(this)" type="button">
+              Dismiss
+            </button>
+</div>
+<!-- Banner 2: Shell Error -->
+<div class="bg-error-tint rounded-xl h-10 px-3 flex items-center justify-between gap-2 border border-subtle transition-all duration-150">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-error-coral shrink-0">error</span>
+<span class="text-xs text-error-coral truncate">
+                Shell exited with status 1 (zsh) — /bin/zsh not found
+              </span>
+</div>
+<button class="px-2.5 py-1 rounded-full text-xs font-medium text-error-coral hover:bg-white/10 shrink-0 transition-colors" onclick="dismissBanner(this)" type="button">
+              Dismiss
+            </button>
+</div>
+</div>
+<!-- Monospace Terminal Output -->
+<div class="font-mono-code text-xs leading-relaxed p-2 flex flex-col gap-1 text-muted">
+<div>
+<span class="text-accent">❯</span> <span class="text-white">claude "Refactor feature flags"</span>
+</div>
+<div class="text-muted">
+            ⠋ Reading crates/weave_surface/src/desktop/segmented.rs...
+          </div>
+<div class="px-2 py-0.5 rounded" style="background-color: var(--hangar-diff-del); color: var(--hangar-error);">
+            - height: 40.0, // standard density
+          </div>
+<div class="px-2 py-0.5 rounded" style="background-color: var(--hangar-diff-add); color: var(--hangar-green);">
+            + height: 32.0, // MD3 Expressive Density -2
+          </div>
+<div class="mt-1">
+<span style="color: var(--hangar-green);">✓</span> <span class="text-white">14 tests passed</span> <span class="text-muted">(0.42s)</span>
+</div>
+<div class="mt-1 flex items-center gap-1.5">
+<span class="text-accent">❯</span>
+<span class="terminal-cursor"></span>
+</div>
+</div>
+</div>
+<!-- Spec Callout Annotation -->
+<div class="rounded-lg px-3.5 py-2.5 surface-high border border-subtle flex items-start gap-2.5">
+<span class="material-symbols-outlined text-accent mt-0.5" style="font-size:16px;">view_agenda</span>
+<p class="text-xs text-muted leading-relaxed">
+<span class="text-white font-medium">Banner Spec:</span> 40px full-width row · 12px radius · leading status icon · single-line message · tonal/text Dismiss action.
+        </p>
+</div>
+</section>
+</main>
+<script>
+    function selectSegment(btn) {
+      const group = btn.getAttribute('data-group');
+      const siblings = document.querySelectorAll(`.md3-segment[data-group="${group}"]`);
+      siblings.forEach(el => {
+        el.classList.remove('is-selected');
+        const icon = el.querySelector('.check-icon');
+        if (icon) icon.remove();
+      });
+
+      btn.classList.add('is-selected');
+      const check = document.createElement('span');
+      check.className = 'material-symbols-outlined check-icon';
+      check.style.fontSize = '15px';
+      check.textContent = 'check';
+      btn.insertBefore(check, btn.firstChild);
+    }
+
+    function dismissBanner(btn) {
+      const banner = btn.closest('div.h-10');
+      if (banner) {
+        banner.style.opacity = '0';
+        banner.style.transform = 'translateY(-4px)';
+        setTimeout(() => {
+          banner.style.display = 'none';
+        }, 150);
+      }
+    }
+
+    function resetBanners() {
+      const banners = document.querySelectorAll('#banner-stack > div');
+      banners.forEach(banner => {
+        banner.style.display = 'flex';
+        requestAnimationFrame(() => {
+          banner.style.opacity = '1';
+          banner.style.transform = 'translateY(0)';
+        });
+      });
+    }
+  </script>
+</body></html>

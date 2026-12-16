@@ -1,0 +1,93 @@
+# Hangar Terminal Input, Selection, and Font Rendering
+
+This document details the low-level terminal interaction semantics (`src/live.rs`, `src/input.rs`, `src/links.rs`) and macOS font/emoji rendering pipeline (`src/look.rs`, `src/terminal/screen.rs`, `src/cells.rs`).
+
+## 1. Mouse & Selection Semantics
+
+Hangar renders a transparent `terminal-screen` overlay (`Role::Group`, `tab_index(0)`) above the `CellGrid` and `terminal-input` nodes, handling raw pointer events directly via Surface's `View::on_pointer_input`.
+
+### Zero-Slop Raw Pointer Capture (`accepts_pointer_input` / `pointer_input`)
+
+- **Immediate `Down` capture (0px slop)**: primary button `Down` is captured immediately on `terminal-screen` rather than waiting for Surface's default drag threshold. Middle/secondary buttons are captured when TUI mouse reporting is active (`mouse_mode != MouseMode::None`) and not bypassed.
+- **`⌘+Click` link precedence**: holding `Command` (`Modifiers.meta`) on primary `Down` runs `links::detect_at` on the reconstructed logical line (joining `WRAPLINE`-wrapped rows) before TUI mouse reporting. Releasing within `6.0 px` of `origin` opens:
+  - `http://` / `https://` URLs (trimming trailing sentence punctuation while keeping balanced `()` / `[]`) via non-blocking `/usr/bin/open` (reaped on a background thread).
+  - Existing file paths (`path`, `path:line`, `path:line:col`, `file://`, or `KEY=path`, resolved relative to the live tab's `cwd`) via `/usr/bin/open`.
+  - Claude Code `! <cmd>` blocks (scanning up to 30 logical lines above/below for a `! <cmd>` header and shell continuation lines), unwrapping and pasting them directly into the active terminal.
+- **`ClickOrSelect` (Claude Code & `?1000h` Click Mode)**:
+  - When `OSC 7501` reports `app == "claude-code"` OR the terminal is in DEC `?1000h` (`MouseMode::Click`), single primary `Down` enters `PointerGesture::ClickOrSelect` instead of immediately sending a press to the PTY.
+  - **Drag**: moving to another cell or more than `3.0 px` promotes the gesture into a local `SelectionMode::Char` drag (`update_selection_move`) so users can drag-select text naturally inside Claude Code without fighting TUI mouse reporting.
+  - **Single click**: releasing without dragging emits SGR/X10 `Press` + `Release` at `(col, row)` so clicking buttons/links inside the TUI still works.
+  - **Double/triple click**: `click_count == 2` / `>= 3` falls straight through to local word / logical-line selection.
+- **`Option` (`Alt`) / `Shift` bypass for `?1002h` / `?1003h` TUIs**:
+  - In `MouseMode::Drag` (`?1002h`) or `MouseMode::Motion` (`?1003h`), pointer events are forwarded directly as SGR (`\x1b[<cb;cx;cyM/m`) or X10 (`\x1b[M...`) packets.
+  - Holding `Option` (`Alt`) or `Shift` bypasses TUI mouse reporting so primary clicks/drags perform local selection (and `Option` + wheel scrolls local scrollback).
+- **`?1003h` hover deduplication**:
+  - `shown.last_hover_cell` tracks the last `(col, row)` sent for no-button motion (`MouseMode::Motion`); `accepts_pointer_input` and `pointer_move` skip redundant hover events while the pointer stays within the same cell.
+- **Scrollback & `?1007h` alternate-screen scroll**:
+  - Trackpad/wheel pixels accumulate in `shown.wheel` and convert into whole-line steps (`cell.height`).
+  - Priority order (`scroll_input`):
+    1. If `mouse_mode != None` and `Alt` is not held: sends SGR/X10 `WheelUp` / `WheelDown` packets (capped at 32 per event).
+    2. Else if `alternate_screen && alternate_scroll` (`?1007h`) and `Alt` is not held: emits repeated `\x1bOA`/`\x1b[A` or `\x1bOB`/`\x1b[B` (`encode_alternate_scroll`, capped at 200).
+    3. Otherwise scrolls Hangar's local scrollback history.
+- **Edge auto-scroll**:
+  - Dragging local selection above `bounds.y` or below `bounds.y + bounds.height` scrolls proportionally to overshoot (`((overshoot / cell_height).ceil() as i32).clamp(1, 5)` lines per move event) and extends selection continuously into scrollback.
+
+## 2. Keyboard, IME & Claude Code `!` Smart Paste
+
+### Key Encoding (`src/input.rs`)
+
+- **`Shift+Enter`**: always emits Kitty CSI-u `\x1b[13;2u` so modern CLI agents (`claude`, `codex`) and `rush` insert a literal newline instead of submitting prematurely.
+- **Kitty keyboard protocol (`DISAMBIGUATE_ESC_CODES`)**: when `snapshot.kitty_keyboard` is active, encodes modified `Enter` (`\x1b[13;{p}u`), `Backspace` (`\x1b[127;{p}u`), `Tab` (`\x1b[9;{p}u`), `Escape` (`\x1b[27u` / `\x1b[27;{p}u`), `Ctrl+Space` (`\x1b[32;{p}u`), and `Ctrl+<key>` (`\x1b[{code};{p}u`).
+- **`Option` (`Alt`) keys**:
+  - Printable `Option+<key>` is left to the macOS keyboard layout (`encode_with_modes` returns `None` so `on_input` commits the layout character).
+  - `Option+Left` / `Option+Right` emit `\x1bb` / `\x1bf` (when not in `application_cursor` / `kitty_keyboard`); `Option+Backspace` emits `\x1b\x7f`; `Option+Enter` emits `\x1b\r` (or `\x1b[13;{p}u` in Kitty mode).
+- **`terminal-screen` focus recovery (`on_key` in `src/live.rs`)**:
+  - Clicking `terminal-screen` gives focus to the hidden `terminal-input` (`Role::TextInput`) positioned at the terminal cursor so macOS IME candidate windows appear at the exact cursor cell.
+  - If keyboard focus ever lands on `terminal-screen` itself (e.g. via Tab traversal or window restore), its `on_key` handler captures both control/special keys and plain `Space`/`Character` presses, forwards them to the PTY, and immediately calls `live.focus()` to restore focus to `terminal-input`.
+- **Non-Latin / Zhuyin IME `⌘C` / `⌘V` window shortcuts (`src/lib.rs`)**:
+  - Under Chinese / non-Latin macOS IMEs (e.g., Zhuyin / Bopomofo), `KeyPress` inside a focused `TextInput` can arrive with non-ASCII layout characters rather than `"c"`/`"v"`.
+  - When no modal dialog or search bar is open (`!has_modal_open() && !search_open`), `⌘C` and `⌘V` are registered as window-level `Shortcut`s in `shortcuts(...)`, leveraging Surface's macOS ASCII-layout shortcut translation so Copy and Paste always work regardless of the active IME input source.
+
+### Claude Code `! <long shell>` Smart Paste (`paste_for_app` / `unwrap_bang_command`)
+
+When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
+
+1. `unwrap_bang_command` checks if the text starts with optional horizontal whitespace + `"! "`.
+2. It unwraps TUI hard-wrapped continuation lines into a single clean command string:
+   - Handles explicit trailing `\` line continuations.
+   - Preserves deliberate token spaces when the previous line ended with horizontal whitespace.
+   - Joins split tokens directly when `should_join_directly` detects split identifiers/flags/paths/UUIDs/SGR continuations (e.g. `hitl_` prefixes, leading `;`, hyphenated tokens, paths), inserting a single space otherwise.
+3. Dispatch (`paste_for_app` / `encode_bang_command`):
+   - **Inside Claude Code (`app == "claude-code"`)**: writes a standalone `b"!"` first so Claude Code's Ink TUI enters native `!` Bash Mode, then pastes the unwrapped `<cmd>` (wrapped in `\x1b[200~...\x1b[201~` when bracketed paste is active).
+   - **Outside Claude Code (e.g., `rush` prompt)**: pastes `! <cmd>` as a single unwrapped line; `rush` strips the leading `! ` interactively and executes it with its real exit status.
+
+### Floating Run (`▷`) and Copy (`❐`) `! <cmd>` Overlay (`visible_bang_blocks` / `Live::bang_overlay_view`)
+
+- Every visible `! <shell command>` block on the viewport (single-line, PTY `WRAPLINE`-wrapped, or TUI hard-wrapped) is scanned once per snapshot update (`links::visible_bang_blocks`) and cached in `Shown::bang_blocks` with zero per-frame scanning when idle.
+- Blocks overlapping `snapshot.cursor_cell` or sitting inside Claude Code's interactive Bash Mode input box (`────` dividers) or footer hint (`! for bash mode`) are excluded so buttons never cover the user's live typing line.
+- `Live::view` renders a floating action pill above `terminal-screen` anchored to the right edge of each block's `start_row`:
+  - **Run (`▷`, `PlayArrow`)**: executes the unwrapped command via `Live::run_bang_command` (in Claude Code, sends `!`, waits 35 ms off the UI thread, pastes `<cmd>`, waits 20 ms, then sends `\r`; in normal shells, writes `paste(<cmd>) + \r` synchronously), scrolls to bottom, and restores focus to `terminal-input`.
+  - **Copy (`❐`, `ContentCopy`)**: copies the unwrapped command to the clipboard (`Live::copy_bang_command`) and keeps focus on `terminal-input`.
+
+## 3. Font Fallback & Color Emoji Rendering
+
+### Zero-Copy `mmap` System & User Fallback Fonts (`src/look.rs`)
+
+- Embedded bundled fonts (`assets/fonts/`):
+  - Terminal: `JetBrainsMono-Regular.ttf` & `JetBrainsMono-Bold.ttf` (at load time, `without_ligatures` rewrites `GSUB` `calt` -> `calu` in memory so `=>` renders as two cells without modifying font files on disk).
+  - UI: static `RobotoFlex-Regular.ttf` (400) & `RobotoFlex-Medium.ttf` (500).
+- `system_fallback_font_paths()` registers macOS fallback fonts via `HostConfig::with_font_file` (zero-copy `mmap`, never copying the ~183 MB `Apple Color Emoji.ttc` into heap memory; missing paths are skipped gracefully):
+  1. `/System/Library/Fonts/Menlo.ttc`
+  2. `/System/Library/Fonts/Apple Symbols.ttf` (covers TUI glyphs like `⏵`, `⏸`, `⏺`, `⎿`)
+  3. `/System/Library/Fonts/Supplemental/STIXTwoMath.otf`
+  4. `/System/Library/Fonts/ZapfDingbats.ttf`
+  5. `/System/Library/Fonts/Apple Braille.ttf` (Braille spinners)
+  6. `/System/Library/Fonts/Apple Color Emoji.ttc`
+- User symbol/Nerd/Powerline fonts in `~/Library/Fonts` and `/Library/Fonts`: `collect_user_symbol_fonts(..., 4)` selects up to 4 non-italic font files matching `nerd`, `powerline`, or `symbols` (prioritizing `Symbols`, `Regular`, and plain `Bold` faces so bold Nerd Font icons match weight 700 directly).
+
+### `zerowidth()` Grapheme Cluster Preservation (`src/terminal/screen.rs` -> `src/cells.rs`)
+
+- `alacritty_terminal` stores trailing zero-width codepoints (variation selector `VS16` `U+FE0F`, combining marks, ZWJ `U+200D`, Regional Indicator pairs) on `cell.zerowidth()` rather than in `cell.c`.
+- `screen::snapshot_cell` reads `cell.zerowidth()` and stores non-empty sequences in `Cell.extra: Option<Arc<str>>` (skipping `WIDE_CHAR_SPACER`, `HIDDEN`, and `\t`).
+- `line_span` also appends `cell.zerowidth()` codepoints with the owning cell's `(start, end)` span so logical line reconstruction, text copying, and link detection preserve emoji and combining marks accurately.
+- `cells::convert` forwards `cell.extra` via `surface::Cell::with_extra(Arc::clone(extra))` so `surface-wgpu` shapes the full `VS16`/ZWJ/flag emoji cluster (e.g. `⚠️`, `⏸️`, `👨‍💻`, `🇹🇼`) as a single color emoji run.

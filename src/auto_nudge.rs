@@ -44,7 +44,7 @@ pub struct AutoNudgeConfig {
 impl Default for AutoNudgeConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             debounce: DEFAULT_DEBOUNCE,
             prompt: DEFAULT_NUDGE_PROMPT.to_owned(),
             projects_dir: None,
@@ -207,26 +207,48 @@ fn has_explicit_choice_prompt(text: &str, lower: &str) -> bool {
     ];
     let has_option_pair = (lower.contains("option a") && lower.contains("option b"))
         || (lower.contains("option 1") && lower.contains("option 2"));
-    if has_option_pair {
+    if has_option_pair && (text.contains('?') || text.contains('？')) {
         return true;
     }
     en_markers.iter().take(6).any(|m| lower.contains(m))
 }
 
 fn has_option_list_with_question(text: &str) -> bool {
-    let mut option_lines = 0usize;
-    let mut ends_with_question = false;
-    for line in text.lines() {
-        let l = line.trim();
-        if l.is_empty() {
-            continue;
-        }
-        ends_with_question = l.ends_with('?') || l.ends_with('？');
-        if is_option_bullet(l) {
-            option_lines += 1;
-        }
+    let non_empty: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let Some(&last_line) = non_empty.last() else {
+        return false;
+    };
+    if !(last_line.ends_with('?') || last_line.ends_with('？')) {
+        return false;
     }
-    option_lines >= 2 && ends_with_question
+    // Exclude generic summary + soft check-in sign-offs ("這樣可以嗎？", "looks good?").
+    let last_lower = last_line.to_lowercase();
+    let soft_checkins = [
+        "這樣可以嗎",
+        "這樣行嗎",
+        "這樣ok嗎",
+        "這樣 ok 嗎",
+        "看起來可以嗎",
+        "看起來 ok 嗎",
+        "looks good?",
+        "sound good?",
+        "does that look good?",
+        "does this look good?",
+    ];
+    if soft_checkins.iter().any(|p| last_lower.contains(p)) {
+        return false;
+    }
+    // Count option bullets within the trailing 12 non-empty lines adjacent to the question.
+    let window_start = non_empty.len().saturating_sub(13);
+    let option_lines = non_empty[window_start..non_empty.len().saturating_sub(1)]
+        .iter()
+        .filter(|l| is_option_bullet(l))
+        .count();
+    option_lines >= 2
 }
 
 fn is_option_bullet(line: &str) -> bool {
@@ -292,6 +314,7 @@ struct SessionNudgeState {
 /// Per-session debounce and anti-loop state machine for auto-nudge.
 pub struct AutoNudgeEngine {
     enabled: bool,
+    session_enabled: HashMap<u64, bool>,
     debounce: Duration,
     prompt: String,
     classifier: Box<dyn QuestionClassifier>,
@@ -308,6 +331,7 @@ impl AutoNudgeEngine {
     pub fn new(classifier: Box<dyn QuestionClassifier>) -> Self {
         Self {
             enabled: true,
+            session_enabled: HashMap::new(),
             debounce: DEFAULT_DEBOUNCE,
             prompt: DEFAULT_NUDGE_PROMPT.to_owned(),
             classifier,
@@ -315,10 +339,42 @@ impl AutoNudgeEngine {
         }
     }
 
+    pub fn effective_enabled(&self, session_id: u64) -> bool {
+        self.session_enabled
+            .get(&session_id)
+            .copied()
+            .unwrap_or(self.enabled)
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        if !enabled {
-            for state in self.sessions.values_mut() {
+        for (&id, state) in &mut self.sessions {
+            let eff = self.session_enabled.get(&id).copied().unwrap_or(enabled);
+            if !eff {
+                state.pending = None;
+            }
+        }
+    }
+
+    /// Updates global default (if `Some`) and per-session effective enabled
+    /// flags, immediately cancelling any in-flight debounce for sessions that
+    /// become disabled.
+    pub fn sync_enabled(&mut self, global: Option<bool>, sessions: &[(u64, bool)]) {
+        if let Some(g) = global {
+            self.enabled = g;
+        }
+        for &(id, eff) in sessions {
+            self.session_enabled.insert(id, eff);
+            if !eff {
+                if let Some(state) = self.sessions.get_mut(&id) {
+                    state.pending = None;
+                }
+            }
+        }
+        let global_now = self.enabled;
+        for (&id, state) in &mut self.sessions {
+            let eff = self.session_enabled.get(&id).copied().unwrap_or(global_now);
+            if !eff {
                 state.pending = None;
             }
         }
@@ -358,6 +414,7 @@ impl AutoNudgeEngine {
         user_input_seq: u64,
         now: Instant,
     ) {
+        let effective = self.effective_enabled(session_id);
         let entry = self.sessions.entry(session_id).or_default();
 
         if user_input_seq > entry.last_user_input_seq {
@@ -378,7 +435,7 @@ impl AutoNudgeEngine {
             return;
         }
 
-        if self.enabled
+        if effective
             && program == Program::Claude
             && prev == Some(State::Working)
             && block_kind.is_none()
@@ -394,6 +451,7 @@ impl AutoNudgeEngine {
     /// Cancels and forgets all state for a closed tab.
     pub fn on_tab_closed(&mut self, session_id: u64) {
         self.sessions.remove(&session_id);
+        self.session_enabled.remove(&session_id);
     }
 
     /// Evaluates a due pending nudge for `session_id`.
@@ -407,7 +465,10 @@ impl AutoNudgeEngine {
         current_user_input_seq: u64,
         turn: Option<&AssistantTurn>,
     ) -> Option<(String, &'static str)> {
-        if !self.enabled {
+        if !self.effective_enabled(session_id) {
+            if let Some(entry) = self.sessions.get_mut(&session_id) {
+                entry.pending = None;
+            }
             return None;
         }
         let entry = self.sessions.get_mut(&session_id)?;
@@ -535,6 +596,13 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
             listener_engine.lock().unwrap().on_tab_closed(id);
             listener_wake.notify_all();
         }
+        DaemonEvent::AutoNudgeConfigChanged { global, sessions } => {
+            listener_engine
+                .lock()
+                .unwrap()
+                .sync_enabled(global, &sessions);
+            listener_wake.notify_all();
+        }
         DaemonEvent::ShuttingDown => {
             listener_stop.store(true, Ordering::Relaxed);
             listener_wake.notify_all();
@@ -588,12 +656,27 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
             let current_block_kind = current_report.as_ref().and_then(|r| r.kind);
             let current_input_seq = transport.user_input_seq();
 
+            let claude_sid = info
+                .pid
+                .and_then(claude_session::for_process_tree)
+                .map(|s| s.id);
             let turn = match &projects_dir {
-                Some(base) => claude_session::find_latest_assistant_turn_in(base, &info.folder),
-                None => claude_session::find_latest_assistant_turn(&info.folder),
+                Some(base) => claude_session::find_latest_assistant_turn_for_session(
+                    base,
+                    &info.folder,
+                    claude_sid.as_deref(),
+                ),
+                None => claude_session::default_projects_dir().and_then(|base| {
+                    claude_session::find_latest_assistant_turn_for_session(
+                        &base,
+                        &info.folder,
+                        claude_sid.as_deref(),
+                    )
+                }),
             }
             .or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
 
+            let debounce_ms = config.debounce.as_millis() as u64;
             let decision = worker_engine.lock().unwrap().evaluate_due(
                 due_id,
                 Instant::now(),
@@ -602,8 +685,10 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
                 current_input_seq,
                 turn.as_ref(),
             );
-            if let Some((prompt, _reason)) = decision {
-                let _ = transport.send_control_input(&prompt, true);
+            if let Some((prompt, reason)) = decision {
+                if transport.send_control_input(&prompt, true).is_ok() {
+                    state.notify_auto_nudge_fired(due_id, reason.to_owned(), debounce_ms);
+                }
             }
         })
         .expect("spawn hangar-auto-nudge thread");
@@ -627,7 +712,7 @@ mod tests {
             "請回「A」、「B」或「C」讓我知道要走哪個方案。",
             "請選擇你要哪一種實作方式？",
             "We can do this two ways:\n1. Fast path\n2. Full rewrite\nWhich option do you prefer?",
-            "Option A: keep SQLite\nOption B: migrate to Postgres",
+            "Option A: keep SQLite\nOption B: migrate to Postgres\nWhich one?",
             "已完成分析，要我直接修改這三個檔案嗎？",
             "Everything is staged. Should I proceed with the deploy?",
         ] {
@@ -643,6 +728,8 @@ mod tests {
             "Done! All 42 tests pass.",
             "修改完成了，還有什麼需要幫忙的嗎？",
             "All checks are green. Let me know if you need anything else!",
+            "Option A uses SQLite and Option B uses Postgres in the architecture doc.",
+            "我修了三件事：\n- 修了 A\n- 修了 B\n- 修了 C\n這樣可以嗎？",
             "請先手動執行以下指令：\n`! idp login`\n然後再告訴我結果。",
             "! git push origin main\nRun manually in your shell.",
             "I intentionally fell back to plain text instead of AskUserQuestion due to permission rules.",
@@ -726,5 +813,131 @@ mod tests {
             )
             .is_none());
         assert_eq!(engine.nudge_count(1), 1);
+    }
+
+    #[test]
+    fn sync_enabled_on_tab_closed_handle_and_daemon_events() {
+        let mut engine = AutoNudgeEngine::default();
+        let t0 = Instant::now();
+        engine.set_debounce(Duration::from_millis(20));
+        engine.set_enabled(true);
+        assert!(engine.is_enabled());
+
+        // Schedule a pending nudge for session 10 and 11.
+        engine.observe(10, Program::Claude, State::Working, None, 0, t0);
+        engine.observe(10, Program::Claude, State::Done, None, 0, t0);
+        engine.observe(11, Program::Claude, State::Working, None, 0, t0);
+        engine.observe(11, Program::Claude, State::Done, None, 0, t0);
+        assert!(engine.has_pending(10));
+        assert!(engine.has_pending(11));
+
+        // sync_enabled disables session 10 explicitly and keeps 11 enabled, then disables global.
+        engine.sync_enabled(Some(true), &[(10, false), (11, true)]);
+        assert!(!engine.has_pending(10));
+        assert!(engine.has_pending(11));
+        assert!(engine
+            .evaluate_due(
+                10,
+                t0 + Duration::from_millis(50),
+                State::Done,
+                None,
+                0,
+                None
+            )
+            .is_none());
+
+        // Disabling global cancels any non-overridden session's pending nudge.
+        engine.observe(12, Program::Claude, State::Working, None, 0, t0);
+        engine.observe(12, Program::Claude, State::Done, None, 0, t0);
+        assert!(engine.has_pending(12));
+        engine.sync_enabled(Some(false), &[]);
+        assert!(!engine.has_pending(12));
+
+        // on_tab_closed cleans up session state and override.
+        engine.on_tab_closed(11);
+        assert!(!engine.has_pending(11));
+        assert_eq!(engine.nudge_count(11), 0);
+
+        // `evaluate_due` edge branches: BlockKind::Question resets anti-loop,
+        // non-Done state skips, and `turn == None` fails closed.
+        engine.sync_enabled(Some(true), &[]);
+        engine.observe(20, Program::Claude, State::Working, None, 0, t0);
+        engine.observe(20, Program::Claude, State::Done, None, 0, t0);
+        assert!(engine
+            .evaluate_due(
+                20,
+                t0 + Duration::from_millis(50),
+                State::Done,
+                Some(BlockKind::Question),
+                0,
+                None
+            )
+            .is_none());
+        engine.observe(21, Program::Claude, State::Working, None, 0, t0);
+        engine.observe(21, Program::Claude, State::Done, None, 0, t0);
+        assert!(engine
+            .evaluate_due(
+                21,
+                t0 + Duration::from_millis(50),
+                State::Working,
+                None,
+                0,
+                None
+            )
+            .is_none());
+        engine.observe(22, Program::Claude, State::Working, None, 0, t0);
+        engine.observe(22, Program::Claude, State::Done, None, 0, t0);
+        assert!(engine
+            .evaluate_due(
+                22,
+                t0 + Duration::from_millis(50),
+                State::Done,
+                None,
+                0,
+                None
+            )
+            .is_none());
+
+        // Heuristic fallback explanation exclusions (`askuserquestion` + permission/instead/zh).
+        for sample in [
+            "AskUserQuestion permission denied, asking here?",
+            "AskUserQuestion is unavailable, asking instead?",
+            "AskUserQuestion 無法使用，請問選哪一個？",
+            "AskUserQuestion 改用純文字詢問？",
+        ] {
+            let d = HeuristicQuestionClassifier.classify(sample);
+            assert!(!d.should_nudge);
+            assert_eq!(d.reason, "explicit_plain_text_fallback");
+        }
+
+        // Live AutoNudgeHandle attached to a DaemonState handles set_enabled,
+        // AutoNudgeConfigChanged, real SessionClosed, and clean Shutdown.
+        let daemon = Arc::new(DaemonState::new());
+        let handle = attach_auto_nudge(
+            Arc::clone(&daemon),
+            AutoNudgeConfig {
+                enabled: false,
+                debounce: Duration::from_millis(10),
+                prompt: "go".into(),
+                projects_dir: None,
+            },
+        );
+        assert!(!handle.is_enabled());
+        handle.set_enabled(true);
+        assert!(handle.is_enabled());
+        assert_eq!(handle.nudge_count(999), 0);
+        daemon.set_auto_nudge(Some(false), vec![(1, true)]);
+        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp").args(["-c", "read x"]);
+        opts.inherit_env = false;
+        let spawned = daemon
+            .spawn_session(crate::daemon::SpawnSessionRequest::from_options(
+                "ws".into(),
+                opts,
+                true,
+            ))
+            .unwrap();
+        daemon.close_session(spawned.id);
+        daemon.shutdown();
+        drop(handle);
     }
 }

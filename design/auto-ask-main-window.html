@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Hangar — Terminal Workspace</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            "primary": "#38BDF8",
+            "background-light": "#f5f7f8",
+            "background-dark": "#0f1d23",
+          },
+          fontFamily: {
+            "display": ["Public Sans"]
+          },
+          borderRadius: {"DEFAULT": "0.5rem", "lg": "1rem", "xl": "1.5rem", "full": "9999px"},
+        },
+      },
+    }
+  </script>
+<style>
+    :root {
+      --surface-lowest: #090d0f;
+      --surface-low: #0e1417;
+      --surface-base: #131a1e;
+      --surface-high: #242a2e;
+      --surface-highest: #2e353a;
+      --on-surface: #e1e6ea;
+      --on-surface-variant: #9aa5ad;
+      --outline: #58636b;
+      --secondary-container: #233b4d;
+      --on-secondary-container: #d3e5f5;
+      --accent-blue: #8ed0ff;
+      --status-waiting: #FFB95F;
+      --status-running: #38BDF8;
+      --status-done: #4EE6AA;
+      --status-error: #FFB4AB;
+      --term-green: #7DDBA3;
+      --term-yellow: #F2C36B;
+      --term-magenta: #DDB8FF;
+      --term-cyan: #7FD8DC;
+    }
+
+    body {
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--surface-low);
+      color: var(--on-surface);
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .font-mono-term {
+      font-family: 'JetBrains Mono', monospace;
+      font-variant-ligatures: none;
+      font-feature-settings: "liga" 0, "calt" 0;
+    }
+
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 20px;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .material-symbols-outlined.icon-sm {
+      font-size: 16px;
+    }
+
+    .material-symbols-outlined.icon-xs {
+      font-size: 14px;
+    }
+
+    /* Custom subtle scrollbar for terminal */
+    .term-scroll::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .term-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .term-scroll::-webkit-scrollbar-thumb {
+      background: rgba(154, 165, 173, 0.18);
+      border-radius: 9999px;
+    }
+    .term-scroll::-webkit-scrollbar-thumb:hover {
+      background: rgba(154, 165, 173, 0.32);
+    }
+
+    /* Terminal cursor blink */
+    @keyframes cursor-blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0.15; }
+    }
+    .term-cursor {
+      animation: cursor-blink 1.1s infinite;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen flex flex-col bg-[#0e1417] text-[#e1e6ea] antialiased">
+<!-- 1. Top Application Bar (48px) -->
+<header class="h-12 w-full flex items-center justify-between px-4 bg-[#0e1417] shrink-0">
+<!-- Left: macOS Traffic Lights + Brand/Workspace Title -->
+<div class="flex items-center gap-4">
+<div aria-label="Window controls" class="flex items-center gap-2">
+<span class="w-3 h-3 rounded-full bg-[#ff5f57] inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-[#febc2e] inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-[#28c840] inline-block"></span>
+</div>
+<div class="flex items-center gap-2">
+<span class="text-sm font-bold tracking-tight text-[#e1e6ea]">Hangar</span>
+<span class="text-xs text-[#58636b]">/</span>
+<span class="text-sm font-medium text-[#9aa5ad]" id="top-workspace-label">hangar</span>
+</div>
+</div>
+<!-- Right: Status Summary Pills + New Button -->
+<div class="flex items-center gap-2">
+<!-- Waiting pill -->
+<button class="h-7 px-2.5 rounded-full bg-[#192024] hover:bg-[#242a2e] transition-colors flex items-center gap-1.5 text-xs font-medium text-[#FFB95F] focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" type="button">
+<span class="material-symbols-outlined icon-xs" data-icon="hourglass_empty">hourglass_empty</span>
+<span>2 waiting</span>
+</button>
+<!-- Running pill -->
+<button class="h-7 px-2.5 rounded-full bg-[#192024] hover:bg-[#242a2e] transition-colors flex items-center gap-1.5 text-xs font-medium text-primary focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" type="button">
+<span class="material-symbols-outlined icon-xs" data-icon="play_arrow" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>3 running</span>
+</button>
+<!-- Done pill -->
+<button class="h-7 px-2.5 rounded-full bg-[#192024] hover:bg-[#242a2e] transition-colors flex items-center gap-1.5 text-xs font-medium text-[#4EE6AA] focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" type="button">
+<span class="material-symbols-outlined icon-xs" data-icon="check_circle" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+<span>4 done</span>
+</button>
+<!-- Add (+) button -->
+<button class="w-8 h-8 rounded-full bg-[#192024] hover:bg-[#242a2e] text-[#e1e6ea] flex items-center justify-center transition-colors ml-1 focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" title="New session" type="button">
+<span class="material-symbols-outlined icon-sm" data-icon="add">add</span>
+</button>
+</div>
+</header>
+<!-- Main Workspace Shell -->
+<div class="flex-1 flex min-h-0 w-full">
+<!-- 2. Left Workspace Sidebar (264px) -->
+<aside class="w-[264px] shrink-0 h-full bg-[#0e1417] flex flex-col justify-between px-3 py-2">
+<div class="flex flex-col gap-3 min-h-0">
+<!-- Search Input -->
+<div class="relative">
+<span class="material-symbols-outlined icon-sm text-[#9aa5ad] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" data-icon="search">search</span>
+<input class="w-full h-9 pl-9 pr-3 rounded-full bg-[#192024] text-[13px] text-[#e1e6ea] placeholder-[#9aa5ad] border-0 focus:ring-2 focus:ring-[#38BDF8] focus:outline-none transition-colors" id="workspace-filter" placeholder="Filter workspaces" type="text"/>
+</div>
+<!-- Section Header -->
+<div class="flex items-center justify-between px-2 pt-1">
+<span class="text-[11px] font-medium uppercase tracking-wider text-[#9aa5ad]">Workspaces</span>
+<span class="text-[11px] text-[#58636b]">5 active</span>
+</div>
+<!-- Workspace List -->
+<nav class="flex flex-col gap-1 overflow-y-auto" id="workspace-list">
+<!-- Active: hangar -->
+<button class="workspace-item w-full h-10 flex items-center justify-between px-4 rounded-full bg-[#233b4d] text-[#d3e5f5] text-[13px] font-medium transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" data-workspace="hangar" type="button">
+<div class="flex items-center gap-3 min-w-0">
+<span class="material-symbols-outlined icon-sm text-[#8ed0ff]" data-icon="terminal">terminal</span>
+<span class="truncate">hangar</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4EE6AA]"></span>
+<span class="text-[11px] text-[#d3e5f5]/80 font-mono-term">3</span>
+</div>
+</button>
+<!-- checkout-platform -->
+<button class="workspace-item w-full h-10 flex items-center justify-between px-4 rounded-full text-[#9aa5ad] hover:bg-[#192024] hover:text-[#e1e6ea] text-[13px] font-normal transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" data-workspace="checkout-platform" type="button">
+<div class="flex items-center gap-3 min-w-0">
+<span class="material-symbols-outlined icon-sm" data-icon="dns">dns</span>
+<span class="truncate">checkout-platform</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#FFB95F]"></span>
+<span class="text-[11px] text-[#9aa5ad] font-mono-term">2</span>
+</div>
+</button>
+<!-- data-pipeline -->
+<button class="workspace-item w-full h-10 flex items-center justify-between px-4 rounded-full text-[#9aa5ad] hover:bg-[#192024] hover:text-[#e1e6ea] text-[13px] font-normal transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" data-workspace="data-pipeline" type="button">
+<div class="flex items-center gap-3 min-w-0">
+<span class="material-symbols-outlined icon-sm" data-icon="hub">hub</span>
+<span class="truncate">data-pipeline</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+<span class="text-[11px] text-[#9aa5ad] font-mono-term">2</span>
+</div>
+</button>
+<!-- rush -->
+<button class="workspace-item w-full h-10 flex items-center justify-between px-4 rounded-full text-[#9aa5ad] hover:bg-[#192024] hover:text-[#e1e6ea] text-[13px] font-normal transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" data-workspace="rush" type="button">
+<div class="flex items-center gap-3 min-w-0">
+<span class="material-symbols-outlined icon-sm" data-icon="bolt">bolt</span>
+<span class="truncate">rush</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+<span class="text-[11px] text-[#9aa5ad] font-mono-term">1</span>
+</div>
+</button>
+<!-- weave -->
+<button class="workspace-item w-full h-10 flex items-center justify-between px-4 rounded-full text-[#9aa5ad] hover:bg-[#192024] hover:text-[#e1e6ea] text-[13px] font-normal transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" data-workspace="weave" type="button">
+<div class="flex items-center gap-3 min-w-0">
+<span class="material-symbols-outlined icon-sm" data-icon="description">description</span>
+<span class="truncate">weave</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4EE6AA]"></span>
+<span class="text-[11px] text-[#9aa5ad] font-mono-term">1</span>
+</div>
+</button>
+</nav>
+</div>
+<!-- Footer: Settings -->
+<div class="pt-2">
+<button class="w-full h-10 flex items-center gap-3 px-4 rounded-full text-[#9aa5ad] hover:bg-[#192024] hover:text-[#e1e6ea] text-[13px] font-normal transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" type="button">
+<span class="material-symbols-outlined icon-sm" data-icon="settings">settings</span>
+<span>Settings</span>
+</button>
+</div>
+</aside>
+<!-- Right Main Content Area -->
+<main class="flex-1 flex flex-col min-w-0 min-h-0 pr-2 pb-2">
+<!-- 3. Top Compact Tab Strip (40px) -->
+<div class="h-10 flex items-center gap-1.5 px-1 shrink-0">
+<!-- Active Tab: hangar (main · Claude) -->
+<button class="relative h-9 px-3.5 rounded-t-xl bg-[#131a1e] text-[#e1e6ea] flex items-center gap-2 text-[13px] font-medium transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" type="button">
+<span class="material-symbols-outlined icon-xs text-[#4EE6AA]" data-icon="check_circle" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+<span>hangar</span>
+<span class="text-[11px] text-[#9aa5ad] font-normal">main · Claude</span>
+<!-- 3px rounded indicator -->
+<span class="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-primary"></span>
+</button>
+<!-- Inactive Tab 2 -->
+<button class="h-9 px-3.5 rounded-xl text-[#9aa5ad] hover:bg-[#192024] hover:text-[#e1e6ea] flex items-center gap-2 text-[13px] font-normal transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" type="button">
+<span class="material-symbols-outlined icon-xs text-primary" data-icon="play_arrow" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>refactor-pty</span>
+<span class="text-[11px] text-[#58636b]">feat/pty · Codex</span>
+</button>
+<!-- Inactive Tab 3 -->
+<button class="h-9 px-3.5 rounded-xl text-[#9aa5ad] hover:bg-[#192024] hover:text-[#e1e6ea] flex items-center gap-2 text-[13px] font-normal transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" type="button">
+<span class="material-symbols-outlined icon-xs text-[#FFB95F]" data-icon="hourglass_empty">hourglass_empty</span>
+<span>ui-tokens</span>
+<span class="text-[11px] text-[#58636b]">fix/theme · Claude</span>
+</button>
+<!-- Add Tab (+) -->
+<button class="w-8 h-8 rounded-full text-[#9aa5ad] hover:bg-[#192024] hover:text-[#e1e6ea] flex items-center justify-center transition-colors ml-0.5 focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" title="New tab (⌘T)" type="button">
+<span class="material-symbols-outlined icon-sm" data-icon="add">add</span>
+</button>
+</div>
+<!-- 4. Context Row (36px) -->
+<div class="h-9 flex items-center justify-between px-3 bg-[#131a1e] rounded-t-2xl shrink-0">
+<!-- Left: Monospace folder path, branch pill, agent pill -->
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-mono-term text-[12px] text-[#9aa5ad] truncate">~/faberline/hangar</span>
+<span class="h-5 px-2 rounded-full bg-[#1d262b] text-[#e1e6ea] text-[11px] font-medium inline-flex items-center gap-1">
+<span class="material-symbols-outlined icon-xs text-[#9aa5ad]" data-icon="fork_right">fork_right</span>
+<span>main</span>
+</span>
+<span class="h-5 px-2 rounded-full bg-[#1d262b] text-[#8ed0ff] text-[11px] font-medium inline-flex items-center gap-1">
+<span class="material-symbols-outlined icon-xs" data-icon="smart_toy">smart_toy</span>
+<span>Claude</span>
+</span>
+</div>
+<!-- Right: Auto-Ask · ON pill, Status Done, Search, Telemetry, More -->
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-6 px-2.5 rounded-full bg-[#233b4d] hover:bg-[#2b475d] text-[#8ed0ff] text-[11px] font-medium inline-flex items-center gap-1 transition-colors focus-visible:outline focus-visible:outline-[3px] focus-visible:outline-[#38BDF8]" id="auto-ask-btn" title="Click to cycle Auto-Ask mode (Inherit → On → Off)" type="button">
+<span class="material-symbols-outlined icon-xs text-[#8ed0ff]" data-icon="bolt" style="font-variation-settings: 'FILL' 1;">bolt</span>
+<span id="auto-ask-label">Auto-Ask · ON</span>
+</button>
+<div class="h-6 px-2 rounded-full bg-[#192024] text-[#4EE6AA] text-[11px] font-medium inline-flex items-center gap-1">
+<span class="material-symbols-outlined icon-xs" data-icon="check_circle" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+<span>Done</span>
+</div>
+<div class="flex items-center gap-0.5 ml-1">
+<button class="w-7 h-7 rounded-full text-[#9aa5ad] hover:bg-[#242a2e] hover:text-[#e1e6ea] flex items-center justify-center transition-colors" title="Search in terminal (⌘F)" type="button">
+<span class="material-symbols-outlined icon-sm" data-icon="search">search</span>
+</button>
+<button class="w-7 h-7 rounded-full text-[#9aa5ad] hover:bg-[#242a2e] hover:text-[#e1e6ea] flex items-center justify-center transition-colors" title="Session telemetry" type="button">
+<span class="material-symbols-outlined icon-sm" data-icon="monitoring">monitoring</span>
+</button>
+<button class="w-7 h-7 rounded-full text-[#9aa5ad] hover:bg-[#242a2e] hover:text-[#e1e6ea] flex items-center justify-center transition-colors" title="More actions" type="button">
+<span class="material-symbols-outlined icon-sm" data-icon="more_vert">more_vert</span>
+</button>
+</div>
+</div>
+</div>
+<!-- 5. Inline Notice Strip (40px height, rounded-xl, #242a2e) -->
+<div class="px-2 pt-1.5 pb-1.5 bg-[#131a1e] shrink-0" id="inline-notice">
+<div class="h-10 w-full rounded-xl bg-[#242a2e] px-3 flex items-center justify-between">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined icon-sm text-[#8ed0ff] shrink-0" data-icon="bolt" style="font-variation-settings: 'FILL' 1;">bolt</span>
+<span class="text-[13px] text-[#e1e6ea] truncate">Auto-nudged → AskUserQuestion (1.5s)</span>
+<span class="h-[22px] px-2 rounded-full bg-[#233b4d] text-[#d3e5f5] font-mono-term text-[11px] inline-flex items-center shrink-0">anti-loop 1/1</span>
+</div>
+<button class="w-6 h-6 rounded-full text-[#9aa5ad] hover:bg-[#2e353a] hover:text-[#e1e6ea] flex items-center justify-center transition-colors shrink-0" id="dismiss-notice-btn" title="Dismiss notice" type="button">
+<span class="material-symbols-outlined icon-sm" data-icon="close">close</span>
+</button>
+</div>
+</div>
+<!-- 6. Terminal Pane (surface-container-lowest, 16px corner radius, inset 8px) -->
+<div class="flex-1 min-h-0 px-2 pb-2 bg-[#131a1e] rounded-b-2xl flex flex-col">
+<div class="flex-1 min-h-0 w-full rounded-2xl bg-[#090d0f] p-4 overflow-y-auto term-scroll font-mono-term text-[13px] leading-[20px] text-[#e1e6ea]">
+<div class="flex flex-col">
+<!-- Claude Code Header -->
+<div class="text-[#9aa5ad]">╭─ <span class="text-[#8ed0ff] font-medium">Claude Code</span> <span class="text-[#58636b]">v1.0.24</span> · <span class="text-[#e1e6ea]">~/faberline/hangar</span></div>
+<div class="text-[#9aa5ad]">╰─ <span class="text-[#7DDBA3]">Ready</span> in 0.4s · Auto-Ask <span class="text-[#8ed0ff]">ON</span></div>
+<div class="h-3"></div>
+<!-- User Prompt -->
+<div><span class="text-[#8ed0ff] font-medium">❯</span> <span class="text-[#e1e6ea]">Push the verified release branch to origin and confirm status.</span></div>
+<div class="h-3"></div>
+<!-- Agent Output -->
+<div class="text-[#9aa5ad]">● <span class="text-[#e1e6ea]">Checking git status and remote tracking branch...</span></div>
+<div class="text-[#9aa5ad] pl-4">On branch <span class="text-[#7DDBA3]">main</span></div>
+<div class="text-[#9aa5ad] pl-4">Your branch is ahead of <span class="text-[#8ed0ff]">'origin/main'</span> by 2 commits.</div>
+<div class="h-3"></div>
+<!-- Highlighted Command Row with Vertically-Aligned Action Pill -->
+<div class="relative flex items-center justify-between -mx-2 px-2 rounded-lg bg-[#8ed0ff]/[0.14] h-[24px]">
+<div class="truncate pr-20">
+<span class="text-[#F2C36B] font-medium">!</span>
+<span class="text-[#e1e6ea] font-medium"> gl -C /repo push --force</span>
+</div>
+<!-- Slim 22px-tall rounded-lg floating action pill, vertically centered on exact midline -->
+<div class="h-[22px] px-1.5 rounded-lg bg-[#242a2e] flex items-center gap-1.5 shrink-0">
+<button class="w-4 h-4 rounded flex items-center justify-center text-[#8ed0ff] hover:bg-[#2e353a] transition-colors" title="Run command" type="button">
+<span class="material-symbols-outlined icon-xs" data-icon="play_arrow" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+</button>
+<button class="w-4 h-4 rounded flex items-center justify-center text-[#9aa5ad] hover:text-[#e1e6ea] hover:bg-[#2e353a] transition-colors" id="copy-cmd-btn" title="Copy command" type="button">
+<span class="material-symbols-outlined icon-xs" data-icon="content_copy" id="copy-cmd-icon">content_copy</span>
+</button>
+</div>
+</div>
+<div class="h-3"></div>
+<!-- Diff / Output -->
+<div class="text-[#9aa5ad]">● <span class="text-[#e1e6ea]">Reviewing staged diff before force push:</span></div>
+<div class="-mx-2 px-2 bg-[#7DDBA3]/[0.12] text-[#7DDBA3]">+   auto_ask_mode: AutoAskMode::On,</div>
+<div class="-mx-2 px-2 bg-[#7DDBA3]/[0.12] text-[#7DDBA3]">+   anti_loop_budget: 1,</div>
+<div class="-mx-2 px-2 bg-[#FFB4AB]/[0.12] text-[#FFB4AB]">-   auto_ask_mode: AutoAskMode::Inherit,</div>
+<div class="h-3"></div>
+<!-- Completion -->
+<div class="text-[#7DDBA3]">✓ <span class="text-[#e1e6ea]">AskUserQuestion resolved via Auto-Ask (1.5s)</span></div>
+<div class="text-[#9aa5ad] pl-4">Waiting for your next instruction.</div>
+<div class="h-3"></div>
+<!-- Active Prompt with Block Cursor -->
+<div class="flex items-center">
+<span class="text-[#8ed0ff] font-medium mr-2">❯</span>
+<span class="inline-block w-2 h-4 bg-primary term-cursor"></span>
+</div>
+</div>
+</div>
+</div>
+<!-- 7. Bottom Shortcut Bar (32px) -->
+<footer class="h-8 w-full flex items-center justify-between px-3 text-[11px] text-[#9aa5ad] shrink-0">
+<div class="flex items-center gap-4 overflow-x-auto">
+<div class="flex items-center gap-1.5 shrink-0">
+<kbd class="px-1.5 py-0.5 rounded bg-[#192024] text-[#e1e6ea] font-mono-term text-[10px]">⌘J</kbd>
+<span>Next waiting</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<kbd class="px-1.5 py-0.5 rounded bg-[#192024] text-[#e1e6ea] font-mono-term text-[10px]">⌘T</kbd>
+<span>New tab</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<kbd class="px-1.5 py-0.5 rounded bg-[#192024] text-[#e1e6ea] font-mono-term text-[10px]">⌘P</kbd>
+<span>Go to tab</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<kbd class="px-1.5 py-0.5 rounded bg-[#192024] text-[#e1e6ea] font-mono-term text-[10px]">⌘1-9</kbd>
+<span>Workspace</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<kbd class="px-1.5 py-0.5 rounded bg-[#192024] text-[#e1e6ea] font-mono-term text-[10px]">⌘← →</kbd>
+<span>Switch tab</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<kbd class="px-1.5 py-0.5 rounded bg-[#192024] text-[#e1e6ea] font-mono-term text-[10px]">⌘F</kbd>
+<span>Find</span>
+</div>
+</div>
+<!-- Terminal Grid Dimensions -->
+<div class="font-mono-term text-[11px] text-[#58636b] shrink-0 pl-4">
+          142×38
+        </div>
+</footer>
+</main>
+</div>
+<script>
+    // Cycle Auto-Ask 3-state flag: ON -> OFF -> INHERIT
+    const autoAskBtn = document.getElementById('auto-ask-btn');
+    const autoAskLabel = document.getElementById('auto-ask-label');
+    const autoAskStates = [
+      { label: 'Auto-Ask · ON', bg: '#233b4d', text: '#8ed0ff' },
+      { label: 'Auto-Ask · OFF', bg: '#192024', text: '#9aa5ad' },
+      { label: 'Auto-Ask · INHERIT', bg: '#192024', text: '#d3e5f5' }
+    ];
+    let currentStateIdx = 0;
+
+    autoAskBtn?.addEventListener('click', () => {
+      currentStateIdx = (currentStateIdx + 1) % autoAskStates.length;
+      const state = autoAskStates[currentStateIdx];
+      autoAskLabel.textContent = state.label;
+      autoAskBtn.style.backgroundColor = state.bg;
+      autoAskBtn.style.color = state.text;
+    });
+
+    // Dismiss Inline Notice Strip
+    const dismissNoticeBtn = document.getElementById('dismiss-notice-btn');
+    const inlineNotice = document.getElementById('inline-notice');
+    dismissNoticeBtn?.addEventListener('click', () => {
+      inlineNotice.style.display = 'none';
+    });
+
+    // Copy Command micro-interaction
+    const copyCmdBtn = document.getElementById('copy-cmd-btn');
+    const copyCmdIcon = document.getElementById('copy-cmd-icon');
+    copyCmdBtn?.addEventListener('click', () => {
+      navigator.clipboard?.writeText('gl -C /repo push --force').catch(() => {});
+      copyCmdIcon.textContent = 'check';
+      copyCmdIcon.classList.add('text-[#4EE6AA]');
+      setTimeout(() => {
+        copyCmdIcon.textContent = 'content_copy';
+        copyCmdIcon.classList.remove('text-[#4EE6AA]');
+      }, 1200);
+    });
+
+    // Workspace filter
+    const filterInput = document.getElementById('workspace-filter');
+    const workspaceItems = document.querySelectorAll('.workspace-item');
+    filterInput?.addEventListener('input', (e) => {
+      const q = e.target.value.toLowerCase().trim();
+      workspaceItems.forEach((item) => {
+        const name = item.dataset.workspace.toLowerCase();
+        item.style.display = name.includes(q) ? 'flex' : 'none';
+      });
+    });
+  </script>
+</body></html>

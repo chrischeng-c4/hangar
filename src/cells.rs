@@ -1,10 +1,37 @@
 //! From a terminal snapshot to the character grid that Surface draws, and
 //! the selection on it.
 
+use std::sync::Arc;
+
 use surface::{CellCursor, CellCursorShape, CellFlags, CellGrid, CellMetrics, Color, FontFamily};
 
 use crate::look;
-use crate::terminal::{self, CursorShape, Position, Snapshot};
+use crate::terminal::{self, CursorShape, Position, SearchMatch, Snapshot};
+
+/// Subtle warm amber tint for non-current search matches.
+pub(crate) const SEARCH_MATCH: Color = Color::rgb(0x4a, 0x3b, 0x18);
+/// Bright gold highlight for the active search match.
+pub(crate) const SEARCH_CURRENT: Color = Color::rgb(0xe8, 0xa8, 0x28);
+
+/// Search match highlights to overlay on the cell grid.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SearchHighlight<'a> {
+    pub matches: &'a [SearchMatch],
+    pub current: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchKind {
+    Other,
+    Current,
+}
+
+/// Proportional integer line height for `font_size` (17px at default 13px).
+pub(crate) fn line_height(font_size: f32) -> f32 {
+    (font_size * look::LINE_HEIGHT / look::FONT_SIZE)
+        .round()
+        .max(11.0)
+}
 
 /// The cells from `anchor`, where the drag started, to `head`, both
 /// included.
@@ -81,16 +108,16 @@ fn dim(color: Color, toward: Color) -> Color {
     )
 }
 
-fn convert(cell: &terminal::Cell, selected: bool) -> surface::Cell {
+fn convert(cell: &terminal::Cell, selected: bool, search: Option<MatchKind>) -> surface::Cell {
     let mut foreground = resolve(cell.foreground, look::TERMINAL_FOREGROUND);
     let mut background = resolve(cell.background, look::TERMINAL_BACKGROUND);
     if cell.flags.contains(terminal::CellFlags::DIM) {
         foreground = dim(foreground, background);
     }
-    // Surface has no italic.
     let mut flags = CellFlags::NONE;
     for (from, to) in [
         (terminal::CellFlags::BOLD, CellFlags::BOLD),
+        (terminal::CellFlags::ITALIC, CellFlags::ITALIC),
         (terminal::CellFlags::UNDERLINE, CellFlags::UNDERLINE),
         (terminal::CellFlags::INVERSE, CellFlags::INVERSE),
         (terminal::CellFlags::WIDE, CellFlags::WIDE),
@@ -102,21 +129,91 @@ fn convert(cell: &terminal::Cell, selected: bool) -> surface::Cell {
     }
     if selected {
         // Surface swaps the two colors of an inverse cell, so the selection
-        // goes on the side that is drawn behind the text.
+        // goes on the side that is drawn behind the text. Selection always wins
+        // over search highlights on overlap.
         if flags.contains(CellFlags::INVERSE) {
             foreground = look::SELECTION;
         } else {
             background = look::SELECTION;
         }
+    } else if let Some(kind) = search {
+        match kind {
+            MatchKind::Current => {
+                if flags.contains(CellFlags::INVERSE) {
+                    foreground = SEARCH_CURRENT;
+                    background = look::TERMINAL_BACKGROUND;
+                } else {
+                    background = SEARCH_CURRENT;
+                    foreground = look::TERMINAL_BACKGROUND;
+                }
+            }
+            MatchKind::Other => {
+                if flags.contains(CellFlags::INVERSE) {
+                    foreground = SEARCH_MATCH;
+                } else {
+                    background = SEARCH_MATCH;
+                }
+            }
+        }
     }
-    surface::Cell::new(cell.character, foreground, background).flags(flags)
+    let mut out = surface::Cell::new(cell.character, foreground, background).flags(flags);
+    if let Some(extra) = &cell.extra {
+        out = out.with_extra(Arc::clone(extra));
+    }
+    out
 }
 
-/// The grid for one screen. `None` for a screen without cells.
+/// The grid for one screen using default font size and no search highlight.
+/// `None` for a screen without cells.
+#[allow(dead_code)]
 pub(crate) fn grid(snapshot: &Snapshot, selection: Option<Selection>) -> Option<CellGrid> {
+    grid_with_options(
+        snapshot,
+        selection,
+        SearchHighlight::default(),
+        look::FONT_SIZE,
+    )
+}
+
+/// The grid for one screen with dynamic font size and optional search match
+/// highlights. `None` for a screen without cells.
+pub(crate) fn grid_with_options(
+    snapshot: &Snapshot,
+    selection: Option<Selection>,
+    search: SearchHighlight<'_>,
+    font_size: f32,
+) -> Option<CellGrid> {
     let columns = snapshot.size.columns;
+    let rows = snapshot.size.rows;
+    let visible_matches: Vec<(usize, SearchMatch)> =
+        if rows > 0 && columns > 0 && !search.matches.is_empty() {
+            let first = position(snapshot, 0, 0);
+            let last = position(snapshot, rows - 1, columns - 1);
+            let start_idx = search.matches.partition_point(|m| m.end < first);
+            search.matches[start_idx..]
+                .iter()
+                .enumerate()
+                .take_while(|(_, m)| m.start <= last)
+                .map(|(offset, &m)| (start_idx + offset, m))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let match_at = |at: Position| -> Option<MatchKind> {
+        let mut found = None;
+        for &(idx, m) in &visible_matches {
+            if m.start <= at && at <= m.end {
+                if search.current == Some(idx) {
+                    return Some(MatchKind::Current);
+                }
+                found = Some(MatchKind::Other);
+            }
+        }
+        found
+    };
+
     let mut cells = Vec::with_capacity(snapshot.cells.len());
-    for row in 0..snapshot.size.rows {
+    for row in 0..rows {
         let line = snapshot.row(row);
         for (column, cell) in line.iter().enumerate() {
             let column = column as u16;
@@ -127,7 +224,28 @@ pub(crate) fn grid(snapshot: &Snapshot, selection: Option<Selection>) -> Option<
                     || (cell.flags.contains(terminal::CellFlags::WIDE) && at(column + 1))
                     || (cell.character == '\0' && column > 0 && at(column - 1))
             });
-            cells.push(convert(cell, selected));
+            let search_hit = if selected || visible_matches.is_empty() {
+                None
+            } else {
+                let mut hit = match_at(position(snapshot, row, column));
+                if hit != Some(MatchKind::Current) && cell.flags.contains(terminal::CellFlags::WIDE)
+                {
+                    if let Some(next) = match_at(position(snapshot, row, column + 1)) {
+                        if hit.is_none() || next == MatchKind::Current {
+                            hit = Some(next);
+                        }
+                    }
+                }
+                if hit != Some(MatchKind::Current) && cell.character == '\0' && column > 0 {
+                    if let Some(prev) = match_at(position(snapshot, row, column - 1)) {
+                        if hit.is_none() || prev == MatchKind::Current {
+                            hit = Some(prev);
+                        }
+                    }
+                }
+                hit
+            };
+            cells.push(convert(cell, selected, search_hit));
         }
     }
     // A program that ended takes no keys, so there is no cursor to show.
@@ -144,11 +262,12 @@ pub(crate) fn grid(snapshot: &Snapshot, selection: Option<Selection>) -> Option<
         color: look::CURSOR,
         text_color: look::TERMINAL_BACKGROUND,
     });
-    let grid = CellGrid::new(u32::from(columns), u32::from(snapshot.size.rows), cells)?;
+    let grid = CellGrid::new(u32::from(columns), u32::from(rows), cells)?;
     Some(
         grid.font_family(FontFamily::Named(look::FONT_FAMILY.to_owned()))
-            .font_size(look::FONT_SIZE)
-            .line_height(look::LINE_HEIGHT)
+            .font_size(font_size)
+            .line_height(line_height(font_size))
+            .ligatures(false)
             .cursor(cursor),
     )
 }
@@ -161,6 +280,7 @@ mod tests {
     fn cell(character: char) -> terminal::Cell {
         terminal::Cell {
             character,
+            extra: None,
             foreground: terminal::Color::Default,
             background: terminal::Color::Default,
             flags: terminal::CellFlags::NONE,
@@ -189,6 +309,9 @@ mod tests {
             alternate_screen: false,
             bracketed_paste: false,
             application_cursor: false,
+            mouse_mode: terminal::MouseMode::None,
+            sgr_mouse: false,
+            alternate_scroll: true,
             keyboard_flags: terminal::KeyboardFlags::NONE,
             history: 10,
             scroll_offset: 3,
@@ -236,13 +359,16 @@ mod tests {
     fn every_background_is_opaque_and_inverse_is_left_to_surface() {
         let mut inverse = cell('x');
         inverse.flags = terminal::CellFlags::INVERSE;
-        let drawn = convert(&inverse, false).drawn_colors();
+        let drawn = convert(&inverse, false, None).drawn_colors();
         assert_eq!(
             drawn,
             (look::TERMINAL_BACKGROUND, look::TERMINAL_FOREGROUND)
         );
-        assert_eq!(convert(&cell(' '), false).background.3, 255);
-        assert_eq!(convert(&inverse, true).drawn_colors().1, look::SELECTION);
+        assert_eq!(convert(&cell(' '), false, None).background.3, 255);
+        assert_eq!(
+            convert(&inverse, true, None).drawn_colors().1,
+            look::SELECTION
+        );
     }
 
     #[test]
@@ -257,7 +383,10 @@ mod tests {
         faint.flags = terminal::CellFlags::DIM;
         faint.foreground = terminal::Color::Rgb(90, 90, 90);
         faint.background = terminal::Color::Rgb(0, 0, 0);
-        assert_eq!(convert(&faint, false).foreground, Color::rgb(60, 60, 60));
+        assert_eq!(
+            convert(&faint, false, None).foreground,
+            Color::rgb(60, 60, 60)
+        );
     }
 
     #[test]
@@ -290,5 +419,72 @@ mod tests {
         assert_eq!(cell_at(&screen, size, 17., 20.), (1, 2));
         assert_eq!(cell_at(&screen, size, -5., -5.), (0, 0));
         assert_eq!(cell_at(&screen, size, 900., 900.), (1, 3));
+    }
+
+    #[test]
+    fn search_highlights_distinguish_current_and_let_selection_win() {
+        let screen = snapshot();
+        // Top row is line 7: `a中\0b`, second row is line 8: `cd  `.
+        let matches = [
+            SearchMatch {
+                start: Position { line: 7, column: 0 },
+                end: Position { line: 7, column: 0 },
+            },
+            SearchMatch {
+                start: Position { line: 7, column: 1 },
+                end: Position { line: 7, column: 2 },
+            },
+            SearchMatch {
+                start: Position { line: 8, column: 0 },
+                end: Position { line: 8, column: 1 },
+            },
+        ];
+        let search = SearchHighlight {
+            matches: &matches,
+            current: Some(1),
+        };
+        // Overlap selection on line 7 col 1..=2 (`中`) and line 8 col 0 (`c`).
+        let sel = Some(selection((7, 1), (7, 1)));
+        let grid = grid_with_options(&screen, sel, search, 16.0).unwrap();
+        // Line 7 col 0: non-current search match -> subtle amber tint.
+        assert_eq!(grid.row(0)[0].background, SEARCH_MATCH);
+        // Line 7 col 1..=2: selection overlaps active match -> selection wins!
+        assert_eq!(grid.row(0)[1].background, look::SELECTION);
+        assert_eq!(grid.row(0)[2].background, look::SELECTION);
+        // Line 8 col 0..=1: non-current search match.
+        assert_eq!(grid.row(1)[0].background, SEARCH_MATCH);
+        assert_eq!(grid.row(1)[1].background, SEARCH_MATCH);
+
+        // Without selection, current match (wide char `中`) gets bright gold on both halves.
+        let grid_no_sel = grid_with_options(&screen, None, search, 16.0).unwrap();
+        assert_eq!(grid_no_sel.row(0)[1].background, SEARCH_CURRENT);
+        assert_eq!(grid_no_sel.row(0)[1].foreground, look::TERMINAL_BACKGROUND);
+        assert_eq!(grid_no_sel.row(0)[2].background, SEARCH_CURRENT);
+        assert_eq!(grid_no_sel.row(0)[2].foreground, look::TERMINAL_BACKGROUND);
+    }
+
+    #[test]
+    fn line_height_scales_proportionally_with_font_size() {
+        assert_eq!(line_height(13.0), 17.0);
+        assert_eq!(line_height(9.0), 12.0);
+        assert_eq!(line_height(26.0), 34.0);
+        assert_eq!(line_height(4.0), 11.0);
+        let grid = grid_with_options(&snapshot(), None, SearchHighlight::default(), 20.0).unwrap();
+        assert_eq!(grid.size(), 20.0);
+        assert_eq!(grid.row_height(), 26.0);
+    }
+
+    #[test]
+    fn italic_flag_maps_and_ligatures_are_disabled() {
+        let mut screen = snapshot();
+        let mut cells = screen.cells.to_vec();
+        cells[0].flags = terminal::CellFlags::ITALIC | terminal::CellFlags::BOLD;
+        screen.cells = cells.into();
+
+        let grid = grid(&screen, None).unwrap();
+        assert!(grid.row(0)[0].flags.contains(CellFlags::ITALIC));
+        assert!(grid.row(0)[0].flags.contains(CellFlags::BOLD));
+        assert!(!grid.row(0)[1].flags.contains(CellFlags::ITALIC));
+        assert!(!grid.ligatures_enabled());
     }
 }

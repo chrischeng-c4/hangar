@@ -21,47 +21,63 @@ const GUARDED: [&str; 7] = [
     "pictures",
 ];
 
-/// Reads on a thread of its own, one text at a time. While a read goes on,
-/// only the newest of the texts that came after waits, so a disk that does
-/// not answer holds one thread and no more.
-pub(crate) struct Newest {
-    waiting: Arc<Mutex<Waiting>>,
-    read: Arc<dyn Fn(String) + Send + Sync>,
+/// A folder listing request for the dialog.
+pub(crate) struct ListQuery {
+    /// The text currently in the Folder field (or `""` when opened empty).
+    pub text: String,
+    /// When true, list child folders inside `text` rather than siblings matching it.
+    pub inside: bool,
 }
 
-#[derive(Default)]
-struct Waiting {
-    next: Option<String>,
+/// Reads on a thread of its own, one request at a time. While a read goes on,
+/// only the newest of the requests that came after waits, so a disk that does
+/// not answer holds one thread and no more.
+pub(crate) struct Newest<T = String> {
+    waiting: Arc<Mutex<Waiting<T>>>,
+    read: Arc<dyn Fn(T) + Send + Sync>,
+}
+
+struct Waiting<T> {
+    next: Option<T>,
     /// A thread is there to take `next`.
     busy: bool,
 }
 
-impl Newest {
-    pub fn new(read: impl Fn(String) + Send + Sync + 'static) -> Self {
+impl<T> Default for Waiting<T> {
+    fn default() -> Self {
+        Self {
+            next: None,
+            busy: false,
+        }
+    }
+}
+
+impl<T: Send + 'static> Newest<T> {
+    pub fn new(read: impl Fn(T) + Send + Sync + 'static) -> Self {
         Self {
             waiting: Arc::default(),
             read: Arc::new(read),
         }
     }
 
-    pub fn ask(&self, text: String) {
+    pub fn ask(&self, item: T) {
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        waiting.next = Some(text);
+        waiting.next = Some(item);
         if std::mem::replace(&mut waiting.busy, true) {
             return;
         }
         let (waiting, read) = (Arc::clone(&self.waiting), Arc::clone(&self.read));
         std::thread::spawn(move || loop {
-            let text = {
+            let item = {
                 let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
                 let next = waiting.next.take();
                 waiting.busy = next.is_some();
                 match next {
-                    Some(text) => text,
+                    Some(item) => item,
                     None => return,
                 }
             };
-            read(text);
+            read(item);
         });
     }
 }
@@ -85,13 +101,20 @@ pub(crate) enum Answer {
         text: String,
         folder: Result<PathBuf, &'static str>,
     },
+    Picked(PathBuf),
 }
 
-/// The open dialog.
+/// The stable DOM ID of the Folder text field in the "New workspace" dialog.
+pub(crate) const FOLDER_FIELD: &str = "workspace-folder";
+
+/// The open "New workspace" or "Workspace settings" dialog.
 #[derive(Default)]
 pub(crate) struct Form {
+    /// `None` when creating a new workspace, `Some(index)` when editing an
+    /// existing workspace's settings.
+    pub editing: Option<usize>,
     pub folder: String,
-    /// The name, once the user has edited it.
+    /// The name, once the user has edited it (or pre-filled in Edit mode).
     pub name: Option<String>,
     /// The last list that fit what was typed.
     pub rows: Vec<Row>,
@@ -101,7 +124,7 @@ pub(crate) struct Form {
     chosen: Option<usize>,
     /// Why the folder cannot be used.
     pub error: Option<&'static str>,
-    /// Create was asked for and the folder is being looked at.
+    /// Create/Save was asked for and the folder is being looked at.
     pub checking: bool,
     /// Where keyboard focus was before opening the dialog (e.g. `workspace-filter`).
     pub return_focus_to: Option<String>,
@@ -115,12 +138,27 @@ impl Form {
         }
     }
 
+    /// Opens the dialog pre-filled for editing an existing workspace.
+    pub fn for_edit(
+        index: usize,
+        folder: String,
+        name: String,
+        return_focus_to: Option<String>,
+    ) -> Self {
+        Self {
+            editing: Some(index),
+            folder,
+            name: Some(name),
+            return_focus_to,
+            ..Self::default()
+        }
+    }
+
     /// The stable ID of the Folder field (`caret_at_end_on_value_change` keeps
     /// the caret at the end after completion without swapping IDs).
     pub fn folder_field(&self) -> &'static str {
-        "workspace-folder"
+        FOLDER_FIELD
     }
-
     /// A folder of the list was taken.
     pub fn take_folder(&mut self, path: String) {
         self.type_folder(path);
@@ -128,9 +166,6 @@ impl Form {
 
     /// The Folder field has another text.
     pub fn type_folder(&mut self, text: String) {
-        if text.is_empty() {
-            self.rows.clear();
-        }
         self.folder = text;
         self.error = None;
         self.checking = false;
@@ -187,7 +222,7 @@ impl Form {
     /// The name of the workspace for `folder`.
     pub fn name_for(&self, folder: &Path) -> String {
         match self.name.as_deref().map(str::trim) {
-            Some(name) if !name.is_empty() => name.to_owned(),
+            Some(name) if !name.is_empty() => name.replace(char::is_control, "?"),
             _ => last_part(folder),
         }
     }
@@ -229,11 +264,37 @@ fn expanded(text: &str, home: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// The starting folder for the native Finder chooser, resolved from the
+/// current `Folder` field text (`~` expanded), falling back to `$HOME/repos`
+/// when it exists or `$HOME`.
+pub(crate) fn initial_pick_dir(text: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = expanded(text, home) {
+        if path.is_dir() {
+            return Some(path);
+        }
+        if let Some(parent) = path.parent().filter(|parent| parent.is_dir()) {
+            return Some(parent.to_path_buf());
+        }
+    }
+    let home = home?;
+    let repos = home.join("repos");
+    if repos.is_dir() {
+        Some(repos)
+    } else {
+        Some(home.to_path_buf())
+    }
+}
+
 /// The folders that match `text`: those in the folder before its last `/`
-/// whose names start with what follows it. Capitals do not matter.
+/// whose names start with what follows it. Capitals do not matter. When
+/// `text` is empty, lists the subfolders of `home`.
 pub(crate) fn matching(text: &str, home: Option<&Path>) -> Vec<Row> {
     let text = text.trim();
-    let text = if text == "~" { "~/" } else { text };
+    let text = if text.is_empty() || text == "~" {
+        "~/"
+    } else {
+        text
+    };
     let Some(cut) = text.rfind('/') else {
         return Vec::new();
     };
@@ -507,5 +568,37 @@ mod tests {
         assert!(guarded_depth(Path::new("/Volumes/disk"), home).is_some());
         assert!(guarded_depth(Path::new("/Volumes/disk/folder"), home).is_none());
         assert!(guarded_depth(Path::new("/usr/share"), home).is_none());
+    }
+
+    #[test]
+    fn empty_text_lists_home_subfolders_without_probing_guarded_ones() {
+        let home = home(
+            "empty-home",
+            &["Desktop/.git", "repos/.git", ".hidden/.git"],
+        );
+        let listed = marks("", &home);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(listed, [row("~/Desktop", false), row("~/repos", true)]);
+    }
+
+    #[test]
+    fn initial_pick_dir_prefers_typed_folder_then_repos_then_home() {
+        let home = home("pick-dir", &["repos/app", "other"]);
+        assert_eq!(
+            initial_pick_dir("~/other", Some(&home)),
+            Some(home.join("other"))
+        );
+        // Partial child path falls back to its existing parent.
+        assert_eq!(
+            initial_pick_dir("~/repos/nonexistent", Some(&home)),
+            Some(home.join("repos"))
+        );
+        // Empty input prefers `$HOME/repos` when present.
+        assert_eq!(initial_pick_dir("", Some(&home)), Some(home.join("repos")));
+        // Without `$HOME/repos`, falls back to `$HOME`.
+        std::fs::remove_dir_all(home.join("repos")).unwrap();
+        assert_eq!(initial_pick_dir("", Some(&home)), Some(home.clone()));
+        assert_eq!(initial_pick_dir("", None), None);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

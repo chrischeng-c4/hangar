@@ -283,6 +283,10 @@ pub(crate) enum DaemonRequest {
         enabled: bool,
     },
     TelemetryReset,
+    SetAutoNudge {
+        global: Option<bool>,
+        sessions: Vec<(SessionId, bool)>,
+    },
     Subscribe,
     Shutdown,
 }
@@ -309,8 +313,17 @@ pub(crate) enum DaemonResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum DaemonPush {
-    Wake { session_id: SessionId },
-    Telemetry { snapshot: Box<TelemetrySnapshot> },
+    Wake {
+        session_id: SessionId,
+    },
+    Telemetry {
+        snapshot: Box<TelemetrySnapshot>,
+    },
+    AutoNudgeFired {
+        session_id: SessionId,
+        reason: String,
+        debounce_ms: u64,
+    },
     Shutdown,
 }
 
@@ -337,6 +350,15 @@ pub enum DaemonEvent {
     },
     SessionClosed {
         id: SessionId,
+    },
+    AutoNudgeConfigChanged {
+        global: Option<bool>,
+        sessions: Vec<(SessionId, bool)>,
+    },
+    AutoNudgeFired {
+        id: SessionId,
+        reason: String,
+        debounce_ms: u64,
     },
     ShuttingDown,
 }
@@ -406,6 +428,7 @@ impl ManagedSession {
 struct SubscriberPending {
     dirty_sessions: BTreeSet<SessionId>,
     telemetry: Option<TelemetrySnapshot>,
+    auto_nudges: Vec<(SessionId, String, u64)>,
     shutdown: bool,
     closed: bool,
 }
@@ -919,6 +942,34 @@ impl DaemonState {
         }
     }
 
+    /// Updates Auto-Ask nudge enabled state (global default and per-session
+    /// effective overrides) and broadcasts to attached listeners (`auto_nudge`).
+    pub fn set_auto_nudge(&self, global: Option<bool>, sessions: Vec<(SessionId, bool)>) {
+        self.emit_event(DaemonEvent::AutoNudgeConfigChanged { global, sessions });
+    }
+
+    /// Broadcasts that an Auto-Ask nudge fired for `id` so attached GUIs can
+    /// render the inline notice strip.
+    pub fn notify_auto_nudge_fired(&self, id: SessionId, reason: String, debounce_ms: u64) {
+        self.emit_event(DaemonEvent::AutoNudgeFired {
+            id,
+            reason: reason.clone(),
+            debounce_ms,
+        });
+        let subs: Vec<Arc<Subscriber>> = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for sub in subs {
+            let mut pending = sub.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if !pending.closed {
+                pending.auto_nudges.push((id, reason.clone(), debounce_ms));
+                sub.cv.notify_all();
+            }
+        }
+    }
+
     /// Cleanly terminates all owned session process groups (concurrently,
     /// waiting for reaping so zero orphans/zombies remain), stops `RushBridge`,
     /// and notifies all subscribers & listeners.
@@ -1311,6 +1362,10 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             state.reset_stats();
             DaemonResponse::Ok
         }
+        DaemonRequest::SetAutoNudge { global, sessions } => {
+            state.set_auto_nudge(global, sessions);
+            DaemonResponse::Ok
+        }
         DaemonRequest::Subscribe => DaemonResponse::Ok,
         DaemonRequest::Shutdown => DaemonResponse::ShutdownAck,
     }
@@ -1336,10 +1391,11 @@ fn run_subscriber_loop(mut writer: UnixStream, state: Arc<DaemonState>) {
     }
 
     loop {
-        let (dirty_sessions, telemetry, shutdown) = {
+        let (dirty_sessions, telemetry, auto_nudges, shutdown) = {
             let mut pending = sub.pending.lock().unwrap_or_else(PoisonError::into_inner);
             while pending.dirty_sessions.is_empty()
                 && pending.telemetry.is_none()
+                && pending.auto_nudges.is_empty()
                 && !pending.shutdown
                 && !pending.closed
             {
@@ -1350,12 +1406,28 @@ fn run_subscriber_loop(mut writer: UnixStream, state: Arc<DaemonState>) {
             }
             let sessions = std::mem::take(&mut pending.dirty_sessions);
             let telemetry = pending.telemetry.take();
+            let auto_nudges = std::mem::take(&mut pending.auto_nudges);
             let shutdown = pending.shutdown;
-            (sessions, telemetry, shutdown)
+            (sessions, telemetry, auto_nudges, shutdown)
         };
 
         for session_id in dirty_sessions {
             if write_json_line(&mut writer, &DaemonPush::Wake { session_id }).is_err() {
+                sub.close();
+                return;
+            }
+        }
+        for (session_id, reason, debounce_ms) in auto_nudges {
+            if write_json_line(
+                &mut writer,
+                &DaemonPush::AutoNudgeFired {
+                    session_id,
+                    reason,
+                    debounce_ms,
+                },
+            )
+            .is_err()
+            {
                 sub.close();
                 return;
             }
@@ -1423,6 +1495,10 @@ mod tests {
 
         // Start a live subscriber over a UnixStream pair.
         let (srv_stream, cli_stream) = UnixStream::pair().unwrap();
+        cli_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let srv_handle = srv_stream.try_clone().unwrap();
         let state_bg = Arc::clone(&state);
         let sub_thread = thread::spawn(move || {
             run_subscriber_loop(srv_stream, state_bg);
@@ -1448,7 +1524,14 @@ mod tests {
         let live: DaemonPush = serde_json::from_str(line.trim()).unwrap();
         assert!(matches!(live, DaemonPush::Telemetry { ref snapshot } if snapshot.gate_limit == 8));
 
-        // Drop the client reader and trigger another push so write fails and cleans up cleanly.
+        // Shut down the server's write half directly (which guarantees EPIPE on
+        // the next `write_json_line` on macOS even if a parallel test forked
+        // between `socketpair()` and `FIOCLEX` and still holds `cli_stream` open),
+        // then drop the client reader and trigger another push so write fails
+        // and cleans up cleanly.
+        let _ = srv_handle.shutdown(std::net::Shutdown::Write);
+        drop(srv_handle);
+        let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
         drop(reader);
         state.push_telemetry_to_subscribers(TelemetrySnapshot {
             gate_limit: 12,
@@ -1458,6 +1541,8 @@ mod tests {
 
         // Initial telemetry write failure on an already-closed peer exits cleanly without panic.
         let (broken_srv, broken_cli) = UnixStream::pair().unwrap();
+        let _ = broken_srv.shutdown(std::net::Shutdown::Write);
+        let _ = broken_cli.shutdown(std::net::Shutdown::Both);
         drop(broken_cli);
         run_subscriber_loop(broken_srv, Arc::clone(&state));
     }
@@ -1524,6 +1609,7 @@ mod tests {
         reader.read_line(&mut resp_line).unwrap();
         let resp: DaemonResponse = serde_json::from_str(resp_line.trim()).unwrap();
         assert!(matches!(resp, DaemonResponse::Status(_)));
+        let _ = cli_stream.shutdown(std::net::Shutdown::Both);
         drop(reader);
         drop(cli_stream);
         conn_thread.join().unwrap();
@@ -1539,5 +1625,157 @@ mod tests {
             dispatch_request(&state, DaemonRequest::SpawnSession { request: req }),
             DaemonResponse::Error { .. }
         ));
+    }
+
+    #[test]
+    fn auto_nudge_push_and_state_error_paths() {
+        let state = Arc::new(DaemonState::default());
+
+        // SetAutoNudge RPC dispatches cleanly and emits event.
+        let saw_cfg = Arc::new(AtomicBool::new(false));
+        let saw_cfg_bg = Arc::clone(&saw_cfg);
+        state.add_event_listener(Arc::new(move |ev| {
+            if matches!(ev, DaemonEvent::AutoNudgeConfigChanged { .. }) {
+                saw_cfg_bg.store(true, Ordering::Relaxed);
+            }
+        }));
+        assert!(matches!(
+            dispatch_request(
+                &state,
+                DaemonRequest::SetAutoNudge {
+                    global: Some(true),
+                    sessions: vec![(1, false)],
+                }
+            ),
+            DaemonResponse::Ok
+        ));
+        assert!(saw_cfg.load(Ordering::Relaxed));
+
+        // AutoNudgeFired push reaches live subscriber, then write failure exits cleanly.
+        let (srv_stream, cli_stream) = UnixStream::pair().unwrap();
+        cli_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let srv_handle = srv_stream.try_clone().unwrap();
+        let state_bg = Arc::clone(&state);
+        let sub_thread = thread::spawn(move || {
+            run_subscriber_loop(srv_stream, state_bg);
+        });
+        // Wait until subscriber is registered.
+        for _ in 0..100 {
+            if !state.subscribers.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        state.notify_auto_nudge_fired(42, "plain_text_question".into(), 1500);
+        let mut reader = BufReader::new(cli_stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let push: DaemonPush = serde_json::from_str(line.trim()).unwrap();
+        assert!(matches!(
+            push,
+            DaemonPush::AutoNudgeFired {
+                session_id: 42,
+                debounce_ms: 1500,
+                ..
+            }
+        ));
+
+        // Force write failure on AutoNudgeFired push to exercise error cleanup branch.
+        let _ = srv_handle.shutdown(std::net::Shutdown::Write);
+        drop(srv_handle);
+        drop(reader);
+        state.notify_auto_nudge_fired(42, "closed".into(), 100);
+        sub_thread.join().unwrap();
+
+        // Unknown session error branches in resize_session & dispatch_request.
+        assert!(state.resize_session(9999, 80, 24, 8, 16).is_err());
+        assert!(matches!(
+            dispatch_request(
+                &state,
+                DaemonRequest::Resize {
+                    id: 9999,
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 16,
+                }
+            ),
+            DaemonResponse::Error { .. }
+        ));
+        assert!(matches!(
+            dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: 9999,
+                    bytes_b64: String::new(),
+                }
+            ),
+            DaemonResponse::Error { .. }
+        ));
+        assert!(matches!(
+            dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: 9999,
+                    bytes_b64: "!!!not-base64!!!".into(),
+                }
+            ),
+            DaemonResponse::Error { .. }
+        ));
+
+        // Closed subscriber ignores wake_session / push_telemetry without panicking.
+        let closed = Subscriber::new();
+        closed.close();
+        closed.wake_session(1);
+        closed.push_telemetry(TelemetrySnapshot::default());
+
+        // Unknown-session error branches across remaining dispatch_request arms.
+        for req in [
+            DaemonRequest::SendControlInput {
+                id: 9999,
+                text: "hi".into(),
+                submit: true,
+            },
+            DaemonRequest::Scroll {
+                id: 9999,
+                delta_lines: 1,
+            },
+            DaemonRequest::Snapshot { id: 9999 },
+            DaemonRequest::TailLines {
+                id: 9999,
+                max_lines: 5,
+            },
+            DaemonRequest::TextBetween {
+                id: 9999,
+                start: Position { line: 0, column: 0 },
+                end: Position { line: 0, column: 1 },
+            },
+            DaemonRequest::ProgramStatus { id: 9999 },
+            DaemonRequest::AcknowledgeStatus { id: 9999 },
+        ] {
+            assert!(matches!(
+                dispatch_request(&state, req),
+                DaemonResponse::Error { .. }
+            ));
+        }
+
+        // Spawning a non-fallback `rush` program triggers `ensure_rush_bridge` + env injection.
+        let fake_dir = tmp_dir("fake-rush");
+        let fake_rush = fake_dir.join("rush");
+        std::os::unix::fs::symlink("/bin/sh", &fake_rush).unwrap();
+        let mut rush_opts = SpawnOptions::new(&fake_rush, "/tmp").args(["-c", "echo ok"]);
+        rush_opts.inherit_env = false;
+        let spawned = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                rush_opts,
+                false,
+            ))
+            .unwrap();
+        state.close_session(spawned.id);
+        state.shutdown();
+        let _ = fs::remove_dir_all(&fake_dir);
     }
 }

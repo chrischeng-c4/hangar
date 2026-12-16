@@ -160,12 +160,11 @@ fn gui_context_row_auto_ask_pill_toggles_and_shows_inline_nudge_notice() {
     let hangar = Hangar::new(vec![Workspace::new("devops", vec![session])]);
     let mut ui = Runtime::new(hangar::app(|| {}, hangar)).expect("valid view");
 
-    // 1. Context Row pill defaults to Auto-Ask ON.
-    let pill = ui
-        .dom()
-        .by_id("info-auto-nudge")
-        .expect("Auto-Ask pill in Context Row");
-    assert_eq!(ui.dom().get(pill).unwrap().name(), "Auto-Ask ON");
+    // 1. Context Row pill renders and opens Tab Settings dialog.
+    assert!(
+        ui.dom().by_id("info-auto-nudge").is_some(),
+        "Auto-Ask pill in Context Row"
+    );
 
     // 2. Inline 40px nudge strip renders notice + anti-loop 1/1 + dismiss button.
     assert!(
@@ -197,12 +196,12 @@ fn gui_context_row_auto_ask_pill_toggles_and_shows_inline_nudge_notice() {
     ui.activate("auto-nudge-dismiss").unwrap();
     assert!(ui.dom().by_id("auto-nudge-strip").is_none());
 
-    // 4. Clicking #info-auto-nudge toggles ON -> OFF -> ON.
+    // 4. Clicking #info-auto-nudge opens Tab Settings with Inherit / On / Off controls.
     ui.activate("info-auto-nudge").unwrap();
-    let pill = ui.dom().by_id("info-auto-nudge").unwrap();
-    assert_eq!(ui.dom().get(pill).unwrap().name(), "Auto-Ask OFF");
-
-    ui.activate("info-auto-nudge").unwrap();
-    let pill = ui.dom().by_id("info-auto-nudge").unwrap();
-    assert_eq!(ui.dom().get(pill).unwrap().name(), "Auto-Ask ON");
+    assert!(ui.dom().by_id("tab-settings-dialog").is_some());
+    ui.activate("tab-auto-nudge-on").unwrap();
+    ui.activate("tab-auto-nudge-off").unwrap();
+    ui.activate("tab-auto-nudge-inherit").unwrap();
+    ui.activate("tab-settings-close").unwrap();
+    assert!(ui.dom().by_id("tab-settings-dialog").is_none());
 }

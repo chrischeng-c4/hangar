@@ -679,3 +679,324 @@ fn tab_strip_uses_surface_scroll_and_native_edge_fade_without_raster_overlays() 
     assert!(!window.has("fade-left") && !window.has("fade-right"));
     assert!(window.has_fade(true) && window.has_fade(false));
 }
+
+#[test]
+fn right_click_pins_tab_to_sticky_left_strip_and_protects_from_close() {
+    let mut window = Sample::tabs(12);
+    assert!(!window.has("pinned-tabs"));
+    assert!(!window.has("pinned-tabs-divider"));
+
+    // Select tab-02 (index 2) and open its context menu via secondary press.
+    window.press("session-2");
+    let tab2 = window.bounds("session-2");
+    window
+        .0
+        .runtime_mut()
+        .dispatch(Event::SecondaryDown {
+            x: tab2.x + tab2.width / 2.,
+            y: tab2.y + tab2.height / 2.,
+        })
+        .unwrap();
+    window.draw();
+    assert!(window.has("tab-context-menu"));
+    assert!(window.has("tab-menu-pin"));
+    assert!(window.has("tab-menu-close"));
+
+    // Pin tab-02: it moves to index 0 inside #pinned-tabs, with divider before #tabs.
+    window.press("tab-menu-pin");
+    assert!(!window.has("tab-context-menu"));
+    assert!(window.has("pinned-tabs"));
+    assert!(window.has("pinned-tabs-divider"));
+    assert!(window.has("session-0-pin"));
+    assert!(!window.has("close-0"), "pinned tab hides close button");
+
+    let pinned_before = window.bounds("session-0");
+    let tabs_box = window.bounds("tabs");
+    assert!(
+        pinned_before.x + pinned_before.width <= tabs_box.x,
+        "pinned tab sits to the left of #tabs"
+    );
+
+    // Scrolling #tabs horizontally must not move the pinned tab.
+    window.wheel(200., 0.);
+    let pinned_after = window.bounds("session-0");
+    assert!(
+        (pinned_after.x - pinned_before.x).abs() < 0.5,
+        "pinned tab stayed fixed while #tabs scrolled"
+    );
+
+    // ⌘W on the selected pinned tab must NOT close it.
+    window.key(Key::Character("w".to_owned()), false);
+    assert!(window.has("pinned-tabs"));
+    assert!(window.has("session-0-pin"));
+    assert!(window.has("session-11"), "all 12 tabs still present");
+
+    // ⌘→ moves from pinned tab (0) to first unpinned tab (1), and ⌘← moves back.
+    window.key(Key::ArrowRight, false);
+    assert!(window.has("close-1"), "unpinned tab 1 is now selected");
+    window.key(Key::ArrowLeft, false);
+    assert!(!window.has("close-0"));
+    assert!(!window.has("close-1"), "back on pinned tab 0");
+
+    // Right-click pinned tab: shows Unpin tab, hides Close tab.
+    let p0 = window.bounds("session-0");
+    window
+        .0
+        .runtime_mut()
+        .dispatch(Event::SecondaryDown {
+            x: p0.x + p0.width / 2.,
+            y: p0.y + p0.height / 2.,
+        })
+        .unwrap();
+    window.draw();
+    assert!(window.has("tab-context-menu"));
+    assert!(window.has("tab-menu-pin"));
+    assert!(
+        !window.has("tab-menu-close"),
+        "pinned tab context menu omits Close tab"
+    );
+
+    // Unpin it -> #pinned-tabs disappears, close-0 reappears, and ⌘W now closes it.
+    window.press("tab-menu-pin");
+    assert!(!window.has("pinned-tabs"));
+    assert!(!window.has("pinned-tabs-divider"));
+    assert!(window.has("close-0"));
+    window.key(Key::Character("w".to_owned()), false);
+    assert!(!window.has("session-11"), "tab was closed after unpinning");
+}
+
+#[test]
+fn tab_sort_and_zone_bounded_moves_keep_pinned_order_and_selection() {
+    let mut ws = Workspace::new(
+        "test-platform",
+        vec![
+            session("test-platform", Status::Idle),
+            session("qa-111-1.71.2", Status::Done),
+            session("qa-10", Status::Running),
+            session("qa-5", Status::Waiting),
+            session("qa-9", Status::Failed),
+        ],
+    );
+    ws.set_pinned(0, true); // "test-platform"
+    ws.set_pinned(1, true); // "qa-111-1.71.2"
+    ws.selected = 2; // "qa-10"
+
+    let mut window = Sample::of(vec![ws]);
+    let tab_names =
+        |w: &Sample| -> Vec<String> { (0..5).map(|i| w.name(&format!("session-{i}"))).collect() };
+
+    assert_eq!(
+        tab_names(&window),
+        ["test-platform", "qa-111-1.71.2", "qa-10", "qa-5", "qa-9"]
+    );
+    assert!(!window.has("tab-count-sort"));
+
+    // ⌘⇧← on first unpinned tab ("qa-10" at index 2) must NOT cross into pinned zone.
+    window.key(Key::ArrowLeft, true);
+    assert_eq!(
+        tab_names(&window),
+        ["test-platform", "qa-111-1.71.2", "qa-10", "qa-5", "qa-9"]
+    );
+
+    // ⌘⇧→ moves "qa-10" right within unpinned zone (2 -> 3).
+    window.key(Key::ArrowRight, true);
+    assert_eq!(
+        tab_names(&window),
+        ["test-platform", "qa-111-1.71.2", "qa-5", "qa-10", "qa-9"]
+    );
+    assert_eq!(window.selected(), 3);
+
+    // Open #tab-list and switch Tab Sort to Name -> unpinned sorted naturally, pinned untouched.
+    window.press("tab-count");
+    assert!(window.has("tab-sort-bar"));
+    window.press("tab-sort-name");
+    assert!(window.has("tab-count-sort"));
+    assert_eq!(
+        tab_names(&window),
+        ["test-platform", "qa-111-1.71.2", "qa-5", "qa-9", "qa-10"]
+    );
+    // Selection followed "qa-10" to index 4.
+    assert_eq!(window.selected(), 4);
+
+    // Switch Tab Sort to Status -> Failed ("qa-9") > Waiting ("qa-5") > Running ("qa-10").
+    window.press("tab-sort-status");
+    assert_eq!(
+        tab_names(&window),
+        ["test-platform", "qa-111-1.71.2", "qa-9", "qa-5", "qa-10"]
+    );
+    assert_eq!(window.selected(), 4);
+    window.escape();
+    assert!(!window.has("tab-list"));
+
+    // Right-click pinned tab 0 -> Move right swaps inside pinned zone without resetting unpinned sort.
+    let p0 = window.bounds("session-0");
+    window
+        .0
+        .runtime_mut()
+        .dispatch(Event::SecondaryDown {
+            x: p0.x + p0.width / 2.,
+            y: p0.y + p0.height / 2.,
+        })
+        .unwrap();
+    window.draw();
+    assert!(window.has("tab-menu-move-left"));
+    assert!(window.has("tab-menu-move-right"));
+    window.press("tab-menu-move-right");
+    assert_eq!(
+        tab_names(&window),
+        ["qa-111-1.71.2", "test-platform", "qa-9", "qa-5", "qa-10"]
+    );
+    assert!(
+        window.has("tab-count-sort"),
+        "moving pinned tab preserves unpinned tab_sort"
+    );
+
+    // Moving an unpinned tab (⌘⇧← on selected "qa-10" at index 4) switches back to Manual.
+    window.key(Key::ArrowLeft, true);
+    assert_eq!(
+        tab_names(&window),
+        ["qa-111-1.71.2", "test-platform", "qa-9", "qa-10", "qa-5"]
+    );
+    assert!(
+        !window.has("tab-count-sort"),
+        "manual move in unpinned zone resets tab_sort to Manual"
+    );
+}
+
+#[test]
+fn option_c_tab_shows_session_name_and_agent_icon_while_context_row_shows_full_details() {
+    let mut named = Session::new(
+        "~/dev/test-platform",
+        Some("feat/console-ux"),
+        Program::Claude,
+        Status::Running,
+    );
+    named.session_name = Some("qa:console".to_owned());
+
+    let plain = Session::new("~/dev/plain-repo", None, Program::Shell, Status::Idle);
+
+    let mut window = Sample::of(vec![Workspace::new("work", vec![named, plain])]);
+
+    // Option C tab 0: shows status icon + agent icon + session_name, omitting program label and branch.
+    assert_eq!(window.name("session-0"), "qa:console");
+    assert!(window.has("session-0-status"));
+    assert!(window.has("session-0-agent"));
+    let tab0_texts: Vec<String> = {
+        let dom = window.runtime().dom();
+        let root = dom.by_id("session-0").unwrap();
+        let mut stack = vec![root];
+        let mut out = Vec::new();
+        while let Some(node) = stack.pop() {
+            let item = dom.get(node).unwrap();
+            if node != root && !item.name().is_empty() {
+                out.push(item.name().to_owned());
+            }
+            stack.extend(dom.children(node));
+        }
+        out
+    };
+    assert!(
+        tab0_texts.iter().any(|t| t == "qa:console"),
+        "tab displays session_name: {tab0_texts:?}"
+    );
+    assert!(
+        !tab0_texts.iter().any(|t| t == "claude"),
+        "Option C tab omits program text label: {tab0_texts:?}"
+    );
+    assert!(
+        !tab0_texts.iter().any(|t| t == "feat/console-ux"),
+        "Option C tab omits branch text: {tab0_texts:?}"
+    );
+
+    // Context Row (#info): displays full folder, branch pill, agent pill, and session_name chip.
+    assert_eq!(window.name("info-branch"), "feat/console-ux");
+    assert_eq!(window.name("info-agent"), "claude");
+    assert!(window.has("info-agent-icon"));
+    assert_eq!(window.name("info-session-name"), "qa:console");
+    assert!(window.has("info-session-name-icon"));
+    let info_texts: Vec<String> = {
+        let dom = window.runtime().dom();
+        let root = dom.by_id("info").unwrap();
+        let mut stack = vec![root];
+        let mut out = Vec::new();
+        while let Some(node) = stack.pop() {
+            let item = dom.get(node).unwrap();
+            if !item.name().is_empty() {
+                out.push(item.name().to_owned());
+            }
+            stack.extend(dom.children(node));
+        }
+        out
+    };
+    assert!(
+        info_texts.iter().any(|t| t == "~/dev/test-platform"),
+        "context row shows full folder path: {info_texts:?}"
+    );
+
+    // #tab-list dropdown shows session_name plus muted folder/branch metadata.
+    window.press("tab-count");
+    assert!(window.has("tab-list"));
+    assert_eq!(window.name("tab-row-0"), "qa:console, claude");
+    let row0_texts: Vec<String> = {
+        let dom = window.runtime().dom();
+        let root = dom.by_id("tab-row-0").unwrap();
+        let mut stack = vec![root];
+        let mut out = Vec::new();
+        while let Some(node) = stack.pop() {
+            let item = dom.get(node).unwrap();
+            if node != root && !item.name().is_empty() {
+                out.push(item.name().to_owned());
+            }
+            stack.extend(dom.children(node));
+        }
+        out
+    };
+    assert!(
+        row0_texts.iter().any(|t| t == "qa:console"),
+        "{row0_texts:?}"
+    );
+    assert!(
+        row0_texts
+            .iter()
+            .any(|t| t == "test-platform · feat/console-ux"),
+        "dropdown shows folder and branch alongside session_name: {row0_texts:?}"
+    );
+
+    // Switching to plain tab hides #info-session-name and updates #info-agent to shell.
+    window.press("tab-row-1");
+    assert!(!window.has("info-session-name"));
+    assert_eq!(window.name("info-agent"), "shell");
+}
+
+#[test]
+fn tab_list_reopen_closed_tab_footer_appears_after_close_and_restores_tab() {
+    let mut window = Sample::tabs(3);
+
+    // Before closing any tab, #reopen-closed-tab is hidden.
+    window.press("tab-count");
+    assert!(window.has("tab-list"));
+    assert!(!window.has("reopen-closed-tab"));
+    window.escape();
+
+    // Close tab 0 (tab-00) via Cmd+W.
+    window.command("w");
+    assert_eq!(window.name("session-0"), "tab-01");
+    assert!(!window.has("session-2"));
+
+    // Open #tab-list: #reopen-closed-tab footer row is now shown.
+    window.press("tab-count");
+    assert!(window.has("tab-list"));
+    assert!(window.has("reopen-closed-tab"));
+    assert_eq!(window.name("reopen-closed-tab"), "Reopen closed tab  ⌘⇧T");
+
+    // Clicking #reopen-closed-tab restores tab-00 at index 0 and closes #tab-list.
+    window.press("reopen-closed-tab");
+    assert!(!window.has("tab-list"));
+    assert_eq!(window.name("session-0"), "tab-00");
+    assert_eq!(window.selected(), 0);
+    assert!(window.has("session-2"));
+
+    // Stack is now empty again so #reopen-closed-tab disappears.
+    window.press("tab-count");
+    assert!(!window.has("reopen-closed-tab"));
+}

@@ -1,316 +1,866 @@
-//! Stdio MCP server (`hangar mcp`, protocol `2025-06-18`) exposing Hangar's
-//! Control Plane tools to any MCP-compatible CLI agent.
+//! Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+//!
+//! Speaks newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (never writing
+//! diagnostic output to `stdout`) and forwards tool calls to the running
+//! Hangar instance over its local Unix domain control socket.
 
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Write};
+use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-use crate::cli::CallerContext;
-use crate::control::{
-    ControlClient, DEFAULT_HISTORY_LIMIT, DEFAULT_READ_LINES, DEFAULT_WAIT_TIMEOUT_SEC,
-};
+use crate::cli::{send_request, socket_path};
+use crate::sort::SortOrder;
 
-pub const PROTOCOL_VERSION: &str = "2025-06-18";
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Serves newline-delimited JSON-RPC 2.0 MCP messages over `reader`/`writer`.
-pub fn serve<R: BufRead, W: Write>(
+const ERR_PARSE: i64 = -32700;
+const ERR_INVALID_REQUEST: i64 = -32600;
+const ERR_METHOD_NOT_FOUND: i64 = -32601;
+const ERR_INVALID_PARAMS: i64 = -32602;
+
+/// Runs the MCP server on standard input/output against the resolved Hangar
+/// control socket. Returns process exit code (`0` on clean EOF, `1` on I/O error).
+pub fn run_stdio() -> i32 {
+    let socket = socket_path();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    match serve_io(stdin.lock(), stdout.lock(), &socket) {
+        Ok(()) => 0,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "hangar mcp: I/O error: {err}");
+            1
+        }
+    }
+}
+
+/// Runs the MCP JSON-RPC 2.0 message loop over arbitrary buffered I/O streams
+/// against `socket`.
+pub fn serve_io<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
-    client: &ControlClient,
-    caller: &CallerContext,
-) -> std::io::Result<()> {
+    socket: &Path,
+) -> io::Result<()> {
     let mut line = String::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
             break;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Some(response) = handle_line(trimmed, client, caller) else {
-            continue;
+
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(message) => handle_message(&message, socket),
+            Err(err) => Some(jsonrpc_error(
+                Value::Null,
+                ERR_PARSE,
+                &format!("Parse error: {err}"),
+            )),
         };
-        let encoded = serde_json::to_string(&response)?;
-        writeln!(writer, "{encoded}")?;
-        writer.flush()?;
+
+        if let Some(resp) = response {
+            let encoded = serde_json::to_string(&resp)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            writer.write_all(encoded.as_bytes())?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
     }
     Ok(())
 }
 
-/// Runs `hangar mcp` on process stdin/stdout.
-pub fn serve_stdio() -> std::io::Result<()> {
-    let client = ControlClient::from_env();
-    let caller = CallerContext::from_env();
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    serve(stdin.lock(), stdout.lock(), &client, &caller)
-}
-
-fn handle_line(line: &str, client: &ControlClient, caller: &CallerContext) -> Option<Value> {
-    let req: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(err) => {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32700, "message": format!("parse error: {err}") }
-            }));
-        }
+fn handle_message(message: &Value, socket: &Path) -> Option<Value> {
+    let Some(obj) = message.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            ERR_INVALID_REQUEST,
+            "Invalid Request: expected JSON object",
+        ));
     };
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
 
-    // Notifications (no `id`) receive no response.
-    let id = id?;
+    let id = obj.get("id").cloned();
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        // Notifications without an id that are not valid requests are ignored;
+        // requests with an id receive an Invalid Request error.
+        return id.map(|id| {
+            jsonrpc_error(
+                id,
+                ERR_INVALID_REQUEST,
+                "Invalid Request: missing string 'method'",
+            )
+        });
+    };
+
+    // Notifications (no `id` field) must not produce a JSON-RPC response.
+    if method == "notifications/initialized" || method.starts_with("notifications/") || id.is_none()
+    {
+        return None;
+    }
+
+    let id = id.unwrap_or(Value::Null);
+    let params = obj.get("params");
 
     match method {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "hangar",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }
-        })),
-        "ping" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {}
-        })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "tools": tool_definitions() }
-        })),
-        "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let (is_error, text) = match call_tool(name, &args, client, caller) {
-                Ok(val) => (
-                    false,
-                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
-                ),
-                Err(err) => (
-                    true,
-                    serde_json::to_string_pretty(&err).unwrap_or_else(|_| err.to_string()),
-                ),
-            };
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": is_error,
-                }
-            }))
-        }
-        other => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("method not found: {other}") }
-        })),
-    }
-}
-
-fn call_tool(
-    name: &str,
-    args: &Value,
-    client: &ControlClient,
-    caller: &CallerContext,
-) -> Result<Value, crate::control::ControlError> {
-    match name {
-        "hangar_list_tabs" => client.call("tab.list", json!({})),
-        "hangar_tab_status" => client.call(
-            "tab.status",
-            json!({
-                "target": args.get("target").cloned().unwrap_or(Value::Null),
-                "caller_workspace": caller.workspace,
-            }),
-        ),
-        "hangar_read_tab" => client.call(
-            "tab.read",
-            json!({
-                "target": args.get("target").cloned().unwrap_or(Value::Null),
-                "lines": args.get("lines").and_then(Value::as_u64).unwrap_or(DEFAULT_READ_LINES as u64),
-                "caller_workspace": caller.workspace,
-            }),
-        ),
-        "hangar_send_tab" => client.call(
-            "tab.send",
-            json!({
-                "target": args.get("target").cloned().unwrap_or(Value::Null),
-                "text": args.get("text").cloned().unwrap_or(Value::Null),
-                "submit": args.get("submit").and_then(Value::as_bool).unwrap_or(true),
-                "caller_workspace": caller.workspace,
-            }),
-        ),
-        "hangar_wait_session" => client.call(
-            "tab.wait",
-            json!({
-                "target": args.get("target").cloned().unwrap_or(Value::Null),
-                "states": args.get("states").cloned().unwrap_or_else(|| json!([])),
-                "timeout_sec": args.get("timeout_sec").and_then(Value::as_u64).unwrap_or(DEFAULT_WAIT_TIMEOUT_SEC),
-                "caller_workspace": caller.workspace,
-            }),
-        ),
-        "hangar_send_message" => client.call(
-            "msg.send",
-            json!({
-                "to": args.get("to").cloned().unwrap_or(Value::Null),
-                "message": args.get("message").cloned().unwrap_or(Value::Null),
-                "deliver_when": args.get("deliver_when").and_then(Value::as_str).unwrap_or("immediate"),
-                "from_session_id": caller.session_id,
-                "from_label": caller.from_label,
-                "caller_workspace": caller.workspace,
-            }),
-        ),
-        "hangar_message_history" => client.call(
-            "msg.history",
-            json!({
-                "workspace": args.get("workspace").cloned().unwrap_or(Value::Null),
-                "session_id": args.get("session_id").cloned().unwrap_or(Value::Null),
-                "limit": args.get("limit").and_then(Value::as_u64).unwrap_or(DEFAULT_HISTORY_LIMIT as u64),
-            }),
-        ),
-        other => Err(crate::control::ControlError::new(
-            "unknown_tool",
-            format!("unknown MCP tool {other:?}"),
+        "initialize" => Some(jsonrpc_result(id, handle_initialize(params))),
+        "ping" => Some(jsonrpc_result(id, json!({}))),
+        "tools/list" => Some(jsonrpc_result(id, json!({ "tools": tool_definitions() }))),
+        "tools/call" => Some(handle_tools_call(id, params, socket)),
+        other => Some(jsonrpc_error(
+            id,
+            ERR_METHOD_NOT_FOUND,
+            &format!("Method not found: {other}"),
         )),
     }
 }
 
+fn handle_initialize(params: Option<&Value>) -> Value {
+    let requested = params
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(Value::as_str);
+    let negotiated = requested
+        .filter(|ver| SUPPORTED_PROTOCOL_VERSIONS.contains(ver))
+        .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+
+    json!({
+        "protocolVersion": negotiated,
+        "capabilities": {
+            "tools": {}
+        },
+        "serverInfo": {
+            "name": "hangar",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    })
+}
+
+fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value {
+    let Some(params_obj) = params.and_then(Value::as_object) else {
+        return jsonrpc_error(
+            id,
+            ERR_INVALID_PARAMS,
+            "Invalid params: expected JSON object with 'name'",
+        );
+    };
+
+    let Some(tool_name) = params_obj.get("name").and_then(Value::as_str) else {
+        return jsonrpc_error(
+            id,
+            ERR_INVALID_PARAMS,
+            "Invalid params: missing string 'name'",
+        );
+    };
+
+    let Some(rpc_method) = tool_to_rpc_method(tool_name) else {
+        return jsonrpc_error(
+            id,
+            ERR_INVALID_PARAMS,
+            &format!("Unknown tool: {tool_name}"),
+        );
+    };
+
+    let args_obj = match params_obj.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return jsonrpc_result(
+                id,
+                tool_error_result("Invalid tool arguments: 'arguments' must be a JSON object."),
+            );
+        }
+    };
+
+    if let Err(validation_err) = validate_tool_args(tool_name, &args_obj) {
+        return jsonrpc_result(id, tool_error_result(&validation_err));
+    }
+
+    match send_request(socket, rpc_method, Value::Object(args_obj)) {
+        Ok(result) => {
+            let text = format_tool_output(tool_name, &result);
+            jsonrpc_result(
+                id,
+                json!({
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": text
+                        }
+                    ],
+                    "isError": false
+                }),
+            )
+        }
+        Err(err) => jsonrpc_result(id, tool_error_result(&err)),
+    }
+}
+
+fn tool_error_result(message: &str) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": message
+            }
+        ],
+        "isError": true
+    })
+}
+
+fn format_tool_output(tool_name: &str, result: &Value) -> String {
+    if tool_name == "hangar_read_screen" {
+        if let Some(text) = result.get("text").and_then(Value::as_str) {
+            return text.to_owned();
+        }
+        if let Some(lines) = result.get("lines").and_then(Value::as_array) {
+            let joined: Vec<&str> = lines.iter().filter_map(Value::as_str).collect();
+            return joined.join("\n");
+        }
+    }
+    serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+}
+
+fn tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "hangar_config_auto_nudge" => Some("config.auto_nudge"),
+        "hangar_list_workspaces" => Some("workspace.list"),
+        "hangar_create_workspace" => Some("workspace.create"),
+        "hangar_update_workspace" => Some("workspace.update"),
+        "hangar_select_workspace" => Some("workspace.select"),
+        "hangar_pin_workspace" => Some("workspace.pin"),
+        "hangar_sort_workspaces" => Some("workspace.sort"),
+        "hangar_discover_workspace" => Some("workspace.discover"),
+        "hangar_list_tabs" => Some("tab.list"),
+        "hangar_open_tab" => Some("tab.open"),
+        "hangar_focus_tab" => Some("tab.focus"),
+        "hangar_pin_tab" => Some("tab.pin"),
+        "hangar_move_tab" => Some("tab.move"),
+        "hangar_sort_tabs" => Some("tab.sort"),
+        "hangar_close_tab" => Some("tab.close"),
+        "hangar_reopen_tab" => Some("tab.reopen"),
+        "hangar_list_closed_tabs" => Some("tab.closed"),
+        "hangar_tab_status" => Some("tab.status"),
+        "hangar_read_screen" => Some("tab.read"),
+        "hangar_send_input" => Some("tab.send"),
+        "hangar_wait_session" => Some("tab.wait"),
+        "hangar_set_tab_auto_nudge" => Some("tab.auto_nudge"),
+        "hangar_send_message" => Some("msg.send"),
+        "hangar_message_history" => Some("msg.history"),
+        _ => None,
+    }
+}
+
+fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), String> {
+    match tool_name {
+        "hangar_create_workspace" => {
+            require_string(args, "folder", tool_name)?;
+        }
+        "hangar_update_workspace" => {
+            if let Some(ws) = args.get("workspace") {
+                if !ws.is_null() && !ws.is_string() && ws.as_u64().is_none() {
+                    return Err(format!(
+                        "'workspace' for {tool_name} must be a workspace name (string) or 0-based index (integer)."
+                    ));
+                }
+            }
+            let has_name = match args.get("name") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(_)) => true,
+                Some(_) => return Err(format!("'name' for {tool_name} must be a string.")),
+            };
+            let has_folder = match args.get("folder") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(_)) => true,
+                Some(_) => return Err(format!("'folder' for {tool_name} must be a string.")),
+            };
+            let has_auto_nudge = match args.get("auto_nudge") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(_)) => true,
+                Some(_) => return Err(format!("'auto_nudge' for {tool_name} must be a string.")),
+            };
+            if !has_name && !has_folder && !has_auto_nudge {
+                return Err(format!(
+                    "{tool_name} requires at least one of 'name', 'folder', or 'auto_nudge'."
+                ));
+            }
+        }
+        "hangar_select_workspace" => {
+            require_workspace_selector(args, "workspace", tool_name)?;
+        }
+        "hangar_pin_workspace" => {
+            require_workspace_selector(args, "workspace", tool_name)?;
+            if let Some(pinned) = args.get("pinned") {
+                if !pinned.is_null() && !pinned.is_boolean() {
+                    return Err(format!("'pinned' for {tool_name} must be a boolean."));
+                }
+            }
+        }
+        "hangar_sort_workspaces" => {
+            require_sort_order(args, "order", tool_name)?;
+        }
+        "hangar_focus_tab" | "hangar_tab_status" | "hangar_read_screen" => {
+            require_u64(args, "session_id", tool_name)?;
+        }
+        "hangar_close_tab" => {
+            require_u64(args, "session_id", tool_name)?;
+            if let Some(force) = args.get("force") {
+                if !force.is_null() && !force.is_boolean() {
+                    return Err(format!("'force' for {tool_name} must be a boolean."));
+                }
+            }
+        }
+        "hangar_pin_tab" => {
+            require_u64(args, "session_id", tool_name)?;
+            if let Some(pinned) = args.get("pinned") {
+                if !pinned.is_null() && !pinned.is_boolean() {
+                    return Err(format!("'pinned' for {tool_name} must be a boolean."));
+                }
+            }
+        }
+        "hangar_move_tab" => {
+            require_u64(args, "session_id", tool_name)?;
+            let has_delta = match args.get("delta") {
+                None | Some(Value::Null) => false,
+                Some(v) if v.as_i64().is_some() => true,
+                Some(_) => return Err(format!("'delta' for {tool_name} must be an integer.")),
+            };
+            let has_index = match args.get("index") {
+                None | Some(Value::Null) => false,
+                Some(v) if v.as_u64().is_some() => true,
+                Some(_) => {
+                    return Err(format!(
+                        "'index' for {tool_name} must be a non-negative integer."
+                    ));
+                }
+            };
+            if has_delta == has_index {
+                return Err(format!(
+                    "{tool_name} requires exactly one of 'delta' or 'index'."
+                ));
+            }
+        }
+        "hangar_sort_tabs" => {
+            if let Some(ws) = args.get("workspace") {
+                if !ws.is_null() && !ws.is_string() && ws.as_u64().is_none() {
+                    return Err(format!(
+                        "'workspace' for {tool_name} must be a workspace name (string) or 0-based index (integer)."
+                    ));
+                }
+            }
+            require_sort_order(args, "order", tool_name)?;
+        }
+        "hangar_send_input" => {
+            require_u64(args, "session_id", tool_name)?;
+            require_string(args, "text", tool_name)?;
+        }
+        "hangar_set_tab_auto_nudge" => {
+            require_string(args, "mode", tool_name)?;
+        }
+        "hangar_send_message" => {
+            require_string(args, "to", tool_name)?;
+            require_string(args, "message", tool_name)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn require_sort_order(args: &Map<String, Value>, key: &str, tool_name: &str) -> Result<(), String> {
+    match args.get(key).and_then(Value::as_str) {
+        Some(raw) if SortOrder::parse(raw).is_some() => Ok(()),
+        Some(raw) => Err(format!(
+            "Invalid '{key}' value {raw:?} for {tool_name}; expected one of: manual, status, name, recent."
+        )),
+        None if args.contains_key(key) => Err(format!("'{key}' for {tool_name} must be a string.")),
+        None => Err(format!(
+            "Missing required argument '{key}' for {tool_name}."
+        )),
+    }
+}
+
+fn require_string(args: &Map<String, Value>, key: &str, tool_name: &str) -> Result<(), String> {
+    match args.get(key) {
+        Some(Value::String(_)) => Ok(()),
+        Some(_) => Err(format!("'{key}' for {tool_name} must be a string.")),
+        None => Err(format!(
+            "Missing required argument '{key}' for {tool_name}."
+        )),
+    }
+}
+
+fn require_u64(args: &Map<String, Value>, key: &str, tool_name: &str) -> Result<(), String> {
+    match args.get(key).and_then(Value::as_u64) {
+        Some(_) => Ok(()),
+        None if args.contains_key(key) => Err(format!(
+            "'{key}' for {tool_name} must be a non-negative integer."
+        )),
+        None => Err(format!(
+            "Missing required argument '{key}' for {tool_name}."
+        )),
+    }
+}
+
+fn require_workspace_selector(
+    args: &Map<String, Value>,
+    key: &str,
+    tool_name: &str,
+) -> Result<(), String> {
+    match args.get(key) {
+        Some(Value::String(_)) => Ok(()),
+        Some(v) if v.as_u64().is_some() => Ok(()),
+        Some(_) => Err(format!(
+            "'{key}' for {tool_name} must be a workspace name (string) or 0-based index (integer)."
+        )),
+        None => Err(format!(
+            "Missing required argument '{key}' for {tool_name}."
+        )),
+    }
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn workspace_selector_schema(description: &str) -> Value {
+    json!({
+        "oneOf": [
+            { "type": "string" },
+            { "type": "integer", "minimum": 0 }
+        ],
+        "description": description
+    })
+}
+
+/// Returns the JSON Schema definitions for all 24 Hangar MCP tools.
 pub fn tool_definitions() -> Value {
     json!([
         {
+            "name": "hangar_list_workspaces",
+            "description": "List all Hangar workspaces with their index, name, folder, selection, pinned state, tab sort mode, tab counts, repository kind, and overall workspace sort mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_create_workspace",
+            "description": "Create a new Hangar workspace rooted at the specified folder.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": {
+                        "type": "string",
+                        "description": "Path to the workspace root folder (supports '~' expansion)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional display name for the workspace; defaults to the folder basename."
+                    },
+                    "select": {
+                        "type": "boolean",
+                        "description": "Whether to switch to the newly created workspace (default: true)."
+                    }
+                },
+                "required": ["folder"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_update_workspace",
+            "description": "Update a Hangar workspace's folder and/or display name without disturbing existing running tabs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace_selector_schema("Optional workspace name or 0-based index to update; defaults to the currently selected workspace."),
+                    "name": {
+                        "type": "string",
+                        "description": "New display name for the workspace; pass an empty string to derive the name from the workspace folder."
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "New root folder path for the workspace (supports '~' expansion; must exist and be a directory)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_select_workspace",
+            "description": "Switch the active Hangar workspace by exact name or 0-based index.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace_selector_schema("Workspace name or 0-based index to select.")
+                },
+                "required": ["workspace"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_pin_workspace",
+            "description": "Pin, unpin, or toggle the pinned state of a Hangar workspace. Pinned workspaces stay fixed at the top of the sidebar in manual order and cannot be closed until unpinned.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace_selector_schema("Workspace name or 0-based index to pin or unpin."),
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "Set true to pin, false to unpin, or omit to toggle."
+                    }
+                },
+                "required": ["workspace"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_sort_workspaces",
+            "description": "Set the sidebar sort order for unpinned workspaces ('manual', 'status', 'name', or 'recent'). Pinned workspaces always remain at the top in manual order.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "order": {
+                        "type": "string",
+                        "enum": ["manual", "status", "name", "recent"],
+                        "description": "Sort mode for unpinned workspaces."
+                    }
+                },
+                "required": ["order"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_discover_workspace",
+            "description": "Discover the structure of a workspace (single git repo with worktrees, group of child git repos, or plain folder) along with currently open Hangar session IDs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace_selector_schema("Optional workspace name or 0-based index; defaults to the currently selected workspace.")
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "hangar_list_tabs",
-            "description": "List all Hangar tabs across workspaces with their session_id, program, status, and folder.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "description": "List terminal tabs across all workspaces, or filtered to a specific workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace_selector_schema("Optional workspace name or 0-based index to filter tabs; omits filter to list tabs across all workspaces.")
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_open_tab",
+            "description": "Open a new terminal tab in a workspace, optionally creating or reusing a sibling git worktree and running an initial command.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace_selector_schema("Target workspace name or 0-based index; defaults to the currently selected workspace."),
+                    "cwd": {
+                        "type": "string",
+                        "description": "Working directory for the new tab (or base repository path when combined with 'worktree')."
+                    },
+                    "worktree": {
+                        "type": "string",
+                        "description": "Sibling git worktree name to create or reuse under '../<repo>-wt/<worktree>'."
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "Git branch name to check out or create for the sibling worktree."
+                    },
+                    "base": {
+                        "type": "string",
+                        "description": "Git base ref (branch, tag, or commit) when creating a new worktree branch."
+                    },
+                    "cmd": {
+                        "type": "string",
+                        "description": "Initial shell command to send to the tab after its PTY starts."
+                    },
+                    "focus": {
+                        "type": "boolean",
+                        "description": "Whether to focus the opened tab and workspace (default: true)."
+                    },
+                    "reuse_existing": {
+                        "type": "boolean",
+                        "description": "If true, reuse an existing tab in the target workspace already in the same canonical cwd (default: false)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_focus_tab",
+            "description": "Focus a specific terminal tab by its numeric session_id, switching workspaces if needed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Numeric Hangar session_id of the tab to focus."
+                    }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_pin_tab",
+            "description": "Pin, unpin, or toggle the pinned state of a terminal tab by its numeric session_id. Pinned tabs stay fixed on the left of the tab strip and cannot be closed until unpinned.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Numeric Hangar session_id of the tab to pin or unpin."
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "Set true to pin, false to unpin, or omit to toggle."
+                    }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_move_tab",
+            "description": "Move a terminal tab within its own partition (pinned or unpinned) by a relative delta or target 0-based index. Moving an unpinned tab switches the workspace's tab sort mode to 'manual'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Numeric Hangar session_id of the tab to move."
+                    },
+                    "delta": {
+                        "type": "integer",
+                        "description": "Relative offset (-1 for left, +1 for right). Mutually exclusive with 'index'."
+                    },
+                    "index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Target 0-based index within the tab's pin partition. Mutually exclusive with 'delta'."
+                    }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_sort_tabs",
+            "description": "Set the tab sort order ('manual', 'status', 'name', or 'recent') for a workspace's unpinned tabs. Pinned tabs always remain at the left in manual order.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": workspace_selector_schema("Optional workspace name or 0-based index; defaults to the currently selected workspace."),
+                    "order": {
+                        "type": "string",
+                        "enum": ["manual", "status", "name", "recent"],
+                        "description": "Sort mode for unpinned tabs in the target workspace."
+                    }
+                },
+                "required": ["order"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_close_tab",
+            "description": "Close a specific terminal tab. By default soft-closes it (keeping its PTY alive during the 60s undo grace window for instant revival via hangar_reopen_tab); set force=true to terminate the PTY immediately.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Numeric Hangar session_id of the tab to close."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "If true, immediately terminate the PTY instead of parking it for undo revival (default: false)."
+                    }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_reopen_tab",
+            "description": "Reopen the most recently closed tab across workspaces (LIFO). Revives the live PTY instantaneously if still within the undo grace window, or opens a fresh tab at the original folder and runs 'claude --resume <id>' when a Claude session ID was recorded.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_list_closed_tabs",
+            "description": "List recently closed tabs available to reopen (most recent first), including workspace, folder, session_name, claude_session_id, whether the live PTY is still parked, and seconds since close.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
         },
         {
             "name": "hangar_tab_status",
-            "description": "Get the current status of one tab by session_id, tab name, or workspace:tab-name.",
+            "description": "Retrieve detailed status information (folder, branch, program, status, session_name, task summary, exit status) for a terminal tab.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "session_id, <tab-name>, or <workspace>:<tab-name>" }
+                    "session_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Numeric Hangar session_id of the tab."
+                    }
                 },
-                "required": ["target"]
+                "required": ["session_id"],
+                "additionalProperties": false
             }
         },
         {
-            "name": "hangar_read_tab",
-            "description": "Read the trailing terminal lines of a tab.",
+            "name": "hangar_read_screen",
+            "description": "Read the most recent lines of terminal screen/scrollback output from a tab.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string" },
-                    "lines": { "type": "integer", "minimum": 1 }
+                    "session_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Numeric Hangar session_id of the tab to read."
+                    },
+                    "lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2000,
+                        "description": "Maximum number of trailing lines to return (default: 80, max: 2000)."
+                    }
                 },
-                "required": ["target"]
+                "required": ["session_id"],
+                "additionalProperties": false
             }
         },
         {
-            "name": "hangar_send_tab",
-            "description": "Send raw text to a tab's terminal.",
+            "name": "hangar_send_input",
+            "description": "Send text input to a terminal tab's PTY, optionally pressing Enter or wrapping in bracketed paste sequences.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string" },
-                    "text": { "type": "string" },
-                    "submit": { "type": "boolean" }
+                    "session_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Numeric Hangar session_id of the target tab."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Text to write into the tab's PTY."
+                    },
+                    "enter": {
+                        "type": "boolean",
+                        "description": "Whether to append a carriage return after 'text' (default: true)."
+                    },
+                    "paste": {
+                        "type": "boolean",
+                        "description": "Whether to wrap 'text' in bracketed paste escape sequences (default: false)."
+                    }
                 },
-                "required": ["target", "text"]
+                "required": ["session_id", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_config_auto_nudge",
+            "description": "Read or update the Global (App-level) Auto-Ask Nudge default ('on' or 'off').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": {
+                        "type": "string",
+                        "enum": ["on", "off"],
+                        "description": "Set Global Auto-Ask default ('on' or 'off'). Omit to read current value."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hangar_set_tab_auto_nudge",
+            "description": "Set the per-tab 3-state Auto-Ask Nudge override ('inherit', 'on', or 'off') and sync immediately to hangard.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "integer", "minimum": 0 },
+                    "target": { "type": "string" },
+                    "caller_workspace": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["inherit", "on", "off"] }
+                },
+                "required": ["mode"],
+                "additionalProperties": false
             }
         },
         {
             "name": "hangar_wait_session",
-            "description": "Block until a target session reaches one of the requested states (e.g. done, waiting, failed, idle) or times out.",
+            "description": "Inspect or wait for a tab's status using numeric session_id or target selector.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "session_id": { "type": "integer", "minimum": 0 },
                     "target": { "type": "string" },
-                    "states": { "type": "array", "items": { "type": "string" } },
-                    "timeout_sec": { "type": "integer", "minimum": 0 }
+                    "caller_workspace": { "type": "string" }
                 },
-                "required": ["target"]
+                "additionalProperties": false
             }
         },
         {
             "name": "hangar_send_message",
-            "description": "Send a cross-session message with sender identity header to a tab or @all in the workspace.",
+            "description": "Send a cross-session message with sender identity to a target tab or '@all' in the workspace.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "to": { "type": "string", "description": "<tab-name>, <workspace>:<tab-name>, session_id, or @all" },
+                    "to": { "type": "string" },
                     "message": { "type": "string" },
-                    "deliver_when": { "type": "string", "enum": ["immediate", "when_idle"] }
+                    "from_session_id": { "type": "integer", "minimum": 0 },
+                    "from_label": { "type": "string" },
+                    "caller_workspace": { "type": "string" }
                 },
-                "required": ["to", "message"]
+                "required": ["to", "message"],
+                "additionalProperties": false
             }
         },
         {
             "name": "hangar_message_history",
-            "description": "Read recent cross-session messages from Hangar's bounded history buffer.",
+            "description": "Return recent cross-session messages from Hangar's message history ring buffer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": { "type": "string" },
-                    "session_id": { "type": "integer" },
-                    "limit": { "type": "integer", "minimum": 1 }
-                }
+                    "session_id": { "type": "integer", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                },
+                "additionalProperties": false
             }
         }
     ])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn initialize_and_tools_list_expose_all_seven_tools() {
-        let client = ControlClient::new("/tmp/nonexistent-hangar-mcp-test.sock");
-        let caller = CallerContext::default();
-        let input = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-            "\n"
-        );
-        let mut out = Vec::new();
-        serve(input.as_bytes(), &mut out, &client, &caller).unwrap();
-        let lines: Vec<Value> = String::from_utf8(out)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2, "notification produces no response");
-        assert_eq!(lines[0]["result"]["protocolVersion"], PROTOCOL_VERSION);
-        let tools = lines[1]["result"]["tools"].as_array().unwrap();
-        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(
-            names,
-            [
-                "hangar_list_tabs",
-                "hangar_tab_status",
-                "hangar_read_tab",
-                "hangar_send_tab",
-                "hangar_wait_session",
-                "hangar_send_message",
-                "hangar_message_history",
-            ]
-        );
-    }
 }

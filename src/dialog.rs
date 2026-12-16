@@ -1,99 +1,126 @@
 //! The "New workspace" dialog: Surface's basic dialog and outlined text
 //! fields in the colors of hangar.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
-use surface_app::{CursorStyle, DisplayContrast, Key, ModalDismissal, View};
+use surface_app::{CursorStyle, DisplayContrast, Key, KeyPress, ModalDismissal, View};
 use surface_material::shape::LayoutDirection;
 use surface_material::{
     BasicDialogConfirmOptions, BasicDialogConfirmStyle, BasicDialogContent, BasicDialogOptions,
-    MaterialSymbol, OutlinedTextFieldOptions, TextFieldAdornments, TextFieldAppearance, Theme,
+    ButtonAppearance, ButtonIcon, ButtonOptions, ButtonShape, ButtonSize, MaterialSymbol,
+    OutlinedTextFieldOptions, TextFieldAdornments, TextFieldAppearance, Theme,
 };
 use weave_desktop::action;
+use weave_surface::desktop::{Density, DesktopTheme, SegmentedChoice, SegmentedControl};
 
 use crate::look::{
-    DIALOG, DONE, ERROR, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY,
-    SECONDARY_CONTAINER, SURFACE_HIGH, SURFACE_LOWEST,
+    DIALOG, DONE, ERROR, ERROR_CONTAINER, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT,
+    OUTLINE, PRIMARY, PRIMARY_CONTAINER, SECONDARY_CONTAINER, SURFACE_HIGH, SURFACE_LOWEST,
+    WAITING, WARNING_CONTAINER,
 };
-use crate::new_workspace::Form;
-use crate::sessions::Sessions;
+use crate::new_workspace::{Form, FOLDER_FIELD};
+use crate::store::FeatureFlag;
 use crate::view::{gap, group, inline, medium, mono, pad, spacer, symbol, text, V};
-use crate::{Hangar, Shared, Ui};
+use crate::{Hangar, QuickTabPicker, SessionId, Shared, Ui, Workspace};
 
 const ROW_HEIGHT: f32 = 36.;
 /// The rows in sight; the list scrolls to the others.
 const ROWS_IN_SIGHT: usize = 5;
 
-/// Surface's dark theme with the colors the dialog draws with.
-pub(crate) fn theme() -> &'static Theme {
-    static THEME: OnceLock<Theme> = OnceLock::new();
+/// Hangar's shared Material 3 desktop theme (`Density::Compact`,
+/// `TargetMode::Auto`, `MotionScheme::Expressive`) with Hangar's dark palette.
+pub(crate) fn desktop_theme() -> &'static DesktopTheme {
+    static THEME: OnceLock<DesktopTheme> = OnceLock::new();
     THEME.get_or_init(|| {
-        let mut theme = Theme::dark();
-        let colors = &mut theme.colors;
-        colors.primary = PRIMARY;
-        colors.secondary = PRIMARY;
-        colors.surface = DIALOG;
-        colors.surface_container_high = DIALOG;
-        colors.on_surface = ON_SURFACE;
-        colors.on_surface_variant = ON_SURFACE_VARIANT;
-        colors.outline = OUTLINE;
-        colors.error = ERROR;
-        colors.on_error_container = ERROR;
-        theme
+        DesktopTheme::dark(Density::Compact).with_colors(|colors| {
+            colors.primary = PRIMARY;
+            colors.on_primary = SURFACE_LOWEST;
+            colors.primary_container = PRIMARY_CONTAINER;
+            colors.on_primary_container = ON_SECONDARY_CONTAINER;
+            colors.secondary = PRIMARY;
+            colors.secondary_container = SECONDARY_CONTAINER;
+            colors.on_secondary_container = ON_SECONDARY_CONTAINER;
+            colors.tertiary = WAITING;
+            colors.tertiary_container = WARNING_CONTAINER;
+            colors.on_tertiary_container = WAITING;
+            colors.surface = DIALOG;
+            colors.surface_container = SURFACE_HIGH;
+            colors.surface_container_high = DIALOG;
+            colors.on_surface = ON_SURFACE;
+            colors.on_surface_variant = ON_SURFACE_VARIANT;
+            colors.outline = OUTLINE;
+            colors.outline_variant = OUTLINE;
+            colors.error = ERROR;
+            colors.error_container = ERROR_CONTAINER;
+            colors.on_error_container = ERROR;
+        })
     })
 }
 
-/// The dialog, to be mounted beside the window. `None` only for a window
-/// that has no size.
-pub(crate) fn new_workspace(form: &Form, state: Shared, sessions: &Rc<Sessions>) -> Option<V> {
+/// Surface's dark theme with the colors and Compact desktop defaults of hangar.
+pub(crate) fn theme() -> &'static Theme {
+    desktop_theme().theme()
+}
+
+/// The "New workspace" or "Workspace settings" dialog, to be mounted beside the
+/// window. `None` only for a window that has no size.
+pub(crate) fn workspace_dialog(
+    form: &Form,
+    window: (f32, f32),
+    state: Shared,
+    ui: &Ui,
+) -> Option<V> {
     let theme = theme();
     let close = || {
-        let sessions = Rc::clone(sessions);
-        action(move || crate::close_workspace_dialog(state, &sessions))
+        let ui = ui.clone();
+        action(move || crate::close_workspace_dialog(state, &ui))
     };
     let submit = {
-        let sessions = Rc::clone(sessions);
+        let ui = ui.clone();
         move || {
-            let sessions = Rc::clone(&sessions);
-            action(move || crate::submit_workspace(state, &sessions))
+            let ui = ui.clone();
+            action(move || crate::submit_workspace(state, &ui))
         }
     };
 
     let mut folder_opts =
         OutlinedTextFieldOptions::new(form.folder_field(), "Folder", &form.folder);
     folder_opts.error = form.error;
-    let typed = Rc::clone(sessions);
-    let key_sessions = Rc::clone(sessions);
+    let keyed_ui = ui.clone();
+    let typed_ui = ui.clone();
     let enter = submit.clone();
     let folder = theme
         .text_fields_for(DisplayContrast::Normal)
         .caret_at_end_on_value_change()
-        .with_key_handler(move |press| {
+        .with_key_handler(move |press: &KeyPress| {
             if !press.modifiers.is_empty() {
                 return None;
             }
             match press.key {
-                Key::ArrowDown => {
-                    let sessions = Rc::clone(&key_sessions);
-                    Some(action(move || crate::choose_folder(state, &sessions, true)))
-                }
-                Key::ArrowUp => {
-                    let sessions = Rc::clone(&key_sessions);
-                    Some(action(move || {
-                        crate::choose_folder(state, &sessions, false)
-                    }))
-                }
-                Key::Tab => {
-                    let has_rows = state
-                        .0
-                        .with(|hangar| hangar.form.as_ref().is_some_and(|f| !f.rows.is_empty()));
+                Key::ArrowDown | Key::ArrowUp => {
+                    let has_rows = state.0.with(|hangar| {
+                        hangar
+                            .form
+                            .as_ref()
+                            .is_some_and(|form| form.completion().is_some())
+                    });
                     if !has_rows {
                         return None;
                     }
-                    let sessions = Rc::clone(&key_sessions);
-                    Some(action(move || crate::complete_folder(state, &sessions)))
+                    let forward = matches!(press.key, Key::ArrowDown);
+                    let ui = keyed_ui.clone();
+                    Some(action(move || crate::choose_folder(state, &ui, forward)))
+                }
+                Key::Tab => {
+                    let path = state.0.with(|hangar| {
+                        let form = hangar.form.as_ref()?;
+                        form.completion().filter(|path| path != &form.folder)
+                    })?;
+                    let ui = keyed_ui.clone();
+                    Some(action(move || crate::take_folder(state, &ui, path.clone())))
                 }
                 _ => None,
             }
@@ -104,13 +131,41 @@ pub(crate) fn new_workspace(form: &Form, state: Shared, sessions: &Rc<Sessions>)
             TextFieldAdornments::default(),
             None,
             move |text| {
-                let sessions = Rc::clone(&typed);
-                action(move || crate::type_folder(state, &sessions, text.clone()))
+                let ui = typed_ui.clone();
+                action(move || crate::type_folder(state, &ui, text.clone()))
             },
             move || Some(enter()),
         )?;
 
-    let name = form.name_shown(sessions.home());
+    let browse = {
+        let ui = ui.clone();
+        let mut options = ButtonOptions::new("browse-workspace-folder", "Browse…", 180.);
+        options.appearance = ButtonAppearance::Tonal;
+        options.size = ButtonSize::Medium;
+        options.shape = ButtonShape::Square;
+        options.icon = Some(ButtonIcon::Leading(MaterialSymbol::FolderOpen.icon()));
+        theme.button_with_options(
+            options,
+            action(move || crate::browse_workspace_folder(state, &ui)),
+        )?
+    };
+    let folder_wrap = View::new(
+        Node::new(Role::Group, "")
+            .styled(Style::column().grow(1.))
+            .shrink_to_fit_width(),
+    )
+    .children([folder]);
+    let folder_row = group(
+        "",
+        Style::row()
+            .width(Length::Percent(1.))
+            .gap(10.)
+            .align(Align::Start),
+        [folder_wrap, browse],
+    );
+
+    let home = ui.as_ref().and_then(|sessions| sessions.home());
+    let name = form.name_shown(home);
     let enter = submit.clone();
     let name = theme.outlined_text_field_with_submit(
         OutlinedTextFieldOptions::new("workspace-name", "Name", &name),
@@ -126,45 +181,92 @@ pub(crate) fn new_workspace(form: &Form, state: Shared, sessions: &Rc<Sessions>)
         move || Some(enter()),
     )?;
 
+    let hint_text = if form.editing.is_some() {
+        "↑↓ choose · Tab complete · Enter save · Esc cancel"
+    } else {
+        "↑↓ choose · Tab complete · Enter create · Esc cancel"
+    };
     let hint = View::new(
-        Node::new(
-            Role::Group,
-            "↑↓ choose · Tab complete · Enter create · Esc cancel",
-        )
-        .id("workspace-dialog-hint")
-        .styled(Style::row().height(Length::Px(18.)).align(Align::Center)),
+        Node::new(Role::Group, hint_text)
+            .id("workspace-dialog-hint")
+            .styled(Style::row().height(Length::Px(18.)).align(Align::Center)),
     )
-    .children([mono(
-        "↑↓ choose · Tab complete · Enter create · Esc cancel",
-        11.,
-        ON_SURFACE_VARIANT,
-    )]);
+    .children([mono(hint_text, 11., ON_SURFACE_VARIANT)]);
 
-    let mut extra = vec![folder];
+    let mut extra = vec![folder_row];
     if !form.rows.is_empty() {
-        extra.push(list(form, state, sessions));
+        extra.push(list(form, state, ui));
     }
     extra.push(name);
+    if let Some(ws_idx) = form.editing {
+        let (ws_flag, global_on) = state.0.with(|hangar| {
+            let ws_flag = hangar
+                .workspaces
+                .get(ws_idx)
+                .map_or(FeatureFlag::Inherit, |ws| ws.features.auto_nudge);
+            (ws_flag, hangar.features.auto_nudge)
+        });
+        let inherited = if global_on { "On" } else { "Off" };
+        let subtitle = format!("Inherits App Settings ({inherited})");
+        let section_label = View::new(
+            Node::new(Role::Group, "FEATURE FLAGS")
+                .id("ws-feature-flags-heading")
+                .styled(Style::row().height(Length::Px(20.)).align(Align::Center)),
+        )
+        .children([mono("FEATURE FLAGS", 11., ON_SURFACE_VARIANT)]);
+        let ui_flag = ui.clone();
+        let flag_row = feature_flag_row_3(
+            "ws-auto-nudge",
+            "Auto-Ask Nudge",
+            &subtitle,
+            ws_flag,
+            move |flag| {
+                let ui = ui_flag.clone();
+                action(move || crate::set_workspace_auto_nudge(state, &ui, ws_idx, flag))
+            },
+        );
+        extra.push(gap(4.));
+        extra.push(section_label);
+        extra.push(flag_row);
+    }
     extra.push(hint);
+
+    let (id, label, heading, supporting, confirm) = if form.editing.is_some() {
+        (
+            "workspace-settings-dialog",
+            "Workspace settings",
+            "Workspace settings",
+            "Update workspace folder and name. New tabs and ⌘⌥T discovery use this folder.",
+            "Save",
+        )
+    } else {
+        (
+            "new-workspace-dialog",
+            "New workspace",
+            "New workspace",
+            "New tabs in this workspace start in its folder.",
+            "Create",
+        )
+    };
 
     theme.basic_dialog_with_confirm(
         BasicDialogOptions {
-            id: "new-workspace-dialog",
-            label: "New workspace",
-            heading: Some("New workspace"),
-            supporting: Some("New tabs in this workspace start in its folder."),
+            id,
+            label,
+            heading: Some(heading),
+            supporting: Some(supporting),
             icon: None,
-            window_size: sessions.viewport(),
+            window_size: ui.as_ref().map_or(window, |sessions| sessions.viewport()),
             preferred_width: 520.,
             direction: LayoutDirection::LeftToRight,
             dismissal: ModalDismissal::Escape,
             alert: false,
-            initial_focus: Some(form.folder_field()),
+            initial_focus: Some(FOLDER_FIELD),
             restore_focus_to: None,
         },
         BasicDialogContent {
             extra,
-            confirm: ("Create", submit()),
+            confirm: (confirm, submit()),
             cancel: Some(("Cancel", close())),
             on_dismiss: close(),
         },
@@ -175,8 +277,297 @@ pub(crate) fn new_workspace(form: &Form, state: Shared, sessions: &Rc<Sessions>)
     )
 }
 
+/// Confirmation dialog shown before closing a workspace that has active
+/// (`Running` or `Waiting`) sessions.
+pub(crate) fn close_workspace_confirm(
+    workspace: &Workspace,
+    window: (f32, f32),
+    state: Shared,
+    ui: &Ui,
+) -> Option<V> {
+    let theme = theme();
+    let active = workspace.active_count();
+    let noun = if active == 1 { "session" } else { "sessions" };
+    let message = format!(
+        "Close workspace \"{}\" and stop {active} active {noun}?",
+        workspace.name
+    );
+    let cancel = || {
+        let ui = ui.clone();
+        action(move || crate::cancel_close_workspace(state, &ui))
+    };
+    let confirm = {
+        let ui = ui.clone();
+        action(move || crate::confirm_close_workspace(state, &ui))
+    };
+
+    theme.basic_dialog(
+        BasicDialogOptions {
+            id: "close-workspace-dialog",
+            label: "Close workspace",
+            heading: Some("Close workspace"),
+            supporting: Some(&message),
+            icon: None,
+            window_size: window,
+            preferred_width: 440.,
+            direction: LayoutDirection::LeftToRight,
+            dismissal: ModalDismissal::Escape,
+            alert: true,
+            initial_focus: Some("close-workspace-dialog-cancel"),
+            restore_focus_to: None,
+        },
+        BasicDialogContent {
+            extra: Vec::new(),
+            confirm: ("Close", confirm),
+            cancel: Some(("Cancel", cancel())),
+            on_dismiss: cancel(),
+        },
+    )
+}
+
+struct QuickTabRow {
+    label: String,
+    icon: MaterialSymbol,
+    branch: Option<String>,
+    open: bool,
+    path: PathBuf,
+    existing_session_id: Option<SessionId>,
+}
+
+/// The `⌘⌥T` Quick Tab Picker dialog.
+pub(crate) fn quick_tab_picker(
+    picker: &QuickTabPicker,
+    window: (f32, f32),
+    state: Shared,
+    ui: &Ui,
+) -> Option<V> {
+    let theme = theme();
+    let close = || {
+        let ui = ui.clone();
+        action(move || crate::close_quick_tab_picker(state, &ui))
+    };
+
+    let mut items = Vec::new();
+    let supporting = match picker.discovery.kind.as_str() {
+        "group" => {
+            items.push(QuickTabRow {
+                label: format!("Root ({})", picker.workspace_name),
+                icon: MaterialSymbol::FolderOpen,
+                branch: None,
+                open: !picker.root_open_session_ids.is_empty(),
+                path: picker.discovery.root.clone(),
+                existing_session_id: picker.root_open_session_ids.first().copied(),
+            });
+            for repo in &picker.discovery.repos {
+                items.push(QuickTabRow {
+                    label: repo.name.clone(),
+                    icon: MaterialSymbol::Folder,
+                    branch: repo.branch.clone(),
+                    open: !repo.open_session_ids.is_empty(),
+                    path: repo.path.clone(),
+                    existing_session_id: repo.open_session_ids.first().copied(),
+                });
+            }
+            "Select a repository to open or focus a tab."
+        }
+        "repo" => {
+            for wt in &picker.discovery.worktrees {
+                let label = if wt.is_main {
+                    format!("Main checkout ({})", wt.name)
+                } else {
+                    wt.name.clone()
+                };
+                items.push(QuickTabRow {
+                    label,
+                    icon: if wt.is_main {
+                        MaterialSymbol::Folder
+                    } else {
+                        MaterialSymbol::CallSplit
+                    },
+                    branch: wt.branch.clone(),
+                    open: !wt.open_session_ids.is_empty(),
+                    path: wt.path.clone(),
+                    existing_session_id: wt.open_session_ids.first().copied(),
+                });
+            }
+            "Select a worktree or create a new sibling worktree."
+        }
+        _ => {
+            let folder_label = ui
+                .as_ref()
+                .map(|sessions| sessions.shown_folder(&picker.discovery.root))
+                .unwrap_or_else(|| picker.discovery.root.display().to_string());
+            items.push(QuickTabRow {
+                label: folder_label,
+                icon: MaterialSymbol::Folder,
+                branch: None,
+                open: !picker.root_open_session_ids.is_empty(),
+                path: picker.discovery.root.clone(),
+                existing_session_id: None,
+            });
+            "Open a new tab in this workspace folder."
+        }
+    };
+
+    let visible_rows = items.len().clamp(1, 7);
+    let list_height = visible_rows as f32 * ROW_HEIGHT;
+    let list_style = Style::column()
+        .height(Length::Px(list_height))
+        .radius(12.)
+        .clip(true)
+        .background(SURFACE_HIGH);
+
+    let row_views = items.into_iter().enumerate().map(|(index, item)| {
+        let mut children = vec![
+            pad(4.),
+            symbol(
+                &format!("quick-tab-row-{index}-symbol"),
+                item.icon,
+                ON_SURFACE_VARIANT,
+            ),
+            mono(&item.label, 13., ON_SURFACE),
+            spacer(),
+        ];
+        if let Some(branch) = &item.branch {
+            children.push(mono(branch, 11., ON_SURFACE_VARIANT));
+        }
+        if item.open {
+            children.push(mono("open", 11., PRIMARY));
+        }
+        children.push(pad(4.));
+
+        let style = Style::row()
+            .height(Length::Px(ROW_HEIGHT))
+            .radius(8.)
+            .gap(10.)
+            .align(Align::Center)
+            .state_layer(ON_SURFACE);
+
+        let ui = ui.clone();
+        let path = item.path;
+        let existing = item.existing_session_id;
+        let row = Node::new(Role::Button, &item.label)
+            .id(format!("quick-tab-row-{index}"))
+            .styled(style);
+        View::new(row)
+            .children(children)
+            .cursor(CursorStyle::Pointer)
+            .on_press(action(move || {
+                crate::pick_quick_tab_target(state, &ui, path.clone(), existing)
+            }))
+    });
+
+    let list_node = View::new(
+        Node::new(Role::Group, "Targets")
+            .id("quick-tab-list")
+            .styled(list_style),
+    )
+    .children([group("", Style::column(), row_views)])
+    .vertical_touch_scroll()
+    .accessibility_scroll_pages();
+
+    let mut extra = vec![list_node];
+
+    if picker.discovery.kind == "repo" {
+        let mut wt_opts = OutlinedTextFieldOptions::new(
+            "quick-tab-worktree-input",
+            "New worktree",
+            &picker.new_worktree_name,
+        );
+        wt_opts.error = picker.error.as_deref();
+        let submit_ui = ui.clone();
+        let wt_field = theme.outlined_text_field_with_submit(
+            wt_opts,
+            move |text| {
+                action(move || {
+                    state.1.update(|hangar| {
+                        if let Some(picker) = &mut hangar.quick_tab_picker {
+                            picker.new_worktree_name.clone_from(&text);
+                            picker.error = None;
+                        }
+                    });
+                })
+            },
+            move || {
+                let ui = submit_ui.clone();
+                Some(action(move || crate::create_quick_tab_worktree(state, &ui)))
+            },
+        )?;
+
+        let create_btn = {
+            let ui = ui.clone();
+            let mut options = ButtonOptions::new("quick-tab-worktree-create", "Create", 140.);
+            options.appearance = ButtonAppearance::Tonal;
+            options.size = ButtonSize::Medium;
+            options.shape = ButtonShape::Square;
+            options.icon = Some(ButtonIcon::Leading(MaterialSymbol::Add.icon()));
+            theme.button_with_options(
+                options,
+                action(move || crate::create_quick_tab_worktree(state, &ui)),
+            )?
+        };
+
+        let field_wrap = View::new(
+            Node::new(Role::Group, "")
+                .styled(Style::column().grow(1.))
+                .shrink_to_fit_width(),
+        )
+        .children([wt_field]);
+
+        let wt_row = group(
+            "",
+            Style::row()
+                .width(Length::Percent(1.))
+                .gap(10.)
+                .align(Align::Start),
+            [field_wrap, create_btn],
+        );
+        extra.push(wt_row);
+    }
+
+    let heading = format!("Open tab — {}", picker.workspace_name);
+    let initial_focus = if picker.discovery.kind == "repo" {
+        Some("quick-tab-worktree-input")
+    } else {
+        Some("quick-tab-row-0")
+    };
+
+    let (confirm, cancel) = if picker.discovery.kind == "folder" {
+        let ui = ui.clone();
+        let root = picker.discovery.root.clone();
+        let open_root =
+            action(move || crate::pick_quick_tab_target(state, &ui, root.clone(), None));
+        (("Open tab", open_root), Some(("Cancel", close())))
+    } else {
+        (("Close", close()), None)
+    };
+
+    theme.basic_dialog(
+        BasicDialogOptions {
+            id: "quick-tab-picker-dialog",
+            label: "Quick open tab",
+            heading: Some(&heading),
+            supporting: Some(supporting),
+            icon: None,
+            window_size: window,
+            preferred_width: 520.,
+            direction: LayoutDirection::LeftToRight,
+            dismissal: ModalDismissal::Escape,
+            alert: false,
+            initial_focus,
+            restore_focus_to: None,
+        },
+        BasicDialogContent {
+            extra,
+            confirm,
+            cancel,
+            on_dismiss: close(),
+        },
+    )
+}
+
 /// The folders that match what is typed. A click takes one.
-fn list(form: &Form, state: Shared, sessions: &Rc<Sessions>) -> V {
+fn list(form: &Form, state: Shared, ui: &Ui) -> V {
     let rows = &form.rows;
     let height = rows.len().min(ROWS_IN_SIGHT) as f32 * ROW_HEIGHT;
     let style = Style::column()
@@ -214,7 +605,7 @@ fn list(form: &Form, state: Shared, sessions: &Rc<Sessions>) -> V {
         if chosen {
             style = style.background(SECONDARY_CONTAINER);
         }
-        let sessions = Rc::clone(sessions);
+        let ui = ui.clone();
         let path = folder.path.clone();
         // Not a Tab stop: Tab goes from the field to the next one.
         let row = Node::new(Role::Button, &folder.path)
@@ -225,7 +616,7 @@ fn list(form: &Form, state: Shared, sessions: &Rc<Sessions>) -> V {
             .children(children)
             .cursor(CursorStyle::Pointer)
             .on_press(action(move || {
-                crate::take_folder(state, &sessions, path.clone())
+                crate::browse_into_folder(state, &ui, path.clone())
             }))
     });
     let column = group("", Style::column(), rows);
@@ -403,5 +794,325 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
             .modal_with_backdrop(backdrop, cancel_action())
             .modal_dismissal(ModalDismissal::Escape)
             .modal_initial_focus("quit-detach"),
+    )
+}
+
+fn feature_flag_row_2(
+    id_prefix: &str,
+    title: &str,
+    subtitle: &str,
+    value: bool,
+    on_select: impl Fn(bool) -> weave_desktop::Action,
+) -> V {
+    let segments_id = format!("{id_prefix}-segments");
+    let off_id = format!("{id_prefix}-off");
+    let on_id = format!("{id_prefix}-on");
+    let selected_id = if value {
+        on_id.as_str()
+    } else {
+        off_id.as_str()
+    };
+    let segments = SegmentedControl::new(&segments_id, title)
+        .width(200.)
+        .single_line_labels(true)
+        .choices([
+            SegmentedChoice::new(&off_id, "Off", on_select(false)),
+            SegmentedChoice::new(&on_id, "On", on_select(true)),
+        ])
+        .single(theme(), selected_id)
+        .unwrap_or_else(|| group("", Style::row(), []));
+    feature_flag_card(title, subtitle, segments)
+}
+
+fn feature_flag_row_3(
+    id_prefix: &str,
+    title: &str,
+    subtitle: &str,
+    value: FeatureFlag,
+    on_select: impl Fn(FeatureFlag) -> weave_desktop::Action,
+) -> V {
+    let segments_id = format!("{id_prefix}-segments");
+    let inherit_id = format!("{id_prefix}-inherit");
+    let on_id = format!("{id_prefix}-on");
+    let off_id = format!("{id_prefix}-off");
+    let selected_id = match value {
+        FeatureFlag::Inherit => inherit_id.as_str(),
+        FeatureFlag::On => on_id.as_str(),
+        FeatureFlag::Off => off_id.as_str(),
+    };
+    let segments = SegmentedControl::new(&segments_id, title)
+        .width(300.)
+        .single_line_labels(true)
+        .choices([
+            SegmentedChoice::new(&inherit_id, "Inherit", on_select(FeatureFlag::Inherit)),
+            SegmentedChoice::new(&on_id, "On", on_select(FeatureFlag::On)),
+            SegmentedChoice::new(&off_id, "Off", on_select(FeatureFlag::Off)),
+        ])
+        .single(theme(), selected_id)
+        .unwrap_or_else(|| group("", Style::row(), []));
+    feature_flag_card(title, subtitle, segments)
+}
+
+/// Stacked Feature Flag item: full-width title and supporting description over
+/// a spacious single-line MD3 segmented control so neither the subtitle nor the
+/// active checkmark-bearing segment wraps even at minimum dialog width (`360 dp`).
+fn feature_flag_card(title: &str, subtitle: &str, segments: V) -> V {
+    let header = View::new(
+        Node::new(Role::Group, title)
+            .styled(Style::column().width(Length::Percent(1.)).gap(2.))
+            .shrink_to_fit_width(),
+    )
+    .children([
+        medium(title, 13., ON_SURFACE),
+        text(subtitle, 11., ON_SURFACE_VARIANT),
+    ]);
+    View::new(
+        Node::new(Role::Group, title)
+            .styled(Style::column().width(Length::Percent(1.)).gap(8.))
+            .shrink_to_fit_width(),
+    )
+    .children([header, segments])
+}
+
+/// App Settings dialog (`⌘,` / sidebar `Settings`) — Stitch screen
+/// `050e7fceadef428a8b91bb43dd44de2a`. Houses Global Feature Flags (`Off | On`).
+pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    if !app.app_settings_open {
+        return None;
+    }
+    let close = || {
+        let ui = ui.clone();
+        action(move || crate::close_app_settings(state, &ui))
+    };
+    let header = inline(
+        8.,
+        [
+            medium("App settings", 20., ON_SURFACE),
+            spacer(),
+            View::new(
+                Node::new(Role::Group, "⌘,")
+                    .id("app-settings-shortcut")
+                    .styled(
+                        Style::row()
+                            .height(Length::Px(24.))
+                            .radius(6.)
+                            .align(Align::Center)
+                            .background(SURFACE_HIGH),
+                    ),
+            )
+            .children([pad(8.), mono("⌘,", 11., ON_SURFACE_VARIANT), pad(8.)]),
+        ],
+    );
+    let section_heading = mono("FEATURE FLAGS", 11., ON_SURFACE_VARIANT);
+    let ui_flag = ui.clone();
+    let auto_nudge_row = feature_flag_row_2(
+        "app-auto-nudge",
+        "Auto-Ask Nudge",
+        "Global default for workspaces set to Inherit. Auto-nudges Claude Code to use AskUserQuestion.",
+        app.features.auto_nudge,
+        move |enabled| {
+            let ui = ui_flag.clone();
+            action(move || crate::set_global_auto_nudge(state, &ui, enabled))
+        },
+    );
+    let note = text(
+        "Individual workspaces and tabs can override defaults with Inherit / On / Off.",
+        11.,
+        ON_SURFACE_VARIANT,
+    );
+    let close_btn = View::new(
+        Node::new(Role::Button, "Close")
+            .id("app-settings-close")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .background(PRIMARY)
+                    .foreground(SURFACE_LOWEST)
+                    .state_layer(SURFACE_LOWEST),
+            ),
+    )
+    .children([pad(18.), medium("Close", 13., SURFACE_LOWEST), pad(18.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(close());
+    let footer = inline(8., [spacer(), close_btn]);
+
+    let width = 480_f32.min((app.window.0 - 32.).max(360.));
+    let left = ((app.window.0 - width) / 2.).max(16.);
+    let top = ((app.window.1 - 280.) / 2.).max(48.);
+    let panel = View::new(
+        Node::new(Role::Dialog, "App settings")
+            .id("app-settings-dialog")
+            .styled(
+                Style::column()
+                    .width(Length::Px(width))
+                    .padding(24.)
+                    .gap(14.)
+                    .radius(16.)
+                    .background(DIALOG)
+                    .foreground(ON_SURFACE)
+                    .absolute(Insets {
+                        left: Length::Px(left),
+                        top: Length::Px(top),
+                        right: Length::Auto,
+                        bottom: Length::Auto,
+                    }),
+            ),
+    )
+    .children([
+        header,
+        section_heading,
+        auto_nudge_row,
+        note,
+        gap(4.),
+        footer,
+    ]);
+
+    let backdrop = Node::new(Role::Group, "")
+        .id("app-settings-backdrop")
+        .styled(
+            Style::default()
+                .background(Color(0, 0, 0, 153))
+                .absolute(Insets::all(0.)),
+        );
+
+    Some(
+        panel
+            .modal_with_backdrop(backdrop, close())
+            .modal_dismissal(ModalDismissal::Escape)
+            .modal_initial_focus("app-settings-close"),
+    )
+}
+
+/// Tab Settings dialog — Stitch screen `46a99edcc08c43b6a79539a6b09f7a21`.
+/// Displays Session Title + scalable `FEATURE FLAGS` list (`Inherit | On | Off`).
+pub(crate) fn tab_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    if !app.tab_settings_open {
+        return None;
+    }
+    let ws_idx = app.selected;
+    let ws = app.workspaces.get(ws_idx)?;
+    let tab_idx = ws.selected;
+    let session = ws.sessions.get(tab_idx)?;
+
+    let close = || {
+        let ui = ui.clone();
+        action(move || crate::close_tab_settings(state, &ui))
+    };
+
+    let session_title = if let Some(name) = session
+        .session_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("{name} · {}", session.program.label())
+    } else if let Some(branch) = &session.branch {
+        format!(
+            "{} · {branch} · {}",
+            session.folder,
+            session.program.label()
+        )
+    } else {
+        format!("{} · {}", session.folder, session.program.label())
+    };
+    let badge = View::new(
+        Node::new(Role::Group, &session_title)
+            .id("tab-settings-session-title")
+            .styled(
+                Style::row()
+                    .height(Length::Px(26.))
+                    .radius(8.)
+                    .align(Align::Center)
+                    .background(SURFACE_HIGH),
+            ),
+    )
+    .children([pad(10.), mono(&session_title, 12., ON_SURFACE), pad(10.)]);
+    let header_meta = inline(8., [badge, mono(&session.folder, 11., ON_SURFACE_VARIANT)]);
+
+    let ws_effective = ws.features.auto_nudge.resolve(app.features.auto_nudge);
+    let inherited_from = if ws.features.auto_nudge.is_inherit() {
+        format!("App Settings ({})", if ws_effective { "On" } else { "Off" })
+    } else {
+        format!("Workspace ({})", if ws_effective { "On" } else { "Off" })
+    };
+    let subtitle = format!("Inherits {inherited_from} · Nudge Claude Code to use AskUserQuestion");
+
+    let section_heading = mono("FEATURE FLAGS", 11., ON_SURFACE_VARIANT);
+    let ui_flag = ui.clone();
+    let auto_nudge_row = feature_flag_row_3(
+        "tab-auto-nudge",
+        "Auto-Ask Nudge",
+        &subtitle,
+        session.features.auto_nudge,
+        move |flag| {
+            let ui = ui_flag.clone();
+            action(move || crate::set_tab_auto_nudge(state, &ui, ws_idx, tab_idx, flag))
+        },
+    );
+
+    let close_btn = View::new(
+        Node::new(Role::Button, "Close")
+            .id("tab-settings-close")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .background(PRIMARY)
+                    .foreground(SURFACE_LOWEST)
+                    .state_layer(SURFACE_LOWEST),
+            ),
+    )
+    .children([pad(18.), medium("Close", 13., SURFACE_LOWEST), pad(18.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(close());
+    let footer = inline(8., [spacer(), close_btn]);
+
+    let width = 460_f32.min((app.window.0 - 32.).max(360.));
+    let left = ((app.window.0 - width) / 2.).max(16.);
+    let top = ((app.window.1 - 260.) / 2.).max(48.);
+    let panel = View::new(
+        Node::new(Role::Dialog, "Tab settings")
+            .id("tab-settings-dialog")
+            .styled(
+                Style::column()
+                    .width(Length::Px(width))
+                    .padding(24.)
+                    .gap(14.)
+                    .radius(16.)
+                    .background(DIALOG)
+                    .foreground(ON_SURFACE)
+                    .absolute(Insets {
+                        left: Length::Px(left),
+                        top: Length::Px(top),
+                        right: Length::Auto,
+                        bottom: Length::Auto,
+                    }),
+            ),
+    )
+    .children([
+        medium("Tab settings", 20., ON_SURFACE),
+        header_meta,
+        section_heading,
+        auto_nudge_row,
+        gap(4.),
+        footer,
+    ]);
+
+    let backdrop = Node::new(Role::Group, "")
+        .id("tab-settings-backdrop")
+        .styled(
+            Style::default()
+                .background(Color(0, 0, 0, 153))
+                .absolute(Insets::all(0.)),
+        );
+
+    Some(
+        panel
+            .modal_with_backdrop(backdrop, close())
+            .modal_dismissal(ModalDismissal::Escape)
+            .modal_initial_focus("tab-settings-close"),
     )
 }

@@ -9,7 +9,7 @@ use hangar::terminal::SpawnOptions;
 use hangar::Launch;
 use support::*;
 use surface::CellGrid;
-use surface_app::{Key, Modifiers, ScrollInput};
+use surface_app::{Key, Modifiers, PointerButton, PointerPhase, ScrollInput};
 
 #[test]
 fn the_terminal_has_the_keyboard_from_the_start() {
@@ -196,10 +196,13 @@ fn a_shell_that_cannot_start_is_reported_in_its_tab() {
 
 #[test]
 fn new_tabs_run_their_own_shells_and_the_close_button_ends_one() {
-    let mut window = Window::tabs(&[
-        "echo pid:$$; exec sleep 100",
-        "echo pid:$$; read line; echo got:$line; exec sleep 100",
-    ]);
+    let mut window = Window::tabs_with_undo_grace(
+        &[
+            "echo pid:$$; exec sleep 100",
+            "echo pid:$$; read line; echo got:$line; exec sleep 100",
+        ],
+        Duration::ZERO,
+    );
     window.wait("first pid", |w| w.grid_of(0).text().contains("pid:"));
     let first = pid_on(&window.grid_of(0));
 
@@ -237,13 +240,16 @@ fn closing_the_last_tab_opens_a_new_shell_and_does_not_wait() {
     first.hangup_grace = PATIENCE;
     let second = sh("read line; echo \"got:$line\"; read x");
     let next = Cell::new(0);
-    let mut window = Window::launching(move || {
-        next.set(next.get() + 1);
-        Ok(Launch {
-            options: if next.get() == 1 { &first } else { &second }.clone(),
-            fallback: false,
-        })
-    });
+    let mut window = Window::launching_with_undo_grace(
+        move || {
+            next.set(next.get() + 1);
+            Ok(Launch {
+                options: if next.get() == 1 { &first } else { &second }.clone(),
+                fallback: false,
+            })
+        },
+        Duration::ZERO,
+    );
     window.wait("pid", |w| w.grid_of(0).text().contains("pid:"));
     let pid = pid_on(&window.grid_of(0));
 
@@ -640,6 +646,186 @@ fn struck_text_reaches_the_grid_with_its_flag() {
     assert!(!struck(5));
 }
 
+#[test]
+fn italic_text_reaches_the_grid_with_its_flag_and_ligatures_disabled() {
+    let mut window = Window::sh("printf '\\033[3mslanted\\033[0m plain'; read x");
+    let grid = window.see("plain");
+    let italic = |column| {
+        let cell: &surface::Cell = &grid.row(0)[column];
+        cell.flags.contains(surface::CellFlags::ITALIC)
+    };
+    assert!(italic(0) && italic(6));
+    assert!(!italic(8));
+    assert!(!grid.ligatures_enabled());
+}
+
+#[test]
+fn double_click_and_triple_click_select_word_and_line_through_harness() {
+    let mut window = Window::sh("printf 'alpha beta_two gamma\\nsecond line here\\n'; read x");
+    window.see("second line here");
+    let none = Modifiers::default();
+
+    // Double-click inside `beta_two` (row 0, col 8) selects the whole word.
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Primary),
+        8.,
+        0.,
+        none,
+        2,
+    );
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Primary),
+        8.,
+        0.,
+        none,
+        0,
+    );
+    window.command("c");
+    assert_eq!(window.clipboard.get_text(), Ok(Some("beta_two".into())));
+
+    // Triple-click on row 1 selects the entire logical line.
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Primary),
+        3.,
+        1.,
+        none,
+        3,
+    );
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Primary),
+        3.,
+        1.,
+        none,
+        0,
+    );
+    window.command("c");
+    assert_eq!(
+        window.clipboard.get_text(),
+        Ok(Some("second line here".into()))
+    );
+}
+
+#[test]
+fn raw_pointer_sgr_mouse_and_cmd_click_through_harness() {
+    let mut window = Window::sh(
+        "stty -echo -icanon; printf '\\033[?1002h\\033[?1006h  ! echo ok\\nREADY\\n'; exec cat -v",
+    );
+    window.see("READY");
+    let none = Modifiers::default();
+
+    // Immediate 0px-slop Primary Down/Up + Middle + Secondary in SGR mouse mode.
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Primary),
+        2.,
+        1.,
+        none,
+        1,
+    );
+    window.see("^[[<0;3;2M");
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Primary),
+        2.,
+        1.,
+        none,
+        0,
+    );
+    window.see("^[[<0;3;2m");
+
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Middle),
+        1.,
+        1.,
+        none,
+        1,
+    );
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Middle),
+        1.,
+        1.,
+        none,
+        0,
+    );
+    window.see("^[[<1;2;2M^[[<1;2;2m");
+
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Secondary),
+        0.,
+        1.,
+        none,
+        1,
+    );
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Secondary),
+        0.,
+        1.,
+        none,
+        0,
+    );
+    window.see("^[[<2;1;2M^[[<2;1;2m");
+
+    // Shift+Drag bypasses TUI mouse reporting and selects locally.
+    let shift = Modifiers {
+        shift: true,
+        ..none
+    };
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Primary),
+        0.,
+        1.,
+        shift,
+        1,
+    );
+    window.pointer_raw(
+        PointerPhase::Move,
+        Some(PointerButton::Primary),
+        4.,
+        1.,
+        shift,
+        0,
+    );
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Primary),
+        4.,
+        1.,
+        shift,
+        0,
+    );
+    window.command("c");
+    assert_eq!(window.clipboard.get_text(), Ok(Some("READY".into())));
+
+    // Direct Modifiers.meta ⌘+Click on `! echo ok` (row 0) injects the command.
+    let meta = Modifiers { meta: true, ..none };
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Primary),
+        6.,
+        0.,
+        meta,
+        1,
+    );
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Primary),
+        6.,
+        0.,
+        meta,
+        0,
+    );
+    window.see("echo ok");
+}
+
 /// The shell command that sends one report of OSC 7501.
 fn report(body: &str) -> String {
     format!("printf '\\033]7501;{body}\\033\\\\'")
@@ -799,6 +985,219 @@ fn a_hidden_tab_that_changes_all_the_time_wakes_at_a_limited_rate() {
 }
 
 #[test]
+fn claude_code_plain_drag_selects_double_click_words_and_single_click_reports_sgr() {
+    let claude = report("state=blocked:app=claude-code");
+    let mut window = Window::sh(&format!(
+        "stty -echo -icanon; {claude}; \
+         printf '\\033[?1002h\\033[?1006hhello beta_two world\\nREADY\\n'; \
+         exec cat -v"
+    ));
+    window.see("READY");
+    window.wait("claude app status", |w| {
+        w.texts().lines().any(|line| line == "claude")
+    });
+    let none = Modifiers::default();
+
+    // 1. Plain left-drag (no Option/Shift) selects text and ⌘C copies it.
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Primary),
+        0.,
+        0.,
+        none,
+        1,
+    );
+    window.pointer_raw(
+        PointerPhase::Move,
+        Some(PointerButton::Primary),
+        4.,
+        0.,
+        none,
+        0,
+    );
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Primary),
+        4.,
+        0.,
+        none,
+        0,
+    );
+    window.command("c");
+    assert_eq!(window.clipboard.get_text(), Ok(Some("hello".into())));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+
+    // 2. Double-click selects a word even with ?1002h + ?1006h enabled.
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Primary),
+        8.,
+        0.,
+        none,
+        2,
+    );
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Primary),
+        8.,
+        0.,
+        none,
+        0,
+    );
+    window.command("c");
+    assert_eq!(window.clipboard.get_text(), Ok(Some("beta_two".into())));
+
+    // 3. Plain single click without drag still sends SGR Press + Release to the PTY.
+    window.pointer_raw(
+        PointerPhase::Down,
+        Some(PointerButton::Primary),
+        2.,
+        1.,
+        none,
+        1,
+    );
+    window.pointer_raw(
+        PointerPhase::Up,
+        Some(PointerButton::Primary),
+        2.,
+        1.,
+        none,
+        0,
+    );
+    window.see("^[[<0;3;2M^[[<0;3;2m");
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+}
+
+#[test]
+fn keys_on_terminal_screen_refocus_terminal_input_and_forward_to_pty() {
+    let mut window = Window::sh("stty -echo -icanon; echo KREADY; exec cat -v");
+    window.see("KREADY");
+
+    // Force focus onto terminal-screen-0 instead of terminal-input-0.
+    window.press("terminal-screen-0");
+    assert_eq!(window.runtime().focused(), Some("terminal-screen-0"));
+
+    // Pressing a terminal key immediately re-focuses terminal-input-0 and forwards it.
+    assert_eq!(
+        window.key(Key::ArrowUp, Modifiers::default()),
+        Routed::Handler
+    );
+    window.draw();
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    window.see("^[[A");
+
+    // Same for a plain character key if focus lands on terminal-screen-0 again.
+    window.press("terminal-screen-0");
+    assert_eq!(window.runtime().focused(), Some("terminal-screen-0"));
+    assert_eq!(
+        window.key(Key::Character("q".into()), Modifiers::default()),
+        Routed::Handler
+    );
+    window.draw();
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    window.see("q");
+}
+
+#[test]
+fn floating_bang_overlay_copies_and_runs_visible_command_while_keeping_focus() {
+    let mut window = Window::sh(
+        "printf '  ! echo bang_overlay_ok\\nREADY\\n'; read cmd; sh -c \"$cmd\"; read x",
+    );
+    window.see("READY");
+    window.draw();
+
+    assert!(window.has("bang-run-0-0"));
+    assert!(window.has("bang-copy-0-0"));
+
+    // Real pointer click on Copy button via surface-platform's exact
+    // dispatch_pointer_input pipeline: raw pointer capture on terminal-screen-0
+    // must NOT intercept clicks over the floating overlay pill.
+    let copy_center = {
+        let id = window.runtime().dom().by_id("bang-copy-0-0").unwrap();
+        let bounds = window.runtime().computed().expect("layout").nodes[id.index()].bounds;
+        (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.)
+    };
+    let copy_down = surface_app::PointerInput {
+        phase: PointerPhase::Down,
+        button: Some(PointerButton::Primary),
+        position: copy_center,
+        bounds: surface::Rect::default(),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    };
+    let copy_up = surface_app::PointerInput {
+        phase: PointerPhase::Up,
+        button: Some(PointerButton::Primary),
+        position: copy_center,
+        bounds: surface::Rect::default(),
+        modifiers: Modifiers::default(),
+        click_count: 0,
+    };
+    assert!(
+        !window.runtime_mut().try_pointer_input(copy_down).unwrap(),
+        "terminal-screen must not steal raw pointer input from bang-copy-0-0"
+    );
+    window
+        .runtime_mut()
+        .dispatch_pointer_input(copy_down)
+        .unwrap();
+    window
+        .runtime_mut()
+        .dispatch_pointer_input(copy_up)
+        .unwrap();
+    window.draw();
+    window.draw();
+
+    assert_eq!(
+        window.clipboard.get_text(),
+        Ok(Some("echo bang_overlay_ok".into()))
+    );
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+
+    // Real pointer click on Run button executes `echo bang_overlay_ok` in the shell.
+    let run_center = {
+        let id = window.runtime().dom().by_id("bang-run-0-0").unwrap();
+        let bounds = window.runtime().computed().expect("layout").nodes[id.index()].bounds;
+        (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.)
+    };
+    let run_down = surface_app::PointerInput {
+        phase: PointerPhase::Down,
+        button: Some(PointerButton::Primary),
+        position: run_center,
+        bounds: surface::Rect::default(),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    };
+    let run_up = surface_app::PointerInput {
+        phase: PointerPhase::Up,
+        button: Some(PointerButton::Primary),
+        position: run_center,
+        bounds: surface::Rect::default(),
+        modifiers: Modifiers::default(),
+        click_count: 0,
+    };
+    assert!(
+        !window.runtime_mut().try_pointer_input(run_down).unwrap(),
+        "terminal-screen must not steal raw pointer input from bang-run-0-0"
+    );
+    window
+        .runtime_mut()
+        .dispatch_pointer_input(run_down)
+        .unwrap();
+    window.runtime_mut().dispatch_pointer_input(run_up).unwrap();
+    window.draw();
+    window.draw();
+
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    window.see("bang_overlay_ok");
+    window.until("executed bang_overlay_ok output line", |grid| {
+        grid.text()
+            .lines()
+            .any(|line| line.trim() == "bang_overlay_ok")
+    });
+}
+
+#[test]
 fn shift_enter_uses_csi_u_when_enabled_and_option_sends_meta() {
     let mut window = Window::sh("stty -echo -icanon -icrnl; echo ready; exec cat -v");
     window.see("ready");
@@ -949,7 +1348,7 @@ fn command_j_finds_waiting_codex_and_agy_tabs() {
 }
 
 #[test]
-fn osc7501_status_strip_shows_kind_title_msg_progress_and_subtasks() {
+fn osc7501_context_row_shows_kind_title_msg_progress_and_subtasks() {
     use base64::Engine;
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
     let title = b64("Auth migration");
@@ -964,7 +1363,13 @@ fn osc7501_status_strip_shows_kind_title_msg_progress_and_subtasks() {
     let mut window = Window::sh(&format!(
         "stty -echo; {root}; {sub1}; {sub2}; read a; {clear}; read b"
     ));
-    window.wait("status strip", |w| w.has("osc7501-status-strip"));
+    window.wait("osc7501 context details", |w| {
+        w.has("osc7501-kind") && w.has("osc7501-subtasks")
+    });
+    assert!(
+        !window.has("osc7501-status-strip"),
+        "duplicate OSC 7501 status strip should not render"
+    );
     let texts = window.texts();
     assert!(
         texts.contains("Permission"),
@@ -979,7 +1384,9 @@ fn osc7501_status_strip_shows_kind_title_msg_progress_and_subtasks() {
     assert!(texts.contains("2 sub-tasks"), "missing subtasks:\n{texts}");
 
     window.enter();
-    window.wait("strip cleared", |w| !w.has("osc7501-status-strip"));
+    window.wait("osc7501 details cleared", |w| {
+        !w.has("osc7501-kind") && !w.has("osc7501-subtasks")
+    });
 }
 
 #[test]
@@ -1043,4 +1450,181 @@ fn background_tab_transition_delivers_notification_via_notifier() {
         "{:?}",
         notes[0]
     );
+}
+
+#[test]
+fn reopen_closed_tab_tier1_revives_live_shell_pid_env_and_scrollback() {
+    let mut window = Window::tabs(&[
+        "KEEP=alive_123; echo pid:$$; echo SCROLLBACK_MARKER_42; while read cmd; do eval \"$cmd\"; done",
+        "echo tab1_ready; exec sleep 100",
+    ]);
+    window.wait("tab 0 ready", |w| {
+        let t = w.grid_of(0).text();
+        t.contains("pid:") && t.contains("SCROLLBACK_MARKER_42")
+    });
+    let original_pid = pid_on(&window.grid_of(0));
+
+    // Open second tab so closing tab 0 leaves tab 1 active.
+    window.chord("t");
+    window.wait("tab 1 ready", |w| {
+        w.grid_of(1).text().contains("tab1_ready")
+    });
+
+    // Switch back to tab 0 and soft-close it via Cmd+W.
+    window.press("session-0");
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    window.chord("w");
+    assert!(!window.has("session-1"), "only one tab left after close");
+    assert!(window.has("terminal-grid-1"), "tab 1 is now shown");
+    assert!(
+        alive(&original_pid),
+        "Tier 1 soft-close keeps shell PID {original_pid} alive during grace period"
+    );
+
+    // #tab-list popover surfaces #reopen-closed-tab while a closed tab is available.
+    window.press("tab-count");
+    assert!(window.has("reopen-closed-tab"));
+    window
+        .runtime_mut()
+        .dispatch(surface_app::Event::Cancel)
+        .unwrap();
+    window.draw();
+
+    // Press Cmd+Shift+T within the grace window: live PTY revives instantaneously!
+    window.chord_shift("t");
+    assert!(window.has("session-1"), "two tabs again after reopen");
+    assert!(
+        window.has("terminal-grid-0"),
+        "revived original session_id 0 is shown"
+    );
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    assert!(
+        window.grid_of(0).text().contains("SCROLLBACK_MARKER_42"),
+        "original scrollback preserved"
+    );
+
+    // Same shell process and shell variable KEEP=alive_123 are still live!
+    window.type_text("echo \"revived:$KEEP:$$\"");
+    window.enter();
+    let expected = format!("revived:alive_123:{original_pid}");
+    window.wait("revived shell echo", |w| {
+        w.grid_of(0).text().contains(&expected)
+    });
+}
+
+#[test]
+fn reopen_closed_tab_tier1_expiry_reaps_pid_and_tier2_resumes_claude_session() {
+    let scratch = Scratch::new("reopen-tier2");
+    let claude_dir = scratch.folder("claude-proj");
+    let other_dir = scratch.folder("other-proj");
+    let file = scratch.0.join("workspaces.json");
+    let claude_id = "11111111-2222-3333-4444-555555555555";
+
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "selected": 0,
+            "workspaces": [
+                {
+                    "name": "agents",
+                    "folder": claude_dir.to_string_lossy(),
+                    "selected": 0,
+                    "tabs": [
+                        {
+                            "folder": claude_dir.to_string_lossy(),
+                            "claude_session_id": claude_id,
+                            "session_name": "qa:console",
+                            "last_status": "waiting"
+                        },
+                        {
+                            "folder": other_dir.to_string_lossy()
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let script =
+        "echo \"pid:$$ dir:$(basename \"$PWD\")\"; while read line; do echo \"got:$line\"; done";
+    let mut window = Window::keeping_with_undo_grace(
+        move || {
+            Ok(Launch {
+                options: sh(script),
+                fallback: false,
+            })
+        },
+        file,
+        Duration::from_millis(200),
+    );
+
+    // Initial Claude tab started and received auto-resume on launch.
+    let expected_resume = format!("got:claude --resume {claude_id}");
+    window.wait("initial claude tab", |w| {
+        let t = w.grid_of(0).text();
+        t.contains("pid:") && t.contains(&expected_resume)
+    });
+    let old_pid = pid_on(&window.grid_of(0));
+    assert_eq!(window.name("session-0"), "qa:console");
+
+    // Soft-close tab 0 via Cmd+W.
+    window.chord("w");
+    assert!(!window.has("session-1"), "only second tab remains");
+
+    // Wait past the 200ms grace period and let sys_rx background reaper reap old_pid.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while alive(&old_pid) && Instant::now() < deadline {
+        window.wakes_within(Duration::from_millis(100));
+    }
+    assert!(
+        !alive(&old_pid),
+        "expired parked shell PID {old_pid} should be reaped automatically"
+    );
+
+    // Press Cmd+Shift+T after expiry: Tier 2 cold reopen spawns a fresh tab in
+    // claude_dir, preserves session_name, and sends `claude --resume <id>`.
+    window.chord_shift("t");
+    assert!(window.has("session-1"), "reopened tab added back");
+    assert_eq!(window.name("session-0"), "qa:console");
+
+    // Find the new session ID shown in DOM (it will be 2 since 0 was claude and 1 was lazy tab 1).
+    let new_sid = (2u64..10)
+        .find(|sid| window.has(&format!("terminal-grid-{sid}")))
+        .expect("fresh Tier 2 terminal grid shown");
+    let claude_dir_str = claude_dir.to_string_lossy().into_owned();
+    window.wait("Tier 2 cold resume", |w| {
+        let t = w.grid_of(new_sid).text();
+        t.contains(&expected_resume) && t.contains("dir:claude-proj")
+    });
+    assert!(
+        window.texts().contains(&claude_dir_str),
+        "info bar should show restored full folder path {claude_dir_str}"
+    );
+    let new_pid = pid_on(&window.grid_of(new_sid));
+    assert_ne!(new_pid, old_pid, "Tier 2 reopen uses a fresh process");
+}
+
+#[test]
+fn dropping_window_reaps_parked_soft_closed_processes() {
+    let mut window = Window::tabs(&["echo pid:$$; exec sleep 100", "echo pid:$$; exec sleep 100"]);
+    window.wait("pid 0", |w| w.grid_of(0).text().contains("pid:"));
+    let pid0 = pid_on(&window.grid_of(0));
+
+    window.chord("t");
+    window.wait("pid 1", |w| w.grid_of(1).text().contains("pid:"));
+    let pid1 = pid_on(&window.grid_of(1));
+
+    // Soft-close tab 0 (default 60s grace): PID 0 stays parked and alive.
+    window.press("session-0");
+    window.chord("w");
+    assert!(alive(&pid0), "parked tab 0 is still alive before drop");
+    assert!(alive(&pid1), "active tab 1 is still alive before drop");
+
+    // Dropping the window (equivalent to Cmd+Q) must reap BOTH active and parked PIDs.
+    drop(window);
+    wait_until_gone(&pid0);
+    wait_until_gone(&pid1);
 }

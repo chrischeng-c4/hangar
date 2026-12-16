@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::sort::SortOrder;
+
 /// The version of the format. A file with a higher one is left alone.
 const VERSION: u32 = 1;
 
@@ -21,11 +23,94 @@ const QUIET: Duration = Duration::from_millis(200);
 /// but no longer than this while changes keep coming.
 const LONGEST: Duration = Duration::from_secs(1);
 
+/// Three-state feature flag override used at Workspace and Tab levels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeatureFlag {
+    #[default]
+    Inherit,
+    On,
+    Off,
+}
+
+impl FeatureFlag {
+    pub const fn is_inherit(&self) -> bool {
+        matches!(self, Self::Inherit)
+    }
+
+    pub const fn resolve(self, fallback: bool) -> bool {
+        match self {
+            Self::On => true,
+            Self::Off => false,
+            Self::Inherit => fallback,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inherit => "Inherit",
+            Self::On => "On",
+            Self::Off => "Off",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "inherit" => Some(Self::Inherit),
+            "on" | "true" => Some(Self::On),
+            "off" | "false" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// App-level (Global) feature flags with out-of-the-box defaults.
+/// Global level has no `Inherit` state; every flag is a concrete `bool`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalFeatureFlags {
+    /// Auto-nudge Claude Code to use `AskUserQuestion` on plain-text questions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_nudge: bool,
+}
+
+impl GlobalFeatureFlags {
+    pub const fn is_default(&self) -> bool {
+        !self.auto_nudge
+    }
+}
+
+/// Workspace- and Tab-level feature flag overrides (all default to `Inherit`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureOverrides {
+    #[serde(default, skip_serializing_if = "FeatureFlag::is_inherit")]
+    pub auto_nudge: FeatureFlag,
+}
+
+impl FeatureOverrides {
+    pub const fn is_default(&self) -> bool {
+        self.auto_nudge.is_inherit()
+    }
+}
+
 /// All that is kept.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Saved {
     pub selected: usize,
     pub workspaces: Vec<SavedWorkspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "SortOrder::is_manual")]
+    pub workspace_sort: SortOrder,
+    #[serde(default, skip_serializing_if = "GlobalFeatureFlags::is_default")]
+    pub features: GlobalFeatureFlags,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +120,12 @@ pub(crate) struct SavedWorkspace {
     #[serde(with = "folder")]
     pub folder: Option<PathBuf>,
     pub selected: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "SortOrder::is_manual")]
+    pub tab_sort: SortOrder,
+    #[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]
+    pub features: FeatureOverrides,
     pub tabs: Vec<SavedTab>,
 }
 
@@ -43,6 +134,23 @@ pub(crate) struct SavedTab {
     /// Where its shell is. `None` is the folder of the launch.
     #[serde(with = "folder")]
     pub folder: Option<PathBuf>,
+    /// Whether the tab is pinned to the left of the tab strip.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Active Claude Code session ID running in this tab, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_session_id: Option<String>,
+    /// Optional Claude Code / user session name (e.g. from `/rename`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    /// Last known tab status (`"running"` / `"waiting"` / `"done"` / `"failed"` / `"idle"`).
+    #[serde(default, alias = "status", skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    /// Last known OSC 7501 task summary, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]
+    pub features: FeatureOverrides,
 }
 
 /// A folder as the file writes it: its text, or its bytes when it is not
@@ -84,7 +192,7 @@ struct Document<'a> {
 }
 
 /// What the start of the window finds.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Loaded {
     /// No file, or one that was set aside as damaged. It may be written.
     Nothing,
@@ -278,10 +386,22 @@ mod tests {
                 name: "home".to_owned(),
                 folder: None,
                 selected: 0,
+                pinned: false,
+                tab_sort: SortOrder::Manual,
+                features: FeatureOverrides::default(),
                 tabs: vec![SavedTab {
                     folder: Some("/tmp".into()),
+                    pinned: false,
+                    claude_session_id: None,
+                    session_name: None,
+                    last_status: None,
+                    task_summary: None,
+                    features: FeatureOverrides::default(),
                 }],
             }],
+            font_size: None,
+            workspace_sort: SortOrder::Manual,
+            features: GlobalFeatureFlags::default(),
         }
     }
 
@@ -431,6 +551,161 @@ mod tests {
             assert!(matches!(load(&file), Loaded::Saved(_)));
         }
         other.join().unwrap();
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn font_size_round_trips_and_legacy_v1_without_font_size_loads() {
+        let folder = scratch("font-size");
+        let file = folder.join("workspaces.json");
+
+        // Legacy v1 JSON without `font_size` loads cleanly as `None`.
+        let legacy = br#"{
+            "version": 1,
+            "selected": 0,
+            "workspaces": [
+                { "name": "home", "folder": null, "selected": 0, "tabs": [{ "folder": "/tmp" }] }
+            ]
+        }"#;
+        fs::write(&file, legacy).unwrap();
+        assert_eq!(load(&file), Loaded::Saved(saved(0)));
+
+        // When `font_size` is None, serialized JSON omits the field.
+        write(&file, &saved(0)).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("font_size"), "default omits field:\n{text}");
+
+        // When `font_size` is Some(16.0), it round-trips cleanly under version 1.
+        let mut zoomed = saved(0);
+        zoomed.font_size = Some(16.0);
+        write(&file, &zoomed).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"font_size\": 16.0"), "{text}");
+        assert_eq!(load(&file), Loaded::Saved(zoomed));
+
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn pinned_round_trips_and_legacy_v1_without_pinned_loads() {
+        let folder = scratch("pinned");
+        let file = folder.join("workspaces.json");
+
+        // Legacy v1 JSON without `pinned` loads cleanly as `false`.
+        let legacy = br#"{
+            "version": 1,
+            "selected": 0,
+            "workspaces": [
+                { "name": "home", "folder": null, "selected": 0, "tabs": [{ "folder": "/tmp" }] }
+            ]
+        }"#;
+        fs::write(&file, legacy).unwrap();
+        assert_eq!(load(&file), Loaded::Saved(saved(0)));
+
+        // Unpinned tabs omit `"pinned"` in serialized JSON.
+        write(&file, &saved(0)).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("pinned"), "unpinned omits field:\n{text}");
+
+        // Pinned tabs serialize `"pinned": true` and round-trip cleanly under v1.
+        let mut with_pin = saved(0);
+        with_pin.workspaces[0].tabs[0].pinned = true;
+        write(&file, &with_pin).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"pinned\": true"), "{text}");
+        assert_eq!(load(&file), Loaded::Saved(with_pin));
+
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn claude_session_id_last_status_and_task_summary_round_trip_and_legacy_loads() {
+        let folder = scratch("claude-status");
+        let file = folder.join("workspaces.json");
+
+        // Legacy v1 JSON without the new optional fields loads cleanly.
+        let legacy = br#"{
+            "version": 1,
+            "selected": 0,
+            "workspaces": [
+                { "name": "home", "folder": null, "selected": 0, "tabs": [{ "folder": "/tmp" }] }
+            ]
+        }"#;
+        fs::write(&file, legacy).unwrap();
+        assert_eq!(load(&file), Loaded::Saved(saved(0)));
+
+        // None values are omitted in serialized JSON.
+        write(&file, &saved(0)).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("claude_session_id"), "{text}");
+        assert!(!text.contains("session_name"), "{text}");
+        assert!(!text.contains("last_status"), "{text}");
+        assert!(!text.contains("task_summary"), "{text}");
+
+        // Round-trip all statuses + claude_session_id + session_name + task_summary under version 1.
+        for status in ["running", "waiting", "done", "failed", "idle"] {
+            let mut state = saved(0);
+            let tab = &mut state.workspaces[0].tabs[0];
+            tab.claude_session_id = Some("550e8400-e29b-41d4-a716-446655440000".to_owned());
+            tab.session_name = Some("qa:console".to_owned());
+            tab.last_status = Some(status.to_owned());
+            tab.task_summary = Some("Refactoring auth middleware".to_owned());
+            write(&file, &state).unwrap();
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(
+                text.contains("\"claude_session_id\": \"550e8400-e29b-41d4-a716-446655440000\""),
+                "{text}"
+            );
+            assert!(text.contains("\"session_name\": \"qa:console\""), "{text}");
+            assert!(
+                text.contains(&format!("\"last_status\": \"{status}\"")),
+                "{text}"
+            );
+            assert!(
+                text.contains("\"task_summary\": \"Refactoring auth middleware\""),
+                "{text}"
+            );
+            assert_eq!(load(&file), Loaded::Saved(state));
+        }
+
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn workspace_pin_and_sort_orders_round_trip_and_legacy_v1_loads() {
+        let folder = scratch("sort-pin");
+        let file = folder.join("workspaces.json");
+
+        // Legacy v1 JSON without `workspace_sort`, `pinned`, or `tab_sort` loads cleanly.
+        let legacy = br#"{
+            "version": 1,
+            "selected": 0,
+            "workspaces": [
+                { "name": "home", "folder": null, "selected": 0, "tabs": [{ "folder": "/tmp" }] }
+            ]
+        }"#;
+        fs::write(&file, legacy).unwrap();
+        assert_eq!(load(&file), Loaded::Saved(saved(0)));
+
+        // Defaults omit `workspace_sort`, `pinned`, and `tab_sort`.
+        write(&file, &saved(0)).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("workspace_sort"), "{text}");
+        assert!(!text.contains("tab_sort"), "{text}");
+        assert!(!text.contains("pinned"), "{text}");
+
+        // Non-default values serialize and round-trip cleanly under version 1.
+        let mut custom = saved(0);
+        custom.workspace_sort = SortOrder::Status;
+        custom.workspaces[0].pinned = true;
+        custom.workspaces[0].tab_sort = SortOrder::Name;
+        write(&file, &custom).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"workspace_sort\": \"status\""), "{text}");
+        assert!(text.contains("\"pinned\": true"), "{text}");
+        assert!(text.contains("\"tab_sort\": \"name\""), "{text}");
+        assert_eq!(load(&file), Loaded::Saved(custom));
+
         fs::remove_dir_all(folder).unwrap();
     }
 }

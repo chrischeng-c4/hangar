@@ -302,12 +302,17 @@ fn auto_nudge_classifier_and_engine_cover_all_exclusions_triggers_and_controls()
     assert!(c.classify("請回「A」或「B」").should_nudge);
     assert!(c.classify("你要選哪個方案？").should_nudge);
     assert!(c.classify("Which approach would you prefer?").should_nudge);
+    // Bare Option A/B without a question mark or choice prompt is NOT nudged (avoids false positives on status summaries).
     assert!(
-        c.classify("Option A: fast\nOption B: thorough")
+        !c.classify("Option A: fast\nOption B: thorough")
             .should_nudge
     );
     assert!(
-        c.classify("Option 1: sqlite\nOption 2: postgres")
+        c.classify("Option A: fast\nOption B: thorough\nWhich one?")
+            .should_nudge
+    );
+    assert!(
+        c.classify("Option 1: sqlite\nOption 2: postgres\nWhich should I use?")
             .should_nudge
     );
     assert!(
@@ -503,14 +508,18 @@ fn gui_renders_diff_review_and_auto_nudge_views_and_actions() {
     h.draw();
     h.draw();
 
-    // Auto-Ask pill toggle and strip dismiss.
+    // Auto-Ask pill opens Tab Settings dialog, and strip dismiss removes the notice.
     assert!(h.runtime().dom().by_id("info-auto-nudge").is_some());
     assert!(h.runtime().dom().by_id("auto-nudge-strip").is_some());
-    h.runtime_mut().activate("info-auto-nudge").unwrap();
-    h.draw();
     h.runtime_mut().activate("auto-nudge-dismiss").unwrap();
     h.draw();
     assert!(h.runtime().dom().by_id("auto-nudge-strip").is_none());
+    h.runtime_mut().activate("info-auto-nudge").unwrap();
+    h.draw();
+    assert!(h.runtime().dom().by_id("tab-settings-dialog").is_some());
+    h.runtime_mut().activate("tab-settings-close").unwrap();
+    h.draw();
+    assert!(h.runtime().dom().by_id("tab-settings-dialog").is_none());
 
     // Live git-backed tab exercising Diff pane + Review pane + mock agent findings + archive + paste!
     let repo = scratch_dir("live-view");

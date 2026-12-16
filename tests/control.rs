@@ -1,291 +1,1384 @@
-//! End-to-end Control Plane Unix domain socket tests (`#34`).
+//! End-to-end integration tests for Hangar's Unix-socket control plane and
+//! workspace/worktree discovery.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hangar::control::{
-    ControlBackend, ControlClient, ControlError, ControlHub, ControlServer, TabInfo,
-};
-use serde_json::json;
+use hangar::control::send_request;
+use hangar::terminal::SpawnOptions;
+use hangar::Launch;
+use serde_json::{json, Value};
+use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
 
-struct MockBackend {
-    tabs: Mutex<Vec<TabInfo>>,
-    sent: Mutex<Vec<(u64, String, bool)>>,
-}
+static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-impl MockBackend {
-    fn new(tabs: Vec<TabInfo>) -> Self {
-        Self {
-            tabs: Mutex::new(tabs),
-            sent: Mutex::new(Vec::new()),
-        }
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hangar-ctl-it-{label}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(fs::canonicalize(&dir).expect("canonicalize temp dir"))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
     }
 }
 
-impl ControlBackend for MockBackend {
-    fn list_tabs(&self) -> Vec<TabInfo> {
-        self.tabs.lock().unwrap().clone()
-    }
-
-    fn read_tab(&self, session_id: u64, max_lines: usize) -> Result<Vec<String>, ControlError> {
-        let all = vec![
-            format!("session #{session_id} line 1"),
-            format!("session #{session_id} line 2"),
-            format!("session #{session_id} line 3"),
-        ];
-        let skip = all.len().saturating_sub(max_lines);
-        Ok(all.into_iter().skip(skip).collect())
-    }
-
-    fn send_tab(&self, session_id: u64, text: &str, submit: bool) -> Result<(), ControlError> {
-        self.sent
-            .lock()
-            .unwrap()
-            .push((session_id, text.to_owned(), submit));
-        Ok(())
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn tab(id: u64, ws: &str, name: &str, status: &str) -> TabInfo {
-    TabInfo {
-        session_id: id,
-        workspace: ws.into(),
-        name: name.into(),
-        folder: format!("~/{ws}/{name}"),
-        branch: Some("main".into()),
-        program: "claude".into(),
-        status: status.into(),
-        block_kind: None,
-        task_summary: None,
-        progress: None,
-        exit_code: None,
-        exit_signal: None,
-    }
-}
-
-fn temp_sock(label: &str) -> PathBuf {
-    PathBuf::from(format!(
-        "/tmp/hangar-ctl-test-{label}-{}.sock",
-        std::process::id()
-    ))
-}
-
-#[test]
-fn uds_socket_is_0600_and_handles_messaging_waiting_and_when_idle() {
-    let backend = Arc::new(MockBackend::new(vec![
-        tab(19, "devops", "console", "idle"),
-        tab(20, "devops", "ui-platform", "running"),
-        tab(34, "test-platform", "qa-34", "done"),
-    ]));
-    let hub = Arc::new(ControlHub::new(backend.clone()));
-    let sock = temp_sock("e2e");
-    let server = ControlServer::bind(&sock, Arc::clone(&hub)).unwrap();
-
-    // Verify 0600 permissions on the control socket.
-    let mode = std::fs::metadata(server.path())
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600, "control socket must be 0600");
-
-    let client = ControlClient::new(&sock);
-
-    // 1. Same-workspace when_idle message queues while target is running.
-    let resp = client
-        .call(
-            "msg.send",
-            json!({
-                "to": "ui-platform",
-                "message": "deploy check",
-                "from_session_id": 19,
-                "from_label": "devops:console",
-                "caller_workspace": "devops",
-                "deliver_when": "when_idle",
-            }),
-        )
-        .unwrap();
-    assert_eq!(resp["deliveries"][0]["delivery_state"], "queued");
-    assert!(backend.sent.lock().unwrap().is_empty());
-
-    // 2. Cross-workspace immediate message delivers right away with sender header.
-    let resp = client
-        .call(
-            "msg.send",
-            json!({
-                "to": "test-platform:qa-34",
-                "message": "sync schema",
-                "from_session_id": 19,
-                "from_label": "devops:console",
-                "caller_workspace": "devops",
-                "deliver_when": "immediate",
-            }),
-        )
-        .unwrap();
-    assert_eq!(resp["deliveries"][0]["delivery_state"], "delivered");
-    assert_eq!(
-        backend.sent.lock().unwrap()[0],
-        (
-            34,
-            "[Message from devops:console (#19)] sync schema".into(),
-            true
-        )
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
     );
-
-    // 3. tab.wait on running #20 blocks off-UI-thread and wakes immediately on transition,
-    //    while when_idle auto-flushes the queued message!
-    let wait_client = client.clone();
-    let t0 = Instant::now();
-    let waiter = thread::spawn(move || {
-        wait_client
-            .call(
-                "tab.wait",
-                json!({
-                    "target": "ui-platform",
-                    "caller_workspace": "devops",
-                    "states": ["done", "idle"],
-                    "timeout_sec": 5,
-                }),
-            )
-            .unwrap()
-    });
-
-    // While waiter is blocked, concurrent RPCs (tab.list) still respond immediately!
-    let list = client.call("tab.list", json!({})).unwrap();
-    assert_eq!(list["tabs"].as_array().unwrap().len(), 3);
-
-    thread::sleep(Duration::from_millis(40));
-    backend.tabs.lock().unwrap()[1].status = "done".into();
-    hub.notify_tab_state_changed(20);
-
-    let waited = waiter.join().unwrap();
-    assert_eq!(waited["timed_out"], false);
-    assert_eq!(waited["tab"]["session_id"], 20);
-    assert_eq!(waited["tab"]["status"], "done");
-    assert!(t0.elapsed() < Duration::from_secs(2));
-
-    // Verify queued message flushed to #20.
-    let sent = backend.sent.lock().unwrap().clone();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(
-        sent[1],
-        (
-            20,
-            "[Message from devops:console (#19)] deploy check".into(),
-            true
-        )
-    );
-
-    // Verify msg.history shows both records as delivered.
-    let hist = client.call("msg.history", json!({ "limit": 10 })).unwrap();
-    let messages = hist["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["delivery_state"], "delivered");
-    assert_eq!(messages[1]["delivery_state"], "delivered");
 }
 
-#[test]
-fn daemon_control_plane_delivers_messages_reads_tail_and_waits_on_real_pty() {
-    use hangar::control::attach_control_plane;
-    use hangar::daemon::{DaemonServer, SpawnSessionRequest};
-    use hangar::terminal::SpawnOptions;
-
-    let pty_sock = temp_sock("daemon-pty");
-    let ctl_sock = temp_sock("daemon-ctl");
-    let daemon = DaemonServer::start(&pty_sock).unwrap();
-    let _ctl = attach_control_plane(daemon.state().clone(), &ctl_sock).unwrap();
-
-    // Spawn a real PTY tab that prints working, echoes stdin, and emits OSC 7501 done.
-    let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
-        .args([
+fn init_repo(dir: &Path, branch: &str) {
+    fs::create_dir_all(dir).expect("mkdir repo");
+    run_git(dir, &["init", "-b", branch]);
+    fs::write(dir.join("README.md"), "hello\n").expect("write README");
+    run_git(dir, &["add", "README.md"]);
+    run_git(
+        dir,
+        &[
             "-c",
-            "printf '\\033]7501;state=working:app=claude-code\\033\\\\'; echo READY_PTY; IFS= read -r line; echo \"GOT:$line\"; printf '\\033]7501;state=done:app=claude-code\\033\\\\'; sleep 5",
-        ])
-        .env("PATH", "/usr/bin:/bin");
-    opts.inherit_env = false;
-    let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
-    let info = daemon.state().spawn_session(req).unwrap();
-    let sid = info.id;
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    );
+}
 
-    let client = ControlClient::new(&ctl_sock);
+struct ControlWindow {
+    harness: Harness,
+    socket: PathBuf,
+}
 
-    // Wait until READY_PTY appears via tab.read.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let read = client
-            .call(
-                "tab.read",
-                json!({ "target": sid.to_string(), "lines": 50 }),
+impl ControlWindow {
+    fn open(label: &str, file: Option<PathBuf>) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let socket = PathBuf::from(format!(
+            "/tmp/hangar-ctl-it-{label}-{}-{n}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&socket);
+        let sock_for_app = socket.clone();
+        let harness = Harness::open(1000., 600., move |wake| {
+            hangar::live_app_with_control(
+                move || wake.wake(),
+                || {
+                    let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("PS1", "$ ");
+                    opts.inherit_env = false;
+                    Ok(Launch {
+                        options: opts,
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                file,
+                sock_for_app,
             )
-            .unwrap();
-        let lines = read["lines"].as_array().unwrap();
-        if lines
-            .iter()
-            .any(|l| l.as_str().is_some_and(|s| s.contains("READY_PTY")))
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "READY_PTY never appeared");
-        thread::sleep(Duration::from_millis(20));
+        });
+        Self { harness, socket }
     }
 
-    // Start tab.wait on another thread waiting for "done".
-    let wait_client = client.clone();
-    let waiter = thread::spawn(move || {
-        wait_client
-            .call(
-                "tab.wait",
-                json!({
-                    "target": sid.to_string(),
-                    "states": ["done"],
-                    "timeout_sec": 5,
-                }),
-            )
-            .unwrap()
-    });
+    fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let sock = self.socket.clone();
+        let method = method.to_owned();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let res = send_request(&sock, &method, params);
+            let _ = tx.send(res);
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(res) = rx.try_recv() {
+                return res;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for control RPC response"
+            );
+            self.harness.take_wake(Duration::from_millis(10));
+        }
+    }
 
-    // Send a cross-session message to the real PTY!
-    let sent = client
-        .call(
-            "msg.send",
-            json!({
-                "to": sid.to_string(),
-                "message": "ping-from-ctl",
-                "from_session_id": 19,
-                "from_label": "devops:console",
-                "deliver_when": "immediate",
-            }),
-        )
-        .unwrap();
-    assert_eq!(sent["deliveries"][0]["delivery_state"], "delivered");
+    fn rpc_ok(&mut self, method: &str, params: Value) -> Value {
+        self.rpc(method, params)
+            .unwrap_or_else(|err| panic!("RPC {method} failed: {err}"))
+    }
 
-    // tab.wait wakes immediately when the script emits OSC 7501 done!
-    let waited = waiter.join().unwrap();
-    assert_eq!(waited["timed_out"], false);
-    assert_eq!(waited["tab"]["status"], "done");
-    assert_eq!(waited["tab"]["program"], "claude");
+    fn wait_screen_contains(&mut self, session_id: u64, needle: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last_text = String::new();
+        while Instant::now() < deadline {
+            let res = self.rpc_ok("tab.read", json!({ "session_id": session_id, "lines": 80 }));
+            let text = res["text"].as_str().unwrap_or("").to_owned();
+            if text.contains(needle) {
+                return res;
+            }
+            last_text = text;
+            self.harness.take_wake(Duration::from_millis(20));
+        }
+        panic!(
+            "timed out waiting for session {session_id} screen to contain {needle:?};\nlast screen:\n{last_text}"
+        );
+    }
+}
 
-    // Verify the PTY echoed the formatted [Message from ...] payload.
-    let read = client
-        .call(
-            "tab.read",
-            json!({ "target": sid.to_string(), "lines": 50 }),
-        )
-        .unwrap();
-    let joined: String = read["lines"]
+#[test]
+fn full_rpc_round_trip_workspaces_tabs_read_send_focus_close() {
+    let tmp = TempDir::new("roundtrip");
+    let group_dir = tmp.path().join("platform-group");
+    let api_dir = group_dir.join("api");
+    let web_dir = group_dir.join("web");
+    init_repo(&api_dir, "main");
+    init_repo(&web_dir, "develop");
+
+    let store_file = tmp.path().join("workspaces.json");
+    let mut win = ControlWindow::open("roundtrip", Some(store_file));
+
+    // Initial workspace.list has default "home" workspace.
+    let list0 = win.rpc_ok("workspace.list", json!({}));
+    assert_eq!(list0["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(list0["workspaces"][0]["name"], "home");
+    assert_eq!(list0["workspaces"][0]["selected"], true);
+
+    // workspace.create with Group directory.
+    let created = win.rpc_ok(
+        "workspace.create",
+        json!({
+            "folder": group_dir.to_string_lossy(),
+            "name": "platform",
+            "select": true,
+        }),
+    );
+    assert_eq!(created["index"], 1);
+    assert_eq!(created["name"], "platform");
+    assert_eq!(created["kind"], "group");
+    assert_eq!(created["selected"], true);
+    assert_eq!(created["tab_count"], 1);
+
+    // workspace.select by name then back by 0-based index.
+    let sel_home = win.rpc_ok("workspace.select", json!({ "workspace": "home" }));
+    assert_eq!(sel_home["name"], "home");
+    assert_eq!(sel_home["selected"], true);
+
+    let sel_plat = win.rpc_ok("workspace.select", json!({ "workspace": 1 }));
+    assert_eq!(sel_plat["name"], "platform");
+    assert_eq!(sel_plat["selected"], true);
+
+    // workspace.discover reports group with 2 child repos.
+    let disc = win.rpc_ok("workspace.discover", json!({ "workspace": "platform" }));
+    assert_eq!(disc["kind"], "group");
+    let repos = disc["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 2);
+    assert_eq!(repos[0]["name"], "api");
+    assert_eq!(repos[0]["branch"], "main");
+    assert_eq!(repos[1]["name"], "web");
+    assert_eq!(repos[1]["branch"], "develop");
+
+    // tab.open in api repo with initial command.
+    let api_tab = win.rpc_ok(
+        "tab.open",
+        json!({
+            "workspace": "platform",
+            "cwd": api_dir.to_string_lossy(),
+            "cmd": "echo hangar_ctl_ok",
+            "focus": true,
+        }),
+    );
+    assert_eq!(api_tab["reused"], false);
+    assert_eq!(api_tab["workspace"], "platform");
+    assert_eq!(api_tab["branch"], "main");
+    let api_sid = api_tab["session_id"].as_u64().unwrap();
+
+    // tab.read sees command output.
+    let read_res = win.wait_screen_contains(api_sid, "hangar_ctl_ok");
+    assert_eq!(read_res["session_id"], api_sid);
+    assert!(!read_res["lines"].as_array().unwrap().is_empty());
+
+    // workspace.discover enriches api with open_session_ids.
+    let disc2 = win.rpc_ok("workspace.discover", json!({ "workspace": "platform" }));
+    let api_open: Vec<u64> = disc2["repos"][0]["open_session_ids"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|v| v.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|v| v.as_u64().unwrap())
+        .collect();
     assert!(
-        joined.contains("GOT:[Message from devops:console (#19)] ping-from-ctl"),
-        "expected formatted message in PTY output, got:\n{joined}"
+        api_open.contains(&api_sid),
+        "expected {api_sid} in {api_open:?}"
     );
 
-    daemon.shutdown();
+    // tab.open with reuse_existing: true returns the existing tab.
+    let reused = win.rpc_ok(
+        "tab.open",
+        json!({
+            "workspace": "platform",
+            "cwd": api_dir.to_string_lossy(),
+            "reuse_existing": true,
+            "focus": true,
+        }),
+    );
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["session_id"], api_sid);
+
+    // tab.open with focus: false starts PTY immediately in the background.
+    let bg_tab = win.rpc_ok(
+        "tab.open",
+        json!({
+            "workspace": "platform",
+            "cwd": web_dir.to_string_lossy(),
+            "cmd": "echo bg_tab_ran",
+            "focus": false,
+        }),
+    );
+    assert_eq!(bg_tab["reused"], false);
+    assert_eq!(bg_tab["branch"], "develop");
+    let bg_sid = bg_tab["session_id"].as_u64().unwrap();
+    assert_ne!(bg_sid, api_sid);
+
+    // Background tab ran its command without stealing focus.
+    win.wait_screen_contains(bg_sid, "bg_tab_ran");
+    let api_status = win.rpc_ok("tab.status", json!({ "session_id": api_sid }));
+    assert_eq!(api_status["active"], true);
+    let bg_status = win.rpc_ok("tab.status", json!({ "session_id": bg_sid }));
+    assert_eq!(bg_status["active"], false);
+    assert_eq!(bg_status["branch"], "develop");
+
+    // tab.send writes input to the background tab.
+    let sent = win.rpc_ok(
+        "tab.send",
+        json!({
+            "session_id": bg_sid,
+            "text": "echo sent_via_rpc",
+            "enter": true,
+        }),
+    );
+    assert_eq!(sent["sent"], true);
+    win.wait_screen_contains(bg_sid, "sent_via_rpc");
+
+    // tab.focus activates bg_sid.
+    let focused = win.rpc_ok("tab.focus", json!({ "session_id": bg_sid }));
+    assert_eq!(focused["active"], true);
+    let api_status2 = win.rpc_ok("tab.status", json!({ "session_id": api_sid }));
+    assert_eq!(api_status2["active"], false);
+
+    // tab.list filtered vs all.
+    let plat_tabs = win.rpc_ok("tab.list", json!({ "workspace": "platform" }));
+    assert_eq!(plat_tabs["tabs"].as_array().unwrap().len(), 3);
+    let all_tabs = win.rpc_ok("tab.list", json!({}));
+    assert_eq!(all_tabs["tabs"].as_array().unwrap().len(), 4);
+
+    // tab.close removes the tab and frees its session_id.
+    let closed = win.rpc_ok("tab.close", json!({ "session_id": bg_sid }));
+    assert_eq!(closed["closed"], true);
+    assert!(win
+        .rpc("tab.status", json!({ "session_id": bg_sid }))
+        .is_err());
+    let plat_tabs_after = win.rpc_ok("tab.list", json!({ "workspace": "platform" }));
+    assert_eq!(plat_tabs_after["tabs"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn tab_open_worktree_creates_sibling_and_discovers_open_session() {
+    let tmp = TempDir::new("worktree");
+    let repo_dir = tmp.path().join("sample-chain-platform");
+    init_repo(&repo_dir, "main");
+
+    let mut win = ControlWindow::open("worktree", None);
+    let ws = win.rpc_ok(
+        "workspace.create",
+        json!({
+            "folder": repo_dir.to_string_lossy(),
+            "name": "scp",
+        }),
+    );
+    assert_eq!(ws["kind"], "repo");
+
+    let wt_tab = win.rpc_ok(
+        "tab.open",
+        json!({
+            "workspace": "scp",
+            "worktree": "m3-inventory",
+            "cmd": "pwd",
+        }),
+    );
+    assert_eq!(wt_tab["reused"], false);
+    assert_eq!(wt_tab["branch"], "m3-inventory");
+    let wt_sid = wt_tab["session_id"].as_u64().unwrap();
+    let expected_wt = tmp.path().join("sample-chain-platform-wt/m3-inventory");
+    assert_eq!(PathBuf::from(wt_tab["path"].as_str().unwrap()), expected_wt);
+    win.wait_screen_contains(wt_sid, "sample-chain-platform-wt/m3-inventory");
+
+    // Discovery shows both main and linked worktree with open_session_ids populated.
+    let disc = win.rpc_ok("workspace.discover", json!({ "workspace": "scp" }));
+    assert_eq!(disc["kind"], "repo");
+    let wts = disc["worktrees"].as_array().unwrap();
+    assert_eq!(wts.len(), 2);
+    assert_eq!(wts[0]["is_main"], true);
+    assert_eq!(wts[1]["is_main"], false);
+    assert_eq!(wts[1]["name"], "m3-inventory");
+    assert_eq!(wts[1]["branch"], "m3-inventory");
+    let open_ids: Vec<u64> = wts[1]["open_session_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert!(open_ids.contains(&wt_sid), "open_ids: {open_ids:?}");
+
+    // Second call with worktree + reuse_existing is idempotent and reuses the tab.
+    let reused = win.rpc_ok(
+        "tab.open",
+        json!({
+            "workspace": "scp",
+            "worktree": "m3-inventory",
+            "reuse_existing": true,
+        }),
+    );
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["session_id"], wt_sid);
+}
+
+#[test]
+fn env_vars_are_injected_and_bracketed_paste_works() {
+    let tmp = TempDir::new("env-paste");
+    let mut win = ControlWindow::open("env-paste", None);
+    let expected_sock = win.socket.to_string_lossy().into_owned();
+
+    let ws = win.rpc_ok(
+        "workspace.create",
+        json!({
+            "folder": tmp.path().to_string_lossy(),
+            "name": "env-ws",
+        }),
+    );
+    let sid = ws["session_id"].as_u64().unwrap();
+
+    win.rpc_ok(
+        "tab.send",
+        json!({
+            "session_id": sid,
+            "text": "printf 'ENV:%s|%s|%s\\n' \"$HANGAR_SOCKET\" \"$HANGAR_WORKSPACE\" \"$HANGAR_SESSION_ID\"",
+            "enter": true,
+        }),
+    );
+    let expected_line = format!("ENV:{expected_sock}|env-ws|{sid}");
+    win.wait_screen_contains(sid, &expected_line);
+
+    // Test paste: true wraps text in bracketed paste markers (\x1b[200~ ... \x1b[201~).
+    let paste_tab = win.rpc_ok(
+        "tab.open",
+        json!({
+            "workspace": "env-ws",
+            "cmd": "stty -echo -icanon; echo READY_PASTE; exec cat -v",
+        }),
+    );
+    let paste_sid = paste_tab["session_id"].as_u64().unwrap();
+    win.wait_screen_contains(paste_sid, "READY_PASTE");
+
+    win.rpc_ok(
+        "tab.send",
+        json!({
+            "session_id": paste_sid,
+            "text": "hello paste",
+            "enter": false,
+            "paste": true,
+        }),
+    );
+    win.wait_screen_contains(paste_sid, "^[[200~hello paste^[[201~");
+}
+
+#[test]
+fn mcp_serve_io_end_to_end_against_live_control_socket() {
+    use std::io::Cursor;
+
+    let tmp = TempDir::new("mcp-e2e");
+    let group_dir = tmp.path().join("mcp-group");
+    let svc_dir = group_dir.join("service-a");
+    init_repo(&svc_dir, "main");
+
+    let mut win = ControlWindow::open("mcp-e2e", None);
+    let _ws = win.rpc_ok(
+        "workspace.create",
+        json!({
+            "folder": group_dir.to_string_lossy(),
+            "name": "mcp-ws",
+            "select": true,
+        }),
+    );
+
+    let mcp_call = |win: &mut ControlWindow, req: Value| -> Value {
+        let sock = win.socket.clone();
+        let mut input = serde_json::to_string(&req).expect("encode mcp request");
+        input.push('\n');
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut out = Vec::new();
+            let res = hangar::mcp::serve_io(Cursor::new(input.into_bytes()), &mut out, &sock)
+                .map(|()| String::from_utf8(out).expect("utf-8 mcp output"));
+            let _ = tx.send(res);
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(res) = rx.try_recv() {
+                let raw = res.expect("serve_io ok");
+                let line = raw.lines().next().expect("single JSON-RPC response line");
+                return serde_json::from_str(line).expect("valid JSON-RPC response");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for MCP serve_io response"
+            );
+            win.harness.take_wake(Duration::from_millis(10));
+        }
+    };
+
+    // 1. tools/list advertises all 24 tools.
+    let list_resp = mcp_call(
+        &mut win,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    );
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 24);
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"hangar_update_workspace"));
+    assert!(names.contains(&"hangar_pin_workspace"));
+    assert!(names.contains(&"hangar_sort_workspaces"));
+    assert!(names.contains(&"hangar_discover_workspace"));
+    assert!(names.contains(&"hangar_open_tab"));
+    assert!(names.contains(&"hangar_pin_tab"));
+    assert!(names.contains(&"hangar_move_tab"));
+    assert!(names.contains(&"hangar_sort_tabs"));
+    assert!(names.contains(&"hangar_read_screen"));
+    assert!(names.contains(&"hangar_close_tab"));
+
+    // 2. hangar_discover_workspace returns the group + service-a repo.
+    let disc_resp = mcp_call(
+        &mut win,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "hangar_discover_workspace",
+                "arguments": { "workspace": "mcp-ws" }
+            }
+        }),
+    );
+    assert_eq!(disc_resp["result"]["isError"], false);
+    let disc_text = disc_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let disc_json: Value = serde_json::from_str(disc_text).expect("discover JSON");
+    assert_eq!(disc_json["kind"], "group");
+    assert_eq!(disc_json["repos"][0]["name"], "service-a");
+    assert_eq!(disc_json["repos"][0]["branch"], "main");
+
+    // 3. hangar_open_tab opens a tab in service-a with cmd.
+    let open_resp = mcp_call(
+        &mut win,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "hangar_open_tab",
+                "arguments": {
+                    "workspace": "mcp-ws",
+                    "cwd": svc_dir.to_string_lossy(),
+                    "cmd": "echo hangar_mcp_e2e_ok"
+                }
+            }
+        }),
+    );
+    assert_eq!(open_resp["result"]["isError"], false);
+    let open_json: Value =
+        serde_json::from_str(open_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("open_tab JSON");
+    let sid = open_json["session_id"].as_u64().unwrap();
+    assert_eq!(open_json["workspace"], "mcp-ws");
+    assert_eq!(open_json["branch"], "main");
+
+    // 4. hangar_read_screen sees the command output as plain screen text.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_screen = String::new();
+    let mut saw_marker = false;
+    while Instant::now() < deadline {
+        let read_resp = mcp_call(
+            &mut win,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "hangar_read_screen",
+                    "arguments": { "session_id": sid, "lines": 80 }
+                }
+            }),
+        );
+        assert_eq!(read_resp["result"]["isError"], false);
+        let text = read_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if text.contains("hangar_mcp_e2e_ok") {
+            saw_marker = true;
+            break;
+        }
+        last_screen = text;
+        win.harness.take_wake(Duration::from_millis(20));
+    }
+    assert!(
+        saw_marker,
+        "timed out waiting for MCP hangar_read_screen output;\nlast:\n{last_screen}"
+    );
+
+    // 5. hangar_close_tab closes the session and subsequent status returns isError: true.
+    let close_resp = mcp_call(
+        &mut win,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "hangar_close_tab",
+                "arguments": { "session_id": sid }
+            }
+        }),
+    );
+    assert_eq!(close_resp["result"]["isError"], false);
+    let close_json: Value =
+        serde_json::from_str(close_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("close_tab JSON");
+    assert_eq!(close_json["closed"], true);
+
+    let missing_resp = mcp_call(
+        &mut win,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "hangar_tab_status",
+                "arguments": { "session_id": sid }
+            }
+        }),
+    );
+    assert_eq!(missing_resp["result"]["isError"], true);
+
+    // 6. hangar_update_workspace updates the workspace name and folder via MCP.
+    let new_dir = tmp.path().join("mcp-renamed-dir");
+    init_repo(&new_dir, "main");
+    let update_resp = mcp_call(
+        &mut win,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "hangar_update_workspace",
+                "arguments": {
+                    "workspace": "mcp-ws",
+                    "name": "mcp-updated",
+                    "folder": new_dir.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(update_resp["result"]["isError"], false);
+    let update_json: Value = serde_json::from_str(
+        update_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .expect("update_workspace JSON");
+    assert_eq!(update_json["name"], "mcp-updated");
+    assert_eq!(update_json["folder"], new_dir.to_string_lossy().as_ref());
+    assert_eq!(update_json["kind"], "repo");
+}
+
+#[test]
+fn workspace_update_rpc_validates_updates_and_persists_without_disturbing_tabs() {
+    let tmp = TempDir::new("ws-update");
+    let dir_a = tmp.path().join("alpha-folder");
+    let dir_b = tmp.path().join("beta-repo");
+    fs::create_dir_all(&dir_a).unwrap();
+    init_repo(&dir_b, "main");
+    let store_file = tmp.path().join("workspaces.json");
+
+    let mut win = ControlWindow::open("ws-update", Some(store_file.clone()));
+    let created = win.rpc_ok(
+        "workspace.create",
+        json!({
+            "folder": dir_a.to_string_lossy(),
+            "name": "original",
+            "select": true,
+        }),
+    );
+    let orig_sid = created["session_id"].as_u64().unwrap();
+    assert_eq!(created["kind"], "folder");
+
+    // Requires at least one of name or folder.
+    let err = win
+        .rpc("workspace.update", json!({ "workspace": "original" }))
+        .unwrap_err();
+    assert!(err.contains("at least one"), "{err}");
+
+    // Invalid folder is rejected without mutating state.
+    let missing = tmp.path().join("no-such-dir");
+    assert!(win
+        .rpc(
+            "workspace.update",
+            json!({ "workspace": "original", "folder": missing.to_string_lossy() })
+        )
+        .is_err());
+
+    // Update folder only (defaults to selected workspace) -> keeps existing name and updates kind.
+    let updated = win.rpc_ok(
+        "workspace.update",
+        json!({ "folder": dir_b.to_string_lossy() }),
+    );
+    assert_eq!(updated["index"], 1);
+    assert_eq!(updated["name"], "original");
+    assert_eq!(updated["folder"], dir_b.to_string_lossy().as_ref());
+    assert_eq!(updated["kind"], "repo");
+    assert_eq!(updated["tab_count"], 1);
+
+    // Existing running tab is untouched and still responds to tab.status.
+    let status = win.rpc_ok("tab.status", json!({ "session_id": orig_sid }));
+    assert_eq!(status["session_id"], orig_sid);
+
+    // Update name explicitly to "" -> derives basename from updated folder ("beta-repo").
+    let derived = win.rpc_ok("workspace.update", json!({ "workspace": 1, "name": "" }));
+    assert_eq!(derived["name"], "beta-repo");
+    assert_eq!(derived["folder"], dir_b.to_string_lossy().as_ref());
+
+    // Update name to a custom value.
+    let renamed = win.rpc_ok(
+        "workspace.update",
+        json!({ "workspace": "beta-repo", "name": "  Renamed Repo  " }),
+    );
+    assert_eq!(renamed["name"], "Renamed Repo");
+
+    // Verify persistence to workspaces.json.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let expected_folder = dir_b.to_string_lossy().into_owned();
+    loop {
+        if let Ok(bytes) = fs::read(&store_file) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                if val["workspaces"][1]["name"] == "Renamed Repo"
+                    && val["workspaces"][1]["folder"] == expected_folder
+                {
+                    break;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for workspace.update persistence"
+        );
+        win.harness.take_wake(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn rpc_tab_pin_reorders_reports_in_list_and_blocks_close() {
+    let mut win = ControlWindow::open("tab-pin", None);
+    let opened = win.rpc_ok("tab.open", json!({ "focus": true }));
+    let sid1 = opened["session_id"].as_u64().unwrap();
+
+    // Initially unpinned.
+    let list = win.rpc_ok("tab.list", json!({}));
+    let tabs = list["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0]["pinned"], false);
+    assert_eq!(tabs[1]["pinned"], false);
+    assert_eq!(tabs[1]["session_id"], sid1);
+
+    // Pin second tab -> moves to index 0 with pinned: true.
+    let pinned = win.rpc_ok("tab.pin", json!({ "session_id": sid1, "pinned": true }));
+    assert_eq!(pinned["session_id"], sid1);
+    assert_eq!(pinned["pinned"], true);
+    assert_eq!(pinned["index"], 0);
+
+    // tab.close must refuse pinned tab.
+    let close_err = win
+        .rpc("tab.close", json!({ "session_id": sid1 }))
+        .unwrap_err();
+    assert!(
+        close_err.contains("pinned"),
+        "expected pinned error, got: {close_err}"
+    );
+
+    // Toggle (omit pinned) -> unpins tab.
+    let toggled = win.rpc_ok("tab.pin", json!({ "session_id": sid1 }));
+    assert_eq!(toggled["pinned"], false);
+
+    // Now tab.close succeeds.
+    let closed = win.rpc_ok("tab.close", json!({ "session_id": sid1 }));
+    assert_eq!(closed["closed"], true);
+}
+
+#[test]
+fn rpc_workspace_and_tab_pin_move_sort_enforce_strict_partition() {
+    let tmp = TempDir::new("ws-tab-sort");
+    let d10 = tmp.path().join("qa-10");
+    let d2 = tmp.path().join("qa-2");
+    let d1 = tmp.path().join("qa-1");
+    let dev = tmp.path().join("devops");
+    for d in [&d10, &d2, &d1, &dev] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let mut win = ControlWindow::open("ws-tab-sort", None);
+    for (dir, name) in [(&d10, "qa-10"), (&d2, "qa-2"), (&dev, "devops")] {
+        win.rpc_ok(
+            "workspace.create",
+            json!({ "folder": dir.to_string_lossy(), "name": name, "select": false }),
+        );
+    }
+
+    // Pin "devops" -> moves to index 0; list reports workspace_sort, pinned, tab_sort.
+    let pinned_ws = win.rpc_ok(
+        "workspace.pin",
+        json!({ "workspace": "devops", "pinned": true }),
+    );
+    assert_eq!(pinned_ws["index"], 0);
+    assert_eq!(pinned_ws["pinned"], true);
+
+    // Moving unpinned workspace into pinned index 0 is rejected.
+    assert!(win
+        .rpc(
+            "workspace.move",
+            json!({ "workspace": "qa-10", "index": 0 })
+        )
+        .is_err());
+
+    // Sort workspaces by name -> pinned "devops" stays at 0; unpinned are ["home", "qa-2", "qa-10"].
+    let sorted_ws = win.rpc_ok("workspace.sort", json!({ "order": "name" }));
+    assert_eq!(sorted_ws["workspace_sort"], "name");
+    let ws_names: Vec<&str> = sorted_ws["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(ws_names, vec!["devops", "home", "qa-2", "qa-10"]);
+
+    // workspace.list reports workspace_sort: "name", pinned, and tab_sort.
+    let listed = win.rpc_ok("workspace.list", json!({}));
+    assert_eq!(listed["workspace_sort"], "name");
+    assert_eq!(listed["workspaces"][0]["pinned"], true);
+    assert_eq!(listed["workspaces"][0]["tab_sort"], "manual");
+
+    // Manual move in unpinned zone switches workspace_sort back to "manual".
+    let moved_ws = win.rpc_ok(
+        "workspace.move",
+        json!({ "workspace": "qa-10", "delta": -1 }),
+    );
+    assert_eq!(moved_ws["moved"], true);
+    assert_eq!(moved_ws["index"], 2);
+    assert_eq!(moved_ws["workspace_sort"], "manual");
+
+    // Open tabs in "qa-10" (qa-10, qa-2, qa-1), pin the first tab, sort tabs by name.
+    let t2 = win.rpc_ok(
+        "tab.open",
+        json!({ "workspace": "qa-10", "cwd": d2.to_string_lossy(), "focus": false }),
+    );
+    let t1 = win.rpc_ok(
+        "tab.open",
+        json!({ "workspace": "qa-10", "cwd": d1.to_string_lossy(), "focus": false }),
+    );
+    let sid2 = t2["session_id"].as_u64().unwrap();
+    let sid1 = t1["session_id"].as_u64().unwrap();
+
+    // Pin initial qa-10 tab (tab 0 of qa-10).
+    let ms10_tabs = win.rpc_ok("tab.list", json!({ "workspace": "qa-10" }));
+    let sid0 = ms10_tabs["tabs"][0]["session_id"].as_u64().unwrap();
+    win.rpc_ok("tab.pin", json!({ "session_id": sid0, "pinned": true }));
+
+    // Sort tabs by name -> pinned qa-10 stays at 0; unpinned become qa-1 (1), qa-2 (2).
+    let sorted_tabs = win.rpc_ok("tab.sort", json!({ "workspace": "qa-10", "order": "name" }));
+    assert_eq!(sorted_tabs["tab_sort"], "name");
+    let tab_sids: Vec<u64> = sorted_tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["session_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(tab_sids, vec![sid0, sid1, sid2]);
+
+    // Moving unpinned tab into pinned index 0 fails.
+    assert!(win
+        .rpc("tab.move", json!({ "session_id": sid2, "index": 0 }))
+        .is_err());
+
+    // Moving unpinned tab left within unpinned zone switches tab_sort back to manual.
+    let moved_tab = win.rpc_ok("tab.move", json!({ "session_id": sid2, "delta": -1 }));
+    assert_eq!(moved_tab["moved"], true);
+    assert_eq!(moved_tab["index"], 1);
+    assert_eq!(moved_tab["tab_sort"], "manual");
+}
+
+#[test]
+fn tab_close_soft_vs_force_closed_list_and_reopen_roundtrip() {
+    let tmp = TempDir::new("reopen-rpc");
+    let proj_dir = tmp.path().join("proj-a");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let mut win = ControlWindow::open("reopen-rpc", None);
+
+    // Initially no closed tabs; tab.reopen errors cleanly.
+    let closed0 = win.rpc_ok("tab.closed", json!({}));
+    assert_eq!(closed0["closed"].as_array().unwrap().len(), 0);
+    assert!(win.rpc("tab.reopen", json!({})).is_err());
+
+    let ws = win.rpc_ok(
+        "workspace.create",
+        json!({
+            "folder": proj_dir.to_string_lossy(),
+            "name": "proj-a",
+            "select": true,
+        }),
+    );
+    assert_eq!(ws["name"], "proj-a");
+
+    // Open a tab, set an env var, and verify it's live.
+    let tab = win.rpc_ok(
+        "tab.open",
+        json!({
+            "workspace": "proj-a",
+            "cwd": proj_dir.to_string_lossy(),
+            "cmd": "KEEP_RPC=still_here_99; echo \"START:$$:$KEEP_RPC\"",
+        }),
+    );
+    let sid = tab["session_id"].as_u64().unwrap();
+    let read_start = win.wait_screen_contains(sid, ":still_here_99");
+    let start_pid = read_start["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|line| {
+            let rest = line.strip_prefix("START:")?;
+            let pid = rest.split(':').next()?;
+            (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then(|| pid.to_owned())
+        })
+        .expect("START:<pid>:still_here_99 line present");
+
+    // Soft-close (default force: false) -> parked: true, listed as live: true in tab.closed.
+    let soft_closed = win.rpc_ok("tab.close", json!({ "session_id": sid }));
+    assert_eq!(soft_closed["closed"], true);
+    assert_eq!(soft_closed["forced"], false);
+    assert_eq!(soft_closed["parked"], true);
+
+    let closed_list = win.rpc_ok("tab.closed", json!({}));
+    let entries = closed_list["closed"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["index"], 0);
+    assert_eq!(entries[0]["workspace"], "proj-a");
+    assert_eq!(entries[0]["live"], true);
+
+    // Switch away to "home" workspace to verify LIFO reopen switches back to "proj-a".
+    win.rpc_ok("workspace.select", json!({ "workspace": "home" }));
+
+    // Reopen via tab.reopen -> Tier 1 live revival with same session_id, PID, and shell var!
+    let reopened = win.rpc_ok("tab.reopen", json!({}));
+    assert_eq!(reopened["session_id"], sid);
+    assert_eq!(reopened["workspace"], "proj-a");
+    assert_eq!(reopened["revived_live"], true);
+    assert_eq!(reopened["resumed_claude"], false);
+
+    win.rpc_ok(
+        "tab.send",
+        json!({
+            "session_id": sid,
+            "text": "echo \"AFTER:$$:$KEEP_RPC\"",
+            "enter": true,
+        }),
+    );
+    let expected_after = format!("AFTER:{start_pid}:still_here_99");
+    win.wait_screen_contains(sid, &expected_after);
+
+    // Now hard-close with force: true -> parked: false, listed as live: false in tab.closed.
+    let force_closed = win.rpc_ok("tab.close", json!({ "session_id": sid, "force": true }));
+    assert_eq!(force_closed["closed"], true);
+    assert_eq!(force_closed["forced"], true);
+    assert_eq!(force_closed["parked"], false);
+
+    let closed_list2 = win.rpc_ok("tab.closed", json!({}));
+    let entries2 = closed_list2["closed"].as_array().unwrap();
+    assert_eq!(entries2.len(), 1);
+    assert_eq!(entries2[0]["live"], false);
+
+    // Reopening after force close does Tier 2 cold reopen (new session_id, revived_live: false).
+    let cold = win.rpc_ok("tab.reopen", json!({}));
+    let cold_sid = cold["session_id"].as_u64().unwrap();
+    assert_ne!(cold_sid, sid);
+    assert_eq!(cold["workspace"], "proj-a");
+    assert_eq!(cold["revived_live"], false);
+    assert_eq!(cold["resumed_claude"], false);
+    let cold_status = win.rpc_ok("tab.status", json!({ "session_id": cold_sid }));
+    assert_eq!(
+        PathBuf::from(cold_status["path"].as_str().unwrap()),
+        proj_dir
+    );
+}
+
+#[test]
+fn control_plane_auto_nudge_msg_hub_and_target_resolution() {
+    let dir = TempDir::new("nudge-msg");
+    let ws_a = dir.path().join("alpha");
+    let ws_b = dir.path().join("beta");
+    fs::create_dir_all(&ws_a).unwrap();
+    fs::create_dir_all(&ws_b).unwrap();
+
+    let mut win = ControlWindow::open("nudge-msg", None);
+
+    // Unknown control method returns an error.
+    assert!(win.rpc("no.such.method", json!({})).is_err());
+
+    // Create two workspaces so we can test cross-workspace close, target resolution, and @all.
+    win.rpc_ok(
+        "workspace.create",
+        json!({ "folder": ws_a.to_string_lossy(), "name": "alpha" }),
+    );
+    win.rpc_ok(
+        "workspace.create",
+        json!({ "folder": ws_b.to_string_lossy(), "name": "beta" }),
+    );
+
+    // Open a second tab in alpha so alpha has 2 live sessions with the same folder name ("alpha"),
+    // while beta has exactly 1 tab so `beta:beta` resolves uniquely.
+    let t1 = win.rpc_ok("tab.open", json!({ "workspace": "alpha" }));
+    let sid1 = t1["session_id"].as_u64().unwrap();
+    let t2 = win.rpc_ok("tab.open", json!({ "workspace": "alpha" }));
+    let sid2 = t2["session_id"].as_u64().unwrap();
+    let beta_tabs = win.rpc_ok("tab.list", json!({ "workspace": "beta" }));
+    let sid3 = beta_tabs["tabs"][0]["session_id"].as_u64().unwrap();
+
+    // `config.auto_nudge`: query, string "on"/"off", bool true/false, invalid values.
+    assert_eq!(
+        win.rpc_ok("config.auto_nudge", json!({}))["auto_nudge"],
+        false
+    );
+    assert_eq!(
+        win.rpc_ok("config.auto_nudge", json!({ "enabled": "on" }))["auto_nudge"],
+        true
+    );
+    assert_eq!(
+        win.rpc_ok("config.auto_nudge", json!({ "enabled": "off" }))["auto_nudge"],
+        false
+    );
+    assert_eq!(
+        win.rpc_ok("config.auto_nudge", json!({ "enabled": true }))["auto_nudge"],
+        true
+    );
+    assert!(win
+        .rpc("config.auto_nudge", json!({ "enabled": "maybe" }))
+        .is_err());
+    assert!(win
+        .rpc("config.auto_nudge", json!({ "enabled": 123 }))
+        .is_err());
+
+    // `workspace.update` with `auto_nudge` (on/off/inherit + invalid + empty).
+    let upd = win.rpc_ok(
+        "workspace.update",
+        json!({ "workspace": "alpha", "auto_nudge": "off" }),
+    );
+    assert_eq!(upd["auto_nudge"], "off");
+    assert!(win
+        .rpc(
+            "workspace.update",
+            json!({ "workspace": "alpha", "auto_nudge": "bogus" })
+        )
+        .is_err());
+    assert!(win
+        .rpc(
+            "workspace.update",
+            json!({ "workspace": "alpha", "auto_nudge": 42 })
+        )
+        .is_err());
+    assert!(win
+        .rpc("workspace.update", json!({ "workspace": "alpha" }))
+        .is_err());
+
+    // `tab.auto_nudge`: by session_id, by numeric string target, by `ws:name`,
+    // ambiguous target, not-found target, invalid mode.
+    let tn = win.rpc_ok(
+        "tab.auto_nudge",
+        json!({ "session_id": sid1, "mode": "on" }),
+    );
+    assert_eq!(tn["auto_nudge"], "on");
+    assert_eq!(tn["auto_nudge_effective"], true);
+    let tn2 = win.rpc_ok(
+        "tab.auto_nudge",
+        json!({ "target": sid3.to_string(), "mode": "off" }),
+    );
+    assert_eq!(tn2["auto_nudge_effective"], false);
+    assert!(win
+        .rpc(
+            "tab.auto_nudge",
+            json!({ "target": "alpha:alpha", "mode": "inherit" })
+        )
+        .unwrap_err()
+        .contains("ambiguous_target"));
+    assert!(win
+        .rpc(
+            "tab.auto_nudge",
+            json!({ "target": "no-such-tab", "mode": "on" })
+        )
+        .unwrap_err()
+        .contains("not found"));
+    assert!(win
+        .rpc("tab.auto_nudge", json!({ "target": "1", "mode": "bad" }))
+        .is_err());
+    assert!(win
+        .rpc("tab.auto_nudge", json!({ "session_id": sid1 }))
+        .is_err());
+    assert!(win.rpc("tab.auto_nudge", json!({ "mode": "on" })).is_err());
+
+    // `tab.wait` (routes to tab_status via resolve_target_session).
+    let w = win.rpc_ok(
+        "tab.wait",
+        json!({ "target": "beta:beta", "caller_workspace": "beta" }),
+    );
+    assert_eq!(w["workspace"], "beta");
+
+    // `msg.send` to single target and `@all` (with `from_session_id`, `from_label`, `caller_workspace`),
+    // plus missing params errors, plus `msg.history` filtering.
+    assert!(win.rpc("msg.send", json!({ "message": "hi" })).is_err());
+    assert!(win.rpc("msg.send", json!({ "to": "1" })).is_err());
+
+    let sent_one = win.rpc_ok(
+        "msg.send",
+        json!({
+            "to": sid3.to_string(),
+            "message": "echo MSG_ONE",
+            "from_session_id": sid1,
+            "from_label": "worker-1",
+            "caller_workspace": "alpha",
+        }),
+    );
+    assert_eq!(sent_one["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(sent_one["deliveries"][0]["status"], "delivered");
+
+    let sent_all = win.rpc_ok(
+        "msg.send",
+        json!({
+            "to": "@all",
+            "message": "echo MSG_ALL",
+            "from_session_id": sid1,
+            "caller_workspace": "alpha",
+        }),
+    );
+    // alpha has at least 2 sessions; excluding from_session_id=sid1 leaves >= 1 delivery.
+    assert!(!sent_all["deliveries"].as_array().unwrap().is_empty());
+
+    let sent_no_from = win.rpc_ok(
+        "msg.send",
+        json!({
+            "to": sid2.to_string(),
+            "message": "echo MSG_ANON",
+        }),
+    );
+    assert_eq!(sent_no_from["deliveries"][0]["status"], "delivered");
+
+    let hist_all = win.rpc_ok("msg.history", json!({ "limit": 20 }));
+    assert!(hist_all["messages"].as_array().unwrap().len() >= 3);
+    let hist_ws = win.rpc_ok(
+        "msg.history",
+        json!({ "workspace": "beta", "session_id": sid3, "limit": 5 }),
+    );
+    assert!(!hist_ws["messages"].as_array().unwrap().is_empty());
+
+    // Closing a tab in a non-selected workspace exercises the background-workspace close path.
+    win.rpc_ok("workspace.select", json!({ "workspace": "beta" }));
+    let closed_bg = win.rpc_ok("tab.close", json!({ "session_id": sid2 }));
+    assert_eq!(closed_bg["closed"], true);
+
+    // Invalid workspace selector errors (`resolve_workspace_index`).
+    assert!(win
+        .rpc("workspace.select", json!({ "workspace": 999 }))
+        .is_err());
+    assert!(win
+        .rpc("workspace.select", json!({ "workspace": "nope" }))
+        .is_err());
+    assert!(win
+        .rpc("workspace.select", json!({ "workspace": true }))
+        .is_err());
+    assert!(win
+        .rpc("workspace.select", json!({ "workspace": "0" }))
+        .is_ok());
+}
+
+#[test]
+fn tab_list_and_reuse_existing_start_unstarted_restored_tab() {
+    let dir = TempDir::new("reuse-cold");
+    let ws0 = dir.path().join("ws0");
+    let ws1 = dir.path().join("ws1");
+    fs::create_dir_all(&ws0).unwrap();
+    fs::create_dir_all(&ws1).unwrap();
+
+    // Persist a saved file with 2 workspaces where ws1 is selected, leaving ws0's tab unstarted.
+    let store_path = dir.path().join("workspaces.json");
+    let saved = json!({
+        "version": 1,
+        "selected": 1,
+        "workspaces": [
+            {
+                "name": "cold-ws",
+                "folder": ws0.to_string_lossy(),
+                "selected": 0,
+                "tabs": [
+                    { "folder": ws0.to_string_lossy() }
+                ]
+            },
+            {
+                "name": "active-ws",
+                "folder": ws1.to_string_lossy(),
+                "selected": 0,
+                "tabs": [
+                    { "folder": ws1.to_string_lossy() }
+                ]
+            }
+        ]
+    });
+    fs::write(&store_path, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+
+    let mut win = ControlWindow::open("reuse-cold", Some(store_path));
+
+    // Listing tabs in cold-ws reports the unstarted restored tab (`session_id: null`).
+    let listed = win.rpc_ok("tab.list", json!({ "workspace": "cold-ws" }));
+    assert_eq!(listed["tabs"].as_array().unwrap().len(), 1);
+    assert!(listed["tabs"][0]["session_id"].is_null());
+
+    // `tab.open` with `reuse_existing: true` and `cwd: ws0` starts the unstarted tab in place!
+    let reused = win.rpc_ok(
+        "tab.open",
+        json!({
+            "workspace": "cold-ws",
+            "cwd": ws0.to_string_lossy(),
+            "reuse_existing": true,
+            "focus": false,
+            "cmd": "echo REUSED_COLD",
+        }),
+    );
+    assert_eq!(reused["reused"], true);
+    let sid = reused["session_id"].as_u64().unwrap();
+    win.wait_screen_contains(sid, "REUSED_COLD");
+
+    // Reusing an ALREADY-LIVE tab with `focus: true` and `cmd` exercises the live-reuse path.
+    let reused_live = win.rpc_ok(
+        "tab.open",
+        json!({
+            "workspace": "cold-ws",
+            "cwd": ws0.to_string_lossy(),
+            "reuse_existing": true,
+            "focus": true,
+            "cmd": "echo REUSED_LIVE",
+        }),
+    );
+    assert_eq!(reused_live["reused"], true);
+    assert_eq!(reused_live["session_id"].as_u64().unwrap(), sid);
+    win.wait_screen_contains(sid, "REUSED_LIVE");
+
+    // Additional control-plane error & validation branches across workspace.* and tab.*.
+    assert!(win.rpc("tab.reopen", json!({})).is_err());
+    assert!(win
+        .rpc("tab.focus", json!({ "session_id": 99999 }))
+        .is_err());
+    assert!(win
+        .rpc("tab.pin", json!({ "session_id": 99999, "pinned": true }))
+        .is_err());
+    assert!(win
+        .rpc("tab.move", json!({ "session_id": 99999, "delta": 1 }))
+        .is_err());
+    assert!(win
+        .rpc("tab.close", json!({ "session_id": 99999 }))
+        .is_err());
+    assert!(win
+        .rpc("tab.status", json!({ "session_id": 99999 }))
+        .is_err());
+    assert!(win.rpc("tab.read", json!({ "session_id": 99999 })).is_err());
+    assert!(win
+        .rpc("tab.send", json!({ "session_id": 99999, "text": "x" }))
+        .is_err());
+    assert!(win.rpc("tab.send", json!({ "session_id": sid })).is_err());
+    assert!(win
+        .rpc(
+            "tab.send",
+            json!({ "session_id": sid, "text": "pasted", "paste": true, "enter": false })
+        )
+        .is_ok());
+    assert!(win
+        .rpc("tab.read", json!({ "session_id": sid, "lines": 5 }))
+        .is_ok());
+    assert!(win
+        .rpc(
+            "workspace.create",
+            json!({ "folder": "/nonexistent-dir-xyz-999" })
+        )
+        .is_err());
+    assert!(win
+        .rpc(
+            "workspace.create",
+            json!({ "folder": ws1.to_string_lossy(), "name": "bg-ws", "select": false })
+        )
+        .is_ok());
+    assert!(win
+        .rpc("workspace.sort", json!({ "order": "bogus" }))
+        .is_err());
+    assert!(win
+        .rpc(
+            "tab.sort",
+            json!({ "workspace": "cold-ws", "order": "bogus" })
+        )
+        .is_err());
+    assert!(win
+        .rpc("workspace.move", json!({ "workspace": "cold-ws" }))
+        .is_err());
+    assert!(win
+        .rpc(
+            "workspace.move",
+            json!({ "workspace": "cold-ws", "delta": 1, "index": 0 })
+        )
+        .is_err());
+    assert!(win.rpc("tab.move", json!({ "session_id": sid })).is_err());
+    assert!(win
+        .rpc(
+            "tab.move",
+            json!({ "session_id": sid, "delta": 1, "index": 0 })
+        )
+        .is_err());
+    assert!(win
+        .rpc(
+            "workspace.update",
+            json!({ "workspace": "cold-ws", "folder": "/nonexistent-dir-xyz-999" })
+        )
+        .is_err());
+    assert!(win
+        .rpc(
+            "workspace.update",
+            json!({ "workspace": "cold-ws", "name": "" })
+        )
+        .is_ok());
+
+    // `workspace.create` without `name` derives name from folder basename.
+    let unnamed = win.rpc_ok(
+        "workspace.create",
+        json!({ "folder": ws0.to_string_lossy() }),
+    );
+    assert_eq!(unnamed["name"], "ws0");
+
+    // Pin/unpin toggles (`pinned: null`), pinned-zone move errors, and out-of-range index errors.
+    let wp = win.rpc_ok("workspace.pin", json!({ "workspace": 0 }));
+    assert_eq!(wp["pinned"], true);
+    assert!(win
+        .rpc("workspace.move", json!({ "workspace": 0, "index": 99 }))
+        .is_err());
+    assert!(win
+        .rpc("workspace.move", json!({ "workspace": 0, "index": 1 }))
+        .is_err());
+    assert!(win
+        .rpc("workspace.move", json!({ "workspace": 1, "index": 0 }))
+        .is_err());
+    let wp2 = win.rpc_ok("workspace.pin", json!({ "workspace": 0 }));
+    assert_eq!(wp2["pinned"], false);
+
+    // Tab pin toggle, pinned tab close refusal without `force: true`, and tab move zone errors.
+    let extra = win.rpc_ok("tab.open", json!({ "workspace": "ws0" }));
+    let extra_sid = extra["session_id"].as_u64().unwrap();
+    let tp = win.rpc_ok("tab.pin", json!({ "session_id": extra_sid }));
+    assert_eq!(tp["pinned"], true);
+    assert!(win
+        .rpc("tab.close", json!({ "session_id": extra_sid }))
+        .is_err());
+    assert!(win
+        .rpc("tab.move", json!({ "session_id": extra_sid, "index": 99 }))
+        .is_err());
+    assert!(win
+        .rpc("tab.move", json!({ "session_id": extra_sid, "index": 1 }))
+        .is_err());
+    let tp2 = win.rpc_ok("tab.pin", json!({ "session_id": extra_sid }));
+    assert_eq!(tp2["pinned"], false);
+    assert!(win
+        .rpc(
+            "tab.close",
+            json!({ "session_id": extra_sid, "force": true })
+        )
+        .is_ok());
+
+    // `workspace.discover` with numeric index and missing workspace error.
+    assert!(win
+        .rpc("workspace.discover", json!({ "workspace": 0 }))
+        .is_ok());
+    assert!(win
+        .rpc("workspace.discover", json!({ "workspace": 999 }))
+        .is_err());
+
+    // `tab.open` error branches: non-existent cwd, worktree on non-git folder.
+    assert!(win
+        .rpc(
+            "tab.open",
+            json!({ "workspace": "ws0", "cwd": "/nonexistent-hangar-cwd-xyz" })
+        )
+        .is_err());
+    assert!(win
+        .rpc(
+            "tab.open",
+            json!({ "workspace": "ws0", "worktree": "wt-fail" })
+        )
+        .is_err());
+    // `tab.sort` across all 4 orders on `ws0` + `workspace.sort` across all 4 orders.
+    for order in ["status", "name", "recent", "manual"] {
+        assert!(win
+            .rpc("tab.sort", json!({ "workspace": "ws0", "order": order }))
+            .is_ok());
+        assert!(win.rpc("workspace.sort", json!({ "order": order })).is_ok());
+    }
+    // `tab.move` and `workspace.move` with explicit valid `index`.
+    assert!(win
+        .rpc("workspace.move", json!({ "workspace": 1, "index": 0 }))
+        .is_ok());
+    assert!(win
+        .rpc("tab.move", json!({ "session_id": sid, "index": 0 }))
+        .is_ok());
+    // `workspace.update` with valid new `folder` only (no `name`).
+    assert!(win
+        .rpc(
+            "workspace.update",
+            json!({ "workspace": "ws0", "folder": ws1.to_string_lossy() })
+        )
+        .is_ok());
 }

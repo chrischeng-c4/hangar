@@ -1,6 +1,6 @@
 [package]
 name = "hangar"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -13,18 +13,19 @@ libc = "0.2"
 # The file that keeps the workspaces. Both are in the lock file already.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-surface = { git = "https://github.com/faberline/surface", rev = "19d763c3b65eeaec087ce9d54ee1d93bbdeffe21" }
-surface-app = { git = "https://github.com/faberline/surface", rev = "19d763c3b65eeaec087ce9d54ee1d93bbdeffe21" }
-surface-material = { git = "https://github.com/faberline/surface", rev = "19d763c3b65eeaec087ce9d54ee1d93bbdeffe21" }
-surface-platform = { git = "https://github.com/faberline/surface", rev = "19d763c3b65eeaec087ce9d54ee1d93bbdeffe21" }
-surface-wgpu = { git = "https://github.com/faberline/surface", rev = "19d763c3b65eeaec087ce9d54ee1d93bbdeffe21" }
+surface = { git = "https://github.com/faberline/surface", rev = "64d2f90348d5b24e59c532f310a5a53bc3b595d0" }
+surface-app = { git = "https://github.com/faberline/surface", rev = "64d2f90348d5b24e59c532f310a5a53bc3b595d0" }
+surface-material = { git = "https://github.com/faberline/surface", rev = "64d2f90348d5b24e59c532f310a5a53bc3b595d0" }
+surface-platform = { git = "https://github.com/faberline/surface", rev = "64d2f90348d5b24e59c532f310a5a53bc3b595d0" }
+surface-wgpu = { git = "https://github.com/faberline/surface", rev = "64d2f90348d5b24e59c532f310a5a53bc3b595d0" }
 # The width of a tab name. Surface and alacritty_terminal build both already.
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # Weave names the same Surface URL and revision as above. Keep them equal, or
 # Cargo builds two copies of Surface and their types do not match.
-weave-desktop = { git = "https://github.com/faberline/weave", rev = "84619590efebe96403a67db532b6a87db3508006" }
-weave-reactive = { git = "https://github.com/faberline/weave", rev = "84619590efebe96403a67db532b6a87db3508006" }
+weave-desktop = { git = "https://github.com/faberline/weave", rev = "8c1c45dda907c7142c35db87aa91e64a65d48b2e" }
+weave-reactive = { git = "https://github.com/faberline/weave", rev = "8c1c45dda907c7142c35db87aa91e64a65d48b2e" }
+weave-surface = { git = "https://github.com/faberline/weave", rev = "8c1c45dda907c7142c35db87aa91e64a65d48b2e", default-features = false, features = ["desktop"] }
 
 [features]
 # Serves the Surface devtools protocol (DOM queries, screenshots) on a loopback

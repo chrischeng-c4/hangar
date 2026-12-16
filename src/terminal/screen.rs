@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
+use alacritty_terminal::term::cell::{Cell as TermCell, Flags, LineLength};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
-use alacritty_terminal::vte::ansi::{self, Color as TermColor, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{
+    self, ClearMode, Color as TermColor, Handler, NamedColor, Rgb,
+};
 
 use super::snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
-    Position, Size, Snapshot,
+    LineSpan, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
 };
 use super::status::{self, ProgramStatus, Records, Signal};
 
@@ -415,10 +417,201 @@ impl Screen {
         self.cached = None;
     }
 
-    pub(super) fn invalidate(&mut self) {
+    /// Clears saved scrollback history and returns to the bottom of the screen.
+    pub(super) fn clear_scrollback(&mut self) {
+        self.term.clear_screen(ClearMode::Saved);
+        self.term.scroll_display(Scroll::Bottom);
+        self.events.take();
         self.cached = None;
     }
 
+    /// Scrolls the viewport so `pos.line` is visible, centered when possible.
+    pub(super) fn scroll_to_position(&mut self, pos: Position) {
+        let grid = self.term.grid();
+        let history = grid.history_size();
+        let rows = self.size.screen_lines();
+        let total = history + rows;
+        if total == 0 {
+            return;
+        }
+        let target_line = pos.line.min(total - 1);
+        let desired_top = target_line.saturating_sub(rows / 2).min(history);
+        let desired_offset = history - desired_top;
+        let current_offset = grid.display_offset();
+        let delta = desired_offset as i32 - current_offset as i32;
+        if delta != 0 {
+            self.term.scroll_display(Scroll::Delta(delta));
+            self.events.take();
+            self.cached = None;
+        }
+    }
+
+    /// Reads one physical row (0 = oldest line of history) with wide-character
+    /// spacers omitted and each character mapped back to its inclusive grid span.
+    pub(super) fn line_span(&self, line: usize) -> Option<LineSpan> {
+        let grid = self.term.grid();
+        let history = grid.history_size();
+        let total = history + self.size.screen_lines();
+        if line >= total {
+            return None;
+        }
+        let cols = self.size.columns();
+        let grid_row = &grid[Line(line as i32 - history as i32)];
+        let wrapped = cols > 0 && grid_row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        let occupied = grid_row.line_length().0.min(cols);
+        let mut text = String::with_capacity(occupied);
+        let mut cells = Vec::with_capacity(occupied);
+        for col in 0..occupied {
+            let cell = &grid_row[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let ch = if cell.flags.contains(Flags::HIDDEN) || cell.c == '\t' {
+                ' '
+            } else {
+                cell.c
+            };
+            let start = Position {
+                line,
+                column: col as u16,
+            };
+            let end_col = if cell.flags.contains(Flags::WIDE_CHAR) && col + 1 < cols {
+                (col + 1) as u16
+            } else {
+                col as u16
+            };
+            let end = Position {
+                line,
+                column: end_col,
+            };
+            text.push(ch);
+            cells.push((start, end));
+            if !cell.flags.contains(Flags::HIDDEN) && cell.c != '\t' {
+                if let Some(zerowidth) = cell.zerowidth() {
+                    for &zw in zerowidth {
+                        text.push(zw);
+                        cells.push((start, end));
+                    }
+                }
+            }
+        }
+        Some(LineSpan {
+            line,
+            text,
+            cells,
+            wrapped,
+        })
+    }
+
+    /// Reconstructs the full wrapped logical line containing `line`.
+    pub(super) fn logical_line(&self, line: usize) -> Option<LogicalLine> {
+        let grid = self.term.grid();
+        let history = grid.history_size();
+        let total = history + self.size.screen_lines();
+        if line >= total {
+            return None;
+        }
+        let cols = self.size.columns();
+        let is_wrapped = |l: usize| -> bool {
+            cols > 0
+                && grid[Line(l as i32 - history as i32)][Column(cols - 1)]
+                    .flags
+                    .contains(Flags::WRAPLINE)
+        };
+        let mut start_line = line;
+        while start_line > 0 && is_wrapped(start_line - 1) {
+            start_line -= 1;
+        }
+        let mut text = String::new();
+        let mut cells = Vec::new();
+        let mut end_line = start_line;
+        loop {
+            let span = self.line_span(end_line)?;
+            text.push_str(&span.text);
+            cells.extend(span.cells);
+            if !span.wrapped || end_line + 1 >= total {
+                break;
+            }
+            end_line += 1;
+        }
+        Some(LogicalLine {
+            start_line,
+            end_line,
+            text,
+            cells,
+        })
+    }
+
+    /// Searches across history and screen lines using smart-case matching
+    /// (case-insensitive unless `query` contains an uppercase character).
+    pub(super) fn search(&self, query: &str) -> Vec<SearchMatch> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let case_sensitive = query.chars().any(char::is_uppercase);
+        let needle: Vec<char> = if case_sensitive {
+            query.chars().collect()
+        } else {
+            query.chars().flat_map(char::to_lowercase).collect()
+        };
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let total = grid.history_size() + self.size.screen_lines();
+        let mut matches = Vec::new();
+        let mut haystack = Vec::new();
+        let mut char_to_cell = Vec::new();
+        let mut line = 0;
+        while line < total {
+            let Some(logical) = self.logical_line(line) else {
+                break;
+            };
+            line = logical.end_line + 1;
+            if logical.cells.is_empty() {
+                continue;
+            }
+            haystack.clear();
+            char_to_cell.clear();
+            for (cell_idx, ch) in logical.text.chars().enumerate() {
+                if case_sensitive {
+                    haystack.push(ch);
+                    char_to_cell.push(cell_idx);
+                } else {
+                    for lc in ch.to_lowercase() {
+                        haystack.push(lc);
+                        char_to_cell.push(cell_idx);
+                    }
+                }
+            }
+            let nlen = needle.len();
+            if haystack.len() < nlen {
+                continue;
+            }
+            let mut i = 0;
+            while i + nlen <= haystack.len() {
+                if haystack[i..i + nlen] == needle[..] {
+                    let first_cell = char_to_cell[i];
+                    let last_cell = char_to_cell[i + nlen - 1];
+                    matches.push(SearchMatch {
+                        start: logical.cells[first_cell].0,
+                        end: logical.cells[last_cell].1,
+                    });
+                    i += nlen;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        matches
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.cached = None;
+    }
     pub(super) fn set_exit(&mut self, status: ExitStatus) {
         self.exit = Some(status);
         self.cached = None;
@@ -446,6 +639,15 @@ impl Screen {
             cells.extend((0..self.size.columns()).map(|column| convert(&row[Column(column)])));
         }
         let mode = self.term.mode();
+        let mouse_mode = if mode.contains(TermMode::MOUSE_MOTION) {
+            MouseMode::Motion
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            MouseMode::Drag
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            MouseMode::Click
+        } else {
+            MouseMode::None
+        };
         Snapshot {
             size: self.size,
             cells: cells.into(),
@@ -456,6 +658,9 @@ impl Screen {
             alternate_screen: mode.contains(TermMode::ALT_SCREEN),
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
             application_cursor: mode.contains(TermMode::APP_CURSOR),
+            mouse_mode,
+            sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
+            alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
             keyboard_flags: self.keyboard.active(),
             history: grid.history_size(),
             scroll_offset: offset,
@@ -498,6 +703,7 @@ fn convert(cell: &TermCell) -> Cell {
         (Flags::DIM, CellFlags::DIM),
         (Flags::ITALIC, CellFlags::ITALIC),
         (Flags::STRIKEOUT, CellFlags::STRIKETHROUGH),
+        (Flags::WRAPLINE, CellFlags::WRAPLINE),
     ] {
         if cell.flags.intersects(from) {
             flags |= to;
@@ -510,8 +716,20 @@ fn convert(cell: &TermCell) -> Cell {
     } else {
         cell.c
     };
+    let extra = if cell
+        .flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
+        || cell.c == '\t'
+    {
+        None
+    } else {
+        cell.zerowidth()
+            .filter(|chars| !chars.is_empty())
+            .map(|chars| Arc::<str>::from(chars.iter().copied().collect::<String>()))
+    };
     Cell {
         character,
+        extra,
         foreground: color(cell.fg),
         background: color(cell.bg),
         flags,
@@ -533,5 +751,61 @@ fn color(color: TermColor) -> Color {
                 Color::Default
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::Size;
+
+    #[test]
+    fn keyboard_stack_overflow_modes_and_zerowidth_snapshot_edges() {
+        let mut ks = KeyboardStack::default();
+        // Set on empty stack (mode 1 and 2 push; mode 3 and unknown mode 9 are no-ops).
+        ks.set(0, 9, Some(10));
+        ks.set(1, 3, Some(10));
+        ks.set(1, 2, Some(10));
+        assert_eq!(ks.active(), KeyboardFlags::DISAMBIGUATE);
+        ks.pop(1);
+        assert_eq!(ks.active(), KeyboardFlags::NONE);
+        ks.set(1, 1, Some(10));
+        assert_eq!(ks.active(), KeyboardFlags::DISAMBIGUATE);
+        // Push past KEYBOARD_STACK_LIMIT to exercise eviction.
+        for i in 0..20 {
+            ks.push(1, Some(i));
+        }
+        ks.push(0, Some(99));
+        assert_eq!(ks.active(), KeyboardFlags::NONE);
+
+        // Screen with combining zerowidth mark (`e\u{0301}`), title set + reset, and total_lines.
+        let mut screen = Screen::new(
+            Size {
+                columns: 20,
+                rows: 4,
+            },
+            10,
+            None,
+        );
+        let mut parser = Parser::default();
+        screen.advance(
+            &mut parser,
+            b"\x1b]0;my-title\x07e\xcc\x81 hello\r\n",
+            || None,
+        );
+        let snap = screen.snapshot();
+        assert_eq!(snap.title.as_deref(), Some("my-title"));
+        assert!(screen.size.total_lines() >= 4);
+        assert!(screen.tail_lines(4).join("\n").contains("hello"));
+        let text = screen.text_between(
+            Position { line: 0, column: 0 },
+            Position { line: 0, column: 6 },
+        );
+        assert!(text.contains("e\u{0301}"));
+        EventListener::send_event(&screen.events, Event::ResetTitle);
+        screen.cached = None;
+        let _ = screen.handle_events();
+        let snap2 = screen.snapshot();
+        assert!(snap2.title.is_none());
     }
 }

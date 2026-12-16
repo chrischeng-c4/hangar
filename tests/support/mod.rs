@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use hangar::terminal::SpawnOptions;
 use hangar::{Launch, Reading};
 use surface::{CellGrid, ExtendedPaintOp, Rect, TextMeasurer};
-use surface_app::{Event, ImeEvent, Key, KeyPress, Modifiers, Runtime};
+use surface_app::{
+    Event, ImeEvent, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase, Runtime,
+};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 use weave_desktop::WeaveApp;
@@ -64,11 +66,48 @@ impl Window {
         })
     }
 
+    /// Like [`Window::tabs`] with an explicit soft-close `undo_grace`.
+    pub fn tabs_with_undo_grace(scripts: &[&str], undo_grace: Duration) -> Self {
+        let options: Vec<SpawnOptions> = scripts.iter().map(|script| sh(script)).collect();
+        let next = Cell::new(0);
+        Self::launching_with_undo_grace(
+            move || {
+                let index = next.get().min(options.len() - 1);
+                next.set(index + 1);
+                Ok(Launch {
+                    options: options[index].clone(),
+                    fallback: false,
+                })
+            },
+            undo_grace,
+        )
+    }
+
     pub fn launching(launch: impl Fn() -> Result<Launch, String> + 'static) -> Self {
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
             hangar::live_app(move || wake.wake(), launch, held)
+        });
+        Self { harness, clipboard }
+    }
+
+    /// Like [`Window::launching`] with an explicit soft-close `undo_grace`.
+    pub fn launching_with_undo_grace(
+        launch: impl Fn() -> Result<Launch, String> + 'static,
+        undo_grace: Duration,
+    ) -> Self {
+        let clipboard = Clipboard::memory();
+        let held = clipboard.clone();
+        let harness = Harness::open(1000., 600., move |wake| {
+            hangar::live_app_with_undo_grace(
+                move || wake.wake(),
+                launch,
+                held,
+                None,
+                None,
+                undo_grace,
+            )
         });
         Self { harness, clipboard }
     }
@@ -79,6 +118,27 @@ impl Window {
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
             hangar::live_app_at(move || wake.wake(), launch, held, file)
+        });
+        Self { harness, clipboard }
+    }
+
+    /// Like [`Window::keeping`] with an explicit soft-close `undo_grace`.
+    pub fn keeping_with_undo_grace(
+        launch: impl Fn() -> Result<Launch, String> + 'static,
+        file: PathBuf,
+        undo_grace: Duration,
+    ) -> Self {
+        let clipboard = Clipboard::memory();
+        let held = clipboard.clone();
+        let harness = Harness::open(1000., 600., move |wake| {
+            hangar::live_app_with_undo_grace(
+                move || wake.wake(),
+                launch,
+                held,
+                Some(file),
+                None,
+                undo_grace,
+            )
         });
         Self { harness, clipboard }
     }
@@ -179,6 +239,20 @@ impl Window {
         };
         assert_eq!(
             self.key(Key::Character(letter.into()), meta),
+            Routed::Shortcut
+        );
+        self.draw();
+        self.draw();
+    }
+
+    pub fn chord_shift(&mut self, letter: &str) {
+        let meta_shift = Modifiers {
+            meta: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            self.key(Key::Character(letter.into()), meta_shift),
             Routed::Shortcut
         );
         self.draw();
@@ -315,9 +389,67 @@ impl Window {
     pub fn pointer(&mut self, event: fn(f32, f32) -> Event, column: f32, row: f32) {
         self.draw();
         let (x, y) = self.origin_of(0);
+        let pos = (x + column * 8. + 1., y + row * 16. + 1.);
+        let input = match event(pos.0, pos.1) {
+            Event::PointerDown { x, y } => PointerInput {
+                phase: PointerPhase::Down,
+                button: Some(PointerButton::Primary),
+                position: (x, y),
+                bounds: Rect::default(),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            },
+            Event::PointerMove { x, y } => PointerInput {
+                phase: PointerPhase::Move,
+                button: Some(PointerButton::Primary),
+                position: (x, y),
+                bounds: Rect::default(),
+                modifiers: Modifiers::default(),
+                click_count: 0,
+            },
+            Event::PointerUp { x, y } => PointerInput {
+                phase: PointerPhase::Up,
+                button: Some(PointerButton::Primary),
+                position: (x, y),
+                bounds: Rect::default(),
+                modifiers: Modifiers::default(),
+                click_count: 0,
+            },
+            other => {
+                self.runtime_mut()
+                    .dispatch(other)
+                    .expect("the pointer is taken");
+                return;
+            }
+        };
         self.runtime_mut()
-            .dispatch(event(x + column * 8. + 1., y + row * 16. + 1.))
+            .dispatch_pointer_input(input)
             .expect("the pointer is taken");
+    }
+
+    /// Dispatches a raw [`PointerInput`] at terminal cell `(column, row)` on
+    /// session 0, matching how `surface-platform` delivers pointer events.
+    pub fn pointer_raw(
+        &mut self,
+        phase: PointerPhase,
+        button: Option<PointerButton>,
+        column: f32,
+        row: f32,
+        modifiers: Modifiers,
+        click_count: u8,
+    ) {
+        self.draw();
+        let (x, y) = self.origin_of(0);
+        self.runtime_mut()
+            .dispatch_pointer_input(PointerInput {
+                phase,
+                button,
+                position: (x + column * 8. + 1., y + row * 16. + 1.),
+                bounds: Rect::default(),
+                modifiers,
+                click_count,
+            })
+            .expect("the raw pointer event is taken");
     }
 
     /// Sends an input method event as the native host does, to the field

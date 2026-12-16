@@ -1,15 +1,55 @@
-//! Rate-limited background notifications when an agent session transitions into
-//! `Waiting` or `Done` while its tab is hidden or the Hangar window is unfocused.
+//! Rate-limited background notifications and macOS Dock attention when an
+//! agent session transitions into `Waiting`, `Failed`, `Done`, or exits with a
+//! non-zero status while its tab is hidden or the Hangar window is unfocused.
+//!
+//! Uses only `libc` and raw Objective-C runtime FFI (`objc_getClass`,
+//! `sel_registerName`, `objc_msgSend`) with zero extra crates. Real OS
+//! foreground detection is opt-in via [`enable_os_notifications`] so headless
+//! `Harness` tests, `--sample`, and `--smoke` never touch Cocoa or spawn
+//! `osascript`.
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::live::SessionId;
+use crate::terminal::ExitStatus;
 use crate::{Session, Status};
 
 /// Minimum interval between notifications for the same session.
 pub const MIN_NOTIFY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Only enabled by `main.rs` for real interactive GUI launches (not `--sample`,
+/// not `--smoke`, and never in unit or `Harness` tests).
+static OS_NOTIFICATIONS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables macOS foreground detection and Dock attention for real interactive
+/// GUI runs.
+pub fn enable_os_notifications() {
+    OS_NOTIFICATIONS_ENABLED.store(true, Ordering::Release);
+}
+
+/// Returns whether OS notifications have been enabled for this process.
+pub fn os_notifications_enabled() -> bool {
+    OS_NOTIFICATIONS_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns whether the macOS application is currently active (in foreground).
+/// Safe to call only when `OS_NOTIFICATIONS_ENABLED` is true.
+pub fn app_is_active() -> bool {
+    if !os_notifications_enabled() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_active()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
 
 /// A sanitized desktop notification ready for delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,25 +71,20 @@ impl Notifier for NoopNotifier {
     fn send(&self, _notification: &Notification) {}
 }
 
-/// Native macOS notification sender using `osascript` with argv parameters so
-/// untrusted OSC 7501 strings are never interpolated into AppleScript source.
+/// Native macOS notification sender using gentle Dock bounce plus a single
+/// background `osascript` worker with argv parameters so untrusted OSC 7501
+/// strings are never interpolated into AppleScript source.
 #[derive(Default)]
 pub struct MacOsNotifier;
 
 impl Notifier for MacOsNotifier {
     fn send(&self, notification: &Notification) {
-        let title = sanitize(&notification.title);
-        let body = sanitize(&notification.body);
-        std::thread::spawn(move || {
-            let _ = Command::new("/usr/bin/osascript")
-                .args([
-                    "-e",
-                    "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
-                    "--",
-                    &title,
-                    &body,
-                ])
-                .status();
+        if os_notifications_enabled() {
+            request_dock_attention();
+        }
+        dispatch_notification(Notification {
+            title: sanitize(&notification.title),
+            body: sanitize(&notification.body),
         });
     }
 }
@@ -62,8 +97,123 @@ fn sanitize(input: &str) -> String {
         .collect()
 }
 
+/// Requests gentle Dock bounce (`NSInformationalRequest = 10`) on macOS.
+fn request_dock_attention() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_dock_attention();
+    }
+}
+
+/// Sends `notification` to a single background delivery thread so the UI thread
+/// never blocks and `osascript` processes are always reaped.
+fn dispatch_notification(notification: Notification) {
+    #[cfg(target_os = "macos")]
+    {
+        static SENDER: OnceLock<mpsc::SyncSender<Notification>> = OnceLock::new();
+        let tx = SENDER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Notification>(32);
+            let _ = std::thread::Builder::new()
+                .name("hangar-notify".to_owned())
+                .spawn(move || {
+                    while let Ok(note) = rx.recv() {
+                        let _ = std::process::Command::new("/usr/bin/osascript")
+                            .args([
+                                "-e",
+                                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                                "--",
+                                &note.title,
+                                &note.body,
+                            ])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                });
+            tx
+        });
+        let _ = tx.try_send(notification);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = notification;
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::c_void;
+
+    /// `NSApplication.RequestUserAttentionType.informationalRequest`.
+    const NS_INFORMATIONAL_REQUEST: isize = 10;
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const libc::c_char) -> *mut c_void;
+        fn sel_registerName(name: *const libc::c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        static NSApp: *mut c_void;
+    }
+
+    extern "C" {
+        fn pthread_main_np() -> libc::c_int;
+    }
+
+    /// Returns `[NSApplication sharedApplication]` only when running on the
+    /// main thread and an `NSApplication` instance already exists.
+    unsafe fn shared_application() -> *mut c_void {
+        if pthread_main_np() == 0 || NSApp.is_null() {
+            return std::ptr::null_mut();
+        }
+        let cls = objc_getClass(c"NSApplication".as_ptr());
+        if cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        let sel = sel_registerName(c"sharedApplication".as_ptr());
+        let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(cls, sel)
+    }
+
+    pub fn is_active() -> bool {
+        // SAFETY: guarded to main thread with an already-initialized NSApp;
+        // `objc_msgSend` is cast to the exact non-variadic arm64/x86_64 ABI.
+        unsafe {
+            let app = shared_application();
+            if app.is_null() {
+                return true;
+            }
+            let sel = sel_registerName(c"isActive".as_ptr());
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            send(app, sel) != 0
+        }
+    }
+
+    pub fn request_dock_attention() {
+        // SAFETY: guarded to main thread with an already-initialized NSApp;
+        // `objc_msgSend` is cast to the exact non-variadic arm64/x86_64 ABI.
+        unsafe {
+            let app = shared_application();
+            if app.is_null() {
+                return;
+            }
+            let sel = sel_registerName(c"requestUserAttention:".as_ptr());
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> isize =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let _ = send(app, sel, NS_INFORMATIONAL_REQUEST);
+        }
+    }
+}
+
 struct SessionState {
     last_status: Status,
+    last_exit: Option<ExitStatus>,
     last_notified_at: Option<Instant>,
 }
 
@@ -92,8 +242,8 @@ impl NotificationTracker {
     }
 
     /// Evaluates a session update at `now` and returns a [`Notification`] when
-    /// a hidden tab (or unfocused window) transitions into `Waiting` or `Done`,
-    /// respecting [`MIN_NOTIFY_INTERVAL`].
+    /// a hidden tab (or unfocused window) transitions into `Waiting`, `Failed`,
+    /// `Done`, or a non-zero [`ExitStatus`], respecting [`MIN_NOTIFY_INTERVAL`].
     pub fn check(
         &mut self,
         id: SessionId,
@@ -103,14 +253,22 @@ impl NotificationTracker {
     ) -> Option<Notification> {
         let entry = self.sessions.entry(id).or_insert(SessionState {
             last_status: Status::Idle,
+            last_exit: None,
             last_notified_at: None,
         });
         let previous = entry.last_status;
+        let previous_exit = entry.last_exit;
         let current = session.status;
+        let current_exit = session.exit;
         entry.last_status = current;
+        entry.last_exit = current_exit;
 
-        let notifiable = matches!(current, Status::Waiting | Status::Failed | Status::Done);
-        if !notifiable || previous == current {
+        let failed_exit =
+            current_exit.is_some_and(|e| !e.success()) && previous_exit != current_exit;
+        let status_changed = matches!(current, Status::Waiting | Status::Failed | Status::Done)
+            && previous != current;
+
+        if !status_changed && !failed_exit {
             return None;
         }
         // Do not notify when the user is already viewing this tab in the focused window.
@@ -124,6 +282,20 @@ impl NotificationTracker {
             return None;
         }
         entry.last_notified_at = Some(now);
+
+        if failed_exit && !status_changed {
+            let title = format!(
+                "{} ({}) · Exited",
+                sanitize(session.name()),
+                session.program.label()
+            );
+            let body = match current_exit {
+                Some(ExitStatus::Code(code)) => format!("Session exited with code {code}"),
+                Some(ExitStatus::Signal(signal)) => format!("Session exited by signal {signal}"),
+                None => "Session exited with an error".to_owned(),
+            };
+            return Some(Notification { title, body });
+        }
 
         let reason = match (current, session.block_kind) {
             (Status::Waiting, Some(kind)) => kind.label(),
@@ -220,5 +392,58 @@ mod tests {
             .expect("unfocused active tab notifies");
         assert_eq!(n.title, "auth-service (agy) · Done");
         assert_eq!(n.body, "Session finished");
+    }
+
+    #[test]
+    fn nonzero_exit_notifies_once_in_background() {
+        let mut tracker = NotificationTracker::default();
+        let t0 = Instant::now();
+        let mut exited = session(Status::Idle, None, None);
+        exited.exit = Some(ExitStatus::Code(2));
+        let n = tracker
+            .check(3, false, &exited, t0)
+            .expect("non-zero exit should notify");
+        assert_eq!(n.title, "auth-service (agy) · Exited");
+        assert_eq!(n.body, "Session exited with code 2");
+
+        // Duplicate wake with the same exit code does not notify again.
+        assert!(tracker
+            .check(3, false, &exited, t0 + Duration::from_secs(30))
+            .is_none());
+    }
+
+    #[test]
+    fn os_notifications_disabled_by_default_in_tests() {
+        assert!(!os_notifications_enabled());
+        assert!(app_is_active());
+        NoopNotifier.send(&Notification {
+            title: "t".into(),
+            body: "b".into(),
+        });
+        assert_eq!(sanitize("a\x00b\nc"), "abc");
+
+        let mut tracker = NotificationTracker::default();
+        let t0 = Instant::now();
+
+        // Signal exit notification.
+        let mut sig_exit = session(Status::Idle, None, None);
+        sig_exit.exit = Some(ExitStatus::Signal(15));
+        let n = tracker.check(10, false, &sig_exit, t0).unwrap();
+        assert_eq!(n.body, "Session exited by signal 15");
+
+        // Waiting without block_kind or summary -> default body.
+        let wait_plain = session(Status::Waiting, None, None);
+        let n = tracker.check(11, false, &wait_plain, t0).unwrap();
+        assert_eq!(n.title, "auth-service (agy) · Waiting");
+        assert_eq!(n.body, "Waiting for reply");
+
+        // Failed without summary -> default error body, then forget resets state.
+        let failed = session(Status::Failed, None, None);
+        let n = tracker.check(12, false, &failed, t0).unwrap();
+        assert_eq!(n.title, "auth-service (agy) · Failed");
+        assert_eq!(n.body, "Agent reported error");
+        tracker.forget(12);
+        let n2 = tracker.check(12, false, &failed, t0).unwrap();
+        assert_eq!(n2.title, "auth-service (agy) · Failed");
     }
 }

@@ -34,7 +34,7 @@ pub(crate) struct Match<'a> {
     pub session_index: usize,
     pub workspace: &'a Workspace,
     pub session: &'a Session,
-    /// Byte range inside `session.name()` that matched the query, if any.
+    /// Byte range inside `session.display_name()` that matched the query, if any.
     pub name_match: Option<(usize, usize)>,
 }
 
@@ -64,10 +64,10 @@ impl Picker {
     /// Matching tabs across all workspaces.
     ///
     /// Order:
-    /// 1. Start-of-name matches
-    /// 2. Other tab-name matches
+    /// 1. Start-of-display-name matches (`session_name` or folder basename)
+    /// 2. Other display-name or folder-basename matches
     /// 3. Workspace-name matches
-    /// 4. Folder matches
+    /// 4. Branch or folder path matches
     ///
     /// Within each tier, original `(workspace, tab)` order is preserved so
     /// live status changes never jump the list.
@@ -94,8 +94,8 @@ impl Picker {
                     ));
                     continue;
                 }
-                let name = session.name();
-                if let Some(span) = find_case_insensitive(name, &needle) {
+                let display = session.display_name();
+                if let Some(span) = find_case_insensitive(display, &needle) {
                     let rank = if span.0 == 0 { 0 } else { 1 };
                     ranked.push((
                         rank,
@@ -105,6 +105,19 @@ impl Picker {
                             workspace,
                             session,
                             name_match: Some(span),
+                        },
+                    ));
+                } else if session.session_name.is_some()
+                    && find_case_insensitive(session.name(), &needle).is_some()
+                {
+                    ranked.push((
+                        1,
+                        Match {
+                            workspace_index,
+                            session_index,
+                            workspace,
+                            session,
+                            name_match: None,
                         },
                     ));
                 } else if ws_lower.contains(&needle) {
@@ -118,7 +131,12 @@ impl Picker {
                             name_match: None,
                         },
                     ));
-                } else if session.folder.to_lowercase().contains(&needle) {
+                } else if session
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| b.to_lowercase().contains(&needle))
+                    || session.folder.to_lowercase().contains(&needle)
+                {
                     ranked.push((
                         3,
                         Match {
@@ -340,7 +358,7 @@ fn row_view(index: usize, m: &Match<'_>, selected: bool, state: Shared, ui: &Ui)
         ON_SURFACE_VARIANT
     };
 
-    let name = m.session.name();
+    let name = m.session.display_name();
     let name_view = match m.name_match {
         Some((start, end)) if start < end && end <= name.len() => {
             let mut parts = Vec::new();
@@ -378,7 +396,16 @@ fn row_view(index: usize, m: &Match<'_>, selected: bool, state: Shared, ui: &Ui)
             mono(m.session.program.label(), 11., OUTLINE),
         ],
     );
-    let bottom_line = mono(&m.session.folder, 11., sub_ink);
+    let bottom_line = match &m.session.branch {
+        Some(branch) => inline(
+            8.,
+            [
+                mono(&m.session.folder, 11., sub_ink),
+                text(branch, 11., OUTLINE),
+            ],
+        ),
+        None => mono(&m.session.folder, 11., sub_ink),
+    };
     let body = group(
         "",
         Style::column().grow(1.).clip(true),

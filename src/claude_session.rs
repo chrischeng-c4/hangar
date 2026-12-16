@@ -1,18 +1,229 @@
-//! Active Claude Code JSONL transcript discovery and assistant-turn extraction.
+//! Zero-subprocess detection of the Claude Code session running under a tab's
+//! shell process tree.
 //!
-//! Used by auto-nudge (#36) to read the latest assistant message cleanly from
-//! `~/.claude/projects/<encoded-cwd>/*.jsonl` without terminal wrapping or ANSI
-//! noise, with a fallback helper for trailing terminal lines when no JSONL
-//! transcript is present.
+//! Claude Code records its active session metadata in
+//! `$HOME/.claude/sessions/<pid>.json` as `{"sessionId": "<id>", ...}`. We walk
+//! the macOS process tree rooted at the tab's shell PID via `libproc`
+//! (`proc_listpids` + `proc_pidinfo(PROC_PIDTBSDINFO)`) and read any matching
+//! `<pid>.json` without spawning subprocesses.
 
 use std::collections::hash_map::DefaultHasher;
-use std::fs::File;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::c_int;
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader};
+use std::io::{Read, Seek, SeekFrom};
+use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::Value;
+
+const MAX_SESSION_ID_LEN: usize = 128;
+const PROC_ALL_PIDS: u32 = 1;
+
+/// Active Claude Code session metadata parsed from `$HOME/.claude/sessions/<pid>.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeSessionInfo {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+/// Validates that `id` is a safe Claude Code session identifier:
+/// non-empty, at most 128 bytes, containing only ASCII alphanumeric characters,
+/// `'-'`, or `'_'` (preventing any shell metacharacter injection when written
+/// to a tab's PTY as `claude --resume <id>`).
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Default Claude Code sessions metadata directory (`$HOME/.claude/sessions`).
+pub fn default_sessions_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join(".claude/sessions"))
+}
+
+/// Detects the active Claude Code session running in `shell_pid` or any of
+/// its live descendant processes using the default `$HOME/.claude/sessions`
+/// directory.
+pub fn for_process_tree(shell_pid: u32) -> Option<ClaudeSessionInfo> {
+    let sessions_dir = default_sessions_dir()?;
+    for_process_tree_in(shell_pid, &sessions_dir)
+}
+
+/// Detects the active Claude Code session running in `shell_pid` or any of
+/// its live descendant processes using `sessions_dir`.
+pub fn for_process_tree_in(shell_pid: u32, sessions_dir: &Path) -> Option<ClaudeSessionInfo> {
+    if shell_pid == 0 {
+        return None;
+    }
+    let session_pids = session_file_pids(sessions_dir);
+    if session_pids.is_empty() {
+        return None;
+    }
+    let edges = list_pid_ppid();
+    let tree = descendants_bfs(shell_pid, &edges);
+    let matching: Vec<u32> = tree
+        .into_iter()
+        .filter(|pid| session_pids.contains(pid))
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    read_session_in(sessions_dir, &matching)
+}
+
+/// Reads `<sessions_dir>/<pid>.json` for each PID in `pids` (ordered shallowest
+/// to deepest) and returns the best valid Claude Code session (`sessionId` and
+/// optional trimmed `name`), preferring the highest `startedAt` timestamp and
+/// breaking ties in favor of the deepest matching PID.
+pub fn read_session_in(sessions_dir: &Path, pids: &[u32]) -> Option<ClaudeSessionInfo> {
+    let mut best: Option<((u64, usize), ClaudeSessionInfo)> = None;
+    for (idx, &pid) in pids.iter().enumerate() {
+        if pid == 0 {
+            continue;
+        }
+        let path = sessions_dir.join(format!("{pid}.json"));
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(id) = json.get("sessionId").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_valid_session_id(id) {
+            continue;
+        }
+        let name = json
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let started_at = json.get("startedAt").and_then(Value::as_u64).unwrap_or(0);
+        let key = (started_at, idx);
+        if best.as_ref().is_none_or(|(prev, _)| key > *prev) {
+            best = Some((
+                key,
+                ClaudeSessionInfo {
+                    id: id.to_owned(),
+                    name,
+                },
+            ));
+        }
+    }
+    best.map(|(_, info)| info)
+}
+
+/// Lists numeric `<pid>.json` stems present in `sessions_dir`, avoiding full
+/// OS process enumeration when no Claude sessions exist.
+fn session_file_pids(sessions_dir: &Path) -> HashSet<u32> {
+    let Ok(entries) = fs::read_dir(sessions_dir) else {
+        return HashSet::new();
+    };
+    let mut out = HashSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = text.strip_suffix(".json") else {
+            continue;
+        };
+        if let Ok(pid) = stem.parse::<u32>() {
+            if pid > 0 {
+                out.insert(pid);
+            }
+        }
+    }
+    out
+}
+
+/// Walks `(pid, ppid)` edges breadth-first from `root_pid`, returning
+/// `[root_pid, children..., grandchildren...]` without duplicates.
+fn descendants_bfs(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
+    if root_pid == 0 {
+        return Vec::new();
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, ppid) in edges {
+        if pid > 0 && ppid > 0 && pid != ppid {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    for kids in children.values_mut() {
+        kids.sort_unstable();
+    }
+    let mut order = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        order.push(pid);
+        if let Some(kids) = children.get(&pid) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Enumerates `(pid, ppid)` for live processes on macOS via `libproc`.
+fn list_pid_ppid() -> Vec<(u32, u32)> {
+    // SAFETY: Standard macOS libproc `proc_listpids` + `proc_pidinfo` calls.
+    unsafe {
+        let bytes = libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0);
+        if bytes <= 0 {
+            return Vec::new();
+        }
+        let capacity = (bytes as usize / size_of::<libc::pid_t>()) + 64;
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        let written = libc::proc_listpids(
+            PROC_ALL_PIDS,
+            0,
+            pids.as_mut_ptr().cast(),
+            (pids.len() * size_of::<libc::pid_t>()) as c_int,
+        );
+        if written <= 0 {
+            return Vec::new();
+        }
+        let count = written as usize / size_of::<libc::pid_t>();
+        let mut out = Vec::with_capacity(count);
+        for &pid in &pids[..count] {
+            if pid <= 0 {
+                continue;
+            }
+            let mut bsd: libc::proc_bsdinfo = zeroed();
+            let bsd_sz = size_of::<libc::proc_bsdinfo>() as c_int;
+            if libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut bsd).cast(),
+                bsd_sz,
+            ) == bsd_sz
+            {
+                out.push((pid as u32, bsd.pbi_ppid));
+            }
+        }
+        out
+    }
+}
+
+/// Maximum tail window read on the first pass when reverse-scanning a Claude
+/// Code `.jsonl` transcript (avoids loading multi-megabyte transcripts into
+/// memory on every `Working -> Done` transition).
+const JSONL_TAIL_WINDOW_BYTES: u64 = 256 * 1024;
 
 /// Extracted latest assistant turn for a Claude Code session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,15 +254,34 @@ pub fn default_projects_dir() -> Option<PathBuf> {
 /// Resolves the latest assistant turn for `cwd` under `$HOME/.claude/projects`.
 pub fn find_latest_assistant_turn(cwd: &Path) -> Option<AssistantTurn> {
     let base = default_projects_dir()?;
-    find_latest_assistant_turn_in(&base, cwd)
+    find_latest_assistant_turn_for_session(&base, cwd, None)
 }
 
-/// Resolves the latest assistant turn for `cwd` under an explicit `projects_dir`
-/// (configurable for isolated unit tests).
+/// Resolves the latest assistant turn for `cwd` under an explicit `projects_dir`.
 pub fn find_latest_assistant_turn_in(projects_dir: &Path, cwd: &Path) -> Option<AssistantTurn> {
+    find_latest_assistant_turn_for_session(projects_dir, cwd, None)
+}
+
+/// Resolves the latest assistant turn for `cwd`, preferring the exact
+/// `<session_id>.jsonl` transcript when `session_id` is known (preventing
+/// cross-tab misreads when multiple Claude Code tabs share the same folder),
+/// and falling back to the newest `.jsonl` file in the project directory.
+pub fn find_latest_assistant_turn_for_session(
+    projects_dir: &Path,
+    cwd: &Path,
+    session_id: Option<&str>,
+) -> Option<AssistantTurn> {
     let dir = projects_dir.join(encode_project_dir(cwd));
+    if let Some(id) = session_id.filter(|id| is_valid_session_id(id)) {
+        let exact = dir.join(format!("{id}.jsonl"));
+        if exact.is_file() {
+            if let Some(turn) = extract_latest_assistant_turn_from_file(&exact) {
+                return Some(turn);
+            }
+        }
+    }
     let mut best: Option<(SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+    for entry in fs::read_dir(&dir).ok()?.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
@@ -69,11 +299,42 @@ pub fn find_latest_assistant_turn_in(projects_dir: &Path, cwd: &Path) -> Option<
 }
 
 /// Reverse-scans a Claude Code `.jsonl` transcript file and extracts the latest
-/// `type == "assistant"` record.
+/// `type == "assistant"` record, starting with a 256 KiB tail seek so large
+/// transcripts are not loaded completely into memory.
 pub fn extract_latest_assistant_turn_from_file(path: &Path) -> Option<AssistantTurn> {
-    let file = File::open(path).ok()?;
-    let lines: Vec<String> = BufReader::new(file).lines().map_while(Result::ok).collect();
-    for line in lines.iter().rev() {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+
+    let mut window = JSONL_TAIL_WINDOW_BYTES.min(file_len);
+    loop {
+        let start = file_len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::with_capacity((file_len - start) as usize);
+        file.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let slice = if start > 0 {
+            match text.find('\n') {
+                Some(idx) => &text[idx + 1..],
+                None => "",
+            }
+        } else {
+            &text
+        };
+        if let Some(turn) = scan_jsonl_tail(slice) {
+            return Some(turn);
+        }
+        if start == 0 {
+            return None;
+        }
+        window = window.saturating_mul(4).min(file_len);
+    }
+}
+
+fn scan_jsonl_tail(text: &str) -> Option<AssistantTurn> {
+    for line in text.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -177,69 +438,247 @@ fn hash_text(text: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn encodes_project_dir_matching_claude_code_convention() {
-        assert_eq!(
-            encode_project_dir(Path::new("/Users/alice/dev/my_app")),
-            "-Users-alice-dev-my-app"
-        );
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hangar-claude-session-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
-    fn extracts_latest_assistant_turn_and_detects_ask_user_question() {
-        let tmp =
-            std::env::temp_dir().join(format!("hangar-claude-session-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let cwd = Path::new("/tmp/sample/repo");
-        let project_dir = tmp.join(encode_project_dir(cwd));
-        std::fs::create_dir_all(&project_dir).unwrap();
+    fn validates_session_ids_and_rejects_shell_injection() {
+        assert!(is_valid_session_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_valid_session_id("sess_ABC123-xyz"));
+        assert!(is_valid_session_id(&"a".repeat(128)));
 
-        let jsonl = project_dir.join("session-1.jsonl");
-        std::fs::write(
-            &jsonl,
+        assert!(!is_valid_session_id(""));
+        assert!(!is_valid_session_id(&"a".repeat(129)));
+        assert!(!is_valid_session_id("abc; rm -rf /"));
+        assert!(!is_valid_session_id("abc && touch /tmp/x"));
+        assert!(!is_valid_session_id("abc$(id)"));
+        assert!(!is_valid_session_id("abc`id`"));
+        assert!(!is_valid_session_id("abc def"));
+        assert!(!is_valid_session_id("abc\ndef"));
+        assert!(!is_valid_session_id("abc\"def"));
+        assert!(!is_valid_session_id("abc'def"));
+        assert!(!is_valid_session_id("../etc/passwd"));
+        assert!(!is_valid_session_id("中文"));
+    }
+
+    fn info(id: &str, name: Option<&str>) -> ClaudeSessionInfo {
+        ClaudeSessionInfo {
+            id: id.to_owned(),
+            name: name.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn read_session_in_parses_valid_and_ignores_missing_or_bad_files() {
+        let dir = scratch("basic");
+        assert_eq!(read_session_in(&dir, &[101, 202]), None);
+
+        fs::write(dir.join("101.json"), b"not json").unwrap();
+        fs::write(dir.join("102.json"), br#"{"pid":102}"#).unwrap();
+        fs::write(dir.join("103.json"), br#"{"sessionId": 12345}"#).unwrap();
+        assert_eq!(read_session_in(&dir, &[101, 102, 103]), None);
+
+        fs::write(
+            dir.join("202.json"),
+            br#"{"pid":202,"sessionId":"550e8400-e29b-41d4-a716-446655440000","cwd":"/tmp"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_session_in(&dir, &[101, 102, 103, 202]),
+            Some(info("550e8400-e29b-41d4-a716-446655440000", None))
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_session_in_parses_name_trims_whitespace_and_ignores_empty() {
+        let dir = scratch("name");
+        fs::write(
+            dir.join("101.json"),
+            br#"{"pid":101,"sessionId":"sess-named","name":"  qa:console  "}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_session_in(&dir, &[101]),
+            Some(info("sess-named", Some("qa:console")))
+        );
+
+        fs::write(
+            dir.join("102.json"),
+            br#"{"pid":102,"sessionId":"sess-empty-name","name":"   "}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_session_in(&dir, &[102]),
+            Some(info("sess-empty-name", None))
+        );
+
+        fs::write(
+            dir.join("103.json"),
+            br#"{"pid":103,"sessionId":"sess-non-string-name","name":42}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_session_in(&dir, &[103]),
+            Some(info("sess-non-string-name", None))
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_session_in_rejects_unsafe_ids_and_keeps_valid_fallback() {
+        let dir = scratch("unsafe");
+        fs::write(
+            dir.join("100.json"),
+            br#"{"sessionId":"safe-id_01","startedAt":1000}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("200.json"),
+            br#"{"sessionId":"bad;touch /tmp/pwn","startedAt":9999}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_session_in(&dir, &[100, 200]),
+            Some(info("safe-id_01", None))
+        );
+        assert_eq!(read_session_in(&dir, &[200]), None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_session_in_prefers_most_recent_started_at_then_deepest_pid() {
+        let dir = scratch("multi");
+        // Without startedAt: later (deeper) PID wins.
+        fs::write(dir.join("10.json"), br#"{"sessionId":"outer-sess"}"#).unwrap();
+        fs::write(dir.join("20.json"), br#"{"sessionId":"inner-sess"}"#).unwrap();
+        assert_eq!(
+            read_session_in(&dir, &[10, 20]),
+            Some(info("inner-sess", None))
+        );
+
+        // With startedAt: newer startedAt wins even if earlier in pids slice.
+        fs::write(
+            dir.join("10.json"),
+            br#"{"sessionId":"newer-sess","name":"qa:api","startedAt":2000}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("20.json"),
+            br#"{"sessionId":"older-sess","name":"qa:old","startedAt":1000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_session_in(&dir, &[10, 20]),
+            Some(info("newer-sess", Some("qa:api")))
+        );
+
+        // Tie on startedAt: deeper PID wins.
+        fs::write(
+            dir.join("20.json"),
+            br#"{"sessionId":"same-time-deeper","startedAt":2000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_session_in(&dir, &[10, 20]),
+            Some(info("same-time-deeper", None))
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn descendants_bfs_orders_shallow_to_deep_and_handles_cycles() {
+        let edges = vec![
+            (10, 1),
+            (20, 10),
+            (21, 10),
+            (30, 20),
+            (40, 999), // unrelated
+            (10, 30),  // synthetic cycle
+        ];
+        assert_eq!(descendants_bfs(10, &edges), vec![10, 20, 21, 30]);
+        assert!(descendants_bfs(0, &edges).is_empty());
+    }
+
+    #[test]
+    fn for_process_tree_in_finds_current_process_session() {
+        let dir = scratch("self-pid");
+        let pid = std::process::id();
+        fs::write(
+            dir.join(format!("{pid}.json")),
+            br#"{"sessionId":"self-session-uuid-1234","name":"qa:console"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            for_process_tree_in(pid, &dir),
+            Some(info("self-session-uuid-1234", Some("qa:console")))
+        );
+        assert_eq!(for_process_tree_in(0, &dir), None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn transcript_extraction_handles_exact_id_large_tail_ask_user_and_edge_cases() {
+        let dir = scratch("transcript-cov");
+        let cwd = Path::new("/tmp/hangar-proj-cov");
+        let proj_dir = dir.join(encode_project_dir(cwd));
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        // Empty file returns None.
+        let empty = proj_dir.join("empty.jsonl");
+        fs::write(&empty, b"").unwrap();
+        assert!(extract_latest_assistant_turn_from_file(&empty).is_none());
+
+        // Exact `<session_id>.jsonl` with AskUserQuestion tool_use block, blank lines, and bad JSON.
+        let exact = proj_dir.join("sess-exact-123.jsonl");
+        fs::write(
+            &exact,
             concat!(
-                r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}"#,
+                "\nnot-json\n",
+                r#"{"type":"user","message":{"content":"hi"}}"#,
                 "\n",
-                r#"{"type":"assistant","uuid":"a1","message":{"id":"msg_1","content":[{"type":"text","text":"請選擇：\n1. A\n2. B"}]}}"#,
-                "\n",
-                r#"{"type":"progress","data":"ignored"}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion"},{"type":"text","text":"Which one?"}]}}"#,
                 "\n"
             ),
         )
         .unwrap();
+        let turn = find_latest_assistant_turn_for_session(&dir, cwd, Some("sess-exact-123"))
+            .expect("exact transcript turn");
+        assert!(turn.used_ask_user_question);
+        assert_eq!(turn.text, "Which one?");
 
-        let turn = find_latest_assistant_turn_in(&tmp, cwd).unwrap();
-        assert_eq!(turn.turn_key, "a1");
-        assert!(!turn.used_ask_user_question);
-        assert!(turn.text.contains("請選擇"));
-
-        // Append a newer turn that invokes AskUserQuestion.
-        let mut content = std::fs::read_to_string(&jsonl).unwrap();
-        content.push_str(
-            r#"{"type":"assistant","uuid":"a2","message":{"id":"msg_2","content":[{"type":"text","text":"Picking option"},{"type":"tool_use","name":"AskUserQuestion","input":{}}]}}"#,
-        );
+        // Large file (> 256 KiB) where assistant record is near the front so tail seek expands window.
+        let big = proj_dir.join("sess-big-456.jsonl");
+        let mut content = String::new();
+        content.push_str(r#"{"type":"assistant","message":{"content":"early string content"}}"#);
         content.push('\n');
-        std::fs::write(&jsonl, content).unwrap();
+        let filler = format!("{}\n", r#"{"type":"progress","data":"xxxxxxxxxx"}"#);
+        while content.len() < 300_000 {
+            content.push_str(&filler);
+        }
+        fs::write(&big, &content).unwrap();
+        let big_turn = find_latest_assistant_turn_for_session(&dir, cwd, Some("sess-big-456"))
+            .expect("expanded window turn");
+        assert_eq!(big_turn.text, "early string content");
+        assert!(!big_turn.used_ask_user_question);
 
-        let turn2 = find_latest_assistant_turn_in(&tmp, cwd).unwrap();
-        assert_eq!(turn2.turn_key, "a2");
-        assert!(turn2.used_ask_user_question);
+        // `find_latest_assistant_turn` with non-existent cwd returns None cleanly.
+        assert!(find_latest_assistant_turn(Path::new("/nonexistent-hangar-dir-xyz")).is_none());
 
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn tail_lines_fallback_extracts_non_empty_trailing_text() {
-        let lines = vec![
-            "".into(),
-            "Option A: fast".into(),
-            "Option B: safe".into(),
-            "Which option do you prefer?".into(),
-            "   ".into(),
-        ];
-        let turn = from_tail_lines(&lines).unwrap();
-        assert!(turn.turn_key.starts_with("tail:"));
-        assert!(!turn.used_ask_user_question);
-        assert!(turn.text.contains("Which option do you prefer?"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

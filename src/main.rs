@@ -7,11 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hangar::auto_nudge::{attach_auto_nudge, AutoNudgeConfig};
-use hangar::cli::{self, CallerContext, Command};
-use hangar::control::{attach_control_plane, default_socket_path, ControlClient};
 use hangar::daemon::{default_pty_socket_path, DaemonServer};
 use hangar::daemon_client::DaemonClient;
-use hangar::mcp;
 use surface_app::Runtime;
 use surface_platform::{Clipboard, HostConfig, HostError, Options};
 
@@ -30,35 +27,8 @@ fn main() -> ExitCode {
         return run_daemon_cli(&args[2..]);
     }
 
-    match cli::parse_args(&args[1..]) {
-        Ok(Some(Command::Mcp)) => match mcp::serve_stdio() {
-            Ok(()) => return ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("hangar mcp: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-        Ok(Some(cmd)) => {
-            let client = ControlClient::from_env();
-            let caller = CallerContext::from_env();
-            match cli::execute(cmd, &client, &caller) {
-                Ok(out) => {
-                    if !out.is_empty() {
-                        println!("{out}");
-                    }
-                    return ExitCode::SUCCESS;
-                }
-                Err(err) => {
-                    eprintln!("hangar: {err}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(err) => {
-            eprintln!("hangar: {err}");
-            return ExitCode::from(2);
-        }
+    if let Some(code) = hangar::cli::maybe_run(&args) {
+        return ExitCode::from(code as u8);
     }
 
     match run_gui(&args) {
@@ -109,17 +79,6 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 Err(err) => {
                     eprintln!("hangard: failed to start at {}: {err}", socket.display());
                     return ExitCode::FAILURE;
-                }
-            };
-            let ctl_socket = default_socket_path();
-            let _ctl_server = match attach_control_plane(server.state().clone(), &ctl_socket) {
-                Ok(ctl) => Some(ctl),
-                Err(err) => {
-                    eprintln!(
-                        "hangard: warning: failed to bind control plane at {}: {err}",
-                        ctl_socket.display()
-                    );
-                    None
                 }
             };
             let _auto_nudge = attach_auto_nudge(server.state().clone(), AutoNudgeConfig::default());
@@ -197,9 +156,15 @@ fn run_gui(args: &[String]) -> Result<(), HostError> {
     for font in hangar::fonts() {
         config = config.with_font(font);
     }
+    for path in hangar::system_fallback_font_paths() {
+        config = config.with_font_file(path);
+    }
     surface_platform::run_with_host_config(config, move |wake, _| {
         let wake = move || wake.wake();
         let (launch, clipboard) = (hangar::shell_launch, Clipboard::system());
+        if !sample && !smoke {
+            hangar::notify::enable_os_notifications();
+        }
         let app = if sample {
             hangar::app(wake, hangar::Hangar::default())
         } else if smoke {

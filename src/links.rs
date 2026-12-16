@@ -1,0 +1,971 @@
+//! URL and file path link detection on terminal lines, and non-blocking open.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::input;
+use crate::terminal::{Position, Snapshot};
+use crate::transport::SessionTransport;
+
+/// Maximum logical lines to scan above or below the clicked row when extracting
+/// a multi-line `! <shell command>` block.
+const MAX_BANG_BLOCK_SCAN: usize = 30;
+
+/// A link found under a terminal cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    Url(String),
+    File {
+        path: PathBuf,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+    /// A Claude Code `! <shell command>` block ready to inject into the terminal.
+    BangCommand(String),
+}
+
+/// Detects a URL, existing file path, or `! <shell command>` block under `pos`
+/// in `terminal`, reconstructing wrapped logical lines so multi-row URLs,
+/// paths, and bang commands stay intact.
+pub fn detect_at(
+    transport: &dyn SessionTransport,
+    cwd: &Path,
+    pos: Position,
+) -> Option<LinkTarget> {
+    let logical = transport.logical_line(pos.line)?;
+    if let Some(char_index) = logical
+        .cells
+        .iter()
+        .position(|&(start, end)| start <= pos && pos <= end)
+    {
+        if let Some(target) = detect_in_line(&logical.text, char_index, cwd) {
+            return Some(target);
+        }
+    }
+    detect_bang_block(transport, &logical).map(LinkTarget::BangCommand)
+}
+
+/// Detects a URL or existing file path at `char_index` within a logical line.
+pub(crate) fn detect_in_line(line: &str, char_index: usize, cwd: &Path) -> Option<LinkTarget> {
+    let (target_byte, ch) = line.char_indices().nth(char_index)?;
+    if ch.is_whitespace() {
+        return None;
+    }
+    if let Some(url) = find_url_at(line, target_byte) {
+        return Some(LinkTarget::Url(url));
+    }
+    find_file_at(line, target_byte, cwd)
+}
+
+/// Opens `target` via macOS `/usr/bin/open` without blocking the UI thread.
+/// `BangCommand` targets are injected directly into the terminal by [`crate::live::Live`].
+pub fn open_target(target: &LinkTarget) {
+    let arg = match target {
+        LinkTarget::Url(url) => url.as_str().into(),
+        LinkTarget::File { path, .. } => path.as_os_str().to_os_string(),
+        LinkTarget::BangCommand(_) => return,
+    };
+    if let Ok(mut child) = Command::new("/usr/bin/open")
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        // Reap off the UI thread so `/usr/bin/open` neither blocks nor leaves a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
+    let mut offset = 0;
+    while offset < line.len() {
+        let rest = &line[offset..];
+        let next = [rest.find("https://"), rest.find("http://")]
+            .into_iter()
+            .flatten()
+            .min()?;
+        let start = offset + next;
+        let scheme_len = if line[start..].starts_with("https://") {
+            "https://".len()
+        } else {
+            "http://".len()
+        };
+        let preceded_by_word = line[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        if preceded_by_word {
+            offset = start + scheme_len;
+            continue;
+        }
+        let raw_end = line[start..]
+            .char_indices()
+            .find(|&(_, c)| {
+                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
+            })
+            .map_or(line.len(), |(idx, _)| start + idx);
+        let candidate = trim_url_trailing(&line[start..raw_end]);
+        let end = start + candidate.len();
+        if candidate.len() > scheme_len
+            && !candidate[scheme_len..].starts_with('/')
+            && start <= target_byte
+            && target_byte < end
+        {
+            return Some(candidate.to_owned());
+        }
+        offset = raw_end.max(start + scheme_len);
+    }
+    None
+}
+
+/// Strips sentence/delimiter punctuation from a URL while preserving balanced
+/// parentheses and square brackets (e.g. Wikipedia and Markdown links).
+fn trim_url_trailing(mut url: &str) -> &str {
+    while let Some(last) = url.chars().next_back() {
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '}' => true,
+            ')' => {
+                let open = url.chars().filter(|&c| c == '(').count();
+                let close = url.chars().filter(|&c| c == ')').count();
+                close > open
+            }
+            ']' => {
+                let open = url.chars().filter(|&c| c == '[').count();
+                let close = url.chars().filter(|&c| c == ']').count();
+                close > open
+            }
+            _ => false,
+        };
+        if !strip {
+            break;
+        }
+        url = &url[..url.len() - last.len_utf8()];
+    }
+    url
+}
+
+fn find_file_at(line: &str, target_byte: usize, cwd: &Path) -> Option<LinkTarget> {
+    let tok_start = line[..target_byte]
+        .rfind(char::is_whitespace)
+        .map_or(0, |idx| {
+            let ch = line[idx..].chars().next().unwrap();
+            idx + ch.len_utf8()
+        });
+    let tok_end = line[target_byte..]
+        .find(char::is_whitespace)
+        .map_or(line.len(), |idx| target_byte + idx);
+
+    let (start, end) = trim_token_wrappers(line, tok_start, tok_end);
+    if target_byte < start || target_byte >= end {
+        return None;
+    }
+    let token = &line[start..end];
+    if let Some(target) = parse_file_candidate(token, cwd) {
+        return Some(target);
+    }
+    if let Some(stripped) = token.strip_prefix("file://") {
+        if let Some(target) = parse_file_candidate(stripped, cwd) {
+            return Some(target);
+        }
+    }
+    if let Some(eq) = token.find('=') {
+        let rhs_start = start + eq + 1;
+        if target_byte >= rhs_start && rhs_start < end {
+            let (s, e) = trim_token_wrappers(line, rhs_start, end);
+            if target_byte >= s && target_byte < e {
+                return parse_file_candidate(&line[s..e], cwd);
+            }
+        }
+    }
+    None
+}
+
+fn trim_token_wrappers(line: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+    while start < end {
+        let ch = line[start..end].chars().next().unwrap();
+        if matches!(ch, '"' | '\'' | '`' | '(' | '[' | '{' | '<') {
+            start += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    while start < end {
+        let ch = line[start..end].chars().next_back().unwrap();
+        if matches!(
+            ch,
+            '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | '.' | '?' | '!' | ':'
+        ) {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+fn parse_file_candidate(raw: &str, cwd: &Path) -> Option<LinkTarget> {
+    if raw.is_empty() {
+        return None;
+    }
+    // Try `path:line:col` first, then `path:line`, then plain `path`.
+    if let Some((prefix, last)) = raw.rsplit_once(':') {
+        if let Ok(num1) = last.parse::<u32>() {
+            if let Some((path_part, line_str)) = prefix.rsplit_once(':') {
+                if let Ok(line_num) = line_str.parse::<u32>() {
+                    if let Some(path) = resolve_existing_path(path_part, cwd) {
+                        return Some(LinkTarget::File {
+                            path,
+                            line: Some(line_num),
+                            column: Some(num1),
+                        });
+                    }
+                }
+            }
+            if let Some(path) = resolve_existing_path(prefix, cwd) {
+                return Some(LinkTarget::File {
+                    path,
+                    line: Some(num1),
+                    column: None,
+                });
+            }
+        }
+    }
+    resolve_existing_path(raw, cwd).map(|path| LinkTarget::File {
+        path,
+        line: None,
+        column: None,
+    })
+}
+
+fn resolve_existing_path(candidate: &str, cwd: &Path) -> Option<PathBuf> {
+    if candidate.is_empty() || candidate == "." || candidate == ".." {
+        return None;
+    }
+    let resolved = if candidate.starts_with('/') {
+        PathBuf::from(candidate)
+    } else if let Some(rest) = candidate.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")?;
+        PathBuf::from(home).join(rest)
+    } else if candidate.contains('/') || has_extension_shape(candidate) {
+        cwd.join(candidate)
+    } else {
+        return None;
+    };
+    if !resolved.exists() {
+        return None;
+    }
+    Some(std::fs::canonicalize(&resolved).unwrap_or(resolved))
+}
+
+fn has_extension_shape(candidate: &str) -> bool {
+    let Some((stem, ext)) = candidate.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn detect_bang_block(
+    transport: &dyn SessionTransport,
+    clicked: &crate::terminal::LogicalLine,
+) -> Option<String> {
+    if clicked.text.trim().is_empty() {
+        return None;
+    }
+    let mut above: Vec<String> = Vec::new();
+    let mut cursor = clicked.start_line;
+    for _ in 0..MAX_BANG_BLOCK_SCAN {
+        if cursor == 0 {
+            break;
+        }
+        let Some(prev) = transport.logical_line(cursor - 1) else {
+            break;
+        };
+        if prev.text.trim().is_empty() {
+            break;
+        }
+        let is_header = is_bang_header(&prev.text);
+        above.push(prev.text);
+        cursor = prev.start_line;
+        if is_header {
+            break;
+        }
+    }
+    above.reverse();
+    let clicked_idx = above.len();
+    let mut lines = above;
+    lines.push(clicked.text.clone());
+
+    let mut next_line = clicked.end_line + 1;
+    for _ in 0..MAX_BANG_BLOCK_SCAN {
+        let Some(next) = transport.logical_line(next_line) else {
+            break;
+        };
+        if next.text.trim().is_empty() {
+            break;
+        }
+        lines.push(next.text);
+        next_line = next.end_line + 1;
+    }
+
+    detect_bang_block_in_lines(&lines, clicked_idx)
+}
+
+/// A visible `! <shell command>` block on the terminal viewport, ready for
+/// floating Run / Copy overlay buttons.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleBangBlock {
+    /// First visible viewport row (`0..rows`) of this `! <cmd>` block.
+    pub start_row: u16,
+    /// Last visible viewport row (`0..rows`) of this `! <cmd>` block.
+    pub end_row: u16,
+    /// Clean, unwrapped shell command (without the leading `"! "`).
+    pub command: String,
+}
+
+/// Scans the visible terminal viewport in `snapshot` for `! <shell command>`
+/// blocks (single-line, PTY-wrapped, or TUI hard-wrapped).
+///
+/// Blocks overlapping the active cursor row or sitting inside an interactive
+/// Claude Code input box are skipped so buttons never float over the user's
+/// live typing line.
+pub fn visible_bang_blocks(snapshot: &Snapshot) -> Vec<VisibleBangBlock> {
+    if snapshot.size.rows == 0 || snapshot.size.columns == 0 {
+        return Vec::new();
+    }
+    let logical = visible_logical_lines(snapshot);
+    let texts: Vec<String> = logical.iter().map(|line| line.text.clone()).collect();
+    let cursor_row = snapshot.cursor_cell.map(|(_, row)| row);
+
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < logical.len() {
+        if !is_bang_header(&texts[i]) {
+            i += 1;
+            continue;
+        }
+        let Some((end_idx, command)) = extract_bang_block_from_header(&texts, i) else {
+            i += 1;
+            continue;
+        };
+        let start_row = logical[i].start_row;
+        let end_row = logical[end_idx].end_row;
+
+        let overlaps_cursor = cursor_row.is_some_and(|cr| start_row <= cr && cr <= end_row);
+        if !overlaps_cursor && !is_interactive_prompt_bang(&texts, i, end_idx) {
+            blocks.push(VisibleBangBlock {
+                start_row,
+                end_row,
+                command,
+            });
+        }
+        i = end_idx + 1;
+    }
+    blocks
+}
+
+struct VisibleLogicalLine {
+    start_row: u16,
+    end_row: u16,
+    text: String,
+}
+
+fn visible_logical_lines(snapshot: &Snapshot) -> Vec<VisibleLogicalLine> {
+    let rows = snapshot.size.rows;
+    let mut lines = Vec::new();
+    let mut row = 0u16;
+    while row < rows {
+        let start_row = row;
+        let mut text = String::new();
+        loop {
+            for cell in snapshot.row(row) {
+                if cell.character != '\0' {
+                    text.push(cell.character);
+                    if let Some(extra) = &cell.extra {
+                        text.push_str(extra);
+                    }
+                }
+            }
+            if !snapshot.row_wrapped(row) || row + 1 >= rows {
+                break;
+            }
+            row += 1;
+        }
+        let end_row = row;
+        lines.push(VisibleLogicalLine {
+            start_row,
+            end_row,
+            text: text.trim_end().to_owned(),
+        });
+        row += 1;
+    }
+    lines
+}
+
+/// Extracts and unwraps a `! <shell command>` block containing `lines[clicked_idx]`.
+pub(crate) fn detect_bang_block_in_lines(lines: &[String], clicked_idx: usize) -> Option<String> {
+    if clicked_idx >= lines.len() || lines[clicked_idx].trim().is_empty() {
+        return None;
+    }
+    // Locate the `! <cmd>` header at or above `clicked_idx`.
+    let mut header_idx = None;
+    for i in (0..=clicked_idx).rev() {
+        if lines[i].trim().is_empty()
+            || is_horizontal_divider(&lines[i])
+            || is_prompt_line(&lines[i])
+        {
+            break;
+        }
+        if is_bang_header(&lines[i]) {
+            header_idx = Some(i);
+            break;
+        }
+    }
+    let header_idx = header_idx?;
+    let (end_idx, command) = extract_bang_block_from_header(lines, header_idx)?;
+    // Ensure the clicked line actually belonged to the extracted block.
+    (clicked_idx <= end_idx).then_some(command)
+}
+
+fn extract_bang_block_from_header(lines: &[String], header_idx: usize) -> Option<(usize, String)> {
+    let header = lines.get(header_idx)?;
+    if !is_bang_header(header) {
+        return None;
+    }
+    let header_indent = leading_spaces(header);
+
+    let mut block: Vec<&str> = vec![header.as_str()];
+    for line in &lines[header_idx + 1..] {
+        if line.trim().is_empty()
+            || is_bang_header(line)
+            || is_horizontal_divider(line)
+            || is_prompt_line(line)
+        {
+            break;
+        }
+        let indent = leading_spaces(line);
+        if indent < header_indent {
+            break;
+        }
+        if indent == header_indent && !looks_like_shell_continuation(&block, line) {
+            break;
+        }
+        block.push(line.as_str());
+    }
+
+    let end_idx = header_idx + block.len() - 1;
+    let command = input::unwrap_bang_command(&block.join("\n"))?;
+    Some((end_idx, command))
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.chars().take_while(|&c| c == ' ' || c == '\t').count()
+}
+
+fn is_bang_header(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let Some(rest) = trimmed.strip_prefix("! ") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    if rest.is_empty() || rest.starts_with("for bash mode") {
+        return false;
+    }
+    rest.chars().next().is_some_and(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '$' | '(' | '"' | '\'')
+    })
+}
+
+fn is_horizontal_divider(line: &str) -> bool {
+    let trimmed = line.trim();
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if !matches!(ch, '─' | '━' | '═' | '┄' | '┅' | '┈' | '┉') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 8
+}
+
+fn is_prompt_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    trimmed.starts_with(['❯', '›'])
+}
+
+fn is_interactive_prompt_bang(lines: &[String], header_idx: usize, end_idx: usize) -> bool {
+    let prev_is_divider = header_idx > 0 && is_horizontal_divider(&lines[header_idx - 1]);
+    let next_is_divider = lines
+        .get(end_idx + 1)
+        .is_some_and(|l| is_horizontal_divider(l))
+        || (lines.get(end_idx + 1).is_some_and(|l| l.trim().is_empty())
+            && lines
+                .get(end_idx + 2)
+                .is_some_and(|l| is_horizontal_divider(l)));
+    let unindented = leading_spaces(&lines[header_idx]) == 0;
+    (prev_is_divider && (next_is_divider || unindented)) || (next_is_divider && unindented)
+}
+
+fn looks_like_shell_continuation(block: &[&str], next: &str) -> bool {
+    let trimmed = next.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let joined = block.join(" ");
+    // If a `for`/`while`/`until` loop or `if` block has not closed yet, keep reading.
+    let has_open_loop = (joined.contains("for ") || joined.contains("while "))
+        && !joined.trim_end().ends_with("done");
+    let has_open_if = joined.contains("if ") && !joined.trim_end().ends_with("fi");
+    let prev = block.last().copied().unwrap_or("").trim_end();
+    if has_open_loop || has_open_if || prev.ends_with(['\\', '|', '&', ';', '-', '_', '/', '=']) {
+        return true;
+    }
+    // Continuation starting with shell flags, operators, or IDs (not capitalized prose).
+    trimmed.starts_with(['-', '|', '&', ';', '/', '.'])
+        || trimmed.starts_with("hitl_")
+        || trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::Terminal;
+    use crate::transport::InProcessTransport;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hangar-links-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn detects_http_and_https_urls_with_balanced_parens_and_trailing_punct() {
+        let cwd = Path::new("/tmp");
+        let line = "See https://en.wikipedia.org/wiki/Rust_(programming_language).";
+        let idx = line.find("wikipedia").unwrap();
+        assert_eq!(
+            detect_in_line(line, idx, cwd),
+            Some(LinkTarget::Url(
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)".into()
+            ))
+        );
+
+        let wrapped = "(check https://example.com/path_(a)_(b)?q=1&x=2), thanks!";
+        let idx = wrapped.find("example").unwrap();
+        assert_eq!(
+            detect_in_line(wrapped, idx, cwd),
+            Some(LinkTarget::Url(
+                "https://example.com/path_(a)_(b)?q=1&x=2".into()
+            ))
+        );
+
+        let markdown = "Read [the docs](http://docs.rs/hangar/0.1.0/) now";
+        let idx = markdown.find("docs.rs").unwrap();
+        assert_eq!(
+            detect_in_line(markdown, idx, cwd),
+            Some(LinkTarget::Url("http://docs.rs/hangar/0.1.0/".into()))
+        );
+
+        // Clicking outside the URL returns None.
+        assert_eq!(detect_in_line(line, 0, cwd), None);
+        assert_eq!(detect_in_line(line, line.len() - 1, cwd), None);
+    }
+
+    #[test]
+    fn detects_relative_absolute_and_line_col_file_paths() {
+        let dir = scratch_dir("files");
+        let nested = dir.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let canon = std::fs::canonicalize(&file).unwrap();
+
+        // Relative path with :line:col (compiler output).
+        let line = "  --> src/main.rs:42:7: error";
+        let idx = line.find("main.rs").unwrap();
+        assert_eq!(
+            detect_in_line(line, idx, &dir),
+            Some(LinkTarget::File {
+                path: canon.clone(),
+                line: Some(42),
+                column: Some(7),
+            })
+        );
+
+        // ./ relative path with :line.
+        let dot_line = "open ./src/main.rs:12.";
+        let idx = dot_line.find("./src").unwrap();
+        assert_eq!(
+            detect_in_line(dot_line, idx, &dir),
+            Some(LinkTarget::File {
+                path: canon.clone(),
+                line: Some(12),
+                column: None,
+            })
+        );
+
+        // Absolute path.
+        let abs_line = format!("path is {}", canon.display());
+        let idx = abs_line.find('/').unwrap();
+        assert_eq!(
+            detect_in_line(&abs_line, idx + 2, &dir),
+            Some(LinkTarget::File {
+                path: canon.clone(),
+                line: None,
+                column: None,
+            })
+        );
+
+        // ../ relative path from nested dir.
+        let parent_line = "see ../src/main.rs";
+        let idx = parent_line.find("..").unwrap();
+        assert_eq!(
+            detect_in_line(parent_line, idx, &nested),
+            Some(LinkTarget::File {
+                path: canon.clone(),
+                line: None,
+                column: None,
+            })
+        );
+
+        // Non-existent file returns None.
+        let missing = "see src/does_not_exist.rs:10";
+        assert_eq!(
+            detect_in_line(missing, missing.find("src").unwrap(), &dir),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_home_relative_file_path() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        let marker = format!(".hangar-link-test-{}", std::process::id());
+        let file = home.join(&marker);
+        // Skip cleanly if sandbox blocks writes to $HOME.
+        if std::fs::write(&file, "ok").is_err() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&file).unwrap();
+        let line = format!("config: ~/{marker}:3");
+        let idx = line.find('~').unwrap();
+        let found = detect_in_line(&line, idx + 2, Path::new("/tmp"));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(
+            found,
+            Some(LinkTarget::File {
+                path: canon,
+                line: Some(3),
+                column: None,
+            })
+        );
+    }
+
+    #[test]
+    fn detects_wrapped_url_and_file_path_in_real_pty() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use crate::terminal::SpawnOptions;
+
+        let dir = scratch_dir("pty-wrap");
+        let deep = dir.join("very_long_directory_name/nested_module");
+        std::fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("implementation_file.rs");
+        std::fs::write(&file, "pub fn ok() {}\n").unwrap();
+        let canon = std::fs::canonicalize(&file).unwrap();
+
+        let url = "https://example.com/docs/very/long/path/that/wraps/across/rows_(v2)";
+        let rel = "very_long_directory_name/nested_module/implementation_file.rs:14:2";
+        let script = format!("printf '{url}\\n{rel}\\nDONE\\n'");
+        let mut opts = SpawnOptions::new("/bin/sh", &dir)
+            .args(["-c", &script])
+            .env("PATH", "/usr/bin:/bin")
+            .size(24, 12);
+        opts.inherit_env = false;
+
+        let (tx, rx) = mpsc::channel();
+        let terminal = Terminal::spawn(opts, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let snap = loop {
+            let snap = terminal.snapshot();
+            if snap.exit.is_some() && snap.text().contains("DONE") {
+                break snap;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(rx.recv_timeout(left).is_ok(), "timed out:\n{}", snap.text());
+        };
+
+        // URL starts at row 0 and wraps onto row 1 and row 2 (24 columns wide).
+        let row0 = Position {
+            line: snap.history,
+            column: 5,
+        };
+        let row2 = Position {
+            line: snap.history + 2,
+            column: 4,
+        };
+        let transport = InProcessTransport::new(terminal);
+        assert_eq!(
+            detect_at(&transport, &dir, row0),
+            Some(LinkTarget::Url(url.to_owned()))
+        );
+        assert_eq!(
+            detect_at(&transport, &dir, row2),
+            Some(LinkTarget::Url(url.to_owned()))
+        );
+
+        // Wrapped file path starts on row 3 (since url is 68 chars -> 3 rows of 24).
+        let path_row_start = Position {
+            line: snap.history + 3,
+            column: 3,
+        };
+        let path_row_wrapped = Position {
+            line: snap.history + 5,
+            column: 5,
+        };
+        let expected_file = Some(LinkTarget::File {
+            path: canon,
+            line: Some(14),
+            column: Some(2),
+        });
+        assert_eq!(detect_at(&transport, &dir, path_row_start), expected_file);
+        assert_eq!(detect_at(&transport, &dir, path_row_wrapped), expected_file);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_bang_command_block_across_indented_and_wrapped_rows() {
+        let lines: Vec<String> = vec![
+            "  Run after step-up auth:".into(),
+            "".into(),
+            "  ! for g in hitl_59fe9c17-1234-4abc-9def-0123456789ab hitl_0cfc211c-5678-4def-8abc-"
+                .into(),
+            "    fedcba987654 hitl_11112222-3333-4444-8555-666677778888; do rqp gate decide $g"
+                .into(),
+            "    --action approve; done".into(),
+            "".into(),
+            "  After approving, press Enter to continue.".into(),
+        ];
+        let expected = Some(
+            "for g in hitl_59fe9c17-1234-4abc-9def-0123456789ab \
+             hitl_0cfc211c-5678-4def-8abc-fedcba987654 \
+             hitl_11112222-3333-4444-8555-666677778888; \
+             do rqp gate decide $g --action approve; done"
+                .to_owned(),
+        );
+        // Clicking any row of the block extracts the full unwrapped command.
+        assert_eq!(detect_bang_block_in_lines(&lines, 2), expected);
+        assert_eq!(detect_bang_block_in_lines(&lines, 3), expected);
+        assert_eq!(detect_bang_block_in_lines(&lines, 4), expected);
+        // Clicking prose before or after does not match.
+        assert_eq!(detect_bang_block_in_lines(&lines, 0), None);
+        assert_eq!(detect_bang_block_in_lines(&lines, 6), None);
+    }
+
+    #[test]
+    fn detects_bang_command_block_in_real_pty() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use crate::terminal::SpawnOptions;
+
+        let script = "printf '  ! for g in hitl_59fe9c17-1234-4abc-9def-0123456789ab; do\\n    rqp gate decide $g --action approve; done\\n\\nDone.\\n'";
+        let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+            .args(["-c", script])
+            .env("PATH", "/usr/bin:/bin")
+            .size(40, 12);
+        opts.inherit_env = false;
+
+        let (tx, rx) = mpsc::channel();
+        let terminal = Terminal::spawn(opts, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let snap = loop {
+            let snap = terminal.snapshot();
+            if snap.exit.is_some() && snap.text().contains("Done.") {
+                break snap;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(rx.recv_timeout(left).is_ok(), "timed out:\n{}", snap.text());
+        };
+
+        // Row 0 wraps onto row 1 (40 cols), row 2 is the indented continuation.
+        let expected = Some(LinkTarget::BangCommand(
+            "for g in hitl_59fe9c17-1234-4abc-9def-0123456789ab; do \
+             rqp gate decide $g --action approve; done"
+                .into(),
+        ));
+        let row0 = Position {
+            line: snap.history,
+            column: 5,
+        };
+        let row2 = Position {
+            line: snap.history + 2,
+            column: 6,
+        };
+        let transport = InProcessTransport::new(terminal);
+        assert_eq!(detect_at(&transport, Path::new("/tmp"), row0), expected);
+        assert_eq!(detect_at(&transport, Path::new("/tmp"), row2), expected);
+    }
+
+    #[test]
+    fn visible_bang_blocks_finds_single_line_command() {
+        let snap = crate::terminal::snapshot_from_vt(
+            80,
+            6,
+            b"Run this:\r\n  ! gcloud auth login\r\n\r\nDone.\r\n",
+        );
+        assert_eq!(
+            visible_bang_blocks(&snap),
+            vec![VisibleBangBlock {
+                start_row: 1,
+                end_row: 1,
+                command: "gcloud auth login".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn visible_bang_blocks_finds_multiline_wrapped_command() {
+        let vt = b"! gl mr merge 3844 --project foo --sha \r\n \
+                   8882f4a1b2c3d4e5 --yes\r\n\r\nNext step.\r\n";
+        let snap = crate::terminal::snapshot_from_vt(80, 8, vt);
+        assert_eq!(
+            visible_bang_blocks(&snap),
+            vec![VisibleBangBlock {
+                start_row: 0,
+                end_row: 1,
+                command: "gl mr merge 3844 --project foo --sha 8882f4a1b2c3d4e5 --yes".into(),
+            }]
+        );
+
+        // Also handles PTY soft-wrapped rows (WRAPLINE) across narrow viewports.
+        let narrow = crate::terminal::snapshot_from_vt(
+            32,
+            8,
+            b"  ! gl mr merge 3844 --sha 8882f4a1b2c3 --yes\r\n\r\nReady.\r\n",
+        );
+        assert_eq!(
+            visible_bang_blocks(&narrow),
+            vec![VisibleBangBlock {
+                start_row: 0,
+                end_row: 1,
+                command: "gl mr merge 3844 --sha 8882f4a1b2c3 --yes".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn visible_bang_blocks_finds_multiple_blocks_and_skips_cursor_and_prompt() {
+        // Two output blocks, a Claude Code prompt box (`────` + `! typing` + `────`),
+        // a footer hint (`! for bash mode`), and an active typing line at the cursor.
+        let vt = concat!(
+            "Step 1:\r\n",
+            "  ! gcloud auth login\r\n",
+            "\r\n",
+            "Step 2:\r\n",
+            "  ! gl mr merge 3844 --sha\r\n",
+            "    8882f4 --yes\r\n",
+            "────────────────────────────────────────\r\n",
+            "! echo interactive_prompt\r\n",
+            "────────────────────────────────────────\r\n",
+            "  ! for bash mode\r\n",
+            "! echo typing_now",
+        );
+        let snap = crate::terminal::snapshot_from_vt(80, 14, vt.as_bytes());
+        assert_eq!(snap.cursor_cell.map(|(_, r)| r), Some(10));
+        assert_eq!(
+            visible_bang_blocks(&snap),
+            vec![
+                VisibleBangBlock {
+                    start_row: 1,
+                    end_row: 1,
+                    command: "gcloud auth login".into(),
+                },
+                VisibleBangBlock {
+                    start_row: 4,
+                    end_row: 5,
+                    command: "gl mr merge 3844 --sha 8882f4 --yes".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_continuation_brackets_and_rhs_file_paths() {
+        // looks_like_shell_continuation covers open loops, open ifs, trailing ops,
+        // flags, hitl_ IDs, lowercase/digit continuations, capitalized prose, and empty lines.
+        assert!(!looks_like_shell_continuation(&["echo hi"], "   "));
+        assert!(looks_like_shell_continuation(
+            &["for x in 1 2; do"],
+            "Echo $x"
+        ));
+        assert!(looks_like_shell_continuation(&["if true; then"], "Echo ok"));
+        assert!(looks_like_shell_continuation(&["cmd --flag \\"], "Next"));
+        assert!(looks_like_shell_continuation(&["cmd arg"], "--verbose"));
+        assert!(looks_like_shell_continuation(&["cmd arg"], "hitl_abc123"));
+        assert!(looks_like_shell_continuation(&["cmd arg"], "subarg"));
+        assert!(!looks_like_shell_continuation(
+            &["for x in 1; do echo $x; done"],
+            "Done running the command."
+        ));
+
+        // URL with balanced square brackets and trailing unbalanced `]`.
+        let cwd = scratch_dir("rhs-bracket");
+        let f = cwd.join("config.toml");
+        std::fs::write(&f, "k = 1\n").unwrap();
+        let url_line = "check [https://example.com/a[0]] and https://example.com/x";
+        let pos = url_line.find("https://example.com/a").unwrap() + 10;
+        assert_eq!(
+            detect_in_line(url_line, pos, &cwd),
+            Some(LinkTarget::Url("https://example.com/a[0]".into()))
+        );
+
+        // `KEY=path/to/file` detects RHS file path.
+        let rhs_line = "CONFIG=config.toml";
+        let rhs_pos = rhs_line.find("config").unwrap() + 2;
+        assert_eq!(
+            detect_in_line(rhs_line, rhs_pos, &cwd),
+            Some(LinkTarget::File {
+                path: f.clone(),
+                line: None,
+                column: None,
+            })
+        );
+
+        // Quoted file path & non-existent path returns None.
+        let quoted_line = "\"config.toml\"";
+        assert_eq!(
+            detect_in_line(quoted_line, 3, &cwd),
+            Some(LinkTarget::File {
+                path: f,
+                line: None,
+                column: None,
+            })
+        );
+        assert_eq!(detect_in_line("not_a_real_file_xyz.rs", 5, &cwd), None);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+}

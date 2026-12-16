@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::input;
-use crate::terminal::{ExitStatus, Position, ProgramStatus, Snapshot, Terminal};
+use crate::terminal::{
+    ExitStatus, LogicalLine, Position, ProgramStatus, SearchMatch, Snapshot, Terminal,
+};
 
 /// Delay between pasting control-plane input and sending the trailing `\r`
 /// submit byte, so Ink / Claude Code / Codex TUIs finish ingesting multi-line
@@ -97,6 +99,22 @@ pub trait SessionTransport: Send + Sync {
     /// Monotonic counter incremented ONLY on [`Self::write_user`], never on
     /// [`Self::send_control_input`].
     fn user_input_seq(&self) -> u64;
+
+    /// Searches scrollback and visible screen for `query`.
+    fn search(&self, _query: &str) -> Vec<SearchMatch> {
+        Vec::new()
+    }
+
+    /// Scrolls the viewport so `pos` is visible.
+    fn scroll_to_position(&self, _pos: Position) {}
+
+    /// Clears scrollback history.
+    fn clear_scrollback(&self) {}
+
+    /// Returns the unwrapped logical line containing `line`, if available.
+    fn logical_line(&self, _line: usize) -> Option<LogicalLine> {
+        None
+    }
 }
 
 /// In-process [`SessionTransport`] backed directly by a local [`Terminal`].
@@ -201,5 +219,21 @@ impl SessionTransport for InProcessTransport {
 
     fn user_input_seq(&self) -> u64 {
         self.user_input_seq.load(Ordering::Acquire)
+    }
+
+    fn search(&self, query: &str) -> Vec<SearchMatch> {
+        self.terminal.search(query)
+    }
+
+    fn scroll_to_position(&self, pos: Position) {
+        self.terminal.scroll_to_position(pos);
+    }
+
+    fn clear_scrollback(&self) {
+        self.terminal.clear_scrollback();
+    }
+
+    fn logical_line(&self, line: usize) -> Option<LogicalLine> {
+        self.terminal.logical_line(line)
     }
 }

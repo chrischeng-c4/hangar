@@ -4,37 +4,113 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use surface::CellGridFit;
 use surface_app::Queue;
 use surface_platform::Clipboard;
 use weave_desktop::{Action, Sender};
 
+use crate::auto_nudge::AutoNudgeNotice;
+use crate::control::ControlServer;
 use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
 use crate::daemon_client::{DaemonClient, DaemonSessionTransport, SubscriptionHandle};
 use crate::live::{Live, SessionId};
-use crate::new_workspace::{self, Answer, Newest};
+use crate::new_workspace::{self, Answer, ListQuery, Newest};
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
 use crate::transport::{self, SessionTransport};
 use crate::{
-    folder, git_head, shown_state, shown_summary, Launch, Program, Reading, Session, Status,
+    folder, git_head, look, shown_state, shown_summary, Launch, Program, Reading, Session, Status,
 };
+
+/// Default grace period during which a closed tab's PTY stays alive for instant revival.
+pub const DEFAULT_UNDO_GRACE: Duration = Duration::from_secs(60);
+
+/// Maximum number of recently closed tabs kept in the reopen stack.
+pub const MAX_CLOSED_TABS: usize = 20;
 
 /// Called before the dialog reads a folder.
 pub(crate) type BeforeRead = Arc<dyn Fn(Reading, &str) + Send + Sync>;
 
-/// The window closes. In-process programs are told to end before any is waited
-/// for, so that ones that ignore SIGHUP cost half a second together, not each.
-/// When backed by `hangard`, dropping detaches cleanly without sending SIGHUP.
+/// Opens a native folder picker starting at `initial_dir` and returns the
+/// chosen folder, or `None` when cancelled.
+pub(crate) type FolderPicker = Arc<dyn Fn(Option<PathBuf>) -> Option<PathBuf> + Send + Sync>;
+
+/// The default native folder picker (macOS Finder chooser via `/usr/bin/osascript`).
+pub(crate) fn default_folder_picker() -> FolderPicker {
+    Arc::new(|initial_dir| choose_folder_macos(initial_dir.as_deref()))
+}
+
+#[cfg(target_os = "macos")]
+const CHOOSE_FOLDER_SCRIPT: &str = r#"on run argv
+    set hasStart to false
+    if (count of argv) > 0 then
+        try
+            set startAlias to POSIX file (item 1 of argv) as alias
+            set hasStart to true
+        end try
+    end if
+    if hasStart then
+        set chosen to choose folder with prompt "Select workspace folder" default location startAlias
+    else
+        set chosen to choose folder with prompt "Select workspace folder"
+    end if
+    return POSIX path of chosen
+end run"#;
+
+#[cfg(target_os = "macos")]
+fn choose_folder_macos(initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    cmd.arg("-e").arg(CHOOSE_FOLDER_SCRIPT).arg("--");
+    if let Some(dir) = initial_dir {
+        cmd.arg(dir);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_picked_path(&String::from_utf8(output.stdout).ok()?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn choose_folder_macos(_initial_dir: Option<&Path>) -> Option<PathBuf> {
+    None
+}
+
+/// Cleans the POSIX path returned by `osascript` (strips trailing newline and
+/// redundant trailing `/`, preserving root `"/"`).
+fn parse_picked_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = if trimmed.len() > 1 {
+        let without = trimmed.trim_end_matches('/');
+        if without.is_empty() {
+            "/"
+        } else {
+            without
+        }
+    } else {
+        trimmed
+    };
+    Some(PathBuf::from(cleaned))
+}
+
+/// The window closes. In-process programs (both active and soft-closed/parked)
+/// are told to end before any is waited for, so that ones that ignore SIGHUP
+/// cost half a second together, not each. When backed by `hangard`, dropping
+/// detaches cleanly without sending SIGHUP.
 impl Drop for Sessions {
     fn drop(&mut self) {
         if self.daemon.is_some() {
             return;
         }
-        let live = self.all_live();
+        let mut live = self.all_live();
+        live.extend(self.all_parked_live());
         for live in &live {
             live.end();
         }
@@ -64,6 +140,10 @@ pub(crate) enum Tab {
 
 pub(crate) struct Sessions {
     tabs: RefCell<BTreeMap<SessionId, Tab>>,
+    /// Soft-closed tabs kept alive during `undo_grace` for instant revival.
+    parked: RefCell<BTreeMap<SessionId, (Tab, Instant)>>,
+    /// Grace period before a soft-closed tab's PTY is reaped.
+    undo_grace: Cell<Duration>,
     next: Cell<SessionId>,
     launch: Box<dyn Fn() -> Result<Launch, String>>,
     clipboard: Clipboard,
@@ -73,8 +153,12 @@ pub(crate) struct Sessions {
     /// Lists folders for the dialog, and looks at the one Create asks for.
     /// Each has its own thread, so a list that does not end holds up no
     /// Create.
-    lists: Newest,
+    lists: Newest<ListQuery>,
     checks: Newest,
+    answered: Sender<Answer>,
+    pick_folder_fn: FolderPicker,
+    /// Guards against opening two native Finder choosers on double-click.
+    picking: Arc<AtomicBool>,
     /// The size of the window, for the dialog.
     viewport: Cell<(f32, f32)>,
     queue: RefCell<Option<Queue<Action>>>,
@@ -84,8 +168,14 @@ pub(crate) struct Sessions {
     telemetry: Sender<TelemetrySnapshot>,
     /// Native macOS host + per-session process-tree metrics sampler.
     sys_metrics: Option<SysMetricsSampler>,
+    /// Terminal font size applied to newly opened and live sessions.
+    font_size: Cell<f32>,
+    /// Local Unix-domain-socket control plane server, when active.
+    control_server: Option<ControlServer>,
     /// Optional connection to a `hangard` background PTY daemon.
     daemon: Option<DaemonRuntime>,
+    /// Pending inline Auto-Ask notices pushed by `hangard` awaiting GUI pickup.
+    auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>>,
 }
 
 impl Sessions {
@@ -128,15 +218,23 @@ impl Sessions {
         let lists = {
             let (home, answered) = (home.clone(), answered.clone());
             let before_read = Arc::clone(&before_read);
-            Newest::new(move |text| {
-                before_read(Reading::List, &text);
-                let rows = new_workspace::matching(&text, home.as_deref());
-                answered.send(Answer::Listed { text, rows });
+            Newest::new(move |query: ListQuery| {
+                before_read(Reading::List, &query.text);
+                let rows = if query.inside {
+                    let probe = format!("{}/", query.text.trim_end_matches('/'));
+                    new_workspace::matching(&probe, home.as_deref())
+                } else {
+                    new_workspace::matching(&query.text, home.as_deref())
+                };
+                answered.send(Answer::Listed {
+                    text: query.text,
+                    rows,
+                });
             })
         };
         let checks = {
-            let home = home.clone();
-            Newest::new(move |text| {
+            let (home, answered) = (home.clone(), answered.clone());
+            Newest::new(move |text: String| {
                 before_read(Reading::Create, &text);
                 let folder = new_workspace::usable(&text, home.as_deref());
                 answered.send(Answer::Checked { text, folder });
@@ -146,6 +244,8 @@ impl Sessions {
             sys_metrics_tx.send(snap);
         })
         .ok();
+        let auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
         let daemon = daemon_client.and_then(|client| {
             let daemon_pid = client
                 .hello(crate::daemon::DAEMON_PROTOCOL_VERSION)
@@ -154,6 +254,7 @@ impl Sessions {
                 .unwrap_or(0);
             let sub_woken = woken.clone();
             let sub_telemetry = telemetry.clone();
+            let sub_notices = Arc::clone(&auto_nudge_notices);
             let sub = client
                 .subscribe(move |push| match push {
                     DaemonPush::Wake { session_id } => {
@@ -161,6 +262,22 @@ impl Sessions {
                     }
                     DaemonPush::Telemetry { snapshot } => {
                         let _ = sub_telemetry.send(*snapshot);
+                    }
+                    DaemonPush::AutoNudgeFired {
+                        session_id,
+                        reason,
+                        debounce_ms,
+                    } => {
+                        if let Ok(mut map) = sub_notices.lock() {
+                            map.insert(
+                                session_id,
+                                AutoNudgeNotice {
+                                    reason,
+                                    debounce_ms,
+                                },
+                            );
+                        }
+                        let _ = sub_woken.send(session_id);
                     }
                     DaemonPush::Shutdown => {}
                 })
@@ -173,6 +290,8 @@ impl Sessions {
         });
         Self {
             tabs: RefCell::default(),
+            parked: RefCell::default(),
+            undo_grace: Cell::new(DEFAULT_UNDO_GRACE),
             next: Cell::new(0),
             launch: Box::new(launch),
             clipboard,
@@ -180,13 +299,24 @@ impl Sessions {
             woken,
             lists,
             checks,
+            answered,
+            pick_folder_fn: default_folder_picker(),
+            picking: Arc::new(AtomicBool::new(false)),
             viewport: Cell::new((1000., 640.)),
             queue: RefCell::new(None),
             rush: RefCell::new(None),
             telemetry,
             sys_metrics,
+            font_size: Cell::new(look::FONT_SIZE),
+            control_server: None,
             daemon,
+            auto_nudge_notices,
         }
+    }
+
+    /// Takes any pending Auto-Ask notice pushed by `hangard` for `id`.
+    pub fn take_auto_nudge_notice(&self, id: SessionId) -> Option<AutoNudgeNotice> {
+        self.auto_nudge_notices.lock().ok()?.remove(&id)
     }
 
     pub fn is_daemon_connected(&self) -> bool {
@@ -204,6 +334,13 @@ impl Sessions {
     pub fn save_daemon_layout(&self, layout: DaemonLayout) {
         if let Some(daemon) = &self.daemon {
             let _ = daemon.client.save_layout(layout);
+        }
+    }
+
+    /// Syncs the resolved per-session Auto-Ask enabled state to `hangard`.
+    pub fn sync_auto_nudge(&self, global: bool, sessions: Vec<(SessionId, bool)>) {
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.client.set_auto_nudge(Some(global), sessions);
         }
     }
 
@@ -232,6 +369,7 @@ impl Sessions {
             transport,
             self.clipboard.clone(),
         );
+        live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
         }
@@ -294,7 +432,8 @@ impl Sessions {
             let _ = daemon.client.shutdown();
             return;
         }
-        let live = self.all_live();
+        let mut live = self.all_live();
+        live.extend(self.all_parked_live());
         for item in &live {
             item.end();
         }
@@ -303,15 +442,52 @@ impl Sessions {
         }
     }
 
+    /// Replaces the native folder picker callback (used by headless tests).
+    pub fn with_folder_picker(mut self, pick_folder_fn: FolderPicker) -> Self {
+        self.pick_folder_fn = pick_folder_fn;
+        self
+    }
+
+    /// Attaches the active local control server so its socket path is injected
+    /// into spawned tabs (`HANGAR_SOCKET`) and cleaned up on drop.
+    pub fn with_control_server(mut self, server: Option<ControlServer>) -> Self {
+        self.control_server = server;
+        self
+    }
+
+    /// Configures how long soft-closed tabs stay alive for instant revival
+    /// (`Duration::ZERO` disables parking and terminates immediately).
+    pub fn with_undo_grace(self, grace: Duration) -> Self {
+        self.undo_grace.set(grace);
+        self
+    }
+
+    /// Path of the active control socket, if the control server is running.
+    pub fn control_socket(&self) -> Option<&Path> {
+        self.control_server.as_ref().map(ControlServer::socket_path)
+    }
+
     /// Starts a shell, in `folder` if one is given, and returns the tab that
-    /// shows it.
-    pub fn open(&self, folder: Option<&Path>, workspace: &str) -> Session {
+    /// shows it. Injects `HANGAR_SESSION_ID`, `HANGAR_WORKSPACE` (when known),
+    /// and `HANGAR_SOCKET` (when the control server is active).
+    pub fn open(&self, folder: Option<&Path>, workspace_name: Option<&str>) -> Session {
+        self.start_in(folder, workspace_name, true)
+    }
+
+    /// Starts a shell in `folder` with explicit initial visibility (`visible =
+    /// false` keeps background tabs silent until switched into view).
+    pub fn start_in(
+        &self,
+        folder: Option<&Path>,
+        workspace_name: Option<&str>,
+        visible: bool,
+    ) -> Session {
         if self.daemon.is_some() {
-            return self.open_in_daemon(folder, workspace);
+            return self.open_in_daemon(folder, workspace_name.unwrap_or(""));
         }
         let id = self.next.get();
         self.next.set(id + 1);
-        let tab = match self.start(id, folder, workspace) {
+        let tab = match self.start(id, folder, workspace_name, visible) {
             Ok(tab) => tab,
             Err(error) => Tab::Failed(error.into()),
         };
@@ -342,6 +518,7 @@ impl Sessions {
             if let Some(folder) = folder {
                 launch.options.cwd = folder.to_path_buf();
             }
+            crate::ensure_rush_login_arg(&mut launch);
             let req = SpawnSessionRequest::from_options(
                 workspace.to_owned(),
                 launch.options,
@@ -377,14 +554,27 @@ impl Sessions {
         folder::shown(path, self.home.as_deref())
     }
 
-    fn start(&self, id: SessionId, folder: Option<&Path>, workspace: &str) -> Result<Tab, String> {
+    fn start(
+        &self,
+        id: SessionId,
+        folder: Option<&Path>,
+        workspace_name: Option<&str>,
+        visible: bool,
+    ) -> Result<Tab, String> {
         let mut launch = (self.launch)()?;
         if let Some(folder) = folder {
             launch.options.cwd = folder.to_path_buf();
         }
         // Unconditionally inject Hangar session identity & control-plane socket
         // into every spawned PTY (including `$SHELL` fallback).
-        if !launch.options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
+        if let Some(socket) = self.control_socket() {
+            if !launch.options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
+                launch
+                    .options
+                    .env
+                    .push(("HANGAR_SOCKET".into(), socket.as_os_str().to_os_string()));
+            }
+        } else if !launch.options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
             launch.options.env.push((
                 "HANGAR_SOCKET".into(),
                 transport::default_control_socket_path().into_os_string(),
@@ -393,11 +583,14 @@ impl Sessions {
         launch
             .options
             .env
-            .push(("HANGAR_WORKSPACE".into(), workspace.into()));
-        launch
-            .options
-            .env
             .push(("HANGAR_SESSION_ID".into(), id.to_string().into()));
+        if let Some(ws) = workspace_name.filter(|s| !s.is_empty()) {
+            launch
+                .options
+                .env
+                .push(("HANGAR_WORKSPACE".into(), ws.into()));
+        }
+        crate::ensure_rush_login_arg(&mut launch);
         if !launch.fallback && rush_bridge::is_rush_program(&launch.options.program) {
             self.ensure_rush_bridge(&launch.options.program);
             if let Some(bridge) = self.rush.borrow().as_ref() {
@@ -406,9 +599,16 @@ impl Sessions {
         }
         let fallback = launch.fallback.then(|| launch.options.program.clone());
         let woken = self.woken.clone();
-        let live = Live::start(id, launch.options, self.clipboard.clone(), move |id| {
-            woken.send(id);
-        })?;
+        let live = Live::start_with_visibility(
+            id,
+            launch.options,
+            self.clipboard.clone(),
+            visible,
+            move |id| {
+                woken.send(id);
+            },
+        )?;
+        live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
         }
@@ -487,12 +687,51 @@ impl Sessions {
 
     /// Lists the folders that match `text`, off this thread.
     pub fn list(&self, text: String) {
-        self.lists.ask(text);
+        self.lists.ask(ListQuery {
+            text,
+            inside: false,
+        });
+    }
+
+    /// Lists the direct child folders inside `path`, off this thread, tagging
+    /// the answer with `path` so the dialog displays subfolders immediately.
+    pub fn list_inside(&self, path: String) {
+        self.lists.ask(ListQuery {
+            text: path,
+            inside: true,
+        });
     }
 
     /// Looks at the folder `text` names, off this thread.
     pub fn check(&self, text: String) {
         self.checks.ask(text);
+    }
+
+    /// Opens the native folder chooser on a detached background thread.
+    /// Guarded so double-clicking `Browse…` never opens two panels at once.
+    pub fn pick_folder(&self, initial_dir: Option<PathBuf>) {
+        if self
+            .picking
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let picking = Arc::clone(&self.picking);
+        let picker = Arc::clone(&self.pick_folder_fn);
+        let answered = self.answered.clone();
+        std::thread::spawn(move || {
+            struct Reset(Arc<AtomicBool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Reset(picking);
+            if let Some(path) = picker(initial_dir) {
+                answered.send(Answer::Picked(path));
+            }
+        });
     }
 
     pub fn viewport(&self) -> (f32, f32) {
@@ -508,6 +747,21 @@ impl Sessions {
     pub fn focus_node(&self, id: &str) {
         if let Some(queue) = &*self.queue.borrow() {
             queue.focus(id);
+        }
+    }
+
+    /// Moves the text caret of node `id` to the end of its value.
+    pub fn move_caret_to_end(&self, id: &str) {
+        if let Some(queue) = &*self.queue.borrow() {
+            queue.move_caret_to_end(id);
+        }
+    }
+
+    /// Scrolls node `id` into view within its scroll container.
+    #[allow(dead_code)]
+    pub fn reveal_node(&self, id: &str) {
+        if let Some(queue) = &*self.queue.borrow() {
+            queue.reveal(id);
         }
     }
 
@@ -540,8 +794,22 @@ impl Sessions {
             .collect()
     }
 
+    fn all_parked_live(&self) -> Vec<Rc<Live>> {
+        self.parked
+            .borrow()
+            .values()
+            .filter_map(|(tab, _)| match tab {
+                Tab::Running { live, .. } => Some(Rc::clone(live)),
+                Tab::Failed(_) => None,
+            })
+            .collect()
+    }
+
     pub fn attach(&self, queue: Queue<Action>) {
         for live in self.all_live() {
+            live.attach(queue.clone());
+        }
+        for live in self.all_parked_live() {
             live.attach(queue.clone());
         }
         *self.queue.borrow_mut() = Some(queue);
@@ -573,12 +841,283 @@ impl Sessions {
             .is_some_and(|live| live.fit(fit))
     }
 
-    /// Ends the program of `id` and forgets the session.
+    /// Updates the terminal font size for all live and future sessions.
+    pub fn set_font_size(&self, size: f32) {
+        self.font_size.set(size);
+        for live in self.all_live() {
+            live.set_font_size(size);
+        }
+    }
+
+    /// Ends the program of `id` and forgets the session (active or parked).
     pub fn close(&self, id: SessionId) {
-        let tab = self.tabs.borrow_mut().remove(&id);
+        self.hard_close(id);
+    }
+
+    /// Immediately terminates `id` whether it is active in `tabs` or parked in
+    /// the soft-close pool.
+    pub fn hard_close(&self, id: SessionId) {
+        let active = self.tabs.borrow_mut().remove(&id);
+        let parked = self.parked.borrow_mut().remove(&id).map(|(tab, _)| tab);
         self.sync_sys_roots();
-        if let Some(Tab::Running { live, .. }) = tab {
+        if let Some(Tab::Running { live, .. }) = active {
             live.end();
         }
+        if let Some(Tab::Running { live, .. }) = parked {
+            live.end();
+        }
+    }
+
+    /// Moves a running tab from `tabs` into `parked` for `undo_grace` without
+    /// terminating its PTY. Returns `true` if the tab was parked alive, or
+    /// `false` if `undo_grace` is zero, the tab already exited, or it was not
+    /// running (in which case it is cleaned up immediately).
+    pub fn park(&self, id: SessionId) -> bool {
+        if self.undo_grace.get().is_zero() {
+            self.hard_close(id);
+            return false;
+        }
+        let tab = self.tabs.borrow_mut().remove(&id);
+        match tab {
+            Some(Tab::Running { live, fallback }) => {
+                if live.exit().is_some() {
+                    self.sync_sys_roots();
+                    live.end();
+                    return false;
+                }
+                live.set_visible(false);
+                self.parked
+                    .borrow_mut()
+                    .insert(id, (Tab::Running { live, fallback }, Instant::now()));
+                self.sync_sys_roots();
+                true
+            }
+            Some(Tab::Failed(_)) | None => {
+                self.sync_sys_roots();
+                false
+            }
+        }
+    }
+
+    /// Attempts to revive a soft-closed tab from `parked` back into `tabs`.
+    /// Returns `true` when the live PTY was still within `undo_grace` and
+    /// running; otherwise ends any expired PTY and returns `false`.
+    pub fn revive(&self, id: SessionId) -> bool {
+        let entry = self.parked.borrow_mut().remove(&id);
+        let Some((tab, closed_at)) = entry else {
+            return false;
+        };
+        let expired = Instant::now().saturating_duration_since(closed_at) > self.undo_grace.get();
+        match tab {
+            Tab::Running { live, fallback } => {
+                if expired || live.exit().is_some() {
+                    live.end();
+                    return false;
+                }
+                live.set_font_size(self.font_size.get());
+                if let Some(queue) = &*self.queue.borrow() {
+                    live.attach(queue.clone());
+                }
+                live.set_visible(true);
+                live.refresh();
+                self.tabs
+                    .borrow_mut()
+                    .insert(id, Tab::Running { live, fallback });
+                self.sync_sys_roots();
+                true
+            }
+            Tab::Failed(_) => false,
+        }
+    }
+
+    /// Reaps any parked sessions past `undo_grace` (or already exited), ending
+    /// their PTYs and returning their reaped IDs.
+    pub fn reap_expired_parked(&self, now: Instant) -> Vec<SessionId> {
+        let grace = self.undo_grace.get();
+        let expired_ids: Vec<SessionId> = self
+            .parked
+            .borrow()
+            .iter()
+            .filter_map(|(&id, (tab, closed_at))| {
+                let past_grace = now.saturating_duration_since(*closed_at) > grace;
+                let exited = match tab {
+                    Tab::Running { live, .. } => live.exit().is_some(),
+                    Tab::Failed(_) => true,
+                };
+                (past_grace || exited).then_some(id)
+            })
+            .collect();
+        if expired_ids.is_empty() {
+            return expired_ids;
+        }
+        let mut to_end = Vec::with_capacity(expired_ids.len());
+        {
+            let mut parked = self.parked.borrow_mut();
+            for &id in &expired_ids {
+                if let Some((Tab::Running { live, .. }, _)) = parked.remove(&id) {
+                    to_end.push(live);
+                }
+            }
+        }
+        for live in to_end {
+            live.end();
+        }
+        expired_ids
+    }
+
+    /// Returns whether `id` is currently parked alive and revivable within
+    /// `undo_grace`.
+    pub fn is_parked(&self, id: SessionId) -> bool {
+        let grace = self.undo_grace.get();
+        let now = Instant::now();
+        self.parked
+            .borrow()
+            .get(&id)
+            .is_some_and(|(tab, closed_at)| {
+                now.saturating_duration_since(*closed_at) <= grace
+                    && matches!(tab, Tab::Running { live, .. } if live.exit().is_none())
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_picked_path_strips_newlines_and_trailing_slashes() {
+        assert_eq!(
+            parse_picked_path("/Users/me/repos/hangar/\n"),
+            Some(PathBuf::from("/Users/me/repos/hangar"))
+        );
+        assert_eq!(
+            parse_picked_path("/Users/me/my folder 'a' \"b\"/\r\n"),
+            Some(PathBuf::from("/Users/me/my folder 'a' \"b\""))
+        );
+        assert_eq!(parse_picked_path("/\n"), Some(PathBuf::from("/")));
+        assert_eq!(parse_picked_path("///\n"), Some(PathBuf::from("/")));
+        assert_eq!(parse_picked_path("\n"), None);
+        assert_eq!(parse_picked_path(""), None);
+    }
+
+    #[test]
+    fn daemon_backed_sessions_handles_pushes_controls_park_and_reveal() {
+        let sock = PathBuf::from(format!("/tmp/hg-sess-cov-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let state = Arc::new(crate::daemon::DaemonState::new());
+        let server = crate::daemon::DaemonServer::start_with_state(&sock, Arc::clone(&state))
+            .expect("daemon start");
+        let client = DaemonClient::connect(&sock).expect("daemon connect");
+
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+        let state_in = Arc::clone(&state);
+        let _app = weave_desktop::WeaveApp::new(
+            move || {
+                let _ = wake_tx.send(());
+            },
+            move |cx| {
+                let (woken_tx, _woken_rx) = cx.channel::<SessionId>();
+                let (answered_tx, _answered_rx) = cx.channel::<Answer>();
+                let (telem_tx, _telem_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let before_read: BeforeRead = Arc::new(|_, _| {});
+                let sessions = Sessions::new_with_daemon(
+                    || {
+                        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                            .env("PATH", "/usr/bin:/bin");
+                        opts.inherit_env = false;
+                        Ok(Launch {
+                            options: opts,
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    before_read,
+                    Some(Arc::new(client)),
+                );
+
+                // Open a session, verify controls & reveal_node (no queue attached).
+                let session = sessions.open(Some(Path::new("/tmp")), Some("ws"));
+                let id = session.live.expect("live id");
+                sessions.reveal_node("tab-0");
+                sessions.set_telemetry_open(true);
+                sessions.set_gate(6);
+                sessions.set_debug("0", true);
+                sessions.reset_stats();
+                sessions.set_telemetry_open(false);
+                sessions.sync_auto_nudge(true, vec![(id, true)]);
+
+                // Trigger DaemonPush::AutoNudgeFired from daemon -> arrives in Sessions notice map.
+                state_in.notify_auto_nudge_fired(id, "test_reason".into(), 500);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut got_notice = None;
+                while Instant::now() < deadline {
+                    let _ = wake_rx.recv_timeout(Duration::from_millis(20));
+                    if let Some(n) = sessions.take_auto_nudge_notice(id) {
+                        got_notice = Some(n);
+                        break;
+                    }
+                }
+                let notice = got_notice.expect("expected auto-nudge notice");
+                assert_eq!(notice.reason, "test_reason");
+                assert_eq!(notice.debounce_ms, 500);
+
+                // Park then force-close parked session (exercises parked removal path in `close`).
+                assert!(sessions.park(id));
+                assert!(sessions.is_parked(id));
+                sessions.close(id);
+                assert!(!sessions.is_parked(id));
+
+                // Also test non-daemon Sessions launching a fake `rush` symlink to exercise
+                // local `ensure_rush_bridge` and bridge telemetry control methods.
+                let fake_dir = PathBuf::from(format!("/tmp/hg-sess-rush-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&fake_dir);
+                std::fs::create_dir_all(&fake_dir).unwrap();
+                let fake_rush = fake_dir.join("rush");
+                std::os::unix::fs::symlink("/bin/sh", &fake_rush).unwrap();
+                let (w2, _) = cx.channel::<SessionId>();
+                let (a2, _) = cx.channel::<Answer>();
+                let (t2, _) = cx.channel::<TelemetrySnapshot>();
+                let (s2, _) = cx.channel::<SystemMetrics>();
+                let local_sessions = Sessions::new(
+                    move || {
+                        let mut opts = crate::terminal::SpawnOptions::new(&fake_rush, "/tmp")
+                            .args(["-c", "echo ok; read x"])
+                            .env("PATH", "/usr/bin:/bin");
+                        opts.inherit_env = false;
+                        Ok(Launch {
+                            options: opts,
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    w2,
+                    a2,
+                    t2,
+                    s2,
+                    Arc::new(|_, _| {}),
+                );
+                let rush_tab = local_sessions.open(Some(Path::new("/tmp")), Some("ws-local"));
+                local_sessions.set_telemetry_open(true);
+                local_sessions.set_gate(4);
+                local_sessions.set_debug("0", true);
+                local_sessions.reset_stats();
+                local_sessions.set_telemetry_open(false);
+                if let Some(rid) = rush_tab.live {
+                    local_sessions.close(rid);
+                }
+                drop(local_sessions);
+                let _ = std::fs::remove_dir_all(&fake_dir);
+
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+
+        drop(server);
+        let _ = std::fs::remove_file(&sock);
     }
 }

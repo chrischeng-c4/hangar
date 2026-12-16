@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Hangar — Tab settings</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            "primary": "#38BDF8",
+            "background-light": "#f5f7f8",
+            "background-dark": "#0f1d23",
+          },
+          fontFamily: {
+            "display": ["Public Sans"]
+          },
+          borderRadius: {"DEFAULT": "0.5rem", "lg": "1rem", "xl": "1.5rem", "full": "9999px"},
+        },
+      },
+    }
+  </script>
+<style>
+    :root {
+      --surface-lowest: #0a0f12;
+      --surface-low: #0e1417;
+      --surface-container: #151c20;
+      --surface-high: #1e262b;
+      --dialog-surface: #24262b;
+      --on-surface: #e2e8ec;
+      --on-surface-variant: #94a3b8;
+      --secondary-container: #233b4d;
+      --on-secondary-container: #8ed0ff;
+      --amber: #ffb95f;
+      --green: #4ee6aa;
+      --red: #ffb4ab;
+    }
+
+    body {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      background-color: var(--surface-low);
+      color: var(--on-surface);
+    }
+
+    .font-mono-terminal {
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    .material-symbols-outlined {
+      font-size: 20px;
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+
+    .bg-surface-container-lowest { background-color: var(--surface-lowest); }
+    .bg-surface-container-low { background-color: var(--surface-low); }
+    .bg-surface-container { background-color: var(--surface-container); }
+    .bg-surface-container-high { background-color: var(--surface-high); }
+    .bg-dialog-surface { background-color: var(--dialog-surface); }
+    .bg-secondary-container { background-color: var(--secondary-container); }
+    .text-on-surface { color: var(--on-surface); }
+    .text-on-surface-variant { color: var(--on-surface-variant); }
+    .text-on-secondary-container { color: var(--on-secondary-container); }
+    .hover\:bg-surface-container-high:hover { background-color: var(--surface-high); }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden flex flex-col bg-surface-container-low text-on-surface antialiased selection:bg-primary/25">
+<header class="docked full-width top-0 h-12 bg-surface-container-low dark:bg-surface-container-low flex items-center justify-between w-full px-4 shrink-0">
+<div class="flex items-center gap-3">
+<div class="w-6 h-6 rounded-md bg-secondary-container flex items-center justify-center text-on-secondary-container">
+<span class="material-symbols-outlined" style="font-size: 16px;">terminal</span>
+</div>
+<span class="font-headline text-sm font-medium text-on-surface dark:text-on-surface tracking-tight">Hangar</span>
+</div>
+<div class="flex items-center gap-1">
+<button class="flex items-center gap-1.5 px-2.5 h-8 rounded-full text-xs text-primary dark:text-primary hover:bg-surface-container-high dark:hover:bg-surface-container-high focus-visible:outline focus-visible:outline-secondary transition-colors duration-150" type="button">
+<span class="material-symbols-outlined" style="font-size: 18px;">play_arrow</span>
+<span class="font-medium">2</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 h-8 rounded-full text-xs text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high focus-visible:outline focus-visible:outline-secondary transition-colors duration-150" style="color: var(--amber);" type="button">
+<span class="material-symbols-outlined" style="font-size: 18px;">hourglass_empty</span>
+<span class="font-medium">1</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 h-8 rounded-full text-xs text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high focus-visible:outline focus-visible:outline-secondary transition-colors duration-150" style="color: var(--green);" type="button">
+<span class="material-symbols-outlined" style="font-size: 18px;">check_circle</span>
+<span class="font-medium">1</span>
+</button>
+</div>
+</header>
+<div class="flex flex-1 min-h-0">
+<aside class="hidden md:flex flex-col justify-between h-full w-64 px-3 py-3 bg-surface-container-low dark:bg-surface-container-low shrink-0">
+<div class="flex flex-col gap-4">
+<div class="px-3 pt-1">
+<div class="font-headline text-sm font-medium text-on-surface dark:text-on-surface">Workspaces</div>
+<div class="text-xs text-on-surface-variant mt-0.5">4 active sessions</div>
+</div>
+<nav class="flex flex-col gap-1">
+<a class="flex items-center gap-3 bg-secondary-container dark:bg-secondary-container text-on-secondary-container dark:text-on-secondary-container rounded-full px-4 py-2 text-sm font-medium focus-visible:outline focus-visible:outline-secondary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">terminal</span>
+<span class="truncate">Hangar Core</span>
+</a>
+<a class="flex items-center gap-3 text-on-surface-variant dark:text-on-surface-variant rounded-full px-4 py-2 text-sm hover:bg-surface-container-high dark:hover:bg-surface-container-high focus-visible:outline focus-visible:outline-secondary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">dns</span>
+<span class="truncate">API Gateway</span>
+</a>
+<a class="flex items-center gap-3 text-on-surface-variant dark:text-on-surface-variant rounded-full px-4 py-2 text-sm hover:bg-surface-container-high dark:hover:bg-surface-container-high focus-visible:outline focus-visible:outline-secondary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">security</span>
+<span class="truncate">Auth Service</span>
+</a>
+<a class="flex items-center gap-3 text-on-surface-variant dark:text-on-surface-variant rounded-full px-4 py-2 text-sm hover:bg-surface-container-high dark:hover:bg-surface-container-high focus-visible:outline focus-visible:outline-secondary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">description</span>
+<span class="truncate">Docs Engine</span>
+</a>
+</nav>
+<div class="px-1 pt-1">
+<button class="w-full flex items-center justify-center gap-2 h-9 rounded-full bg-surface-container-high text-on-surface text-xs font-medium hover:bg-secondary-container hover:text-on-secondary-container transition-colors duration-150" type="button">
+<span class="material-symbols-outlined" style="font-size: 18px;">add</span>
+<span>New Workspace</span>
+</button>
+</div>
+</div>
+<div class="pt-2">
+<a class="flex items-center gap-3 text-on-surface-variant dark:text-on-surface-variant rounded-full px-4 py-2 text-sm hover:bg-surface-container-high dark:hover:bg-surface-container-high focus-visible:outline focus-visible:outline-secondary transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">settings</span>
+<span>Settings</span>
+</a>
+</div>
+</aside>
+<main class="flex-1 flex flex-col min-w-0 pr-2 pb-2">
+<div class="flex items-center gap-1 px-2 h-10 shrink-0">
+<button class="relative flex items-center gap-2 px-3.5 h-8 rounded-lg bg-surface-container text-on-surface text-xs font-medium" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+<span class="font-mono-terminal">hangar · main · Claude</span>
+<span class="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-primary"></span>
+</button>
+<button class="flex items-center gap-2 px-3.5 h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-high text-xs font-medium transition-colors" type="button">
+<span class="w-1.5 h-1.5 rounded-full" style="background-color: var(--amber);"></span>
+<span class="font-mono-terminal">api · dev · Codex</span>
+</button>
+<button class="flex items-center gap-2 px-3.5 h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-high text-xs font-medium transition-colors" type="button">
+<span class="w-1.5 h-1.5 rounded-full" style="background-color: var(--green);"></span>
+<span class="font-mono-terminal">auth · fix · Claude</span>
+</button>
+</div>
+<div class="flex items-center justify-between px-3 h-9 shrink-0">
+<div class="flex items-center gap-2 text-xs text-on-surface-variant font-mono-terminal">
+<span>~/faberline/hangar</span>
+<span>·</span>
+<span class="text-on-surface">main</span>
+</div>
+<button aria-label="Tab settings" class="w-8 h-8 rounded-full flex items-center justify-center bg-secondary-container text-on-secondary-container hover:bg-surface-container-high transition-colors" id="openSettingsBtn" type="button">
+<span class="material-symbols-outlined" style="font-size: 18px;">tune</span>
+</button>
+</div>
+<section class="flex-1 bg-surface-container-lowest rounded-lg p-5 font-mono-terminal text-[13px] leading-5 overflow-hidden flex flex-col justify-between">
+<div class="space-y-2.5 text-on-surface-variant">
+<div class="text-on-surface">
+<span class="text-primary">❯</span> claude "Refactor tab settings modal to support feature flags"
+          </div>
+<div class="pl-3 space-y-1">
+<div><span style="color: #8ed0ff;">Read</span> src/components/TabSettingsModal.tsx</div>
+<div><span style="color: #8ed0ff;">Read</span> src/state/featureFlags.ts</div>
+<div class="pt-1 text-on-surface">Updating feature flag segmented control and workspace inheritance...</div>
+</div>
+<div class="mt-2 rounded bg-surface-container-low/60 overflow-hidden text-xs">
+<div class="px-3 py-1 bg-red-500/10" style="color: #ffb4ab;">- &lt;Toggle checked={autoAskNudge} onChange={setAutoAskNudge} /&gt;</div>
+<div class="px-3 py-1 bg-emerald-500/10" style="color: #7ddba3;">+ &lt;SegmentedControl options={['Inherit', 'On', 'Off']} value={flagState} /&gt;</div>
+</div>
+</div>
+<div class="flex items-center gap-2 text-on-surface pt-4">
+<span class="text-primary">❯</span>
+<span class="inline-block w-2 h-4 bg-primary"></span>
+</div>
+</section>
+</main>
+</div>
+<div class="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" id="modalBackdrop">
+<div aria-labelledby="tabSettingsTitle" aria-modal="true" class="w-[460px] max-w-full bg-dialog-surface rounded-lg p-6 flex flex-col gap-6" role="dialog">
+<div class="flex flex-col gap-2">
+<h2 class="text-lg font-semibold text-on-surface tracking-tight" id="tabSettingsTitle">Tab settings</h2>
+<div class="flex flex-wrap items-center gap-2">
+<span class="inline-flex items-center px-2.5 py-1 rounded-md bg-surface-container-high text-on-surface font-mono-terminal text-xs font-medium">hangar · main · Claude</span>
+<span class="text-xs text-on-surface-variant font-mono-terminal">~/faberline/hangar</span>
+</div>
+</div>
+<div class="flex flex-col gap-3">
+<h3 class="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">Feature flags</h3>
+<div class="flex flex-col divide-y divide-white/5 bg-surface-container/50 rounded-lg px-4">
+<div class="py-3.5 flex items-center justify-between gap-4">
+<div class="flex flex-col gap-0.5 min-w-0">
+<span class="text-sm font-medium text-on-surface">Auto-Ask Nudge</span>
+<span class="text-xs text-on-surface-variant leading-relaxed">Inherits Workspace (Off) · Nudge Claude Code to use AskUserQuestion</span>
+</div>
+<div aria-label="Auto-Ask Nudge" class="inline-flex items-center p-0.5 rounded-full bg-surface-container-low shrink-0" role="radiogroup">
+<button aria-checked="true" class="flag-option px-3 h-7 rounded-full text-xs font-medium bg-secondary-container text-on-secondary-container transition-colors" data-flag-option="Inherit" type="button">Inherit</button>
+<button aria-checked="false" class="flag-option px-3 h-7 rounded-full text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors" data-flag-option="On" type="button">On</button>
+<button aria-checked="false" class="flag-option px-3 h-7 rounded-full text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors" data-flag-option="Off" type="button">Off</button>
+</div>
+</div>
+</div>
+</div>
+<div class="flex items-center justify-end pt-1">
+<button class="px-5 h-9 rounded-full text-sm font-medium transition-opacity hover:opacity-90" id="closeModalBtn" style="background-color: #8ed0ff; color: #0a1922;" type="button">Close</button>
+</div>
+</div>
+</div>
+<script>
+    const flagButtons = document.querySelectorAll('.flag-option');
+    flagButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        flagButtons.forEach((b) => {
+          b.setAttribute('aria-checked', 'false');
+          b.classList.remove('bg-secondary-container', 'text-on-secondary-container');
+          b.classList.add('text-on-surface-variant', 'hover:text-on-surface');
+        });
+        btn.setAttribute('aria-checked', 'true');
+        btn.classList.add('bg-secondary-container', 'text-on-secondary-container');
+        btn.classList.remove('text-on-surface-variant', 'hover:text-on-surface');
+      });
+    });
+
+    const backdrop = document.getElementById('modalBackdrop');
+    const closeBtn = document.getElementById('closeModalBtn');
+    const openBtn = document.getElementById('openSettingsBtn');
+
+    closeBtn.addEventListener('click', () => {
+      backdrop.classList.add('hidden');
+    });
+
+    openBtn.addEventListener('click', () => {
+      backdrop.classList.remove('hidden');
+    });
+
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) {
+        backdrop.classList.add('hidden');
+      }
+    });
+  </script>
+</body></html>

@@ -459,3 +459,335 @@ fn a_tab_without_a_start_comes_back_in_the_folder_of_the_launch() {
     see(&mut kept.window, 1, "at:/");
     assert_eq!(kept.started.get(), 2);
 }
+
+#[test]
+fn pinned_tab_persists_across_restart_and_survives_lazy_shell_start() {
+    let (_scratch, root) = scratch("pinned-restore");
+    let file = root.join("workspaces.json");
+    let a = root.join("alpha");
+    let b = root.join("beta");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+
+    // Workspace saved with tab 0 pinned (lazy/unstarted) and tab 1 selected.
+    put(
+        &file,
+        &json!({
+            "version": 1,
+            "selected": 0,
+            "workspaces": [
+                {
+                    "name": "proj",
+                    "folder": text(&a),
+                    "selected": 1,
+                    "tabs": [
+                        { "folder": text(&a), "pinned": true },
+                        { "folder": text(&b) }
+                    ]
+                }
+            ]
+        }),
+    );
+
+    let mut kept = open(&file);
+    assert!(kept.window.has("pinned-tabs"));
+    assert!(kept.window.has("session-0-pin"));
+    assert_eq!(kept.started.get(), 1, "only selected unpinned tab started");
+
+    // Click the lazy pinned tab -> starts its shell and must preserve pinned state.
+    kept.window.press("session-0");
+    see(&mut kept.window, 1, &format!("at:{}", text(&a)));
+    assert_eq!(kept.started.get(), 2);
+    assert!(
+        kept.window.has("pinned-tabs"),
+        "pinned strip remains after lazy shell start"
+    );
+    assert!(kept.window.has("session-0-pin"));
+    assert!(!kept.window.has("close-0"));
+
+    // Save on drop must still record pinned: true on tab 0.
+    drop(kept);
+    let saved_json = read(&file).expect("saved on exit");
+    assert_eq!(saved_json["workspaces"][0]["tabs"][0]["pinned"], true);
+    assert!(saved_json["workspaces"][0]["tabs"][1]
+        .get("pinned")
+        .is_none());
+}
+
+#[test]
+fn claude_tabs_auto_resume_in_background_and_restore_status_while_plain_shell_stays_lazy() {
+    let (_scratch, root) = scratch("claude-resume");
+    let file = root.join("workspaces.json");
+    let vis_dir = root.join("visible-claude");
+    let bg_dir = root.join("hidden-claude");
+    let lazy_dir = root.join("plain-shell");
+    for dir in [&vis_dir, &bg_dir, &lazy_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let vis_id = "11111111-2222-3333-4444-555555555555";
+    let bg_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    put(
+        &file,
+        &json!({
+            "version": 1,
+            "selected": 0,
+            "workspaces": [
+                {
+                    "name": "agents",
+                    "folder": text(&vis_dir),
+                    "selected": 0,
+                    "tabs": [
+                        {
+                            "folder": text(&vis_dir),
+                            "claude_session_id": vis_id,
+                            "session_name": "qa:console",
+                            "last_status": "waiting",
+                            "task_summary": "Approve schema change"
+                        },
+                        {
+                            "folder": text(&bg_dir),
+                            "claude_session_id": bg_id,
+                            "session_name": "qa:indexer",
+                            "last_status": "running",
+                            "task_summary": "Indexing files"
+                        },
+                        {
+                            "folder": text(&lazy_dir),
+                            "last_status": "done",
+                            "task_summary": "Build passed"
+                        }
+                    ]
+                }
+            ]
+        }),
+    );
+
+    let script = r#"echo "ready:$PWD"; read line; printf '%s\n' "$line" > "$PWD/.received"; echo "got:$line"; read rest"#;
+    let started = Rc::new(Cell::new(0usize));
+    let count = Rc::clone(&started);
+    let mut window = Window::keeping(
+        move || {
+            count.set(count.get() + 1);
+            Ok(Launch {
+                options: sh(script),
+                fallback: false,
+            })
+        },
+        file.clone(),
+    );
+
+    // Visible Claude tab + hidden background Claude tab BOTH started immediately;
+    // plain hidden shell tab stayed lazy!
+    assert_eq!(
+        started.get(),
+        2,
+        "only visible + hidden Claude tabs start on launch"
+    );
+
+    // Visible Claude tab received `claude --resume <vis_id>` and shows restored status/summary/session_name.
+    see(&mut window, 0, &format!("got:claude --resume {vis_id}"));
+    let visible_texts = window.texts();
+    assert!(
+        visible_texts.contains("Waiting for reply"),
+        "restored status shown before OSC 7501:\n{visible_texts}"
+    );
+    assert!(
+        visible_texts.contains("Approve schema change"),
+        "restored task_summary shown before OSC 7501:\n{visible_texts}"
+    );
+    assert_eq!(window.name("session-0"), "qa:console");
+    assert_eq!(window.name("info-session-name"), "qa:console");
+
+    // Hidden background Claude tab ALSO received `claude --resume <bg_id>` BEFORE being shown!
+    let bg_marker = bg_dir.join(".received");
+    let deadline = Instant::now() + PATIENCE;
+    while !bg_marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "background Claude tab never received resume command"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&bg_marker).unwrap().trim(),
+        format!("claude --resume {bg_id}")
+    );
+    assert!(
+        !lazy_dir.join(".received").exists(),
+        "plain hidden shell tab must remain unstarted"
+    );
+
+    // Switching to the hidden Claude tab does NOT spawn another shell and shows its resumed output + status.
+    window.press("session-1");
+    assert_eq!(
+        started.get(),
+        2,
+        "background Claude tab was already running"
+    );
+    see(&mut window, 1, &format!("got:claude --resume {bg_id}"));
+    let bg_texts = window.texts();
+    assert!(
+        bg_texts.contains("Indexing files"),
+        "background tab kept restored task_summary:\n{bg_texts}"
+    );
+    assert_eq!(window.name("session-1"), "qa:indexer");
+    assert_eq!(window.name("info-session-name"), "qa:indexer");
+
+    // Switching to the plain hidden shell tab starts it lazily now.
+    window.press("session-2");
+    assert_eq!(started.get(), 3, "plain shell tab starts lazily on click");
+    see(&mut window, 2, &format!("ready:{}", text(&lazy_dir)));
+
+    // Dropping writes back workspaces.json with claude_session_id, session_name, last_status, and task_summary intact.
+    drop(window);
+    let after = read(&file).expect("saved on exit");
+    let tabs = &after["workspaces"][0]["tabs"];
+    assert_eq!(tabs[0]["claude_session_id"], vis_id);
+    assert_eq!(tabs[0]["session_name"], "qa:console");
+    assert_eq!(tabs[0]["last_status"], "waiting");
+    assert_eq!(tabs[0]["task_summary"], "Approve schema change");
+    assert_eq!(tabs[1]["claude_session_id"], bg_id);
+    assert_eq!(tabs[1]["session_name"], "qa:indexer");
+    assert_eq!(tabs[1]["last_status"], "running");
+    assert_eq!(tabs[1]["task_summary"], "Indexing files");
+    assert!(tabs[2].get("claude_session_id").is_none());
+    assert!(tabs[2].get("session_name").is_none());
+    assert_eq!(tabs[2]["last_status"], "done");
+    assert_eq!(tabs[2]["task_summary"], "Build passed");
+}
+
+#[test]
+fn live_status_and_task_summary_persist_and_restore_across_restart() {
+    let (_scratch, root) = scratch("status-roundtrip");
+    let file = root.join("workspaces.json");
+    let dir = root.join("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Pre-seed a workspace pointing at `dir`, then emit an OSC 7501 blocked report.
+    put(
+        &file,
+        &json!({
+            "version": 1,
+            "selected": 0,
+            "workspaces": [
+                {
+                    "name": "repo",
+                    "folder": text(&dir),
+                    "selected": 0,
+                    "tabs": [{ "folder": text(&dir) }]
+                }
+            ]
+        }),
+    );
+
+    use base64::Engine;
+    let title_b64 = base64::engine::general_purpose::STANDARD.encode("Need review");
+    let report_script = format!(
+        "printf '\\033]7501;state=blocked:app=claude-code:title={title_b64}\\033\\\\'; echo emitted; read rest"
+    );
+    let mut window = Window::keeping(
+        move || {
+            Ok(Launch {
+                options: sh(&report_script),
+                fallback: false,
+            })
+        },
+        file.clone(),
+    );
+    window.see("emitted");
+    window.wait("waiting status", |w| {
+        w.texts().contains("Waiting for reply")
+    });
+    saved(&file, "last_status persisted", |v| {
+        v["workspaces"][0]["tabs"][0]["last_status"] == "waiting"
+            && v["workspaces"][0]["tabs"][0]["task_summary"] == "Need review"
+    });
+    drop(window);
+
+    // Reopen with a quiet shell (no OSC 7501 yet): UI immediately restores Waiting + Need review.
+    let mut reopened = open(&file);
+    reopened.window.see("at:");
+    let texts = reopened.window.texts();
+    assert!(texts.contains("Waiting for reply"), "{texts}");
+    assert!(texts.contains("Need review"), "{texts}");
+}
+
+#[test]
+fn workspace_pin_workspace_sort_and_tab_sort_persist_and_restore() {
+    let (_scratch, root) = scratch("sort-pin-restore");
+    let file = root.join("workspaces.json");
+    for name in ["qa-10", "qa-2", "qa-1", "devops"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let tab = |name: &str, pinned: bool| {
+        if pinned {
+            json!({ "folder": text(&root.join(name)), "pinned": true })
+        } else {
+            json!({ "folder": text(&root.join(name)) })
+        }
+    };
+    put(
+        &file,
+        &json!({
+            "version": 1,
+            "selected": 0,
+            "workspace_sort": "name",
+            "workspaces": [
+                {
+                    "name": "qa-10",
+                    "folder": text(&root.join("qa-10")),
+                    "selected": 0,
+                    "tab_sort": "name",
+                    "tabs": [
+                        tab("qa-10", false),
+                        tab("devops", true),
+                        tab("qa-2", false),
+                        tab("qa-1", false)
+                    ]
+                },
+                {
+                    "name": "devops",
+                    "folder": text(&root.join("devops")),
+                    "selected": 0,
+                    "pinned": true,
+                    "tabs": [tab("devops", false)]
+                },
+                {
+                    "name": "qa-2",
+                    "folder": text(&root.join("qa-2")),
+                    "selected": 0,
+                    "tabs": [tab("qa-2", false)]
+                }
+            ]
+        }),
+    );
+
+    let mut kept = open(&file);
+    // Restored workspaces normalize pinned "devops" to index 0, and sort unpinned by Name ("qa-2", "qa-10").
+    assert_eq!(kept.window.name("workspace-0"), "devops");
+    assert_eq!(kept.window.name("workspace-1"), "qa-2");
+    assert_eq!(kept.window.name("workspace-2"), "qa-10");
+    assert!(kept.window.has("workspace-0-pin"));
+    assert!(kept.window.has("pinned-workspaces-divider"));
+    // Selected workspace followed "qa-10" to index 2, whose tabs normalized pinned "devops" to 0
+    // and sorted unpinned tabs naturally: "qa-1", "qa-2", "qa-10".
+    assert_eq!(kept.window.name("session-0"), "devops");
+    assert_eq!(kept.window.name("session-1"), "qa-1");
+    assert_eq!(kept.window.name("session-2"), "qa-2");
+    assert_eq!(kept.window.name("session-3"), "qa-10");
+    assert!(kept.window.has("tab-count-sort"));
+
+    // Wait for save and verify JSON retains workspace_sort, pinned, and tab_sort.
+    kept.window.see("at:");
+    let after = saved(&file, "pin and sort persisted", |v| {
+        v["workspace_sort"] == "name"
+            && v["workspaces"][0]["name"] == "devops"
+            && v["workspaces"][0]["pinned"] == true
+            && v["workspaces"][2]["tab_sort"] == "name"
+    });
+    assert_eq!(after["version"], 1);
+    assert_eq!(after["workspaces"][1].get("pinned"), None);
+    assert_eq!(after["workspaces"][1].get("tab_sort"), None);
+}

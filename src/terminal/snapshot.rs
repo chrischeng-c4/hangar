@@ -30,6 +30,8 @@ impl CellFlags {
     pub const DIM: Self = Self(1 << 4);
     pub const ITALIC: Self = Self(1 << 5);
     pub const STRIKETHROUGH: Self = Self(1 << 6);
+    /// The row soft-wrapped onto the following row (`WRAPLINE`).
+    pub const WRAPLINE: Self = Self(1 << 7);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -113,11 +115,15 @@ impl std::ops::Not for KeyboardFlags {
 }
 
 /// One character cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
-    /// `'\0'` in the second column of a wide character. Combining marks and
-    /// the other parts of a joined emoji are not kept.
+    /// `'\0'` in the second column of a wide character.
     pub character: char,
+    /// Trailing zero-width codepoints (such as variation selector `U+FE0F`,
+    /// combining marks, or ZWJ `U+200D`) attached to this cell. `None` for
+    /// ordinary single-codepoint cells.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_arc_str")]
+    pub extra: Option<Arc<str>>,
     pub foreground: Color,
     pub background: Color,
     pub flags: CellFlags,
@@ -155,6 +161,48 @@ pub struct Size {
 pub struct Position {
     pub line: usize,
     pub column: u16,
+}
+
+/// Which pointer events the program asked the terminal to report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseMode {
+    #[default]
+    None,
+    /// DEC private mode 1000 (button press & release).
+    Click,
+    /// DEC private mode 1002 (button press, drag while held, and release).
+    Drag,
+    /// DEC private mode 1003 (all pointer motion, press, and release).
+    Motion,
+}
+
+/// One match of a search query across history and screen cells (inclusive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub start: Position,
+    pub end: Position,
+}
+
+/// One physical row of the grid (history or screen) with wide-char spacers
+/// omitted and each character mapped back to its inclusive grid cell span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineSpan {
+    pub line: usize,
+    pub text: String,
+    /// Inclusive `(start, end)` cell span for each `char` in `text`.
+    pub cells: Vec<(Position, Position)>,
+    /// True when this row wrapped onto the following row (`WRAPLINE`).
+    pub wrapped: bool,
+}
+
+/// A logical line reconstructed across one or more wrapped physical rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogicalLine {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub text: String,
+    /// Inclusive `(start, end)` cell span for each `char` in `text`.
+    pub cells: Vec<(Position, Position)>,
 }
 
 /// The red, green and blue of the default colors of a terminal.
@@ -199,6 +247,12 @@ pub struct Snapshot {
     pub bracketed_paste: bool,
     /// Send arrow keys as `ESC O x` and not `ESC [ x`.
     pub application_cursor: bool,
+    /// Which pointer events the program asked to receive.
+    pub mouse_mode: MouseMode,
+    /// Report mouse events in SGR (`CSI < ... M/m`) format instead of X10.
+    pub sgr_mouse: bool,
+    /// Convert wheel scrolling into cursor Up/Down keys on the alternate screen (`?1007h`).
+    pub alternate_scroll: bool,
     /// Active Kitty keyboard protocol flags (`NONE` when disabled).
     pub keyboard_flags: KeyboardFlags,
     /// Lines that can be scrolled back to.
@@ -219,13 +273,24 @@ impl Snapshot {
 
     /// The characters of one row, without trailing blanks.
     pub fn row_text(&self, row: u16) -> String {
-        let text: String = self
-            .row(row)
-            .iter()
-            .map(|cell| cell.character)
-            .filter(|&c| c != '\0')
-            .collect();
+        let mut text = String::new();
+        for cell in self.row(row) {
+            if cell.character != '\0' {
+                text.push(cell.character);
+                if let Some(extra) = &cell.extra {
+                    text.push_str(extra);
+                }
+            }
+        }
         text.trim_end().to_owned()
+    }
+
+    /// True when the last cell of `row` carries the `WRAPLINE` flag, meaning
+    /// this physical row soft-wrapped onto `row + 1`.
+    pub fn row_wrapped(&self, row: u16) -> bool {
+        self.row(row)
+            .last()
+            .is_some_and(|cell| cell.flags.contains(CellFlags::WRAPLINE))
     }
 
     /// The visible screen as lines of text.

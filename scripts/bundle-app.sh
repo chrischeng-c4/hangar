@@ -1,0 +1,499 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Hangar + Rush macOS .app bundle & local atomic installer
+#
+# Usage:
+#   bundle-app.sh                    Build & install ~/.local/bin/rush, ~/Applications/Hangar.app, and ~/.local/bin/hangar
+#   bundle-app.sh --icon-only <path> Generate AppIcon.icns only at <path> (for testing/preview)
+#   bundle-app.sh --skip-build       Package & install using pre-built release binaries
+#
+# Environment overrides:
+#   HANGAR_DIR        Path to hangar repo (auto-detected when run from hangar/scripts/)
+#   RUSH_DIR          Path to rush repo (defaults to sibling of HANGAR_DIR)
+#   HANGAR_TARGET_DIR Cargo target dir for hangar (default: /tmp/cargo-target/hangar/main)
+#   RUSH_TARGET_DIR   Cargo target dir for rush (default: /tmp/cargo-target/rush/main)
+#   CARGO_BUILD_JOBS  Parallel rustc jobs (default: 2)
+#   CARGO_OFFLINE     Pass --offline to cargo build when 1 (default: 1)
+
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ -z "${HANGAR_DIR:-}" ]]; then
+    if [[ -f "$SCRIPT_DIR/../Cargo.toml" ]] && grep -q 'name = "hangar"' "$SCRIPT_DIR/../Cargo.toml"; then
+        HANGAR_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+    else
+        HANGAR_DIR="$HOME/faberline/hangar"
+    fi
+fi
+
+RUSH_DIR="${RUSH_DIR:-$(dirname "$HANGAR_DIR")/rush}"
+HANGAR_TARGET_DIR="${HANGAR_TARGET_DIR:-/tmp/cargo-target/hangar/main}"
+RUSH_TARGET_DIR="${RUSH_TARGET_DIR:-/tmp/cargo-target/rush/main}"
+CARGO_OFFLINE="${CARGO_OFFLINE:-1}"
+
+ICON_ONLY_OUT=""
+SKIP_BUILD=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --icon-only)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --icon-only requires an output .icns path" >&2
+                exit 1
+            fi
+            ICON_ONLY_OUT="$2"
+            shift 2
+            ;;
+        --skip-build)
+            SKIP_BUILD=1
+            shift
+            ;;
+        -h|--help)
+            sed -n '3,18p' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+CARGO_FLAGS=(--release)
+if [[ "$CARGO_OFFLINE" == "1" ]]; then
+    CARGO_FLAGS+=(--offline)
+fi
+
+WORK_TMP="$(mktemp -d /tmp/hangar-bundle.XXXXXX)"
+cleanup() {
+    rm -rf "$WORK_TMP"
+}
+trap cleanup EXIT
+
+generate_icns() {
+    local out_icns="$1"
+    local iconset_dir="$WORK_TMP/AppIcon.iconset"
+    local swift_src="$WORK_TMP/gen_icon.swift"
+    mkdir -p "$iconset_dir" "$(dirname "$out_icns")"
+
+    cat > "$swift_src" << 'SWIFT'
+import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+
+func srgb(_ hex: UInt32, alpha: CGFloat = 1.0) -> CGColor {
+    let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+    let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+    let b = CGFloat(hex & 0xFF) / 255.0
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    return CGColor(colorSpace: space, components: [r, g, b, alpha])!
+}
+
+/// Superellipse-inspired continuous squircle path matching macOS app icon curvature.
+func squirclePath(rect: CGRect) -> CGPath {
+    let path = CGMutablePath()
+    let cx = rect.midX
+    let cy = rect.midY
+    let rx = rect.width / 2.0
+    let ry = rect.height / 2.0
+    // Power n ~ 4.4 closely approximates Apple's continuous rounded rectangle.
+    let n: CGFloat = 4.4
+    let invN = 2.0 / n
+    let steps = 256
+    for i in 0...steps {
+        let theta = (CGFloat(i) / CGFloat(steps)) * (.pi * 2.0)
+        let cosT = cos(theta)
+        let sinT = sin(theta)
+        let x = cx + rx * (cosT >= 0 ? 1.0 : -1.0) * pow(abs(cosT), invN)
+        let y = cy + ry * (sinT >= 0 ? 1.0 : -1.0) * pow(abs(sinT), invN)
+        if i == 0 {
+            path.move(to: CGPoint(x: x, y: y))
+        } else {
+            path.addLine(to: CGPoint(x: x, y: y))
+        }
+    }
+    path.closeSubpath()
+    return path
+}
+
+func renderIcon(size: Int, to url: URL) throws {
+    let px = CGFloat(size)
+    let scale = px / 1024.0
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    guard let ctx = CGContext(
+        data: nil,
+        width: size,
+        height: size,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        fatalError("Failed to create CGContext for size \(size)")
+    }
+
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    ctx.interpolationQuality = .high
+
+    // Scale into 1024x1024 virtual space (CoreGraphics origin is bottom-left).
+    ctx.scaleBy(x: scale, y: scale)
+
+    // Standard macOS icon canvas margin (~100px inset on 1024px grid).
+    let iconRect = CGRect(x: 100, y: 100, width: 824, height: 824)
+    let bodyPath = squirclePath(rect: iconRect)
+
+    // 1. Soft outer drop shadow on transparent canvas.
+    ctx.saveGState()
+    ctx.setShadow(
+        offset: CGSize(width: 0, height: -18),
+        blur: 36,
+        color: srgb(0x000000, alpha: 0.55)
+    )
+    ctx.addPath(bodyPath)
+    ctx.setFillColor(srgb(0x111318))
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    // 2. Clip to squircle body for internal Material dark layers.
+    ctx.saveGState()
+    ctx.addPath(bodyPath)
+    ctx.clip()
+
+    // Base dark slate gradient (#1D2024 top -> #111318 bottom).
+    let bgGrad = CGGradient(
+        colorsSpace: space,
+        colors: [srgb(0x1D2024), srgb(0x15181E), srgb(0x111318)] as CFArray,
+        locations: [0.0, 0.55, 1.0]
+    )!
+    ctx.drawLinearGradient(
+        bgGrad,
+        start: CGPoint(x: 512, y: 924),
+        end: CGPoint(x: 512, y: 100),
+        options: []
+    )
+
+    // Subtle radial ambient glow behind prompt (#A8C7FA).
+    let glowGrad = CGGradient(
+        colorsSpace: space,
+        colors: [srgb(0xA8C7FA, alpha: 0.16), srgb(0xA8C7FA, alpha: 0.04), srgb(0xA8C7FA, alpha: 0.0)] as CFArray,
+        locations: [0.0, 0.48, 1.0]
+    )!
+    ctx.drawRadialGradient(
+        glowGrad,
+        startCenter: CGPoint(x: 512, y: 450),
+        startRadius: 0,
+        endCenter: CGPoint(x: 512, y: 450),
+        endRadius: 380,
+        options: [.drawsBeforeStartLocation]
+    )
+
+    // Subtle top Material header bay + divider.
+    let headerRect = CGRect(x: 100, y: 744, width: 824, height: 180)
+    ctx.setFillColor(srgb(0x23272F, alpha: 0.55))
+    ctx.fill(headerRect)
+
+    ctx.setFillColor(srgb(0xA8C7FA, alpha: 0.10))
+    ctx.fill(CGRect(x: 100, y: 742, width: 824, height: 3))
+
+    // Multi-agent status dots in top-left of header bay:
+    // done (#4EE6AA), running (#A8C7FA), waiting (#FFB95F).
+    let dotSpecs: [(x: CGFloat, color: UInt32)] = [
+        (232, 0x4EE6AA),
+        (302, 0xA8C7FA),
+        (372, 0xFFB95F),
+    ]
+    let dotY: CGFloat = 822
+    let dotR: CGFloat = 20
+    for spec in dotSpecs {
+        let halo = CGGradient(
+            colorsSpace: space,
+            colors: [srgb(spec.color, alpha: 0.30), srgb(spec.color, alpha: 0.0)] as CFArray,
+            locations: [0.0, 1.0]
+        )!
+        ctx.drawRadialGradient(
+            halo,
+            startCenter: CGPoint(x: spec.x, y: dotY),
+            startRadius: 0,
+            endCenter: CGPoint(x: spec.x, y: dotY),
+            endRadius: dotR * 2.1,
+            options: [.drawsBeforeStartLocation]
+        )
+        ctx.setFillColor(srgb(spec.color, alpha: 0.96))
+        ctx.fillEllipse(in: CGRect(
+            x: spec.x - dotR,
+            y: dotY - dotR,
+            width: dotR * 2,
+            height: dotR * 2
+        ))
+    }
+
+    // Subtle agent-lane pill in top-right of header bay.
+    let pillRect = CGRect(x: 604, y: 806, width: 204, height: 32)
+    let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 16, cornerHeight: 16, transform: nil)
+    ctx.addPath(pillPath)
+    ctx.setFillColor(srgb(0xA8C7FA, alpha: 0.12))
+    ctx.fillPath()
+    ctx.addPath(pillPath)
+    ctx.setStrokeColor(srgb(0xA8C7FA, alpha: 0.24))
+    ctx.setLineWidth(3)
+    ctx.strokePath()
+
+    // Primary ">_" prompt mark in #A8C7FA.
+    ctx.saveGState()
+    ctx.setShadow(
+        offset: CGSize(width: 0, height: -4),
+        blur: 28,
+        color: srgb(0xA8C7FA, alpha: 0.35)
+    )
+    ctx.setStrokeColor(srgb(0xA8C7FA))
+    ctx.setLineWidth(58)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+
+    let chevron = CGMutablePath()
+    chevron.move(to: CGPoint(x: 274, y: 556))
+    chevron.addLine(to: CGPoint(x: 458, y: 422))
+    chevron.addLine(to: CGPoint(x: 274, y: 288))
+    ctx.addPath(chevron)
+    ctx.strokePath()
+
+    let underscore = CGMutablePath()
+    underscore.move(to: CGPoint(x: 526, y: 288))
+    underscore.addLine(to: CGPoint(x: 748, y: 288))
+    ctx.addPath(underscore)
+    ctx.strokePath()
+    ctx.restoreGState()
+
+    // Subtle bottom accent reflection inside squircle.
+    let bottomSheen = CGGradient(
+        colorsSpace: space,
+        colors: [srgb(0xA8C7FA, alpha: 0.0), srgb(0xA8C7FA, alpha: 0.06)] as CFArray,
+        locations: [0.0, 1.0]
+    )!
+    ctx.drawLinearGradient(
+        bottomSheen,
+        start: CGPoint(x: 512, y: 220),
+        end: CGPoint(x: 512, y: 100),
+        options: []
+    )
+
+    // Inner top specular rim highlight.
+    ctx.addPath(bodyPath)
+    ctx.setStrokeColor(srgb(0xFFFFFF, alpha: 0.12))
+    ctx.setLineWidth(6)
+    ctx.strokePath()
+
+    ctx.restoreGState() // End squircle clip
+
+    // Crisp outer rim stroke.
+    ctx.addPath(bodyPath)
+    ctx.setStrokeColor(srgb(0x090B0E, alpha: 0.85))
+    ctx.setLineWidth(3)
+    ctx.strokePath()
+
+    guard let image = ctx.makeImage() else {
+        fatalError("Failed to finalize CGImage")
+    }
+    guard let dest = CGImageDestinationCreateWithURL(
+        url as CFURL,
+        UTType.png.identifier as CFString,
+        1,
+        nil
+    ) else {
+        fatalError("Failed to create PNG destination at \(url.path)")
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    if !CGImageDestinationFinalize(dest) {
+        fatalError("Failed to write PNG at \(url.path)")
+    }
+}
+
+let args = CommandLine.arguments
+guard args.count == 2 else {
+    fputs("Usage: gen_icon.swift <iconset_dir>\n", stderr)
+    exit(1)
+}
+let outDir = URL(fileURLWithPath: args[1], isDirectory: true)
+let specs: [(String, Int)] = [
+    ("icon_16x16.png", 16),
+    ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32),
+    ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128),
+    ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256),
+    ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512),
+    ("icon_512x512@2x.png", 1024),
+]
+for (name, px) in specs {
+    try renderIcon(size: px, to: outDir.appendingPathComponent(name))
+}
+SWIFT
+
+    echo "==> Generating Hangar AppIcon.icns..."
+    /usr/bin/swift -module-cache-path /tmp/swift-module-cache "$swift_src" "$iconset_dir"
+    if ! /usr/bin/iconutil -c icns "$iconset_dir" -o "$out_icns" 2>/dev/null; then
+        echo "==> iconutil -c icns unavailable in current environment; packing standard .icns container directly..."
+        local pack_swift="$WORK_TMP/pack_icns.swift"
+        cat > "$pack_swift" << 'PACK_SWIFT'
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count == 3 else {
+    fputs("Usage: pack_icns.swift <iconset_dir> <out_icns>\n", stderr)
+    exit(1)
+}
+let iconset = URL(fileURLWithPath: args[1], isDirectory: true)
+let outURL = URL(fileURLWithPath: args[2])
+
+let mapping: [(String, String)] = [
+    ("icp4", "icon_16x16.png"),
+    ("ic11", "icon_16x16@2x.png"),
+    ("icp5", "icon_32x32.png"),
+    ("ic12", "icon_32x32@2x.png"),
+    ("ic07", "icon_128x128.png"),
+    ("ic13", "icon_128x128@2x.png"),
+    ("ic08", "icon_256x256.png"),
+    ("ic14", "icon_256x256@2x.png"),
+    ("ic09", "icon_512x512.png"),
+    ("ic10", "icon_512x512@2x.png"),
+]
+
+var body = Data()
+for (tag, filename) in mapping {
+    let png = try Data(contentsOf: iconset.appendingPathComponent(filename))
+    body.append(contentsOf: tag.utf8)
+    var len = UInt32(8 + png.count).bigEndian
+    withUnsafeBytes(of: &len) { body.append(contentsOf: $0) }
+    body.append(png)
+}
+
+var out = Data()
+out.append(contentsOf: "icns".utf8)
+var totalLen = UInt32(8 + body.count).bigEndian
+withUnsafeBytes(of: &totalLen) { out.append(contentsOf: $0) }
+out.append(body)
+
+try out.write(to: outURL, options: .atomic)
+PACK_SWIFT
+        /usr/bin/swift -module-cache-path /tmp/swift-module-cache "$pack_swift" "$iconset_dir" "$out_icns"
+    fi
+}
+
+if [[ -n "$ICON_ONLY_OUT" ]]; then
+    generate_icns "$ICON_ONLY_OUT"
+    echo "==> Wrote $ICON_ONLY_OUT"
+    exit 0
+fi
+
+# 1. Build (unless --skip-build) and atomically install Rush to ~/.local/bin/rush
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    if [[ ! -f "$RUSH_DIR/Cargo.toml" ]]; then
+        echo "error: Rush Cargo.toml not found at $RUSH_DIR/Cargo.toml" >&2
+        exit 1
+    fi
+    echo "==> Building rush (release, target-dir: $RUSH_TARGET_DIR)..."
+    (cd "$RUSH_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSH_TARGET_DIR")
+fi
+
+RUSH_BIN="$RUSH_TARGET_DIR/release/rush"
+if [[ ! -x "$RUSH_BIN" ]]; then
+    echo "error: built rush binary missing at $RUSH_BIN" >&2
+    exit 1
+fi
+
+mkdir -p "$HOME/.local/bin"
+RUSH_STAGE="$HOME/.local/bin/.rush.tmp.$$"
+cp "$RUSH_BIN" "$RUSH_STAGE"
+chmod 755 "$RUSH_STAGE"
+/usr/bin/codesign --force --sign - "$RUSH_STAGE"
+mv -f "$RUSH_STAGE" "$HOME/.local/bin/rush"
+echo "==> Installed $HOME/.local/bin/rush (fresh inode)"
+
+# 2. Build (unless --skip-build) and assemble ~/Applications/Hangar.app
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    if [[ ! -f "$HANGAR_DIR/Cargo.toml" ]]; then
+        echo "error: Hangar Cargo.toml not found at $HANGAR_DIR/Cargo.toml" >&2
+        exit 1
+    fi
+    echo "==> Building hangar (release, target-dir: $HANGAR_TARGET_DIR)..."
+    (cd "$HANGAR_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$HANGAR_TARGET_DIR")
+fi
+
+HANGAR_BIN="$HANGAR_TARGET_DIR/release/hangar"
+if [[ ! -x "$HANGAR_BIN" ]]; then
+    echo "error: built hangar binary missing at $HANGAR_BIN" >&2
+    exit 1
+fi
+
+ICNS_STAGE="$WORK_TMP/AppIcon.icns"
+generate_icns "$ICNS_STAGE"
+
+APP_DIR="$HOME/Applications/Hangar.app"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+# Write Info.plist
+APP_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$HANGAR_DIR/Cargo.toml" | head -n 1)"
+APP_VERSION="${APP_VERSION:-0.2.0}"
+APP_SHA="$(GIT_CONFIG_GLOBAL=/dev/null git -C "$HANGAR_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+cat > "$CONTENTS_DIR/Info.plist" << PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Hangar</string>
+    <key>CFBundleDisplayName</key>
+    <string>Hangar</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.faberline.hangar</string>
+    <key>CFBundleVersion</key>
+    <string>${APP_VERSION}+${APP_SHA}</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${APP_VERSION}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>hangar</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+# Atomically place binary via fresh temp file (new inode for Apple Silicon vnode cache)
+HANGAR_BIN_STAGE="$MACOS_DIR/.hangar.tmp.$$"
+cp "$HANGAR_BIN" "$HANGAR_BIN_STAGE"
+chmod 755 "$HANGAR_BIN_STAGE"
+mv -f "$HANGAR_BIN_STAGE" "$MACOS_DIR/hangar"
+
+# Copy AppIcon.icns via temp file
+ICNS_DEST_STAGE="$RESOURCES_DIR/.AppIcon.icns.tmp.$$"
+cp "$ICNS_STAGE" "$ICNS_DEST_STAGE"
+mv -f "$ICNS_DEST_STAGE" "$RESOURCES_DIR/AppIcon.icns"
+
+# Deep-sign bundle and register with LaunchServices
+/usr/bin/codesign --force --deep --sign - "$APP_DIR"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
+
+echo "==> Installed and registered $APP_DIR"
+
+# Install CLI symlink ~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$APP_DIR/Contents/MacOS/hangar" "$HOME/.local/bin/hangar"
+echo "==> Linked $HOME/.local/bin/hangar -> $APP_DIR/Contents/MacOS/hangar"

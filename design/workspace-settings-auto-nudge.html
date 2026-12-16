@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Hangar — Workspace settings</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            "primary": "#38BDF8",
+            "background-light": "#f5f7f8",
+            "background-dark": "#0f1d23",
+          },
+          fontFamily: {
+            "display": ["Public Sans"]
+          },
+          borderRadius: {"DEFAULT": "0.5rem", "lg": "1rem", "xl": "1.5rem", "full": "9999px"},
+        },
+      },
+    }
+  </script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<style>
+    :root {
+      --surface-base: #0e1417;
+      --surface-container-low: #141b1f;
+      --surface-container-lowest: #0a0f12;
+      --surface-container-high: #1f282d;
+      --surface-dialog: #24262b;
+      --on-surface: #e2e8ec;
+      --on-surface-variant: #94a3b8;
+      --secondary-container: #233b4d;
+      --on-secondary-container: #8ed0ff;
+      --outline: #3b444b;
+      --primary-action: #8ed0ff;
+      --on-primary-action: #0b2538;
+      --status-running: #38BDF8;
+      --status-waiting: #FFB95F;
+      --status-done: #4EE6AA;
+    }
+
+    body {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      background-color: var(--surface-base);
+      color: var(--on-surface);
+      margin: 0;
+      overflow: hidden;
+    }
+
+    .font-mono-terminal {
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    .material-symbols-outlined {
+      font-size: 20px;
+      line-height: 1;
+      vertical-align: middle;
+    }
+
+    .surface-low {
+      background-color: var(--surface-container-low);
+    }
+
+    .surface-lowest {
+      background-color: var(--surface-container-lowest);
+    }
+
+    .surface-high {
+      background-color: var(--surface-container-high);
+    }
+
+    .nav-pill-active {
+      background-color: var(--secondary-container);
+      color: var(--on-secondary-container);
+    }
+
+    .nav-pill-inactive {
+      color: var(--on-surface-variant);
+    }
+
+    .nav-pill-inactive:hover {
+      background-color: var(--surface-container-high);
+      color: var(--on-surface);
+    }
+
+    .modal-backdrop {
+      background-color: rgba(8, 12, 15, 0.68);
+      backdrop-filter: blur(2px);
+    }
+
+    .modal-dialog {
+      width: 460px;
+      max-width: calc(100vw - 32px);
+      background-color: var(--surface-dialog);
+      border-radius: 16px;
+    }
+
+    .m3-outlined-field {
+      position: relative;
+      border: 1px solid var(--outline);
+      border-radius: 8px;
+      transition: border-color 150ms ease;
+    }
+
+    .m3-outlined-field:focus-within {
+      border-color: var(--primary-action);
+      border-width: 1.5px;
+    }
+
+    .m3-outlined-label {
+      position: absolute;
+      top: -9px;
+      left: 12px;
+      padding: 0 4px;
+      background-color: var(--surface-dialog);
+      font-size: 11px;
+      line-height: 16px;
+      color: var(--on-surface-variant);
+      pointer-events: none;
+    }
+
+    .m3-outlined-field:focus-within .m3-outlined-label {
+      color: var(--primary-action);
+    }
+
+    .segment-control {
+      background-color: #1a1c20;
+      border: 1px solid var(--outline);
+      border-radius: 9999px;
+      padding: 2px;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .segment-btn {
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 12px;
+      border-radius: 9999px;
+      color: var(--on-surface-variant);
+      transition: background-color 150ms ease, color 150ms ease;
+      cursor: pointer;
+    }
+
+    .segment-btn.active {
+      background-color: var(--secondary-container);
+      color: var(--on-secondary-container);
+    }
+
+    .btn-primary-filled {
+      background-color: var(--primary-action);
+      color: var(--on-primary-action);
+    }
+
+    .btn-primary-filled:hover {
+      filter: brightness(1.06);
+    }
+
+    .btn-text-action {
+      color: var(--primary-action);
+    }
+
+    .btn-text-action:hover {
+      background-color: rgba(142, 208, 255, 0.08);
+    }
+
+    .diff-added {
+      background-color: rgba(125, 219, 163, 0.12);
+    }
+  </style>
+</head>
+<body class="h-screen w-screen flex flex-col select-none">
+<!-- TopNavBar -->
+<header class="surface-low docked full-width top-0 h-12 flex items-center justify-between w-full px-4 shrink-0">
+<div class="flex items-center gap-3">
+<span class="font-medium text-sm tracking-tight text-slate-100">Hangar</span>
+<span class="text-xs px-2 py-0.5 rounded-full surface-high text-slate-400">v0.9.4</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium text-primary hover:bg-white/5 transition-colors duration-150" title="Running agents" type="button">
+<span class="material-symbols-outlined" style="color: var(--status-running);">play_arrow</span>
+<span>3</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium hover:bg-white/5 transition-colors duration-150" style="color: var(--status-waiting);" title="Waiting for user" type="button">
+<span class="material-symbols-outlined">hourglass_empty</span>
+<span>1</span>
+</button>
+<button class="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium hover:bg-white/5 transition-colors duration-150" style="color: var(--status-done);" title="Completed" type="button">
+<span class="material-symbols-outlined">check_circle</span>
+<span>12</span>
+</button>
+</div>
+</header>
+<!-- Main Desktop Shell -->
+<div class="flex flex-1 min-h-0">
+<!-- SideNavBar -->
+<aside class="surface-low w-64 h-full flex flex-col justify-between px-3 py-3 shrink-0">
+<div class="flex flex-col gap-4">
+<!-- Workspace Header -->
+<div class="px-3 pt-1">
+<div class="text-sm font-medium text-slate-100">Workspaces</div>
+<div class="text-xs text-slate-400 mt-0.5">4 active sessions</div>
+</div>
+<!-- Workspace List -->
+<nav aria-label="Workspaces" class="flex flex-col gap-1">
+<a class="nav-pill-active flex items-center gap-3 rounded-full px-4 py-2 text-sm font-medium transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">terminal</span>
+<span class="truncate">Hangar Core</span>
+</a>
+<a class="nav-pill-inactive flex items-center gap-3 rounded-full px-4 py-2 text-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">dns</span>
+<span class="truncate">API Gateway</span>
+</a>
+<a class="nav-pill-inactive flex items-center gap-3 rounded-full px-4 py-2 text-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">security</span>
+<span class="truncate">Auth Service</span>
+</a>
+<a class="nav-pill-inactive flex items-center gap-3 rounded-full px-4 py-2 text-sm transition-colors duration-150" href="#">
+<span class="material-symbols-outlined">description</span>
+<span class="truncate">Docs Engine</span>
+</a>
+</nav>
+<!-- New Workspace CTA -->
+<button class="surface-high hover:brightness-110 text-slate-200 rounded-full px-4 py-2 text-sm font-medium flex items-center justify-center gap-2 transition-all duration-150" type="button">
+<span class="material-symbols-outlined">add</span>
+<span>New Workspace</span>
+</button>
+</div>
+<!-- Footer Settings -->
+<div class="pt-2">
+<button class="nav-pill-inactive w-full flex items-center gap-3 rounded-full px-4 py-2 text-sm transition-colors duration-150" id="open-settings-btn" type="button">
+<span class="material-symbols-outlined">settings</span>
+<span>Settings</span>
+</button>
+</div>
+</aside>
+<!-- Main Content Area -->
+<main class="flex-1 flex flex-col min-w-0 p-2 pt-0">
+<!-- Compact Tab Strip -->
+<div class="flex items-center gap-1 px-2 h-10 shrink-0">
+<div class="relative flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-100 cursor-pointer">
+<span class="material-symbols-outlined text-primary" style="font-size: 16px;">play_arrow</span>
+<span>agent-01: workspace-settings</span>
+<span class="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-primary"></span>
+</div>
+<div class="flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-slate-200 cursor-pointer rounded-lg">
+<span class="material-symbols-outlined" style="font-size: 16px; color: var(--status-waiting);">hourglass_empty</span>
+<span>agent-02: test-runner</span>
+</div>
+<button class="ml-1 p-1 rounded-full text-slate-400 hover:text-slate-200 hover:bg-white/5" type="button">
+<span class="material-symbols-outlined" style="font-size: 18px;">add</span>
+</button>
+</div>
+<!-- Terminal Pane -->
+<div class="surface-lowest flex-1 rounded-lg p-4 font-mono-terminal text-[13px] leading-5 text-slate-300 overflow-hidden flex flex-col justify-between">
+<div class="space-y-1">
+<div class="text-slate-500">~/faberline/hangar (main) $ hangar agent run --workspace hangar</div>
+<div class="text-sky-300">[agent-01] Initializing workspace context for ~/faberline/hangar...</div>
+<div class="text-slate-400">  Loaded 142 files, 3 active MCP servers</div>
+<div class="pt-2 text-slate-300">Applying patch to <span class="text-sky-300">src/components/WorkspaceSettingsModal.tsx</span>:</div>
+<div class="diff-added px-2 text-emerald-300">+ export const AutoAskNudgeRow = ({ value, onChange }: Props) =&gt; (</div>
+<div class="diff-added px-2 text-emerald-300">+   &lt;SegmentedControl options={['Inherit', 'On', 'Off']} value={value} /&gt;</div>
+<div class="diff-added px-2 text-emerald-300">+ );</div>
+<div class="pt-2 text-slate-400">Running typecheck... <span class="text-emerald-300">0 errors</span></div>
+</div>
+<div class="flex items-center gap-2 text-slate-400">
+<span class="text-sky-300">❯</span>
+<span class="inline-block w-2 h-4 bg-primary"></span>
+</div>
+</div>
+</main>
+</div>
+<!-- Dimmed Backdrop & Centered Material 3 Modal Dialog -->
+<div class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4" id="workspace-modal-backdrop">
+<div aria-labelledby="modal-title" aria-modal="true" class="modal-dialog p-6 flex flex-col gap-5 shadow-none" role="dialog">
+<!-- Dialog Header -->
+<div class="flex items-center justify-between">
+<h2 class="text-[18px] font-semibold tracking-tight text-slate-100" id="modal-title">Workspace settings</h2>
+</div>
+<!-- Outlined Text Field: Folder -->
+<div class="m3-outlined-field flex items-center px-3 py-2.5 gap-2">
+<label class="m3-outlined-label" for="workspace-folder">Folder</label>
+<input class="font-mono-terminal text-[13px] text-slate-100 bg-transparent border-0 p-0 focus:ring-0 w-full" id="workspace-folder" type="text" value="~/faberline/hangar"/>
+<button class="btn-text-action text-xs font-medium px-2.5 py-1 rounded-full shrink-0 transition-colors" type="button">
+          Browse
+        </button>
+</div>
+<!-- Outlined Text Field: Name -->
+<div class="m3-outlined-field flex items-center px-3 py-2.5">
+<label class="m3-outlined-label" for="workspace-name">Name</label>
+<input class="text-[13px] text-slate-100 bg-transparent border-0 p-0 focus:ring-0 w-full" id="workspace-name" type="text" value="hangar"/>
+</div>
+<!-- Auto-Ask Nudge (AskUserQuestion) Section -->
+<div class="pt-1 flex flex-col gap-2.5">
+<div class="text-xs font-medium text-slate-300">Auto-Ask Nudge (AskUserQuestion)</div>
+<div class="flex items-center justify-between gap-4">
+<div class="flex flex-col">
+<span class="text-[13px] font-medium text-slate-100">Workspace default</span>
+<span class="text-xs text-slate-400">Inherits App Settings (Off)</span>
+</div>
+<div aria-label="Workspace default" class="segment-control shrink-0" role="radiogroup">
+<button aria-checked="true" class="segment-btn active" data-segment="Inherit" type="button">Inherit</button>
+<button aria-checked="false" class="segment-btn" data-segment="On" type="button">On</button>
+<button aria-checked="false" class="segment-btn" data-segment="Off" type="button">Off</button>
+</div>
+</div>
+</div>
+<!-- Dialog Footer -->
+<div class="flex items-center justify-end gap-2 pt-2">
+<button class="btn-text-action text-[13px] font-medium px-4 py-2 rounded-full transition-colors" id="cancel-modal-btn" type="button">
+          Cancel
+        </button>
+<button class="btn-primary-filled text-[13px] font-medium px-5 py-2 rounded-full transition-all" id="save-modal-btn" type="button">
+          Save
+        </button>
+</div>
+</div>
+</div>
+<script>
+    const segmentButtons = document.querySelectorAll('.segment-btn');
+    segmentButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        segmentButtons.forEach((b) => {
+          b.classList.remove('active');
+          b.setAttribute('aria-checked', 'false');
+        });
+        btn.classList.add('active');
+        btn.setAttribute('aria-checked', 'true');
+      });
+    });
+
+    const backdrop = document.getElementById('workspace-modal-backdrop');
+    const cancelBtn = document.getElementById('cancel-modal-btn');
+    const saveBtn = document.getElementById('save-modal-btn');
+    const openBtn = document.getElementById('open-settings-btn');
+
+    cancelBtn.addEventListener('click', () => {
+      backdrop.classList.add('hidden');
+    });
+
+    saveBtn.addEventListener('click', () => {
+      backdrop.classList.add('hidden');
+    });
+
+    openBtn.addEventListener('click', () => {
+      backdrop.classList.remove('hidden');
+    });
+  </script>
+</body></html>

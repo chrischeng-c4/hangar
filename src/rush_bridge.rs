@@ -923,6 +923,7 @@ mod tests {
 
         // 3. rpc_on_stream empty EOF error.
         let (c_eof, s_eof) = UnixStream::pair().unwrap();
+        let _ = s_eof.shutdown(std::net::Shutdown::Both);
         drop(s_eof);
         assert!(rpc_on_stream(c_eof, "{\"op\":\"status\"}").is_err());
 
@@ -1028,6 +1029,7 @@ mod tests {
             let mut r = BufReader::new(srv);
             let mut line = String::new();
             let _ = r.read_line(&mut line);
+            let _ = r.get_ref().shutdown(std::net::Shutdown::Write);
         });
         let err = rpc_on_stream(cli, "{\"op\":\"status\"}").unwrap_err();
         peer.join().unwrap();

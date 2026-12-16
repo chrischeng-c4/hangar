@@ -1,0 +1,120 @@
+# Auto-Ask Nudge (`AskUserQuestion`) Specification
+
+Hangar can automatically nudge a Claude Code session when it finishes a turn (`Working -> Done`, non-`BlockKind::Question`) with a plain-text choice or decision question that should have been presented through Claude Code's structured `AskUserQuestion` tool.
+
+## 1. Three-Tier Extensible Feature Flag Model (App → Workspace → Tab)
+
+Hangar organizes toggleable behaviors under an extensible **Feature Flags** architecture (`GlobalFeatureFlags` at App level, `FeatureOverrides` at Workspace and Tab levels) so future features plug into the same UI list, persistence, and inheritance chain while keeping out-of-the-box defaults clean. `auto_nudge` is the first flag in this list:
+
+| Level | UI Surface | Type | Allowed Values | Default | Semantics |
+|---|---|---|---|---|---|
+| **App (Global)** | App Settings (`⌘,` / sidebar `Settings`) → `Feature flags` list | `GlobalFeatureFlags` (`bool` per flag) | `Off` (`false`) / `On` (`true`) | `Off` (`false`) | Out-of-the-box app default (no `Inherit` state at Global). |
+| **Workspace** | Workspace Settings → `Feature flags` list | `FeatureOverrides` (`FeatureFlag` per flag) | `Inherit` / `On` / `Off` | `Inherit` | `Inherit` delegates to App Settings; `On`/`Off` overrides for this workspace. |
+| **Tab** | Tab Settings (Session title header → `Feature flags` list) | `FeatureOverrides` (`FeatureFlag` per flag) | `Inherit` / `On` / `Off` | `Inherit` | `Inherit` delegates to Workspace; `On`/`Off` overrides for this tab. |
+
+### Effective Resolution
+
+```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeatureFlag {
+    #[default]
+    Inherit,
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalFeatureFlags {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_nudge: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureOverrides {
+    #[serde(default, skip_serializing_if = "FeatureFlag::is_inherit")]
+    pub auto_nudge: FeatureFlag,
+}
+```
+
+Resolution order (`18` total combinations of `App (2) × Workspace (3) × Tab (3)`):
+
+1. If `tab.features.auto_nudge != Inherit`: effective value comes from `Tab` (`AutoNudgeSource::Tab`).
+2. Else if `workspace.features.auto_nudge != Inherit`: effective value comes from `Workspace` (`AutoNudgeSource::Workspace`).
+3. Else: effective value comes from `App` (`AutoNudgeSource::Global`).
+
+## 2. Persistence (`workspaces.json`, `VERSION = 1`)
+
+All fields are backward- and forward-compatible with existing `VERSION = 1` state files (omitted when all flags are at default):
+
+- `Saved.features: GlobalFeatureFlags` (`#[serde(default, skip_serializing_if = "GlobalFeatureFlags::is_default")]`)
+- `SavedWorkspace.features: FeatureOverrides` (`#[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]`)
+- `SavedTab.features: FeatureOverrides` (`#[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]`)
+
+### Tab Lifecycle Guarantees
+
+- **New workspace / new tab**: always initialized to `FeatureOverrides::default()` (all `Inherit`).
+- **Soft-close (`⌘W`) & Reopen (`⌘⇧T`)**: `ClosedTab` preserves `features: FeatureOverrides` across both live grace-pool revival (within 60s) and cold reopen, then re-syncs the effective values to `hangard`.
+
+## 3. GUI ↔ `hangard` Daemon Synchronization
+
+`AutoNudgeEngine` runs inside the background `hangard` PTY daemon (`hangar-auto-nudge` worker thread, `Condvar`-driven, completely off the UI thread).
+
+- **Source of truth**: The 3-tier flags live in GUI state (`Hangar` + `store.rs`). `hangard` maintains `global_enabled: bool` and `session_enabled: HashMap<u64, bool>`.
+- **Sync triggers**: Whenever Global, Workspace, or Tab `auto_nudge` changes, when a new tab attaches, when a tab is reopened, or when GUI re-attaches to an existing `hangard`, GUI sends `SetAutoNudge { global: Option<bool>, sessions: Vec<(u64, bool)> }`.
+- **Immediate cancellation on disable**: If a session's effective value transitions `true -> false` while a 1.5s debounce is pending, `AutoNudgeEngine` clears `pending = None` immediately so no stale nudge can fire.
+- **Detached background execution**: When the user quits GUI via the Quit Choice Dialog with **Detach (Keep running in background)**, `hangard` retains each session's last synced effective flag.
+- **Notice feedback loop**: When `hangard` actually sends a nudge, it emits `DaemonEvent::AutoNudgeFired { id, reason, debounce_ms }` so the GUI displays the 40px inline notice strip on that tab.
+
+## 4. Transcript Discovery & Performance (`src/claude_session.rs`)
+
+1. **Exact `session_id` lookup first**: Uses Hangar's zero-subprocess `libproc` detection (`~/.claude/sessions/<pid>.json`) to resolve the tab's exact Claude Code `session_id`, then reads `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl` directly. This avoids cross-tab misreads when multiple Claude Code tabs share the same repository folder.
+2. **Fallback**: If `session_id` is unavailable or the file does not exist yet, falls back to the newest `.jsonl` in `<encoded-cwd>/`, and finally to the trailing 40 terminal lines (`from_tail_lines`).
+3. **Tail-seek JSONL reading**: `extract_latest_assistant_turn_from_file` seeks to the last `256 KiB` of the `.jsonl` file (expanding only if no assistant record is found) rather than loading multi-megabyte transcripts into memory on every turn.
+
+## 5. Classification, Debounce & Anti-Loop Rules (`src/auto_nudge.rs`)
+
+- **Trigger**: Only on `Program::Claude` transition `State::Working -> State::Done` with `block_kind.is_none()`.
+- **Debounce**: `1500 ms` (`DEFAULT_DEBOUNCE`). Cancelled immediately on any human input (`user_input_seq` increment), state change away from `Done`, `BlockKind::Question`, or flag disable.
+- **Anti-loop**:
+  - Never nudges the same `turn_key` (JSONL `uuid` / `message.id` or tail hash) twice.
+  - At most **1 nudge between human inputs** (`nudged_since_human_input`), reset only when the user types or Claude enters `BlockKind::Question`.
+  - Never nudges if `turn.used_ask_user_question == true`.
+- **Fail-closed exclusions (checked first)**:
+  - Manual terminal command checklists (`! <cmd>`, `run manually`, `手動執行`, `請在終端機執行`).
+  - Explicit plain-text fallback explanations mentioning `AskUserQuestion`.
+  - Polite sign-offs（「還有什麼需要幫忙的嗎」「let me know if you need anything else」等）。
+- **Positive triggers (tightened to reduce false positives)**:
+  - Explicit choice prompts（「請回「」「請選擇」「要選哪個」「which option」「please choose」等）。
+  - `Option A`/`Option B` or `Option 1`/`Option 2` pairs **only when paired with a question mark (`?`/`？`) or explicit choice prompt** (prevents false positives on technical prose discussing options).
+  - Option list (`>= 2` numbered/lettered/bulleted items) adjacent to a trailing decision question (excluding generic summary + "這樣可以嗎？" / "looks good?" sign-offs).
+  - Direct binary proceed/confirmation questions（「要繼續嗎」「要我直接…嗎」「Should I proceed」等）。
+
+## 6. UI & Stitch Design References
+
+Stitch project: **Hangar Design** (`projects/1243902359836146073`)
+
+- **App Settings Dialog (`⌘,` / sidebar `Settings`)**: `Feature flags` section + scalable flag list; each flag has a 2-segment (`Off | On`) control with sensible out-of-the-box defaults.
+- **Workspace Settings Dialog**: Workspace metadata (`Folder`, `Name`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited App Settings value.
+- **Tab Settings Dialog (Context Row tune/settings button or status pill)**: Session title header (`hangar · main · Claude`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited Workspace/App value.
+- **Inline Notice Strip (40px, above terminal pane)**: Shown when `AutoNudgeFired` is received (`Auto-nudged → AskUserQuestion (1.5s)` + `anti-loop 1/1` chip + dismiss `×`).
+- **Quit Choice Dialog**: Lets the user choose **Detach (keep `hangard` sessions alive)** vs **Quit all** vs **Cancel**.
+- **Floating `! <cmd>` Run/Copy Overlay Pill**: Height scaled to `cell_height.clamp(22.0, 28.0)` and vertically centered on `start_row..=end_row` so its midline aligns with the command row.
+
+### Stitch Screen IDs & Exported Previews
+
+- **Main Window — Auto-Ask Context Row, Inline Notice Strip & Aligned `! <cmd>` Pill**:
+  - Stitch Screen: `projects/1243902359836146073/screens/8aa7466daae548b5a076f6df17113f1a`
+  - Exported previews: `design/auto-ask-main-window.html`, `design/auto-ask-main-window.png`
+- **App Settings Dialog — Global `Feature flags` List (`Off | On`, `⌘,`)**:
+  - Stitch Screen: `projects/1243902359836146073/screens/050e7fceadef428a8b91bb43dd44de2a`
+  - Exported previews: `design/app-settings-dialog.html`, `design/app-settings-dialog.png`
+- **Workspace Settings Dialog — Workspace `Feature flags` List (`Inherit | On | Off`)**:
+  - Stitch Screen: `projects/1243902359836146073/screens/95f8731edfc7459c9c02e9f2eb6e8ddb`
+  - Exported previews: `design/workspace-settings-auto-nudge.html`, `design/workspace-settings-auto-nudge.png`
+- **Tab Settings Dialog — Session Title + Tab `Feature flags` List (`Inherit | On | Off`)**:
+  - Stitch Screen: `projects/1243902359836146073/screens/46a99edcc08c43b6a79539a6b09f7a21`
+  - Exported previews: `design/tab-settings-dialog.html`, `design/tab-settings-dialog.png`
+- **Quit Choice Dialog (`hangard` Detach vs Quit all)**:
+  - Stitch Screen: `projects/1243902359836146073/screens/073bfff5bcbd4f44ab3ab98813656974`
+  - Exported previews: `design/quit-choice-dialog.html`, `design/quit-choice-dialog.png`

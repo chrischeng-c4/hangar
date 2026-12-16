@@ -1,11 +1,10 @@
 //! The "New workspace" dialog and the workspaces it makes, through the window.
-//! "Up and Down choose, Tab completes" has no test here: the Surface text
-//! field gives the app no key handler yet.
 
 mod support;
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -13,10 +12,14 @@ use std::time::{Duration, Instant};
 use hangar::Reading;
 use support::*;
 use surface_app::{EditKey, Event, Key, Modifiers};
+use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
 
 const FOLDER: &str = "workspace-folder";
+const BROWSE: &str = "browse-workspace-folder";
 const NAME: &str = "workspace-name";
 const DIALOG: &str = "new-workspace-dialog";
+const SETTINGS_DIALOG: &str = "workspace-settings-dialog";
 
 /// What each shell says of its folder: its last part, which is empty for "/".
 const WHERE: &str = "echo \"in:${PWD##*/};\"; read x";
@@ -61,16 +64,6 @@ fn value(window: &Window, id: &str) -> String {
     let dom = window.runtime().dom();
     let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
     dom.get(node).unwrap().text_value().unwrap_or("").to_owned()
-}
-
-/// The ID of the Folder field, which is another one after each folder taken
-/// from the list.
-fn folder_field(window: &Window) -> &'static str {
-    if window.has(FOLDER) {
-        FOLDER
-    } else {
-        "workspace-folder-taken"
-    }
 }
 
 fn focused(window: &Window) -> Option<&str> {
@@ -171,14 +164,43 @@ fn error(window: &Window) -> Option<String> {
 
 #[test]
 fn the_button_opens_the_dialog_with_the_keyboard_in_folder() {
-    let window = open_dialog();
+    let mut window = open_dialog();
     assert_eq!(focused(&window), Some(FOLDER));
     assert_eq!(value(&window, FOLDER), "");
     assert_eq!(value(&window, NAME), "");
     let texts = window.texts();
     assert!(texts.contains("New workspace"), "{texts}");
     assert!(texts.contains("New tabs in this workspace start in its folder."));
-    assert!(rows(&window).is_empty(), "nothing is typed yet");
+    assert!(window.has(BROWSE), "Browse button is shown beside Folder");
+    // Opening the dialog immediately lists selectable home subfolders without typing.
+    window.wait("initial home folders", |w| !rows(w).is_empty());
+    assert!(
+        rows(&window).iter().all(|row| row.starts_with("~/")),
+        "initial rows are home subfolders: {:?}",
+        rows(&window)
+    );
+    // Browse button aligns beside the Folder field with matching height.
+    window.draw();
+    let runtime = window.runtime();
+    let bounds_of = |id: &str| {
+        let node = runtime.dom().by_id(id).unwrap_or_else(|| panic!("no {id}"));
+        runtime.computed().expect("a layout").nodes[node.index()].bounds
+    };
+    let folder = bounds_of(FOLDER);
+    let browse = bounds_of(BROWSE);
+    let dialog = bounds_of(DIALOG);
+    assert!(
+        browse.x >= folder.x + folder.width - 1.,
+        "{folder:?} {browse:?}"
+    );
+    assert!(
+        (browse.height - folder.height).abs() <= 1.,
+        "{folder:?} {browse:?}"
+    );
+    assert!(
+        browse.x + browse.width <= dialog.x + dialog.width + 1.,
+        "{browse:?} {dialog:?}"
+    );
 }
 
 #[test]
@@ -279,20 +301,63 @@ fn a_click_on_a_row_takes_its_folder() {
         &["checkout-docs", "checkout-platform"].map(|n| at(&scratch, n)),
     );
     click(&mut window, "folder-row-1");
-    let field = folder_field(&window);
-    assert_eq!(value(&window, field), at(&scratch, "checkout-platform"));
+    assert!(!window.has("workspace-folder-taken"));
+    assert_eq!(value(&window, FOLDER), at(&scratch, "checkout-platform"));
     assert_eq!(value(&window, NAME), "checkout-platform");
-    assert_eq!(focused(&window), Some(field), "typing goes on in Folder");
+    assert_eq!(focused(&window), Some(FOLDER), "typing goes on in Folder");
     window.type_text("/");
     let longer = at(&scratch, "checkout-platform/");
-    assert_eq!(value(&window, field), longer, "at the end of the text");
+    assert_eq!(value(&window, FOLDER), longer, "at the end of the text");
     // A second folder, taken after the first one.
     retype(&mut window, &at(&scratch, "o"));
     wait_for_rows(&mut window, &[at(&scratch, "other")]);
     click(&mut window, "folder-row-0");
-    let field = folder_field(&window);
+    assert!(!window.has("workspace-folder-taken"));
     window.type_text("/");
-    assert_eq!(value(&window, field), at(&scratch, "other/"));
+    assert_eq!(value(&window, FOLDER), at(&scratch, "other/"));
+}
+
+#[test]
+fn arrows_choose_and_tab_completes_folder_with_caret_at_end() {
+    let scratch = scratch_tree("autocomplete");
+    let mut window = open_dialog();
+    let expected = ["check-tools", "checkout-docs", "checkout-platform"].map(|n| at(&scratch, n));
+    window.type_text(&at(&scratch, "check"));
+    wait_for_rows(&mut window, &expected);
+
+    let none = Modifiers::default();
+    // ArrowDown twice selects `checkout-docs`, and Tab completes it with caret at end.
+    assert_eq!(window.key(Key::ArrowDown, none), Routed::Handler);
+    window.draw();
+    assert_eq!(window.key(Key::ArrowDown, none), Routed::Handler);
+    window.draw();
+    assert_eq!(window.key(Key::Tab, none), Routed::Handler);
+    window.draw();
+    assert_eq!(focused(&window), Some(FOLDER));
+    assert_eq!(value(&window, FOLDER), at(&scratch, "checkout-docs"));
+    assert_eq!(value(&window, NAME), "checkout-docs");
+    window.type_text("/");
+    assert_eq!(value(&window, FOLDER), at(&scratch, "checkout-docs/"));
+
+    // ArrowUp from no selection wraps to the last row (`checkout-platform`).
+    retype(&mut window, &at(&scratch, "check"));
+    wait_for_rows(&mut window, &expected);
+    assert_eq!(window.key(Key::ArrowUp, none), Routed::Handler);
+    window.draw();
+    assert_eq!(window.key(Key::Tab, none), Routed::Handler);
+    window.draw();
+    assert_eq!(value(&window, FOLDER), at(&scratch, "checkout-platform"));
+
+    // Tab with no row chosen completes the first matching row (`check-tools`).
+    retype(&mut window, &at(&scratch, "check"));
+    wait_for_rows(&mut window, &expected);
+    assert_eq!(window.key(Key::Tab, none), Routed::Handler);
+    window.draw();
+    assert_eq!(value(&window, FOLDER), at(&scratch, "check-tools"));
+
+    // Once the field already matches the completion exactly, Tab is not intercepted.
+    wait_for_rows(&mut window, &[at(&scratch, "check-tools")]);
+    assert_eq!(window.key(Key::Tab, none), Routed::Field);
 }
 
 #[test]
@@ -795,7 +860,7 @@ fn the_rows_are_not_tab_stops() {
     }
     let cancel = format!("{DIALOG}-cancel");
     let confirm = format!("{DIALOG}-confirm");
-    assert_eq!(stops, [NAME, &cancel, &confirm, FOLDER, NAME]);
+    assert_eq!(stops, [BROWSE, NAME, &cancel, &confirm, FOLDER]);
 }
 
 #[test]
@@ -842,6 +907,636 @@ fn a_path_that_ends_in_two_dots_is_named_after_the_folder_it_is() {
 }
 
 #[test]
+fn clicking_a_parent_folder_row_drills_into_subfolders_and_creates() {
+    let scratch = Scratch::new("drill-down");
+    let repos = scratch.folder("repos");
+    std::fs::create_dir(repos.join("billing-web")).unwrap();
+    std::fs::create_dir(repos.join("hangar")).unwrap();
+
+    let mut window = open_dialog();
+    window.type_text(&at(&scratch, ""));
+    wait_for_rows(&mut window, &[at(&scratch, "repos")]);
+
+    // Clicking `repos` selects it AND immediately lists its child folders.
+    click(&mut window, "folder-row-0");
+    assert_eq!(value(&window, FOLDER), at(&scratch, "repos"));
+    assert_eq!(value(&window, NAME), "repos");
+    assert_eq!(focused(&window), Some(FOLDER));
+    wait_for_rows(
+        &mut window,
+        &[
+            at(&scratch, "repos/billing-web"),
+            at(&scratch, "repos/hangar"),
+        ],
+    );
+
+    // Clicking a child folder drills down further, and Create works immediately.
+    click(&mut window, "folder-row-0");
+    assert_eq!(value(&window, FOLDER), at(&scratch, "repos/billing-web"));
+    assert_eq!(value(&window, NAME), "billing-web");
+    assert_eq!(focused(&window), Some(FOLDER));
+    click(&mut window, &format!("{DIALOG}-confirm"));
+    window.wait("the workspace", |w| w.has("workspace-1"));
+    assert_eq!(window.name("workspace-1"), "billing-web");
+    window.wait("its folder", |w| {
+        w.grid_of(1).text().contains("in:billing-web;")
+    });
+}
+
+/// Drives a live app with an injectable folder picker via `Harness`.
+struct PickingHarness {
+    harness: Harness,
+}
+
+impl PickingHarness {
+    fn open(
+        pick_folder: impl Fn(Option<PathBuf>) -> Option<PathBuf> + Send + Sync + 'static,
+    ) -> Self {
+        let clipboard = Clipboard::memory();
+        let harness = Harness::open(1000., 600., move |wake| {
+            hangar::live_app_picking(
+                move || wake.wake(),
+                || {
+                    Ok(hangar::Launch {
+                        options: sh(WHERE),
+                        fallback: false,
+                    })
+                },
+                clipboard,
+                pick_folder,
+            )
+        });
+        let mut this = Self { harness };
+        this.wait("initial shell", |h| {
+            let dom = h.harness.runtime().dom();
+            dom.by_id("terminal-grid-0")
+                .and_then(|id| dom.get(id).ok())
+                .and_then(|n| n.cell_grid_value())
+                .is_some_and(|grid| grid.text().contains("in:;"))
+        });
+        this.press("new-workspace");
+        this
+    }
+
+    fn press(&mut self, id: &str) {
+        self.harness.runtime_mut().activate(id).unwrap();
+        self.harness.draw();
+        self.harness.draw();
+    }
+
+    fn value(&self, id: &str) -> String {
+        let dom = self.harness.runtime().dom();
+        let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
+        dom.get(node).unwrap().text_value().unwrap_or("").to_owned()
+    }
+
+    fn focused(&self) -> Option<&str> {
+        self.harness.runtime().focused()
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.harness.runtime().dom().by_id(id).is_some()
+    }
+
+    fn name(&self, id: &str) -> String {
+        let dom = self.harness.runtime().dom();
+        let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
+        dom.get(node).unwrap().name().to_owned()
+    }
+
+    fn rows(&self) -> Vec<String> {
+        (0..)
+            .map(|i| format!("folder-row-{i}"))
+            .take_while(|id| self.has(id))
+            .map(|id| self.name(&id))
+            .collect()
+    }
+
+    fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(self) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(self.harness.take_wake(left), "timed out waiting for {what}");
+        }
+    }
+}
+
+#[test]
+fn browse_button_picks_a_folder_updates_fields_lists_children_and_creates() {
+    let scratch = Scratch::new("browse-pick");
+    let picked = scratch.folder("picked-project");
+    std::fs::create_dir(picked.join("crates")).unwrap();
+    std::fs::create_dir(picked.join("docs")).unwrap();
+
+    type PickCall = (Option<PathBuf>, ThreadId);
+    let picked_for_cb = picked.clone();
+    let seen_calls: Arc<Mutex<Vec<PickCall>>> = Arc::default();
+    let seen_clone = Arc::clone(&seen_calls);
+    let mut app = PickingHarness::open(move |initial_dir| {
+        seen_clone
+            .lock()
+            .unwrap()
+            .push((initial_dir, std::thread::current().id()));
+        Some(picked_for_cb.clone())
+    });
+
+    app.press(BROWSE);
+    let expected_folder = picked.to_string_lossy().into_owned();
+    app.wait("picked folder applied", |h| {
+        h.value(FOLDER) == expected_folder
+    });
+    assert_eq!(app.value(NAME), "picked-project");
+    assert_eq!(app.focused(), Some(FOLDER));
+
+    // Picker ran off the UI thread with a resolved initial directory.
+    let calls = seen_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_ne!(calls[0].1, std::thread::current().id());
+    assert!(calls[0].0.is_some());
+    drop(calls);
+
+    // Child folders of the picked folder are immediately listed.
+    let expected_rows = vec![
+        format!("{expected_folder}/crates"),
+        format!("{expected_folder}/docs"),
+    ];
+    app.wait("picked folder children", |h| h.rows() == expected_rows);
+
+    // Caret is at the end of Folder, and Create opens a workspace in the picked folder.
+    app.harness
+        .runtime_mut()
+        .dispatch(Event::Text("/".into()))
+        .unwrap();
+    app.harness.draw();
+    assert_eq!(app.value(FOLDER), format!("{expected_folder}/"));
+    app.press(&format!("{DIALOG}-confirm"));
+    app.wait("workspace created", |h| h.has("workspace-1"));
+    assert_eq!(app.name("workspace-1"), "picked-project");
+}
+
+#[test]
+fn browse_button_formats_home_path_with_tilde_and_respects_edited_name() {
+    let home = std::fs::canonicalize(std::env::var_os("HOME").expect("HOME")).unwrap();
+    // Use an existing subfolder of HOME (no filesystem mutations inside HOME).
+    let sub = std::fs::read_dir(&home)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| !name.starts_with('.'))
+        })
+        .expect("a subfolder in HOME");
+    let sub_path = sub.path();
+    let sub_name = sub.file_name().into_string().unwrap();
+
+    let picked = sub_path.clone();
+    let mut app = PickingHarness::open(move |_| Some(picked.clone()));
+
+    // Edit Name first so picking a folder must preserve the user's custom name.
+    app.harness.runtime_mut().activate(NAME).unwrap();
+    app.harness
+        .runtime_mut()
+        .dispatch(Event::Text("custom-name".into()))
+        .unwrap();
+    app.harness.draw();
+    assert_eq!(app.value(NAME), "custom-name");
+
+    app.press(BROWSE);
+    let expected_tilde = format!("~/{sub_name}");
+    app.wait("tilde folder", |h| h.value(FOLDER) == expected_tilde);
+    assert_eq!(app.value(NAME), "custom-name");
+    assert_eq!(app.focused(), Some(FOLDER));
+}
+
+#[test]
+fn browse_button_cancel_preserves_existing_form_state() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let mut app = PickingHarness::open(move |_| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        None
+    });
+
+    app.harness
+        .runtime_mut()
+        .dispatch(Event::Text("/tmp".into()))
+        .unwrap();
+    app.harness.draw();
+    assert_eq!(app.value(FOLDER), "/tmp");
+
+    app.press(BROWSE);
+    let deadline = Instant::now() + PATIENCE;
+    while calls.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "picker was never invoked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.harness.settle(Duration::from_millis(150), PATIENCE);
+    assert!(app.has(DIALOG));
+    assert_eq!(app.value(FOLDER), "/tmp");
+    assert_eq!(app.value(NAME), "tmp");
+}
+
+#[test]
+fn browse_button_double_click_prevents_concurrent_pickers() {
+    let scratch = Scratch::new("browse-guard");
+    let first = scratch.folder("first");
+    let second = scratch.folder("second");
+    let state = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+    let cb_state = Arc::clone(&state);
+    let first_cb = first.clone();
+    let second_cb = second.clone();
+
+    let mut app = PickingHarness::open(move |_| {
+        let (lock, cv) = &*cb_state;
+        let mut guard = lock.lock().unwrap();
+        guard.0 += 1;
+        let call = guard.0;
+        cv.notify_all();
+        while !guard.1 {
+            guard = cv.wait(guard).unwrap();
+        }
+        Some(if call == 1 {
+            first_cb.clone()
+        } else {
+            second_cb.clone()
+        })
+    });
+
+    // Click Browse twice while the first picker is blocked: only one panel starts.
+    app.press(BROWSE);
+    {
+        let (lock, cv) = &*state;
+        let mut guard = lock.lock().unwrap();
+        while guard.0 == 0 {
+            guard = cv.wait(guard).unwrap();
+        }
+    }
+    app.press(BROWSE);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        state.0.lock().unwrap().0,
+        1,
+        "second click is ignored while picking"
+    );
+
+    // Release the first picker -> dialog receives `first`.
+    {
+        let (lock, cv) = &*state;
+        lock.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+    let first_str = first.to_string_lossy().into_owned();
+    app.wait("first pick", |h| h.value(FOLDER) == first_str);
+
+    // After the first picker finishes, clicking Browse again works normally.
+    app.press(BROWSE);
+    let second_str = second.to_string_lossy().into_owned();
+    app.wait("second pick", |h| h.value(FOLDER) == second_str);
+    assert_eq!(state.0.lock().unwrap().0, 2);
+}
+
+fn init_git_repo(dir: &Path, branch: &str) {
+    std::fs::create_dir_all(dir).expect("mkdir repo");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", branch]);
+    std::fs::write(dir.join("README.md"), "hello\n").expect("write README");
+    run(&["add", "README.md"]);
+    run(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "init",
+    ]);
+}
+
+#[test]
+fn quick_tab_picker_lists_group_repos_opens_tab_and_dismisses_with_escape() {
+    let scratch = Scratch::new("quick-tab-group");
+    let group_dir = scratch.folder("platform-group");
+    init_git_repo(&group_dir.join("api"), "main");
+    init_git_repo(&group_dir.join("web"), "develop");
+
+    let mut window = started();
+    create(&mut window, &group_dir.to_string_lossy());
+    window.wait("platform-group shell", |w| {
+        w.grid_of(1).text().contains("in:platform-group;")
+    });
+
+    // Open via Cmd+Option+T shortcut.
+    let cmd_alt = Modifiers {
+        meta: true,
+        alt: true,
+        ..Modifiers::default()
+    };
+    window.key(Key::Character("t".into()), cmd_alt);
+    window.draw();
+    assert!(window.has("quick-tab-picker-dialog"));
+
+    // Lists Root + discovered child git repos with branch badges and `open` on root.
+    assert_eq!(window.name("quick-tab-row-0"), "Root (platform-group)");
+    assert!(says(&window, "quick-tab-row-0", "open"));
+    assert_eq!(window.name("quick-tab-row-1"), "api");
+    assert!(says(&window, "quick-tab-row-1", "main"));
+    assert_eq!(window.name("quick-tab-row-2"), "web");
+    assert!(says(&window, "quick-tab-row-2", "develop"));
+
+    // Pressing Esc closes the picker without opening a new tab.
+    escape(&mut window);
+    assert!(!window.has("quick-tab-picker-dialog"));
+
+    // Re-open via the `#quick-open-tab` button next to `+` and click `api`.
+    assert!(window.has("quick-open-tab"));
+    window.press("quick-open-tab");
+    assert!(window.has("quick-tab-picker-dialog"));
+    window.press("quick-tab-row-1");
+    assert!(!window.has("quick-tab-picker-dialog"));
+    window.wait("api shell", |w| w.grid_of(2).text().contains("in:api;"));
+
+    // Re-opening now marks `api` as `open` and clicking `web` opens a third tab.
+    window.press("quick-open-tab");
+    assert!(says(&window, "quick-tab-row-1", "open"));
+    window.press("quick-tab-row-2");
+    window.wait("web shell", |w| w.grid_of(3).text().contains("in:web;"));
+    assert!(window.has("session-2"));
+}
+
+#[test]
+fn quick_tab_picker_lists_worktrees_and_creates_sibling_worktree() {
+    let scratch = Scratch::new("quick-tab-repo");
+    let repo_dir = scratch.folder("my-service");
+    init_git_repo(&repo_dir, "main");
+
+    let mut window = started();
+    create(&mut window, &repo_dir.to_string_lossy());
+    window.wait("my-service shell", |w| {
+        w.grid_of(1).text().contains("in:my-service;")
+    });
+
+    // Open picker via `#quick-open-tab` button.
+    window.press("quick-open-tab");
+    assert!(window.has("quick-tab-picker-dialog"));
+    assert_eq!(window.name("quick-tab-row-0"), "Main checkout (my-service)");
+    assert!(says(&window, "quick-tab-row-0", "main"));
+    assert!(says(&window, "quick-tab-row-0", "open"));
+    assert!(window.has("quick-tab-worktree-input"));
+    assert!(window.has("quick-tab-worktree-create"));
+
+    // Type a new worktree name and click Create.
+    window.type_text("feat-picker");
+    window.press("quick-tab-worktree-create");
+    assert!(!window.has("quick-tab-picker-dialog"));
+    window.wait("feat-picker shell", |w| {
+        w.grid_of(2).text().contains("in:feat-picker;")
+    });
+    assert!(
+        scratch.0.join("my-service-wt/feat-picker/.git").exists(),
+        "sibling worktree should be created"
+    );
+
+    // Re-opening now shows both Main checkout and the new linked worktree.
+    window.press("quick-open-tab");
+    assert_eq!(window.name("quick-tab-row-1"), "feat-picker");
+    assert!(says(&window, "quick-tab-row-1", "feat-picker"));
+    assert!(says(&window, "quick-tab-row-1", "open"));
+}
+
+fn read_json_file(file: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+fn wait_saved_json(
+    file: &Path,
+    what: &str,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(val) = read_json_file(file).filter(|v| done(v)) {
+            return val;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not saved: {what}: {:?}",
+            read_json_file(file)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn workspace_settings_edits_folder_and_name_via_typing_persists_and_preserves_running_tabs() {
+    let scratch = Scratch::new("ws-settings-type");
+    let dir_a = scratch.folder("alpha-dir");
+    let dir_b = scratch.folder("beta-group");
+    init_git_repo(&dir_b.join("svc-one"), "main");
+    let file = scratch.0.join("workspaces.json");
+
+    let mut window = Window::keeping(
+        || {
+            Ok(hangar::Launch {
+                options: sh(WHERE),
+                fallback: false,
+            })
+        },
+        file.clone(),
+    );
+    window.see("in:;");
+
+    // Create a workspace pointing at dir_a with a custom name.
+    window.press("new-workspace");
+    window.type_text(&dir_a.to_string_lossy());
+    window.draw();
+    click(&mut window, NAME);
+    retype(&mut window, "Custom WS");
+    window.enter();
+    window.wait("workspace-1 created", |w| w.has("workspace-1"));
+    window.wait("initial tab in alpha-dir", |w| {
+        w.grid_of(1).text().contains("in:alpha-dir;")
+    });
+
+    // Open Workspace settings via the top-bar edit button (#rename-workspace).
+    assert_eq!(window.name("rename-workspace"), "Workspace settings");
+    window.press("rename-workspace");
+    assert!(window.has(SETTINGS_DIALOG));
+    assert_eq!(focused(&window), Some(FOLDER));
+    assert_eq!(value(&window, FOLDER), dir_a.to_string_lossy());
+    assert_eq!(value(&window, NAME), "Custom WS");
+    assert!(window.has(BROWSE));
+    let texts = window.texts();
+    assert!(texts.contains("Workspace settings"), "{texts}");
+    assert!(
+        texts.contains(
+            "Update workspace folder and name. New tabs and ⌘⌥T discovery use this folder."
+        ),
+        "{texts}"
+    );
+    // Matching folders for the pre-filled path appear immediately.
+    wait_for_rows(&mut window, &[dir_a.to_string_lossy().into_owned()]);
+
+    // Invalid folder shows inline error without closing.
+    retype(&mut window, &at(&scratch, "does-not-exist"));
+    click(&mut window, &format!("{SETTINGS_DIALOG}-confirm"));
+    window.wait("invalid folder error", |w| {
+        error(w).as_deref() == Some("There is no such folder.")
+    });
+    assert!(window.has(SETTINGS_DIALOG));
+
+    // Change folder to dir_b: custom name is preserved (not wiped by folder edits).
+    click(&mut window, FOLDER);
+    retype(&mut window, &dir_b.to_string_lossy());
+    assert_eq!(value(&window, NAME), "Custom WS");
+    click(&mut window, &format!("{SETTINGS_DIALOG}-confirm"));
+    window.wait("settings dialog closes", |w| !w.has(SETTINGS_DIALOG));
+    assert_eq!(window.name("workspace-1"), "Custom WS");
+
+    // Existing running tab (session 1) is NOT disturbed.
+    assert!(window.has("session-0") && !window.has("session-1"));
+    assert!(window.grid_of(1).text().contains("in:alpha-dir;"));
+    assert_eq!(focused(&window), Some("terminal-input-1"));
+
+    // Persisted to workspaces.json with updated folder and preserved name.
+    let dir_b_str = dir_b.to_string_lossy().into_owned();
+    wait_saved_json(&file, "folder updated in workspaces.json", |v| {
+        v["workspaces"][1]["name"] == "Custom WS" && v["workspaces"][1]["folder"] == dir_b_str
+    });
+
+    // New tabs start in the updated folder (beta-group).
+    window.chord("t");
+    window.wait("new tab in beta-group", |w| {
+        w.grid_of(2).text().contains("in:beta-group;")
+    });
+
+    // Quick Tab Picker (⌘⌥T) discovers repos from the updated folder.
+    window.press("quick-open-tab");
+    assert!(window.has("quick-tab-picker-dialog"));
+    assert_eq!(window.name("quick-tab-row-1"), "svc-one");
+    escape(&mut window);
+
+    // Clearing Name on Save falls back to the folder's basename ("beta-group").
+    window.press("rename-workspace");
+    assert!(window.has(SETTINGS_DIALOG));
+    click(&mut window, NAME);
+    retype(&mut window, "");
+    window.enter();
+    window.wait("settings saved fallback name", |w| {
+        !w.has(SETTINGS_DIALOG) && w.name("workspace-1") == "beta-group"
+    });
+    wait_saved_json(&file, "fallback name persisted", |v| {
+        v["workspaces"][1]["name"] == "beta-group" && v["workspaces"][1]["folder"] == dir_b_str
+    });
+}
+
+#[test]
+fn workspace_settings_browse_picker_updates_folder_and_persists() {
+    let scratch = Scratch::new("ws-settings-browse");
+    let initial_dir = scratch.folder("start-dir");
+    let picked_dir = scratch.folder("picked-target");
+    std::fs::create_dir(picked_dir.join("sub-a")).unwrap();
+    let file = scratch.0.join("workspaces.json");
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "selected": 0,
+            "workspaces": [
+                {
+                    "name": "My Project",
+                    "folder": initial_dir.to_string_lossy(),
+                    "selected": 0,
+                    "tabs": [{ "folder": initial_dir.to_string_lossy() }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let seen_starts: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::default();
+    let seen_cb = Arc::clone(&seen_starts);
+    let picked_cb = picked_dir.clone();
+    let file_for_app = file.clone();
+
+    let clipboard = Clipboard::memory();
+    let harness = Harness::open(1000., 600., move |wake| {
+        hangar::live_app_picking_at(
+            move || wake.wake(),
+            || {
+                Ok(hangar::Launch {
+                    options: sh(WHERE),
+                    fallback: false,
+                })
+            },
+            clipboard,
+            file_for_app,
+            move |start| {
+                seen_cb.lock().unwrap().push(start);
+                Some(picked_cb.clone())
+            },
+        )
+    });
+    let mut app = PickingHarness { harness };
+    app.wait("initial shell in start-dir", |h| {
+        let dom = h.harness.runtime().dom();
+        dom.by_id("terminal-grid-0")
+            .and_then(|id| dom.get(id).ok())
+            .and_then(|n| n.cell_grid_value())
+            .is_some_and(|grid| grid.text().contains("in:start-dir;"))
+    });
+
+    // Open Workspace settings and click Browse…
+    app.press("rename-workspace");
+    assert!(app.has(SETTINGS_DIALOG));
+    assert_eq!(app.value(FOLDER), initial_dir.to_string_lossy());
+    assert_eq!(app.value(NAME), "My Project");
+
+    app.press(BROWSE);
+    let picked_str = picked_dir.to_string_lossy().into_owned();
+    app.wait("picked folder applied in settings", |h| {
+        h.value(FOLDER) == picked_str
+    });
+    // Picker started in the workspace's existing folder, custom name stayed intact,
+    // and subfolders of the picked folder are listed for drill-down.
+    assert_eq!(
+        *seen_starts.lock().unwrap(),
+        vec![Some(initial_dir.clone())]
+    );
+    assert_eq!(app.value(NAME), "My Project");
+    app.wait("picked children listed", |h| {
+        h.rows() == vec![format!("{picked_str}/sub-a")]
+    });
+
+    // Click Save -> closes dialog, preserves custom name and running tab, persists folder.
+    app.press(&format!("{SETTINGS_DIALOG}-confirm"));
+    app.wait("settings dialog closed", |h| !h.has(SETTINGS_DIALOG));
+    assert_eq!(app.name("workspace-0"), "My Project");
+    assert!(app.has("terminal-grid-0") && !app.has("terminal-grid-1"));
+
+    wait_saved_json(&file, "browsed folder persisted", |v| {
+        v["workspaces"][0]["name"] == "My Project" && v["workspaces"][0]["folder"] == picked_str
+    });
+}
+
+#[test]
 fn down_up_and_tab_navigate_and_complete_folder_rows() {
     let scratch = scratch_tree("dialog-keys");
     let mut window = open_dialog();
@@ -878,4 +1573,191 @@ fn down_up_and_tab_navigate_and_complete_folder_rows() {
     window.settle(A_WHILE);
     assert!(rows(&window).is_empty());
     assert_eq!(window.key(Key::Tab, Modifiers::default()), Routed::Field);
+}
+
+#[test]
+fn workspace_pin_context_menu_and_sidebar_sort_enforce_strict_partition() {
+    use hangar::{Hangar, Program, Session, Status, Workspace};
+    use surface_app::KeyPress;
+
+    let tab = |name: &str, status: Status| {
+        Session::new(&format!("~/ws/{name}"), None, Program::Claude, status)
+    };
+    let hangar = Hangar::new(vec![
+        Workspace::new("qa-10", vec![tab("a", Status::Idle)]),
+        Workspace::new("devops", vec![tab("b", Status::Done)]),
+        Workspace::new("qa-2", vec![tab("c", Status::Waiting)]),
+        Workspace::new("qa-1", vec![tab("d", Status::Failed)]),
+    ]);
+
+    let mut harness = Harness::open(1000., 640., move |wake| {
+        hangar::app(move || wake.wake(), hangar)
+    });
+    harness.draw();
+    harness.draw();
+
+    let has = |h: &Harness, id: &str| h.runtime().dom().by_id(id).is_some();
+    let name_of = |h: &Harness, id: &str| {
+        let dom = h.runtime().dom();
+        let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
+        dom.get(node).unwrap().name().to_owned()
+    };
+    let ws_names = |h: &Harness| -> Vec<String> {
+        (0..4)
+            .map(|i| name_of(h, &format!("workspace-{i}")))
+            .collect()
+    };
+    let right_click = |h: &mut Harness, id: &str| {
+        let bounds = {
+            let dom = h.runtime().dom();
+            let node = dom.by_id(id).unwrap();
+            h.runtime().computed().unwrap().nodes[node.index()].bounds
+        };
+        h.runtime_mut()
+            .dispatch(Event::SecondaryDown {
+                x: bounds.x + bounds.width / 2.,
+                y: bounds.y + bounds.height / 2.,
+            })
+            .unwrap();
+        h.draw();
+        h.draw();
+    };
+    let press = |h: &mut Harness, id: &str| {
+        h.runtime_mut().activate(id).unwrap();
+        h.draw();
+        h.draw();
+    };
+
+    assert_eq!(ws_names(&harness), ["qa-10", "devops", "qa-2", "qa-1"]);
+    assert!(!has(&harness, "pinned-workspaces-divider"));
+    assert!(has(&harness, "workspace-sort"));
+
+    // Right-click "devops" (workspace-1) -> opens #workspace-menu, Esc dismisses cleanly.
+    right_click(&mut harness, "workspace-1");
+    assert!(has(&harness, "workspace-menu"));
+    assert!(has(&harness, "workspace-menu-pin"));
+    assert!(has(&harness, "workspace-menu-settings"));
+    assert!(has(&harness, "workspace-menu-move-up"));
+    assert!(has(&harness, "workspace-menu-move-down"));
+    assert!(has(&harness, "workspace-menu-close"));
+    harness.runtime_mut().dispatch(Event::Cancel).unwrap();
+    harness.draw();
+    assert!(!has(&harness, "workspace-menu"));
+
+    // Right-click "devops" and pin it -> moves to index 0 with pin icon and divider.
+    right_click(&mut harness, "workspace-1");
+    press(&mut harness, "workspace-menu-pin");
+    assert!(!has(&harness, "workspace-menu"));
+    assert_eq!(ws_names(&harness), ["devops", "qa-10", "qa-2", "qa-1"]);
+    assert!(has(&harness, "workspace-0-pin"));
+    assert!(has(&harness, "pinned-workspaces-divider"));
+
+    // Right-click pinned "devops": Close workspace is omitted; selecting it also hides top-bar close.
+    right_click(&mut harness, "workspace-0");
+    assert!(!has(&harness, "workspace-menu-close"));
+    harness.runtime_mut().dispatch(Event::Cancel).unwrap();
+    harness.draw();
+
+    press(&mut harness, "workspace-0");
+    assert!(!has(&harness, "close-workspace"));
+
+    // Switch back to "qa-10" (index 1) and test ⌘⇧↑ cannot cross into pinned zone.
+    press(&mut harness, "workspace-1");
+    assert!(has(&harness, "close-workspace"));
+    let cmd_shift = Modifiers {
+        meta: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+    let up_press = KeyPress::new(Key::ArrowUp, cmd_shift);
+    harness.runtime_mut().shortcut(&up_press).unwrap();
+    harness.draw();
+    assert_eq!(ws_names(&harness), ["devops", "qa-10", "qa-2", "qa-1"]);
+
+    // Open #workspace-sort-menu, verify Esc closes it, then pick Status sort.
+    press(&mut harness, "workspace-sort");
+    assert!(has(&harness, "workspace-sort-menu"));
+    harness.runtime_mut().dispatch(Event::Cancel).unwrap();
+    harness.draw();
+    assert!(!has(&harness, "workspace-sort-menu"));
+
+    press(&mut harness, "workspace-sort");
+    press(&mut harness, "workspace-sort-status");
+    assert!(!has(&harness, "workspace-sort-menu"));
+    // Pinned "devops" stays at 0; unpinned sorted Failed ("qa-1") > Waiting ("qa-2") > Idle ("qa-10").
+    assert_eq!(ws_names(&harness), ["devops", "qa-1", "qa-2", "qa-10"]);
+
+    // Switch to Name sort -> natural numeric order in unpinned zone.
+    press(&mut harness, "workspace-sort");
+    press(&mut harness, "workspace-sort-name");
+    assert_eq!(ws_names(&harness), ["devops", "qa-1", "qa-2", "qa-10"]);
+
+    // Switch to Recent sort: "qa-10" was selected most recently so it rises to index 1;
+    // selecting "qa-2" (now at index 3) bumps it to index 1 right below pinned "devops".
+    press(&mut harness, "workspace-sort");
+    press(&mut harness, "workspace-sort-recent");
+    assert_eq!(ws_names(&harness), ["devops", "qa-10", "qa-1", "qa-2"]);
+    press(&mut harness, "workspace-3");
+    assert_eq!(ws_names(&harness), ["devops", "qa-2", "qa-10", "qa-1"]);
+
+    // Manual ⌘⇧↓ on "qa-2" (index 1 -> 2) works within unpinned zone.
+    let down_press = KeyPress::new(Key::ArrowDown, cmd_shift);
+    harness.runtime_mut().shortcut(&down_press).unwrap();
+    harness.draw();
+    assert_eq!(ws_names(&harness), ["devops", "qa-10", "qa-2", "qa-1"]);
+}
+
+#[test]
+fn quick_tab_picker_covers_plain_folder_existing_row_and_worktree_errors() {
+    let scratch = Scratch::new("qtp-cov");
+    let plain = scratch.folder("plain-only");
+    let repo = scratch.folder("git-repo");
+    init_git_repo(&repo, "main");
+    let file = scratch.0.join("workspaces.json");
+
+    let mut window = Window::keeping(
+        || {
+            Ok(hangar::Launch {
+                options: sh(WHERE),
+                fallback: false,
+            })
+        },
+        file,
+    );
+    window.see("in:;");
+
+    // Create a plain-folder workspace and open the Quick Tab Picker on it.
+    window.press("new-workspace");
+    window.type_text(&plain.to_string_lossy());
+    window.enter();
+    window.wait("plain workspace created", |w| w.has("workspace-1"));
+
+    window.press("quick-open-tab");
+    assert!(window.has("quick-tab-picker-dialog"));
+    assert!(window.has("quick-tab-row-0"));
+    window.press("quick-tab-row-0");
+    assert!(!window.has("quick-tab-picker-dialog"));
+
+    // Create a git-repo workspace and open Quick Tab Picker on it.
+    window.press("new-workspace");
+    window.type_text(&repo.to_string_lossy());
+    window.enter();
+    window.wait("repo workspace created", |w| w.has("workspace-2"));
+
+    window.press("quick-open-tab");
+    assert!(window.has("quick-tab-worktree-input"));
+
+    // Empty worktree submit shows validation error.
+    window.press("quick-tab-worktree-create");
+    assert!(window.has("quick-tab-picker-dialog"));
+
+    // Invalid worktree name ("-bad") shows error from `ensure_sibling_worktree`.
+    click(&mut window, "quick-tab-worktree-input");
+    window.type_text("-bad");
+    window.press("quick-tab-worktree-create");
+    assert!(window.has("quick-tab-picker-dialog"));
+
+    // Clicking row 0 (already open main worktree) switches to existing tab and closes dialog.
+    window.press("quick-tab-row-0");
+    assert!(!window.has("quick-tab-picker-dialog"));
 }

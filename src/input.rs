@@ -4,6 +4,18 @@ use surface_app::{Key, KeyPress, Modifiers};
 
 use crate::terminal::KeyboardFlags;
 
+/// The kind of pointer event to encode for terminal mouse reporting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEventKind {
+    Press,
+    Drag,
+    /// Pointer motion with no button held (DEC private mode 1003).
+    Move,
+    Release,
+    WheelUp,
+    WheelDown,
+}
+
 /// The bytes for a key press, or `None` when the press is not for the
 /// program here: plain text, which arrives as committed text so that input
 /// methods work, and Command chords, which belong to hangar.
@@ -68,7 +80,13 @@ pub fn encode(
         Key::Escape => "\x1b".to_owned(),
         Key::ArrowUp => cursor('A'),
         Key::ArrowDown => cursor('B'),
+        Key::ArrowRight if alt && !control && !shift && !application_cursor && !kitty => {
+            "\x1bf".to_owned()
+        }
         Key::ArrowRight => cursor('C'),
+        Key::ArrowLeft if alt && !control && !shift && !application_cursor && !kitty => {
+            "\x1bb".to_owned()
+        }
         Key::ArrowLeft => cursor('D'),
         Key::Home => cursor('H'),
         Key::End => cursor('F'),
@@ -97,6 +115,11 @@ pub fn encode(
                 if let Some(ch) = single_ascii_graphic(character) {
                     return Some(csi_u(ch.to_ascii_lowercase() as u32).into_bytes());
                 }
+                if control {
+                    if let Some(code) = kitty_control_codepoint(character) {
+                        return Some(csi_u(code).into_bytes());
+                    }
+                }
             }
             if control && alt {
                 return control_code(character).map(|byte| vec![0x1b, byte]);
@@ -124,6 +147,93 @@ fn single_ascii_graphic(character: &str) -> Option<char> {
         return None;
     };
     first.is_ascii_graphic().then_some(first)
+}
+
+/// Base ASCII letter codepoint when a layout reports a raw control byte
+/// (`\x01`..=`\x1a`) for `Ctrl+<key>` under Kitty CSI-u.
+fn kitty_control_codepoint(character: &str) -> Option<u32> {
+    let mut characters = character.chars();
+    let (first, None) = (characters.next()?, characters.next()) else {
+        return None;
+    };
+    match first {
+        '\x01'..='\x1a' => Some(u32::from(first as u8 - 1 + b'a')),
+        _ => None,
+    }
+}
+
+/// Encodes a pointer or wheel event in SGR (`CSI < cb;cx;cy M/m`) or normal
+/// X10 (`CSI M cb cx cy`, coordinates clamped to 223) format.
+///
+/// `column` and `row` are 0-based grid coordinates; `button` is 0 (left),
+/// 1 (middle), or 2 (right).
+pub fn encode_mouse(
+    kind: MouseEventKind,
+    button: u8,
+    column: u16,
+    row: u16,
+    modifiers: Modifiers,
+    sgr: bool,
+) -> Vec<u8> {
+    let mut mod_bits = 0u8;
+    if modifiers.shift {
+        mod_bits |= 4;
+    }
+    if modifiers.alt {
+        mod_bits |= 8;
+    }
+    if modifiers.control {
+        mod_bits |= 16;
+    }
+    let btn = button.min(2);
+    let cb = match kind {
+        MouseEventKind::Press => btn | mod_bits,
+        MouseEventKind::Drag => (btn + 32) | mod_bits,
+        MouseEventKind::Move => (3 + 32) | mod_bits,
+        MouseEventKind::Release if sgr => btn | mod_bits,
+        MouseEventKind::Release => 3 | mod_bits,
+        MouseEventKind::WheelUp => 64 | mod_bits,
+        MouseEventKind::WheelDown => 65 | mod_bits,
+    };
+    let cx = usize::from(column) + 1;
+    let cy = usize::from(row) + 1;
+    if sgr {
+        let suffix = if kind == MouseEventKind::Release {
+            'm'
+        } else {
+            'M'
+        };
+        format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes()
+    } else {
+        vec![
+            0x1b,
+            b'[',
+            b'M',
+            32u8.saturating_add(cb),
+            32 + cx.min(223) as u8,
+            32 + cy.min(223) as u8,
+        ]
+    }
+}
+
+/// Encodes wheel scrolling on the alternate screen (`?1007h`) as repeated
+/// cursor Up (`lines > 0`) or Down (`lines < 0`) escape sequences.
+pub fn encode_alternate_scroll(lines: i32, application_cursor: bool) -> Vec<u8> {
+    if lines == 0 {
+        return Vec::new();
+    }
+    let seq: &[u8] = match (lines > 0, application_cursor) {
+        (true, true) => b"\x1bOA",
+        (true, false) => b"\x1b[A",
+        (false, true) => b"\x1bOB",
+        (false, false) => b"\x1b[B",
+    };
+    let count = lines.unsigned_abs().min(200) as usize;
+    let mut out = Vec::with_capacity(seq.len() * count);
+    for _ in 0..count {
+        out.extend_from_slice(seq);
+    }
+    out
 }
 
 /// The control character of Control with `character`.
@@ -157,6 +267,168 @@ pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     } else {
         lines.into_bytes()
     }
+}
+
+/// Smart paste for terminal apps: when `text` starts with `"! "` (after
+/// optional leading horizontal spaces), unwraps TUI hard-wrapped continuation
+/// lines into a single shell command.
+///
+/// When `claude_code` is true, sends a standalone `b"!"` first so Claude Code's
+/// Ink TUI switches into native `!` Bash Mode, followed by a bracketed paste of
+/// the unwrapped command without the leading `"! "`. Otherwise, pastes the
+/// unwrapped `"! <cmd>"` normally so `rush` executes it natively.
+pub fn paste_for_app(text: &str, bracketed: bool, claude_code: bool) -> Vec<u8> {
+    if let Some(cmd) = unwrap_bang_command(text) {
+        if claude_code {
+            encode_bang_command(&cmd, bracketed, true)
+        } else {
+            paste(&format!("! {cmd}"), bracketed)
+        }
+    } else {
+        paste(text, bracketed)
+    }
+}
+
+/// Encodes an already-unwrapped shell command `<cmd>` (without leading `"! "`)
+/// for injection into the active terminal:
+/// - In Claude Code: standalone `b"!"` + bracketed paste `<cmd>`.
+/// - At a shell prompt: bracketed paste `<cmd>`.
+pub fn encode_bang_command(cmd: &str, bracketed: bool, claude_code: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(cmd.len() + 16);
+    if claude_code {
+        out.push(b'!');
+    }
+    out.extend_from_slice(&paste(cmd, bracketed));
+    out
+}
+
+/// If `text` begins with optional horizontal spaces followed by `"! "`, unwraps
+/// TUI-wrapped continuation lines into a single clean shell command (without
+/// the leading `"! "`).
+pub fn unwrap_bang_command(text: &str) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = normalized.split('\n').collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let first = *lines.first()?;
+    let after_indent = first.trim_start_matches([' ', '\t']);
+    let first_body = after_indent.strip_prefix("! ")?;
+    if first_body.trim().is_empty() && lines.len() == 1 {
+        return None;
+    }
+
+    let mut result = first_body.trim_start_matches([' ', '\t']).to_owned();
+    for raw_next in &lines[1..] {
+        let next = raw_next.trim();
+        if next.is_empty() {
+            continue;
+        }
+        append_wrapped_continuation(&mut result, next);
+    }
+    let trimmed = result.trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn append_wrapped_continuation(acc: &mut String, next: &str) {
+    if acc.is_empty() {
+        acc.push_str(next);
+        return;
+    }
+    // Explicit shell backslash continuation (`\` at end of line).
+    if acc.ends_with('\\') && !acc.ends_with("\\\\") {
+        acc.pop();
+        acc.push_str(next);
+        return;
+    }
+    // Trailing whitespace on the previous line marks a deliberate token boundary.
+    if acc.ends_with([' ', '\t']) {
+        while acc.ends_with([' ', '\t']) {
+            acc.pop();
+        }
+        acc.push(' ');
+        acc.push_str(next);
+        return;
+    }
+
+    let last_tok = acc.rsplit([' ', '\t']).next().unwrap_or("");
+    let first_tok = next.split([' ', '\t']).next().unwrap_or("");
+
+    if should_join_directly(last_tok, first_tok) {
+        acc.push_str(next);
+    } else {
+        acc.push(' ');
+        acc.push_str(next);
+    }
+}
+
+/// Decides whether a TUI-wrapped continuation token belongs to the same token
+/// as the previous line's trailing token (e.g. a split UUID, `hitl_` prefix,
+/// flag assignment, or path) rather than a new space-separated argument.
+fn should_join_directly(last_tok: &str, first_tok: &str) -> bool {
+    if last_tok.is_empty() || first_tok.is_empty() {
+        return false;
+    }
+    // Punctuation like `;` directly following a token (e.g. `UUID` + `; do`).
+    if first_tok.starts_with(';') {
+        return true;
+    }
+    // Trailing `-` on a non-standalone token (e.g. `hitl_12345678-90ab-4cde-8f01-` + `23456789abcd`).
+    if last_tok.len() >= 2
+        && last_tok.ends_with('-')
+        && first_tok
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return true;
+    }
+    // Trailing `_`, `/`, `=`, or `:` mid-token (e.g. `hitl_` + `59fe...`, `--flag=` + `val`, `/a/b/` + `c`).
+    if last_tok.len() >= 2
+        && last_tok.ends_with(['_', '/', '=', ':'])
+        && !first_tok.starts_with("--")
+    {
+        return true;
+    }
+    // Split right inside a `hitl_` token prefix (e.g. `hi` + `tl_59fe...`).
+    for split in 1.."hitl_".len() {
+        let (head, tail) = "hitl_".split_at(split);
+        if last_tok == head && first_tok.starts_with(tail) {
+            return true;
+        }
+    }
+    // Mid-UUID split anywhere across a `8-4-4-4-12` hex UUID (hyphen or hex digits).
+    let last_clean = last_tok.trim_matches(|c: char| matches!(c, ';' | ',' | '"' | '\''));
+    let first_clean = first_tok.trim_matches(|c: char| matches!(c, ';' | ',' | '"' | '\''));
+    if !contains_uuid(last_clean) && !contains_uuid(first_clean) {
+        let combined = format!("{last_clean}{first_clean}");
+        if contains_uuid(&combined) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `s` contains an RFC 4122 hex UUID (`8-4-4-4-12` hex digits).
+fn contains_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 36 {
+        return false;
+    }
+    for start in 0..=bytes.len() - 36 {
+        let w = &bytes[start..start + 36];
+        if w[8] == b'-'
+            && w[13] == b'-'
+            && w[18] == b'-'
+            && w[23] == b'-'
+            && w.iter()
+                .enumerate()
+                .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -444,6 +716,217 @@ mod tests {
     }
 
     #[test]
+    fn shift_enter_and_option_editing_keys_encode_for_modern_clis() {
+        let off = KeyboardFlags::NONE;
+        let dis = KeyboardFlags::DISAMBIGUATE;
+
+        let shift_enter = press(Key::Enter, true, false, false, false);
+        assert_eq!(encode(&shift_enter, false, off), Some(b"\r".to_vec()));
+        assert_eq!(
+            encode(&shift_enter, true, dis),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+
+        let opt_enter = press(Key::Enter, false, false, true, false);
+        assert_eq!(encode(&opt_enter, false, off), Some(b"\x1b\r".to_vec()));
+        assert_eq!(encode(&opt_enter, false, dis), Some(b"\x1b[13;3u".to_vec()));
+
+        let opt_bs = press(Key::Backspace, false, false, true, false);
+        assert_eq!(encode(&opt_bs, false, off), Some(b"\x1b\x7f".to_vec()));
+        assert_eq!(encode(&opt_bs, false, dis), Some(b"\x1b[127;3u".to_vec()));
+
+        let opt_left = press(Key::ArrowLeft, false, false, true, false);
+        let opt_right = press(Key::ArrowRight, false, false, true, false);
+        assert_eq!(encode(&opt_left, false, off), Some(b"\x1bb".to_vec()));
+        assert_eq!(encode(&opt_right, false, off), Some(b"\x1bf".to_vec()));
+        assert_eq!(encode(&opt_left, true, off), Some(b"\x1b[1;3D".to_vec()));
+        assert_eq!(encode(&opt_right, false, dis), Some(b"\x1b[1;3C".to_vec()));
+    }
+
+    #[test]
+    fn kitty_keyboard_mode_disambiguates_escape_and_modified_keys() {
+        let dis = KeyboardFlags::DISAMBIGUATE;
+        assert_eq!(
+            encode(&press(Key::Escape, false, false, false, false), false, dis),
+            Some(b"\x1b[27u".to_vec())
+        );
+        assert_eq!(
+            encode(&press(Key::Escape, true, false, false, false), false, dis),
+            Some(b"\x1b[27;2u".to_vec())
+        );
+        assert_eq!(
+            encode(&press(Key::Tab, true, false, false, false), false, dis),
+            Some(b"\x1b[9;2u".to_vec())
+        );
+        assert_eq!(
+            encode(&press(Key::Tab, false, true, false, false), false, dis),
+            Some(b"\x1b[9;5u".to_vec())
+        );
+        assert_eq!(
+            encode(
+                &press(Key::Backspace, false, true, false, false),
+                false,
+                dis
+            ),
+            Some(b"\x1b[127;5u".to_vec())
+        );
+        assert_eq!(
+            encode(&press(Key::Enter, false, true, false, false), false, dis),
+            Some(b"\x1b[13;5u".to_vec())
+        );
+        assert_eq!(
+            encode(&press(Key::Space, false, true, false, false), false, dis),
+            Some(b"\x1b[32;5u".to_vec())
+        );
+        assert_eq!(
+            encode(
+                &press(Key::Character("c".into()), false, true, false, false),
+                false,
+                dis
+            ),
+            Some(b"\x1b[99;5u".to_vec())
+        );
+        assert_eq!(
+            encode(
+                &press(Key::Character("A".into()), true, true, false, false),
+                false,
+                dis
+            ),
+            Some(b"\x1b[97;6u".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_encoding_supports_sgr_and_x10_with_modifiers_and_wheel() {
+        let none = Modifiers::default();
+        assert_eq!(
+            encode_mouse(MouseEventKind::Press, 0, 0, 0, none, true),
+            b"\x1b[<0;1;1M"
+        );
+        assert_eq!(
+            encode_mouse(MouseEventKind::Drag, 0, 5, 3, none, true),
+            b"\x1b[<32;6;4M"
+        );
+        assert_eq!(
+            encode_mouse(MouseEventKind::Press, 1, 2, 1, none, true),
+            b"\x1b[<1;3;2M"
+        );
+        assert_eq!(
+            encode_mouse(MouseEventKind::Press, 2, 2, 1, none, true),
+            b"\x1b[<2;3;2M"
+        );
+        assert_eq!(
+            encode_mouse(MouseEventKind::Move, 3, 4, 2, none, true),
+            b"\x1b[<35;5;3M"
+        );
+        assert_eq!(
+            encode_mouse(MouseEventKind::Release, 0, 5, 3, none, true),
+            b"\x1b[<0;6;4m"
+        );
+        let mods = Modifiers {
+            shift: true,
+            control: true,
+            alt: true,
+            meta: false,
+        };
+        assert_eq!(
+            encode_mouse(MouseEventKind::WheelUp, 0, 10, 2, mods, true),
+            b"\x1b[<92;11;3M"
+        );
+        assert_eq!(
+            encode_mouse(MouseEventKind::WheelDown, 0, 10, 2, none, true),
+            b"\x1b[<65;11;3M"
+        );
+
+        // X10 fallback: 1-based coords + 32, clamped to 223 (255 byte max).
+        assert_eq!(
+            encode_mouse(MouseEventKind::Press, 0, 0, 0, none, false),
+            vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
+        assert_eq!(
+            encode_mouse(MouseEventKind::Release, 0, 400, 400, none, false),
+            vec![0x1b, b'[', b'M', 35, 255, 255]
+        );
+    }
+
+    #[test]
+    fn alternate_scroll_emits_repeated_cursor_sequences() {
+        assert_eq!(encode_alternate_scroll(0, false), Vec::<u8>::new());
+        assert_eq!(encode_alternate_scroll(2, false), b"\x1b[A\x1b[A");
+        assert_eq!(encode_alternate_scroll(-3, false), b"\x1b[B\x1b[B\x1b[B");
+        assert_eq!(encode_alternate_scroll(2, true), b"\x1bOA\x1bOA");
+        assert_eq!(encode_alternate_scroll(-1, true), b"\x1bOB");
+    }
+
+    #[test]
+    fn unwrap_and_paste_13_uuid_wrapped_claude_bang_command() {
+        let uuids = [
+            "hitl_59fe9c17-1111-4abc-9def-000000000001",
+            "hitl_0cfc211c-2222-4abc-9def-000000000002",
+            "hitl_1a2b3c4d-3333-4abc-9def-000000000003",
+            "hitl_2b3c4d5e-4444-4abc-9def-000000000004",
+            "hitl_3c4d5e6f-5555-4abc-9def-000000000005",
+            "hitl_4d5e6f70-6666-4abc-9def-000000000006",
+            "hitl_5e6f7081-7777-4abc-9def-000000000007",
+            "hitl_6f708192-8888-4abc-9def-000000000008",
+            "hitl_708192a3-9999-4abc-9def-000000000009",
+            "hitl_8192a3b4-aaaa-4abc-9def-000000000010",
+            "hitl_92a3b4c5-bbbb-4abc-9def-000000000011",
+            "hitl_a3b4c5d6-cccc-4abc-9def-000000000012",
+            "hitl_b4c5d6e7-dddd-4abc-9def-000000000013",
+        ];
+        let expected = format!(
+            "for g in {}; do rqp gate decide $g --action approve; done",
+            uuids.join(" ")
+        );
+
+        // Simulate Ink TUI hard-wrapping across lines including mid-UUID hyphen,
+        // mid-hex, mid-`hitl_`, and word-boundary wraps.
+        let wrapped = format!(
+            "  ! for g in {u0} {u1}\n\
+               {u2} hitl_2b3c4d5e-4444-4abc-9def-\n\
+               000000000004 {u4} hitl_4d5e6f70-6666-4a\n\
+               bc-9def-000000000006 {u6} hi\n\
+               tl_6f708192-8888-4abc-9def-000000000008 {u8}\n\
+               {u9} {u10} {u11}\n\
+               hitl_b4c5d6e7-dddd-4abc-9def-000000000013; do rqp gate\n\
+               decide $g --action approve; done\n",
+            u0 = uuids[0],
+            u1 = uuids[1],
+            u2 = uuids[2],
+            u4 = uuids[4],
+            u6 = uuids[6],
+            u8 = uuids[8],
+            u9 = uuids[9],
+            u10 = uuids[10],
+            u11 = uuids[11],
+        );
+
+        assert_eq!(
+            unwrap_bang_command(&wrapped).as_deref(),
+            Some(expected.as_str())
+        );
+
+        // In Claude Code: standalone `!` first, then bracketed paste of `<cmd>`.
+        assert_eq!(
+            paste_for_app(&wrapped, true, true),
+            format!("!\x1b[200~{expected}\x1b[201~").into_bytes()
+        );
+
+        // Outside Claude Code (e.g. rush): bracketed paste of unwrapped `! <cmd>`.
+        assert_eq!(
+            paste_for_app(&wrapped, true, false),
+            format!("\x1b[200~! {expected}\x1b[201~").into_bytes()
+        );
+
+        // Non-bang paste passes through untouched.
+        assert_eq!(
+            paste_for_app("echo hi\necho bye", true, true),
+            b"\x1b[200~echo hi\recho bye\x1b[201~"
+        );
+    }
+
+    #[test]
     fn remaining_control_and_alt_key_sequences() {
         let off = KeyboardFlags::NONE;
         assert_eq!(
@@ -501,5 +984,45 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn kitty_control_codepoint_and_bang_paste_continuation_edge_cases() {
+        let kitty = KeyboardFlags::DISAMBIGUATE;
+        // Raw control byte `\x03` (Ctrl+C) under Kitty CSI-u maps to codepoint 'c' (99).
+        assert_eq!(
+            encode(
+                &press(Key::Character("\x03".into()), false, true, false, false),
+                false,
+                kitty
+            ),
+            Some(b"\x1b[99;5u".to_vec())
+        );
+        // Non-control non-graphic character or multi-char under Kitty returns None.
+        assert_eq!(kitty_control_codepoint("ab"), None);
+        assert_eq!(kitty_control_codepoint("\x7f"), None);
+        assert_eq!(kitty_control_codepoint("\x01"), Some(b'a' as u32));
+
+        // Bang paste edge cases: empty body, blank interior lines, trailing space, backslash continuation,
+        // `=` + `--flag`, `;` joining, empty token.
+        assert_eq!(unwrap_bang_command("!   "), None);
+        assert_eq!(
+            unwrap_bang_command("! echo \\\nhello\n\n  world"),
+            Some("echo hello world".into())
+        );
+        assert_eq!(
+            unwrap_bang_command("! echo foo   \nbar"),
+            Some("echo foo bar".into())
+        );
+        assert_eq!(unwrap_bang_command("!\n  echo next"), None);
+        assert_eq!(
+            unwrap_bang_command("! \n  echo next"),
+            Some("echo next".into())
+        );
+        assert!(should_join_directly("foo", "; do"));
+        assert!(should_join_directly("--key=", "val"));
+        assert!(!should_join_directly("--key=", "--other"));
+        assert!(!should_join_directly("", "abc"));
+        assert!(!contains_uuid("00000000-0000-0000-0000-00000000000g"));
     }
 }

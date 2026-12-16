@@ -2,6 +2,8 @@
 //! only this file. The colors are those of the design system "Hangar
 //! Material Dark".
 
+use std::path::PathBuf;
+
 use surface::Color;
 
 pub(crate) const SURFACE_LOWEST: Color = Color::rgb(0x09, 0x11, 0x15);
@@ -15,10 +17,13 @@ pub(crate) const ON_SURFACE: Color = Color::rgb(0xe1, 0xe8, 0xec);
 pub(crate) const ON_SURFACE_VARIANT: Color = Color::rgb(0x8b, 0x9d, 0xa7);
 pub(crate) const OUTLINE: Color = Color::rgb(0x52, 0x64, 0x6e);
 pub(crate) const PRIMARY: Color = Color::rgb(0x38, 0xbd, 0xf8);
+pub(crate) const PRIMARY_CONTAINER: Color = Color::rgb(0x12, 0x35, 0x48);
 pub(crate) const WAITING: Color = Color::rgb(0xff, 0xb9, 0x5f);
+pub(crate) const WARNING_CONTAINER: Color = Color::rgb(0x3a, 0x2a, 0x12);
 pub(crate) const RUNNING: Color = PRIMARY;
 pub(crate) const DONE: Color = Color::rgb(0x4e, 0xe6, 0xaa);
 pub(crate) const ERROR: Color = Color::rgb(0xff, 0xb4, 0xab);
+pub(crate) const ERROR_CONTAINER: Color = Color::rgb(0x4a, 0x18, 0x1c);
 
 /// The font of the terminal, paths and key names.
 pub const FONT_FAMILY: &str = "JetBrains Mono";
@@ -40,6 +45,110 @@ pub fn fonts() -> [Vec<u8>; 4] {
         UI_REGULAR.to_vec(),
         UI_MEDIUM.to_vec(),
     ]
+}
+
+/// System fallback fonts loaded lazily via zero-copy mmap (`HostConfig::with_font_file`)
+/// so color emoji, technical/media symbols (`⏵`, `⏸`, `⏺`, `⎿`), Braille spinners,
+/// dingbats, and user-installed Nerd/Powerline fonts render without `.notdef` tofu boxes.
+///
+/// Missing files and directories are skipped gracefully.
+pub fn system_fallback_font_paths() -> Vec<PathBuf> {
+    const SYSTEM_FONTS: &[&str] = &[
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/Supplemental/STIXTwoMath.otf",
+        "/System/Library/Fonts/ZapfDingbats.ttf",
+        "/System/Library/Fonts/Apple Braille.ttf",
+        "/System/Library/Fonts/Apple Color Emoji.ttc",
+    ];
+    let mut paths: Vec<PathBuf> = SYSTEM_FONTS
+        .iter()
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .collect();
+
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        dirs.push(PathBuf::from(home).join("Library/Fonts"));
+    }
+    dirs.push(PathBuf::from("/Library/Fonts"));
+    paths.extend(collect_user_symbol_fonts(&dirs, 4));
+    paths
+}
+
+fn collect_user_symbol_fonts(dirs: &[PathBuf], limit: usize) -> Vec<PathBuf> {
+    let mut candidates: Vec<(u8, String, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let valid_ext =
+                lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc");
+            let matches_kind =
+                lower.contains("nerd") || lower.contains("powerline") || lower.contains("symbols");
+            if !valid_ext || !matches_kind {
+                continue;
+            }
+            let slanted = lower.contains("italic") || lower.contains("oblique");
+            let plain_bold = lower.contains("bold")
+                && !lower.contains("extra")
+                && !lower.contains("semi")
+                && !lower.contains("demi");
+            let tier = if slanted {
+                4
+            } else if lower.contains("symbols") {
+                0
+            } else if lower.contains("regular") {
+                1
+            } else if plain_bold {
+                2
+            } else {
+                3
+            };
+            candidates.push((tier, lower, path));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    // Prefer picking at least one Regular/Symbols face and one Bold face before
+    // filling remaining slots so bold Nerd Font icons also match weight 700 directly.
+    let mut selected: Vec<PathBuf> = Vec::with_capacity(limit);
+    let mut used = vec![false; candidates.len()];
+    for preferred_tier in [0u8, 1u8, 2u8] {
+        if selected.len() >= limit {
+            break;
+        }
+        if let Some((idx, (_, _, path))) = candidates
+            .iter()
+            .enumerate()
+            .find(|(i, c)| !used[*i] && c.0 == preferred_tier)
+        {
+            used[idx] = true;
+            selected.push(path.clone());
+        }
+    }
+    for (idx, (_, _, path)) in candidates.into_iter().enumerate() {
+        if selected.len() >= limit {
+            break;
+        }
+        if !used[idx] {
+            selected.push(path);
+        }
+    }
+    selected
 }
 
 /// A copy of `font` in which no shaper finds the `calt` feature, which draws
@@ -174,7 +283,115 @@ mod tests {
     }
 
     #[test]
+    fn dark_container_roles_meet_wcag_aa_contrast() {
+        for (name, fg, bg) in [
+            (
+                "primary_container",
+                ON_SECONDARY_CONTAINER,
+                PRIMARY_CONTAINER,
+            ),
+            (
+                "secondary_container",
+                ON_SECONDARY_CONTAINER,
+                SECONDARY_CONTAINER,
+            ),
+            ("warning_container", WAITING, WARNING_CONTAINER),
+            ("error_container", ERROR, ERROR_CONTAINER),
+        ] {
+            let ratio = contrast(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{name} contrast {ratio:.2}:1 is below WCAG AA (4.5:1)"
+            );
+        }
+    }
+
+    #[test]
     fn a_font_without_the_tables_is_left_as_it_is() {
         assert_eq!(without_ligatures(b"not a font"), b"not a font");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_fallback_fonts_cover_tui_symbols_and_emoji_in_regular_and_bold() {
+        use std::time::Instant;
+        use surface::{FontFamily, TextStyle};
+        use surface_wgpu::TextSystem;
+
+        let mut text = TextSystem::default();
+        for font in fonts() {
+            text.add_font(font);
+        }
+
+        let start = Instant::now();
+        let fallback_paths = system_fallback_font_paths();
+        assert!(
+            !fallback_paths.is_empty(),
+            "expected macOS system fallback font paths"
+        );
+        for path in &fallback_paths {
+            text.add_font_file(path)
+                .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+        }
+        let elapsed = start.elapsed();
+        // Debug builds run unoptimized ttf-parser; keep a generous ceiling while
+        // still catching accidental full-file copies of 183 MB Apple Color Emoji.
+        assert!(
+            elapsed.as_millis() < 250,
+            "loading {} fallback font files via mmap took {:?} (expected < 250ms)",
+            fallback_paths.len(),
+            elapsed
+        );
+
+        let tui_symbols = "⏵⏵ auto mode on ⏸ ⏺ ⎿ ✢ ✳ ✶ ✻ ✽ ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ✔ ✘ ❯";
+        let emoji_line = "🚀 🔥 ✅ 🤖 ⚠️ ⏸️ ⏺️ ▶️ ❤️ 👨‍💻 🇹🇼";
+
+        for (label, weight) in [
+            ("regular", TextStyle::WEIGHT_REGULAR),
+            ("bold", TextStyle::WEIGHT_BOLD),
+        ] {
+            let style = TextStyle {
+                family: FontFamily::Named(FONT_FAMILY.to_owned()),
+                weight,
+                line_height: Some(LINE_HEIGHT),
+                ..TextStyle::new(FONT_SIZE)
+            };
+            assert_eq!(
+                text.missing_glyphs_styled(tui_symbols, &style),
+                0,
+                "missing glyphs in {label} TUI symbols"
+            );
+            assert_eq!(
+                text.missing_glyphs_styled(emoji_line, &style),
+                0,
+                "missing glyphs in {label} emoji line"
+            );
+        }
+
+        // End-to-end VT -> Snapshot -> cells::grid -> surface-wgpu CellGrid row shaping,
+        // including bold SGR 1 on `⏵⏵ auto mode on` and VS16/ZWJ/flag emoji sequences.
+        let vt = format!(
+            "\x1b[1m{tui_symbols}\x1b[0m\r\n{tui_symbols}\r\n{emoji_line}\r\n\x1b[1m{emoji_line}\x1b[0m"
+        );
+        let snap = crate::terminal::snapshot_from_vt(120, 4, vt.as_bytes());
+        assert!(snap.row_text(0).contains("⏵⏵ auto mode on"));
+        assert!(snap.row_text(2).contains("⚠️"));
+        assert!(snap.row_text(2).contains("👨‍💻"));
+        assert!(snap.row_text(2).contains("🇹🇼"));
+        let grid = crate::cells::grid(&snap, None).expect("non-empty cell grid");
+        assert!(grid.text().contains("⚠️"));
+        assert!(grid.text().contains("👨‍💻"));
+        assert!(grid.text().contains("🇹🇼"));
+        assert_eq!(
+            text.missing_cell_grid_glyphs(&grid),
+            0,
+            "CellGrid shaping had missing glyphs across regular/bold TUI symbols and emoji"
+        );
+        // 11 color emoji on row 2 (regular) + 11 color emoji on row 3 (bold) = 22 color glyphs.
+        assert_eq!(
+            text.color_cell_grid_glyphs(&grid),
+            22,
+            "expected all 11 regular + 11 bold TUI emoji to rasterize as SwashContent::Color bitmaps"
+        );
     }
 }
