@@ -176,16 +176,58 @@ fn legacy_never_shuts_down() {
 fn real_upgrade_and_rollback() {
     let old = PathBuf::from(std::env::var_os("TEST_RUSH_OLD").unwrap());
     let new = PathBuf::from(std::env::var_os("TEST_RUSH_NEW").unwrap());
-    let old_id = revision(&old).unwrap();
-    let id = revision(&new).unwrap();
+    check_handoff(&old, &new, Duration::from_millis(10300));
+}
+
+/// Exercise the same supervisor paths on CI without downloading an external build.
+#[cfg(test)]
+#[test]
+fn protocol_handoff_and_rollback() {
+    let dir = PathBuf::from(format!("/tmp/hv1-bin-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let fixture = dir.join("daemon.py");
+    fs::write(&fixture, include_str!("../tests/fixtures/rush_daemon.py")).unwrap();
+    let make = |name: &str| {
+        let exe = dir.join(name);
+        let sha = name.repeat(40);
+        let info = json!({"git_sha":sha,"version":"0.2.0","dirty":false});
+        fs::write(
+            &exe,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo '{info}'
+  exit 0
+fi
+exec /usr/bin/python3 -I '{}' {sha} "$@"
+"#,
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        exe
+    };
+    check_handoff(&make("a"), &make("b"), Duration::ZERO);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+fn check_handoff(old: &Path, new: &Path, delay: Duration) {
+    let old_id = revision(old).unwrap();
+    let id = revision(new).unwrap();
     assert_ne!(old_id, id);
     for fail in [true, false] {
-        let dir = PathBuf::from(format!("/tmp/hv1-{}-{fail}", std::process::id()));
+        let dir = PathBuf::from(format!(
+            "/tmp/hv1-{}-{fail}-{}",
+            std::process::id(),
+            delay.as_millis()
+        ));
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let program = dir.join("rush");
-        symlink(&old, dir.join("rush.previous")).unwrap();
+        symlink(old, dir.join("rush.previous")).unwrap();
         if fail {
-            let info = Command::new(&new)
+            let info = Command::new(new)
                 .args(["--version", "--json"])
                 .output()
                 .unwrap();
@@ -199,15 +241,26 @@ fn real_upgrade_and_rollback() {
             .unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
         } else {
-            symlink(&new, &program).unwrap();
+            symlink(new, &program).unwrap();
         }
         fs::write(dir.join("rush.sha"), &id).unwrap();
-        assert!(start(&dir, &old, &old_id, false));
+        assert!(start(&dir, old, &old_id, false));
         set_gate(&dir, 17).unwrap();
         let before = fetch_status(&dir).unwrap();
+        let mut probe = Supervisor::default();
+        assert_eq!(
+            probe.tick(&dir, &program, &TelemetrySnapshot::default()),
+            "Unavailable"
+        );
+        let mut invalid = before.clone();
+        invalid.state_ok = false;
+        assert_eq!(probe.tick(&dir, &program, &invalid), "Mismatch");
+        fs::write(dir.join("rush.sha"), &old_id).unwrap();
+        assert_eq!(probe.tick(&dir, &program, &before), "Mismatch");
+        fs::write(dir.join("rush.sha"), &id).unwrap();
         let mut sup = Supervisor::default();
         assert_eq!(sup.tick(&dir, &program, &before), "Update pending");
-        thread::sleep(Duration::from_millis(10300));
+        thread::sleep(delay);
         sup.check = None;
         let status = sup.tick(&dir, &program, &before);
         let after = fetch_status(&dir).unwrap();
@@ -217,6 +270,7 @@ fn real_upgrade_and_rollback() {
         }
         assert_eq!(status, if fail { "Mismatch" } else { "Synced" });
         assert_ne!(before.daemon_pid, after.daemon_pid);
+        assert_eq!(Supervisor::default().tick(&dir, &program, &after), status);
         assert_eq!(
             after.build["build_id"],
             if fail { old_id.as_str() } else { id.as_str() }
