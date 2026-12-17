@@ -90,7 +90,9 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
   與終端機背景的對比至少 4.5:1；當背景時，與預設文字的對比至少 3.2:1。
 - 視窗大小改變時，PTY 的欄列數跟著改變；`⌘+`／`⌘-`／`⌘0` 與觸控板捏合手勢可動態縮放終端機字體（9–28 px）。
 - 捲動與邊緣自動捲動：滑鼠滾輪支援 scrollback、TUI mouse reporting、alternate screen（`?1007h`），按住 `Option` 可強制捲動本地 scrollback；拖曳選取超出上下邊緣時會依距離自動捲動。
-- 按鍵、輸入法與貼上：支援 `Shift+Enter`（`\x1b[13;2u`）、Kitty CSI-u、`Option+←/→`、`Option+Backspace`/`Enter`、`terminal-screen` 鍵盤焦點自動復原；非拉丁／中文注音輸入法下透過視窗級 `⌘C`／`⌘V` 快捷鍵保持剪貼簿可用；可視 `! <cmd>` 區塊右側提供浮動 Run（`▷`）與 Copy（`❐`）按鈕（亦支援貼上或 `⌘+Click` 自動展開換行並在 Claude Code 內送出 `!` 進入 bash mode，細節見 [docs/terminal-input-and-rendering.md](docs/terminal-input-and-rendering.md)）。
+- 終端支援 `Shift+Enter`（`\x1b[13;2u`）、Kitty CSI-u、`Option+←/→`、`Option+Backspace`/`Enter`，並會自動復原 `terminal-screen` 的鍵盤焦點。
+- 使用注音輸入法時，終端依 macOS 鍵盤配置處理 `⌘C`／`⌘V`。組字期間由輸入法接管按鍵。
+- 可視 `! <cmd>` 區塊右側提供浮動 Run（`▷`）與 Copy（`❐`）按鈕（亦支援貼上或 `⌘+Click` 自動展開換行並在 Claude Code 內送出 `!` 進入 bash mode，細節見 [docs/terminal-input-and-rendering.md](docs/terminal-input-and-rendering.md)）。
 
 ## 重新啟動之後
 
@@ -186,7 +188,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | `⌘F`、`⌘G`、`⌘⇧G` | 開啟終端機搜尋列、跳到下一個／上一個符合項目（搜尋列內可用 `Enter` / `Shift+Enter` / `Esc`） |
 | `⌘+`（`⌘=`）、`⌘-`、`⌘0` | 放大、縮小、重設終端機字體大小（亦支援觸控板雙指捏合縮放） |
 | `⌘K` | 清除目前分頁的 scrollback 歷史紀錄 |
-| `⌘C`、`⌘V` | 複製選取文字／貼上剪貼簿（含非拉丁／中文注音輸入法下的視窗級 ASCII 鍵位對應，及 Claude Code `! <cmd>` 智慧展開貼上） |
+| `⌘C`、`⌘V` | 複製選取文字／貼上剪貼簿（支援中文注音鍵位對應及 Claude Code `! <cmd>` 智慧展開貼上） |
 
 對話框開著時這些視窗快捷鍵不作用（`⌘C`/`⌘V` 在搜尋列開啟時亦交給搜尋輸入框）。游標在側欄篩選欄位時，導覽快捷鍵同樣作用。
 

@@ -4354,9 +4354,8 @@ fn shortcuts(
             to(Hangar::next_tab),
         ));
     }
-    // Bind ⌘C / ⌘V as window shortcuts when no modal dialog or search bar is
-    // open so Surface's macOS ASCII layout translation handles Copy/Paste in
-    // the terminal even under non-Latin / Chinese IMEs (e.g. Zhuyin).
+    // Fallback when focus is outside a text field. The terminal's own
+    // hidden IME field handles clipboard chords in Live::input_view.
     if state.with(|hangar| !hangar.has_modal_open() && !hangar.search_open) {
         let ui_copy = ui.clone();
         shortcuts.push(Shortcut::new(

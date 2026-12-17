@@ -44,9 +44,10 @@ Hangar renders a transparent `terminal-screen` overlay (`Role::Group`, `tab_inde
 - **`terminal-screen` focus recovery (`on_key` in `src/live.rs`)**:
   - Clicking `terminal-screen` gives focus to the hidden `terminal-input` (`Role::TextInput`) positioned at the terminal cursor so macOS IME candidate windows appear at the exact cursor cell.
   - If keyboard focus ever lands on `terminal-screen` itself (e.g. via Tab traversal or window restore), its `on_key` handler captures both control/special keys and plain `Space`/`Character` presses, forwards them to the PTY, and immediately calls `live.focus()` to restore focus to `terminal-input`.
-- **Non-Latin / Zhuyin IME `⌘C` / `⌘V` window shortcuts (`src/lib.rs`)**:
-  - Under Chinese / non-Latin macOS IMEs (e.g., Zhuyin / Bopomofo), `KeyPress` inside a focused `TextInput` can arrive with non-ASCII layout characters rather than `"c"`/`"v"`.
-  - When no modal dialog or search bar is open (`!has_modal_open() && !search_open`), `⌘C` and `⌘V` are registered as window-level `Shortcut`s in `shortcuts(...)`, leveraging Surface's macOS ASCII-layout shortcut translation so Copy and Paste always work regardless of the active IME input source.
+- **Copy and paste with Zhuyin (`src/live.rs`)**
+  - A focused text field reserves clipboard chords. The hidden terminal editor has no selection of its own, so window shortcuts alone cannot copy the grid.
+  - Both `terminal-input` and `terminal-screen` opt into Surface's `translate_command_keys()`. When the IME reports a non-ASCII or unidentified key, macOS supplies the matching key from the last ASCII-capable layout.
+  - `Live::key` handles `⌘C` and `⌘V` once. Copy uses the grid selection and paste respects the terminal's bracketed paste mode. Search and dialog fields retain their editor actions. During active composition, the IME owns the keys.
 
 ### Claude Code `! <long shell>` Smart Paste (`paste_for_app` / `unwrap_bang_command`)
 
