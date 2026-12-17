@@ -7,12 +7,22 @@ set -euo pipefail
 #   bundle-app.sh                    Build & install ~/.local/bin/rush, ~/Applications/Hangar.app, and ~/.local/bin/hangar
 #   bundle-app.sh --icon-only <path> Generate AppIcon.icns only at <path> (for testing/preview)
 #   bundle-app.sh --skip-build       Package & install using pre-built release binaries
+#   bundle-app.sh --print-target-dirs Print HANGAR_TARGET_DIR and RUSH_TARGET_DIR for this checkout, then exit (no build)
+#
+# Cargo target folders are per checkout, so two checkouts never share one folder:
+#   <name>             "main" for the main checkout; the worktree folder name for a linked worktree.
+#   <repo>             The folder name of the main checkout, read from git's common dir,
+#                      so a linked worktree has the same repo name as the main checkout.
+#   HANGAR_TARGET_DIR  default /tmp/cargo-target/<repo>-<name>      (for example /tmp/cargo-target/hangar-main)
+#   RUSH_TARGET_DIR    default /tmp/cargo-target/rush-for-<repo>-<name>
+#                      (one folder per hangar checkout, so two hangar worktrees do not share a rush folder)
+#   Outside a git repo, <repo> is the folder name of HANGAR_DIR and <name> is "main".
 #
 # Environment overrides:
 #   HANGAR_DIR        Path to hangar repo (auto-detected when run from hangar/scripts/)
 #   RUSH_DIR          Path to rush repo (defaults to sibling of HANGAR_DIR)
-#   HANGAR_TARGET_DIR Cargo target dir for hangar (default: /tmp/cargo-target/hangar/main)
-#   RUSH_TARGET_DIR   Cargo target dir for rush (default: /tmp/cargo-target/rush/main)
+#   HANGAR_TARGET_DIR Cargo target dir for hangar (default: per checkout, see above)
+#   RUSH_TARGET_DIR   Cargo target dir for rush (default: per hangar checkout, see above)
 #   CARGO_BUILD_JOBS  Parallel rustc jobs (default: 2)
 #   CARGO_OFFLINE     Pass --offline to cargo build when 1 (default: 1)
 
@@ -29,13 +39,35 @@ if [[ -z "${HANGAR_DIR:-}" ]]; then
     fi
 fi
 
+# Prints "<repo>-<name>" for the checkout at $1 (see the header).
+checkout_id() {
+    local dir="$1"
+    local repo name common_dir git_dir toplevel
+    if ! git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+        printf '%s-main\n' "$(basename "$dir")"
+        return
+    fi
+    common_dir="$(cd "$dir" && cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+    git_dir="$(cd "$dir" && cd "$(git rev-parse --git-dir)" && pwd -P)"
+    repo="$(basename "$(dirname "$common_dir")")"
+    if [[ "$git_dir" == "$common_dir" ]]; then
+        name="main"
+    else
+        toplevel="$(cd "$dir" && git rev-parse --show-toplevel)"
+        name="$(basename "$toplevel")"
+    fi
+    printf '%s-%s\n' "$repo" "$name"
+}
+
 RUSH_DIR="${RUSH_DIR:-$(dirname "$HANGAR_DIR")/rush}"
-HANGAR_TARGET_DIR="${HANGAR_TARGET_DIR:-/tmp/cargo-target/hangar/main}"
-RUSH_TARGET_DIR="${RUSH_TARGET_DIR:-/tmp/cargo-target/rush/main}"
+CHECKOUT_ID="$(checkout_id "$HANGAR_DIR")"
+HANGAR_TARGET_DIR="${HANGAR_TARGET_DIR:-/tmp/cargo-target/$CHECKOUT_ID}"
+RUSH_TARGET_DIR="${RUSH_TARGET_DIR:-/tmp/cargo-target/rush-for-$CHECKOUT_ID}"
 CARGO_OFFLINE="${CARGO_OFFLINE:-1}"
 
 ICON_ONLY_OUT=""
 SKIP_BUILD=0
+PRINT_TARGET_DIRS=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --icon-only)
@@ -50,8 +82,13 @@ while [[ $# -gt 0 ]]; do
             SKIP_BUILD=1
             shift
             ;;
+        --print-target-dirs)
+            PRINT_TARGET_DIRS=1
+            shift
+            ;;
         -h|--help)
-            sed -n '3,18p' "${BASH_SOURCE[0]}"
+            # The usage is the comment block at the top. awk works with BSD and GNU, unlike a sed range.
+            awk 'NR > 3 { if (/^#/) print; else exit }' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)
@@ -60,6 +97,12 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "$PRINT_TARGET_DIRS" -eq 1 ]]; then
+    echo "HANGAR_TARGET_DIR=$HANGAR_TARGET_DIR"
+    echo "RUSH_TARGET_DIR=$RUSH_TARGET_DIR"
+    exit 0
+fi
 
 CARGO_FLAGS=(--release)
 if [[ "$CARGO_OFFLINE" == "1" ]]; then

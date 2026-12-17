@@ -17,6 +17,6 @@ Follow these steps in this order for every change:
 
 - The toolchain is pinned in `rust-toolchain.toml` (1.99.1). Only rustup's `cargo` reads that file.
 - CI runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo llvm-cov --workspace --locked --fail-under-lines 95`. Keep these passing.
-- Development run: `cargo run --target-dir /tmp/cargo-target/hangar/main`.
-- Install the app, `rush` and the `hangar` CLI with `./scripts/bundle-app.sh`. Use `--skip-build` to package an existing release binary.
-- Keep build output under `/tmp/cargo-target/`, as README.md describes.
+- Development run: `cargo run`. When Cargo's `build.build-dir` is set per checkout, no `--target-dir` is needed. If a target dir is needed, use the folder of this checkout: `cargo run --target-dir /tmp/cargo-target/hangar-<worktree or main>`.
+- Install the app, `rush` and the `hangar` CLI with `./scripts/bundle-app.sh`. Use `--skip-build` to package an existing release binary. `./scripts/bundle-app.sh --print-target-dirs` prints the target folders of this checkout without building.
+- Keep build output under `/tmp/cargo-target/`, as README.md describes. Each checkout uses its own folder, `/tmp/cargo-target/<repo>-<worktree or branch name>`, so two checkouts never share one.

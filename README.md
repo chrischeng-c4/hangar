@@ -248,11 +248,23 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 ```
 
 它會依序完成：
-1. 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush/main`）。
+1. 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」）。
 2. 編譯 `hangar`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Hangar.app`（`com.faberline.hangar`，向 LaunchServices 註冊）。
 3. 建立 CLI symlink：`~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar`。
 
-常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
+常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
+
+#### 每個 checkout 各自的 target 目錄
+
+主 checkout 與每個 linked worktree 各用自己的目錄，同時建置時不會互相等待同一把 Cargo lock，也不會把別的分支的 binary 打包進來：
+
+- `<name>`：主 checkout 是 `main`；linked worktree 是該 worktree 的資料夾名稱。
+- `<repo>`：主 checkout 的資料夾名稱（即使在 worktree 執行，也取自 git 的 common dir）。
+- hangar：`/tmp/cargo-target/<repo>-<name>`，例如主 checkout 是 `/tmp/cargo-target/hangar-main`。
+- rush：`/tmp/cargo-target/rush-for-<repo>-<name>`，每個 hangar checkout 一個目錄。
+- 環境變數 `HANGAR_TARGET_DIR` 與 `RUSH_TARGET_DIR` 仍可覆寫預設值。
+
+執行 `./scripts/bundle-app.sh --print-target-dirs` 可查看目前 checkout 的兩個目錄。
 
 > **Apple Silicon 安裝注意事項**：原地覆寫既有執行檔會讓 macOS vnode / AMFI 快取到舊簽章而造成啟動失敗（`SIGKILL`）。因此更新 `~/.local/bin/rush` 與 `Hangar.app/Contents/MacOS/hangar` 時，必須先複製到同目錄的暫存檔以取得**全新的 inode**、再 `mv -f` 原子替換，最後執行 `/usr/bin/codesign --force --sign -`（對 `Hangar.app` 則為 `codesign --force --deep --sign -`）。`scripts/bundle-app.sh` 已自動處理這個流程。
 
@@ -260,7 +272,13 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo run --target-dir /tmp/cargo-target/hangar/main
+cargo run
+```
+
+若 Cargo 的 `build.build-dir` 已依 checkout 設定，`cargo build`、`cargo test` 與 `cargo run` 不需要 `--target-dir`，中間產物會自動放在每個 checkout 各自的目錄。需要指定最終輸出目錄時（例如 `cargo doc`，或 Cargo 1.91 之前的版本），請使用該 checkout 自己的目錄：
+
+```sh
+CARGO_TARGET_DIR=/tmp/cargo-target/hangar-<worktree 或 main 名稱> cargo doc
 ```
 
 第一次建置要抓取 Weave、Surface 和 jet-bridge。三個都是 public repo，Cargo 用 HTTPS 抓取，不需要登入。
