@@ -252,7 +252,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 2. 編譯 `hangar`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Hangar.app`（`com.faberline.hangar`，向 LaunchServices 註冊），並以同一個簽章身分簽章。
 3. 建立 CLI symlink：`~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar`。
 
-常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`--print-sign-identity`（只印出將使用的簽章身分，或 `adhoc`，不編譯）、`--sign-only <path>`（只以目前的簽章身分簽章指定的 app 或 binary，不編譯）、`HANGAR_SIGN_IDENTITY`（覆寫簽章身分名稱）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
+常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`--print-sign-identity`（只印出將使用的簽章身分，或 `adhoc`，不編譯）、`--sign-only <path> [--identifier <id>]`（只以目前的簽章身分簽章指定的 app 或 binary，不編譯；`--identifier` 固定 code identifier）、`HANGAR_SIGN_IDENTITY`（覆寫簽章身分名稱）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
 
 #### 簽章身分（保留 macOS 權限）
 
@@ -270,9 +270,19 @@ macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、�
 ./scripts/create-signing-identity.sh
 ```
 
-腳本會用 `openssl` 在暫存資料夾產生自簽的 code-signing 憑證，匯入登入鑰匙圈（`login.keychain`），並把它設為信任 code signing。過程中 macOS 可能會要求輸入登入密碼。金鑰與憑證不會寫入這個 repo。完成後執行 `security find-identity -v -p codesigning`，應能看到 `Hangar Local Signing`。
+腳本會在暫存資料夾產生自簽的 code-signing 憑證，匯入登入鑰匙圈（`login.keychain-db`），並把它設為信任 code signing。金鑰與憑證不會寫入這個 repo，暫存資料夾在結束時刪除。完成後執行 `security find-identity -v -p codesigning`，應能看到 `Hangar Local Signing`。
 
-第一次以新身分安裝後，macOS 仍會再詢問一次權限；之後的重新建置與安裝就會保留。若要換成其他身分，設定 `HANGAR_SIGN_IDENTITY` 即可。這不是 Developer ID 簽章，也不做 notarization。
+- 腳本使用 `openssl`（取 `PATH` 上的第一個；可用 `HANGAR_OPENSSL` 指定），並明確指定 PKCS#12 的舊式 PBE 與 SHA-1 MAC 參數。Homebrew 的 OpenSSL 3 預設值會被 macOS `security import` 拒絕（"MAC verification failed"），所以不依賴預設值。
+- 若同名的憑證已在鑰匙圈中但不是有效身分（例如上次信任步驟被取消），腳本**不會再匯入**，只會重做信任步驟。若同名憑證有兩張以上，腳本會停止並請你手動刪除多出的那一張（腳本不會替你刪除）。
+- 重複執行是安全的：已有有效身分時直接結束。
+
+**設定過程中你會看到的提示**：
+
+1. **信任對話框**：信任憑證時，macOS 可能跳出對話框或要求輸入登入密碼。請確認。
+2. **第一次簽章時的鑰匙圈提示**：`codesign` 第一次使用金鑰時，會出現「codesign 想要使用鑰匙圈中的私密金鑰」之類的對話框。請選 **「一律允許」（Always Allow）**；只按「允許」的話，每次建置都會再問一次。
+3. **第一次以新身分安裝後的權限提示**：舊的 ad-hoc 簽章與新身分的 designated requirement 不同，所以第一次改用這個身分安裝時，macOS 會再詢問一次資料夾與通知權限。之後的重新建置與安裝就會保留。
+
+另外，`rush` 固定使用 identifier `com.faberline.rush`，不會因為暫存檔名而改變 designated requirement。若要換成其他身分，設定 `HANGAR_SIGN_IDENTITY` 即可。這不是 Developer ID 簽章，也不做 notarization。
 
 #### 每個 checkout 各自的 target 目錄
 

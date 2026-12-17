@@ -9,7 +9,7 @@ set -euo pipefail
 #   bundle-app.sh --skip-build       Package & install using pre-built release binaries
 #   bundle-app.sh --print-target-dirs Print HANGAR_TARGET_DIR and RUSH_TARGET_DIR for this checkout, then exit (no build)
 #   bundle-app.sh --print-sign-identity Print the signing identity that would be used, or "adhoc", then exit (no build)
-#   bundle-app.sh --sign-only <path> Sign <path> (an app bundle or binary) with the signing identity, then exit (no build)
+#   bundle-app.sh --sign-only <path> [--identifier <id>] Sign <path> (an app bundle or binary) with the signing identity, then exit (no build)
 #
 # Signing: Hangar.app and rush are signed with a stable code-signing identity, so macOS keeps the
 # privacy grants (TCC) across rebuilds. The default identity is "Hangar Local Signing". Create it once
@@ -73,12 +73,16 @@ HANGAR_TARGET_DIR="${HANGAR_TARGET_DIR:-/tmp/cargo-target/$CHECKOUT_ID}"
 RUSH_TARGET_DIR="${RUSH_TARGET_DIR:-/tmp/cargo-target/rush-for-$CHECKOUT_ID}"
 CARGO_OFFLINE="${CARGO_OFFLINE:-1}"
 SIGN_IDENTITY_NAME="${HANGAR_SIGN_IDENTITY:-Hangar Local Signing}"
+# Fixed code identifier for rush. Without it, codesign takes the staged file name (.rush.tmp.<pid>),
+# so the designated requirement changes with every install.
+RUSH_SIGN_IDENTIFIER="com.faberline.rush"
 
 ICON_ONLY_OUT=""
 SKIP_BUILD=0
 PRINT_TARGET_DIRS=0
 PRINT_SIGN_IDENTITY=0
 SIGN_ONLY_PATH=""
+SIGN_ONLY_IDENTIFIER=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --icon-only)
@@ -109,6 +113,14 @@ while [[ $# -gt 0 ]]; do
             SIGN_ONLY_PATH="$2"
             shift 2
             ;;
+        --identifier)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --identifier requires a code identifier" >&2
+                exit 1
+            fi
+            SIGN_ONLY_IDENTIFIER="$2"
+            shift 2
+            ;;
         -h|--help)
             # The usage is the comment block at the top. awk works with BSD and GNU, unlike a sed range.
             awk 'NR > 3 { if (/^#/) print; else exit }' "${BASH_SOURCE[0]}"
@@ -135,8 +147,13 @@ resolve_sign_identity() {
 }
 
 # Signs $1 (an app bundle or binary) with SIGN_IDENTITY, deep, replacing any existing signature.
+# $2, when given, is the code identifier to set.
 sign_path() {
-    codesign --force --deep --sign "$SIGN_IDENTITY" "$1"
+    if [[ -n "${2:-}" ]]; then
+        codesign --force --deep --identifier "$2" --sign "$SIGN_IDENTITY" "$1"
+    else
+        codesign --force --deep --sign "$SIGN_IDENTITY" "$1"
+    fi
 }
 
 if [[ "$PRINT_TARGET_DIRS" -eq 1 ]]; then
@@ -161,7 +178,7 @@ if [[ -n "$SIGN_ONLY_PATH" ]]; then
         exit 1
     fi
     resolve_sign_identity
-    sign_path "$SIGN_ONLY_PATH"
+    sign_path "$SIGN_ONLY_PATH" "$SIGN_ONLY_IDENTIFIER"
     exit 0
 fi
 
@@ -518,7 +535,7 @@ mkdir -p "$HOME/.local/bin"
 RUSH_STAGE="$HOME/.local/bin/.rush.tmp.$$"
 cp "$RUSH_BIN" "$RUSH_STAGE"
 chmod 755 "$RUSH_STAGE"
-sign_path "$RUSH_STAGE"
+sign_path "$RUSH_STAGE" "$RUSH_SIGN_IDENTIFIER"
 mv -f "$RUSH_STAGE" "$HOME/.local/bin/rush"
 echo "==> Installed $HOME/.local/bin/rush (fresh inode)"
 

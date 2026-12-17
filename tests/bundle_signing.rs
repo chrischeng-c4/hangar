@@ -375,3 +375,60 @@ fn help_lists_the_signing_options() {
         assert!(text.contains(option), "usage misses {option}:\n{text}");
     }
 }
+
+#[test]
+fn sign_passes_a_fixed_identifier_to_codesign_when_given() {
+    let root = Scratch::new("identifier");
+    let stubs = Stubs::new(&root.0);
+    stubs.set_identities(&[DEFAULT_IDENTITY]);
+    let target = make_target(&root.0);
+    let target_arg = target.to_str().expect("utf-8 path");
+
+    let output = run_script(
+        &stubs,
+        &[
+            "--sign-only",
+            target_arg,
+            "--identifier",
+            "com.faberline.rush",
+        ],
+        &[],
+    );
+    assert!(output.status.success(), "{}", stderr_text(&output));
+
+    let calls = stubs.codesign_calls();
+    assert_eq!(calls.len(), 1, "expected one codesign call, got {calls:?}");
+    assert_eq!(
+        calls[0],
+        [
+            "--force".to_string(),
+            "--deep".to_string(),
+            "--identifier".to_string(),
+            "com.faberline.rush".to_string(),
+            "--sign".to_string(),
+            DEFAULT_IDENTITY.to_string(),
+            target_arg.to_string(),
+        ]
+    );
+}
+
+#[test]
+fn sign_without_identifier_leaves_codesign_its_default() {
+    let root = Scratch::new("no-identifier");
+    let stubs = Stubs::new(&root.0);
+    stubs.set_identities(&[DEFAULT_IDENTITY]);
+    let target = make_target(&root.0);
+
+    let output = run_script(
+        &stubs,
+        &["--sign-only", target.to_str().expect("utf-8 path")],
+        &[],
+    );
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    assert!(
+        !stubs.codesign_calls()[0]
+            .iter()
+            .any(|arg| arg == "--identifier"),
+        "an identifier was passed without --identifier"
+    );
+}
