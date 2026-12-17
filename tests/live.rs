@@ -1098,6 +1098,196 @@ fn keys_on_terminal_screen_refocus_terminal_input_and_forward_to_pty() {
     window.see("q");
 }
 
+fn button_center(window: &Window, key: &str) -> (f32, f32) {
+    let runtime = window.runtime();
+    let node = runtime.dom().by_id(key).unwrap();
+    let b = runtime.computed().unwrap().nodes[node.index()].bounds;
+    (b.x + b.width / 2., b.y + b.height / 2.)
+}
+
+fn button_pointer(window: &mut Window, position: (f32, f32), phase: PointerPhase) {
+    window
+        .runtime_mut()
+        .dispatch_pointer_input(surface_app::PointerInput {
+            phase,
+            button: (phase != PointerPhase::Move).then_some(PointerButton::Primary),
+            position,
+            bounds: surface::Rect::default(),
+            modifiers: Modifiers::default(),
+            click_count: u8::from(phase == PointerPhase::Down),
+        })
+        .unwrap();
+    window.draw();
+}
+
+#[test]
+fn adjacent_command_buttons_stay_inside_their_own_terminal_rows() {
+    let mut window = Window::tabs_with_undo_grace(
+        &["stty -echo; printf '  ! echo first\\n  ! echo second\\n\\nREADY\\n'; read x"],
+        Duration::ZERO,
+    );
+    window.see("READY");
+    for zoom in ["0", "-", "-", "-", "-", "0", "=", "="] {
+        window.chord(zoom);
+        let grid = window.grid();
+        let height = grid.row_height();
+        let (_, top) = window.origin_of(0);
+        let runtime = window.runtime();
+        let dom = runtime.dom();
+        let layout = runtime.computed().unwrap();
+        for row in 0..2 {
+            let start = top + row as f32 * height;
+            let end = start + height;
+            for action in ["overlay", "run", "copy"] {
+                let key = format!("bang-{action}-0-{row}");
+                let id = dom.by_id(&key).unwrap();
+                let bounds = layout.nodes[id.index()].bounds;
+                assert!(
+                    bounds.y >= start && bounds.y + bounds.height <= end,
+                    "{key} {bounds:?} crosses its row ({start}..{end}), font {}",
+                    grid.size()
+                );
+                if action != "overlay" {
+                    let x = bounds.x + bounds.width * 0.5;
+                    assert_eq!(layout.hit_test(dom, x, (start + end) * 0.5), Some(id));
+                    for y in [start - 0.25, end + 0.25] {
+                        assert_ne!(layout.hit_test(dom, x, y), Some(id), "{key} at {y}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn command_actions_highlight_only_the_hovered_command_and_its_wrapped_rows() {
+    use surface::{ExtendedPaintOp, PaintOp};
+    use surface_app::Event;
+
+    let mut window = Window::tabs_with_undo_grace(
+        &[concat!(
+            "stty -echo; printf '\\033[38;2;181;191;255m! echo first\\n! echo second --mode preview\\033[0m\\n",
+            "- 在 Web 查看畫面\\n\\n  ! echo third\\n    --option value\\n\\nREADY\\n'; read x",
+        )],
+        Duration::ZERO,
+    );
+    window.see("READY");
+    let grid = window.grid();
+    let height = grid.row_height();
+    let (left, top) = window.origin_of(0);
+    let highlights = |window: &mut Window| {
+        let frame = window
+            .runtime_mut()
+            .render_extended(1000., 600., &mut Metrics)
+            .unwrap();
+        frame
+            .ops()
+            .iter()
+            .filter_map(|op| {
+                let ExtendedPaintOp::Legacy(PaintOp::Quad {
+                    rect, clip, color, ..
+                }) = op
+                else {
+                    return None;
+                };
+                let visible = rect.intersect(*clip);
+                (visible.x <= left + 1.
+                    && visible.width > 300.
+                    && visible.y >= top
+                    && visible.y < top + 6. * height
+                    && color.3 > 0
+                    && color.3 <= 25)
+                    .then_some(visible)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(highlights(&mut window).is_empty());
+    for (key, start_row, rows) in [
+        ("bang-run-0-0", 0, 1),
+        ("bang-copy-0-0", 0, 1),
+        ("bang-run-0-1", 1, 1),
+        ("bang-copy-0-1", 1, 1),
+        ("bang-run-0-2", 4, 2),
+        ("bang-copy-0-2", 4, 2),
+    ] {
+        let point = button_center(&window, key);
+        button_pointer(&mut window, point, PointerPhase::Move);
+        let marks = highlights(&mut window);
+        assert_eq!(marks.len(), 1, "{key} {marks:?}");
+        assert_eq!(marks[0].y, top + start_row as f32 * height);
+        assert_eq!(marks[0].height, rows as f32 * height);
+        let runtime = window.runtime();
+        let dom = runtime.dom();
+        assert_eq!(
+            runtime
+                .computed()
+                .unwrap()
+                .hit_test(dom, left + 50., marks[0].y),
+            dom.by_id("terminal-screen-0")
+        );
+        assert!(window.grid().shares_cells(&grid));
+        assert_eq!(runtime.focused(), Some("terminal-input-0"));
+    }
+    window
+        .runtime_mut()
+        .dispatch(Event::PointerMove {
+            x: left + 50.,
+            y: top + 4.5 * height,
+        })
+        .unwrap();
+    assert!(
+        highlights(&mut window).is_empty(),
+        "text itself is not a button"
+    );
+    let point = button_center(&window, "bang-run-0-1");
+    button_pointer(&mut window, point, PointerPhase::Move);
+    assert_eq!(highlights(&mut window).len(), 1);
+    window.runtime_mut().dispatch(Event::PointerLeave).unwrap();
+    assert!(highlights(&mut window).is_empty());
+    assert_eq!(window.clipboard.get_text(), Ok(None));
+}
+
+#[test]
+fn command_actions_cancel_a_held_click_if_the_command_changes() {
+    // The new command reuses the same row and overlay index. Only a fresh
+    // click on it should copy or send it, even while terminal output streams.
+    for action in ["run", "copy"] {
+        let mut window = Window::tabs_with_undo_grace(
+            &[concat!(
+                "stty -echo; printf '  ! echo first\\n\\nREADY\\n'; read x; ",
+                "printf '\\033[H\\033[K  ! echo other\\n\\nCHANGED\\n'; ",
+                "IFS= read -r cmd; printf 'input=<%s>\\n' \"$cmd\"; ",
+                "read x; echo UPDATED; IFS= read -r cmd; printf 'fresh=<%s>\\n' \"$cmd\"; read end",
+            )],
+            Duration::ZERO,
+        );
+        window.see("READY");
+        let key = format!("bang-{action}-0-0");
+        let point = button_center(&window, &key);
+        button_pointer(&mut window, point, PointerPhase::Down);
+        assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+        window.enter();
+        window.see("CHANGED");
+        assert!(window.has(&key));
+        button_pointer(&mut window, point, PointerPhase::Up);
+        assert_eq!(window.clipboard.get_text(), Ok(None));
+        window.type_text("marker");
+        window.enter();
+        let grid = window.see("input=<");
+        assert!(grid.text().contains("input=<marker>"), "{}", grid.text());
+        button_pointer(&mut window, point, PointerPhase::Down);
+        // Unrelated PTY output during a second press does not cancel it.
+        window.enter();
+        window.see("UPDATED");
+        button_pointer(&mut window, point, PointerPhase::Up);
+        if action == "copy" {
+            assert_eq!(window.clipboard.get_text(), Ok(Some("echo other".into())));
+        } else {
+            window.see("fresh=<echo other>");
+        }
+    }
+}
+
 #[test]
 fn run_and_copy_use_only_the_suggestion_before_the_next_bullet() {
     // Capture the bytes sent by Run as data, without executing them.
@@ -1124,6 +1314,41 @@ fn run_and_copy_use_only_the_suggestion_before_the_next_bullet() {
     }
     window.enter();
     window.see("clicked=<echo second --mode preview>");
+}
+
+#[test]
+fn second_command_buttons_exclude_the_following_chinese_web_bullet() {
+    // Claude Code paints adjacent suggestions in the accent color and returns
+    // to normal text for the next list item, without leaving a blank line.
+    // Read what Run actually sends. Never execute the captured text.
+    let mut window = Window::tabs_with_undo_grace(
+        &[concat!(
+            "stty -echo; printf '\\033[38;2;181;191;255m! echo first\\n",
+            "! echo demo_01234567-89ab-cdef-0123-456789abcdef --action preview\\033[0m\\n",
+            "- 在 Web 查看畫面，這些說明不屬於指令。\\n\\nREADY\\n'; ",
+            "IFS= read -r cmd; printf 'received=<%s>\\n' \"$cmd\"; read end",
+        )],
+        Duration::ZERO,
+    );
+    window.see("READY");
+    let expected = "echo demo_01234567-89ab-cdef-0123-456789abcdef --action preview";
+    for key in ["bang-copy-0-1", "bang-run-0-1"] {
+        let point = button_center(&window, key);
+        for phase in [PointerPhase::Move, PointerPhase::Down, PointerPhase::Up] {
+            button_pointer(&mut window, point, phase);
+        }
+        assert_eq!(
+            window.clipboard.get_text().unwrap().as_deref(),
+            Some(expected)
+        );
+    }
+    let grid = window.see("received=<");
+    let received = format!("received=<{expected}>");
+    assert!(
+        grid.text().lines().any(|line| line.trim() == received),
+        "{}",
+        grid.text()
+    );
 }
 
 #[test]

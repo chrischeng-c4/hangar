@@ -68,7 +68,9 @@ When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
 - The overlay skips the cursor, the interactive input box and its shell-mode hints. Claude Code highlights submitted shell rows across the prompt and command. The overlay uses that styling even before the result appears, without hard-coding theme colors.
 - An attached result marker (`⎿`), running indicator or queue notice also rules out the block. Hangar checks this before joining continuation lines so status text cannot become part of a command. Suggestions elsewhere on the same screen remain available.
 - Run, Copy and `⌘+Click` stop at the next Markdown list item or code fence. A separated list marker such as `- ` starts a new item. Options such as `-n` and `--flag` can still continue a command. Detection uses terminal cells and logical lines, with no transcript reads.
-- `Live::view` renders a floating action pill above `terminal-screen` anchored to the right edge of each block's `start_row`:
+- Each pair of buttons sits at the right edge of its command, centered vertically within that block. Adjacent blocks keep separate hit areas even at minimum zoom.
+- Hovering Run or Copy lightly tints every row of that command, including wrapped arguments. The tint stops before the next command or list item and clears when the pointer leaves the button. It cannot take input or change the grid, selection or clipboard.
+- A held press is cancelled if the command or its row span changes before release. Unrelated output preserves the same action. Only releasing over the original button activates it.
   - **Run (`▷`, `PlayArrow`)**: executes the unwrapped command via `Live::run_bang_command` (in Claude Code, sends `!`, waits 35 ms off the UI thread, pastes `<cmd>`, waits 20 ms, then sends `\r`; in normal shells, writes `paste(<cmd>) + \r` synchronously), scrolls to bottom, and restores focus to `terminal-input`.
   - **Copy (`❐`, `ContentCopy`)**: copies the unwrapped command to the clipboard (`Live::copy_bang_command`) and keeps focus on `terminal-input`.
 
