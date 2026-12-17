@@ -248,11 +248,31 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 ```
 
 它會依序完成：
-1. 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」）。
-2. 編譯 `hangar`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Hangar.app`（`com.faberline.hangar`，向 LaunchServices 註冊）。
+1. 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」），並以簽章身分簽章（見下方「簽章身分」）。
+2. 編譯 `hangar`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Hangar.app`（`com.faberline.hangar`，向 LaunchServices 註冊），並以同一個簽章身分簽章。
 3. 建立 CLI symlink：`~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar`。
 
-常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
+常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`--print-sign-identity`（只印出將使用的簽章身分，或 `adhoc`，不編譯）、`--sign-only <path>`（只以目前的簽章身分簽章指定的 app 或 binary，不編譯）、`HANGAR_SIGN_IDENTITY`（覆寫簽章身分名稱）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
+
+#### 簽章身分（保留 macOS 權限）
+
+macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、通知等，即 TCC）綁在 app 的 designated requirement 上。Ad-hoc 簽章（`codesign --sign -`）沒有憑證，它的 designated requirement 就是 cdhash，而 cdhash 每次建置都會改變，所以每次重新建置並安裝後，macOS 都會把 Hangar 當成新的 app，重新詢問權限。Hangar 分頁中執行的程式都算作 Hangar 的權限，所以重新啟動後若有很多分頁被還原，對話框會一再出現。
+
+有固定的簽章身分時，designated requirement 會改為「bundle id 加上憑證」，重新建置後不會改變，已授予的權限會保留。
+
+- 預設身分名稱是 `Hangar Local Signing`，可用 `HANGAR_SIGN_IDENTITY` 覆寫。
+- `scripts/bundle-app.sh` 會以 `security find-identity -v -p codesigning` 查詢身分。找到時以 `codesign --force --deep --sign "<身分>"` 簽章 `Hangar.app` 與 `~/.local/bin/rush`；找不到時改用 ad-hoc 簽章，並印出一行警告。
+- 執行 `./scripts/bundle-app.sh --print-sign-identity` 可查看將使用的身分（找不到時印出 `adhoc`）。
+
+**一次性設定**（只需做一次；安裝腳本不會自動建立憑證）：
+
+```sh
+./scripts/create-signing-identity.sh
+```
+
+腳本會用 `openssl` 在暫存資料夾產生自簽的 code-signing 憑證，匯入登入鑰匙圈（`login.keychain`），並把它設為信任 code signing。過程中 macOS 可能會要求輸入登入密碼。金鑰與憑證不會寫入這個 repo。完成後執行 `security find-identity -v -p codesigning`，應能看到 `Hangar Local Signing`。
+
+第一次以新身分安裝後，macOS 仍會再詢問一次權限；之後的重新建置與安裝就會保留。若要換成其他身分，設定 `HANGAR_SIGN_IDENTITY` 即可。這不是 Developer ID 簽章，也不做 notarization。
 
 #### 每個 checkout 各自的 target 目錄
 
@@ -266,7 +286,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 
 執行 `./scripts/bundle-app.sh --print-target-dirs` 可查看目前 checkout 的兩個目錄。
 
-> **Apple Silicon 安裝注意事項**：原地覆寫既有執行檔會讓 macOS vnode / AMFI 快取到舊簽章而造成啟動失敗（`SIGKILL`）。因此更新 `~/.local/bin/rush` 與 `Hangar.app/Contents/MacOS/hangar` 時，必須先複製到同目錄的暫存檔以取得**全新的 inode**、再 `mv -f` 原子替換，最後執行 `/usr/bin/codesign --force --sign -`（對 `Hangar.app` 則為 `codesign --force --deep --sign -`）。`scripts/bundle-app.sh` 已自動處理這個流程。
+> **Apple Silicon 安裝注意事項**：原地覆寫既有執行檔會讓 macOS vnode / AMFI 快取到舊簽章而造成啟動失敗（`SIGKILL`）。因此更新 `~/.local/bin/rush` 與 `Hangar.app/Contents/MacOS/hangar` 時，必須先複製到同目錄的暫存檔以取得**全新的 inode**、再 `mv -f` 原子替換，最後簽章（找到簽章身分時為 `codesign --force --sign "<身分>"`，對 `Hangar.app` 則加上 `--deep`；找不到時為 ad-hoc `--sign -`，見上方「簽章身分」）。`scripts/bundle-app.sh` 已自動處理這個流程，順序是先產生全新 inode、再簽章。
 
 ### 開發模式直接執行
 

@@ -8,6 +8,13 @@ set -euo pipefail
 #   bundle-app.sh --icon-only <path> Generate AppIcon.icns only at <path> (for testing/preview)
 #   bundle-app.sh --skip-build       Package & install using pre-built release binaries
 #   bundle-app.sh --print-target-dirs Print HANGAR_TARGET_DIR and RUSH_TARGET_DIR for this checkout, then exit (no build)
+#   bundle-app.sh --print-sign-identity Print the signing identity that would be used, or "adhoc", then exit (no build)
+#   bundle-app.sh --sign-only <path> Sign <path> (an app bundle or binary) with the signing identity, then exit (no build)
+#
+# Signing: Hangar.app and rush are signed with a stable code-signing identity, so macOS keeps the
+# privacy grants (TCC) across rebuilds. The default identity is "Hangar Local Signing". Create it once
+# with scripts/create-signing-identity.sh. If it is not in the keychain, the script signs ad hoc and
+# prints a warning. The install never creates the identity.
 #
 # Cargo target folders are per checkout, so two checkouts never share one folder:
 #   <name>             "main" for the main checkout; the worktree folder name for a linked worktree.
@@ -25,6 +32,7 @@ set -euo pipefail
 #   RUSH_TARGET_DIR   Cargo target dir for rush (default: per hangar checkout, see above)
 #   CARGO_BUILD_JOBS  Parallel rustc jobs (default: 2)
 #   CARGO_OFFLINE     Pass --offline to cargo build when 1 (default: 1)
+#   HANGAR_SIGN_IDENTITY Code-signing identity name (default: "Hangar Local Signing")
 
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
@@ -64,10 +72,13 @@ CHECKOUT_ID="$(checkout_id "$HANGAR_DIR")"
 HANGAR_TARGET_DIR="${HANGAR_TARGET_DIR:-/tmp/cargo-target/$CHECKOUT_ID}"
 RUSH_TARGET_DIR="${RUSH_TARGET_DIR:-/tmp/cargo-target/rush-for-$CHECKOUT_ID}"
 CARGO_OFFLINE="${CARGO_OFFLINE:-1}"
+SIGN_IDENTITY_NAME="${HANGAR_SIGN_IDENTITY:-Hangar Local Signing}"
 
 ICON_ONLY_OUT=""
 SKIP_BUILD=0
 PRINT_TARGET_DIRS=0
+PRINT_SIGN_IDENTITY=0
+SIGN_ONLY_PATH=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --icon-only)
@@ -86,6 +97,18 @@ while [[ $# -gt 0 ]]; do
             PRINT_TARGET_DIRS=1
             shift
             ;;
+        --print-sign-identity)
+            PRINT_SIGN_IDENTITY=1
+            shift
+            ;;
+        --sign-only)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --sign-only requires a path to sign" >&2
+                exit 1
+            fi
+            SIGN_ONLY_PATH="$2"
+            shift 2
+            ;;
         -h|--help)
             # The usage is the comment block at the top. awk works with BSD and GNU, unlike a sed range.
             awk 'NR > 3 { if (/^#/) print; else exit }' "${BASH_SOURCE[0]}"
@@ -98,9 +121,47 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Sets SIGN_IDENTITY to SIGN_IDENTITY_NAME when the keychain has it as a valid code-signing
+# identity. Otherwise sets SIGN_IDENTITY to "-" (ad hoc) and prints one warning.
+resolve_sign_identity() {
+    local listing
+    listing="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    if [[ "$listing" == *"\"$SIGN_IDENTITY_NAME\""* ]]; then
+        SIGN_IDENTITY="$SIGN_IDENTITY_NAME"
+        return
+    fi
+    SIGN_IDENTITY="-"
+    echo "warning: code-signing identity \"$SIGN_IDENTITY_NAME\" is not in the keychain, so signing ad hoc: macOS asks for folder and notification permissions again after every rebuild. Create the identity once with scripts/create-signing-identity.sh (see README.md), or set HANGAR_SIGN_IDENTITY." >&2
+}
+
+# Signs $1 (an app bundle or binary) with SIGN_IDENTITY, deep, replacing any existing signature.
+sign_path() {
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$1"
+}
+
 if [[ "$PRINT_TARGET_DIRS" -eq 1 ]]; then
     echo "HANGAR_TARGET_DIR=$HANGAR_TARGET_DIR"
     echo "RUSH_TARGET_DIR=$RUSH_TARGET_DIR"
+    exit 0
+fi
+
+if [[ "$PRINT_SIGN_IDENTITY" -eq 1 ]]; then
+    resolve_sign_identity
+    if [[ "$SIGN_IDENTITY" == "-" ]]; then
+        echo "adhoc"
+    else
+        echo "$SIGN_IDENTITY"
+    fi
+    exit 0
+fi
+
+if [[ -n "$SIGN_ONLY_PATH" ]]; then
+    if [[ ! -e "$SIGN_ONLY_PATH" ]]; then
+        echo "error: nothing to sign at $SIGN_ONLY_PATH" >&2
+        exit 1
+    fi
+    resolve_sign_identity
+    sign_path "$SIGN_ONLY_PATH"
     exit 0
 fi
 
@@ -434,6 +495,9 @@ if [[ -n "$ICON_ONLY_OUT" ]]; then
     exit 0
 fi
 
+# Decide the signing identity once, before the long build, so a missing identity warns early.
+resolve_sign_identity
+
 # 1. Build (unless --skip-build) and atomically install Rush to ~/.local/bin/rush
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if [[ ! -f "$RUSH_DIR/Cargo.toml" ]]; then
@@ -454,7 +518,7 @@ mkdir -p "$HOME/.local/bin"
 RUSH_STAGE="$HOME/.local/bin/.rush.tmp.$$"
 cp "$RUSH_BIN" "$RUSH_STAGE"
 chmod 755 "$RUSH_STAGE"
-/usr/bin/codesign --force --sign - "$RUSH_STAGE"
+sign_path "$RUSH_STAGE"
 mv -f "$RUSH_STAGE" "$HOME/.local/bin/rush"
 echo "==> Installed $HOME/.local/bin/rush (fresh inode)"
 
@@ -531,7 +595,7 @@ cp "$ICNS_STAGE" "$ICNS_DEST_STAGE"
 mv -f "$ICNS_DEST_STAGE" "$RESOURCES_DIR/AppIcon.icns"
 
 # Deep-sign bundle and register with LaunchServices
-/usr/bin/codesign --force --deep --sign - "$APP_DIR"
+sign_path "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
 
 echo "==> Installed and registered $APP_DIR"
