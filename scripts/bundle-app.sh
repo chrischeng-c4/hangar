@@ -10,6 +10,7 @@ set -euo pipefail
 #
 # Environment overrides:
 #   HANGAR_DIR        Path to hangar repo (auto-detected when run from hangar/scripts/)
+#   RUSH_SHA          Required Rush revision (default: Rush checkout HEAD)
 #   RUSH_DIR          Path to rush repo (defaults to sibling of HANGAR_DIR)
 #   HANGAR_TARGET_DIR Cargo target dir for hangar (default: /tmp/cargo-target/hangar/main)
 #   RUSH_TARGET_DIR   Cargo target dir for rush (default: /tmp/cargo-target/rush/main)
@@ -408,6 +409,10 @@ if [[ ! -x "$RUSH_BIN" ]]; then
 fi
 
 export HANGAR_RUSH_SHA="${RUSH_SHA:-$(git -C "$RUSH_DIR" rev-parse HEAD)}"
+if [[ -d "$RUSH_DIR" && -n "$(git -C "$RUSH_DIR" status --porcelain)" ]]; then
+    echo "error: commit or isolate Rush changes before release" >&2
+    exit 1
+fi
 validate_rush() {
     "$1" --version --json | python3 -c 'import json,os,sys
 b=json.load(sys.stdin)

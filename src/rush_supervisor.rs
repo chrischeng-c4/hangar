@@ -74,6 +74,9 @@ impl Supervisor {
         if s.build["protocol_version"] != 2 {
             return "Restart required".into();
         }
+        if !s.state_ok {
+            return "Mismatch".into();
+        }
         if self.failed
             || (s.build["build_id"] == self.active_id.as_str()
                 && self

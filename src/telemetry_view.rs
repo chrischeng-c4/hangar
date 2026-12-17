@@ -1010,6 +1010,20 @@ fn history_bar(app: &Hangar, state: Shared, snap: &TelemetrySnapshot) -> V {
         (Some(a), Some(b)) => format!("{:+.1} pp", a - b),
         _ => "N/A".into(),
     };
+    let comparison = if prev["calls"].as_u64().unwrap_or(0) > 0
+        && cur["calls"].as_u64().unwrap_or(0) > 0
+    {
+        let diff =
+            |k: &str| cur[k].as_f64().unwrap_or_default() - prev[k].as_f64().unwrap_or_default();
+        format!(
+            "vs prior {} min · CPU {:+.2}s · fallback {:+.0}",
+            prev["covered"],
+            diff("cpu_us") / 1e6,
+            diff("fallbacks")
+        )
+    } else {
+        "No comparison samples".into()
+    };
     let coverage = if cur.is_object() {
         format!(
             "{} / {} min · M1 {} · M2 {}",
@@ -1036,8 +1050,13 @@ fn history_bar(app: &Hangar, state: Shared, snap: &TelemetrySnapshot) -> V {
         ]),
     );
     let mut trends = Vec::new();
-    for i in 0..30 {
-        let b = &cur["series"][i];
+    let slots = cur["series"].as_array().map_or(0, Vec::len);
+    let offset = 30usize.saturating_sub(slots);
+    for i in 0usize..30 {
+        let b = i
+            .checked_sub(offset)
+            .and_then(|n| cur["series"].get(n))
+            .unwrap_or(&serde_json::Value::Null);
         let gap = b[3] != b[4] || b[3] == 0;
         let bar = |idx: usize, color: Color| {
             let height = b[idx].as_f64().unwrap_or(0.) as f32 * 0.24;
@@ -1099,6 +1118,7 @@ fn history_bar(app: &Hangar, state: Shared, snap: &TelemetrySnapshot) -> V {
             text("M2", 11., PRIMARY),
             text("Upgrade", 11., WAITING),
             text("Shaded gaps", 11., ON_SURFACE_VARIANT),
+            text(&comparison, 11., ON_SURFACE_VARIANT),
             mono(&versions, 11., ON_SURFACE),
         ],
     );
