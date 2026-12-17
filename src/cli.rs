@@ -187,6 +187,10 @@ fn execute_parsed<W: Write, E: Write>(
                 for (name, version) in versions {
                     info[name.to_ascii_lowercase()] = json!(version);
                 }
+                if let Some(sha) = versions[0].1.git_sha {
+                    info["rush"]["git_sha"] = json!(sha.trim_end_matches("-dirty"));
+                    info["rush"]["dirty"] = json!(sha.ends_with("-dirty"));
+                }
                 let _ = writeln!(stdout, "{info}");
             } else {
                 let _ = writeln!(stdout, "hangar {HANGAR}");

@@ -12,9 +12,9 @@
 
 按 `⌘,` 開啟 **App settings**，在 **Build versions** 查看 Hangar、Rush、Weave 和 Surface 的版本。終端可執行 `hangar --version`、`hangar -V` 或 `hangar version`。
 
-每次開啟設定或查詢 CLI 版本時，Hangar 依新分頁的 shell 優先順序（`HANGAR_SHELL`、`~/.local/bin/rush`、`PATH`）查詢 `rush --version`。更新 Rush 後重開設定即可查看新版本。已經在執行的 shell 仍使用原版本。設定頁在背景查詢，找不到 Rush、指定其他 shell 或查詢失敗時顯示 `unavailable`。範例模式不啟動 Rush。
+每次開啟設定或查詢 CLI 版本時，Hangar 依新分頁的 shell 優先順序（`HANGAR_SHELL`、`~/.local/bin/rush`、`PATH`）查詢 `rush --version --json`，舊版則讀取 `rush --version`。更新 Rush 後重開設定即可查看新版本。已經在執行的 shell 仍使用原版本。設定頁在背景查詢，找不到 Rush、指定其他 shell 或查詢失敗時顯示 `unavailable`。範例模式不啟動 Rush。
 
-Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本取自 `Cargo.lock`。更新 App 後，CLI 會顯示磁碟上的版本，已開啟的視窗則保留原版本直到重啟。`hangar --version --json` 提供 `rush`、`weave`、`surface` 各自的 `version` 和 `git_sha`。Rush 目前只回報版號，`git_sha` 為 `null`，無法取得版號時 `version` 也為 `null`。
+Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本取自 `Cargo.lock`。更新 App 後，CLI 會顯示磁碟上的版本，已開啟的視窗則保留原版本直到重啟。`hangar --version --json` 提供 `rush`、`weave`、`surface` 各自的 `version` 和 `git_sha`。`expected_rush_sha` 是打包時指定的 Rush 版本。舊版 Rush 缺少 SHA 時顯示 `null`。設定頁另列出執行中的 daemon 版本和同步狀態。參閱[版本同步、首次遷移及回復流程](docs/rush-upgrade.md)。
 
 ## 模型
 
