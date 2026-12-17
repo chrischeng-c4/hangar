@@ -763,10 +763,15 @@ fn app_settings_show_the_same_build_as_the_cli_even_in_a_narrow_window() {
         let rows = dom
             .children(dom.by_id("app-build-versions").unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(rows.len(), 4);
-        assert_eq!(versions.lines().count(), rows.len());
-        for (row, line) in rows.into_iter().zip(versions.lines()) {
-            let (label, value) = line.split_once(' ').unwrap();
+        // Four executable/library versions plus a live daemon status. This
+        // fixture starts no PTY, so the daemon must remain unavailable.
+        assert_eq!(versions.lines().count(), 4);
+        assert_eq!(rows.len(), 5);
+        let expected = versions
+            .lines()
+            .map(|line| line.split_once(' ').unwrap())
+            .chain([("Rush daemon", "Unavailable")]);
+        for (row, (label, value)) in rows.into_iter().zip(expected) {
             let texts = dom
                 .children(row)
                 .filter_map(|id| {

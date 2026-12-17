@@ -924,16 +924,17 @@ fn build_versions(app: &Hangar) -> V {
         let sha = build
             .and_then(|b| b["build_id"].as_str())
             .unwrap_or("unknown");
+        let detail = if build.is_some_and(|b| b["version"].is_string()) {
+            format!("{version} ({sha:.8}) · {state}")
+        } else {
+            state.to_string()
+        };
         inline(
             8.,
             [
                 medium("Rush daemon", 12., ON_SURFACE),
                 spacer(),
-                mono(
-                    &format!("{version} ({sha:.8}) · {state}"),
-                    11.,
-                    ON_SURFACE_VARIANT,
-                ),
+                mono(&detail, 11., ON_SURFACE_VARIANT),
             ],
         )
     })))
