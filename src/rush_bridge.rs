@@ -535,6 +535,13 @@ impl RushBridge {
         runtime_dir: PathBuf,
         on_update: impl Fn(TelemetrySnapshot) + Send + 'static,
     ) -> io::Result<Self> {
+        // Fail before a test can replace live shims or send RPCs to the user's daemon.
+        #[cfg(test)]
+        assert_ne!(
+            runtime_dir,
+            default_runtime_dir(),
+            "use a private Rush runtime in tests"
+        );
         let shims_dir = setup_shims(&runtime_dir, &rush_program)?;
         ensure_daemon(&runtime_dir, &rush_program);
         let poll_dir = runtime_dir.clone();
@@ -665,6 +672,14 @@ fn poll_loop(
             return;
         }
         last_poke = guard.poke;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_test_shims(runtime: &Path, program: &Path) {
+    for name in SHIM_NAMES {
+        let link = runtime.join("shims").join(name);
+        assert_eq!(fs::read_link(&link).unwrap(), program, "{name}");
     }
 }
 

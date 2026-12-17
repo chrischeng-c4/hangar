@@ -1102,6 +1102,7 @@ mod tests {
                     Arc::new(|_, _| {}),
                 );
                 let rush_tab = local_sessions.open(Some(Path::new("/tmp")), Some("ws-local"));
+                rush_bridge::assert_test_shims(&fake_dir.join("runtime"), &fake_dir.join("rush"));
                 local_sessions.set_telemetry_open(true);
                 local_sessions.set_gate(4);
                 local_sessions.set_debug("0", true);

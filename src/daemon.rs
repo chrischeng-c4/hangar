@@ -1774,6 +1774,7 @@ mod tests {
                 false,
             ))
             .unwrap();
+        rush_bridge::assert_test_shims(&fake_dir.join("runtime"), &fake_rush);
         state.close_session(spawned.id);
         state.shutdown();
         let _ = fs::remove_dir_all(&fake_dir);
