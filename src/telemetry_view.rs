@@ -928,9 +928,11 @@ fn debug_trace_card(snap: &TelemetrySnapshot, session_id: &str, state: Shared, u
 
 #[test]
 fn window_keeps_live_gate() {
-    let mut live = TelemetrySnapshot::default();
-    live.gate_active = 3;
-    live.total_calls = 500;
+    let live = TelemetrySnapshot {
+        gate_active: 3,
+        total_calls: 500,
+        ..Default::default()
+    };
     let v = serde_json::json!({"calls":5,"m1":80.0,"m2":20.0,"blocked":1,"reasons":{"legacy":1}});
     let s = window_snapshot(&live, &v);
     assert_eq!((s.total_calls, s.gate_active, s.blocked_calls), (5, 3, 1));

@@ -40,12 +40,12 @@ fn start(dir: &Path, path: &Path, sha: &str, candidate: bool) -> bool {
         }
         if let Ok(s) = fetch_status(dir) {
             if s.ok && s.state_ok && s.daemon_pid == child.id() && s.build["build_id"] == sha {
-                if candidate && (!s.candidate || !rpc(dir, "activate", s.daemon_pid)) {
-                    if !fetch_status(dir)
+                if candidate
+                    && (!s.candidate || !rpc(dir, "activate", s.daemon_pid))
+                    && !fetch_status(dir)
                         .is_ok_and(|v| v.daemon_pid == child.id() && v.state_ok && !v.candidate)
-                    {
-                        continue;
-                    }
+                {
+                    continue;
                 }
                 thread::spawn(move || {
                     let _ = child.wait();
