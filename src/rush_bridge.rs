@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::live::SessionId;
 use crate::terminal::SpawnOptions;
 
+#[path = "rush_supervisor.rs"]
+mod supervisor;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const RPC_TIMEOUT: Duration = Duration::from_millis(500);
 const SHIM_NAMES: [&str; 4] = ["rush-agent", "sh", "bash", "zsh"];
@@ -28,6 +30,12 @@ const SHIM_NAMES: [&str; 4] = ["rush-agent", "sh", "bash", "zsh"];
 /// on `rpc.sock` for `{"op":"status"}\n` (Frozen Contract v1).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
+    #[serde(default)]
+    pub build: serde_json::Value,
+    #[serde(default)]
+    pub state_ok: bool,
+    #[serde(default)]
+    pub sync_state: String,
     #[serde(default)]
     pub ok: bool,
     #[serde(default)]
@@ -134,6 +142,8 @@ pub struct FallbackTelemetry {
 /// waking Weave on background stat changes that affect nothing on screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VisibleSummary {
+    sync_state: String,
+    daemon_pid: u32,
     m1_rounded: i64,
     gate_active: usize,
     gate_limit: usize,
@@ -151,6 +161,8 @@ impl VisibleSummary {
             .collect();
         active_by_session.sort();
         Self {
+            sync_state: snap.sync_state.clone(),
+            daemon_pid: snap.daemon_pid,
             m1_rounded: snap.m1_no_shell_pct.round() as i64,
             gate_active: snap.gate_active,
             gate_limit: snap.gate_limit,
@@ -538,6 +550,7 @@ impl RushBridge {
         let shims_dir = setup_shims(&runtime_dir, &rush_program)?;
         ensure_daemon(&runtime_dir, &rush_program);
         let poll_dir = runtime_dir.clone();
+        let program = rush_program.clone();
         let panel_open = Arc::new(AtomicBool::new(false));
         let signal = Arc::new((
             Mutex::new(PollSignal {
@@ -551,7 +564,7 @@ impl RushBridge {
         let poller = thread::Builder::new()
             .name("hangar-rush-telemetry".to_owned())
             .spawn(move || {
-                poll_loop(&poll_dir, &poll_panel, &poll_signal, on_update);
+                poll_loop(&program, &poll_dir, &poll_panel, &poll_signal, on_update);
             })?;
         Ok(Self {
             runtime_dir,
@@ -625,16 +638,19 @@ impl Drop for RushBridge {
 }
 
 fn poll_loop(
+    program: &Path,
     runtime_dir: &Path,
     panel_open: &AtomicBool,
     signal: &(Mutex<PollSignal>, Condvar),
     on_update: impl Fn(TelemetrySnapshot),
 ) {
+    let mut supervisor = supervisor::Supervisor::default();
     let mut last_full: Option<TelemetrySnapshot> = None;
     let mut last_summary: Option<VisibleSummary> = None;
     let mut last_poke = 0u64;
     loop {
-        if let Ok(snap) = fetch_status(runtime_dir) {
+        if let Ok(mut snap) = fetch_status(runtime_dir) {
+            snap.sync_state = supervisor.tick(runtime_dir, program, &snap);
             let open = panel_open.load(Ordering::SeqCst);
             let summary = VisibleSummary::of(&snap);
             let changed = if open {
