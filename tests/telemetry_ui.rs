@@ -47,6 +47,9 @@ fn subtree_node_count(harness: &Harness, root_id: &str) -> usize {
 
 fn snapshot_with_forms(form_count: usize, fallback_count: usize) -> TelemetrySnapshot {
     TelemetrySnapshot {
+        build: Default::default(),
+        state_ok: true,
+        sync_state: "Synced".into(),
         ok: true,
         daemon_pid: 99,
         uptime_secs: 120,
@@ -128,6 +131,16 @@ fn top_capsule_toggles_telemetry_panel_and_context_row_shows_metadata() {
     let panel_text = texts(&harness);
     assert!(panel_text.contains("Shell-Free M1 Rate"));
     assert!(panel_text.contains("Heavy Build Gate"));
+    for id in [
+        "history-30",
+        "history-60",
+        "history-1440",
+        "history-10080",
+        "history-0",
+    ] {
+        harness.runtime_mut().activate(id).unwrap();
+        harness.draw();
+    }
     assert!(panel_text.contains("Top Command Forms"));
     assert!(panel_text.contains("Fallback Reasons"));
     assert!(panel_text.contains("Session Debug Trace"));

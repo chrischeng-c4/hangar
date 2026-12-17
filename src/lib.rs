@@ -843,6 +843,8 @@ pub struct Hangar {
     /// Latest native macOS host + per-session resource snapshot.
     pub sys_metrics: Option<SystemMetrics>,
     /// Whether the Telemetry & Gate Control panel is open.
+    history_minutes: u64,
+    history: serde_json::Value,
     pub telemetry_open: bool,
     /// Whether `workspace-filter` currently holds keyboard focus (set on filter
     /// press/input, cleared on tab/workspace/terminal focus so Esc/Cancel restores it).
@@ -906,6 +908,8 @@ impl Hangar {
             picker: None,
             telemetry: None,
             sys_metrics: None,
+            history_minutes: 30,
+            history: serde_json::Value::Null,
             telemetry_open: false,
             filter_focused: Cell::new(false),
             telemetry_scroll: 0,
@@ -2306,6 +2310,21 @@ fn window(
         let (rush_results, versions) = cx.channel();
         hangar.rush_results = Some(rush_results);
         let (state, set_state) = signal(hangar);
+        let (history_tx, history_rx) = cx.channel();
+        let (select, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || rush_bridge::history_worker(requests, history_tx));
+        let last = std::cell::Cell::new(None);
+        effect(move || {
+            let next = state.with(|h| h.telemetry_open.then_some(h.history_minutes));
+            if last.replace(next) != next {
+                let _ = select.send(next);
+            }
+        });
+        cx.receive(history_rx, move |(n, value)| {
+            if state.with(|h| h.telemetry_open && h.history_minutes == n && h.history != value) {
+                set_state.update(|h| h.history = value);
+            }
+        });
         cx.receive(versions, move |(query, version)| {
             // Closing and reopening settings can leave an earlier probe in flight.
             if state.with(|h| h.app_settings_open && h.rush_query == query) {

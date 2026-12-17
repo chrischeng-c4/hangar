@@ -1147,3 +1147,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Each open panel owns its selected time range. No history RPCs while closed.
+pub(crate) fn history_worker(
+    input: std::sync::mpsc::Receiver<Option<u64>>,
+    output: weave_desktop::Sender<(u64, serde_json::Value)>,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut selection = None;
+    loop {
+        selection = match selection {
+            None => match input.recv() {
+                Ok(v) => v,
+                Err(_) => return,
+            },
+            Some(n) => match input.recv_timeout(Duration::from_secs(10)) {
+                Ok(v) => v,
+                Err(RecvTimeoutError::Timeout) => Some(n),
+                Err(_) => return,
+            },
+        };
+        if let Some(n) = selection {
+            let result = rpc_roundtrip(
+                &default_runtime_dir(),
+                &serde_json::json!({"op":"history","minutes":n}),
+            )
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+            output.send((n, result));
+        }
+    }
+}
