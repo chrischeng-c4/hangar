@@ -162,6 +162,7 @@ pub(crate) struct Sessions {
     /// The size of the window, for the dialog.
     viewport: Cell<(f32, f32)>,
     queue: RefCell<Option<Queue<Action>>>,
+    rush_runtime_dir: PathBuf,
     /// Automatic `rush --daemon` supervision & telemetry bridge (initialized on
     /// first non-fallback `rush` shell launch).
     rush: RefCell<Option<RushBridge>>,
@@ -304,6 +305,7 @@ impl Sessions {
             picking: Arc::new(AtomicBool::new(false)),
             viewport: Cell::new((1000., 640.)),
             queue: RefCell::new(None),
+            rush_runtime_dir: rush_bridge::default_runtime_dir(),
             rush: RefCell::new(None),
             telemetry,
             sys_metrics,
@@ -620,7 +622,7 @@ impl Sessions {
             return;
         }
         let tx = self.telemetry.clone();
-        let runtime_dir = rush_bridge::default_runtime_dir();
+        let runtime_dir = self.rush_runtime_dir.clone();
         if let Ok(bridge) =
             RushBridge::start(rush_program.to_path_buf(), runtime_dir, move |snap| {
                 tx.send(snap);
@@ -1083,7 +1085,7 @@ mod tests {
                 let (a2, _) = cx.channel::<Answer>();
                 let (t2, _) = cx.channel::<TelemetrySnapshot>();
                 let (s2, _) = cx.channel::<SystemMetrics>();
-                let local_sessions = Sessions::new(
+                let mut local_sessions = Sessions::new(
                     move || {
                         let mut opts = crate::terminal::SpawnOptions::new(&fake_rush, "/tmp")
                             .args(["-c", "echo ok; read x"])
@@ -1101,6 +1103,7 @@ mod tests {
                     s2,
                     Arc::new(|_, _| {}),
                 );
+                local_sessions.rush_runtime_dir = fake_dir.join("runtime");
                 let rush_tab = local_sessions.open(Some(Path::new("/tmp")), Some("ws-local"));
                 rush_bridge::assert_test_shims(&fake_dir.join("runtime"), &fake_dir.join("rush"));
                 local_sessions.set_telemetry_open(true);
