@@ -27,6 +27,10 @@ weave-desktop = { git = "https://github.com/faberline/weave", rev = "041035214c8
 weave-reactive = { git = "https://github.com/faberline/weave", rev = "041035214c82ef761813dbd208e5c372cd7fb027" }
 weave-surface = { git = "https://github.com/faberline/weave", rev = "041035214c82ef761813dbd208e5c372cd7fb027", default-features = false, features = ["desktop"] }
 
+[build-dependencies]
+# Parse the lockfile at build time with the same parser already in Cargo.lock.
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+
 [features]
 # Serves the Surface devtools protocol (DOM queries, screenshots) on a loopback
 # socket when SURFACE_DEVTOOLS_SESSION names a new session file.

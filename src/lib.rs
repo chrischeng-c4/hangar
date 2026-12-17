@@ -11,6 +11,7 @@
 use crate::claude_session::ClaudeSessionInfo;
 use crate::strip::StripController;
 pub mod auto_nudge;
+mod build_info;
 mod cells;
 pub mod claude_session;
 pub mod cli;

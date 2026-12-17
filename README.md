@@ -8,6 +8,14 @@
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 
+## 查看建置版本
+
+按 `⌘,` 開啟 **App settings**，在 **Build versions** 查看目前視窗使用的 Hangar、Rust、Weave 和 Surface 版本。
+
+終端執行 `hangar --version`（或 `hangar -V`、`hangar version`）可查看磁碟上執行檔的版本。更新 App 後，原本開著的視窗會保留舊版本，直到下次啟動。使用 `hangar --version --json` 可取得 `rust`、`weave`、`surface` 各自的 `version` 和 `git_sha`。沒有 Git 來源的套件會回傳 `null` 作為 `git_sha`。
+
+版本資訊在建置時寫入執行檔。Rust 採用實際編譯器的版本，Weave 和 Surface 分別取自 `Cargo.lock` 的 `weave-desktop` 和 `surface`。查詢時不需開啟 GUI、連線到 daemon 或安裝開發工具。
+
 ## 模型
 
 - **Workspace**：使用者自己命名的一組 session。hangar 不假設它是 project 或 repo。
