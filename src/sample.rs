@@ -114,6 +114,7 @@ pub fn telemetry() -> TelemetrySnapshot {
     TelemetrySnapshot {
         ok: true,
         build: Default::default(),
+        candidate: false,
         state_ok: true,
         sync_state: "Synced".into(),
         daemon_pid: 42180,

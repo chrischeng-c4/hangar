@@ -48,6 +48,7 @@ fn subtree_node_count(harness: &Harness, root_id: &str) -> usize {
 fn snapshot_with_forms(form_count: usize, fallback_count: usize) -> TelemetrySnapshot {
     TelemetrySnapshot {
         build: Default::default(),
+        candidate: false,
         state_ok: true,
         sync_state: "Synced".into(),
         ok: true,

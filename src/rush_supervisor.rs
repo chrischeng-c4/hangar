@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 #[derive(Default)]
 pub(super) struct Supervisor {
+    pub(super) active_id: String,
     check: Option<Instant>,
     state: String,
     failed: bool,
@@ -19,9 +20,10 @@ fn rpc(dir: &Path, op: &str, pid: u32) -> bool {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .is_some_and(|v| v["ok"] == true)
 }
-fn start(dir: &Path, path: &Path, sha: &str) -> bool {
+fn start(dir: &Path, path: &Path, sha: &str, candidate: bool) -> bool {
     let Ok(mut child) = Command::new(path)
         .arg("--daemon")
+        .args(candidate.then_some("--candidate"))
         .arg("--dir")
         .arg(dir)
         .stdin(Stdio::null())
@@ -38,6 +40,13 @@ fn start(dir: &Path, path: &Path, sha: &str) -> bool {
         }
         if let Ok(s) = fetch_status(dir) {
             if s.ok && s.state_ok && s.daemon_pid == child.id() && s.build["build_id"] == sha {
+                if candidate && (!s.candidate || !rpc(dir, "activate", s.daemon_pid)) {
+                    if !fetch_status(dir)
+                        .is_ok_and(|v| v.daemon_pid == child.id() && v.state_ok && !v.candidate)
+                    {
+                        continue;
+                    }
+                }
                 thread::spawn(move || {
                     let _ = child.wait();
                 });
@@ -47,7 +56,7 @@ fn start(dir: &Path, path: &Path, sha: &str) -> bool {
         thread::sleep(Duration::from_millis(50));
     }
     // Never signal an unrelated PID or a daemon that may have admitted work.
-    if fetch_status(dir).is_ok_and(|s| s.daemon_pid == child.id() && s.state_ok) {
+    if !candidate || fetch_status(dir).is_ok_and(|s| s.daemon_pid == child.id() && !s.candidate) {
         thread::spawn(move || {
             let _ = child.wait();
         });
@@ -66,12 +75,14 @@ impl Supervisor {
             return "Restart required".into();
         }
         if self.failed
-            || self
-                .check
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+            || (s.build["build_id"] == self.active_id.as_str()
+                && self
+                    .check
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30)))
         {
             return self.state.clone();
         }
+        self.active_id = s.build["build_id"].as_str().unwrap_or_default().into();
         self.check = Some(Instant::now());
         self.state = self.check_build(dir, program, s).into();
         self.state.clone()
@@ -88,6 +99,12 @@ impl Supervisor {
             .as_deref()
             .map(str::trim)
             .or(option_env!("HANGAR_RUSH_SHA"));
+        if fs::read_to_string(dir.join("upgrade-error"))
+            .is_ok_and(|s| s.starts_with(&format!("Failed {new},")))
+        {
+            self.failed = true;
+            return "Mismatch";
+        }
         if expected.is_some_and(|id| id != new) || !s.state_ok {
             return "Mismatch";
         }
@@ -119,12 +136,13 @@ impl Supervisor {
         while dir.join("daemon.pid").exists() && Instant::now() < until {
             thread::sleep(Duration::from_millis(25))
         }
-        if !dir.join("daemon.pid").exists() && start(dir, program, &new) {
+        if !dir.join("daemon.pid").exists() && start(dir, program, &new, true) {
+            self.active_id = new;
             return "Synced";
         }
         self.failed = true;
         let restored = fetch_status(dir).is_ok_and(|s| s.build["build_id"] == old)
-            || start(dir, &previous, old);
+            || start(dir, &previous, old, false);
         let _ = fs::write(
             dir.join("upgrade-error"),
             format!("Failed {new}, rollback {old}, restored={restored}\n"),
@@ -147,4 +165,67 @@ fn legacy_never_shuts_down() {
         Supervisor::default().tick(Path::new("/nonexistent"), Path::new("/missing"), &s),
         "Restart required"
     );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires two distinct, clean Rush v2 binaries"]
+fn real_upgrade_and_rollback() {
+    let old = PathBuf::from(std::env::var_os("TEST_RUSH_OLD").unwrap());
+    let new = PathBuf::from(std::env::var_os("TEST_RUSH_NEW").unwrap());
+    let old_id = revision(&old).unwrap();
+    let id = revision(&new).unwrap();
+    assert_ne!(old_id, id);
+    for fail in [true, false] {
+        let dir = PathBuf::from(format!("/tmp/hv1-{}-{fail}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let program = dir.join("rush");
+        symlink(&old, dir.join("rush.previous")).unwrap();
+        if fail {
+            let info = Command::new(&new)
+                .args(["--version", "--json"])
+                .output()
+                .unwrap();
+            fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho '{}'\n",
+                    String::from_utf8(info.stdout).unwrap().trim()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        } else {
+            symlink(&new, &program).unwrap();
+        }
+        fs::write(dir.join("rush.sha"), &id).unwrap();
+        assert!(start(&dir, &old, &old_id, false));
+        set_gate(&dir, 17).unwrap();
+        let before = fetch_status(&dir).unwrap();
+        let mut sup = Supervisor::default();
+        assert_eq!(sup.tick(&dir, &program, &before), "Update pending");
+        thread::sleep(Duration::from_millis(10300));
+        sup.check = None;
+        let status = sup.tick(&dir, &program, &before);
+        let after = fetch_status(&dir).unwrap();
+        // This private runtime is created exclusively by the test.
+        unsafe {
+            libc::kill(after.daemon_pid as _, libc::SIGTERM);
+        }
+        assert_eq!(status, if fail { "Mismatch" } else { "Synced" });
+        assert_ne!(before.daemon_pid, after.daemon_pid);
+        assert_eq!(
+            after.build["build_id"],
+            if fail { old_id.as_str() } else { id.as_str() }
+        );
+        assert_eq!(after.gate_limit, 17);
+        assert!(!after.candidate);
+        for _ in 0..100 {
+            if !dir.join("daemon.pid").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

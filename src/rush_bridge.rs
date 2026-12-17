@@ -35,6 +35,8 @@ pub struct TelemetrySnapshot {
     #[serde(default)]
     pub state_ok: bool,
     #[serde(default)]
+    pub candidate: bool,
+    #[serde(default)]
     pub sync_state: String,
     #[serde(default)]
     pub ok: bool,
@@ -649,8 +651,17 @@ fn poll_loop(
     let mut last_summary: Option<VisibleSummary> = None;
     let mut last_poke = 0u64;
     loop {
-        if let Ok(mut snap) = fetch_status(runtime_dir) {
+        {
+            let mut snap = fetch_status(runtime_dir).unwrap_or_default();
             snap.sync_state = supervisor.tick(runtime_dir, program, &snap);
+            if snap.sync_state == "Synced"
+                && snap.build["build_id"] != supervisor.active_id.as_str()
+            {
+                if let Ok(fresh) = fetch_status(runtime_dir) {
+                    snap = fresh;
+                    snap.sync_state = supervisor.tick(runtime_dir, program, &snap);
+                }
+            }
             let open = panel_open.load(Ordering::SeqCst);
             let summary = VisibleSummary::of(&snap);
             let changed = if open {
