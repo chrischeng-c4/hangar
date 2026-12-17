@@ -46,6 +46,11 @@ fn component(name: &str, version: &str, revision: Option<&str>) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=HANGAR_RUSH_SHA");
+    if let Ok(sha) = std::env::var("HANGAR_RUSH_SHA") {
+        assert!(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        println!("cargo:rustc-env=HANGAR_RUSH_SHA={sha}");
+    }
     println!("cargo:rerun-if-changed=Cargo.lock");
     let sha = hangar_revision().unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=HANGAR_GIT_SHA={sha}");

@@ -191,7 +191,10 @@ fn failing_noisy_or_slow_rush_does_not_break_hangar_version() {
 
 #[test]
 fn reports_expected_rush_revision() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hangar")).args(["--version","--json"]).output().unwrap();
-    let info:serde_json::Value=serde_json::from_slice(&out.stdout).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+        .args(["--version", "--json"])
+        .output()
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(info.get("expected_rush_sha").is_some());
 }

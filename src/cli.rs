@@ -182,6 +182,7 @@ fn execute_parsed<W: Write, E: Write>(
                     "name": "hangar",
                     "version": HANGAR.version,
                     "git_sha": HANGAR.git_sha,
+                    "expected_rush_sha":option_env!("HANGAR_RUSH_SHA"),
                 });
                 for (name, version) in versions {
                     info[name.to_ascii_lowercase()] = json!(version);
