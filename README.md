@@ -8,13 +8,13 @@
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 
-## 查看建置版本
+## 查看版本
 
-按 `⌘,` 開啟 **App settings**，在 **Build versions** 查看目前視窗使用的 Hangar、Rust、Weave 和 Surface 版本。
+按 `⌘,` 開啟 **App settings**，在 **Build versions** 查看 Hangar、Rush、Weave 和 Surface 的版本。終端可執行 `hangar --version`、`hangar -V` 或 `hangar version`。
 
-終端執行 `hangar --version`（或 `hangar -V`、`hangar version`）可查看磁碟上執行檔的版本。更新 App 後，原本開著的視窗會保留舊版本，直到下次啟動。使用 `hangar --version --json` 可取得 `rust`、`weave`、`surface` 各自的 `version` 和 `git_sha`。沒有 Git 來源的套件會回傳 `null` 作為 `git_sha`。
+每次開啟設定或查詢 CLI 版本時，Hangar 依新分頁的 shell 優先順序（`HANGAR_SHELL`、`~/.local/bin/rush`、`PATH`）查詢 `rush --version`。更新 Rush 後重開設定即可查看新版本。已經在執行的 shell 仍使用原版本。設定頁在背景查詢，找不到 Rush、指定其他 shell 或查詢失敗時顯示 `unavailable`。範例模式不啟動 Rush。
 
-版本資訊在建置時寫入執行檔。Rust 採用實際編譯器的版本，Weave 和 Surface 分別取自 `Cargo.lock` 的 `weave-desktop` 和 `surface`。查詢時不需開啟 GUI、連線到 daemon 或安裝開發工具。
+Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本取自 `Cargo.lock`。更新 App 後，CLI 會顯示磁碟上的版本，已開啟的視窗則保留原版本直到重啟。`hangar --version --json` 提供 `rush`、`weave`、`surface` 各自的 `version` 和 `git_sha`。Rush 目前只回報版號，`git_sha` 為 `null`，無法取得版號時 `version` 也為 `null`。
 
 ## 模型
 
@@ -209,7 +209,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | **Claude Code 與 `?1000h` Click 模式** | `ClickOrSelect`：拖曳（> 3 px 或跨格）優先轉為本地文字選取，單純點擊則傳送 SGR Press+Release 給程式 |
 | **`Option` 或 `Shift` + 拖曳** | 在啟用 `?1002h`/`?1003h` 滑鼠回報的 TUI 中強制進行本地選取；`Option` + 滾輪強制捲動本地 scrollback |
 | **`⌘+Click`** | 開啟 `http(s)://` URL、檔案路徑（`path`、`path:line`、`path:line:col`、`file://`），或展開並貼上 Claude Code `! <cmd>` 指令區塊 |
-| **浮動 `▷`／`❐` 按鈕** | 顯示在可視 `! <cmd>` 指令區塊右側，單擊直接執行（`▷`）或複製展開後的 shell 指令（`❐`）並維持終端機焦點 |
+| **浮動 `▷`／`❐` 按鈕** | 只在 `! <cmd>` 指令建議右側顯示。單擊執行（`▷`）或複製（`❐`）後維持終端機焦點。Claude Code 已送出、執行中及排隊中的指令列不顯示按鈕。 |
 | **雙指捏合** | 動態調整終端機字體大小（`9.0`–`28.0` px） |
 
 設計稿在 `design/main-window.html`（截圖 `design/main-window.png`），來自 Stitch 專案「Hangar Design」。

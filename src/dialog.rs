@@ -874,11 +874,11 @@ fn feature_flag_card(title: &str, subtitle: &str, segments: V) -> V {
     .children([header, segments])
 }
 
-fn build_versions() -> V {
-    use crate::build_info::{COMPONENTS, HANGAR};
+fn build_versions(rush: Option<&str>) -> V {
+    use crate::build_info::{components, HANGAR};
 
     let rows = std::iter::once(("Hangar", HANGAR))
-        .chain(COMPONENTS)
+        .chain(components(rush))
         .map(|(name, version)| {
             inline(
                 8.,
@@ -990,7 +990,7 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
                 Style::column().gap(6.),
                 [
                     mono("BUILD VERSIONS", 11., ON_SURFACE_VARIANT),
-                    build_versions(),
+                    build_versions(app.rush_version.as_deref()),
                 ],
             ),
         ],

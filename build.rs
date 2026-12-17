@@ -1,4 +1,3 @@
-use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -48,20 +47,8 @@ fn component(name: &str, version: &str, revision: Option<&str>) {
 
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.lock");
-    println!("cargo:rerun-if-changed=rust-toolchain.toml");
-    println!("cargo:rerun-if-env-changed=RUSTC");
     let sha = hangar_revision().unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=HANGAR_GIT_SHA={sha}");
-
-    // Cargo selects the compiler. The toolchain file is only a request to rustup.
-    let rustc = env::var_os("RUSTC").expect("Cargo sets RUSTC");
-    let details = output(Command::new(rustc).arg("-vV")).expect("query the build compiler");
-    let field = |prefix: &str| details.lines().find_map(|line| line.strip_prefix(prefix));
-    component(
-        "RUST",
-        field("release: ").unwrap_or("unknown"),
-        field("commit-hash: "),
-    );
 
     let lock = fs::read_to_string("Cargo.lock").expect("read Hangar's Cargo.lock");
     let lock = toml_edit::Document::parse(lock).expect("parse Cargo.lock");

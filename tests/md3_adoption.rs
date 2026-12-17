@@ -704,11 +704,37 @@ fn app_settings_show_the_same_build_as_the_cli_even_in_a_narrow_window() {
         Some(0)
     );
     let versions = String::from_utf8(output).unwrap();
+    assert!(versions.lines().nth(1).unwrap().starts_with("Rush "));
     let mut ts = real_text_system();
-    let mut runtime = Runtime::new(hangar::app(|| {}, Hangar::default())).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut runtime = Runtime::new(hangar::live_app_with_undo_grace(
+        move || {
+            let _ = tx.send(());
+        },
+        || Err("no PTY for the settings test".to_owned()),
+        surface_platform::Clipboard::memory(),
+        None,
+        None,
+        hangar::DEFAULT_UNDO_GRACE,
+    ))
+    .unwrap();
     render_with_fonts(&mut runtime, 1024., 680., &mut ts);
     runtime.activate("app-settings-button").unwrap();
     render_with_fonts(&mut runtime, 1024., 680., &mut ts);
+    let deadline = std::time::Instant::now() + support::PATIENCE;
+    let checking = |runtime: &Runtime<WeaveApp>| {
+        let dom = runtime.dom();
+        let key = dom.by_id("app-build-versions").unwrap();
+        let row = dom.children(key).nth(1).unwrap();
+        let value = dom.children(row).last().unwrap();
+        dom.get(value).unwrap().text_value() == Some("Checking…")
+    };
+    while checking(&runtime) {
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+        runtime.wake().unwrap();
+        render_with_fonts(&mut runtime, 1024., 680., &mut ts);
+    }
     let initial_focus = runtime
         .focused()
         .expect("an interactive settings control")

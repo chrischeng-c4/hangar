@@ -1,15 +1,24 @@
-//! Build versions are part of the executable and work outside a checkout.
+//! Hangar and its dependencies are built in. Rush is resolved at runtime.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 fn run(args: &[&str]) -> String {
+    run_with(args, &[])
+}
+
+fn run_with(args: &[&str], env: &[(&str, &Path)]) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hangar"));
     command
         .args(args)
         .current_dir(std::env::temp_dir())
         .env_clear()
-        .env("PATH", "/no-build-tools");
+        .env("PATH", "/no-build-tools")
+        .envs(env.iter().copied());
     // Coverage-instrumented children must write their counters to the CI run.
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
@@ -41,7 +50,13 @@ fn version_aliases_report_the_same_build_without_external_tools() {
         env!("HANGAR_GIT_SHA")
     );
     assert_eq!(lines.next(), Some(first.as_str()));
-    for (key, label) in [("rust", "Rust"), ("weave", "Weave"), ("surface", "Surface")] {
+    assert_eq!(lines.next(), Some("Rush unavailable"));
+    assert_eq!(
+        info["rush"],
+        serde_json::json!({"version":null, "git_sha":null})
+    );
+    assert!(info.get("rust").is_none());
+    for (key, label) in [("weave", "Weave"), ("surface", "Surface")] {
         let component = &info[key];
         let version = component["version"].as_str().expect("component version");
         assert!(
@@ -82,17 +97,94 @@ fn dependency_versions_match_the_resolved_packages() {
     }
 }
 
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("hangar-version-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn executable(&self, path: &str, script: &str) -> PathBuf {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
 #[test]
-fn rust_metadata_matches_the_toolchain_running_the_tests() {
-    let info: Value = serde_json::from_str(&run(&["-V", "--json"])).unwrap();
-    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = Command::new(compiler).arg("-vV").output().unwrap();
-    assert!(output.status.success());
-    let details = String::from_utf8(output.stdout).unwrap();
-    let field = |prefix: &str| details.lines().find_map(|line| line.strip_prefix(prefix));
-    assert_eq!(info["rust"]["version"].as_str(), field("release: "));
-    assert_eq!(
-        info["rust"]["git_sha"].as_str(),
-        field("commit-hash: ").filter(|hash| *hash != "unknown")
+fn rush_follows_session_shell_precedence_and_replacement() {
+    let f = Fixture::new("resolution");
+    f.executable("rush", "echo rush 1.0.0");
+    let path = ("PATH", f.0.as_path());
+    let home = ("HOME", f.0.as_path());
+    let plain = |env: &[(&str, &Path)]| run_with(&["-V"], env).lines().nth(1).unwrap().to_owned();
+    assert_eq!(plain(&[path]), "Rush 1.0.0");
+    f.executable(".local/bin/rush", "echo rush 2.0.0");
+    assert_eq!(plain(&[path, home]), "Rush 2.0.0");
+    let program = f.executable(
+        "with spaces/rush-dev",
+        r#"
+        [ "$#" = 1 ] && [ "$1" = "--version" ] || exit 1
+        echo rush 3.0.0-rc.1
+    "#,
     );
+    let env = [path, home, ("HANGAR_SHELL", program.as_path())];
+    assert_eq!(plain(&env), "Rush 3.0.0-rc.1");
+    f.executable("with spaces/rush-dev", "echo rush 3.0.1");
+    let info: Value = serde_json::from_str(&run_with(&["version", "--json"], &env)).unwrap();
+    assert_eq!(
+        info["rush"],
+        serde_json::json!({"version":"3.0.1", "git_sha":null})
+    );
+    assert!(run(&["--help"]).contains("Hangar, Rush, Weave and Surface"));
+}
+
+#[test]
+fn never_runs_a_login_fallback_another_shell_or_an_agent_prefix() {
+    let f = Fixture::new("fallback");
+    let script = r#"echo called > "$0.called"; echo rush 9.0.0"#;
+    for (key, name) in [
+        ("SHELL", "rush"),
+        ("HANGAR_SHELL", "other"),
+        ("HANGAR_SHELL", "rush-agent"),
+    ] {
+        let program = f.executable(name, script);
+        let text = run_with(&["--version"], &[(key, &program)]);
+        assert_eq!(text.lines().nth(1), Some("Rush unavailable"));
+        assert!(!program.with_extension("called").exists());
+    }
+}
+
+#[test]
+fn failing_noisy_or_slow_rush_does_not_break_hangar_version() {
+    let f = Fixture::new("failures");
+    for script in [
+        "echo rush 1.2.3; echo private >&2; exit 7",
+        "echo other 1.2.3",
+        "echo rush 1",
+        "echo rush private",
+        "echo rush 1.2.3.4",
+        "echo rush 1.2.3; echo private",
+        r#"printf 'rush 1.2.3\033[31m\n'"#,
+        "while true; do echo rush 1.2.3; done",
+        "exec /bin/sleep 10",
+    ] {
+        let program = f.executable("rush", script);
+        let start = Instant::now();
+        let text = run_with(&["--version"], &[("HANGAR_SHELL", &program)]);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(text.lines().nth(1), Some("Rush unavailable"), "{script}");
+        assert_eq!(text.lines().count(), 4);
+    }
 }

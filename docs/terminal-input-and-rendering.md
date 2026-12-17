@@ -65,7 +65,9 @@ When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
 ### Floating Run (`▷`) and Copy (`❐`) `! <cmd>` Overlay (`visible_bang_blocks` / `Live::bang_overlay_view`)
 
 - Every visible `! <shell command>` block on the viewport (single-line, PTY `WRAPLINE`-wrapped, or TUI hard-wrapped) is scanned once per snapshot update (`links::visible_bang_blocks`) and cached in `Shown::bang_blocks` with zero per-frame scanning when idle.
-- Blocks overlapping `snapshot.cursor_cell` or sitting inside Claude Code's interactive Bash Mode input box (`────` dividers) or footer hint (`! for bash mode`) are excluded so buttons never cover the user's live typing line.
+- The overlay skips the cursor, the interactive input box and its shell-mode hints. Claude Code highlights submitted shell rows across the prompt and command. The overlay uses that styling even before the result appears, without hard-coding theme colors.
+- An attached result marker (`⎿`), running indicator or queue notice also rules out the block. Hangar checks this before joining continuation lines so status text cannot become part of a command. Suggestions elsewhere on the same screen remain available.
+- Run, Copy and `⌘+Click` stop at the next Markdown list item or code fence. A separated list marker such as `- ` starts a new item. Options such as `-n` and `--flag` can still continue a command. Detection uses terminal cells and logical lines, with no transcript reads.
 - `Live::view` renders a floating action pill above `terminal-screen` anchored to the right edge of each block's `start_row`:
   - **Run (`▷`, `PlayArrow`)**: executes the unwrapped command via `Live::run_bang_command` (in Claude Code, sends `!`, waits 35 ms off the UI thread, pastes `<cmd>`, waits 20 ms, then sends `\r`; in normal shells, writes `paste(<cmd>) + \r` synchronously), scrolls to bottom, and restores focus to `terminal-input`.
   - **Copy (`❐`, `ContentCopy`)**: copies the unwrapped command to the clipboard (`Live::copy_bang_command`) and keeps focus on `terminal-input`.

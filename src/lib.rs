@@ -802,6 +802,10 @@ pub struct Hangar {
     pub(crate) close_confirm: Option<usize>,
     /// Whether the App Settings dialog (`⌘,`) is open.
     pub app_settings_open: bool,
+    /// The result is transient. Sample windows never launch a version probe.
+    rush_version: Option<String>,
+    rush_query: u64,
+    rush_results: Option<weave_desktop::Sender<(u64, Option<String>)>>,
     /// Whether the Tab Settings dialog is open.
     pub tab_settings_open: bool,
     /// The Material 3 Quit Choice Dialog, while it is open.
@@ -881,6 +885,9 @@ impl Hangar {
             closed_tabs: Vec::new(),
             close_confirm: None,
             app_settings_open: false,
+            rush_version: None,
+            rush_query: 0,
+            rush_results: None,
             tab_settings_open: false,
             quit_dialog: None,
             quit_confirmed: false,
@@ -2296,7 +2303,15 @@ fn window(
         if sessions.is_daemon_connected() {
             sessions.save_daemon_layout(hangar.daemon_layout());
         }
+        let (rush_results, versions) = cx.channel();
+        hangar.rush_results = Some(rush_results);
         let (state, set_state) = signal(hangar);
+        cx.receive(versions, move |(query, version)| {
+            // Closing and reopening settings can leave an earlier probe in flight.
+            if state.with(|h| h.app_settings_open && h.rush_query == query) {
+                set_state.update(|h| h.rush_version = version);
+            }
+        });
         if sessions.is_daemon_connected() {
             let layout_sessions = Rc::clone(&sessions);
             let last_layout = std::cell::RefCell::new(None::<DaemonLayout>);
@@ -3400,7 +3415,20 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
             hangar.workspace_sort_menu = false;
             hangar.picker = None;
             hangar.tab_settings_open = false;
-            hangar.app_settings_open = true;
+            if !hangar.app_settings_open {
+                hangar.app_settings_open = true;
+                if let Some(results) = hangar.rush_results.clone() {
+                    hangar.rush_query += 1;
+                    let query = hangar.rush_query;
+                    hangar.rush_version = std::thread::Builder::new()
+                        .name("rush version".into())
+                        .spawn(move || {
+                            results.send((query, build_info::rush_version()));
+                        })
+                        .ok()
+                        .map(|_| "Checking…".into());
+                }
+            }
         });
     })
 }

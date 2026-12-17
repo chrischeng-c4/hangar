@@ -1099,6 +1099,62 @@ fn keys_on_terminal_screen_refocus_terminal_input_and_forward_to_pty() {
 }
 
 #[test]
+fn run_and_copy_use_only_the_suggestion_before_the_next_bullet() {
+    // Capture the bytes sent by Run as data, without executing them.
+    let mut window = Window::sh(concat!(
+        "stty -echo; printf '  ! echo first\\n  ! echo second --mode preview\\n",
+        "  - 其他事項在下方\\n\\nREADY\\n'; ",
+        "IFS= read -r cmd; printf 'received=<%s>\\n' \"$cmd\"; ",
+        "IFS= read -r cmd; printf 'clicked=<%s>\\n' \"$cmd\"; read end",
+    ));
+    window.see("READY");
+    window.press("bang-copy-0-1");
+    assert_eq!(
+        window.clipboard.get_text(),
+        Ok(Some("echo second --mode preview".into()))
+    );
+    window.press("bang-run-0-1");
+    window.see("received=<echo second --mode preview>");
+    let meta = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    for (phase, count) in [(PointerPhase::Down, 1), (PointerPhase::Up, 0)] {
+        window.pointer_raw(phase, Some(PointerButton::Primary), 6., 1., meta, count);
+    }
+    window.enter();
+    window.see("clicked=<echo second --mode preview>");
+}
+
+#[test]
+fn floating_bang_actions_follow_suggestions_and_disappear_on_submission() {
+    // Write terminal output only. The same command is first suggested, then
+    // redrawn as submitted input, followed by a separate queued command.
+    let mut window = Window::sh(concat!(
+        "stty -echo; printf '  ! echo demo\\n\\nFIRST\\n'; read x; ",
+        "printf '\\033[2J\\033[H\\033[48;2;65;60;65m\\033[35m! \\033[37mecho demo\\033[K\\033[0m\\n\\n",
+        "! echo pending\\n  ⎿  Queued · ctrl+enter to send now\\n\\nSECOND\\n'; read x; ",
+        "printf '\\n  ! echo next\\n\\nTHIRD\\n'; read x",
+    ));
+    window.see("FIRST");
+    assert!(window.has("bang-run-0-0"));
+    assert!(window.has("bang-copy-0-0"));
+    window.enter();
+    let grid = window.see("SECOND");
+    assert!(grid.text().contains("! echo demo"));
+    assert!(grid.text().contains("Queued"));
+    assert!(!window.has("bang-overlay-0-0"));
+    assert!(!window.has("bang-run-0-0"));
+    assert!(!window.has("bang-copy-0-0"));
+    window.enter();
+    window.see("THIRD");
+    assert!(window.has("bang-run-0-0"));
+    assert!(!window.has("bang-overlay-0-1"));
+    window.press("bang-copy-0-0");
+    assert_eq!(window.clipboard.get_text(), Ok(Some("echo next".into())));
+}
+
+#[test]
 fn floating_bang_overlay_copies_and_runs_visible_command_while_keeping_focus() {
     let mut window = Window::sh(
         "printf '  ! echo bang_overlay_ok\\nREADY\\n'; read cmd; sh -c \"$cmd\"; read x",
