@@ -1138,7 +1138,7 @@ fn adjacent_command_buttons_stay_inside_their_own_terminal_rows() {
         for row in 0..2 {
             let start = top + row as f32 * height;
             let end = start + height;
-            for action in ["overlay", "run", "copy"] {
+            for action in ["overlay", "run", "tty", "copy"] {
                 let key = format!("bang-{action}-0-{row}");
                 let id = dom.by_id(&key).unwrap();
                 let bounds = layout.nodes[id.index()].bounds;
@@ -1251,7 +1251,7 @@ fn command_actions_highlight_only_the_hovered_command_and_its_wrapped_rows() {
 fn command_actions_cancel_a_held_click_if_the_command_changes() {
     // The new command reuses the same row and overlay index. Only a fresh
     // click on it should copy or send it, even while terminal output streams.
-    for action in ["run", "copy"] {
+    for action in ["tty", "run", "copy"] {
         let mut window = Window::tabs_with_undo_grace(
             &[concat!(
                 "stty -echo; printf '  ! echo first\\n\\nREADY\\n'; read x; ",
@@ -1282,6 +1282,8 @@ fn command_actions_cancel_a_held_click_if_the_command_changes() {
         button_pointer(&mut window, point, PointerPhase::Up);
         if action == "copy" {
             assert_eq!(window.clipboard.get_text(), Ok(Some("echo other".into())));
+        } else if action == "tty" {
+            window.see("fresh=<hangar tty -- /bin/sh -c 'echo other'>");
         } else {
             window.see("fresh=<echo other>");
         }
@@ -1377,6 +1379,41 @@ fn floating_bang_actions_follow_suggestions_and_disappear_on_submission() {
     assert!(!window.has("bang-overlay-0-1"));
     window.press("bang-copy-0-0");
     assert_eq!(window.clipboard.get_text(), Ok(Some("echo next".into())));
+}
+
+#[test]
+fn terminal_button_does_not_wrap_an_existing_hangar_tty_command() {
+    let mut window = Window::sh(
+        r#"printf '%s\n' '  ! hangar tty -- tool login' READY
+           IFS= read -r line
+           printf 'GOT[%s]\n' "$line"
+           read x"#,
+    );
+    window.see("READY");
+    window.draw();
+    window.press("bang-tty-0-0");
+    let grid = window.see("GOT[");
+    assert!(
+        grid.text().contains("GOT[hangar tty -- tool login]"),
+        "{}",
+        grid.text()
+    );
+}
+
+#[test]
+fn terminal_button_sends_the_exact_bang_command_as_one_shell_argument() {
+    let mut window = Window::sh(
+        r#"printf '%s\n' "  ! printf '%s' 'two words' && echo done" READY
+           IFS= read -r line
+           printf 'GOT[%s]\n' "$line"
+           read x"#,
+    );
+    window.see("READY");
+    window.draw();
+    assert!(window.has("bang-tty-0-0"));
+    window.press("bang-tty-0-0");
+    window.see(r#"GOT[hangar tty -- /bin/sh -c 'printf "#);
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
 }
 
 #[test]

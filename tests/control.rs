@@ -1382,3 +1382,411 @@ fn tab_list_and_reuse_existing_start_unstarted_restored_tab() {
         )
         .is_ok());
 }
+
+fn start_tty(win: &ControlWindow, cwd: &Path, caller: u64, script: &str) -> std::process::Child {
+    use std::process::Stdio;
+    assert!(
+        hangar::cli::parse_command(&["hangar".into(), "tty".into(), "--help".into()], None)
+            .is_some()
+    );
+    Command::new(env!("CARGO_BIN_EXE_hangar"))
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HANGAR_SOCKET", &win.socket)
+        .env("HANGAR_SESSION_ID", caller.to_string())
+        .args([
+            "tty",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+            "test",
+            "$(touch injected)",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn tty_result(win: &mut ControlWindow, mut child: std::process::Child, expected: i32) -> String {
+    let until = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("tty command did not return");
+        }
+        win.harness.take_wake(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert_eq!(out.status.code(), Some(expected), "{text}");
+    assert!(
+        !text.contains("private") && !text.contains("fixture-input"),
+        "{text}"
+    );
+    text
+}
+
+fn wait_for_tty(win: &mut ControlWindow, ready: &Path) -> u64 {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(Instant::now() < until, "interactive program did not start");
+        win.harness.take_wake(Duration::from_millis(10));
+    }
+    let tabs = win.rpc_ok("tab.list", json!({}));
+    tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["active"] == true)
+        .unwrap()["session_id"]
+        .as_u64()
+        .unwrap()
+}
+
+#[test]
+fn tty_waits_for_real_keyboard_input_and_returns_only_the_status() {
+    use surface_app::{Event, Key, KeyPress, Modifiers};
+    let tmp = TempDir::new("tty");
+    let dir = tmp.path().join("space and 'quote");
+    fs::create_dir(&dir).unwrap();
+    let mut win = ControlWindow::open("tty", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    let child = start_tty(
+        &win,
+        &dir,
+        caller,
+        r#"
+        set -eu
+        test -t 0 && test -t 1 && test -t 2 || exit 3
+        test "$1" = '$(touch injected)' || exit 4
+        stty -echo
+        echo private-output
+        echo private-error >&2
+        echo started >> ready
+        IFS= read -r answer
+        test "$answer" = fixture-input || exit 5
+        exit 37
+    "#,
+    );
+    let tty_id = wait_for_tty(&mut win, &dir.join("ready"));
+    assert_ne!(tty_id, caller);
+    win.rpc_ok("config.auto_nudge", json!({"enabled":true}));
+    let status = win.rpc_ok("tab.status", json!({"session_id":tty_id}));
+    assert_eq!(status["auto_nudge_effective"], false);
+    assert_eq!(status["auto_nudge"], "off");
+    for (method, params) in [
+        ("tab.read", json!({"session_id":tty_id})),
+        ("tab.send", json!({"session_id":tty_id,"text":"bad"})),
+        ("tab.auto_nudge", json!({"session_id":tty_id,"mode":"on"})),
+        ("msg.send", json!({"to":tty_id.to_string(),"message":"bad"})),
+    ] {
+        assert!(
+            win.rpc(method, params).is_err(),
+            "{method} must not access a private TTY"
+        );
+    }
+    let rt = win.harness.runtime_mut();
+    rt.dispatch(Event::Text("fixture-input".into())).unwrap();
+    assert!(rt
+        .key(&KeyPress::new(Key::Enter, Modifiers::default()))
+        .unwrap());
+    let summary = tty_result(&mut win, child, 37);
+    assert!(summary.contains("exit 37"), "{summary}");
+    assert_eq!(fs::read_to_string(dir.join("ready")).unwrap(), "started\n");
+    assert!(!dir.join("injected").exists());
+    let tabs = win.rpc_ok("tab.list", json!({}));
+    assert_eq!(tabs["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(tabs["tabs"][0]["session_id"], caller);
+    assert_eq!(tabs["tabs"][0]["active"], true);
+    assert_eq!(win.rpc_ok("tab.closed", json!({}))["closed"], json!([]));
+}
+
+#[test]
+fn tty_exits_cancels_and_restores_only_its_own_focus() {
+    let dir = TempDir::new("tty-cancel");
+    let mut win = ControlWindow::open("ttycancel", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    for (script, code) in [("printf private", 0), ("kill -TERM $$", 143)] {
+        let child = start_tty(&win, dir.path(), caller, script);
+        let summary = tty_result(&mut win, child, code);
+        assert!(!summary.trim().is_empty());
+    }
+    let child = start_tty(&win, dir.path(), caller, "touch ready; read x");
+    let tty_id = wait_for_tty(&mut win, &dir.path().join("ready"));
+    let other = win.rpc_ok("tab.open", json!({}))["session_id"]
+        .as_u64()
+        .unwrap();
+    win.rpc_ok("tab.close", json!({"session_id":tty_id}));
+    let result = tty_result(&mut win, child, 130);
+    assert!(result.contains("cancel"), "{result}");
+    assert_eq!(
+        win.rpc_ok("tab.status", json!({"session_id":other}))["active"],
+        true
+    );
+    assert_eq!(win.rpc_ok("tab.closed", json!({}))["closed"], json!([]));
+    let mut abandoned = start_tty(&win, dir.path(), caller, "touch waiting; read x");
+    let temp_id = wait_for_tty(&mut win, &dir.path().join("waiting"));
+    abandoned.kill().unwrap();
+    abandoned.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while win.rpc("tab.status", json!({"session_id":temp_id})).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "lost caller left command running"
+        );
+        win.harness.take_wake(Duration::from_millis(20));
+    }
+    assert_eq!(
+        win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
+        true
+    );
+}
+
+#[test]
+fn terminal_button_waits_in_the_original_claude_bash_command() {
+    use std::os::unix::fs::symlink;
+    use surface_app::{Event, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase};
+    let dir = TempDir::new("tty-claude");
+    symlink(env!("CARGO_BIN_EXE_hangar"), dir.path().join("hangar")).unwrap();
+    // A minimal !-mode stand-in. Its child gets no stdin. Only the temporary
+    // tab, running the real command, should be able to read the keyboard.
+    fs::write(
+        dir.path().join("agent"),
+        r#"
+        export PATH="$PWD:/usr/bin:/bin"
+        stty -echo
+        printf '\033]7501;app=claude-code:state=blocked\007'
+        printf '%s\n' "  ! /bin/sh ./login 'two words' && printf private" READY
+        IFS= read -r cmd
+        case "$cmd" in '!hangar tty -- '*) ;; *) echo WRONG_MODE; exit 8;; esac
+        /bin/sh -c "${cmd#?}" < /dev/null
+        echo "original result $?"
+        read x
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("login"),
+        r#"
+        set -eu
+        test -t 0
+        test "$1" = 'two words'
+        stty -echo
+        printf 'private prompt'
+        echo run >> ready
+        IFS= read -r val
+        test "$val" = fixture-input
+    "#,
+    )
+    .unwrap();
+    let mut win = ControlWindow::open("tty-claude", None);
+    let original = win.rpc_ok(
+        "tab.open",
+        json!({"cwd":dir.path(),"cmd":"exec /bin/sh ./agent"}),
+    )["session_id"]
+        .as_u64()
+        .unwrap();
+    win.wait_screen_contains(original, "READY");
+    let button = format!("bang-tty-{original}-0");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while win.harness.runtime().dom().by_id(&button).is_none() {
+        assert!(Instant::now() < deadline, "missing Terminal button");
+        win.harness.take_wake(Duration::from_millis(10));
+    }
+    let rt = win.harness.runtime_mut();
+    let index = rt.dom().by_id(&button).unwrap().index();
+    let rect = rt.computed().unwrap().nodes[index].bounds;
+    for phase in [PointerPhase::Down, PointerPhase::Up] {
+        rt.dispatch_pointer_input(PointerInput {
+            phase,
+            button: Some(PointerButton::Primary),
+            position: (rect.x + rect.width / 2., rect.y + rect.height / 2.),
+            bounds: surface::Rect::default(),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+        .unwrap();
+    }
+    let id = wait_for_tty(&mut win, &dir.path().join("ready"));
+    assert_ne!(id, original);
+    let rt = win.harness.runtime_mut();
+    assert_eq!(rt.focused(), Some(format!("terminal-input-{id}").as_str()));
+    rt.dispatch(Event::Text("fixture-input".into())).unwrap();
+    rt.key(&KeyPress::new(Key::Enter, Modifiers::default()))
+        .unwrap();
+    let screen = win.wait_screen_contains(original, "original result 0");
+    let text = screen["text"].as_str().unwrap();
+    assert!(text.contains("completed (exit 0)"), "{text}");
+    assert!(!text.contains("private prompt") && !text.contains("fixture-input"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("ready")).unwrap(),
+        "run\n"
+    );
+    assert_eq!(
+        win.harness.runtime().focused(),
+        Some(format!("terminal-input-{original}").as_str())
+    );
+}
+
+#[test]
+fn tty_cancels_if_its_source_tab_is_closed() {
+    let dir = TempDir::new("tty-parent");
+    let mut win = ControlWindow::open("tty-parent", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    let child = start_tty(&win, dir.path(), caller, "touch ready; read x");
+    let id = wait_for_tty(&mut win, &dir.path().join("ready"));
+    win.rpc_ok("tab.close", json!({"session_id":caller}));
+    assert!(win.rpc("tab.status", json!({"session_id":id})).is_err());
+    tty_result(&mut win, child, 130);
+}
+
+#[test]
+fn tty_rejects_a_stale_caller_or_bad_launch_without_running_elsewhere() {
+    let dir = TempDir::new("tty-missing");
+    let mut win = ControlWindow::open("tty-missing", None);
+    let before = win.rpc_ok("tab.list", json!({}));
+    let caller = before["tabs"][0]["session_id"].as_u64().unwrap();
+    let child = start_tty(&win, dir.path(), caller + 1, "touch should-not-run");
+    let message = tty_result(&mut win, child, 125);
+    assert!(message.contains("originating"), "{message}");
+    assert!(!dir.path().join("should-not-run").exists());
+    for params in [
+        json!({"argv":[],"cwd":dir.path(),"caller":caller}),
+        json!({"argv":["/bin/true"],"cwd":".","caller":caller}),
+        json!({"argv":["./no-such-program","private"],"cwd":dir.path(),"caller":caller}),
+    ] {
+        let error = win.rpc("tty.run", params).unwrap_err();
+        assert!(!error.contains("private"), "{error}");
+    }
+    assert_eq!(win.rpc_ok("tab.list", json!({})), before);
+}
+
+#[test]
+fn tty_keyboard_ctrl_c_interrupts_the_pty_and_returns_130() {
+    use surface_app::{Key, KeyPress, Modifiers};
+    let dir = TempDir::new("tty-sigint");
+    let mut win = ControlWindow::open("tty-sigint", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    let child = start_tty(&win, dir.path(), caller, "stty -echo; touch ready; read x");
+    let tty_id = wait_for_tty(&mut win, &dir.path().join("ready"));
+    assert_ne!(tty_id, caller);
+    let control = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    assert!(win
+        .harness
+        .runtime_mut()
+        .key(&KeyPress::new(Key::Character("c".into()), control))
+        .unwrap());
+    assert_eq!(
+        tty_result(&mut win, child, 130),
+        "hangar tty cancelled (exit 130)\n"
+    );
+    assert_eq!(
+        win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
+        true
+    );
+}
+
+/// Keep a GUI-owned private PTY open across a real Rush daemon handoff.
+/// The old daemon is idle because the fixture opens the CLI directly.
+#[test]
+#[ignore = "requires TEST_RUSH_OLD and TEST_RUSH_NEW protocol 2 executables"]
+fn tty_survives_rush_upgrade_while_waiting() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use surface_app::{Event, Key, KeyPress, Modifiers};
+    struct Service(std::process::Child);
+    impl Drop for Service {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let tmp = TempDir::new("upgrade");
+    let dir = tmp.path();
+    let runtime = PathBuf::from(format!("/tmp/hangar-tty-upgrade-{}", std::process::id()));
+    fs::create_dir(&runtime).unwrap();
+    let socket = runtime.join("rpc.sock");
+    let rpc = |op: &str, pid: u32| {
+        let mut s = UnixStream::connect(&socket).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        writeln!(s, "{}", json!({"op":op,"pid":pid,"limit":17})).unwrap();
+        let mut resp = String::new();
+        BufReader::new(s).read_line(&mut resp).unwrap();
+        serde_json::from_str::<Value>(&resp).unwrap()
+    };
+    let start = |key: &str| {
+        let mut cmd = Command::new(std::env::var_os(key).unwrap());
+        cmd.arg("--daemon").arg("--dir").arg(&runtime);
+        if key == "TEST_RUSH_NEW" {
+            cmd.arg("--candidate");
+        }
+        let mut service = Service(cmd.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(&socket).is_err() {
+            assert!(Instant::now() < deadline && service.0.try_wait().unwrap().is_none());
+            thread::sleep(Duration::from_millis(20));
+        }
+        service
+    };
+    let mut old = start("TEST_RUSH_OLD");
+    let pid = old.0.id();
+    let before = rpc("status", pid);
+    assert_eq!(before["daemon_pid"], pid);
+    assert_eq!(rpc("set_gate", pid)["ok"], true);
+    let mut win = ControlWindow::open("upgrade", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    let mut cli = start_tty(
+        &win,
+        dir,
+        caller,
+        "stty -echo; echo once >> ready; read -r value; test \"$value\" = private-fixture",
+    );
+    let tty = wait_for_tty(&mut win, &dir.join("ready"));
+    let deadline = Instant::now() + Duration::from_secs(16);
+    while Instant::now() < deadline {
+        win.harness.take_wake(Duration::from_millis(40));
+    }
+    assert_eq!(rpc("prepare_upgrade", pid)["ok"], true);
+    assert_eq!(rpc("shutdown_for_upgrade", pid)["ok"], true);
+    assert!(old.0.wait().unwrap().success());
+    let new = start("TEST_RUSH_NEW");
+    let next = new.0.id();
+    let after = rpc("status", next);
+    assert_ne!(before["build"]["build_id"], after["build"]["build_id"]);
+    assert_eq!(after["state_ok"], true);
+    assert_eq!(after["gate_limit"], 17);
+    assert_eq!(rpc("activate", next)["ok"], true);
+    assert!(cli.try_wait().unwrap().is_none());
+    assert_eq!(
+        win.rpc_ok("tab.status", json!({"session_id":tty}))["session_id"],
+        tty
+    );
+    let rt = win.harness.runtime_mut();
+    rt.dispatch(Event::Text("private-fixture".into())).unwrap();
+    assert!(rt
+        .key(&KeyPress::new(Key::Enter, Modifiers::default()))
+        .unwrap());
+    let status = tty_result(&mut win, cli, 0);
+    assert!(!status.contains("private-fixture"));
+    assert_eq!(fs::read_to_string(dir.join("ready")).unwrap(), "once\n");
+    drop(new);
+    fs::remove_dir_all(runtime).unwrap();
+}
