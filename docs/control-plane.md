@@ -14,14 +14,20 @@ When Hangar starts a live window, `src/control.rs` (`ControlServer`) binds a new
   - Removed cleanly on `Drop` only if `(st_dev, st_ino)` matches the socket bound by that process.
 - **Framing & limits**:
   - Newline-delimited JSON: one request per line, one response per line.
-  - Maximum request line length: `1 MiB` (`1024 * 1024` bytes); maximum concurrent client threads: `32`; per-request timeout: `15 s`.
+  - Requests are limited to 1 MiB and 32 concurrent client threads. Ordinary requests time out after 15 seconds. `tty.run` keeps its connection open for the lifetime of the interactive command.
 - **Auto-injected session environment (`src/sessions.rs`)**:
   Every tab spawned by Hangar automatically receives:
   - `HANGAR_SESSION_ID`: numeric session ID of that tab.
   - `HANGAR_WORKSPACE`: display name of the owning workspace (when non-empty).
   - `HANGAR_SOCKET`: active control socket path (when the control server is running).
 
-Because `HANGAR_SOCKET` and `HANGAR_WORKSPACE` are inherited inside every tab, running `hangar` CLI commands from an agent inside Hangar automatically targets the current Hangar instance and workspace without extra flags.
+The CLI uses `HANGAR_SOCKET` to reach the instance. `HANGAR_WORKSPACE` records the name at launch. Some commands use that name as a default, while `hangar tab list` lists all workspaces unless given `--ws`. For the caller's current workspace, use `hangar tab status "$HANGAR_SESSION_ID" --json` even when another tab has focus.
+
+### Agent instructions
+
+Both the GUI and the PTY daemon use the Rush bridge to pass the built-in [brief](agent-context.md) as `HANGAR_AGENT_BRIEF`. This is a startup handoff from Hangar to the interactive shell. Rush consumes it before reading profile files. It passes the literal text as one extra `--append-system-prompt` argument to supported Claude Code launches. Shell assignments, workspace names, repository files and terminal output never supply the brief. `HANGAR_AGENT_CONTEXT=0` disables the Rush addition. This does not change permissions.
+
+`hangar help agent` prints that same brief plus the [guide](agent-guide.md) offline. MCP clients receive server instructions during initialization. No MCP servers are automatically registered. Test the brief and the guide without sending commands to a live tab. Verify named launches, resume, explicit prompt overrides, noninteractive invocations, opt-out and the absence of the brief in child environments.
 
 ### Wire Format
 
@@ -40,7 +46,7 @@ Error response:
 {"id":1,"ok":false,"error":"session 99 not found"}
 ```
 
-## 2. JSON-RPC Method Reference (25 Methods)
+## 2. JSON-RPC Method Reference (26 Methods)
 
 Workspace selectors (`workspace`) accept either an exact workspace `name` (string) or a 0-based `index` (integer; numeric strings also fall back to index lookup). When `workspace` is omitted or `null` in methods that default it, Hangar uses the currently selected workspace (or `HANGAR_WORKSPACE` in the CLI).
 
@@ -88,18 +94,24 @@ If a selector matches more than one tab, Hangar returns an `ambiguous_target` er
 | `tab.close` | `session_id` (integer, required), `force` (bool, default `false`) | `{ "closed": true, "session_id", "forced", "parked" }` | Refuses pinned tabs until unpinned. By default (`force: false`) soft-closes the tab, keeping its PTY alive in the undo pool for 60s (`parked: true`) for instant `tab.reopen`; `force: true` terminates the PTY immediately. If it was the last tab in its workspace, opens a fresh shell tab so the workspace stays valid. |
 | `tab.reopen` | `{}` | `{ "session_id", "workspace", "workspace_index", "index", "revived_live", "resumed_claude" }` | Reopens the most recently closed tab across workspaces (LIFO). Revives the live PTY instantaneously if still within the 60s grace window (`revived_live: true`), otherwise opens a fresh tab at the original folder and runs `claude --resume <id>` when a Claude session ID was recorded (`resumed_claude: true`). Errors when no closed tabs exist. |
 | `tab.closed` | `{}` | `{ "closed": [ { "index", "workspace", "folder", "path", "session_name", "claude_session_id", "live", "seconds_ago" } ] }` | Lists recently closed tabs (most recent first, up to 20 entries) with live/cold revival status and age in seconds. |
-| `tab.status` | `session_id` OR `target` (required), `caller_workspace` (optional) | Tab info object (`session_id`, `workspace`, `index`, `name`, `folder`, `path`, `branch`, `program`, `status`, `block_kind`, `task_summary`, `progress`, `exit`, `active`, `pinned`, `auto_nudge`, `auto_nudge_effective`, `auto_nudge_source`) | Reads live folder, branch, program, OSC 7501 status, and resolved 3-tier Auto-Ask state (`"inherit" \| "on" \| "off"` + effective bool + source `"global" \| "workspace" \| "tab"`). |
+| `tab.status` | `session_id` OR `target` (required), `caller_workspace` (optional) | Tab info object (`session_id`, `workspace`, `index`, `name`, `folder`, `path`, `branch`, `program`, `status`, `session_name`, `task_summary`, `claude_session_id`, `exit`, `active`, `pinned`, `auto_nudge`, `auto_nudge_effective`, `auto_nudge_source`) | Reads live folder, branch, program, OSC 7501 status, and resolved 3-tier Auto-Ask state (`"inherit" \| "on" \| "off"` + effective bool + source `"global" \| "workspace" \| "tab"`). |
 | `tab.read` | `session_id` OR `target` (required), `lines` (integer `1..=2000`, default `80`), `caller_workspace` (optional) | `{ "session_id", "lines": [...], "text": "..." }` | Returns trailing lines from scrollback + visible screen (trailing blank lines trimmed). |
 | `tab.send` | `session_id` OR `target` (required), `text` (string, required), `enter` / `submit` (bool, default `true`), `paste` (bool, default `false`), `caller_workspace` (optional) | `{ "sent": true, "session_id", "bytes" }` | Writes `text` to the PTY (auto-wrapping long/multiline Claude Code messages in bracketed paste when active) and delivers `\r` as a separate delayed PTY write (50–80 ms) for TUI/long/pasted messages so Ink does not swallow Enter as part of the paste burst. |
-| `tab.wait` | `session_id` OR `target` (required), `states` (array, default `["done","waiting","failed","idle"]`), `timeout_sec` (integer, default `300`), `caller_workspace` (optional) | Resolved tab status payload | Blocks the RPC connection off the UI thread (`Condvar`-driven) until the target enters one of `states` or times out. |
+| `tab.wait` | `session_id` or `target`, optional `caller_workspace` | Current tab status | Returns a single snapshot. The CLI accepts `--states` and `--timeout` but does not wait. |
 | `tab.auto_nudge` | `session_id` OR `target` (required), `mode` (`"inherit" \| "on" \| "off"`, required), `caller_workspace` (optional) | `{ "session_id", "auto_nudge", "auto_nudge_effective", "auto_nudge_source" }` | Sets the per-tab 3-state Auto-Ask flag and immediately syncs the effective value to `hangard`. |
+
+### Interactive Terminal Method
+
+| Method | Parameters | Result | Notes |
+|---|---|---|---|
+| `tty.run` | `argv` (nonempty string array), `cwd` (absolute path), optional `path` (search path) and `caller` (numeric session ID) | One of `{"code": n}`, `{"signal": n}` or `{"cancelled": true}` | One dedicated connection per command. A stale caller fails without launching a program. If omitted, the caller defaults to the selected live tab. The connection closes after the reply. |
 
 ### Cross-Session Messaging Methods
 
 | Method | Parameters | Result | Notes |
 |---|---|---|---|
-| `msg.send` | `to` (selector or `@all`, required), `message` (string, required), `from_session_id` (optional), `from_label` (optional), `caller_workspace` (optional), `deliver_when` (`"immediate" \| "when_idle"`, default `"immediate"`) | Delivery result(s) (`delivered` \| `queued` \| `failed`) | Prepends `[Message from <label> (#<id>)] ` and delivers immediately or queues while `running` (capped at 32 per tab) to auto-flush on OSC 7501 `done`/`idle`/`waiting`. Recorded in the 500-item `msg.history` ring buffer. |
-| `msg.history` | `workspace` (optional), `session_id` (optional), `limit` (integer, default `50`) | `{ "messages": [...] }` | Returns recent cross-session message records (`delivered` \| `queued` \| `failed`). |
+| `msg.send` | `to` (selector or `@all`), `message` (string), optional `from_session_id`, `from_label`, `caller_workspace` | Delivery results (`delivered` or `failed`) | Prepends a sender label and submits terminal input immediately. `deliver_when` and CLI `--when-idle` do not defer delivery. Verify that the target agent is ready. Messages are recorded in a 500-item history. |
+| `msg.history` | `workspace` (optional), `session_id` (optional), `limit` (integer, default `50`) | `{ "messages": [...] }` | Returns recent cross-session message records (`delivered` or `failed`). |
 
 ### Sibling Worktree Creation (`ensure_sibling_worktree`)
 
@@ -113,9 +125,11 @@ When `tab.open` receives `worktree`:
 
 ## 3. `~/.local/bin/hangar` CLI & Workflows
 
-`scripts/bundle-app.sh` symlinks `~/.local/bin/hangar` to `~/Applications/Hangar.app/Contents/MacOS/hangar`. When invoked with `ws`/`workspace`, `tab`, `mcp`, or `help`/`--help`/`-h`, the binary runs in zero-dependency CLI/MCP mode (`src/cli.rs`) without launching a GUI window. Every RPC command supports `--json` for scriptable machine output.
+`scripts/bundle-app.sh` symlinks `~/.local/bin/hangar` to `~/Applications/Hangar.app/Contents/MacOS/hangar`. When invoked with `ws`/`workspace`, `tab`, `tty`, `msg`, `config`, `mcp`, or `help`/`--help`/`-h`, the binary runs in zero-dependency CLI/MCP mode (`src/cli.rs`) without launching a GUI window. For `tty`, everything following `--` belongs to the child program, including any `--json` option.
 
 ```text
+hangar help agent
+hangar tty -- <program> [args...]
 hangar config auto-nudge [on|off] [--json]
 
 hangar ws list [--json]
@@ -140,17 +154,27 @@ hangar tab sort [--ws <ws>] <manual|status|name|recent> [--json]
 hangar tab close <id> [--force] [--json]
 hangar tab reopen [--json]
 hangar tab closed [--json]
-hangar tab status <target> [--json]
-hangar tab read <target> [--lines <n>] [--json]
-hangar tab send <target> <text> [--no-enter | --no-submit] [--paste] [--json]
-hangar tab wait <target> [--states done,waiting,failed,idle] [--timeout 300] [--json]
+hangar tab status <id> [--json]
+hangar tab read <id> [--lines <n>] [--json]
+hangar tab send <id> <text> [--no-enter] [--paste] [--json]
+hangar tab wait <target> [--json]
 hangar tab auto-nudge <target> <inherit|on|off> [--json]
 
-hangar msg send <to> <message> [--when-idle] [--json]
+hangar msg send <to> <message> [--json]
 hangar msg history [--ws <workspace>] [--session <id>] [--limit 50] [--json]
 hangar daemon <run|status|stop>
 hangar mcp
 ```
+
+### Interactive terminal
+
+`hangar tty -- PROGRAM [ARGS...]` calls `tty.run` over the control socket. It passes an argument vector, the caller's working directory and search path, and the originating Hangar session ID when available. An explicit ID selects the caller even if focus moved. The program runs directly in a fresh foreground PTY owned by the GUI. A pipeline requires an explicit shell. The `>_` action uses `/bin/sh -c` for the suggested command. Shell aliases, functions and other caller-specific environment variables are not transferred. No screen scraping, history file, pasted return message or second execution is needed.
+
+The CLI waits on the connection. The GUI stays responsive and ordinary control requests keep their normal timeout. Only a fixed summary and the termination status return to the caller. A normal exit propagates the command's code, a signal returns 128 plus the signal number, and closing the temporary tab cancels with 130. Launch and connection errors return 125. An interrupted connection is never retried automatically.
+
+Hangar never submits an additional chat message. Claude Code itself controls what happens after a `!` command. With Claude Code 2.1.351 in an isolated `--bare` session, a local test endpoint received the command and its status in the next model request for success, failure and cancellation. Neither the TTY prompt, the typed test value nor the command output appeared in that request. Other clients and versions may handle shell results differently. Keep credentials out of the command itself.
+
+Temporary tabs do not enter saved layouts, session restore or the undo stack. They always have Auto-Ask disabled and reject control-plane reads, messages and input. The user should enter credentials in the PTY only. When the temporary tab closes, Hangar restores the caller only if the temporary tab is still selected.
 
 ### Workflow 1: GitLab Group / Multi-Repo `1+N` Orchestration
 
@@ -162,17 +186,19 @@ hangar ws discover --json
 # -> { "kind": "group", "root": "/Users/you/repos/platform",
 #      "repos": [ { "name": "api-gw", "path": ".../api-gw", "branch": "main", "open_session_ids": [] }, ... ] }
 
-# 2. Open (or reuse) background tabs in target repos and launch Claude Code
-hangar tab open --cwd ~/repos/platform/api-gw --cmd "claude" --reuse --bg --json
+# 2. After checking existing tabs, launch workers in new background tabs.
+# --reuse with --cmd can submit a command to an existing live program.
+hangar tab open --cwd ~/repos/platform/api-gw --cmd "claude" --bg --json
 # -> { "session_id": 12, "workspace": "platform", "index": 1, "folder": "~/repos/platform/api-gw", "reused": false }
 
-hangar tab open --cwd ~/repos/platform/worker --cmd "claude" --reuse --bg --json
+hangar tab open --cwd ~/repos/platform/worker --cmd "claude" --bg --json
 # -> { "session_id": 13, "workspace": "platform", "index": 2, "folder": "~/repos/platform/worker", "reused": false }
 
 # 3. Poll status, read recent terminal output, and send follow-up instructions
 hangar tab status 12 --json
 hangar tab read 12 --lines 60 --json
-hangar tab send 12 "Run cargo test and summarize failures" --paste --json
+# Only when the intended agent is ready and the user requested delegation
+hangar msg send 12 "Run cargo test and summarize failures" --json
 ```
 
 ### Workflow 2: Single Repo + Milestone Sibling Worktrees

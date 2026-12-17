@@ -247,6 +247,12 @@ pub(crate) fn inject_env(
         OsString::from("HANGAR_SESSION_ID"),
         OsString::from(session_id.to_string()),
     ));
+    // The interactive shell consumes this before reading startup files. Never
+    // interpolate workspace names, repository data or PTY output into it.
+    options.env.push((
+        OsString::from("HANGAR_AGENT_BRIEF"),
+        OsString::from(crate::cli::AGENT_BRIEF),
+    ));
     options.env.push((
         OsString::from("RUSH_DAEMON_DIR"),
         runtime_dir.as_os_str().to_os_string(),
@@ -549,6 +555,13 @@ impl RushBridge {
         runtime_dir: PathBuf,
         on_update: impl Fn(TelemetrySnapshot) + Send + 'static,
     ) -> io::Result<Self> {
+        // Fail before a test can replace live shims or send RPCs to the user's daemon.
+        #[cfg(test)]
+        assert_ne!(
+            runtime_dir,
+            default_runtime_dir(),
+            "use a private Rush runtime in tests"
+        );
         let shims_dir = setup_shims(&runtime_dir, &rush_program)?;
         ensure_daemon(&runtime_dir, &rush_program);
         let poll_dir = runtime_dir.clone();
@@ -696,6 +709,47 @@ fn poll_loop(
 }
 
 #[cfg(test)]
+pub(crate) fn assert_test_shims(runtime: &Path, program: &Path) {
+    for name in SHIM_NAMES {
+        let link = runtime.join("shims").join(name);
+        assert_eq!(fs::read_link(&link).unwrap(), program, "{name}");
+    }
+}
+
+/// Each open panel owns its selected time range. No history RPCs while closed.
+pub(crate) fn history_worker(
+    runtime_dir: &Path,
+    input: std::sync::mpsc::Receiver<Option<u64>>,
+    output: impl Fn((u64, serde_json::Value)),
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut selection = None;
+    loop {
+        selection = match selection {
+            None => match input.recv() {
+                Ok(v) => v,
+                Err(_) => return,
+            },
+            Some(n) => match input.recv_timeout(Duration::from_secs(10)) {
+                Ok(v) => v,
+                Err(RecvTimeoutError::Timeout) => Some(n),
+                Err(_) => return,
+            },
+        };
+        if let Some(n) = selection {
+            let result = rpc_roundtrip(
+                runtime_dir,
+                &serde_json::json!({"op":"history","minutes":n}),
+            )
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+            output((n, result));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
@@ -708,6 +762,40 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn history_uses_session_runtime() {
+        use std::os::unix::net::UnixListener;
+        let runtime = scratch("history");
+        let server = UnixListener::bind(runtime.join("rpc.sock")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (send, results) = std::sync::mpsc::channel();
+        let dir = runtime.clone();
+        let worker = thread::spawn(move || history_worker(&dir, rx, |v| send.send(v).unwrap()));
+        tx.send(Some(30)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut socket = loop {
+            if let Ok((s, _)) = server.accept() {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        };
+        let mut request = String::new();
+        BufReader::new(&socket).read_line(&mut request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request).unwrap(),
+            serde_json::json!({"op":"history","minutes":30})
+        );
+        writeln!(socket, "{}", serde_json::json!({"fixture":true})).unwrap();
+        assert_eq!(
+            results.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (30, serde_json::json!({"fixture":true}))
+        );
+        drop(tx);
+        worker.join().unwrap();
+        fs::remove_dir_all(runtime).unwrap();
+    }
     #[test]
     fn setup_shims_creates_0700_dirs_and_all_four_symlinks() {
         let dir = scratch("shims");
@@ -748,6 +836,11 @@ mod tests {
                 .map(|(_, v)| v.to_string_lossy().into_owned())
         };
         assert_eq!(get("HANGAR_SESSION_ID").as_deref(), Some("42"));
+        let brief = get("HANGAR_AGENT_BRIEF").expect("Hangar provides the startup prompt");
+        assert_eq!(brief, include_str!("../docs/agent-context.md"));
+        assert!(!brief.contains("--when-idle"));
+        assert!(!brief.contains("tab wait"));
+        assert!(!brief.contains("/tmp/hangar-rush-501"));
         assert_eq!(
             get("RUSH_DAEMON_DIR").as_deref(),
             Some("/tmp/hangar-rush-501")
@@ -1156,37 +1249,5 @@ mod tests {
         reader_thread.join().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
-    }
-}
-
-/// Each open panel owns its selected time range. No history RPCs while closed.
-pub(crate) fn history_worker(
-    input: std::sync::mpsc::Receiver<Option<u64>>,
-    output: weave_desktop::Sender<(u64, serde_json::Value)>,
-) {
-    use std::sync::mpsc::RecvTimeoutError;
-    let mut selection = None;
-    loop {
-        selection = match selection {
-            None => match input.recv() {
-                Ok(v) => v,
-                Err(_) => return,
-            },
-            Some(n) => match input.recv_timeout(Duration::from_secs(10)) {
-                Ok(v) => v,
-                Err(RecvTimeoutError::Timeout) => Some(n),
-                Err(_) => return,
-            },
-        };
-        if let Some(n) = selection {
-            let result = rpc_roundtrip(
-                &default_runtime_dir(),
-                &serde_json::json!({"op":"history","minutes":n}),
-            )
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-            output.send((n, result));
-        }
     }
 }

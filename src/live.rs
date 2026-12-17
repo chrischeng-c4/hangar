@@ -109,6 +109,7 @@ enum PointerGesture {
 /// alone is not stable because the terminal can replace the command in place.
 struct CommandActions {
     run: AccessibilityPress<Action>,
+    tty: AccessibilityPress<Action>,
     copy: AccessibilityPress<Action>,
 }
 
@@ -122,13 +123,17 @@ impl CommandActions {
             AccessibilityPress::new(action(move || {
                 let Some(live) = live.upgrade() else { return };
                 let current = live.shown.borrow().bang_blocks.get(index) == Some(expected.as_ref());
-                if current {
+                if current
+                    && links::visible_bang_blocks(&live.transport.snapshot()).get(index)
+                        == Some(expected.as_ref())
+                {
                     invoke(&live, &expected.command);
                 }
             }))
         };
         Self {
             run: bind(Live::run_bang_command),
+            tty: bind(Live::run_tty_command),
             copy: bind(Live::copy_bang_command),
         }
     }
@@ -811,6 +816,25 @@ impl Live {
             self.send(&bytes);
         }
         self.focus();
+    }
+
+    fn run_tty_command(&self, cmd: &str) {
+        if cmd.trim().is_empty() || cmd.chars().any(char::is_control) {
+            return;
+        }
+        // An agent following the Hangar guide may suggest the wrapper itself.
+        if cmd
+            .split_ascii_whitespace()
+            .take(3)
+            .eq(["hangar", "tty", "--"])
+        {
+            self.run_bang_command(cmd);
+            return;
+        }
+        // Quote once for the caller. Run expansions, redirections and
+        // pipelines only in the shell connected to the temporary PTY.
+        let quoted = cmd.replace('\'', "'\\''");
+        self.run_bang_command(&format!("hangar tty -- /bin/sh -c '{quoted}'"));
     }
 
     /// Copies an extracted `! <cmd>` shell command to the clipboard and restores
@@ -1503,7 +1527,11 @@ impl Live {
 
     /// The terminal area: the grid, the input at the cursor over it, and on
     /// top the layer that takes the pointer.
-    pub fn view(self: &Rc<Self>, on_terminal_focus: impl Fn() + 'static) -> V {
+    pub fn view(
+        self: &Rc<Self>,
+        command_actions: bool,
+        on_terminal_focus: impl Fn() + 'static,
+    ) -> V {
         let on_terminal_focus = Rc::new(on_terminal_focus);
         let shown = self.shown.borrow();
         let fill = Insets::all(0.);
@@ -1601,8 +1629,10 @@ impl Live {
                     Some(action(move || live.magnify(magnify)))
                 }),
         );
-        for (idx, block) in shown.bang_blocks.iter().enumerate() {
-            children.push(self.bang_overlay_view(idx, block, &shown));
+        if command_actions {
+            for (idx, block) in shown.bang_blocks.iter().enumerate() {
+                children.push(self.bang_overlay_view(idx, block, &shown));
+            }
         }
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
@@ -1663,7 +1693,7 @@ impl Live {
         })
     }
 
-    /// Floating Run (`▷`) and Copy (`❐`) action pill anchored to the right edge
+    /// Floating Run, interactive terminal and Copy actions anchored to the right edge
     /// of a visible `! <cmd>` block, painted above `terminal-screen` so plain
     /// single clicks activate the buttons cleanly.
     fn bang_overlay_view(
@@ -1680,7 +1710,7 @@ impl Live {
         let session = self.session_id;
         let block_rows = f32::from(block.end_row.saturating_sub(block.start_row) + 1);
         // Leave a pixel between adjacent commands even at the smallest zoom.
-        // Keep the two targets wide without borrowing height from another row.
+        // Keep the targets wide without borrowing height from another row.
         let block_height = block_rows * cell_height;
         let height = (block_height - 1.).clamp(1., 24.);
         let offset = ((block_height - height) * 0.5).floor();
@@ -1740,6 +1770,25 @@ impl Live {
         .suppress_repeated_activation()
         .on_accessible_press(actions.run.clone());
 
+        let tty_button = View::new(
+            Node::new(Role::Button, "Run in interactive terminal")
+                .id(format!("bang-tty-{session}-{idx}"))
+                .state_layer_alphas(52, 0, 76)
+                .styled(button_style(look::PRIMARY)),
+        )
+        .children([
+            highlight(BUTTON + GAP),
+            crate::view::symbol(
+                &format!("bang-tty-symbol-{session}-{idx}"),
+                MaterialSymbol::Terminal,
+                look::PRIMARY,
+            ),
+        ])
+        .cursor(CursorStyle::Pointer)
+        .focus_on_pointer_release()
+        .suppress_repeated_activation()
+        .on_accessible_press(actions.tty.clone());
+
         let copy_id = format!("bang-copy-{session}-{idx}");
         let copy_icon_id = format!("bang-copy-symbol-{session}-{idx}");
         let copy_icon = if height < 15. {
@@ -1759,7 +1808,7 @@ impl Live {
                 .state_layer_alphas(52, 0, 76)
                 .styled(button_style(look::ON_SURFACE_VARIANT)),
         )
-        .children([highlight(BUTTON + GAP), copy_icon])
+        .children([highlight(2. * (BUTTON + GAP)), copy_icon])
         .cursor(CursorStyle::Pointer)
         .focus_on_pointer_release()
         .on_accessible_press(actions.copy.clone());
@@ -1783,7 +1832,7 @@ impl Live {
                         .align(Align::Center),
                 ),
         )
-        .children([run_button, copy_button])
+        .children([run_button, tty_button, copy_button])
     }
 }
 

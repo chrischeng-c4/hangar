@@ -106,11 +106,19 @@ fn parse_picked_path(raw: &str) -> Option<PathBuf> {
 /// detaches cleanly without sending SIGHUP.
 impl Drop for Sessions {
     fn drop(&mut self) {
-        if self.daemon.is_some() {
-            return;
-        }
-        let mut live = self.all_live();
-        live.extend(self.all_parked_live());
+        let live = if self.daemon.is_some() {
+            // Only ordinary tabs can detach. A pending TTY belongs to this
+            // window and its waiting control connection.
+            self.tty_jobs
+                .borrow()
+                .keys()
+                .filter_map(|&id| self.live(id))
+                .collect()
+        } else {
+            let mut live = self.all_live();
+            live.extend(self.all_parked_live());
+            live
+        };
         for live in &live {
             live.end();
         }
@@ -140,6 +148,8 @@ pub(crate) enum Tab {
 
 pub(crate) struct Sessions {
     tabs: RefCell<BTreeMap<SessionId, Tab>>,
+    pub(crate) tty_jobs: RefCell<BTreeMap<SessionId, crate::tty::Job>>,
+    next_tty: Cell<SessionId>,
     /// Soft-closed tabs kept alive during `undo_grace` for instant revival.
     parked: RefCell<BTreeMap<SessionId, (Tab, Instant)>>,
     /// Grace period before a soft-closed tab's PTY is reaped.
@@ -162,6 +172,7 @@ pub(crate) struct Sessions {
     /// The size of the window, for the dialog.
     viewport: Cell<(f32, f32)>,
     queue: RefCell<Option<Queue<Action>>>,
+    rush_runtime_dir: PathBuf,
     /// Automatic `rush --daemon` supervision & telemetry bridge (initialized on
     /// first non-fallback `rush` shell launch).
     rush: RefCell<Option<RushBridge>>,
@@ -304,6 +315,11 @@ impl Sessions {
             picking: Arc::new(AtomicBool::new(false)),
             viewport: Cell::new((1000., 640.)),
             queue: RefCell::new(None),
+            tty_jobs: RefCell::new(BTreeMap::new()),
+            // The daemon assigns increasing IDs from zero. Temporary PTYs
+            // are GUI-local even in daemon mode. Keep IDs exact in JSON.
+            next_tty: Cell::new((1 << 53) - 1),
+            rush_runtime_dir: rush_bridge::default_runtime_dir(),
             rush: RefCell::new(None),
             telemetry,
             sys_metrics,
@@ -317,6 +333,10 @@ impl Sessions {
     /// Takes any pending Auto-Ask notice pushed by `hangard` for `id`.
     pub fn take_auto_nudge_notice(&self, id: SessionId) -> Option<AutoNudgeNotice> {
         self.auto_nudge_notices.lock().ok()?.remove(&id)
+    }
+
+    pub(crate) fn rush_runtime_dir(&self) -> PathBuf {
+        self.rush_runtime_dir.clone()
     }
 
     pub fn is_daemon_connected(&self) -> bool {
@@ -467,6 +487,38 @@ impl Sessions {
         self.control_server.as_ref().map(ControlServer::socket_path)
     }
 
+    /// Run the program itself as the PTY leader, so its exit (including
+    /// signals) is authoritative. Never write a command into a login shell.
+    pub(crate) fn open_tty(
+        &self,
+        options: crate::terminal::SpawnOptions,
+        parent: SessionId,
+    ) -> Result<Session, String> {
+        let id = self.next_tty.get();
+        self.next_tty.set(id - 1);
+        let mut session = Session::new(
+            &self.shown_folder(&options.cwd),
+            None,
+            Program::Shell,
+            Status::Running,
+        );
+        session.live = Some(id);
+        session.path = Some(options.cwd.clone());
+        session.tty_parent = Some(parent);
+        session.features.auto_nudge = crate::FeatureFlag::Off;
+        session.session_name = Some("Interactive TTY".into());
+        let options = options.env("HANGAR_SESSION_ID", id.to_string());
+        let live = self.start_local(id, options, true)?;
+        self.tabs.borrow_mut().insert(
+            id,
+            Tab::Running {
+                live,
+                fallback: None,
+            },
+        );
+        Ok(session)
+    }
+
     /// Starts a shell, in `folder` if one is given, and returns the tab that
     /// shows it. Injects `HANGAR_SESSION_ID`, `HANGAR_WORKSPACE` (when known),
     /// and `HANGAR_SOCKET` (when the control server is active).
@@ -598,21 +650,26 @@ impl Sessions {
             }
         }
         let fallback = launch.fallback.then(|| launch.options.program.clone());
+        let live = self.start_local(id, launch.options, visible)?;
+        Ok(Tab::Running { live, fallback })
+    }
+
+    fn start_local(
+        &self,
+        id: SessionId,
+        options: crate::terminal::SpawnOptions,
+        visible: bool,
+    ) -> Result<Rc<Live>, String> {
         let woken = self.woken.clone();
-        let live = Live::start_with_visibility(
-            id,
-            launch.options,
-            self.clipboard.clone(),
-            visible,
-            move |id| {
+        let live =
+            Live::start_with_visibility(id, options, self.clipboard.clone(), visible, move |id| {
                 woken.send(id);
-            },
-        )?;
+            })?;
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
         }
-        Ok(Tab::Running { live, fallback })
+        Ok(live)
     }
 
     fn ensure_rush_bridge(&self, rush_program: &Path) {
@@ -620,7 +677,7 @@ impl Sessions {
             return;
         }
         let tx = self.telemetry.clone();
-        let runtime_dir = rush_bridge::default_runtime_dir();
+        let runtime_dir = self.rush_runtime_dir.clone();
         if let Ok(bridge) =
             RushBridge::start(rush_program.to_path_buf(), runtime_dir, move |snap| {
                 tx.send(snap);
@@ -776,6 +833,17 @@ impl Sessions {
         self.tabs.borrow().get(&id).cloned()
     }
 
+    pub(crate) fn is_tty(&self, id: SessionId) -> bool {
+        self.tty_jobs.borrow().contains_key(&id)
+    }
+
+    pub(crate) fn check_control_access(&self, id: SessionId) -> Result<(), String> {
+        if self.is_tty(id) {
+            return Err("temporary TTY input and output are private".into());
+        }
+        Ok(())
+    }
+
     pub fn live(&self, id: SessionId) -> Option<Rc<Live>> {
         match self.tab(id)? {
             Tab::Running { live, .. } => Some(live),
@@ -857,6 +925,7 @@ impl Sessions {
     /// Immediately terminates `id` whether it is active in `tabs` or parked in
     /// the soft-close pool.
     pub fn hard_close(&self, id: SessionId) {
+        self.tty_jobs.borrow_mut().remove(&id);
         let active = self.tabs.borrow_mut().remove(&id);
         let parked = self.parked.borrow_mut().remove(&id).map(|(tab, _)| tab);
         self.sync_sys_roots();
@@ -1083,7 +1152,7 @@ mod tests {
                 let (a2, _) = cx.channel::<Answer>();
                 let (t2, _) = cx.channel::<TelemetrySnapshot>();
                 let (s2, _) = cx.channel::<SystemMetrics>();
-                let local_sessions = Sessions::new(
+                let mut local_sessions = Sessions::new(
                     move || {
                         let mut opts = crate::terminal::SpawnOptions::new(&fake_rush, "/tmp")
                             .args(["-c", "echo ok; read x"])
@@ -1101,7 +1170,9 @@ mod tests {
                     s2,
                     Arc::new(|_, _| {}),
                 );
+                local_sessions.rush_runtime_dir = fake_dir.join("runtime");
                 let rush_tab = local_sessions.open(Some(Path::new("/tmp")), Some("ws-local"));
+                rush_bridge::assert_test_shims(&fake_dir.join("runtime"), &fake_dir.join("rush"));
                 local_sessions.set_telemetry_open(true);
                 local_sessions.set_gate(4);
                 local_sessions.set_debug("0", true);

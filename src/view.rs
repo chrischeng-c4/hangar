@@ -1034,7 +1034,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 parts.extend(strip);
             }
             let body = match session.view {
-                SessionView::Chat => Live::view(&live, move || {
+                SessionView::Chat => Live::view(&live, session.tty_parent.is_none(), move || {
                     state.0.with(|hangar| hangar.filter_focused.set(false));
                 }),
                 SessionView::Diff => worktree_diff_pane(session, state, ui),
@@ -2306,8 +2306,10 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
         ],
     )
     .on_press(open_tab_settings(state, ui));
-    parts.push(auto_pill);
-    parts.push(pad(8.));
+    if session.tty_parent.is_none() {
+        parts.push(auto_pill);
+        parts.push(pad(8.));
+    }
     parts.push(inline(
         6.,
         [

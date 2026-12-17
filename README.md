@@ -100,7 +100,7 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 - 捲動與邊緣自動捲動：滑鼠滾輪支援 scrollback、TUI mouse reporting、alternate screen（`?1007h`），按住 `Option` 可強制捲動本地 scrollback；拖曳選取超出上下邊緣時會依距離自動捲動。
 - 終端支援 `Shift+Enter`（`\x1b[13;2u`）、Kitty CSI-u、`Option+←/→`、`Option+Backspace`/`Enter`，並會自動復原 `terminal-screen` 的鍵盤焦點。
 - 使用注音輸入法時，終端依 macOS 鍵盤配置處理 `⌘C`／`⌘V`。組字期間由輸入法接管按鍵。
-- 可視 `! <cmd>` 區塊右側提供浮動 Run（`▷`）與 Copy（`❐`）按鈕（亦支援貼上或 `⌘+Click` 自動展開換行並在 Claude Code 內送出 `!` 進入 bash mode，細節見 [docs/terminal-input-and-rendering.md](docs/terminal-input-and-rendering.md)）。
+- 可視 `! <cmd>` 區塊右側提供浮動 Run（`▷`）、互動終端（`>_`）與 Copy（`❐`）按鈕（亦支援貼上或 `⌘+Click` 自動展開換行並在 Claude Code 內送出 `!` 進入 bash mode，細節見 [docs/terminal-input-and-rendering.md](docs/terminal-input-and-rendering.md)）。
 
 ## 重新啟動之後
 
@@ -163,6 +163,22 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與�
   所以送出回報的 job 消失、或 shell 回到前景時也會移除。
 - 回報是不可信的輸入：超過規格限制、base64 解不開或含控制字元的回報整筆丟棄；寫回 PTY 的只有查詢回覆。
   `title`、`msg`、`progress` 驗證後會顯示在資訊列。
+
+## 從 Claude Code 執行互動指令
+
+需要互動終端的登入、驗證或選單指令，可在 Claude Code 的 `!` 模式執行 `hangar tty -- sc auth`，或點 `! sc auth` 建議旁的終端機圖示（`>_`）。等新分頁出現輸入提示再鍵入憑證。請勿把憑證放在命令列。
+
+Hangar 在原工作目錄開一個暫時分頁。原命令等待，結束時只收到簡短狀態與結束碼，沒有鍵盤輸入、stdout 或 stderr。關閉暫時分頁代表取消。結束時若仍停在該分頁，焦點會回到來源分頁。Hangar 不會額外代打訊息。實測 Claude Code 2.1.351 的 `!` 模式會自行把指令與結果送進下一輪請求，其他版本的行為可能不同。詳見[互動終端](docs/control-plane.md#interactive-terminal)。
+
+## 讓 agent 認識 Hangar
+
+Hangar 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，讓 agent 知道如何查詢自己的身分、探索 workspace、開分頁與協調其他 agent。提示只含固定文字與變數名稱，不掃描專案或讀取分頁內容，也不修改 `~/.claude`、`CLAUDE.md` 或 `AGENTS.md`。
+
+- **Claude Code** 透過支援此功能的互動式 Rush 執行 `claude`、`claude --name api-check`、`claude --continue` 或 `claude --resume <id>` 時，Rush 會以 `--append-system-prompt` 附加提示。Claude 若沿用先前的 system prompt 快照，舊對話可能仍採用舊提示。
+- **MCP** 已連上 `hangar mcp` 的客戶端會在初始化收到 `instructions`。是否將它帶給模型由客戶端決定。未自動註冊或變更任何 agent 的設定。
+- **手動查閱** 任何 agent 或使用者都能執行 `hangar help agent`，查看啟動提示和[操作範例](docs/agent-guide.md)。查說明不需要啟動視窗、連線或取得其他分頁的資料。
+
+單次略過 Rush 注入可用 `HANGAR_AGENT_CONTEXT=0 claude`，整個 shell 可執行 `export HANGAR_AGENT_CONTEXT=0`。自訂 system prompt、直接帶任務文字、`-p`、管理子命令、未辨識的選項與非互動腳本皆保留原參數。詳見[控制介面](docs/control-plane.md)。
 
 ## Rush 加速與遙測面板
 

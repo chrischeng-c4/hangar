@@ -490,6 +490,7 @@ pub struct DaemonState {
     status_notifier: Arc<(Mutex<u64>, Condvar)>,
     listeners: Mutex<Vec<DaemonEventListener>>,
     subscribers: Mutex<Vec<Arc<Subscriber>>>,
+    rush_runtime_dir: PathBuf,
     rush: Mutex<Option<RushBridge>>,
     latest_telemetry: Mutex<Option<TelemetrySnapshot>>,
     shutting_down: AtomicBool,
@@ -511,6 +512,7 @@ impl DaemonState {
             status_notifier: Arc::new((Mutex::new(0), Condvar::new())),
             listeners: Mutex::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
+            rush_runtime_dir: rush_bridge::default_runtime_dir(),
             rush: Mutex::new(None),
             latest_telemetry: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
@@ -662,7 +664,7 @@ impl DaemonState {
             return;
         }
         let weak = Arc::downgrade(self);
-        let runtime_dir = rush_bridge::default_runtime_dir();
+        let runtime_dir = self.rush_runtime_dir.clone();
         if let Ok(bridge) =
             RushBridge::start(rush_program.to_path_buf(), runtime_dir, move |snap| {
                 if let Some(state) = weak.upgrade() {
@@ -1629,7 +1631,11 @@ mod tests {
 
     #[test]
     fn auto_nudge_push_and_state_error_paths() {
-        let state = Arc::new(DaemonState::default());
+        let fake_dir = tmp_dir("fake-rush");
+        let state = Arc::new(DaemonState {
+            rush_runtime_dir: fake_dir.join("runtime"),
+            ..DaemonState::default()
+        });
 
         // SetAutoNudge RPC dispatches cleanly and emits event.
         let saw_cfg = Arc::new(AtomicBool::new(false));
@@ -1762,7 +1768,6 @@ mod tests {
         }
 
         // Spawning a non-fallback `rush` program triggers `ensure_rush_bridge` + env injection.
-        let fake_dir = tmp_dir("fake-rush");
         let fake_rush = fake_dir.join("rush");
         std::os::unix::fs::symlink("/bin/sh", &fake_rush).unwrap();
         let mut rush_opts = SpawnOptions::new(&fake_rush, "/tmp").args(["-c", "echo ok"]);
@@ -1774,6 +1779,7 @@ mod tests {
                 false,
             ))
             .unwrap();
+        rush_bridge::assert_test_shims(&fake_dir.join("runtime"), &fake_rush);
         state.close_session(spawned.id);
         state.shutdown();
         let _ = fs::remove_dir_all(&fake_dir);
