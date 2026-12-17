@@ -2334,7 +2334,9 @@ fn window(
         let (select, requests) = std::sync::mpsc::channel();
         let history_dir = sessions.rush_runtime_dir();
         std::thread::spawn(move || {
-            rush_bridge::history_worker(&history_dir, requests, |row| history_tx.send(row))
+            rush_bridge::history_worker(&history_dir, requests, |row| {
+                history_tx.send(row);
+            })
         });
         let last = std::cell::Cell::new(None);
         effect(move || {
