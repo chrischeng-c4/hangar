@@ -1,7 +1,7 @@
 //! The session that runs a real program: its terminal, what the window shows
 //! of it, and the keyboard, pointer and clipboard that drive it.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use surface::{
-    Align, CellGrid, CellGridFit, CellMetrics, Color, FontFamily, Insets, Length, Node, Role, Style,
+    Align, CellGrid, CellGridFit, CellMetrics, Color, Edges, FontFamily, Insets, Length, Node,
+    Role, Style,
 };
 use surface_app::{
-    CursorStyle, GesturePhase, Key, KeyPress, MagnifyInput, Modifiers, PointDrag, PointDragSession,
-    PointerButton, PointerInput, PointerPhase, Queue, ScrollInput, View,
+    AccessibilityPress, CursorStyle, GesturePhase, Key, KeyPress, MagnifyInput, Modifiers,
+    PointDrag, PointDragSession, PointerButton, PointerInput, PointerPhase, Queue, ScrollInput,
+    View,
 };
 use surface_material::MaterialSymbol;
 use surface_platform::Clipboard;
@@ -103,6 +105,40 @@ enum PointerGesture {
     },
 }
 
+/// Surface cancels a held press when its handle changes. An overlay index
+/// alone is not stable because the terminal can replace the command in place.
+struct CommandActions {
+    run: AccessibilityPress<Action>,
+    tty: AccessibilityPress<Action>,
+    copy: AccessibilityPress<Action>,
+}
+
+impl CommandActions {
+    fn new(live: &Rc<Live>, index: usize, block: &links::VisibleBangBlock) -> Self {
+        let expected = Rc::new(block.clone());
+        let bind = |invoke: fn(&Live, &str)| {
+            // Shown owns the handles. A strong reference would keep the PTY alive.
+            let live = Rc::downgrade(live);
+            let expected = Rc::clone(&expected);
+            AccessibilityPress::new(action(move || {
+                let Some(live) = live.upgrade() else { return };
+                let current = live.shown.borrow().bang_blocks.get(index) == Some(expected.as_ref());
+                if current
+                    && links::visible_bang_blocks(&live.transport.snapshot()).get(index)
+                        == Some(expected.as_ref())
+                {
+                    invoke(&live, &expected.command);
+                }
+            }))
+        };
+        Self {
+            run: bind(Live::run_bang_command),
+            tty: bind(Live::run_tty_command),
+            copy: bind(Live::copy_bang_command),
+        }
+    }
+}
+
 /// What the window shows. It changes only through [`Live`].
 struct Shown {
     snapshot: Arc<Snapshot>,
@@ -126,6 +162,7 @@ struct Shown {
     wheel: f32,
     /// Visible `! <cmd>` blocks in `snapshot`, cached across frames.
     bang_blocks: Vec<links::VisibleBangBlock>,
+    bang_actions: Vec<OnceCell<CommandActions>>,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
 }
@@ -150,6 +187,7 @@ impl Shown {
             search_current: None,
             pinch_delta: 0.0,
             wheel: 0.,
+            bang_actions: (0..bang_blocks.len()).map(|_| OnceCell::new()).collect(),
             bang_blocks,
             redraws: 0,
         }
@@ -162,7 +200,14 @@ impl Shown {
         };
         self.grid =
             cells::grid_with_options(&self.snapshot, self.selection, search, self.font_size);
-        self.bang_blocks = links::visible_bang_blocks(&self.snapshot);
+        let blocks = links::visible_bang_blocks(&self.snapshot);
+        self.bang_actions.resize_with(blocks.len(), OnceCell::new);
+        for (index, block) in blocks.iter().enumerate() {
+            if self.bang_blocks.get(index) != Some(block) {
+                self.bang_actions[index].take();
+            }
+        }
+        self.bang_blocks = blocks;
         self.redraws += 1;
     }
 }
@@ -227,6 +272,13 @@ impl Live {
         let start_branch = git_head::branch_for(&start);
         let folder = Arc::new(Mutex::new(start));
         let branch = Arc::new(Mutex::new(start_branch));
+        let session_dir = options
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+            .map(|(_, p)| PathBuf::from(p).join("sessions"))
+            .or_else(crate::claude_session::default_sessions_dir);
         let claude_session = Arc::new(Mutex::new(None));
         let pid = Arc::new(AtomicU32::new(0));
         // Reads the folder, git HEAD, and active Claude Code session info of
@@ -255,7 +307,9 @@ impl Live {
                         changed = true;
                     }
                 }
-                let next_claude = crate::claude_session::for_process_tree(shell_pid);
+                let next_claude = session_dir
+                    .as_deref()
+                    .and_then(|dir| crate::claude_session::for_process_tree_in(shell_pid, dir));
                 let mut last_claude = claude_session
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
@@ -299,14 +353,11 @@ impl Live {
         )
         .map_err(|error| error.to_string())?;
         let transport: Arc<dyn SessionTransport> = Arc::new(InProcessTransport::new(terminal));
-        let live = Self::from_transport(session, visible, folder, branch, transport, clipboard);
-        *live
-            .claude_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = claude_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let mut live = Self::from_transport(session, visible, folder, branch, transport, clipboard);
+        // Keep the watcher's live cell, not a one-time copy at startup.
+        Rc::get_mut(&mut live)
+            .expect("freshly created Live")
+            .claude_session = claude_session;
         Ok(live)
     }
 
@@ -403,6 +454,12 @@ impl Live {
 
     /// The active Claude Code session info (`sessionId` + optional `name`)
     /// detected under this tab's shell, if any.
+    pub fn update_claude(&self, info: Option<ClaudeSessionInfo>) {
+        *self
+            .claude_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = info;
+    }
     pub fn claude_session(&self) -> Option<ClaudeSessionInfo> {
         self.claude_session
             .lock()
@@ -771,6 +828,25 @@ impl Live {
             self.send(&bytes);
         }
         self.focus();
+    }
+
+    fn run_tty_command(&self, cmd: &str) {
+        if cmd.trim().is_empty() || cmd.chars().any(char::is_control) {
+            return;
+        }
+        // An agent following the Hangar guide may suggest the wrapper itself.
+        if cmd
+            .split_ascii_whitespace()
+            .take(3)
+            .eq(["hangar", "tty", "--"])
+        {
+            self.run_bang_command(cmd);
+            return;
+        }
+        // Quote once for the caller. Run expansions, redirections and
+        // pipelines only in the shell connected to the temporary PTY.
+        let quoted = cmd.replace('\'', "'\\''");
+        self.run_bang_command(&format!("hangar tty -- /bin/sh -c '{quoted}'"));
     }
 
     /// Copies an extracted `! <cmd>` shell command to the clipboard and restores
@@ -1463,7 +1539,11 @@ impl Live {
 
     /// The terminal area: the grid, the input at the cursor over it, and on
     /// top the layer that takes the pointer.
-    pub fn view(self: &Rc<Self>, on_terminal_focus: impl Fn() + 'static) -> V {
+    pub fn view(
+        self: &Rc<Self>,
+        command_actions: bool,
+        on_terminal_focus: impl Fn() + 'static,
+    ) -> V {
         let on_terminal_focus = Rc::new(on_terminal_focus);
         let shown = self.shown.borrow();
         let fill = Insets::all(0.);
@@ -1560,8 +1640,10 @@ impl Live {
                     Some(action(move || live.magnify(magnify)))
                 }),
         );
-        for (idx, block) in shown.bang_blocks.iter().enumerate() {
-            children.push(self.bang_overlay_view(idx, block, shown.cell.height));
+        if command_actions {
+            for (idx, block) in shown.bang_blocks.iter().enumerate() {
+                children.push(self.bang_overlay_view(idx, block, &shown));
+            }
         }
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
@@ -1619,30 +1701,63 @@ impl Live {
         })
     }
 
-    /// Floating Run (`▷`) and Copy (`❐`) action pill anchored to the right edge
+    /// Floating Run, interactive terminal and Copy actions anchored to the right edge
     /// of a visible `! <cmd>` block, painted above `terminal-screen` so plain
     /// single clicks activate the buttons cleanly.
     fn bang_overlay_view(
         self: &Rc<Self>,
         idx: usize,
         block: &links::VisibleBangBlock,
-        cell_height: f32,
+        shown: &Shown,
     ) -> V {
+        const BUTTON: f32 = 24.;
+        const GAP: f32 = 4.;
+        const PAD: f32 = 2.;
+        let actions = shown.bang_actions[idx].get_or_init(|| CommandActions::new(self, idx, block));
+        let cell_height = shown.cell.height;
         let session = self.session_id;
-        let pill_height = cell_height.clamp(22.0, 28.0);
-        let btn_size = (pill_height - 4.0).max(18.0);
         let block_rows = f32::from(block.end_row.saturating_sub(block.start_row) + 1);
-        let block_center_y = (f32::from(block.start_row) + block_rows * 0.5) * cell_height;
-        let top = (block_center_y - pill_height * 0.5).max(0.0);
+        // Leave a pixel between adjacent commands even at the smallest zoom.
+        // Keep the targets wide without borrowing height from another row.
+        let block_height = block_rows * cell_height;
+        let height = (block_height - 1.).clamp(1., 24.);
+        let offset = ((block_height - height) * 0.5).floor();
+        let top = f32::from(block.start_row) * cell_height + offset;
         let button_style = |color: Color| {
             Style::row()
-                .width(Length::Px(btn_size))
-                .height(Length::Px(btn_size))
-                .radius(btn_size * 0.5)
+                .width(Length::Px(BUTTON))
+                .height(Length::Px(height))
+                .radius(5.)
                 .align(Align::Center)
                 .justify(Align::Center)
                 .foreground(color)
-                .state_layer(look::ON_SURFACE)
+                .state_layer(color)
+        };
+
+        // Tint the same physical rows as the extracted command, clipped to
+        // the terminal area. Hover belongs to the button alone. A dragged
+        // press must not leave a second row lit when the pointer moves away.
+        let highlight = |inset: f32| {
+            View::new(
+                Node::new(Role::Group, "")
+                    .state_layer_from_parent()
+                    .mouse_hover_only()
+                    .state_layer_alphas(18, 0, 0)
+                    .styled(
+                        Style::row()
+                            .absolute(Insets {
+                                top: Length::Px(-offset),
+                                right: Length::Px(inset + BUTTON + PAD + GAP),
+                                left: Length::Auto,
+                                bottom: Length::Auto,
+                            })
+                            .width(Length::Px(
+                                shown.cell.width * f32::from(shown.snapshot.size.columns),
+                            ))
+                            .height(Length::Px(block_height))
+                            .state_layer(look::PRIMARY),
+                    ),
+            )
         };
 
         let run_id = format!("bang-run-{session}-{idx}");
@@ -1651,33 +1766,60 @@ impl Live {
             MaterialSymbol::PlayArrow,
             look::PRIMARY,
         );
-        let run_live = Rc::clone(self);
-        let run_cmd = block.command.clone();
         let run_button = View::new(
             Node::new(Role::Button, "Run command")
                 .id(&run_id)
+                .state_layer_alphas(52, 0, 76)
                 .styled(button_style(look::PRIMARY)),
         )
-        .children([run_icon])
+        .children([highlight(0.), run_icon])
         .cursor(CursorStyle::Pointer)
-        .on_press(action(move || run_live.run_bang_command(&run_cmd)));
+        .focus_on_pointer_release()
+        .suppress_repeated_activation()
+        .on_accessible_press(actions.run.clone());
+
+        let tty_button = View::new(
+            Node::new(Role::Button, "Run in interactive terminal")
+                .id(format!("bang-tty-{session}-{idx}"))
+                .state_layer_alphas(52, 0, 76)
+                .styled(button_style(look::PRIMARY)),
+        )
+        .children([
+            highlight(BUTTON + GAP),
+            crate::view::symbol(
+                &format!("bang-tty-symbol-{session}-{idx}"),
+                MaterialSymbol::Terminal,
+                look::PRIMARY,
+            ),
+        ])
+        .cursor(CursorStyle::Pointer)
+        .focus_on_pointer_release()
+        .suppress_repeated_activation()
+        .on_accessible_press(actions.tty.clone());
 
         let copy_id = format!("bang-copy-{session}-{idx}");
-        let copy_icon = crate::view::symbol(
-            &format!("bang-copy-symbol-{session}-{idx}"),
-            MaterialSymbol::ContentCopy,
-            look::ON_SURFACE_VARIANT,
-        );
-        let copy_live = Rc::clone(self);
-        let copy_cmd = block.command.clone();
+        let copy_icon_id = format!("bang-copy-symbol-{session}-{idx}");
+        let copy_icon = if height < 15. {
+            // The smallest Material copy glyph is 16 dp. Draw its two
+            // overlapping sheets at the available size when zoomed out.
+            compact_copy_icon(&copy_icon_id, height - 1.)
+        } else {
+            crate::view::symbol(
+                &copy_icon_id,
+                MaterialSymbol::ContentCopy,
+                look::ON_SURFACE_VARIANT,
+            )
+        };
         let copy_button = View::new(
             Node::new(Role::Button, "Copy command")
                 .id(&copy_id)
+                .state_layer_alphas(52, 0, 76)
                 .styled(button_style(look::ON_SURFACE_VARIANT)),
         )
-        .children([copy_icon])
+        .children([highlight(2. * (BUTTON + GAP)), copy_icon])
         .cursor(CursorStyle::Pointer)
-        .on_press(action(move || copy_live.copy_bang_command(&copy_cmd)));
+        .focus_on_pointer_release()
+        .on_accessible_press(actions.copy.clone());
 
         View::new(
             Node::new(Role::Group, "Command actions")
@@ -1691,14 +1833,44 @@ impl Live {
                             bottom: Length::Auto,
                         })
                         .background(look::SURFACE_HIGH)
-                        .radius(8.)
-                        .gap(2.)
-                        .padding(2.)
+                        .height(Length::Px(height))
+                        .radius(6.)
+                        .gap(GAP)
+                        .padding_edges(Edges::new(PAD, 0., PAD, 0.))
                         .align(Align::Center),
                 ),
         )
-        .children([run_button, copy_button])
+        .children([run_button, tty_button, copy_button])
     }
+}
+
+fn compact_copy_icon(id: &str, size: f32) -> V {
+    let sheet = |x, y| {
+        View::new(
+            Node::new(Role::Group, "").styled(
+                Style::row()
+                    .absolute(Insets {
+                        left: Length::Px(x),
+                        top: Length::Px(y),
+                        right: Length::Auto,
+                        bottom: Length::Auto,
+                    })
+                    .width(Length::Px(size - 3.))
+                    .height(Length::Px(size - 2.))
+                    .radius(1.)
+                    .background(look::SURFACE_HIGH)
+                    .border(1., look::ON_SURFACE_VARIANT),
+            ),
+        )
+    };
+    View::new(
+        Node::new(Role::Group, "").id(id).styled(
+            Style::row()
+                .width(Length::Px(size - 1.))
+                .height(Length::Px(size)),
+        ),
+    )
+    .children([sheet(0., 2.), sheet(2., 0.)])
 }
 
 fn encode_pointer_button(button: Option<PointerButton>) -> Option<u8> {

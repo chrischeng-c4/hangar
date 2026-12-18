@@ -105,6 +105,7 @@ fn daemon_rpc_operations_error_paths_and_transport_methods() {
 
     // Save & read back layout.
     let layout = DaemonLayout {
+        snapshot: None,
         selected: 0,
         workspaces: vec![DaemonWorkspaceLayout {
             name: "ws-a".into(),
@@ -250,6 +251,7 @@ fn daemon_reattach_restores_layout_placeholders_and_extra_cli_sessions() {
 
     client
         .save_layout(DaemonLayout {
+            snapshot: None,
             selected: 0,
             workspaces: vec![DaemonWorkspaceLayout {
                 name: "alpha".into(),

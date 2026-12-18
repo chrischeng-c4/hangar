@@ -1,8 +1,7 @@
 //! hangar: a terminal for running many AI coding agents side by side.
 //!
-//! The model has two levels. A workspace is a group of sessions that the
-//! user names; hangar does not assume it is a project or a repository. A
-//! session is one working folder and the program that runs in it.
+//! A profile owns named workspaces, each containing terminal sessions.
+//! A workspace can point to any folder, including a group of repositories.
 //!
 //! Weave is the framework and Surface is the component library. [`Hangar`] is
 //! plain data with no signals; [`app`] puts it in one Weave signal, and the
@@ -10,6 +9,7 @@
 
 use crate::claude_session::ClaudeSessionInfo;
 use crate::strip::StripController;
+pub mod auth;
 pub mod auto_nudge;
 mod cells;
 pub mod claude_session;
@@ -21,6 +21,8 @@ mod dialog;
 pub mod discover;
 mod folder;
 mod git_head;
+mod hive;
+mod hive_view;
 mod input;
 pub(crate) mod links;
 mod live;
@@ -29,6 +31,9 @@ pub mod mcp;
 mod new_workspace;
 pub mod notify;
 mod picker;
+mod profile_view;
+pub mod profiles;
+use profiles::{AuthSource, Binding, ProfileState};
 pub mod review;
 pub mod rush_bridge;
 mod sample;
@@ -40,6 +45,7 @@ pub mod sys_metrics;
 mod telemetry_view;
 pub mod terminal;
 pub mod transport;
+mod tty;
 mod view;
 mod wake;
 pub mod worktree_diff;
@@ -56,6 +62,41 @@ use surface_platform::Clipboard;
 use weave_desktop::{action, Action, Setup, WeaveApp};
 use weave_reactive::{effect, signal, ReadSignal, WriteSignal};
 
+/// The Hangar Preview bundle installs its real executable as hangar-preview.
+/// Resolve the executable once so LaunchServices, daemon children and command
+/// symlinks agree on the same storage and IPC namespace, independent of argv[0].
+pub fn instance_name() -> &'static str {
+    static NAME: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let exe = std::env::current_exe().ok();
+        let canonical = exe.as_ref().and_then(|p| p.canonicalize().ok());
+        if canonical.or(exe).as_deref().and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new("hangar-preview"))
+        {
+            "hangar-preview"
+        } else {
+            "hangar"
+        }
+    })
+}
+
+/// Keep an inherited socket from the other channel from redirecting the
+/// CLI or a new window. Explicit custom socket paths are still supported.
+fn instance_socket(path: PathBuf, kind: &str) -> PathBuf {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let other = if instance_name() == "hangar-preview" {
+        "hangar"
+    } else {
+        "hangar-preview"
+    };
+    if path == Path::new(&format!("/tmp/{other}-{kind}-{uid}.sock")) {
+        PathBuf::from(format!("/tmp/{}-{kind}-{uid}.sock", instance_name()))
+    } else {
+        path
+    }
+}
+
 pub type SessionId = u64;
 use daemon::{DaemonLayout, DaemonStatus, DaemonTabLayout, DaemonWorkspaceLayout};
 use daemon_client::DaemonClient;
@@ -66,12 +107,13 @@ use sessions::{Sessions, Tab};
 pub use sessions::{DEFAULT_UNDO_GRACE, MAX_CLOSED_TABS};
 pub use sort::SortOrder;
 pub use store::{FeatureFlag, FeatureOverrides, GlobalFeatureFlags};
-use store::{Loaded, Saved, SavedTab, SavedWorkspace, Saver};
+use store::{Loaded, Saved, SavedDesk, SavedTab, SavedWorkspace, Saver};
 
 /// Source level that determined a tab's effective Auto-Ask value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoNudgeSource {
     Global,
+    Profile,
     Workspace,
     Tab,
 }
@@ -80,6 +122,7 @@ impl AutoNudgeSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Global => "global",
+            Self::Profile => "profile",
             Self::Workspace => "workspace",
             Self::Tab => "tab",
         }
@@ -375,6 +418,7 @@ pub enum SessionView {
 /// One tab: a working folder and the program that runs in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
+    pub auth_source: AuthSource,
     /// The working folder, as shown to the user.
     pub folder: String,
     /// The git branch of the folder. `None` when it is not a git checkout.
@@ -415,6 +459,8 @@ pub struct Session {
     pub claude_session_id: Option<String>,
     /// Active or restored Claude Code / user session name (e.g. from `/rename`), if any.
     pub session_name: Option<String>,
+    /// Only temporary interactive PTYs have a parent. Never persist them.
+    tty_parent: Option<SessionId>,
     /// True while an auto-resumed `claude --resume <id>` is booting on startup,
     /// preventing early shell output from clearing `claude_session_id`.
     resume_pending: bool,
@@ -436,6 +482,7 @@ pub struct Session {
 impl Session {
     pub fn new(folder: &str, branch: Option<&str>, program: Program, status: Status) -> Self {
         Self {
+            auth_source: AuthSource::Native,
             folder: folder.to_owned(),
             branch: branch.map(str::to_owned),
             program,
@@ -457,6 +504,7 @@ impl Session {
             last_active_seq: 0,
             claude_session_id: None,
             session_name: None,
+            tty_parent: None,
             resume_pending: false,
             restored_status_pending: false,
             fallback_dismissed: false,
@@ -488,6 +536,7 @@ impl Session {
 /// A group of sessions with a name the user chose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workspace {
+    pub worktree_layout: discover::WorktreeLayout,
     pub name: String,
     pub sessions: Vec<Session>,
     /// The tab shown when this workspace is selected.
@@ -508,6 +557,7 @@ impl Workspace {
     pub fn new(name: &str, sessions: Vec<Session>) -> Self {
         Self {
             name: name.to_owned(),
+            worktree_layout: Default::default(),
             sessions,
             selected: 0,
             folder: None,
@@ -543,11 +593,28 @@ impl Workspace {
         self.sessions.iter().take_while(|s| s.pinned).count()
     }
 
+    fn persistent_tabs(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.iter().filter(|s| s.tty_parent.is_none())
+    }
+
+    fn persistent_selection(&self) -> usize {
+        let target = self
+            .current()
+            .and_then(|s| s.tty_parent)
+            .and_then(|id| self.sessions.iter().position(|s| s.live == Some(id)))
+            .unwrap_or(self.selected);
+        self.sessions
+            .iter()
+            .take(target)
+            .filter(|s| s.tty_parent.is_none())
+            .count()
+    }
+
     /// Pins or unpins the tab at `index`, moving it into the pinned/unpinned
     /// partition while keeping `self.selected` tracking the same tab.
     /// Returns the tab's new index, or `None` if `index` is out of range.
     pub fn set_pinned(&mut self, index: usize, pinned: bool) -> Option<usize> {
-        if index >= self.sessions.len() {
+        if index >= self.sessions.len() || self.sessions[index].tty_parent.is_some() {
             return None;
         }
         if self.sessions[index].pinned == pinned {
@@ -787,16 +854,15 @@ pub(crate) struct QuitDialog {
 }
 
 pub struct Hangar {
-    pub workspaces: Vec<Workspace>,
-    pub selected: usize,
-    /// Text of the sidebar filter. It hides rows; it does not change `selected`.
-    pub filter: String,
+    hive: Option<hive_view::Panel>,
+    hive_link: Option<hive_view::Link>,
+    panel: profile_view::Panel,
+    profiles: Vec<ProfileState>,
+    profile_index: usize,
     /// The "New workspace" / "Workspace settings" dialog, while it is open.
     form: Option<Form>,
     /// The `⌘⌥T` Quick Tab Picker dialog, while it is open.
     pub(crate) quick_tab_picker: Option<QuickTabPicker>,
-    /// Recently closed tabs stack (LIFO across workspaces, capped at [`MAX_CLOSED_TABS`]).
-    pub(crate) closed_tabs: Vec<ClosedTab>,
     /// Workspace index waiting for close confirmation (has active sessions).
     pub(crate) close_confirm: Option<usize>,
     /// Whether the App Settings dialog (`⌘,`) is open.
@@ -827,8 +893,6 @@ pub struct Hangar {
     pub(crate) workspace_menu: Option<WorkspaceContextMenu>,
     /// The sidebar workspace sort popover menu is open.
     pub(crate) workspace_sort_menu: bool,
-    /// Ordering mode for the unpinned workspaces in the sidebar.
-    pub workspace_sort: SortOrder,
     /// Monotonic counter bumped on workspace/tab selection, creation, and status changes.
     activity_clock: u64,
     /// The "Go to tab" (`⌘P`) modal, while it is open.
@@ -872,12 +936,17 @@ impl Default for Hangar {
 impl Hangar {
     pub fn new(workspaces: Vec<Workspace>) -> Self {
         Self {
-            workspaces,
-            selected: 0,
-            filter: String::new(),
+            hive: None,
+            hive_link: None,
+            panel: Default::default(),
+            profiles: vec![ProfileState {
+                workspaces,
+                ..Default::default()
+            }],
+            profile_index: 0,
             form: None,
             quick_tab_picker: None,
-            closed_tabs: Vec::new(),
+
             close_confirm: None,
             app_settings_open: false,
             tab_settings_open: false,
@@ -893,7 +962,6 @@ impl Hangar {
             tab_menu: None,
             workspace_menu: None,
             workspace_sort_menu: false,
-            workspace_sort: SortOrder::Manual,
             activity_clock: 0,
             picker: None,
             telemetry: None,
@@ -910,7 +978,10 @@ impl Hangar {
     }
 
     fn has_modal_open(&self) -> bool {
-        self.form.is_some()
+        self.panel.page != profile_view::Page::Closed
+            || self.panel.login.is_some()
+            || self.hive.is_some()
+            || self.form.is_some()
             || self.quick_tab_picker.is_some()
             || self.close_confirm.is_some()
             || self.app_settings_open
@@ -1084,7 +1155,8 @@ impl Hangar {
     }
 
     pub fn current_mut(&mut self) -> Option<&mut Workspace> {
-        self.workspaces.get_mut(self.selected)
+        let index = self.selected;
+        self.workspaces.get_mut(index)
     }
 
     /// Where new tabs of the current workspace start.
@@ -1188,7 +1260,7 @@ impl Hangar {
     /// directly and return `None`. The selected tab stays selected; when it is
     /// the removed one, the tab that takes its place is.
     pub fn close_session(&mut self, index: usize) -> Option<Session> {
-        let workspace = self.workspaces.get_mut(self.selected)?;
+        let workspace = self.current_mut()?;
         if index >= workspace.sessions.len() || workspace.sessions[index].pinned {
             return None;
         }
@@ -1203,37 +1275,24 @@ impl Hangar {
     }
 
     /// Resolves the effective Auto-Ask value and source for `(ws_idx, tab_idx)`
-    /// across Global (`bool`) → Workspace (`FeatureFlag`) → Tab (`FeatureFlag`).
+    /// across Global (`bool`) → Profile → Workspace (`FeatureFlag`) → Tab (`FeatureFlag`).
     pub fn resolve_auto_nudge(&self, ws_idx: usize, tab_idx: usize) -> (bool, AutoNudgeSource) {
-        let global = self.features.auto_nudge;
-        let Some(ws) = self.workspaces.get(ws_idx) else {
-            return (global, AutoNudgeSource::Global);
-        };
-        let ws_flag = ws.features.auto_nudge;
-        let tab_flag = ws
-            .sessions
-            .get(tab_idx)
-            .map_or(FeatureFlag::Inherit, |s| s.features.auto_nudge);
-        match tab_flag {
-            FeatureFlag::On => (true, AutoNudgeSource::Tab),
-            FeatureFlag::Off => (false, AutoNudgeSource::Tab),
-            FeatureFlag::Inherit => match ws_flag {
-                FeatureFlag::On => (true, AutoNudgeSource::Workspace),
-                FeatureFlag::Off => (false, AutoNudgeSource::Workspace),
-                FeatureFlag::Inherit => (global, AutoNudgeSource::Global),
-            },
-        }
+        self.effective(self.features.auto_nudge, ws_idx, Some(tab_idx))
     }
 
     /// Collects `(global_default, vec![(session_id, effective_enabled)])` for
     /// syncing to `hangard`.
     fn auto_nudge_sync_payload(&self) -> (bool, Vec<(SessionId, bool)>) {
         let mut sessions = Vec::new();
-        for (ws_idx, ws) in self.workspaces.iter().enumerate() {
-            for (tab_idx, tab) in ws.sessions.iter().enumerate() {
-                if let Some(id) = tab.live {
-                    let (eff, _) = self.resolve_auto_nudge(ws_idx, tab_idx);
-                    sessions.push((id, eff));
+        for profile in &self.profiles {
+            for (wi, ws) in profile.workspaces.iter().enumerate() {
+                for (ti, tab) in ws.sessions.iter().enumerate() {
+                    if let Some(id) = tab.live.filter(|_| tab.tty_parent.is_none()) {
+                        sessions.push((
+                            id,
+                            profile.effective(self.features.auto_nudge, wi, Some(ti)).0,
+                        ));
+                    }
                 }
             }
         }
@@ -1267,7 +1326,7 @@ impl Hangar {
 
     /// Toggles the pinned state of `tab_index` in the current workspace.
     pub fn toggle_session_pinned(&mut self, tab_index: usize) -> Option<usize> {
-        let workspace = self.workspaces.get_mut(self.selected)?;
+        let workspace = self.current_mut()?;
         let pinned = !workspace.sessions.get(tab_index)?.pinned;
         workspace.set_pinned(tab_index, pinned)
     }
@@ -1412,7 +1471,7 @@ impl Hangar {
             self.form = None;
         }
         self.close_confirm = None;
-        if self.workspaces.is_empty() {
+        if self.workspaces.is_empty() && self.profile.native() {
             let home = Session::new("~", None, Program::Shell, Status::Idle);
             self.workspaces.push(Workspace::new("~", vec![home]));
             self.selected = 0;
@@ -1421,7 +1480,7 @@ impl Hangar {
             if index < self.selected {
                 self.selected -= 1;
             }
-            self.selected = self.selected.min(self.workspaces.len() - 1);
+            self.selected = self.selected.min(self.workspaces.len().saturating_sub(1));
         }
         live_ids
     }
@@ -1451,17 +1510,18 @@ impl Hangar {
     /// restores exact workspace ordering, selection, and live session IDs.
     fn daemon_layout(&self) -> DaemonLayout {
         DaemonLayout {
+            snapshot: serde_json::to_value(self.saved()).ok(),
             selected: self.selected,
             workspaces: self
-                .workspaces
+                .profiles
                 .iter()
+                .flat_map(|p| &p.workspaces)
                 .map(|w| DaemonWorkspaceLayout {
                     name: w.name.clone(),
                     folder: w.folder.clone(),
-                    selected: w.selected,
+                    selected: w.persistent_selection(),
                     tabs: w
-                        .sessions
-                        .iter()
+                        .persistent_tabs()
                         .map(|s| DaemonTabLayout {
                             folder: s.path.clone(),
                             live: s.live,
@@ -1474,59 +1534,142 @@ impl Hangar {
 
     /// Reconstructs workspaces and seamlessly re-attaches all live sessions
     /// currently owned by `hangard`.
-    fn reattach_from_daemon(status: &DaemonStatus, sessions: &Sessions) -> Self {
+    fn reattach_from_daemon(
+        status: &DaemonStatus,
+        sessions: &Sessions,
+        disk: Option<&Saved>,
+    ) -> Self {
         let mut by_id: std::collections::BTreeMap<SessionId, &daemon::SessionInfo> =
             status.sessions.iter().map(|s| (s.id, s)).collect();
-        let mut workspaces: Vec<Workspace> = Vec::new();
-        let mut selected = 0usize;
-
+        let saved = status
+            .layout
+            .as_ref()
+            .and_then(|l| l.snapshot.as_ref())
+            .and_then(|v| serde_json::from_value::<Saved>(v.clone()).ok())
+            .filter(Saved::valid);
+        let has_snapshot = saved.is_some();
+        let mut hangar = match saved.as_ref().or(disk) {
+            // Slot IDs are positional. Keep the daemon's order even when the
+            // restored status or folder would sort differently on a cold start.
+            Some(snapshot) => {
+                Self::restore_profiles(snapshot, |path| sessions.shown_folder(path), false)
+            }
+            None => Self::new(vec![]),
+        };
         if let Some(layout) = &status.layout {
-            for ws_layout in &layout.workspaces {
-                let mut ws_sessions = Vec::new();
-                for tab in &ws_layout.tabs {
-                    if let Some(id) = tab.live {
-                        if let Some(info) = by_id.remove(&id) {
-                            ws_sessions.push(sessions.attach_existing(info));
-                            continue;
+            // Older test/standalone clients can supply just a placement map.
+            if !has_snapshot && disk.is_none() {
+                for w in &layout.workspaces {
+                    let mut ws = Workspace::new(
+                        &w.name,
+                        w.tabs
+                            .iter()
+                            .map(|t| {
+                                let mut s = Session::new(
+                                    &t.folder
+                                        .as_deref()
+                                        .map_or_else(|| "~".into(), |p| sessions.shown_folder(p)),
+                                    None,
+                                    Program::Shell,
+                                    Status::Idle,
+                                );
+                                s.path.clone_from(&t.folder);
+                                s
+                            })
+                            .collect(),
+                    );
+                    ws.folder.clone_from(&w.folder);
+                    ws.selected = w.selected.min(ws.sessions.len().saturating_sub(1));
+                    hangar.workspaces.push(ws);
+                }
+                hangar.selected = layout
+                    .selected
+                    .min(hangar.workspaces.len().saturating_sub(1));
+            }
+            // A disk fallback has no live slot map. Avoid joining two
+            // independent snapshots by position.
+            let mut positions = layout
+                .workspaces
+                .iter()
+                .filter(|_| has_snapshot || disk.is_none());
+            for profile in &mut hangar.profiles {
+                for ws in &mut profile.workspaces {
+                    let Some(slots) = positions.next() else { break };
+                    if slots.name != ws.name {
+                        continue;
+                    }
+                    for (slot, tab) in slots.tabs.iter().zip(&mut ws.sessions) {
+                        let Some(id) = slot.live else { continue };
+                        if let Some(info) = by_id.get(&id).filter(|i| {
+                            i.binding.profile_id == profile.profile.id
+                                && i.binding.auth_source == tab.auth_source
+                        }) {
+                            let mut attached = sessions.attach_existing(info);
+                            attached.pinned = tab.pinned;
+                            attached.features = tab.features;
+                            attached.claude_session_id = tab.claude_session_id.take();
+                            attached.session_name = tab.session_name.take();
+                            *tab = attached;
+                            by_id.remove(&id);
                         }
                     }
-                    let shown = tab
-                        .folder
-                        .as_deref()
-                        .map_or_else(|| "~".to_owned(), |p| sessions.shown_folder(p));
-                    let mut placeholder = Session::new(&shown, None, Program::Shell, Status::Idle);
-                    placeholder.path.clone_from(&tab.folder);
-                    ws_sessions.push(placeholder);
-                }
-                if !ws_sessions.is_empty() {
-                    let mut ws = Workspace::new(&ws_layout.name, ws_sessions);
-                    ws.folder.clone_from(&ws_layout.folder);
-                    ws.selected = ws_layout.selected.min(ws.sessions.len().saturating_sub(1));
-                    workspaces.push(ws);
                 }
             }
-            selected = layout.selected;
         }
-
-        // Attach any live sessions not present in the saved layout (e.g. spawned via CLI).
+        // Never match a same-named workspace across profile boundaries.
         for info in by_id.into_values() {
+            if !info.binding.valid() {
+                continue;
+            }
+            let index = hangar
+                .profiles
+                .iter()
+                .position(|p| p.profile.id == info.binding.profile_id)
+                .unwrap_or_else(|| {
+                    let mut p = ProfileState::default();
+                    p.profile.id = info.binding.profile_id.clone();
+                    p.profile.source = info.binding.auth_source;
+                    p.profile.name = format!("Recovered {}", &info.binding.profile_id[..8]);
+                    hangar.profiles.push(p);
+                    hangar.profiles.len() - 1
+                });
+            let list = &mut hangar.profiles[index].workspaces;
             let attached = sessions.attach_existing(info);
-            if let Some(ws) = workspaces.iter_mut().find(|w| w.name == info.workspace) {
+            if let Some(ws) = list.iter_mut().find(|w| w.name == info.workspace) {
+                if !has_snapshot && disk.is_some() {
+                    if let Some(tab) = ws.sessions.iter_mut().find(|t| {
+                        t.live.is_none()
+                            && t.path.as_ref() == Some(&info.folder)
+                            && t.auth_source == info.binding.auth_source
+                            && t.claude_session_id.is_none()
+                    }) {
+                        let mut attached = attached;
+                        attached.features = tab.features;
+                        attached.pinned = tab.pinned;
+                        *tab = attached;
+                        continue;
+                    }
+                }
                 ws.sessions.push(attached);
             } else {
-                let name = if info.workspace.is_empty() {
-                    "home".to_owned()
-                } else {
-                    info.workspace.clone()
-                };
-                let mut ws = Workspace::new(&name, vec![attached]);
+                let mut ws = Workspace::new(
+                    if info.workspace.is_empty() {
+                        "home"
+                    } else {
+                        &info.workspace
+                    },
+                    vec![attached],
+                );
                 ws.folder = Some(info.folder.clone());
-                workspaces.push(ws);
+                list.push(ws);
             }
         }
-
-        let mut hangar = Self::new(workspaces);
-        hangar.selected = selected.min(hangar.workspaces.len().saturating_sub(1));
+        if hangar.profiles[0].workspaces.is_empty() && hangar.profiles[0].profile.native() {
+            hangar.profiles[0].workspaces.push(Workspace::new(
+                "home",
+                vec![Session::new("~", None, Program::Shell, Status::Idle)],
+            ));
+        }
         hangar.daemon_connected = true;
         hangar.daemon_pid = Some(status.daemon_pid);
         hangar
@@ -1534,7 +1677,25 @@ impl Hangar {
 
     /// What of this is there again after a restart.
     fn saved(&self) -> Saved {
+        let font_size =
+            ((self.font_size - FONT_SIZE_DEFAULT).abs() > f32::EPSILON).then_some(self.font_size);
+        Saved {
+            active: Self::save_desk(self),
+            profile_index: self.profile_index,
+            inactive: self
+                .profiles
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != self.profile_index)
+                .map(|(_, p)| Self::save_desk(p))
+                .collect(),
+            features: self.features,
+            font_size,
+        }
+    }
+    fn save_desk(desk: &ProfileState) -> SavedDesk {
         let tab = |session: &Session| SavedTab {
+            auth_source: session.auth_source,
             folder: session.path.clone(),
             pinned: session.pinned,
             claude_session_id: session.claude_session_id.clone(),
@@ -1545,33 +1706,54 @@ impl Hangar {
             features: session.features,
         };
         let workspace = |workspace: &Workspace| SavedWorkspace {
+            worktree_layout: workspace.worktree_layout,
             name: workspace.name.clone(),
             folder: workspace.folder.clone(),
-            selected: workspace.selected,
+            selected: workspace.persistent_selection(),
             pinned: workspace.pinned,
             tab_sort: workspace.tab_sort,
             features: workspace.features,
-            tabs: workspace.sessions.iter().map(tab).collect(),
+            tabs: workspace.persistent_tabs().map(tab).collect(),
         };
-        let font_size =
-            ((self.font_size - FONT_SIZE_DEFAULT).abs() > f32::EPSILON).then_some(self.font_size);
-        Saved {
-            selected: self.selected,
-            workspaces: self.workspaces.iter().map(workspace).collect(),
-            font_size,
-            workspace_sort: self.workspace_sort,
-            features: self.features,
+        SavedDesk {
+            profile: desk.profile.clone(),
+            filter: desk.filter.clone(),
+            selected: desk.selected,
+            workspaces: desk.workspaces.iter().map(workspace).collect(),
+            workspace_sort: desk.workspace_sort,
         }
     }
 
     /// The window as `saved` has it, with no shell yet. A place beyond the
     /// end is the last one, and every workspace has a tab.
     fn restored(saved: &Saved, shown: impl Fn(&Path) -> String) -> Self {
+        Self::restore_profiles(saved, shown, true)
+    }
+    fn restore_profiles(saved: &Saved, shown: impl Fn(&Path) -> String, sort: bool) -> Self {
+        let mut hangar = Self::restore_desk(&saved.active, &shown, sort);
+        hangar.features = saved.features;
+        if let Some(size) = saved.font_size {
+            hangar.set_font_size(size);
+        }
+        for (index, next) in saved.inactive.iter().enumerate() {
+            let mut other = Self::restore_desk(next, &shown, sort);
+            hangar.activity_clock = hangar.activity_clock.max(other.activity_clock);
+            let dest = if index < saved.profile_index {
+                index
+            } else {
+                index + 1
+            };
+            hangar.profiles.insert(dest, other.profiles.remove(0));
+        }
+        hangar.profile_index = saved.profile_index.min(hangar.profiles.len() - 1);
+        hangar
+    }
+    fn restore_desk(saved: &SavedDesk, shown: &impl Fn(&Path) -> String, sort: bool) -> Self {
         let tab = |saved: &SavedTab| {
             let folder = saved
                 .folder
                 .as_deref()
-                .map_or_else(|| "~".to_owned(), &shown);
+                .map_or_else(|| "~".to_owned(), shown);
             let claude_session_id = saved
                 .claude_session_id
                 .as_deref()
@@ -1596,6 +1778,7 @@ impl Hangar {
             session.claude_session_id = claude_session_id;
             session.session_name = session_name;
             session.features = saved.features;
+            session.auth_source = saved.auth_source;
             session.restored_status_pending = session.status != Status::Idle
                 || session.task_summary.is_some()
                 || session.claude_session_id.is_some();
@@ -1605,6 +1788,7 @@ impl Hangar {
             let mut sessions: Vec<Session> = saved.tabs.iter().map(tab).collect();
             if sessions.is_empty() {
                 let default_tab = SavedTab {
+                    auth_source: Default::default(),
                     folder: saved.folder.clone(),
                     pinned: false,
                     claude_session_id: None,
@@ -1624,9 +1808,12 @@ impl Hangar {
             workspace.selected = saved.selected.min(workspace.sessions.len() - 1);
             workspace.pinned = saved.pinned;
             workspace.tab_sort = saved.tab_sort;
+            workspace.worktree_layout = saved.worktree_layout;
             workspace.features = saved.features;
-            workspace.normalize_pinned();
-            workspace.apply_tab_sort();
+            if sort {
+                workspace.normalize_pinned();
+                workspace.apply_tab_sort();
+            }
             workspace
         };
         let mut workspaces: Vec<Workspace> = saved.workspaces.iter().map(workspace).collect();
@@ -1637,74 +1824,113 @@ impl Hangar {
             max_seq = max_seq.max(ws.sessions.len() as u64);
         }
         let mut hangar = Self::new(workspaces);
-        hangar.features = saved.features;
+        hangar.profile = saved.profile.clone();
+        hangar.filter.clone_from(&saved.filter);
+        let source = hangar.profile.source;
+        if !hangar.profile.native() {
+            for t in hangar.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+                if t.auth_source == AuthSource::Native {
+                    t.auth_source = source
+                }
+            }
+        }
         hangar.activity_clock = max_seq;
         hangar.selected = saved
             .selected
             .min(hangar.workspaces.len().saturating_sub(1));
         hangar.workspace_sort = saved.workspace_sort;
-        hangar.normalize_pinned_workspaces();
-        hangar.apply_workspace_sort();
-        if let Some(font_size) = saved.font_size {
-            hangar.set_font_size(font_size);
+        if sort {
+            hangar.normalize_pinned_workspaces();
+            hangar.apply_workspace_sort();
         }
+
         hangar
     }
 
     /// Starts the shell of the shown tab, if it has none. Every way to show a
     /// tab comes through here.
     fn start_shown(&mut self, sessions: &Sessions) {
-        let Some(workspace) = self.workspaces.get_mut(self.selected) else {
+        let mut binding = self.profile.binding();
+        let Some(workspace) = self.current_mut() else {
             return;
         };
         let ws_name = workspace.name.clone();
         if let Some(session) = workspace.sessions.get_mut(workspace.selected) {
             if session.live.is_none() {
-                let started = sessions.open(session.path.as_deref(), Some(&ws_name));
+                binding.auth_source = session.auth_source;
+                let started =
+                    sessions.spawn_bound(session.path.as_deref(), Some(&ws_name), true, &binding);
                 apply_started_session(session, started);
             }
         }
-        let (global, map) = self.auto_nudge_sync_payload();
-        sessions.sync_auto_nudge(global, map);
+    }
+
+    fn resume_command(binding: &Binding, id: &str) -> String {
+        if binding.auth_source.native() {
+            format!("claude --resume {id}\r")
+        } else {
+            format!("\"$HANGAR_CLAUDE\" --resume {id}\r")
+        }
     }
 
     /// Background-starts every saved Claude Code tab across all workspaces and
     /// writes `claude --resume <id>` to its PTY so all Claude sessions resume
     /// immediately on launch while hidden background tabs stay silent.
     fn resume_saved_claude_tabs(&mut self, sessions: &Sessions) {
-        let selected_ws = self.selected;
-        for (ws_idx, workspace) in self.workspaces.iter_mut().enumerate() {
-            let ws_name = workspace.name.clone();
-            let selected_tab = workspace.selected;
-            for (tab_idx, session) in workspace.sessions.iter_mut().enumerate() {
-                let Some(claude_id) = session.claude_session_id.clone() else {
-                    continue;
-                };
-                if !claude_session::is_valid_session_id(&claude_id) {
-                    continue;
-                }
-                let is_shown = ws_idx == selected_ws && tab_idx == selected_tab;
-                if session.live.is_none() {
-                    let started =
-                        sessions.start_in(session.path.as_deref(), Some(&ws_name), is_shown);
+        for (pi, desk) in self.profiles.iter_mut().enumerate() {
+            let selected_ws = desk.selected;
+            let mut binding = desk.profile.binding();
+            for (ws_idx, workspace) in desk.workspaces.iter_mut().enumerate() {
+                let ws_name = workspace.name.clone();
+                let selected_tab = workspace.selected;
+                for (tab_idx, session) in workspace.sessions.iter_mut().enumerate() {
+                    let Some(claude_id) = session.claude_session_id.clone() else {
+                        continue;
+                    };
+                    if !claude_session::is_valid_session_id(&claude_id) {
+                        continue;
+                    }
+                    if session.live.is_some() {
+                        continue;
+                    }
+                    binding.auth_source = session.auth_source;
+                    let is_shown = pi == self.profile_index
+                        && ws_idx == selected_ws
+                        && tab_idx == selected_tab;
+                    let started = sessions.spawn_bound(
+                        session.path.as_deref(),
+                        Some(&ws_name),
+                        is_shown,
+                        &binding,
+                    );
                     apply_started_session(session, started);
-                }
-                if let Some(live) = session.live.and_then(|id| sessions.live(id)) {
-                    live.set_visible(is_shown);
-                    let cmd = format!("claude --resume {claude_id}\r");
-                    let _ = live.write_bytes(cmd.as_bytes());
-                    session.resume_pending = true;
+                    if let Some(live) = session.live.and_then(|id| sessions.live(id)) {
+                        live.set_visible(is_shown);
+                        let cmd = Self::resume_command(&binding, &claude_id);
+                        let _ = live.write_bytes(cmd.as_bytes());
+                        session.resume_pending = true;
+                    }
                 }
             }
         }
     }
 
     fn shown_live(&self) -> Option<SessionId> {
+        if self.panel.login.is_some() {
+            return self.panel.login;
+        }
         self.current()
             .and_then(Workspace::current)
             .and_then(|session| session.live)
     }
 
+    fn in_owner(&mut self, id: SessionId, apply: impl FnOnce(&mut Self)) {
+        if let Some(owner) = self.owner(id) {
+            let prev = std::mem::replace(&mut self.profile_index, owner);
+            apply(self);
+            self.profile_index = prev;
+        }
+    }
     fn live_session(&mut self, id: SessionId) -> Option<&mut Session> {
         self.workspaces
             .iter_mut()
@@ -1714,8 +1940,9 @@ impl Hangar {
 
     /// Whether the tab of the session `id` shows another folder or branch than this.
     fn is_elsewhere(&self, id: SessionId, path: &Path, branch: Option<&str>) -> bool {
-        self.workspaces
+        self.profiles
             .iter()
+            .flat_map(|p| &p.workspaces)
             .flat_map(|workspace| &workspace.sessions)
             .any(|session| {
                 session.live == Some(id)
@@ -1754,8 +1981,9 @@ impl Hangar {
         report: Option<&ProgramStatus>,
         detected_claude: Option<&ClaudeSessionInfo>,
     ) -> bool {
-        self.workspaces
+        self.profiles
             .iter()
+            .flat_map(|p| &p.workspaces)
             .flat_map(|workspace| &workspace.sessions)
             .any(|session| {
                 if session.live != Some(id) {
@@ -1841,11 +2069,18 @@ impl Hangar {
         }
     }
 
+    fn reveal_waiting_workspace(&mut self) {
+        if !self.filter.is_empty() && !self.visible().contains(&self.selected) {
+            self.filter.clear();
+        }
+    }
+
     /// Jumps to the next waiting session, in any workspace.
     pub fn select_next_waiting(&mut self) {
         if let Some((workspace, session)) = self.next_waiting() {
             let seq = self.next_activity_seq();
             self.selected = workspace;
+            self.reveal_waiting_workspace();
             let ws = &mut self.workspaces[workspace];
             ws.selected = session;
             ws.last_active_seq = seq;
@@ -2125,8 +2360,26 @@ pub fn live_app_auto_daemon(
     notifier: Arc<dyn notify::Notifier>,
     socket_path: PathBuf,
 ) -> WeaveApp {
+    // The opt-in preview launcher runs alongside an installed Hangar. Never
+    // restore live sessions from its layout or claim its GUI control socket.
+    let preview =
+        std::env::var_os("HANGAR_HIVE_PREVIEW").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let file = file.map(|path| {
+        if preview {
+            path.with_file_name("hive-preview-workspaces.json")
+        } else {
+            path
+        }
+    });
     let client = match DaemonClient::connect_or_spawn(&socket_path) {
         Ok(client) => Some(Arc::new(client)),
+        Err(err) if err.to_string().contains("protocol version mismatch") => {
+            eprintln!("hangar: {err}. Save your running tasks and stop the old hangard before reopening Hangar.");
+            return WeaveApp::new(wake, |cx| {
+                cx.title("Hangar · Daemon update required");
+                view::daemon_upgrade
+            });
+        }
         Err(err) => {
             eprintln!(
                 "hangar: cannot connect or spawn hangard at {}: {err}; using in-process sessions",
@@ -2135,7 +2388,13 @@ pub fn live_app_auto_daemon(
             None
         }
     };
-    let control_socket = file.as_ref().map(|_| control::default_socket_path());
+    let control_socket = file.as_ref().map(|_| {
+        if preview {
+            control::client_socket_path()
+        } else {
+            control::default_socket_path()
+        }
+    });
     window(
         wake,
         launch,
@@ -2239,6 +2498,13 @@ fn window(
         let (answered, answers) = cx.channel::<Answer>();
         let (telemetry_tx, telemetry_rx) = cx.channel::<TelemetrySnapshot>();
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
+        let (profile_tx, profile_rx) = cx.channel::<profile_view::Reply>();
+        let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
+        let hive_link = daemon_client.as_ref().map(|client| hive_view::Link {
+            socket: client.socket_path().to_owned(),
+            tx: hive_tx,
+            clipboard: clipboard.clone(),
+        });
         let (control_tx, control_rx) = cx.channel::<control::ControlEnvelope>();
         let control_server = control_socket.and_then(|socket_path| {
             let tx = control_tx.clone();
@@ -2275,7 +2541,7 @@ fn window(
         let kept_for_dedupe = kept.clone();
         let daemon_status = sessions.daemon_status();
         let mut hangar = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
-            Hangar::reattach_from_daemon(&status, &sessions)
+            Hangar::reattach_from_daemon(&status, &sessions, kept.as_ref())
         } else {
             let mut h = match kept {
                 Some(saved) => Hangar::restored(&saved, |path| sessions.shown_folder(path)),
@@ -2288,15 +2554,27 @@ fn window(
             h.daemon_pid = sessions.daemon_pid();
             h
         };
+        hangar.panel.tx = Some(profile_tx);
+        hangar.hive_link = hive_link;
         sessions.set_font_size(hangar.font_size);
-        hangar.start_shown(&sessions);
         hangar.resume_saved_claude_tabs(&sessions);
+        hangar.start_shown(&sessions);
         let first = hangar.shown_live();
         if sessions.is_daemon_connected() {
             sessions.save_daemon_layout(hangar.daemon_layout());
         }
         let (state, set_state) = signal(hangar);
         if sessions.is_daemon_connected() {
+            // Covers non-focused RPC opens, reattach and background tabs too.
+            let nudge_sessions = Rc::clone(&sessions);
+            let last_flags = RefCell::new(None);
+            effect(move || {
+                let next = state.with(Hangar::auto_nudge_sync_payload);
+                if last_flags.borrow().as_ref() != Some(&next) {
+                    last_flags.replace(Some(next.clone()));
+                    nudge_sessions.sync_auto_nudge(next.0, next.1);
+                }
+            });
             let layout_sessions = Rc::clone(&sessions);
             let last_layout = std::cell::RefCell::new(None::<DaemonLayout>);
             effect(move || {
@@ -2339,15 +2617,36 @@ fn window(
             if state.with(|hangar| hangar.shown_live() == Some(id)) {
                 live.refresh();
             }
+            if state.with(|h| h.panel.login == Some(id)) {
+                if let Some(exit) = live.exit() {
+                    profile_view::finish_login(
+                        (state, set_state),
+                        &woken_sessions,
+                        exit == ExitStatus::Code(0),
+                    );
+                }
+                return;
+            }
+            if woken_sessions.is_tty(id) {
+                if let Some(exit) = live.exit() {
+                    tty::finish((state, set_state), &woken_sessions, id, Some(exit));
+                }
+                return;
+            }
             woken_sessions.sync_remote_location(id);
             let path = live.folder();
             let branch = live.branch();
             // Most wakes are for output, and change nothing of the window.
             if state.with(|hangar| hangar.is_elsewhere(id, &path, branch.as_deref())) {
                 let folder = woken_sessions.shown_folder(&path);
-                set_state.update(|hangar| hangar.session_moved(id, path, folder, branch));
+                set_state.update(|hangar| {
+                    hangar.in_owner(id, |h| h.session_moved(id, path, folder, branch))
+                });
             }
             let (exit, report) = live.program_status();
+            if exit.is_some() {
+                tty::cancel_children((state, set_state), &woken_sessions, id);
+            }
             let claude_info = live.claude_session();
             let nudge_notice = woken_sessions.take_auto_nudge_notice(id);
             if nudge_notice.is_some()
@@ -2357,20 +2656,34 @@ fn window(
             {
                 let mut pending = None;
                 set_state.update(|hangar| {
-                    hangar.session_changed(id, exit, report.as_ref(), claude_info.as_ref());
-                    if let Some(notice) = nudge_notice {
+                    let active = hangar.profile_index;
+                    hangar.in_owner(id, |hangar| {
+                        hangar.session_changed(id, exit, report.as_ref(), claude_info.as_ref());
+                        if let Some(notice) = nudge_notice {
+                            if let Some(session) = hangar.live_session(id) {
+                                session.auto_nudge_notice = Some(notice);
+                            }
+                        }
+                        let background = active != hangar.profile_index;
+                        let name = hangar.profile.name.clone();
+                        let is_active = !background && hangar.shown_live() == Some(id);
                         if let Some(session) = hangar.live_session(id) {
-                            session.auto_nudge_notice = Some(notice);
+                            let mut tracker = notify_tracker.borrow_mut();
+                            if notify::os_notifications_enabled() {
+                                tracker.set_window_focused(notify::app_is_active());
+                            }
+                            pending =
+                                tracker.check(id, is_active, session, std::time::Instant::now());
+                            if let Some(n) = &mut pending {
+                                if background {
+                                    n.title = format!("Hangar · {name}");
+                                    n.body = format!("Session · {}", session.status.label());
+                                } else if hangar.profiles.len() > 1 {
+                                    n.title = format!("{name} · {}", n.title);
+                                }
+                            }
                         }
-                    }
-                    let is_active = hangar.shown_live() == Some(id);
-                    if let Some(session) = hangar.live_session(id) {
-                        let mut tracker = notify_tracker.borrow_mut();
-                        if notify::os_notifications_enabled() {
-                            tracker.set_window_focused(notify::app_is_active());
-                        }
-                        pending = tracker.check(id, is_active, session, std::time::Instant::now());
-                    }
+                    });
                 });
                 if let Some(notification) = pending {
                     notify_sink.send(&notification);
@@ -2386,11 +2699,18 @@ fn window(
                 hangar.telemetry = Some(snapshot);
             });
         });
+        cx.receive(profile_rx, move |reply| {
+            set_state.update(|h| profile_view::receive(h, reply))
+        });
+        cx.receive(hive_rx, move |reply| {
+            set_state.update(|hangar| hive_view::receive(hangar, reply));
+        });
         let reap_sessions = Rc::clone(&sessions);
         cx.receive(sys_rx, move |snapshot| {
             reap_sessions.reap_expired_parked(Instant::now());
             set_state.update(|hangar| {
                 hangar.sys_metrics = Some(snapshot);
+                hive_view::refresh_if_open(hangar);
             });
         });
         let ctl_sessions = Rc::clone(&sessions);
@@ -2438,6 +2758,14 @@ fn keeper(file: PathBuf) -> (Option<Saved>, Option<Saver>) {
     let kept = match store::load(&file) {
         Loaded::Nothing => None,
         Loaded::Saved(saved) => Some(saved),
+        Loaded::Legacy(saved) => {
+            let saver = Saver::migrate(file, &saved)
+                .map_err(|e| {
+                    eprintln!("hangar: cannot migrate workspaces, changes are not saved: {e}")
+                })
+                .ok();
+            return (Some(saved), saver);
+        }
         Loaded::LeaveAlone(reason) => {
             eprintln!("hangar: {} {reason}; changes are not saved", file.display());
             return (None, None);
@@ -2455,14 +2783,38 @@ fn view_of(
     ui: Ui,
     first: Option<SessionId>,
 ) -> impl Fn() -> view::V {
-    cx.title("hangar");
+    cx.title(if instance_name() == "hangar-preview" {
+        "Hangar Preview"
+    } else {
+        "Hangar"
+    });
     let focus_queue: FocusQueue = Rc::new(RefCell::new(None));
     let strip = state.with(|hangar| hangar.strip_ctl.clone());
+    let reveal_queue = Rc::clone(&focus_queue);
+    let last = RefCell::new(None);
+    effect(move || {
+        let selection = state.with(|a| {
+            (
+                a.profile_index,
+                a.selected,
+                a.filter.clone(),
+                a.profile.compact,
+                a.window.1,
+            )
+        });
+        if last.borrow().as_ref() != Some(&selection) {
+            if let Some(queue) = &*reveal_queue.borrow() {
+                queue.reveal(&format!("workspace-{}", selection.1));
+            }
+            last.replace(Some(selection));
+        }
+    });
     let attach_strip = strip.clone();
     let attach_ui = ui.clone();
     let attached_queue = Rc::clone(&focus_queue);
     cx.attach_queue(move |queue| {
         attach_strip.attach(queue.clone());
+        queue.reveal(&format!("workspace-{}", state.with(|h| h.selected)));
         if let Some(sessions) = &attach_ui {
             sessions.attach(queue.clone());
             sessions.focus(first);
@@ -2501,6 +2853,10 @@ fn view_of(
         let Some(sessions) = &close_ui else {
             return CloseDecision::Allow;
         };
+        if state.with(|h| h.panel.login.is_some()) {
+            profile_view::finish_login((state, set_state), sessions, false);
+            return CloseDecision::Cancel;
+        }
         let live_sessions = sessions.live_session_count();
         if live_sessions == 0 {
             return CloseDecision::Allow;
@@ -2678,6 +3034,7 @@ pub(crate) fn open_workspace_settings_for(
                 }
             };
             let name = workspace.name.clone();
+            let layout = workspace.worktree_layout;
             let return_focus_to = hangar
                 .filter_focused
                 .get()
@@ -2687,7 +3044,9 @@ pub(crate) fn open_workspace_settings_for(
             hangar.tab_menu = None;
             hangar.workspace_menu = None;
             hangar.workspace_sort_menu = false;
-            hangar.form = Some(Form::for_edit(index, folder, name, return_focus_to));
+            let mut form = Form::for_edit(index, folder, name, return_focus_to);
+            form.layout = layout;
+            hangar.form = Some(form);
         });
         if let (Some(sessions), Some(text)) = (&ui, initial) {
             sessions.list(text);
@@ -2891,7 +3250,12 @@ fn create_workspace((state, set_state): Shared, sessions: &Rc<Sessions>, folder:
     else {
         return;
     };
-    let session = sessions.open(Some(folder), Some(&ws_name));
+    let session = sessions.spawn_bound(
+        Some(folder),
+        Some(&ws_name),
+        true,
+        &state.with(|h| h.profile.binding()),
+    );
     let ui = Some(Rc::clone(sessions));
     show(set_state, &ui, |hangar| {
         let Some(form) = hangar.form.take() else {
@@ -2899,6 +3263,7 @@ fn create_workspace((state, set_state): Shared, sessions: &Rc<Sessions>, folder:
         };
         let mut workspace = Workspace::new(&form.name_for(folder), vec![session]);
         workspace.folder = Some(folder.to_path_buf());
+        workspace.worktree_layout = form.layout;
         hangar.add_workspace(workspace);
         // So that the side bar shows it.
         hangar.filter.clear();
@@ -2919,6 +3284,9 @@ fn save_workspace_settings(
             return;
         };
         let final_name = form.name_for(folder);
+        if let Some(ws) = hangar.workspaces.get_mut(index) {
+            ws.worktree_layout = form.layout;
+        }
         hangar.update_workspace(index, Some(folder.to_path_buf()), Some(&final_name));
         shown = hangar.shown_live();
     });
@@ -2926,18 +3294,40 @@ fn save_workspace_settings(
 }
 
 /// A new tab: a shell in `folder`, or a sample one when nothing runs.
-fn new_session(ui: &Ui, folder: Option<PathBuf>, workspace_name: Option<&str>) -> Session {
-    match ui {
-        Some(sessions) => sessions.open(folder.as_deref(), workspace_name),
-        None => Session::new("~", None, Program::Shell, Status::Idle),
+fn new_session(
+    ui: &Ui,
+    folder: Option<PathBuf>,
+    workspace_name: Option<&str>,
+    binding: Binding,
+) -> Session {
+    if let Some(sessions) = ui {
+        sessions.spawn_bound(folder.as_deref(), workspace_name, true, &binding)
+    } else {
+        let mut tab = Session::new("~", None, Program::Shell, Status::Idle);
+        tab.auth_source = binding.auth_source;
+        tab.path = folder;
+        tab
     }
 }
 
-fn open_tab((state, set_state): Shared, ui: &Ui) -> Action {
+fn open_tab(shared: Shared, ui: &Ui) -> Action {
+    open_tab_as(shared, ui, None)
+}
+fn open_tab_as((state, set_state): Shared, ui: &Ui, source: Option<AuthSource>) -> Action {
     let ui = ui.clone();
     action(move || {
         let (folder, ws_name) = state.with(|h| (h.folder(), h.current().map(|w| w.name.clone())));
-        let session = new_session(&ui, folder, ws_name.as_deref());
+        if ws_name.is_none() {
+            return;
+        }
+        let mut binding = state.with(|h| h.profile.binding());
+        if let Some(method) = source {
+            binding.auth_source = method
+        }
+        if !binding.valid() {
+            return;
+        }
+        let session = new_session(&ui, folder, ws_name.as_deref(), binding);
         show(set_state, &ui, |hangar| hangar.open_session(session));
     })
 }
@@ -3035,7 +3425,12 @@ pub(crate) fn pick_quick_tab_target(
             hangar.select_session(tab_idx);
         });
     } else {
-        let session = new_session(ui, Some(target), Some(&ws_name));
+        let session = new_session(
+            ui,
+            Some(target),
+            Some(&ws_name),
+            state.with(|h| h.profile.binding()),
+        );
         show(set_state, ui, |hangar| {
             hangar.quick_tab_picker = None;
             hangar.select_workspace(ws_idx);
@@ -3078,9 +3473,20 @@ pub(crate) fn create_quick_tab_worktree((state, set_state): Shared, ui: &Ui) {
         });
         return;
     }
-    match discover::ensure_sibling_worktree(&root, &name, None, None) {
+    match discover::ensure_worktree(
+        &root,
+        &name,
+        None,
+        None,
+        state.with(|h| h.workspaces[ws_idx].worktree_layout),
+    ) {
         Ok(wt_path) => {
-            let session = new_session(ui, Some(wt_path), Some(&ws_name));
+            let session = new_session(
+                ui,
+                Some(wt_path),
+                Some(&ws_name),
+                state.with(|h| h.profile.binding()),
+            );
             show(set_state, ui, |hangar| {
                 hangar.quick_tab_picker = None;
                 hangar.select_workspace(ws_idx);
@@ -3142,6 +3548,14 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
     let ui = ui.clone();
     action(move || {
         if let Some(sessions) = &ui {
+            let target = state.with(|h| {
+                let ws = h.current()?;
+                ws.sessions.get(index.unwrap_or(ws.selected))?.live
+            });
+            if let Some(id) = target.filter(|&id| sessions.is_tty(id)) {
+                tty::finish((state, set_state), sessions, id, None);
+                return;
+            }
             sessions.reap_expired_parked(Instant::now());
         }
         let mut closed_ctx = None;
@@ -3165,6 +3579,7 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         if let Some(sessions) = &ui {
             snapshot_live_session(&mut closed, sessions);
             if let Some(id) = closed.live {
+                tty::cancel_children((state, set_state), sessions, id);
                 if closed.exit.is_some() {
                     sessions.hard_close(id);
                     closed.live = None;
@@ -3189,7 +3604,12 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         let next = (empty && ui.is_some()).then(|| {
             let (folder, ws_name) =
                 state.with(|h| (h.folder(), h.current().map(|w| w.name.clone())));
-            new_session(&ui, folder, ws_name.as_deref())
+            new_session(
+                &ui,
+                folder,
+                ws_name.as_deref(),
+                state.with(|h| h.profile.binding()),
+            )
         });
         show(set_state, &ui, |hangar| {
             if let Some(session) = next {
@@ -3249,7 +3669,7 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
     }
     let mut popped = None;
     set_state.update(|hangar| {
-        if hangar.closed_tabs.is_empty() {
+        if hangar.closed_tabs.is_empty() || hangar.workspaces.is_empty() {
             return;
         }
         hangar.tab_list = false;
@@ -3303,15 +3723,19 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if let Some(sessions) = ui {
-            let mut s = sessions.open(target_folder.as_deref(), Some(&ws_name));
+            let mut binding = state.with(|h| h.profile.binding());
+            binding.auth_source = entry.session.auth_source;
+            let mut s =
+                sessions.spawn_bound(target_folder.as_deref(), Some(&ws_name), true, &binding);
             s.session_name = saved_name;
+            s.features = entry.session.features;
             if let Some(cid) = claude_id {
                 s.claude_session_id = Some(cid.clone());
                 s.program = Program::Claude;
                 s.resume_pending = true;
                 s.restored_status_pending = true;
                 if let Some(live) = s.live.and_then(|id| sessions.live(id)) {
-                    let cmd = format!("claude --resume {cid}\r");
+                    let cmd = Hangar::resume_command(&binding, &cid);
                     if live.write_bytes(cmd.as_bytes()).is_ok() {
                         resumed_claude = true;
                     }
@@ -3337,7 +3761,7 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
         let seq = hangar.next_activity_seq();
         restored_session.last_active_seq = seq;
         hangar.selected = ws_idx.min(hangar.workspaces.len().saturating_sub(1));
-        if let Some(ws) = hangar.workspaces.get_mut(hangar.selected) {
+        if let Some(ws) = hangar.current_mut() {
             let insert_at = tab_index.clamp(ws.pinned_count(), ws.sessions.len());
             ws.sessions.insert(insert_at, restored_session);
             ws.selected = insert_at;
@@ -3399,6 +3823,7 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
             hangar.workspace_sort_menu = false;
             hangar.picker = None;
             hangar.tab_settings_open = false;
+            hangar.hive = None;
             hangar.app_settings_open = true;
         });
     })
@@ -3413,20 +3838,16 @@ pub(crate) fn close_app_settings((state, set_state): Shared, ui: &Ui) {
 }
 
 /// Updates the Global (App-level) Auto-Ask default (`On` / `Off`) and syncs to `hangard`.
-pub(crate) fn set_global_auto_nudge((state, set_state): Shared, ui: &Ui, enabled: bool) {
+pub(crate) fn set_global_auto_nudge((_, set_state): Shared, _ui: &Ui, enabled: bool) {
     set_state.update(|hangar| {
         hangar.features.auto_nudge = enabled;
     });
-    if let Some(sessions) = ui {
-        let (global, map) = state.with(Hangar::auto_nudge_sync_payload);
-        sessions.sync_auto_nudge(global, map);
-    }
 }
 
 /// Updates a Workspace's Auto-Ask override (`Inherit` / `On` / `Off`) and syncs to `hangard`.
 pub(crate) fn set_workspace_auto_nudge(
-    (state, set_state): Shared,
-    ui: &Ui,
+    (_, set_state): Shared,
+    _ui: &Ui,
     ws_idx: usize,
     flag: FeatureFlag,
 ) {
@@ -3435,10 +3856,6 @@ pub(crate) fn set_workspace_auto_nudge(
             ws.features.auto_nudge = flag;
         }
     });
-    if let Some(sessions) = ui {
-        let (global, map) = state.with(Hangar::auto_nudge_sync_payload);
-        sessions.sync_auto_nudge(global, map);
-    }
 }
 
 /// Opens the Tab Settings dialog for the active tab.
@@ -3466,8 +3883,8 @@ pub(crate) fn close_tab_settings((state, set_state): Shared, ui: &Ui) {
 
 /// Updates a Tab's Auto-Ask override (`Inherit` / `On` / `Off`) and syncs to `hangard`.
 pub(crate) fn set_tab_auto_nudge(
-    (state, set_state): Shared,
-    ui: &Ui,
+    (_, set_state): Shared,
+    _ui: &Ui,
     ws_idx: usize,
     tab_idx: usize,
     flag: FeatureFlag,
@@ -3477,14 +3894,11 @@ pub(crate) fn set_tab_auto_nudge(
             .workspaces
             .get_mut(ws_idx)
             .and_then(|ws| ws.sessions.get_mut(tab_idx))
+            .filter(|session| session.tty_parent.is_none())
         {
             session.features.auto_nudge = flag;
         }
     });
-    if let Some(sessions) = ui {
-        let (global, map) = state.with(Hangar::auto_nudge_sync_payload);
-        sessions.sync_auto_nudge(global, map);
-    }
 }
 
 /// Dismisses the active tab's inline auto-nudge notice strip (#36).
@@ -3757,7 +4171,14 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             _ => state.with(|hangar| (hangar.folder_of(id), hangar.workspace_name_of(id))),
         };
         sessions.close(id);
-        let next = sessions.open(folder.as_deref(), ws_name.as_deref());
+        let binding = state.with(|h| {
+            let mut b = h.profile.binding();
+            if let Some((w, t)) = find_session_location(h, id) {
+                b.auth_source = h.workspaces[w].sessions[t].auth_source;
+            }
+            b
+        });
+        let next = sessions.spawn_bound(folder.as_deref(), ws_name.as_deref(), true, &binding);
         show(set_state, &ui, |hangar| {
             if let Some(session) = hangar.live_session(id) {
                 let pinned = session.pinned;
@@ -3904,9 +4325,11 @@ pub(crate) fn run_session_review((state, set_state): Shared, ui: &Ui) -> Action 
         let info = state.with(|hangar| {
             let folder = active_folder(hangar, &ui)?;
             let session = hangar.current()?.current()?;
-            Some((folder, session.review.agent, session.diff_base))
+            let mut b = hangar.profile.binding();
+            b.auth_source = session.auth_source;
+            Some((folder, session.review.agent, session.diff_base, b))
         });
-        let Some((folder, agent, base)) = info else {
+        let Some((folder, agent, base, binding)) = info else {
             return;
         };
         let summary = worktree_diff::inspect(&folder, base, None)
@@ -3918,7 +4341,7 @@ pub(crate) fn run_session_review((state, set_state): Shared, ui: &Ui) -> Action 
                     .join("\n")
             })
             .unwrap_or_default();
-        let outcome = review::run_review(agent, &folder, &summary);
+        let outcome = review::run_bound(agent, &folder, &summary, &binding);
         set_state.update(|hangar| {
             if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
                 match outcome {
@@ -4274,8 +4697,35 @@ fn shortcuts(
     let key = |text: &str| Key::Character(text.to_owned());
     let to = |apply: fn(&mut Hangar)| select(set_state, ui, apply);
     let shared = (state, set_state);
+    if let Some(id) = state.with(|h| h.panel.login) {
+        let live = ui.as_ref().and_then(|s| s.live(id));
+        let copy = live.clone();
+        return vec![
+            Shortcut::new(key("w"), command, profile_view::cancel_login(shared, ui)),
+            Shortcut::new(
+                key("c"),
+                command,
+                action(move || {
+                    if let Some(l) = &copy {
+                        l.copy()
+                    }
+                }),
+            ),
+            Shortcut::new(
+                key("v"),
+                command,
+                action(move || {
+                    if let Some(l) = &live {
+                        l.paste()
+                    }
+                }),
+            ),
+        ];
+    }
     let mut shortcuts = vec![
         Shortcut::new(key("j"), command, to(Hangar::select_next_waiting)),
+        Shortcut::new(key("j"), command_shift, to(Hangar::select_waiting_any)),
+        Shortcut::new(key("J"), command_shift, to(Hangar::select_waiting_any)),
         Shortcut::new(key("p"), command, toggle_picker(shared, ui)),
         Shortcut::new(key("t"), command, open_tab(shared, ui)),
         Shortcut::new(key("t"), command_shift, reopen_closed_tab(shared, ui)),
@@ -4440,8 +4890,31 @@ fn handle_control_request(
     sessions: &Rc<Sessions>,
     envelope: control::ControlEnvelope,
 ) {
+    if shared.0.with(|h| h.panel.login.is_some()) {
+        let _ = envelope.reply.send(control::ControlResponse::err(
+            envelope.request.id,
+            "Private sign-in in progress",
+        ));
+        return;
+    }
+    if envelope.request.method == "tty.run" {
+        if envelope.request.params.get("_caller").is_some_and(|c| {
+            shared.0.with(|h| {
+                c["profile_id"] != h.profile.id
+                    || c["session_id"] != envelope.request.params["caller"]
+            })
+        }) {
+            let _ = envelope.reply.send(control::ControlResponse::err(
+                envelope.request.id,
+                "Switch to the caller’s profile to open a private TTY",
+            ));
+            return;
+        }
+        tty::handle(shared, sessions, envelope);
+        return;
+    }
     let id = envelope.request.id.clone();
-    let result = dispatch_control(
+    let result = scoped_control(
         shared,
         sessions,
         &envelope.request.method,
@@ -4454,6 +4927,54 @@ fn handle_control_request(
     let _ = envelope.reply.send(response);
 }
 
+/// Even an agent in a hidden PTY must resolve local workspace names, tab
+/// indices, messages and the undo stack in the caller's profile. The UI
+/// thread serializes requests. Batch the temporary lookup context so that
+/// neither the renderer nor the persistence effects observe a change of focus.
+fn scoped_control(
+    shared: Shared,
+    sessions: &Rc<Sessions>,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let (current, target) = shared.0.with(|h| {
+        let current = h.profile_index;
+        let Some(caller) = params.get("_caller") else {
+            return Ok((current, current));
+        };
+        let id = caller["session_id"].as_u64().ok_or("Invalid caller")?;
+        let p = h.owner(id).ok_or("Unknown originating session")?;
+        if caller["profile_id"] != h.profiles[p].profile.id {
+            return Err("Caller profile mismatch");
+        }
+        if method == "profile.select" {
+            return Err("Profile switching requires an external client");
+        }
+        if method == "config.auto_nudge" && params.get("enabled").is_some() && h.profiles.len() > 1
+        {
+            return Err("Global settings require an external client");
+        }
+        Ok((current, p))
+    })?;
+    if current == target {
+        return dispatch_control(shared, sessions, method, params);
+    }
+    weave_reactive::batch(|| {
+        sessions.background_request.set(true);
+        shared.1.update(|h| h.profile_index = target);
+        let result = dispatch_control(shared, sessions, method, params);
+        shared.1.update(|h| h.profile_index = current);
+        sessions.background_request.set(false);
+        sessions.show(shared.0.with(Hangar::shown_live));
+        result
+    })
+}
+
+fn describe_profile(p: &ProfileState) -> serde_json::Value {
+    serde_json::json!({"profile_id":p.profile.id,"name":p.profile.name,"auth_source":p.profile.source,
+        "workspace_count":p.workspaces.len(),"waiting":p.waiting(),"auto_nudge":p.profile.features.auto_nudge.as_str()})
+}
+
 fn dispatch_control(
     shared: Shared,
     sessions: &Rc<Sessions>,
@@ -4461,6 +4982,36 @@ fn dispatch_control(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     match method {
+        "profile.current" => Ok(shared.0.with(|h| describe_profile(h))),
+        "profile.list" => Ok(shared.0.with(|h| {
+            let list: Vec<_> = h
+                .profiles
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| params.get("_caller").is_none() || *i == h.profile_index)
+                .map(|(_, p)| describe_profile(p))
+                .collect();
+            serde_json::json!({"profiles":list,"selected":h.profile.id})
+        })),
+        "profile.select" => {
+            let target = params["profile"]
+                .as_str()
+                .ok_or("Expected profile name or ID")?;
+            let index = shared.0.with(|h| {
+                if h.has_modal_open() {
+                    return Err("Close the current dialog before switching profiles");
+                }
+                h.profiles
+                    .iter()
+                    .position(|p| p.profile.id == target)
+                    .or_else(|| h.profiles.iter().position(|p| p.profile.name == target))
+                    .ok_or("Unknown profile")
+            })?;
+            show(shared.1, &Some(sessions.clone()), |h| {
+                h.select_profile(index)
+            });
+            Ok(shared.0.with(|h| describe_profile(h)))
+        }
         "config.auto_nudge" => rpc_config_auto_nudge(shared, sessions, params),
         "workspace.list" => rpc_workspace_list(shared.0),
         "workspace.create" => rpc_workspace_create(shared, sessions, params),
@@ -4485,7 +5036,7 @@ fn dispatch_control(
         "tab.wait" => rpc_tab_status(shared.0, sessions, params),
         "tab.auto_nudge" => rpc_tab_auto_nudge(shared, sessions, params),
         "msg.send" => rpc_msg_send(shared.0, sessions, params),
-        "msg.history" => rpc_msg_history(params),
+        "msg.history" => shared.0.with(|h| rpc_msg_history(params, &h.profile.id)),
         other => Err(format!("unknown control method: {other}")),
     }
 }
@@ -4521,11 +5072,13 @@ fn workspace_info_json(hangar: &Hangar, index: usize) -> Option<serde_json::Valu
     Some(serde_json::json!({
         "index": index,
         "name": ws.name,
+        "profile_id":hangar.profile.id,
         "folder": ws.folder.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "selected": hangar.selected == index,
         "pinned": ws.pinned,
         "tab_sort": ws.tab_sort.as_str(),
         "auto_nudge": ws.features.auto_nudge.as_str(),
+        "worktree_layout": ws.worktree_layout,
         "tab_count": ws.sessions.len(),
         "failed": ws.count(Status::Failed),
         "waiting": ws.count(Status::Waiting),
@@ -4555,7 +5108,11 @@ fn tab_info_json(
         exit,
         claude_session_id,
         session_name,
-    ) = if let Some(live) = session.live.and_then(|id| sessions.live(id)) {
+    ) = if let Some(live) = session
+        .live
+        .filter(|_| session.tty_parent.is_none())
+        .and_then(|id| sessions.live(id))
+    {
         let live_path = live.folder();
         let live_folder = sessions.shown_folder(&live_path);
         let live_branch = live.branch();
@@ -4604,6 +5161,8 @@ fn tab_info_json(
     let (auto_nudge_effective, auto_nudge_source) = hangar.resolve_auto_nudge(ws_idx, tab_idx);
     Some(serde_json::json!({
         "session_id": session.live,
+        "profile_id":hangar.profile.id,
+        "auth_source":session.auth_source,
         "workspace": ws.name,
         "workspace_index": ws_idx,
         "index": tab_idx,
@@ -4720,11 +5279,21 @@ fn rpc_workspace_list(state: ReadSignal<Hangar>) -> Result<serde_json::Value, St
     }))
 }
 
+fn requested_layout(
+    params: &serde_json::Value,
+) -> Result<Option<discover::WorktreeLayout>, String> {
+    params
+        .get("worktree_layout")
+        .map(|v| discover::WorktreeLayout::parse(v.as_str().unwrap_or_default()))
+        .transpose()
+}
+
 fn rpc_workspace_create(
     (state, set_state): Shared,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let layout = requested_layout(params)?.unwrap_or_default();
     let folder_raw = params
         .get("folder")
         .and_then(serde_json::Value::as_str)
@@ -4748,7 +5317,12 @@ fn rpc_workspace_create(
             .replace(char::is_control, "?"),
     };
 
-    let session = sessions.open(Some(&folder), Some(&name));
+    let session = sessions.spawn_bound(
+        Some(&folder),
+        Some(&name),
+        select,
+        &state.with(|h| h.profile.binding()),
+    );
     let session_id = session.live;
     let ui = Some(Rc::clone(sessions));
     let mut new_index = 0;
@@ -4756,6 +5330,7 @@ fn rpc_workspace_create(
     if select {
         show(set_state, &ui, |hangar| {
             let mut workspace = Workspace::new(&name, vec![session]);
+            workspace.worktree_layout = layout;
             workspace.folder = Some(folder.clone());
             hangar.add_workspace(workspace);
             hangar.filter.clear();
@@ -4767,6 +5342,7 @@ fn rpc_workspace_create(
         set_state.update(|hangar| {
             let seq = hangar.next_activity_seq();
             let mut workspace = Workspace::new(&name, vec![session]);
+            workspace.worktree_layout = layout;
             workspace.folder = Some(folder.clone());
             workspace.last_active_seq = seq;
             for s in &mut workspace.sessions {
@@ -4814,15 +5390,19 @@ fn rpc_workspace_update(
         })?),
         Some(_) => return Err("parameter 'auto_nudge' must be a string".to_owned()),
     };
-    if new_folder.is_none() && new_name.is_none() && new_auto_nudge.is_none() {
+    let layout = requested_layout(params)?;
+    if layout.is_none() && new_folder.is_none() && new_name.is_none() && new_auto_nudge.is_none() {
         return Err(
-            "workspace.update requires at least one of 'name', 'folder', or 'auto_nudge'"
+            "workspace.update requires at least one of 'name', 'folder', 'auto_nudge' or 'worktree_layout'"
                 .to_owned(),
         );
     }
 
     let mut next_index = index;
     set_state.update(|hangar| {
+        if let Some(value) = layout {
+            hangar.workspaces[index].worktree_layout = value;
+        }
         if let Some(flag) = new_auto_nudge {
             if let Some(ws) = hangar.workspaces.get_mut(index) {
                 ws.features.auto_nudge = flag;
@@ -4836,10 +5416,6 @@ fn rpc_workspace_update(
             }
         }
     });
-    if new_auto_nudge.is_some() {
-        let (global, map) = state.with(Hangar::auto_nudge_sync_payload);
-        sessions.sync_auto_nudge(global, map);
-    }
 
     state
         .with(|hangar| workspace_info_json(hangar, next_index))
@@ -5113,6 +5689,14 @@ fn rpc_tab_open(
         Ok::<_, String>((idx, ws.name.clone(), ws.folder.clone()))
     })?;
 
+    let mut binding = state.with(|h| h.profile.binding());
+    if let Some(source) = params.get("auth_source") {
+        binding.auth_source =
+            serde_json::from_value(source.clone()).map_err(|_| "Invalid auth_source")?;
+        if !binding.valid() {
+            return Err("Invalid source for this profile".into());
+        }
+    }
     let base_for_relative = ws_folder.as_deref().or_else(|| sessions.home());
     let mut target_cwd = match params
         .get("cwd")
@@ -5142,7 +5726,13 @@ fn rpc_tab_open(
             .get("base")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty());
-        let wt_path = discover::ensure_sibling_worktree(repo_root, worktree_name, branch, base)?;
+        let wt_path = discover::ensure_worktree(
+            repo_root,
+            worktree_name,
+            branch,
+            base,
+            state.with(|h| h.workspaces[ws_idx].worktree_layout),
+        )?;
         target_cwd = Some(wt_path);
     }
 
@@ -5166,6 +5756,9 @@ fn rpc_tab_open(
             let existing = state.with(|hangar| {
                 let ws = hangar.workspaces.get(ws_idx)?;
                 ws.sessions.iter().enumerate().find_map(|(tab_idx, s)| {
+                    if s.tty_parent.is_some() || s.auth_source != binding.auth_source {
+                        return None;
+                    }
                     let tab_path = s
                         .live
                         .and_then(|id| sessions.live(id).map(|l| l.folder()))
@@ -5179,7 +5772,8 @@ fn rpc_tab_open(
                 let session_id = if let Some(id) = existing_live {
                     id
                 } else {
-                    let started = sessions.open(Some(want_cwd), Some(&ws_name));
+                    let started =
+                        sessions.spawn_bound(Some(want_cwd), Some(&ws_name), focus, &binding);
                     let new_id = started
                         .live
                         .ok_or_else(|| "failed to start reused tab".to_owned())?;
@@ -5242,6 +5836,8 @@ fn rpc_tab_open(
                 return Ok(serde_json::json!({
                     "session_id": session_id,
                     "workspace": ws_name,
+                    "profile_id": binding.profile_id,
+                    "auth_source": binding.auth_source,
                     "index": final_tab_idx,
                     "folder": folder,
                     "path": path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -5252,7 +5848,7 @@ fn rpc_tab_open(
         }
     }
 
-    let session = sessions.open(target_cwd.as_deref(), Some(&ws_name));
+    let session = sessions.spawn_bound(target_cwd.as_deref(), Some(&ws_name), focus, &binding);
     let session_id = session
         .live
         .ok_or_else(|| "failed to assign session id".to_owned())?;
@@ -5312,6 +5908,8 @@ fn rpc_tab_open(
     Ok(serde_json::json!({
         "session_id": session_id,
         "workspace": ws_name,
+        "profile_id": binding.profile_id,
+        "auth_source": binding.auth_source,
         "index": new_tab_idx,
         "folder": folder,
         "path": path,
@@ -5458,6 +6056,9 @@ fn rpc_tab_pin(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let session_id = required_session_id(params)?;
+    if sessions.is_tty(session_id) {
+        return Err("temporary TTY tabs cannot be pinned".into());
+    }
     let requested = match params.get("pinned") {
         None | Some(serde_json::Value::Null) => None,
         Some(val) => match val.as_bool() {
@@ -5506,6 +6107,12 @@ fn rpc_tab_close(
             .as_bool()
             .ok_or_else(|| "'force' must be a boolean".to_owned())?,
     };
+    if sessions.is_tty(session_id) {
+        tty::finish((state, set_state), sessions, session_id, None);
+        return Ok(
+            serde_json::json!({"closed":true,"session_id":session_id,"forced":true,"parked":false}),
+        );
+    }
     sessions.reap_expired_parked(Instant::now());
     let (ws_idx, tab_idx, ws_name, ws_folder, was_selected_ws, is_pinned) = state
         .with(|hangar| {
@@ -5541,6 +6148,7 @@ fn rpc_tab_close(
     });
     let mut parked = false;
     if let Some(mut session) = closed {
+        tty::cancel_children((state, set_state), sessions, session_id);
         snapshot_live_session(&mut session, sessions);
         if force || session.exit.is_some() {
             sessions.hard_close(session_id);
@@ -5568,7 +6176,14 @@ fn rpc_tab_close(
         sessions.hard_close(session_id);
     }
 
-    let replacement = empty.then(|| sessions.open(ws_folder.as_deref(), Some(&ws_name)));
+    let replacement = empty.then(|| {
+        sessions.spawn_bound(
+            ws_folder.as_deref(),
+            Some(&ws_name),
+            true,
+            &state.with(|h| h.profile.binding()),
+        )
+    });
     let ui = Some(Rc::clone(sessions));
     if was_selected_ws {
         show(set_state, &ui, |hangar| {
@@ -5630,6 +6245,8 @@ fn rpc_tab_closed(
                 serde_json::json!({
                     "index": index,
                     "workspace": entry.workspace_name,
+                    "profile_id":hangar.profile.id,
+                    "auth_source":entry.session.auth_source,
                     "folder": entry.session.folder,
                     "path": entry.session.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                     "session_name": entry.session.session_name,
@@ -5713,7 +6330,7 @@ fn resolve_target_session(
 
 fn rpc_config_auto_nudge(
     (state, set_state): Shared,
-    sessions: &Rc<Sessions>,
+    _sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let updated = match params.get("enabled") {
@@ -5730,8 +6347,6 @@ fn rpc_config_auto_nudge(
         set_state.update(|hangar| {
             hangar.features.auto_nudge = enabled;
         });
-        let (global, map) = state.with(Hangar::auto_nudge_sync_payload);
-        sessions.sync_auto_nudge(global, map);
     }
     let current = state.with(|hangar| hangar.features.auto_nudge);
     Ok(serde_json::json!({ "auto_nudge": current }))
@@ -5750,6 +6365,7 @@ fn rpc_tab_auto_nudge(
         .ok_or_else(|| "parameter 'mode' must be 'inherit', 'on', or 'off'".to_owned())?;
     let (ws_idx, tab_idx, session_id) =
         state.with(|hangar| resolve_target_session(hangar, params))?;
+    sessions.check_control_access(session_id)?;
     set_state.update(|hangar| {
         if let Some(session) = hangar
             .workspaces
@@ -5759,8 +6375,6 @@ fn rpc_tab_auto_nudge(
             session.features.auto_nudge = flag;
         }
     });
-    let (global, map) = state.with(Hangar::auto_nudge_sync_payload);
-    sessions.sync_auto_nudge(global, map);
     let (effective, source) = state.with(|hangar| hangar.resolve_auto_nudge(ws_idx, tab_idx));
     Ok(serde_json::json!({
         "session_id": session_id,
@@ -5772,6 +6386,7 @@ fn rpc_tab_auto_nudge(
 
 #[derive(Clone, Debug)]
 struct MsgRecord {
+    profile_id: String,
     id: u64,
     from_session_id: Option<SessionId>,
     from_label: String,
@@ -5836,7 +6451,7 @@ fn rpc_msg_send(
                 .iter()
                 .filter_map(|s| {
                     let id = s.live?;
-                    if from_session_id == Some(id) {
+                    if from_session_id == Some(id) || s.tty_parent.is_some() {
                         None
                     } else {
                         Some((id, ws.name.clone()))
@@ -5850,6 +6465,7 @@ fn rpc_msg_send(
             "caller_workspace": caller_ws,
         });
         let (ws_idx, _, id) = state.with(|hangar| resolve_target_session(hangar, &lookup))?;
+        sessions.check_control_access(id)?;
         let ws_name = state.with(|hangar| hangar.workspaces[ws_idx].name.clone());
         vec![(id, ws_name)]
     };
@@ -5875,6 +6491,7 @@ fn rpc_msg_send(
                 hub.history.pop_front();
             }
             hub.history.push_back(MsgRecord {
+                profile_id: state.with(|h| h.profile.id.clone()),
                 id: rid,
                 from_session_id,
                 from_label: from_label.clone(),
@@ -5897,7 +6514,10 @@ fn rpc_msg_send(
     Ok(serde_json::json!({ "deliveries": results }))
 }
 
-fn rpc_msg_history(params: &serde_json::Value) -> Result<serde_json::Value, String> {
+fn rpc_msg_history(
+    params: &serde_json::Value,
+    profile_id: &str,
+) -> Result<serde_json::Value, String> {
     let ws_filter = params.get("workspace").and_then(serde_json::Value::as_str);
     let sid_filter = params.get("session_id").and_then(serde_json::Value::as_u64);
     let limit = params
@@ -5910,6 +6530,7 @@ fn rpc_msg_history(params: &serde_json::Value) -> Result<serde_json::Value, Stri
         hub.history
             .iter()
             .rev()
+            .filter(|r| r.profile_id == profile_id)
             .filter(|r| ws_filter.is_none_or(|w| r.workspace == w))
             .filter(|r| {
                 sid_filter.is_none_or(|id| r.to_session_id == id || r.from_session_id == Some(id))
@@ -5951,6 +6572,7 @@ fn rpc_tab_read(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let (_, _, session_id) = state.with(|hangar| resolve_target_session(hangar, params))?;
+    sessions.check_control_access(session_id)?;
     let live = sessions
         .live(session_id)
         .ok_or_else(|| format!("session {session_id} not found"))?;
@@ -5975,6 +6597,7 @@ fn rpc_tab_send(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let (_, _, session_id) = state.with(|hangar| resolve_target_session(hangar, params))?;
+    sessions.check_control_access(session_id)?;
     let text = params
         .get("text")
         .and_then(serde_json::Value::as_str)
@@ -6055,37 +6678,46 @@ mod tests {
     #[test]
     fn a_restored_tab_has_its_folder_name_and_no_shell() {
         let saved = Saved {
-            selected: 0,
-            workspaces: vec![SavedWorkspace {
-                name: "a".to_owned(),
-                folder: None,
+            inactive: vec![],
+            profile_index: 0,
+            active: SavedDesk {
+                filter: String::new(),
+                profile: Default::default(),
                 selected: 0,
-                pinned: false,
-                tab_sort: SortOrder::Manual,
-                features: FeatureOverrides::default(),
-                tabs: vec![
-                    SavedTab {
-                        folder: Some("/x/api".into()),
-                        pinned: false,
-                        claude_session_id: None,
-                        session_name: None,
-                        last_status: None,
-                        task_summary: None,
-                        features: FeatureOverrides::default(),
-                    },
-                    SavedTab {
-                        folder: None,
-                        pinned: false,
-                        claude_session_id: None,
-                        session_name: None,
-                        last_status: None,
-                        task_summary: None,
-                        features: FeatureOverrides::default(),
-                    },
-                ],
-            }],
+                workspaces: vec![SavedWorkspace {
+                    worktree_layout: Default::default(),
+                    name: "a".to_owned(),
+                    folder: None,
+                    selected: 0,
+                    pinned: false,
+                    tab_sort: SortOrder::Manual,
+                    features: FeatureOverrides::default(),
+                    tabs: vec![
+                        SavedTab {
+                            auth_source: Default::default(),
+                            folder: Some("/x/api".into()),
+                            pinned: false,
+                            claude_session_id: None,
+                            session_name: None,
+                            last_status: None,
+                            task_summary: None,
+                            features: FeatureOverrides::default(),
+                        },
+                        SavedTab {
+                            auth_source: Default::default(),
+                            folder: None,
+                            pinned: false,
+                            claude_session_id: None,
+                            session_name: None,
+                            last_status: None,
+                            task_summary: None,
+                            features: FeatureOverrides::default(),
+                        },
+                    ],
+                }],
+                workspace_sort: SortOrder::Manual,
+            },
             font_size: None,
-            workspace_sort: SortOrder::Manual,
             features: GlobalFeatureFlags::default(),
         };
         let app = Hangar::restored(&saved, |path| path.display().to_string());
@@ -6269,8 +6901,25 @@ mod tests {
     }
 
     #[test]
+    fn stable_ignores_preview_sockets_and_preserves_explicit_test_sockets() {
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        for kind in ["ctl", "pty"] {
+            assert_eq!(
+                instance_socket(
+                    format!("/tmp/hangar-preview-{kind}-{uid}.sock").into(),
+                    kind
+                ),
+                PathBuf::from(format!("/tmp/hangar-{kind}-{uid}.sock"))
+            );
+            let custom = PathBuf::from("/tmp/private-test.sock");
+            assert_eq!(instance_socket(custom.clone(), kind), custom);
+        }
+    }
+
+    #[test]
     fn view_builds_a_runtime() {
-        assert_eq!(runtime(Hangar::default()).app().title(), "hangar");
+        assert_eq!(runtime(Hangar::default()).app().title(), "Hangar");
         runtime(Hangar::new(Vec::new()));
     }
 
@@ -6478,8 +7127,11 @@ mod tests {
     fn transient_changes_do_not_trigger_redundant_saves() {
         let mut hangar = shown_hangar();
         let mut last = Some(hangar.saved());
-        // Transient UI/metrics updates must not trigger a save.
+        // Filters belong to the selected profile, including across a restart.
         hangar.filter = "gam".into();
+        let filtered = next_if_changed(&mut last, &hangar).unwrap();
+        assert_eq!(Hangar::restored(&filtered, |_| String::new()).filter, "gam");
+        // Transient UI/metrics updates must not trigger a save.
         assert!(next_if_changed(&mut last, &hangar).is_none());
         hangar.window = (1200., 800.);
         assert!(next_if_changed(&mut last, &hangar).is_none());
@@ -6790,46 +7442,56 @@ mod tests {
     #[test]
     fn restored_normalizes_pinned_tabs_to_front_and_preserves_selection() {
         let saved = Saved {
-            selected: 0,
-            workspaces: vec![SavedWorkspace {
-                name: "w".to_owned(),
-                folder: None,
-                selected: 2, // "c" (pinned)
-                pinned: false,
-                tab_sort: SortOrder::Manual,
-                features: FeatureOverrides::default(),
-                tabs: vec![
-                    SavedTab {
-                        folder: Some("/x/a".into()),
-                        pinned: false,
-                        claude_session_id: None,
-                        session_name: None,
-                        last_status: None,
-                        task_summary: None,
-                        features: FeatureOverrides::default(),
-                    },
-                    SavedTab {
-                        folder: Some("/x/b".into()),
-                        pinned: true,
-                        claude_session_id: None,
-                        session_name: None,
-                        last_status: None,
-                        task_summary: None,
-                        features: FeatureOverrides::default(),
-                    },
-                    SavedTab {
-                        folder: Some("/x/c".into()),
-                        pinned: true,
-                        claude_session_id: None,
-                        session_name: None,
-                        last_status: None,
-                        task_summary: None,
-                        features: FeatureOverrides::default(),
-                    },
-                ],
-            }],
+            inactive: vec![],
+            profile_index: 0,
+            active: SavedDesk {
+                filter: String::new(),
+                profile: Default::default(),
+                selected: 0,
+                workspaces: vec![SavedWorkspace {
+                    worktree_layout: Default::default(),
+                    name: "w".to_owned(),
+                    folder: None,
+                    selected: 2, // "c" (pinned)
+                    pinned: false,
+                    tab_sort: SortOrder::Manual,
+                    features: FeatureOverrides::default(),
+                    tabs: vec![
+                        SavedTab {
+                            auth_source: Default::default(),
+                            folder: Some("/x/a".into()),
+                            pinned: false,
+                            claude_session_id: None,
+                            session_name: None,
+                            last_status: None,
+                            task_summary: None,
+                            features: FeatureOverrides::default(),
+                        },
+                        SavedTab {
+                            auth_source: Default::default(),
+                            folder: Some("/x/b".into()),
+                            pinned: true,
+                            claude_session_id: None,
+                            session_name: None,
+                            last_status: None,
+                            task_summary: None,
+                            features: FeatureOverrides::default(),
+                        },
+                        SavedTab {
+                            auth_source: Default::default(),
+                            folder: Some("/x/c".into()),
+                            pinned: true,
+                            claude_session_id: None,
+                            session_name: None,
+                            last_status: None,
+                            task_summary: None,
+                            features: FeatureOverrides::default(),
+                        },
+                    ],
+                }],
+                workspace_sort: SortOrder::Manual,
+            },
             font_size: None,
-            workspace_sort: SortOrder::Manual,
             features: GlobalFeatureFlags::default(),
         };
         let app = Hangar::restored(&saved, |p| p.display().to_string());
@@ -6843,37 +7505,46 @@ mod tests {
     #[test]
     fn restored_initializes_claude_program_status_summary_and_rejects_unsafe_id() {
         let saved = Saved {
-            selected: 0,
-            workspaces: vec![SavedWorkspace {
-                name: "w".to_owned(),
-                folder: None,
+            inactive: vec![],
+            profile_index: 0,
+            active: SavedDesk {
+                filter: String::new(),
+                profile: Default::default(),
                 selected: 0,
-                pinned: false,
-                tab_sort: SortOrder::Manual,
-                features: FeatureOverrides::default(),
-                tabs: vec![
-                    SavedTab {
-                        folder: Some("/x/a".into()),
-                        pinned: false,
-                        claude_session_id: Some("uuid-1111-aaaa".to_owned()),
-                        session_name: Some("  qa:console  ".to_owned()),
-                        last_status: Some("waiting".to_owned()),
-                        task_summary: Some("Approve migration".to_owned()),
-                        features: FeatureOverrides::default(),
-                    },
-                    SavedTab {
-                        folder: Some("/x/b".into()),
-                        pinned: false,
-                        claude_session_id: Some("bad; rm -rf /".to_owned()),
-                        session_name: Some("   ".to_owned()),
-                        last_status: Some("done".to_owned()),
-                        task_summary: None,
-                        features: FeatureOverrides::default(),
-                    },
-                ],
-            }],
+                workspaces: vec![SavedWorkspace {
+                    worktree_layout: Default::default(),
+                    name: "w".to_owned(),
+                    folder: None,
+                    selected: 0,
+                    pinned: false,
+                    tab_sort: SortOrder::Manual,
+                    features: FeatureOverrides::default(),
+                    tabs: vec![
+                        SavedTab {
+                            auth_source: Default::default(),
+                            folder: Some("/x/a".into()),
+                            pinned: false,
+                            claude_session_id: Some("uuid-1111-aaaa".to_owned()),
+                            session_name: Some("  qa:console  ".to_owned()),
+                            last_status: Some("waiting".to_owned()),
+                            task_summary: Some("Approve migration".to_owned()),
+                            features: FeatureOverrides::default(),
+                        },
+                        SavedTab {
+                            auth_source: Default::default(),
+                            folder: Some("/x/b".into()),
+                            pinned: false,
+                            claude_session_id: Some("bad; rm -rf /".to_owned()),
+                            session_name: Some("   ".to_owned()),
+                            last_status: Some("done".to_owned()),
+                            task_summary: None,
+                            features: FeatureOverrides::default(),
+                        },
+                    ],
+                }],
+                workspace_sort: SortOrder::Manual,
+            },
             font_size: None,
-            workspace_sort: SortOrder::Manual,
             features: GlobalFeatureFlags::default(),
         };
         let app = Hangar::restored(&saved, |p| p.display().to_string());

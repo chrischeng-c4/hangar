@@ -1098,6 +1098,145 @@ fn keys_on_terminal_screen_refocus_terminal_input_and_forward_to_pty() {
     window.see("q");
 }
 
+fn button_center(window: &Window, key: &str) -> (f32, f32) {
+    let runtime = window.runtime();
+    let node = runtime.dom().by_id(key).unwrap();
+    let b = runtime.computed().unwrap().nodes[node.index()].bounds;
+    (b.x + b.width / 2., b.y + b.height / 2.)
+}
+
+fn button_pointer(window: &mut Window, position: (f32, f32), phase: PointerPhase) {
+    window
+        .runtime_mut()
+        .dispatch_pointer_input(surface_app::PointerInput {
+            phase,
+            button: (phase != PointerPhase::Move).then_some(PointerButton::Primary),
+            position,
+            bounds: surface::Rect::default(),
+            modifiers: Modifiers::default(),
+            click_count: u8::from(phase == PointerPhase::Down),
+        })
+        .unwrap();
+    window.draw();
+}
+
+#[test]
+fn adjacent_command_buttons_stay_inside_their_own_terminal_rows() {
+    let mut window = Window::tabs_with_undo_grace(
+        &["stty -echo; printf '  ! echo first\\n  ! echo second\\n\\nREADY\\n'; read x"],
+        Duration::ZERO,
+    );
+    window.see("READY");
+    for zoom in ["0", "-", "-", "-", "-", "0", "=", "="] {
+        window.chord(zoom);
+        let grid = window.grid();
+        let height = grid.row_height();
+        let (_, top) = window.origin_of(0);
+        let runtime = window.runtime();
+        let dom = runtime.dom();
+        let layout = runtime.computed().unwrap();
+        for row in 0..2 {
+            let start = top + row as f32 * height;
+            let end = start + height;
+            for action in ["overlay", "run", "tty", "copy"] {
+                let key = format!("bang-{action}-0-{row}");
+                let id = dom.by_id(&key).unwrap();
+                let bounds = layout.nodes[id.index()].bounds;
+                assert!(
+                    bounds.y >= start && bounds.y + bounds.height <= end,
+                    "{key} {bounds:?} crosses its row ({start}..{end}), font {}",
+                    grid.size()
+                );
+                if action != "overlay" {
+                    let x = bounds.x + bounds.width * 0.5;
+                    assert_eq!(layout.hit_test(dom, x, (start + end) * 0.5), Some(id));
+                    for y in [start - 0.25, end + 0.25] {
+                        assert_ne!(layout.hit_test(dom, x, y), Some(id), "{key} at {y}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn command_actions_cancel_a_held_click_if_the_command_changes() {
+    // The new command reuses the same row and overlay index. Only a fresh
+    // click on it should copy or send it, even while terminal output streams.
+    for action in ["tty", "run", "copy"] {
+        let mut window = Window::tabs_with_undo_grace(
+            &[concat!(
+                "stty -echo; printf '  ! echo first\\n\\nREADY\\n'; read x; ",
+                "printf '\\033[H\\033[K  ! echo other\\n\\nCHANGED\\n'; ",
+                "IFS= read -r cmd; printf 'input=<%s>\\n' \"$cmd\"; ",
+                "read x; echo UPDATED; IFS= read -r cmd; printf 'fresh=<%s>\\n' \"$cmd\"; read end",
+            )],
+            Duration::ZERO,
+        );
+        window.see("READY");
+        let key = format!("bang-{action}-0-0");
+        let point = button_center(&window, &key);
+        button_pointer(&mut window, point, PointerPhase::Down);
+        assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+        window.enter();
+        window.see("CHANGED");
+        assert!(window.has(&key));
+        button_pointer(&mut window, point, PointerPhase::Up);
+        assert_eq!(window.clipboard.get_text(), Ok(None));
+        window.type_text("marker");
+        window.enter();
+        let grid = window.see("input=<");
+        assert!(grid.text().contains("input=<marker>"), "{}", grid.text());
+        button_pointer(&mut window, point, PointerPhase::Down);
+        // Unrelated PTY output during a second press does not cancel it.
+        window.enter();
+        window.see("UPDATED");
+        button_pointer(&mut window, point, PointerPhase::Up);
+        if action == "copy" {
+            assert_eq!(window.clipboard.get_text(), Ok(Some("echo other".into())));
+        } else if action == "tty" {
+            window.see("fresh=<hangar tty -- /bin/sh -c 'echo other'>");
+        } else {
+            window.see("fresh=<echo other>");
+        }
+    }
+}
+
+#[test]
+fn terminal_button_does_not_wrap_an_existing_hangar_tty_command() {
+    let mut window = Window::sh(
+        r#"printf '%s\n' '  ! hangar tty -- tool login' READY
+           IFS= read -r line
+           printf 'GOT[%s]\n' "$line"
+           read x"#,
+    );
+    window.see("READY");
+    window.draw();
+    window.press("bang-tty-0-0");
+    let grid = window.see("GOT[");
+    assert!(
+        grid.text().contains("GOT[hangar tty -- tool login]"),
+        "{}",
+        grid.text()
+    );
+}
+
+#[test]
+fn terminal_button_sends_the_exact_bang_command_as_one_shell_argument() {
+    let mut window = Window::sh(
+        r#"printf '%s\n' "  ! printf '%s' 'two words' && echo done" READY
+           IFS= read -r line
+           printf 'GOT[%s]\n' "$line"
+           read x"#,
+    );
+    window.see("READY");
+    window.draw();
+    assert!(window.has("bang-tty-0-0"));
+    window.press("bang-tty-0-0");
+    window.see(r#"GOT[hangar tty -- /bin/sh -c 'printf "#);
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+}
+
 #[test]
 fn floating_bang_overlay_copies_and_runs_visible_command_while_keeping_focus() {
     let mut window = Window::sh(
@@ -1391,6 +1530,15 @@ fn osc7501_context_row_shows_kind_title_msg_progress_and_subtasks() {
 
 #[test]
 fn background_tab_transition_delivers_notification_via_notifier() {
+    background_notification(false);
+}
+
+#[test]
+fn hidden_profile_notification_omits_folder_program_and_question() {
+    background_notification(true);
+}
+
+fn background_notification(other_profile: bool) {
     use hangar::notify::{Notification, Notifier};
     use std::sync::{Arc, Mutex};
 
@@ -1403,7 +1551,11 @@ fn background_tab_transition_delivers_notification_via_notifier() {
 
     let spy = Arc::new(Spy(Mutex::new(Vec::new())));
     let sink: Arc<dyn Notifier> = Arc::clone(&spy) as Arc<dyn Notifier>;
-    let scratch = Scratch::new("notify");
+    let scratch = Scratch::new(if other_profile {
+        "profile-notify"
+    } else {
+        "notify"
+    });
     let gate = scratch.0.join("go");
     let blocked = report("state=blocked:app=agy:kind=permission");
     let mut first = sh(&format!(
@@ -1430,8 +1582,28 @@ fn background_tab_transition_delivers_notification_via_notifier() {
             sink,
         )
     });
-    // Open second tab so tab 0 is hidden.
-    harness.runtime_mut().activate("new-session").unwrap();
+    if other_profile {
+        for id in [
+            "profile-menu-button",
+            "profile-add",
+            "profile-confirm",
+            "profile-close",
+        ] {
+            if id == "profile-confirm" {
+                harness
+                    .runtime_mut()
+                    .dispatch(surface_app::Event::Text("Work".into()))
+                    .unwrap();
+                harness.draw();
+            }
+            harness.runtime_mut().activate(id).unwrap();
+            harness.draw();
+            harness.draw();
+        }
+        assert!(harness.runtime().dom().by_id("empty-connect").is_some());
+    } else {
+        harness.runtime_mut().activate("new-session").unwrap();
+    }
     harness.draw();
     harness.draw();
     assert!(spy.0.lock().unwrap().is_empty());
@@ -1445,6 +1617,14 @@ fn background_tab_transition_delivers_notification_via_notifier() {
     }
     let notes = spy.0.lock().unwrap();
     assert_eq!(notes.len(), 1);
+    if other_profile {
+        assert_eq!(notes[0].title, "Hangar · Default");
+        assert_eq!(
+            notes[0].body,
+            format!("Session · {}", hangar::Status::Waiting.label())
+        );
+        return;
+    }
     assert!(
         notes[0].title.contains("(agy) · Permission"),
         "{:?}",

@@ -36,7 +36,7 @@ use crate::transport::{self, InProcessTransport, SessionTransport};
 use crate::{folder, git_head, look, wake};
 
 /// Wire protocol version negotiated by the `Hello` handshake.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 
 /// Minimum interval between status notifications per session.
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
@@ -53,13 +53,14 @@ pub fn resolve_pty_socket_path(override_env: Option<&OsStr>) -> PathBuf {
     }
     // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/hangar-pty-{uid}.sock"))
+    PathBuf::from(format!("/tmp/{}-pty-{uid}.sock", crate::instance_name()))
 }
 
 /// Returns the PTY daemon UDS socket path for this user (honoring
 /// `HANGAR_PTY_SOCKET` when set and non-empty).
 pub fn default_pty_socket_path() -> PathBuf {
-    resolve_pty_socket_path(std::env::var_os("HANGAR_PTY_SOCKET").as_deref())
+    let path = resolve_pty_socket_path(std::env::var_os("HANGAR_PTY_SOCKET").as_deref());
+    crate::instance_socket(path, "pty")
 }
 
 /// Serializable representation of [`SpawnOptions`] sent over the daemon socket.
@@ -131,6 +132,7 @@ impl WireSpawnOptions {
 /// Parameters to spawn a new session inside `hangard`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnSessionRequest {
+    pub binding: crate::profiles::Binding,
     pub workspace: String,
     pub options: WireSpawnOptions,
     pub fallback: bool,
@@ -140,6 +142,7 @@ impl SpawnSessionRequest {
     pub fn from_options(workspace: String, options: SpawnOptions, fallback: bool) -> Self {
         Self {
             workspace,
+            binding: Default::default(),
             options: WireSpawnOptions::from(&options),
             fallback,
         }
@@ -149,6 +152,7 @@ impl SpawnSessionRequest {
 /// Metadata snapshot for one live or exited daemon-owned session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
+    pub binding: crate::profiles::Binding,
     pub id: SessionId,
     pub workspace: String,
     pub folder: PathBuf,
@@ -179,6 +183,9 @@ pub struct DaemonWorkspaceLayout {
 /// Full GUI workspace/tab layout held by `hangard` across detach/re-attach.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonLayout {
+    /// All profiles and settings, in the same order as the flattened live slots.
+    #[serde(default)]
+    pub snapshot: Option<serde_json::Value>,
     pub selected: usize,
     pub workspaces: Vec<DaemonWorkspaceLayout>,
 }
@@ -205,6 +212,7 @@ pub struct DaemonStatus {
 /// Session status, metadata, and `user_input_seq` reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatusReply {
+    pub claude: Option<crate::claude_session::ClaudeSessionInfo>,
     pub exit: Option<ExitStatus>,
     pub status: Option<ProgramStatus>,
     pub user_input_seq: u64,
@@ -217,6 +225,13 @@ pub struct ProgramStatusReply {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum DaemonRequest {
+    Pipeline {
+        #[serde(default)]
+        caller: Option<SessionId>,
+        #[serde(default)]
+        binding: Option<crate::profiles::Binding>,
+        request: Box<crate::hive::Request>,
+    },
     Hello {
         client_protocol: u32,
     },
@@ -295,6 +310,7 @@ pub(crate) enum DaemonRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum DaemonResponse {
+    Pipeline { value: serde_json::Value },
     Ok,
     Error { message: String },
     Hello(HelloInfo),
@@ -366,6 +382,8 @@ pub enum DaemonEvent {
 pub type DaemonEventListener = Arc<dyn Fn(DaemonEvent) + Send + Sync>;
 
 struct ManagedSession {
+    claude: Arc<Mutex<Option<crate::claude_session::ClaudeSessionInfo>>>,
+    pub binding: crate::profiles::Binding,
     id: SessionId,
     workspace: String,
     fallback: Option<PathBuf>,
@@ -383,6 +401,7 @@ impl ManagedSession {
     fn info(&self) -> SessionInfo {
         let (exit, status) = self.transport.program_status();
         SessionInfo {
+            binding: self.binding.clone(),
             id: self.id,
             workspace: self.workspace.clone(),
             folder: self
@@ -405,7 +424,14 @@ impl ManagedSession {
 
     fn status_reply(&self) -> ProgramStatusReply {
         let (exit, status) = self.transport.program_status();
+        // Never hold this lock while reading folder/branch (opposite watch order).
+        let claude = self
+            .claude
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         ProgramStatusReply {
+            claude,
             exit,
             status,
             user_input_seq: self.transport.user_input_seq(),
@@ -483,6 +509,8 @@ impl Subscriber {
 /// auto-nudge (`#36`) attach directly onto `Arc<DaemonState>` without
 /// duplicating PTY or session ownership.
 pub struct DaemonState {
+    hive: crate::hive::Service,
+    hive_socket: std::sync::OnceLock<PathBuf>,
     sessions: Mutex<BTreeMap<SessionId, Arc<ManagedSession>>>,
     next_id: AtomicU64,
     started_at: Instant,
@@ -505,6 +533,8 @@ impl Default for DaemonState {
 impl DaemonState {
     pub fn new() -> Self {
         Self {
+            hive: crate::hive::Service::default(),
+            hive_socket: std::sync::OnceLock::new(),
             sessions: Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -686,6 +716,9 @@ impl DaemonState {
         }
         let id = self.next_id.fetch_add(1, Ordering::AcqRel);
         let mut options = req.options.into_spawn_options();
+        if !req.binding.valid() {
+            return Err("Invalid profile binding".into());
+        }
         if options.colors.is_none() {
             options.colors = Some(DefaultColors {
                 foreground: (
@@ -701,6 +734,14 @@ impl DaemonState {
             });
         }
         // Unconditionally inject Hangar session identity & control socket env.
+        // A CLI launched in a tab should submit to the daemon owning that tab,
+        // even when it was started with --socket or inherit_env is false.
+        if let Some(socket) = self.hive_socket.get() {
+            let path = std::path::absolute(socket).map_err(|error| error.to_string())?;
+            options
+                .env
+                .push(("HANGAR_PTY_SOCKET".into(), path.into_os_string()));
+        }
         if !options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
             options.env.push((
                 "HANGAR_SOCKET".into(),
@@ -727,6 +768,7 @@ impl DaemonState {
         }
 
         let fallback = req.fallback.then(|| options.program.clone());
+        req.binding.prepare_shell(&mut options)?;
         let start_dir = fs::canonicalize(&options.cwd).unwrap_or_else(|_| options.cwd.clone());
         let start_branch = git_head::branch_for(&start_dir);
         let folder = Arc::new(Mutex::new(start_dir));
@@ -767,12 +809,15 @@ impl DaemonState {
             .map_err(limiter_err)?,
         );
 
+        let claude = Arc::new(Mutex::new(None));
         let folder_limiter = Arc::new(
             wake::Limiter::new(folder::INTERVAL, {
                 let weak = Arc::downgrade(self);
                 let folder = Arc::clone(&folder);
                 let branch = Arc::clone(&branch);
                 let pid = Arc::clone(&pid_atomic);
+                let dir = req.binding.directory();
+                let claude = Arc::clone(&claude);
                 move || {
                     let mut last_dir = folder.lock().unwrap_or_else(PoisonError::into_inner);
                     let Some(now_dir) = folder::of_process(pid.load(Ordering::SeqCst)) else {
@@ -780,7 +825,19 @@ impl DaemonState {
                     };
                     let next_branch = git_head::branch_for(&now_dir);
                     let mut last_branch = branch.lock().unwrap_or_else(PoisonError::into_inner);
-                    if *last_dir != now_dir || *last_branch != next_branch {
+                    let detected = dir.as_ref().and_then(|d| {
+                        crate::claude_session::for_process_tree_in(
+                            pid.load(Ordering::SeqCst),
+                            &d.join("sessions"),
+                        )
+                    });
+                    let changed = {
+                        let mut last = claude.lock().unwrap_or_else(PoisonError::into_inner);
+                        let changed = *last != detected;
+                        *last = detected;
+                        changed
+                    };
+                    if changed || *last_dir != now_dir || *last_branch != next_branch {
                         *last_dir = now_dir.clone();
                         *last_branch = next_branch.clone();
                         drop(last_branch);
@@ -829,8 +886,10 @@ impl DaemonState {
 
         let transport = Arc::new(InProcessTransport::new(terminal));
         let managed = Arc::new(ManagedSession {
+            claude,
             id,
             workspace: req.workspace.clone(),
+            binding: req.binding,
             fallback,
             folder,
             branch,
@@ -977,6 +1036,9 @@ impl DaemonState {
     /// and notifies all subscribers & listeners.
     pub fn shutdown(&self) {
         let first = !self.shutting_down.swap(true, Ordering::AcqRel);
+        // The RPC thread and the accept loop race here. Both must wait for
+        // worker reaping before the daemon's main thread can exit.
+        self.hive.shutdown();
         let drained: Vec<Arc<ManagedSession>> = {
             let mut map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *map).into_values().collect()
@@ -1057,6 +1119,10 @@ impl DaemonServer {
         let listener = UnixListener::bind(&socket_path)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
+        let _ = state.hive_socket.set(socket_path.clone());
+        if let Err(e) = state.hive.recover(&socket_path) {
+            eprintln!("hangard: Hive recovery unavailable: {e}");
+        }
 
         let server_state = Arc::clone(&state);
         let server_path = socket_path.clone();
@@ -1211,6 +1277,56 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>, socket_path: P
 
 fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonResponse {
     match req {
+        DaemonRequest::Pipeline {
+            request,
+            caller,
+            binding,
+        } => {
+            let binding = if let Some(id) = caller {
+                let Some(info) = state.get_session_info(id) else {
+                    return DaemonResponse::Error {
+                        message: "Unknown pipeline caller".into(),
+                    };
+                };
+                if binding.is_some_and(|b| b != info.binding) {
+                    return DaemonResponse::Error {
+                        message: "Pipeline caller binding changed".into(),
+                    };
+                }
+                info.binding
+            } else {
+                binding
+                    .or_else(|| {
+                        state
+                            .layout()
+                            .and_then(|l| l.snapshot)
+                            .and_then(|v| {
+                                serde_json::from_value::<crate::profiles::Profile>(
+                                    v.get("profile")?.clone(),
+                                )
+                                .ok()
+                            })
+                            .map(|p| p.binding())
+                    })
+                    .unwrap_or_default()
+            };
+            if !binding.valid() {
+                return DaemonResponse::Error {
+                    message: "Invalid pipeline profile".into(),
+                };
+            }
+            if !state.is_shutting_down() {
+                if let Some(socket) = state.hive_socket.get() {
+                    return match state.hive.request(socket, *request, binding) {
+                        Ok(value) => DaemonResponse::Pipeline { value },
+                        Err(message) => DaemonResponse::Error { message },
+                    };
+                }
+            }
+            DaemonResponse::Error {
+                message: "Hive is offline".into(),
+            }
+        }
         DaemonRequest::Hello { client_protocol } => {
             if client_protocol != DAEMON_PROTOCOL_VERSION {
                 return DaemonResponse::Error {

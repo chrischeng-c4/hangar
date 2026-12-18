@@ -31,17 +31,18 @@ Hangar's shared Material theme (`dialog::theme()` / `DesktopTheme`) configures S
 
 Hangar replaces three classes of hand-rolled UI controls with `weave_surface::desktop` MD3 components and UX controllers:
 
-### (a) App / Workspace / Tab Settings Feature Flag Toggles → MD3 Compact `SegmentedButton`
+### (a) App / Profile / Workspace / Tab Settings Feature Flag Toggles → MD3 Compact `SegmentedButton`
 
 Replaces the hand-rolled `segment_pill`, `feature_flag_row_2`, and `feature_flag_row_3` views in `src/dialog.rs` with `weave_surface::desktop::SegmentedControl` backed by MD3 Compact `SegmentedButton` (`Density::Compact`).
 
 | Settings Dialog | Feature Flag Control | States | Preserved / Synced Node IDs |
 |---|---|---|---|
 | **App Settings** (`app_settings_dialog`, `⌘,` / sidebar `Settings`) | Global `Feature flags` list (`GlobalFeatureFlags`, e.g. `auto_nudge`) | 2-state: `Off \| On` | `{id_prefix}-segments`, `{id_prefix}-off`, `{id_prefix}-on` |
-| **Workspace Settings** (`workspace_dialog`) | Workspace `Feature flags` list (`FeatureOverrides`, showing inherited App value) | 3-state: `Inherit \| On \| Off` | `{id_prefix}-segments`, `{id_prefix}-inherit`, `{id_prefix}-on`, `{id_prefix}-off` |
-| **Tab Settings** (`tab_settings_dialog`, Session header / `Auto-Ask` pill) | Tab `Feature flags` list (`FeatureOverrides`, showing inherited Workspace/App value) | 3-state: `Inherit \| On \| Off` | `{id_prefix}-segments`, `{id_prefix}-inherit`, `{id_prefix}-on`, `{id_prefix}-off` |
+| **Profile settings** (`profile-dialog`) | Profile overrides of App defaults | Inherit, On, Off | `profile-auto-nudge-{inherit,on,off}` |
+| **Workspace Settings** (`workspace_dialog`) | Workspace `Feature flags` list (`FeatureOverrides`, showing inherited Profile value) | 3-state: `Inherit \| On \| Off` | `{id_prefix}-segments`, `{id_prefix}-inherit`, `{id_prefix}-on`, `{id_prefix}-off` |
+| **Tab Settings** (`tab_settings_dialog`, Session header / `Auto-Ask` pill) | Tab `Feature flags` list (`FeatureOverrides`, showing inherited Workspace/Profile/App value) | 3-state: `Inherit \| On \| Off` | `{id_prefix}-segments`, `{id_prefix}-inherit`, `{id_prefix}-on`, `{id_prefix}-off` |
 
-See [auto-nudge.md](auto-nudge.md) for the underlying 3-tier `GlobalFeatureFlags` / `FeatureOverrides` resolution and `hangard` synchronization contract.
+See [auto-nudge.md](auto-nudge.md) for the underlying 4-tier `GlobalFeatureFlags` / `FeatureOverrides` resolution and `hangard` synchronization contract.
 
 **UX upgrades gained from MD3 `SegmentedButton`:**
 - **Roving keyboard navigation:** single `Tab` stop per segmented group; `ArrowLeft` / `ArrowRight` / `Home` / `End` move across segments and skip disabled items.
@@ -100,6 +101,7 @@ Replaces the hand-rolled `auto_nudge_strip` and `notice` bars in `src/view.rs` w
 ## 4. Verification & Design References
 
 - **Automated checks:** Hangar's unit and UI integration test suite (`cargo test`), strict `clippy --all-targets -- -D warnings`, and release `Hangar.app` bundle (`./scripts/bundle-app.sh`) verify settings segment toggles, menu open/flip/typeahead/dismissal, and banner rendering & dismissal.
+- [Profile switcher, Claude setup and workspace overflow](../design/profiles.md) documents the local changes to these screens.
 - **Stitch design project:** **Hangar Design** (`projects/1243902359836146073`) — Settings Dialogs (MD3 Expressive Compact Segmented Buttons), Context & Sort Menus (MD3 Anchored Menu with Typeahead/Checkmarks), and Auto-Ask MD3 Compact Banner (`hangar/design/`):
   - **Hangar — MD3 Expressive Compact (Density -2) Adoption via `weave_surface::desktop`**:
     - Screen ID: `0614cfee88954463b3c10eca5e6eabaf` (`projects/1243902359836146073/screens/0614cfee88954463b3c10eca5e6eabaf`)

@@ -1,0 +1,735 @@
+//! Claude credentials are never placed on the daemon wire. Both launch
+//! paths use the same non-secret binding and the same per-invocation policy.
+use crate::{
+    profiles::{AuthSource, Binding, DEFAULT},
+    terminal::SpawnOptions,
+};
+use security_framework::passwords::{
+    delete_generic_password, get_generic_password, set_generic_password,
+};
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{IsTerminal, Write},
+    os::unix::{
+        fs::{symlink, DirBuilderExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+};
+use zeroize::Zeroizing;
+
+const SERVICE: &str = "com.faberline.hangar.claude-api";
+pub(crate) const CONFLICTS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_PROFILE",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_PROJECT_DIR_NAME",
+    "CLAUDE_CONFIG_DIR",
+];
+
+fn binary() -> Result<PathBuf, String> {
+    let path = crate::hive::config::Provider::Claude.installed_path();
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err("Install Claude Code in ~/.local/bin or /opt/homebrew/bin.".into())
+    }
+}
+fn private_dir(dir: &Path) -> Result<(), String> {
+    if dir.is_symlink() {
+        return Err("Refusing symlink in profile path".into());
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| e.to_string())
+}
+trait Keychain {
+    fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, String>;
+    fn save(&self, id: &str, key: &[u8]) -> Result<(), String>;
+    fn remove(&self, id: &str) -> Result<(), String>;
+}
+struct SystemKeychain;
+impl Keychain for SystemKeychain {
+    fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+        get_generic_password(SERVICE, id)
+            .map(Zeroizing::new)
+            .map_err(|_| {
+                "API key unavailable. Check Keychain or add a key in Profile settings.".into()
+            })
+    }
+    fn save(&self, id: &str, key: &[u8]) -> Result<(), String> {
+        set_generic_password(SERVICE, id, key).map_err(|_| "Unable to save to Keychain".into())
+    }
+    fn remove(&self, id: &str) -> Result<(), String> {
+        delete_generic_password(SERVICE, id)
+            .map_err(|_| "Unable to remove key from Keychain".into())
+    }
+}
+fn link_cli(bin: &Path, name: &str) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| e.to_string())?;
+    let link = bin.join(name);
+    if fs::read_link(&link).ok().as_ref() != Some(&exe) {
+        if link.is_symlink() {
+            fs::remove_file(&link).map_err(|e| e.to_string())?;
+        }
+        symlink(exe, &link).map_err(|e| e.to_string())?;
+    }
+    Ok(link)
+}
+
+impl Binding {
+    pub fn from_env() -> Result<Self, String> {
+        let Ok(profile_id) = std::env::var("HANGAR_PROFILE_ID") else {
+            return Ok(Self::default());
+        };
+        let auth_source = match std::env::var("HANGAR_AUTH_SOURCE").as_deref() {
+            Ok("api_key") => AuthSource::ApiKey,
+            Ok("oauth") => AuthSource::OAuth,
+            Ok("native") => AuthSource::Native,
+            _ => return Err("Missing Claude authentication source".into()),
+        };
+        let binding = Self {
+            profile_id,
+            auth_source,
+        };
+        binding
+            .valid()
+            .then_some(binding)
+            .ok_or_else(|| "Invalid profile binding".into())
+    }
+
+    pub(crate) fn ensure_config(&self) -> Result<PathBuf, String> {
+        let dir = self
+            .directory()
+            .filter(|p| p.is_absolute())
+            .ok_or("Invalid profile directory")?;
+        if self.profile_id != DEFAULT {
+            for d in dir
+                .ancestors()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                private_dir(d)?;
+            }
+        }
+        Ok(dir)
+    }
+
+    pub(crate) fn prepare_shell(&self, opts: &mut SpawnOptions) -> Result<(), String> {
+        if !self.valid() {
+            return Err("Invalid session profile".into());
+        }
+        opts.env.retain(|(k, _)| {
+            k != "HANGAR_PROFILE_ID"
+                && k != "HANGAR_AUTH_SOURCE"
+                && k != "CLAUDE_CONFIG_DIR"
+                && (self.auth_source == AuthSource::Native || !CONFLICTS.iter().any(|v| k == v))
+        });
+        opts.env
+            .push(("HANGAR_PROFILE_ID".into(), self.profile_id.clone().into()));
+        opts.env.push((
+            "HANGAR_AUTH_SOURCE".into(),
+            match self.auth_source {
+                AuthSource::Native => "native",
+                AuthSource::OAuth => "oauth",
+                AuthSource::ApiKey => "api_key",
+            }
+            .into(),
+        ));
+        if self.auth_source == AuthSource::Native {
+            if crate::instance_name() == "hangar-preview" {
+                let bin = crate::rush_bridge::default_runtime_dir().join("shims");
+                if opts
+                    .env
+                    .iter()
+                    .any(|(k, v)| k == "RUSH_SHIM_DIR" && Path::new(v) == bin)
+                {
+                    link_cli(&bin, "hangar")?;
+                }
+            }
+            return Ok(());
+        }
+        let dir = self.ensure_config()?;
+        let bin = dir.with_file_name("bin");
+        private_dir(&bin)?;
+        if crate::instance_name() == "hangar-preview" {
+            link_cli(&bin, "hangar")?;
+        }
+        // A PATH shim also covers 'claude' typed after the login shell has
+        // read its startup files. Never replace another program or a file.
+        let link = link_cli(&bin, "claude")?;
+        let path = opts
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        // Rush prepends ~/.local/bin during login, ahead of incoming PATH.
+        // Pin our private directory in the normal Rush shim slot and preserve
+        // the four shell shims there. Do not mutate a shared shim directory.
+        let mut rush_dir = None;
+        if crate::rush_bridge::is_rush_program(&opts.program) {
+            if let Some((_, dir)) = opts.env.iter_mut().find(|(k, _)| k == "RUSH_SHIM_DIR") {
+                rush_dir = Some(PathBuf::from(&*dir));
+                for name in ["sh", "bash", "zsh", "rush-agent"] {
+                    let dest = bin.join(name);
+                    if fs::read_link(&dest).ok().as_ref() != Some(&opts.program) {
+                        if dest.is_symlink() {
+                            fs::remove_file(&dest).map_err(|e| e.to_string())?;
+                        }
+                        symlink(&opts.program, dest).map_err(|e| e.to_string())?;
+                    }
+                }
+                *dir = bin.clone().into_os_string();
+            } else {
+                opts.env
+                    .push(("RUSH_SHIM_DIR".into(), bin.clone().into_os_string()))
+            }
+        }
+        opts.env
+            .push(("HANGAR_CLAUDE".into(), link.into_os_string()));
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+            std::env::split_paths(&path).filter(|p| Some(p) != rush_dir.as_ref() && p != &bin),
+        ))
+        .map_err(|e| e.to_string())?;
+        opts.env.push(("PATH".into(), path));
+        opts.env
+            .push(("CLAUDE_CONFIG_DIR".into(), dir.into_os_string()));
+        Ok(())
+    }
+
+    /// Use only a reference to the key. Never persist the helper in the
+    /// shared settings file, where it would also take precedence over OAuth.
+    pub(crate) fn configure(&self, cmd: &mut Command) -> Result<(), String> {
+        if !self.valid() {
+            return Err("Invalid profile binding".into());
+        }
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
+        if self.auth_source == AuthSource::Native {
+            return Ok(());
+        }
+        for key in CONFLICTS {
+            cmd.env_remove(key);
+        }
+        cmd.env("CLAUDE_CONFIG_DIR", self.ensure_config()?);
+        if self.auth_source == AuthSource::ApiKey {
+            let exe = std::env::current_exe()
+                .and_then(fs::canonicalize)
+                .map_err(|e| e.to_string())?;
+            let quoted = exe
+                .to_str()
+                .ok_or("Invalid Hangar executable path")?
+                .replace('\'', "'\\''");
+            let helper = format!("exec '{quoted}' __claude-key {}", self.profile_id);
+            let settings = serde_json::json!({"apiKeyHelper":helper,"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}});
+            cmd.args(["--settings", &settings.to_string()]);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn login_options(&self) -> Result<SpawnOptions, String> {
+        let dir = self.ensure_config()?;
+        let mut opts = SpawnOptions::new(
+            binary()?,
+            std::env::var_os("HOME").ok_or("HOME unavailable")?,
+        )
+        .args(["auth", "login"]);
+        if self.profile_id != DEFAULT {
+            opts = opts.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        Ok(opts.env("HANGAR_AUTH_SOURCE", "oauth"))
+    }
+
+    fn key(&self) -> Result<Zeroizing<Vec<u8>>, String> {
+        self.read_key(&SystemKeychain)
+    }
+    fn read_key(&self, keychain: &impl Keychain) -> Result<Zeroizing<Vec<u8>>, String> {
+        if !self.valid() || self.auth_source != AuthSource::ApiKey {
+            return Err("Invalid API key reference".into());
+        }
+        keychain.read(&self.profile_id)
+    }
+    pub(crate) fn require_key(&self) -> Result<(), String> {
+        if self.auth_source == AuthSource::ApiKey {
+            drop(self.key()?);
+        }
+        Ok(())
+    }
+    pub(crate) fn check_status(&self, bytes: &[u8]) -> Result<(), String> {
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|_| "Claude did not return a login status")?;
+        if value["loggedIn"] != true {
+            return Err("Sign in to Claude Code first.".into());
+        }
+        let method = value["authMethod"].as_str();
+        let matches = match self.auth_source {
+            AuthSource::Native => true,
+            AuthSource::OAuth => method == Some("claude.ai"),
+            AuthSource::ApiKey => method == Some("api_key_helper"),
+        };
+        if !matches
+            || self
+                .directory()
+                .as_deref()
+                .zip(value["configDirectory"].as_str())
+                .is_some_and(|(expected, dir)| Path::new(dir) != expected)
+        {
+            return Err("Claude authentication differs from this tab. Check managed settings and credentials.".into());
+        }
+        Ok(())
+    }
+    fn run_auth(&self, bin: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
+        let mut cmd = Command::new(bin);
+        self.configure(&mut cmd)?;
+        cmd.current_dir(dir).args(args);
+        let data = crate::hive::process::run(
+            &mut cmd,
+            &[],
+            std::time::Duration::from_secs(12),
+            &std::sync::atomic::AtomicBool::new(false),
+            |_, _| {},
+        )?;
+        if !data.status.success() {
+            return Err("Claude login unavailable. Check your profile.".into());
+        }
+        Ok(data.stdout)
+    }
+    pub(crate) fn probe(&self, bin: &Path, dir: &Path) -> Result<(), String> {
+        self.require_key()?;
+        let status = self.run_auth(bin, dir, &["auth", "status", "--json"])?;
+        self.check_status(status.as_bytes())
+    }
+}
+
+pub(crate) enum Job {
+    Check,
+    Logout,
+    Save(Zeroizing<String>),
+    Remove,
+}
+impl Job {
+    pub fn execute(self, b: &Binding) -> Result<&'static str, String> {
+        self.execute_with(b, &SystemKeychain, Path::new("/usr/bin/curl"))
+    }
+    fn execute_with(
+        self,
+        b: &Binding,
+        keychain: &impl Keychain,
+        verifier: &Path,
+    ) -> Result<&'static str, String> {
+        match self {
+            Self::Save(key) => {
+                if b.profile_id == DEFAULT || !b.valid() {
+                    return Err("Use a custom profile for API keys".into());
+                }
+                verify_key(key.trim(), verifier)?;
+                keychain.save(&b.profile_id, key.trim().as_bytes())?;
+                Ok("API key verified and saved")
+            }
+            Self::Remove => {
+                if b.profile_id == DEFAULT || !b.valid() {
+                    return Err("Invalid key reference".into());
+                }
+                keychain.remove(&b.profile_id)?;
+                Ok("API key removed")
+            }
+            Self::Check => {
+                b.probe(
+                    &binary()?,
+                    &PathBuf::from(std::env::var_os("HOME").ok_or("HOME unavailable")?),
+                )?;
+                Ok("Claude sign-in confirmed")
+            }
+            Self::Logout => {
+                let home = std::env::var_os("HOME").ok_or("HOME unavailable")?;
+                b.run_auth(&binary()?, Path::new(&home), &["auth", "logout"])
+                    .map_err(|_| "Claude could not sign out")?;
+                Ok("Signed out of Claude Code")
+            }
+        }
+    }
+}
+
+fn verify_key(key: &str, verifier: &Path) -> Result<(), String> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("Enter one API key without spaces or line breaks.".into());
+    }
+    // Send headers on a private pipe, disable curlrc and redirects. No model
+    // is invoked and neither headers nor server response are logged.
+    let mut child = Command::new(verifier)
+        .env_clear()
+        .args([
+            "-q",
+            "--silent",
+            "--fail",
+            "--max-time",
+            "12",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+            "--header",
+            "@-",
+            "https://api.anthropic.com/v1/models?limit=1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut input) = child.stdin.take() {
+        let _ = writeln!(input, "anthropic-version: 2023-06-01\nx-api-key: {key}");
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() && out.stdout == b"200" {
+        Ok(())
+    } else {
+        Err("Cannot verify Anthropic key. Check access and network.".into())
+    }
+}
+
+/// The native secure field keeps the value out of the DOM, recorder, debug
+/// protocol and reactive model. Only its owning background job receives it.
+pub(crate) fn prompt_key() -> Option<Zeroizing<String>> {
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSSecureTextField};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+    let mt = MainThreadMarker::new()?;
+    let alert = NSAlert::new(mt);
+    alert.setMessageText(&NSString::from_str("Anthropic API key"));
+    alert.setInformativeText(&NSString::from_str(
+        "Verify at api.anthropic.com and store in the macOS Keychain for this profile.",
+    ));
+    let input = NSSecureTextField::initWithFrame(
+        NSSecureTextField::alloc(mt),
+        NSRect::new(NSPoint::new(0., 0.), NSSize::new(308., 28.)),
+    );
+    alert.setAccessoryView(Some(&input));
+    alert.window().setInitialFirstResponder(Some(&input));
+    alert.addButtonWithTitle(&NSString::from_str("Verify & Save"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    (alert.runModal() == NSAlertFirstButtonReturn)
+        .then(|| Zeroizing::new(input.stringValue().to_string()))
+}
+
+fn launch() -> Result<(), String> {
+    let binding = Binding::from_env()?;
+    if binding.auth_source == AuthSource::Native {
+        return Err("Missing custom Claude profile".into());
+    }
+    let executable = binary()?;
+    if fs::canonicalize(&executable).ok() == std::env::current_exe().ok() {
+        return Err("Invalid Claude executable".into());
+    }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut cmd = Command::new(&executable);
+    if args.first().is_some_and(|a| a == "auth") && args.get(1).is_some_and(|a| a == "status") {
+        binding.require_key()?;
+        binding.configure(&mut cmd)?;
+    } else if args
+        .first()
+        .is_some_and(|a| a == "auth" || a == "--version" || a == "--help" || a == "-v" || a == "-h")
+    {
+        let mut login = binding.clone();
+        login.auth_source = AuthSource::OAuth;
+        login.configure(&mut cmd)?;
+    } else {
+        if args.iter().any(|a| {
+            a == "--settings"
+                || a.to_string_lossy().starts_with("--settings=")
+                || a == "--allow-account-switch"
+                || a == "--bare"
+        }) {
+            return Err(
+                "Conflicting Claude options. Use profile settings to select authentication.".into(),
+            );
+        }
+        binding.probe(
+            &executable,
+            &std::env::current_dir().map_err(|e| e.to_string())?,
+        )?;
+        binding.configure(&mut cmd)?;
+    }
+    Err(cmd.args(args).exec().to_string())
+}
+
+// The helper must be invoked directly by the official CLI, through a pipe.
+// Do not turn the Hangar CLI into an unrestricted credential export command.
+fn helper_parent() -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut path = [0u8; 4096];
+    // SAFETY: the buffer remains live and its actual byte size is supplied.
+    let len =
+        unsafe { libc::proc_pidpath(libc::getppid(), path.as_mut_ptr().cast(), path.len() as u32) };
+    if len <= 0 {
+        return false;
+    }
+    let parent = Path::new(OsStr::from_bytes(&path[..len as usize]));
+    binary()
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .as_deref()
+        == Some(parent)
+}
+
+pub fn entry() -> Option<ExitCode> {
+    let mut args = std::env::args_os();
+    let exe = args.next()?;
+    let result = if Path::new(&exe).file_name() == Some(OsStr::new("claude")) {
+        launch()
+    } else if args.next()?.as_os_str() == "__claude-key" {
+        let Some(profile_id) = args.next().and_then(|a| a.into_string().ok()) else {
+            return Some(ExitCode::FAILURE);
+        };
+        let b = Binding {
+            profile_id,
+            auth_source: AuthSource::ApiKey,
+        };
+        if !b.valid()
+            || std::env::var("ANTHROPIC_BASE_URL").as_deref() != Ok("https://api.anthropic.com")
+            || b.directory().as_deref()
+                != std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .as_deref()
+                    .map(Path::new)
+            || !helper_parent()
+            || std::io::stdout().is_terminal()
+            || args.next().is_some()
+        {
+            return Some(ExitCode::FAILURE);
+        }
+        b.key().and_then(|key| {
+            std::io::stdout()
+                .write_all(&key)
+                .map_err(|_| "Credential pipe closed".into())
+        })
+    } else {
+        return None;
+    };
+    Some(match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("Hangar: {msg}");
+            ExitCode::FAILURE
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, os::unix::fs::PermissionsExt};
+    #[derive(Default)]
+    struct TestChain(RefCell<Option<(String, Vec<u8>)>>);
+    impl Keychain for TestChain {
+        fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+            self.0
+                .borrow()
+                .as_ref()
+                .filter(|(owner, _)| owner == id)
+                .map(|(_, bytes)| Zeroizing::new(bytes.clone()))
+                .ok_or("locked".into())
+        }
+        fn save(&self, id: &str, key: &[u8]) -> Result<(), String> {
+            self.0.replace(Some((id.into(), key.into())));
+            Ok(())
+        }
+        fn remove(&self, id: &str) -> Result<(), String> {
+            self.read(id)?;
+            self.0.take();
+            Ok(())
+        }
+    }
+    fn sample(method: AuthSource) -> Binding {
+        Binding {
+            profile_id: "0123456789abcdef0123456789abcdef".into(),
+            auth_source: method,
+        }
+    }
+    #[test]
+    fn only_verified_keys_replace_previous_values_and_only_via_stdin() {
+        let folder =
+            std::env::temp_dir().join(format!("hangar-fake-verify-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let script = folder.join("http");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+case "$*" in *fixture*) exit 11;; esac
+case "$*" in *https://api.anthropic.com/v1/models*) ;; *) exit 12 ;; esac
+read -r version
+read -r key
+if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = TestChain::default();
+        let b = sample(AuthSource::ApiKey);
+        let other = Binding {
+            profile_id: "a".repeat(32),
+            auth_source: AuthSource::ApiKey,
+        };
+        let save = |value: &str| {
+            Job::Save(Zeroizing::new(value.to_owned())).execute_with(&b, &store, &script)
+        };
+        assert!(b.read_key(&store).is_err());
+        save(" fixture ").unwrap();
+        for bad in ["", "a b", "a\nb", "wrong"] {
+            assert!(save(bad).is_err())
+        }
+        assert_eq!(b.read_key(&store).unwrap().as_slice(), b"fixture");
+        assert!(other.read_key(&store).is_err());
+        assert!(Binding::default().read_key(&store).is_err());
+        assert!(Job::Remove
+            .execute_with(&Binding::default(), &store, &script)
+            .is_err());
+        assert!(Job::Save(Zeroizing::new("fixture".into()))
+            .execute_with(&Binding::default(), &store, &script)
+            .is_err());
+        Job::Remove.execute_with(&b, &store, &script).unwrap();
+        assert!(b.read_key(&store).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn credential_types_never_fall_through() {
+        for (method, expected) in [
+            (AuthSource::OAuth, "claude.ai"),
+            (AuthSource::ApiKey, "api_key_helper"),
+        ] {
+            let b = sample(method);
+            assert!(b.check_status(b"{}").is_err());
+            assert!(b.check_status(b"no-json").is_err());
+            for auth in [
+                "claude.ai",
+                "api_key_helper",
+                "api_key",
+                "third_party",
+                "oauth_token",
+            ] {
+                let mut status = serde_json::json!({"loggedIn":true,"authMethod":auth,"configDirectory":b.directory()});
+                assert_eq!(
+                    b.check_status(status.to_string().as_bytes()).is_ok(),
+                    expected == auth
+                );
+                status["configDirectory"] = serde_json::json!("/unrelated");
+                assert!(b.check_status(status.to_string().as_bytes()).is_err());
+            }
+        }
+        let mut b = sample(AuthSource::ApiKey);
+        b.profile_id = "../work".into();
+        assert!(b
+            .prepare_shell(&mut SpawnOptions::new("/bin/sh", "/"))
+            .is_err());
+        assert!(b.configure(&mut Command::new("claude")).is_err());
+        assert!(!helper_parent());
+    }
+
+    #[test]
+    fn isolated_environment_and_login_commands() {
+        // Never mutate process-wide HOME in a parallel test or read a real Keychain item.
+        if std::env::var_os("HANGAR_AUTH_TEST_CHILD").is_none() {
+            let dir = std::env::temp_dir().join(format!("hangar-auth-env-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.env_clear()
+                .env("HOME", &dir)
+                .env("HANGAR_AUTH_TEST_CHILD", "yes")
+                .env("PATH", "/usr/bin:/bin");
+            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+                cmd.env("LLVM_PROFILE_FILE", profile);
+            }
+            let out = cmd
+                .args([
+                    "--exact",
+                    "auth::tests::isolated_environment_and_login_commands",
+                ])
+                .output()
+                .unwrap();
+            fs::remove_dir_all(dir).unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("hangar-auth-env-"));
+        let bin = dir.join(".local/bin/claude");
+        assert!(!bin.exists());
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+case "$*" in
+"auth status --json") printf '{"loggedIn":true,"authMethod":"claude.ai"}';;
+"auth logout") exit 0;;
+"-p "*) printf '%s' "$CLAUDE_CONFIG_DIR";;
+*) exit 3;;
+esac"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let oauth = sample(AuthSource::OAuth);
+        let api = sample(AuthSource::ApiKey);
+        let login = oauth.login_options().unwrap();
+        assert_eq!(login.args, ["auth", "login"]);
+        assert_eq!(login.program, bin);
+        assert!(login
+            .env
+            .iter()
+            .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && Path::new(v) == oauth.config(&dir)));
+        Job::Check.execute(&oauth).unwrap();
+        Job::Logout.execute(&oauth).unwrap();
+        let review =
+            crate::review::run_bound(crate::review::ReviewAgent::Claude, &dir, "fixture", &oauth)
+                .unwrap();
+        assert_eq!(Path::new(&review), oauth.config(&dir));
+        let mut c = Command::new(&bin);
+        api.configure(&mut c).unwrap();
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args[0], "--settings");
+        assert!(args[1].to_str().unwrap().contains("apiKeyHelper"));
+        for mode in [Binding::default(), api, oauth.clone()] {
+            let mut opts = SpawnOptions::new("/bin/rush", &dir)
+                .env("RUSH_SHIM_DIR", "/old")
+                .env("PATH", "/old:/usr/bin")
+                .env("ANTHROPIC_API_KEY", "fixture");
+            mode.prepare_shell(&mut opts).unwrap();
+            if !mode.auth_source.native() {
+                let shim = mode.config(&dir).with_file_name("bin");
+                assert!(shim.join("claude").is_symlink());
+                assert!(shim.join("rush-agent").is_symlink());
+                assert!(!opts.env.iter().any(|(_, v)| v == "fixture"));
+                assert!(opts
+                    .env
+                    .iter()
+                    .any(|(k, v)| k == "RUSH_SHIM_DIR" && Path::new(v) == shim));
+            }
+        }
+        fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(Job::Check.execute(&oauth).is_err());
+        assert!(Job::Logout.execute(&oauth).is_err());
+    }
+}

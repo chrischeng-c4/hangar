@@ -173,7 +173,7 @@ pub(crate) fn is_rush_program(program: &Path) -> bool {
 pub(crate) fn default_runtime_dir() -> PathBuf {
     // SAFETY: geteuid has no preconditions and never fails.
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/hangar-rush-{uid}"))
+    PathBuf::from(format!("/tmp/{}-rush-{uid}", crate::instance_name()))
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
@@ -232,6 +232,12 @@ pub(crate) fn inject_env(
     options.env.push((
         OsString::from("HANGAR_SESSION_ID"),
         OsString::from(session_id.to_string()),
+    ));
+    // The interactive shell consumes this before reading startup files. Never
+    // interpolate workspace names, repository data or PTY output into it.
+    options.env.push((
+        OsString::from("HANGAR_AGENT_BRIEF"),
+        OsString::from(crate::cli::AGENT_BRIEF),
     ));
     options.env.push((
         OsString::from("RUSH_DAEMON_DIR"),
@@ -736,6 +742,11 @@ mod tests {
                 .map(|(_, v)| v.to_string_lossy().into_owned())
         };
         assert_eq!(get("HANGAR_SESSION_ID").as_deref(), Some("42"));
+        let brief = get("HANGAR_AGENT_BRIEF").expect("Hangar provides the startup prompt");
+        assert_eq!(brief, include_str!("../docs/agent-context.md"));
+        assert!(!brief.contains("--when-idle"));
+        assert!(!brief.contains("tab wait"));
+        assert!(!brief.contains("/tmp/hangar-rush-501"));
         assert_eq!(
             get("RUSH_DAEMON_DIR").as_deref(),
             Some("/tmp/hangar-rush-501")

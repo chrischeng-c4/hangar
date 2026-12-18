@@ -103,7 +103,13 @@ impl DaemonClient {
             socket_path,
             conn: Mutex::new(conn),
         };
-        let _ = client.hello(DAEMON_PROTOCOL_VERSION)?;
+        let hello = client.hello(DAEMON_PROTOCOL_VERSION)?;
+        if hello.protocol_version != DAEMON_PROTOCOL_VERSION {
+            return Err(io::Error::other(format!(
+                "protocol version mismatch: client={DAEMON_PROTOCOL_VERSION}, daemon={}",
+                hello.protocol_version
+            )));
+        }
         Ok(client)
     }
 
@@ -111,8 +117,17 @@ impl DaemonClient {
     /// `hangar daemon serve --socket <socket_path>` process if none is running.
     pub fn connect_or_spawn(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref();
-        if let Ok(client) = Self::connect(socket_path) {
-            return Ok(client);
+        match Self::connect(socket_path) {
+            Ok(client) => return Ok(client),
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(e)
+            }
+            Err(_) => {}
         }
 
         let exe = std::env::current_exe()?;
@@ -159,8 +174,11 @@ impl DaemonClient {
         match conn.call(&req) {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
-                // Retry once on transient broken-pipe / reconnect except for Shutdown.
-                if matches!(req, DaemonRequest::Shutdown) {
+                // Never replay shutdown or a possibly accepted pipeline action.
+                if matches!(
+                    req,
+                    DaemonRequest::Shutdown | DaemonRequest::Pipeline { .. }
+                ) {
                     return Err(first_err);
                 }
                 if let Ok(mut fresh) = RpcConn::connect(&self.socket_path) {
@@ -181,6 +199,45 @@ impl DaemonClient {
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected hello response: {other:?}"),
+            )),
+        }
+    }
+
+    pub(crate) fn pipeline(&self, request: crate::hive::Request) -> io::Result<serde_json::Value> {
+        let origin = if std::env::var_os("HANGAR_PROFILE_ID").is_some() {
+            Some(crate::profiles::Binding::from_env().map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        let caller = if origin.is_some() {
+            Some(
+                std::env::var("HANGAR_SESSION_ID")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| io::Error::other("Missing pipeline caller"))?,
+            )
+        } else {
+            None
+        };
+        self.pipeline_for(request, origin, caller)
+    }
+
+    pub(crate) fn pipeline_for(
+        &self,
+        request: crate::hive::Request,
+        binding: Option<crate::profiles::Binding>,
+        caller: Option<SessionId>,
+    ) -> io::Result<serde_json::Value> {
+        match self.request(DaemonRequest::Pipeline {
+            caller,binding,
+            request: Box::new(request),
+        })? {
+            DaemonResponse::Pipeline { value } => Ok(value),
+            DaemonResponse::Error { message } if message.contains("unknown variant") && message.contains("pipeline") =>
+                Err(io::Error::other("This hangard predates Hive. Save active sessions before restarting it, or use a separate HANGAR_PTY_SOCKET.")),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other(
+                "Unexpected Hive response. Update hangard.",
             )),
         }
     }

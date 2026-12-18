@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::input;
-use crate::terminal::{Position, Snapshot};
+use crate::terminal::{Color, Position, Snapshot};
 use crate::transport::SessionTransport;
 
 /// Maximum logical lines to scan above or below the clicked row when extracting
@@ -328,9 +328,8 @@ pub struct VisibleBangBlock {
 /// Scans the visible terminal viewport in `snapshot` for `! <shell command>`
 /// blocks (single-line, PTY-wrapped, or TUI hard-wrapped).
 ///
-/// Blocks overlapping the active cursor row or sitting inside an interactive
-/// Claude Code input box are skipped so buttons never float over the user's
-/// live typing line.
+/// Skip the active input box, submitted shell rows, and commands that
+/// already have a result or queue status. Other suggestions stay usable.
 pub fn visible_bang_blocks(snapshot: &Snapshot) -> Vec<VisibleBangBlock> {
     if snapshot.size.rows == 0 || snapshot.size.columns == 0 {
         return Vec::new();
@@ -342,7 +341,9 @@ pub fn visible_bang_blocks(snapshot: &Snapshot) -> Vec<VisibleBangBlock> {
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < logical.len() {
-        if !is_bang_header(&texts[i]) {
+        if !is_bang_header(&texts[i])
+            || is_submitted_bang_row(snapshot, logical[i].start_row, leading_spaces(&texts[i]))
+        {
             i += 1;
             continue;
         }
@@ -364,6 +365,27 @@ pub fn visible_bang_blocks(snapshot: &Snapshot) -> Vec<VisibleBangBlock> {
         i = end_idx + 1;
     }
     blocks
+}
+
+/// Claude Code gives submitted input a shared background across the prompt,
+/// command and padding. This still works before feedback arrives and when
+/// the next row is below the viewport. Don't depend on a particular theme
+/// or mistake a foreground-only syntax highlight for submitted input.
+fn is_submitted_bang_row(snapshot: &Snapshot, row: u16, indent: usize) -> bool {
+    let cells = snapshot.row(row);
+    let Some(marker) = cells.get(indent) else {
+        return false;
+    };
+    let fill = marker.background;
+    if fill == Color::Default {
+        return false;
+    }
+    let tail = &cells[indent + 1..];
+    let Some(command) = tail.iter().find(|c| !c.character.is_whitespace()) else {
+        return false;
+    };
+    command.background == fill
+        && (marker.foreground != command.foreground || tail.iter().all(|c| c.background == fill))
 }
 
 struct VisibleLogicalLine {
@@ -438,10 +460,15 @@ fn extract_bang_block_from_header(lines: &[String], header_idx: usize) -> Option
 
     let mut block: Vec<&str> = vec![header.as_str()];
     for line in &lines[header_idx + 1..] {
+        // Check before unwrapping indented text: a result isn't an argument.
+        if is_bang_feedback(line) {
+            return None;
+        }
         if line.trim().is_empty()
             || is_bang_header(line)
             || is_horizontal_divider(line)
             || is_prompt_line(line)
+            || is_prose_boundary(line)
         {
             break;
         }
@@ -464,18 +491,48 @@ fn leading_spaces(line: &str) -> usize {
     line.chars().take_while(|&c| c == ' ' || c == '\t').count()
 }
 
+/// Claude Code may omit the closing fence when it renders Markdown.
+/// A list item on the next logical line can then look like a shell flag.
+/// Check for a separated marker, leaving '-n', '--flag' and soft wraps intact.
+fn is_prose_boundary(line: &str) -> bool {
+    let text = line.trim_start();
+    if text.starts_with("```") || text.starts_with("~~~") {
+        return true;
+    }
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let body = if rest.len() != text.len() {
+        rest.strip_prefix(['.', ')'])
+    } else {
+        text.strip_prefix(['-', '*', '+', '•', '◦', '▪'])
+    };
+    body.is_some_and(|s| s.starts_with(char::is_whitespace))
+}
+
 fn is_bang_header(line: &str) -> bool {
     let trimmed = line.trim_start_matches([' ', '\t']);
     let Some(rest) = trimmed.strip_prefix("! ") else {
         return false;
     };
     let rest = rest.trim_start();
-    if rest.is_empty() || rest.starts_with("for bash mode") {
+    if rest.is_empty() || rest.starts_with("for bash mode") || rest.starts_with("for shell mode") {
         return false;
     }
     rest.chars().next().is_some_and(|c| {
         c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '$' | '(' | '"' | '\'')
     })
+}
+
+fn is_bang_feedback(line: &str) -> bool {
+    let text = line.trim_start();
+    // The result marker also covers completed output and localized messages.
+    if text.starts_with('⎿') {
+        return true;
+    }
+    let status = text.strip_prefix('└').unwrap_or(text).trim_start();
+    status == "Queued"
+        || status.starts_with("Queued ·")
+        || status.starts_with("Running…")
+        || status.starts_with("Running...")
 }
 
 fn is_horizontal_divider(line: &str) -> bool {
@@ -845,6 +902,98 @@ mod tests {
                 command: "gcloud auth login".into(),
             }]
         );
+    }
+
+    #[test]
+    fn submitted_bang_rows_are_not_suggestions_even_before_the_status_arrives() {
+        // Claude Code paints a row-wide background on submitted shell input.
+        // The result line can arrive in a later frame or be outside the viewport.
+        let vt = concat!(
+            "  ! echo suggested\r\n\r\n",
+            "\x1b[48;2;65;60;65m\x1b[38;2;253;93;177m! ",
+            "\x1b[38;2;255;255;255mecho submitted\x1b[39m\x1b[K\x1b[0m\r\n\r\n",
+            "\x1b[48;5;237m! echo other_theme\x1b[K\x1b[0m\r\n\r\n",
+            "  \x1b[35m! \x1b[0mecho suggested\r\n\r\n",
+            "  ! for shell mode\r\n",
+        );
+        let snap = crate::terminal::snapshot_from_vt(60, 12, vt.as_bytes());
+        let blocks = visible_bang_blocks(&snap);
+        assert_eq!(
+            blocks.iter().map(|b| b.start_row).collect::<Vec<_>>(),
+            [0, 6]
+        );
+        assert!(blocks.iter().all(|b| b.command == "echo suggested"));
+    }
+
+    #[test]
+    fn a_list_item_or_fence_after_a_command_is_never_an_argument() {
+        // Claude renders assistant code fences without the backticks. The
+        // following list item can be aligned with the command or indented.
+        for boundary in [
+            "  - 其他事項",
+            "    - other work",
+            "  • Next step",
+            "    * Other tasks",
+            "  2. Follow up",
+            "    3) Review",
+            "    ```",
+            "    ~~~",
+        ] {
+            let lines = vec![
+                "  ! echo demo".into(),
+                "    --mode preview".into(),
+                boundary.into(),
+                "    more prose".into(),
+            ];
+            let expected = "echo demo --mode preview";
+            assert_eq!(
+                detect_bang_block_in_lines(&lines, 0).as_deref(),
+                Some(expected),
+                "{boundary}"
+            );
+            assert_eq!(
+                detect_bang_block_in_lines(&lines, 1).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(detect_bang_block_in_lines(&lines, 2), None);
+            assert_eq!(detect_bang_block_in_lines(&lines, 3), None);
+        }
+        let lines = vec![
+            "! echo demo - single line".into(),
+            "  -n".into(),
+            "  --verbose".into(),
+        ];
+        assert_eq!(
+            detect_bang_block_in_lines(&lines, 0).as_deref(),
+            Some("echo demo - single line -n --verbose")
+        );
+    }
+
+    #[test]
+    fn running_and_queued_feedback_never_becomes_a_command_continuation() {
+        for feedback in [
+            "  ⎿ \u{a0}Running…",
+            "  ⎿  Queued · ctrl+enter to send now",
+            "  ⎿  Queued · ctrl+x ctrl+s to send now",
+            "  ⎿  (Bash completed with no output)",
+            "  └  Queued · ctrl+enter to send now",
+            "    Running… (1s)",
+            "    Queued · ctrl+enter to send now",
+        ] {
+            let lines = vec![
+                "! echo submitted".into(),
+                "   more_text".into(),
+                feedback.to_owned(),
+            ];
+            let vt = format!("{}\r\n\r\n  ! echo next\r\n\r\n", lines.join("\r\n"));
+            let snap = crate::terminal::snapshot_from_vt(14, 14, vt.as_bytes());
+            let blocks = visible_bang_blocks(&snap);
+            assert_eq!(blocks.len(), 1, "{feedback}: {blocks:?}");
+            assert_eq!(blocks[0].command, "echo next");
+            for clicked in 0..lines.len() {
+                assert_eq!(detect_bang_block_in_lines(&lines, clicked), None);
+            }
+        }
     }
 
     #[test]

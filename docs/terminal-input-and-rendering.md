@@ -61,12 +61,13 @@ When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
    - **Inside Claude Code (`app == "claude-code"`)**: writes a standalone `b"!"` first so Claude Code's Ink TUI enters native `!` Bash Mode, then pastes the unwrapped `<cmd>` (wrapped in `\x1b[200~...\x1b[201~` when bracketed paste is active).
    - **Outside Claude Code (e.g., `rush` prompt)**: pastes `! <cmd>` as a single unwrapped line; `rush` strips the leading `! ` interactively and executes it with its real exit status.
 
-### Floating Run (`▷`) and Copy (`❐`) `! <cmd>` Overlay (`visible_bang_blocks` / `Live::bang_overlay_view`)
+### Floating Run, Terminal and Copy actions for `! <cmd>`
 
 - Every visible `! <shell command>` block on the viewport (single-line, PTY `WRAPLINE`-wrapped, or TUI hard-wrapped) is scanned once per snapshot update (`links::visible_bang_blocks`) and cached in `Shown::bang_blocks` with zero per-frame scanning when idle.
 - Blocks overlapping `snapshot.cursor_cell` or sitting inside Claude Code's interactive Bash Mode input box (`────` dividers) or footer hint (`! for bash mode`) are excluded so buttons never cover the user's live typing line.
-- `Live::view` renders a floating action pill above `terminal-screen` anchored to the right edge of each block's `start_row`:
+- `Live::view` renders a floating action pill above `terminal-screen` at the right edge of each suggested command. The buttons are centered vertically in its rows, leaving at least one pixel of separation between adjacent commands. Height is capped at 24 px. Submitted commands, results and temporary TTY tabs have no action buttons.
   - **Run (`▷`, `PlayArrow`)**: executes the unwrapped command via `Live::run_bang_command` (in Claude Code, sends `!`, waits 35 ms off the UI thread, pastes `<cmd>`, waits 20 ms, then sends `\r`; in normal shells, writes `paste(<cmd>) + \r` synchronously), scrolls to bottom, and restores focus to `terminal-input`.
+  - **Terminal (`>_`, `Terminal`)** runs the suggested shell text as one quoted argument to `hangar tty -- /bin/sh -c`. If a suggestion already begins with `hangar tty --`, the button runs it directly to avoid nested terminals. It uses the same input path as Run, including Claude Code's Bash mode. The temporary terminal takes keyboard focus and returns only the outcome when the command exits. A click on a stale command must do nothing.
   - **Copy (`❐`, `ContentCopy`)**: copies the unwrapped command to the clipboard (`Live::copy_bang_command`) and keeps focus on `terminal-input`.
 
 ## 3. Font Fallback & Color Emoji Rendering

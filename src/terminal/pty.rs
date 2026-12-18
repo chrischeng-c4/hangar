@@ -107,6 +107,19 @@ fn command(options: &SpawnOptions) -> Command {
     if !has_locale {
         command.env("LC_CTYPE", "UTF-8");
     }
+    if let Some((_, mode)) = options
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "HANGAR_AUTH_SOURCE")
+    {
+        command.env_remove("CLAUDE_CONFIG_DIR");
+        if mode != "native" {
+            for k in crate::auth::CONFLICTS {
+                command.env_remove(k);
+            }
+        }
+    }
     command.envs(options.env.iter().map(|(key, value)| (key, value)));
     command
 }

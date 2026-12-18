@@ -434,5 +434,5 @@ fn font_size_zoom_shortcuts_and_workspace_rename_reorder_persist_to_file() {
     let after_reset = wait_saved(&file, "zoom reset omits font_size", |v| {
         v.get("font_size").is_none()
     });
-    assert_eq!(after_reset["version"], 1);
+    assert_eq!(after_reset["version"], 2);
 }

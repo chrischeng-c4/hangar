@@ -208,13 +208,18 @@ fn bar(name: &str, id: &str, height: f32, side: f32, children: impl IntoIterator
 }
 
 /// A box with a name that takes presses.
-fn control(id: &str, name: &str, style: Style, children: impl IntoIterator<Item = V>) -> V {
+pub(crate) fn control(
+    id: &str,
+    name: &str,
+    style: Style,
+    children: impl IntoIterator<Item = V>,
+) -> V {
     View::new(Node::new(Role::Button, name).id(id).styled(style))
         .children(children)
         .cursor(CursorStyle::Pointer)
 }
 
-fn icon_button(id: &str, name: &str, diameter: f32, artwork: MaterialSymbol) -> V {
+pub(crate) fn icon_button(id: &str, name: &str, diameter: f32, artwork: MaterialSymbol) -> V {
     icon_button_colored(id, name, diameter, artwork, ON_SURFACE_VARIANT)
 }
 
@@ -264,6 +269,9 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
     if let Some(sessions) = ui {
         sessions.show(app.shown_live());
     }
+    if let Some(login) = crate::profile_view::login_view(app, state, ui) {
+        return login;
+    }
     let body = group(
         "",
         Style::row().grow(1.).clip(true),
@@ -282,6 +290,8 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
             .into_iter()
             .chain(dialog(app, state, ui))
             .chain(crate::dialog::app_settings_dialog(app, state, ui))
+            .chain(crate::hive_view::dialog(app, state, ui))
+            .chain(crate::profile_view::dialog_view(app, state, ui))
             .chain(crate::dialog::tab_settings_dialog(app, state, ui))
             .chain(crate::dialog::quit_dialog(app, state, ui))
             .chain(tab_list(app, state, ui))
@@ -547,7 +557,14 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
         let mut unpinned_rows = Vec::new();
         for index in visible {
             let selected = index == app.selected;
-            let row = workspace_row(index, &app.workspaces[index], selected, state, ui);
+            let row = workspace_row(
+                app.profile.compact,
+                index,
+                &app.workspaces[index],
+                selected,
+                state,
+                ui,
+            );
             if app.workspaces[index].pinned {
                 pinned_rows.push(row);
             } else {
@@ -563,7 +580,20 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
         out.extend(unpinned_rows);
         out
     };
-    let list = group("", Style::column().gap(4.), rows);
+    // The scroll viewport, never its contents, participates in window layout.
+    let list = View::new(
+        Node::new(Role::Group, "Workspace list")
+            .id("workspace-list")
+            .shrink_to_fit_height()
+            .styled(Style::column().height(Length::Px(0.)).grow(1.).clip(true)),
+    )
+    .children([group(
+        "",
+        Style::column().gap(if app.profile.compact { 2. } else { 4. }),
+        rows,
+    )])
+    .vertical_touch_scroll()
+    .accessibility_scroll_pages();
     let settings_bg = if app.app_settings_open {
         SECONDARY_CONTAINER
     } else {
@@ -595,15 +625,36 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
         ],
     )
     .on_press(open_app_settings(state, ui));
+    let pipelines = control(
+        "hive-button",
+        "Pipelines",
+        Style::row()
+            .height(Length::Px(36.))
+            .radius(10.)
+            .gap(8.)
+            .align(Align::Center)
+            .foreground(ON_SURFACE_VARIANT)
+            .state_layer(ON_SURFACE),
+        [
+            pad(10.),
+            symbol("hive-icon", MaterialSymbol::CallSplit, ON_SURFACE_VARIANT),
+            medium("Pipelines", 12., ON_SURFACE_VARIANT),
+            spacer(),
+            pad(10.),
+        ],
+    )
+    .on_press(crate::hive_view::open(state, false));
     let column = group(
         "",
         Style::column().grow(1.).clip(true),
         [
             gap(4.),
+            crate::profile_view::switcher(app, state, ui),
+            gap(6.),
             top,
-            gap(12.),
+            gap(8.),
             list,
-            spacer(),
+            pipelines,
             settings_btn,
             gap(8.),
         ],
@@ -634,7 +685,14 @@ fn pinned_workspaces_divider() -> V {
     )
 }
 
-fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Shared, ui: &Ui) -> V {
+fn workspace_row(
+    compact: bool,
+    index: usize,
+    workspace: &Workspace,
+    selected: bool,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let (name_color, count_color) = if selected {
         (ON_SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
     } else {
@@ -660,14 +718,23 @@ fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Sha
     } else {
         medium(&workspace.name, 13., name_color)
     };
-    let names = group(
-        "",
-        Style::column().grow(1.).justify(Align::Center).clip(true),
-        [
-            title_row,
-            text(&sessions_label(workspace.sessions.len()), 11., count_color),
-        ],
-    );
+    let names = if compact {
+        View::new(
+            Node::new(Role::Group, &workspace.name)
+                .shrink_to_fit_width()
+                .styled(Style::row().grow(1.).align(Align::Center).clip(true)),
+        )
+        .children([title_row])
+    } else {
+        group(
+            "",
+            Style::column().grow(1.).justify(Align::Center).clip(true),
+            [
+                title_row,
+                text(&sessions_label(workspace.sessions.len()), 11., count_color),
+            ],
+        )
+    };
     let counters: Vec<V> = [
         Status::Failed,
         Status::Waiting,
@@ -695,8 +762,19 @@ fn workspace_row(index: usize, workspace: &Workspace, selected: bool, state: Sha
     } else {
         inline(8., counters)
     };
+    let summary = if compact {
+        inline(
+            6.,
+            [
+                mono(&workspace.sessions.len().to_string(), 11., count_color),
+                summary,
+            ],
+        )
+    } else {
+        summary
+    };
     let mut style = Style::row()
-        .height(Length::Px(50.))
+        .height(Length::Px(if compact { 32. } else { 50. }))
         .radius(25.)
         .gap(8.)
         .align(Align::Center)
@@ -736,7 +814,7 @@ fn workspace_sort_menu(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
         .into_entry()
     });
     let left = (SIDEBAR_WIDTH - WORKSPACE_SORT_MENU_WIDTH - 12.).max(MARGIN);
-    let anchor_y = TOP_BAR_HEIGHT + 40.;
+    let anchor_y = TOP_BAR_HEIGHT + 82.;
     let options = MenuAtOptions::new("workspace-sort-menu", "Sort workspaces", (left, anchor_y))
         .with_viewport(app.window.0, app.window.1)
         .with_preferred_width(WORKSPACE_SORT_MENU_WIDTH);
@@ -845,7 +923,7 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
                 )),
             }
         }
-        None => children.push(text("No workspace yet.", 13., ON_SURFACE_VARIANT)),
+        None => children.push(crate::profile_view::empty(app, state, ui)),
     }
     children.push(shortcut_bar(app, ui));
     // A child keeps its natural width unless it is told to shrink. Without
@@ -1034,7 +1112,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 parts.extend(strip);
             }
             let body = match session.view {
-                SessionView::Chat => Live::view(&live, move || {
+                SessionView::Chat => Live::view(&live, session.tty_parent.is_none(), move || {
                     state.0.with(|hangar| hangar.filter_focused.set(false));
                 }),
                 SessionView::Diff => worktree_diff_pane(session, state, ui),
@@ -1510,10 +1588,14 @@ fn tab_bar(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     if count > 0 {
         children.push(count_button(count, workspace.tab_sort, state));
     }
-    children.push(
-        icon_button("new-session", "New tab", NEW_TAB_SIZE, MaterialSymbol::Add)
-            .on_press(open_tab(state, ui)),
-    );
+    let mut add = icon_button("new-session", "New tab", NEW_TAB_SIZE, MaterialSymbol::Add)
+        .on_press(open_tab(state, ui));
+    if !app.profile.native() {
+        add = add.on_context_menu(move |_| {
+            crate::profile_view::open(state, crate::profile_view::Page::Tab)
+        });
+    }
+    children.push(add);
     children.push(
         icon_button(
             "quick-open-tab",
@@ -2091,6 +2173,34 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
         parts.push(pad(8.));
         parts.push(view_switcher(session.view, state, ui));
     }
+    if !app.profile.native() {
+        let label = format!(
+            "{} · {}",
+            crate::hive_view::short(&app.profile.name, 14),
+            session.auth_source.label()
+        );
+        parts.push(pad(6.));
+        parts.push(
+            control(
+                "info-profile",
+                &label,
+                Style::row()
+                    .height(Length::Px(24.))
+                    .radius(8.)
+                    .align(Align::Center)
+                    .background(SECONDARY_CONTAINER),
+                [
+                    pad(8.),
+                    medium(&label, 11., ON_SECONDARY_CONTAINER),
+                    pad(8.),
+                ],
+            )
+            .on_press(crate::profile_view::open(
+                state,
+                crate::profile_view::Page::Settings,
+            )),
+        );
+    }
     let (agent_sym, agent_color) = agent_look(session.program);
     let agent_style = Style::row()
         .height(Length::Px(24.))
@@ -2279,6 +2389,8 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
     let auto_label = match (auto_eff, auto_src) {
         (true, AutoNudgeSource::Tab) => "Auto-Ask · ON",
         (false, AutoNudgeSource::Tab) => "Auto-Ask · OFF",
+        (true, AutoNudgeSource::Profile) => "Auto-Ask · Profile (ON)",
+        (false, AutoNudgeSource::Profile) => "Auto-Ask · Profile (OFF)",
         (true, _) => "Auto-Ask · Inherit (ON)",
         (false, _) => "Auto-Ask · Inherit (OFF)",
     };
@@ -2306,8 +2418,10 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
         ],
     )
     .on_press(open_tab_settings(state, ui));
-    parts.push(auto_pill);
-    parts.push(pad(8.));
+    if session.tty_parent.is_none() {
+        parts.push(auto_pill);
+        parts.push(pad(8.));
+    }
     parts.push(inline(
         6.,
         [
@@ -2372,6 +2486,33 @@ fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
         ));
     }
     bar("Shortcuts", "status-bar", 32., 12., parts)
+}
+
+/// A mismatched daemon may own live shells. Leave both it and the layout alone.
+pub(crate) fn daemon_upgrade() -> V {
+    View::new(
+        Node::new(Role::Window, "Hangar update")
+            .id("window")
+            .styled(Style::column().background(SURFACE).padding(36.).gap(12.)),
+    )
+    .children([
+        medium(
+            "Hangar needs a matching version of hangard",
+            22.,
+            ON_SURFACE,
+        ),
+        text("Your existing sessions are still running.", 14., ON_SURFACE),
+        text(
+            "Save your work in the previous Hangar, stop its sessions and quit.",
+            14.,
+            ON_SURFACE_VARIANT,
+        ),
+        text(
+            "Then reopen this version of Hangar.",
+            14.,
+            ON_SURFACE_VARIANT,
+        ),
+    ])
 }
 
 #[cfg(test)]

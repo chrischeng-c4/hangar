@@ -261,11 +261,26 @@ pub fn format_paste_prompt(finding: &Finding) -> String {
 
 /// Runs the selected read-only review agent in `dir` and parses its findings.
 pub fn run_review(agent: ReviewAgent, dir: &Path, diff_summary: &str) -> Result<String, String> {
+    run_bound(agent, dir, diff_summary, &Default::default())
+}
+pub(crate) fn run_bound(
+    agent: ReviewAgent,
+    dir: &Path,
+    diff_summary: &str,
+    binding: &crate::profiles::Binding,
+) -> Result<String, String> {
     let prompt = format!(
         "Review the current git changes in this worktree (read-only). Return ONLY a JSON array of findings with keys: severity (high|medium|low), file, line, title, rationale, prompt.\n\n{diff_summary}"
     );
     let (program, args) = agent.command_spec(&prompt);
-    let output = Command::new(&program)
+    let mut cmd = Command::new(&program);
+    if agent == ReviewAgent::Claude && binding.auth_source != crate::profiles::AuthSource::Native {
+        let path = crate::hive::config::Provider::Claude.installed_path();
+        binding.probe(&path, dir)?;
+        cmd = Command::new(path);
+        binding.configure(&mut cmd)?;
+    }
+    let output = cmd
         .args(&args)
         .current_dir(dir)
         .output()

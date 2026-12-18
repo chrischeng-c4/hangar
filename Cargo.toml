@@ -7,12 +7,22 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
+security-framework = "3.7"
+zeroize = "1.9"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSAlert", "NSButton", "NSControl", "NSWindow", "NSView",
+    "NSSecureTextField", "NSTextField", "NSResponder",
+] }
 # VT parser and screen state. Its PTY layer is not used, see src/terminal/mod.rs.
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 libc = "0.2"
 # The file that keeps the workspaces. Both are in the lock file already.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rusqlite = { version = "0.40.2", default-features = false }
+sha2 = "0.11"
 surface = { git = "https://github.com/faberline/surface", rev = "64d2f90348d5b24e59c532f310a5a53bc3b595d0" }
 surface-app = { git = "https://github.com/faberline/surface", rev = "64d2f90348d5b24e59c532f310a5a53bc3b595d0" }
 surface-material = { git = "https://github.com/faberline/surface", rev = "64d2f90348d5b24e59c532f310a5a53bc3b595d0" }

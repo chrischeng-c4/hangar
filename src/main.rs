@@ -19,6 +19,9 @@ extern "C" fn handle_daemon_signal(_sig: libc::c_int) {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = hangar::auth::entry() {
+        return code;
+    }
     let args: Vec<String> = std::env::args_os()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
@@ -198,7 +201,12 @@ fn kept_file(args: &[String], home: Option<OsString>) -> Option<PathBuf> {
         return None;
     }
     let home = home.filter(|home| !home.is_empty())?;
-    Some(PathBuf::from(home).join("Library/Application Support/hangar/workspaces.json"))
+    Some(
+        PathBuf::from(home)
+            .join("Library/Application Support")
+            .join(hangar::instance_name())
+            .join("workspaces.json"),
+    )
 }
 
 #[cfg(test)]

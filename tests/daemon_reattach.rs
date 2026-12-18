@@ -591,7 +591,8 @@ fn daemon_cli_serve_status_stop_lifecycle() {
     };
     let stdout = String::from_utf8_lossy(&status_out.stdout);
     assert!(
-        stdout.contains("hangard running") && stdout.contains("protocol=1"),
+        stdout.contains("hangard running")
+            && stdout.contains(&format!("protocol={DAEMON_PROTOCOL_VERSION}")),
         "unexpected daemon status output: {stdout}"
     );
 
@@ -618,4 +619,40 @@ fn daemon_cli_serve_status_stop_lifecycle() {
         .output()
         .expect("status after stop");
     assert!(!after.status.success());
+}
+
+#[test]
+fn old_daemon_remains_untouched_and_gui_explains_the_upgrade() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let socket = isolated_socket("old");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let old = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["op"], "hello");
+        assert_eq!(request["client_protocol"], 2);
+        writeln!(stream,"{}",serde_json::json!({"kind":"hello","protocol_version":1,"daemon_pid":10,"uptime_secs":12,"session_count":1})).unwrap();
+        line.clear();
+        assert_eq!(BufReader::new(&stream).read_line(&mut line).unwrap(), 0);
+    });
+    let sock = socket.clone();
+    let mut h = Harness::open(900., 620., move |wake| {
+        hangar::live_app_auto_daemon(
+            move || wake.wake(),
+            || panic!("should not spawn another shell"),
+            Clipboard::memory(),
+            None,
+            Arc::new(hangar::notify::NoopNotifier),
+            sock,
+        )
+    });
+    h.draw();
+    assert!(h.runtime().dom().by_id("window").is_some());
+    assert!(dom_texts(&h).contains("still running"));
+    old.join().unwrap();
+    assert!(socket.exists());
+    std::fs::remove_file(socket).unwrap();
 }

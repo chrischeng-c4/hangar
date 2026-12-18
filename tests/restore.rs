@@ -125,7 +125,7 @@ fn a_missing_file_gives_the_default_window_and_is_then_written() {
     let value = saved(&file, "the default window", |v| {
         v["workspaces"][0]["tabs"][0]["folder"] == "/"
     });
-    assert_eq!(value["version"], 1);
+    assert_eq!(value["version"], 2);
     assert_eq!(value["selected"], 0);
     assert_eq!(value["workspaces"][0]["name"], "home");
     assert_eq!(value["workspaces"][0]["folder"], Value::Null);
@@ -151,7 +151,7 @@ fn a_restart_brings_back_workspaces_tabs_folders_and_selections() {
     assert_eq!(kept.window.name("session-0"), "api");
     assert_eq!(kept.window.name("session-2"), "web");
     drop(kept);
-    assert_eq!(read(&file), Some(before.clone()), "nothing was lost");
+    assert_migrated(&file, &before);
 
     // A new tab starts in the folder of its workspace.
     let mut kept = open(&file);
@@ -302,7 +302,7 @@ fn a_damaged_file_is_kept_under_another_name() {
         let kept = open(&file);
         assert_eq!(kept.window.name("workspace-0"), "home", "{case}");
         drop(kept);
-        assert_eq!(read(&file).expect(case)["version"], 1);
+        assert_eq!(read(&file).expect(case)["version"], 2);
         let others: Vec<Vec<u8>> = std::fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -317,7 +317,7 @@ fn a_damaged_file_is_kept_under_another_name() {
 fn a_file_of_a_newer_version_is_not_touched() {
     let (_scratch, root) = scratch("newer");
     let file = root.join("workspaces.json");
-    let newer = br#"{"version":2,"something":"else"}"#;
+    let newer = br#"{"version":3,"something":"else"}"#;
     std::fs::write(&file, newer).unwrap();
     let mut kept = open(&file);
     assert_eq!(kept.window.name("workspace-0"), "home");
@@ -433,7 +433,23 @@ fn a_folder_name_that_is_not_utf8_comes_back_unchanged() {
     kept.window.chord("t");
     kept.window.chord("w");
     drop(kept);
-    assert_eq!(read(&file), Some(value));
+    assert_migrated(&file, &value);
+}
+
+fn assert_migrated(file: &Path, legacy: &Value) {
+    let v2 = read(file).unwrap();
+    assert_eq!(v2["version"], 2);
+    assert_eq!(v2["profile"]["id"], "default");
+    assert_eq!(v2["selected"], legacy["selected"]);
+    let mut expected = legacy["workspaces"].clone();
+    for ws in expected.as_array_mut().unwrap() {
+        ws["worktree_layout"] = json!("grouped");
+    }
+    assert_eq!(v2["workspaces"], expected);
+    assert_eq!(
+        read(&file.with_extension("json.v1.bak")).as_ref(),
+        Some(legacy)
+    );
 }
 
 #[test]
@@ -787,7 +803,7 @@ fn workspace_pin_workspace_sort_and_tab_sort_persist_and_restore() {
             && v["workspaces"][0]["pinned"] == true
             && v["workspaces"][2]["tab_sort"] == "name"
     });
-    assert_eq!(after["version"], 1);
+    assert_eq!(after["version"], 2);
     assert_eq!(after["workspaces"][1].get("pinned"), None);
     assert_eq!(after["workspaces"][1].get("tab_sort"), None);
 }

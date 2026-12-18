@@ -1,0 +1,10 @@
+{
+  "name": "crew-ship-local",
+  "tasks": [
+    {"id":"plan", "role":"planner"},
+    {"id":"spec", "role":"sa", "needs":["plan"]},
+    {"id":"develop", "role":"dev", "needs":["spec"]},
+    {"id":"test", "check":"project-tests", "needs":["develop"]},
+    {"id":"review", "role":"reviewer", "needs":["test"]}
+  ]
+}

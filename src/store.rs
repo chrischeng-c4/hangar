@@ -16,14 +16,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::sort::SortOrder;
 
 /// The version of the format. A file with a higher one is left alone.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// A write waits until no change came for this long,
 const QUIET: Duration = Duration::from_millis(200);
 /// but no longer than this while changes keep coming.
 const LONGEST: Duration = Duration::from_secs(1);
 
-/// Three-state feature flag override used at Workspace and Tab levels.
+/// Three-state feature flag override for profiles, workspaces and tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FeatureFlag {
@@ -87,7 +87,7 @@ impl GlobalFeatureFlags {
     }
 }
 
-/// Workspace- and Tab-level feature flag overrides (all default to `Inherit`).
+/// Profile, workspace and tab feature flag overrides (all default to `Inherit`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeatureOverrides {
     #[serde(default, skip_serializing_if = "FeatureFlag::is_inherit")]
@@ -103,18 +103,74 @@ impl FeatureOverrides {
 /// All that is kept.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Saved {
-    pub selected: usize,
-    pub workspaces: Vec<SavedWorkspace>,
+    #[serde(flatten)]
+    pub active: SavedDesk,
+    #[serde(default)]
+    pub inactive: Vec<SavedDesk>,
+    #[serde(default)]
+    pub profile_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f32>,
-    #[serde(default, skip_serializing_if = "SortOrder::is_manual")]
-    pub workspace_sort: SortOrder,
     #[serde(default, skip_serializing_if = "GlobalFeatureFlags::is_default")]
     pub features: GlobalFeatureFlags,
 }
 
+impl std::ops::Deref for Saved {
+    type Target = SavedDesk;
+    fn deref(&self) -> &SavedDesk {
+        &self.active
+    }
+}
+impl std::ops::DerefMut for Saved {
+    fn deref_mut(&mut self) -> &mut SavedDesk {
+        &mut self.active
+    }
+}
+impl Saved {
+    pub(crate) fn valid(&self) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        let first = if self.profile_index == 0 {
+            Some(&self.active)
+        } else {
+            self.inactive.first()
+        };
+        let mut all = std::iter::once(&self.active).chain(&self.inactive);
+        self.profile_index <= self.inactive.len()
+            && first.is_some_and(|p| p.profile.native())
+            && all.all(|p| {
+                let profile = &p.profile;
+                profile.binding().valid()
+                    && ids.insert(&profile.id)
+                    && names.insert(profile.name.to_lowercase())
+                    && !profile.name.trim().is_empty()
+                    && profile.name.chars().count() <= 48
+                    && !profile.name.chars().any(char::is_control)
+                    && (!profile.native()
+                        || (profile.name == "Default" && !p.workspaces.is_empty()))
+                    && p.workspaces.iter().flat_map(|w| &w.tabs).all(|t| {
+                        (t.auth_source == crate::profiles::AuthSource::Native) == profile.native()
+                    })
+            })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedDesk {
+    #[serde(default)]
+    pub profile: crate::profiles::Profile,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filter: String,
+    pub selected: usize,
+    pub workspaces: Vec<SavedWorkspace>,
+
+    #[serde(default, skip_serializing_if = "SortOrder::is_manual")]
+    pub workspace_sort: SortOrder,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedWorkspace {
+    #[serde(default)]
+    pub worktree_layout: crate::discover::WorktreeLayout,
     pub name: String,
     /// Where its new tabs start.
     #[serde(with = "folder")]
@@ -131,6 +187,8 @@ pub(crate) struct SavedWorkspace {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedTab {
+    #[serde(default, skip_serializing_if = "crate::profiles::AuthSource::native")]
+    pub auth_source: crate::profiles::AuthSource,
     /// Where its shell is. `None` is the folder of the launch.
     #[serde(with = "folder")]
     pub folder: Option<PathBuf>,
@@ -196,6 +254,7 @@ struct Document<'a> {
 pub(crate) enum Loaded {
     /// No file, or one that was set aside as damaged. It may be written.
     Nothing,
+    Legacy(Saved),
     Saved(Saved),
     /// A file that must stay as it is, and why.
     LeaveAlone(String),
@@ -217,10 +276,16 @@ pub(crate) fn load(file: &Path) -> Loaded {
         Ok(Version { version }) if version > VERSION => {
             return Loaded::LeaveAlone(format!("is of the newer version {version}"));
         }
-        Ok(Version { version: VERSION }) => {
+        Ok(Version {
+            version: version @ (1 | VERSION),
+        }) => {
             if let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) {
-                if !saved.workspaces.is_empty() {
-                    return Loaded::Saved(saved);
+                if saved.valid() {
+                    return if version == 1 {
+                        Loaded::Legacy(saved)
+                    } else {
+                        Loaded::Saved(saved)
+                    };
                 }
             }
         }
@@ -300,6 +365,18 @@ pub(crate) struct Saver {
 }
 
 impl Saver {
+    /// Queue migration even when the first view equals the v1 document.
+    /// Atomic replacement leaves the original inode intact in the backup.
+    pub fn migrate(file: PathBuf, legacy: &Saved) -> io::Result<Self> {
+        let backup = with_suffix(&file, "v1.bak");
+        if !backup.exists() {
+            fs::hard_link(&file, backup)?;
+        }
+        let saver = Self::new(file, None)?;
+        saver.save(legacy.clone());
+        Ok(saver)
+    }
+
     /// A saver for `file`, which holds `known` now.
     pub fn new(file: PathBuf, known: Option<Saved>) -> io::Result<Self> {
         Self::writing(QUIET, LONGEST, known, move |saved| write(&file, saved))
@@ -381,26 +458,34 @@ mod tests {
 
     fn saved(selected: usize) -> Saved {
         Saved {
-            selected,
-            workspaces: vec![SavedWorkspace {
-                name: "home".to_owned(),
-                folder: None,
-                selected: 0,
-                pinned: false,
-                tab_sort: SortOrder::Manual,
-                features: FeatureOverrides::default(),
-                tabs: vec![SavedTab {
-                    folder: Some("/tmp".into()),
+            inactive: vec![],
+            profile_index: 0,
+            active: SavedDesk {
+                filter: String::new(),
+                profile: Default::default(),
+                selected,
+                workspaces: vec![SavedWorkspace {
+                    worktree_layout: Default::default(),
+                    name: "home".to_owned(),
+                    folder: None,
+                    selected: 0,
                     pinned: false,
-                    claude_session_id: None,
-                    session_name: None,
-                    last_status: None,
-                    task_summary: None,
+                    tab_sort: SortOrder::Manual,
                     features: FeatureOverrides::default(),
+                    tabs: vec![SavedTab {
+                        auth_source: Default::default(),
+                        folder: Some("/tmp".into()),
+                        pinned: false,
+                        claude_session_id: None,
+                        session_name: None,
+                        last_status: None,
+                        task_summary: None,
+                        features: FeatureOverrides::default(),
+                    }],
                 }],
-            }],
+                workspace_sort: SortOrder::Manual,
+            },
             font_size: None,
-            workspace_sort: SortOrder::Manual,
             features: GlobalFeatureFlags::default(),
         }
     }
@@ -439,6 +524,35 @@ mod tests {
         )
         .unwrap();
         (saver, written, tries)
+    }
+
+    #[test]
+    fn validate_default_position_identity_and_tab_binding_before_restore() {
+        use crate::profiles::AuthSource;
+        let mut s = saved(0);
+        let mut work = s.active.clone();
+        work.profile.id = "f".repeat(32);
+        work.profile.name = "Work".into();
+        work.profile.source = AuthSource::OAuth;
+        work.workspaces[0].tabs[0].auth_source = AuthSource::ApiKey;
+        s.inactive.push(work);
+        assert!(s.valid());
+        s.profile_index = 1;
+        assert!(!s.valid());
+        std::mem::swap(&mut s.active, &mut s.inactive[0]);
+        assert!(s.valid());
+        s.profile_index = 2;
+        assert!(!s.valid());
+        s.profile_index = 1;
+        s.active.profile.name = "default".into();
+        assert!(!s.valid());
+        s.active.profile.name = "Work".into();
+        s.active.workspaces[0].tabs[0].auth_source = AuthSource::Native;
+        assert!(!s.valid());
+        s.active.workspaces.clear();
+        assert!(s.valid());
+        s.active.profile.id = "../invalid".into();
+        assert!(!s.valid());
     }
 
     #[test]
@@ -568,14 +682,14 @@ mod tests {
             ]
         }"#;
         fs::write(&file, legacy).unwrap();
-        assert_eq!(load(&file), Loaded::Saved(saved(0)));
+        assert_eq!(load(&file), Loaded::Legacy(saved(0)));
 
         // When `font_size` is None, serialized JSON omits the field.
         write(&file, &saved(0)).unwrap();
         let text = fs::read_to_string(&file).unwrap();
         assert!(!text.contains("font_size"), "default omits field:\n{text}");
 
-        // When `font_size` is Some(16.0), it round-trips cleanly under version 1.
+        // When `font_size` is Some(16.0), it round-trips cleanly under version 2.
         let mut zoomed = saved(0);
         zoomed.font_size = Some(16.0);
         write(&file, &zoomed).unwrap();
@@ -600,14 +714,14 @@ mod tests {
             ]
         }"#;
         fs::write(&file, legacy).unwrap();
-        assert_eq!(load(&file), Loaded::Saved(saved(0)));
+        assert_eq!(load(&file), Loaded::Legacy(saved(0)));
 
         // Unpinned tabs omit `"pinned"` in serialized JSON.
         write(&file, &saved(0)).unwrap();
         let text = fs::read_to_string(&file).unwrap();
         assert!(!text.contains("pinned"), "unpinned omits field:\n{text}");
 
-        // Pinned tabs serialize `"pinned": true` and round-trip cleanly under v1.
+        // Pinned tabs serialize `"pinned": true` and round-trip cleanly under v2.
         let mut with_pin = saved(0);
         with_pin.workspaces[0].tabs[0].pinned = true;
         write(&file, &with_pin).unwrap();
@@ -632,7 +746,7 @@ mod tests {
             ]
         }"#;
         fs::write(&file, legacy).unwrap();
-        assert_eq!(load(&file), Loaded::Saved(saved(0)));
+        assert_eq!(load(&file), Loaded::Legacy(saved(0)));
 
         // None values are omitted in serialized JSON.
         write(&file, &saved(0)).unwrap();
@@ -642,7 +756,7 @@ mod tests {
         assert!(!text.contains("last_status"), "{text}");
         assert!(!text.contains("task_summary"), "{text}");
 
-        // Round-trip all statuses + claude_session_id + session_name + task_summary under version 1.
+        // Round-trip all statuses + claude_session_id + session_name + task_summary under version 2.
         for status in ["running", "waiting", "done", "failed", "idle"] {
             let mut state = saved(0);
             let tab = &mut state.workspaces[0].tabs[0];
@@ -685,7 +799,7 @@ mod tests {
             ]
         }"#;
         fs::write(&file, legacy).unwrap();
-        assert_eq!(load(&file), Loaded::Saved(saved(0)));
+        assert_eq!(load(&file), Loaded::Legacy(saved(0)));
 
         // Defaults omit `workspace_sort`, `pinned`, and `tab_sort`.
         write(&file, &saved(0)).unwrap();
@@ -694,7 +808,7 @@ mod tests {
         assert!(!text.contains("tab_sort"), "{text}");
         assert!(!text.contains("pinned"), "{text}");
 
-        // Non-default values serialize and round-trip cleanly under version 1.
+        // Non-default values serialize and round-trip cleanly under version 2.
         let mut custom = saved(0);
         custom.workspace_sort = SortOrder::Status;
         custom.workspaces[0].pinned = true;

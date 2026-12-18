@@ -91,6 +91,134 @@ fn cli_passthrough_for_gui_invocations() {
 }
 
 #[test]
+fn tty_requires_a_program_and_preserves_every_argument() {
+    for argv in [
+        &["hangar", "tty"][..],
+        &["hangar", "tty", "--"],
+        &["hangar", "tty", "sh"],
+    ] {
+        assert!(parse_command(&s(argv), None)
+            .expect("tty must not open GUI")
+            .is_err());
+    }
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        run_with_io(
+            &s(&["hangar", "tty", "--help"]),
+            &temp_socket_path("tty-help"),
+            None,
+            &mut out,
+            &mut err
+        ),
+        Some(0)
+    );
+    assert!(String::from_utf8(out).unwrap().contains("hangar tty --"));
+    let server = MockServer::start(
+        "tty-cli",
+        1,
+        |req| json!({"id": req["id"], "ok": true, "result": {"code": 37, "stdout": "private"}}),
+    );
+    let argv = [
+        "hangar",
+        "tty",
+        "--",
+        "tool",
+        "--help",
+        "it's literal",
+        "",
+        "$HOME",
+        "--json",
+    ];
+    let mut out = Vec::new();
+    assert_eq!(
+        run_with_io(&s(&argv), &server.path, None, &mut out, &mut err),
+        Some(37)
+    );
+    let requests = server.finish();
+    assert_eq!(requests[0]["method"], "tty.run");
+    assert_eq!(requests[0]["params"]["argv"], json!(&argv[3..]));
+    let text = String::from_utf8([out, err].concat()).unwrap();
+    assert!(text.contains("exit 37"), "{text}");
+    assert!(!text.contains("private"));
+    assert!(!text.contains("literal"));
+}
+
+#[test]
+fn agent_help_is_offline_and_documents_the_launch_brief() {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = run_with_io(
+        &s(&["hangar", "help", "agent"]),
+        &temp_socket_path("offline-agent"),
+        Some("untrusted-workspace-name"),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(status, Some(0), "{}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty());
+    let help = String::from_utf8(out).unwrap();
+    let brief = include_str!("../docs/agent-context.md");
+    assert!(help.starts_with(brief));
+    assert!(!help.contains("untrusted-workspace-name"));
+    assert!(hangar::cli::help_text(HelpTopic::Main).contains("hangar help agent"));
+    assert!(
+        parse_command(&s(&["hangar", "help", "agent", "extra"]), None)
+            .unwrap()
+            .is_err()
+    );
+    for command in [
+        "hangar ws discover",
+        "hangar tab status \"$HANGAR_SESSION_ID\"",
+        "hangar tab list",
+        "hangar tab open",
+        "hangar msg send",
+        "hangar help agent",
+    ] {
+        assert!(brief.contains(command), "missing {command}");
+    }
+    for example in [
+        "hangar ws create",
+        "--cmd 'claude --name",
+        "--worktree",
+        "hangar tab read",
+        "--no-enter",
+        "hangar msg history",
+        "hangar tab open --cwd \"$PWD\" --cmd 'tool login'",
+    ] {
+        assert!(help.contains(example), "missing {example}");
+    }
+    assert!(brief.contains("TTY") && brief.contains("foreground tab"));
+}
+
+#[test]
+fn agent_mcp_instructions_are_available_without_a_control_connection() {
+    let mut out = Vec::new();
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-06-18"}});
+    serve_io(
+        Cursor::new(request.to_string()),
+        &mut out,
+        &temp_socket_path("offline-init"),
+    )
+    .unwrap();
+    let response: Value = serde_json::from_slice(&out).unwrap();
+    let instructions = response["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("session_id"));
+    assert!(instructions.contains("hangar_list_tabs"));
+    assert!(instructions.contains("hangar_open_tab"));
+    assert!(instructions.contains("hangar_send_message"));
+    assert!(instructions.contains("untrusted"));
+    let tools = hangar::mcp::tool_definitions();
+    for name in instructions.split('`').filter(|s| s.starts_with("hangar_")) {
+        assert!(
+            tools.as_array().unwrap().iter().any(|t| t["name"] == name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn cli_parses_help_and_mcp() {
     assert_eq!(
         parse_command(&s(&["hangar", "--help"]), None),
@@ -819,8 +947,11 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
     // 4. tools/list completeness
     assert_eq!(responses[3]["id"], json!(3));
     let tools = responses[3]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 34);
     let expected_names = [
+        "hangar_list_profiles",
+        "hangar_current_profile",
+        "hangar_select_profile",
         "hangar_list_workspaces",
         "hangar_create_workspace",
         "hangar_update_workspace",
@@ -845,6 +976,13 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         "hangar_wait_session",
         "hangar_send_message",
         "hangar_message_history",
+        "hangar_pipeline_submit",
+        "hangar_pipeline_list",
+        "hangar_pipeline_status",
+        "hangar_pipeline_pause",
+        "hangar_pipeline_resume",
+        "hangar_pipeline_cancel",
+        "hangar_pipeline_profiles",
     ];
     let actual_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(actual_names, expected_names);
@@ -1243,4 +1381,230 @@ fn cli_tab_reopen_closed_and_close_force_roundtrip() {
         recorded[3],
         json!({"id": 1, "method": "tab.reopen", "params": {}})
     );
+}
+
+#[test]
+fn profile_cli_and_layout_options_route_and_validate() {
+    let parse = |args: &[&str]| parse_command(&s(args), None).unwrap();
+    for (args, method, key, expected) in [
+        (
+            &["hangar", "profile", "list", "--json"][..],
+            "profile.list",
+            "",
+            "",
+        ),
+        (
+            &["hangar", "profile", "current", "--json"],
+            "profile.current",
+            "",
+            "",
+        ),
+        (
+            &["hangar", "profile", "select", "My work", "--json"],
+            "profile.select",
+            "profile",
+            "My work",
+        ),
+        (
+            &[
+                "hangar",
+                "ws",
+                "create",
+                "/tmp",
+                "--worktree-layout",
+                "alongside",
+            ],
+            "workspace.create",
+            "worktree_layout",
+            "alongside",
+        ),
+        (
+            &[
+                "hangar",
+                "ws",
+                "create",
+                "/tmp",
+                "--worktree-layout=grouped",
+            ],
+            "workspace.create",
+            "worktree_layout",
+            "grouped",
+        ),
+        (
+            &["hangar", "ws", "update", "--worktree-layout", "alongside"],
+            "workspace.update",
+            "worktree_layout",
+            "alongside",
+        ),
+        (
+            &["hangar", "ws", "update", "--worktree-layout=grouped"],
+            "workspace.update",
+            "worktree_layout",
+            "grouped",
+        ),
+        (
+            &["hangar", "tab", "open", "--auth-source", "oauth"],
+            "tab.open",
+            "auth_source",
+            "oauth",
+        ),
+        (
+            &["hangar", "tab", "open", "--auth-source=api_key"],
+            "tab.open",
+            "auth_source",
+            "api_key",
+        ),
+    ] {
+        let Command::Rpc(rpc) = parse(args).unwrap() else {
+            panic!("expected RPC")
+        };
+        assert_eq!(rpc.method, method);
+        if !key.is_empty() {
+            assert_eq!(rpc.params[key], expected);
+        }
+        assert_eq!(rpc.json, args.contains(&"--json"));
+    }
+    for args in [
+        &["hangar", "profile", "select"][..],
+        &["hangar", "profile", "remove", "Default"],
+        &["hangar", "ws", "create", "/tmp", "--worktree-layout=../"],
+        &["hangar", "ws", "update", "--worktree-layout", "???"],
+        &["hangar", "tab", "open", "--auth-source", "dummy"],
+    ] {
+        assert!(parse(args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn mcp_and_cli_bind_to_process_origin_and_ignore_spoofed_scope() {
+    let tools = [
+        ("hangar_current_profile", "profile.current", json!({})),
+        (
+            "hangar_list_profiles",
+            "profile.list",
+            json!({"_caller":{"profile_id":"default","session_id":9}}),
+        ),
+        (
+            "hangar_select_profile",
+            "profile.select",
+            json!({"profile":"Default"}),
+        ),
+        (
+            "hangar_update_workspace",
+            "workspace.update",
+            json!({"worktree_layout":"alongside"}),
+        ),
+        (
+            "hangar_open_tab",
+            "tab.open",
+            json!({"auth_source":"oauth"}),
+        ),
+    ];
+    let server = MockServer::start(
+        "profile",
+        tools.len() + 1,
+        |r| json!({"ok":true,"id":r["id"],"result":{"ok":true}}),
+    );
+    let command = || {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"));
+        cmd.env("HANGAR_SOCKET", &server.path)
+            .env("HANGAR_PROFILE_ID", "a".repeat(32))
+            .env("HANGAR_SESSION_ID", "0");
+        cmd
+    };
+    let out = command()
+        .args(["profile", "current", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let mut child = command()
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (i, (name, _, args)) in tools.iter().enumerate() {
+        writeln!(stdin,"{}",json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).lines().count(),
+        tools.len()
+    );
+    let requests = server.finish();
+    for r in &requests {
+        assert_eq!(
+            r["params"]["_caller"],
+            json!({"session_id":0,"profile_id":"a".repeat(32)})
+        );
+    }
+    for (r, (_, method, _)) in requests.iter().skip(1).zip(tools) {
+        assert_eq!(r["method"], method);
+    }
+}
+
+#[test]
+fn profile_human_output_marks_selected_profile_and_shows_tab_binding() {
+    let mock = MockServer::start("profile-summary", 4, |r| {
+        let work = json!({"profile_id":"test","name":"Work","auth_source":"oauth","workspace_count":3,"waiting":2});
+        let value = match r["method"].as_str().unwrap() {
+            "profile.list" => {
+                json!({"selected":"test","profiles":[{"profile_id":"default","name":"Default","auth_source":"native"},work]})
+            }
+            "tab.status" => json!({"session_id":9,"profile_id":"test","auth_source":"api_key"}),
+            _ => work,
+        };
+        json!({"id":r["id"],"ok":true,"result":value})
+    });
+    for args in [
+        &["hangar", "profile", "list"][..],
+        &["hangar", "profile", "current"],
+        &["hangar", "profile", "select", "Work"],
+        &["hangar", "tab", "status", "9"],
+    ] {
+        let mut stdout = vec![];
+        assert_eq!(
+            run_with_io(&s(args), &mock.path, None, &mut stdout, &mut Vec::new()),
+            Some(0)
+        );
+        let text = String::from_utf8(stdout).unwrap();
+        if args[1] == "profile" {
+            assert!(
+                text.contains("* Work (test)  oauth  workspaces=3  waiting=2"),
+                "{text}"
+            );
+            assert!(!text.contains("* Default"));
+        } else {
+            assert!(
+                text.contains("auth_source: api_key") && text.contains("profile_id: test"),
+                "{text}"
+            );
+        }
+    }
+    mock.finish();
+}
+
+#[test]
+fn preview_bundle_and_its_private_hangar_symlink_use_the_same_identity() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(format!("profiles-cli-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("hangar-preview");
+    let alias = dir.join("hangar");
+    std::fs::copy(env!("CARGO_BIN_EXE_hangar"), &exe).unwrap();
+    symlink(&exe, &alias).unwrap();
+    for path in [exe, alias] {
+        let result = std::process::Command::new(&path)
+            .args(["--version", "--json"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let info = serde_json::from_slice::<Value>(&result.stdout).unwrap();
+        assert_eq!(info["name"], "hangar");
+        assert_eq!(info["instance"], "hangar-preview");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,0 +1,309 @@
+use hangar::{
+    profiles::{AuthSource, Binding},
+    AutoNudgeSource, FeatureFlag, Hangar, Program, Session, Status, Workspace,
+};
+use surface::Rect;
+use surface_app::Event;
+use weave_desktop::testing::Harness;
+
+fn model(n: usize) -> Hangar {
+    Hangar::new(
+        (0..n)
+            .map(|i| {
+                let path = format!("/tmp/project-{i}");
+                let mut t = Session::new(&path, None, Program::Claude, Status::Idle);
+
+                t.claude_session_id = Some(format!("saved-{i}"));
+                let mut w = Workspace::new(&format!("devops:project-{i}"), vec![t]);
+                w.folder = Some(path.into());
+                w
+            })
+            .collect(),
+    )
+}
+fn open(h: Hangar, height: f32) -> Harness {
+    let mut w = Harness::open(1000., height, move |wake| {
+        hangar::app(move || wake.wake(), h)
+    });
+    w.draw();
+    w.draw();
+    w
+}
+fn bounds(w: &Harness, id: &str) -> Rect {
+    let node = w
+        .runtime()
+        .dom()
+        .by_id(id)
+        .unwrap_or_else(|| panic!("missing {id}"));
+    w.runtime().computed().unwrap().nodes[node.index()].bounds
+}
+fn click(w: &mut Harness, id: &str) {
+    assert!(w.runtime().dom().by_id(id).is_some(), "missing {id}");
+    w.runtime_mut().activate(id).unwrap();
+    w.draw();
+    w.draw();
+}
+#[test]
+fn many_workspaces_keep_chrome_stationary_and_the_last_row_reachable() {
+    for n in [20, 50, 100] {
+        let mut w = open(model(n), 570.);
+        for (height, dense) in [(570., false), (420., true), (720., false)] {
+            w.resize(1000., height);
+            w.draw();
+            let row_height = bounds(&w, "workspace-0").height;
+            if dense != (row_height < 40.) {
+                click(&mut w, "profile-menu-button");
+                click(&mut w, "profile-manage");
+                click(&mut w, "profile-dense");
+                click(&mut w, "profile-close");
+            }
+            let top = bounds(&w, "profile-menu-button");
+            let filter = bounds(&w, "workspace-filter");
+            let list = bounds(&w, "workspace-list");
+            let bottom = bounds(&w, "app-settings-button");
+            let hive = bounds(&w, "hive-button");
+            assert!(
+                top.y >= 0. && filter.y > top.y && list.y > filter.y && list.height > 60.,
+                "{top:?} {list:?}"
+            );
+            assert!(
+                list.y + list.height <= hive.y + 0.5 && bottom.y + bottom.height <= height + 0.5
+            );
+            assert_eq!(
+                bounds(&w, "workspace-0").height,
+                if dense { 32. } else { 50. }
+            );
+            for delta in [100000., -100000.] {
+                w.runtime_mut()
+                    .dispatch(Event::Scroll {
+                        x: list.x + 30.,
+                        y: list.y + 20.,
+                        delta_x: 0.,
+                        delta_y: delta,
+                    })
+                    .unwrap();
+                w.draw();
+                assert_eq!(bounds(&w, "profile-menu-button"), top);
+                assert_eq!(bounds(&w, "app-settings-button"), bottom);
+                let row = bounds(
+                    &w,
+                    &format!("workspace-{}", if delta > 0. { n - 1 } else { 0 }),
+                );
+                assert!(
+                    row.y >= list.y - 1. && row.y + row.height <= list.y + list.height + 1.,
+                    "{n}: {row:?} outside {list:?}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn overrides_resolve_all_54_combinations_and_do_not_cross_profiles() {
+    use FeatureFlag::{Inherit, Off, On};
+    let mut h = model(1);
+    let work = h.add_profile("Work").unwrap();
+    h.select_profile(work);
+    assert_eq!(h.copy_workspaces(0, &[0]), 1);
+    let modes = [Inherit, On, Off];
+    for global in [false, true] {
+        h.features.auto_nudge = global;
+        for profile in modes {
+            h.profile.features.auto_nudge = profile;
+            for ws in modes {
+                h.workspaces[0].features.auto_nudge = ws;
+                for tab in modes {
+                    h.workspaces[0].sessions[0].features.auto_nudge = tab;
+                    let val = tab.resolve(ws.resolve(profile.resolve(global)));
+                    let src = if tab != Inherit {
+                        AutoNudgeSource::Tab
+                    } else if ws != Inherit {
+                        AutoNudgeSource::Workspace
+                    } else if profile != Inherit {
+                        AutoNudgeSource::Profile
+                    } else {
+                        AutoNudgeSource::Global
+                    };
+                    assert_eq!(h.resolve_auto_nudge(0, 0), (val, src));
+                    assert_eq!(
+                        h.profiles()[0].effective(global, 0, Some(0)),
+                        (global, AutoNudgeSource::Global)
+                    );
+                }
+            }
+        }
+    }
+}
+#[test]
+fn profiles_are_peers_copy_settings_only_and_remember_selection() {
+    let mut h = model(4);
+    assert_eq!(h.profile.binding(), Binding::default());
+    assert!(h.add_profile("default").is_err());
+    assert!(h.add_profile(" ").is_err());
+    h.select_workspace(2);
+    h.filter = "test".into();
+    h.workspaces[1].sessions[0].status = Status::Waiting;
+    h.workspaces[2].pinned = true;
+    h.workspaces[2].worktree_layout = hangar::discover::WorktreeLayout::Alongside;
+    let index = h.add_profile(" Work ").unwrap();
+    assert!(h.add_profile("work").is_err());
+    h.select_profile(index);
+    assert!(h.workspaces.is_empty() && h.filter.is_empty());
+    h.profile.source = AuthSource::ApiKey;
+    assert_eq!(h.copy_workspaces(0, &[1, 2, 2, 99]), 2);
+    assert_eq!(h.copy_workspaces(0, &[1, 2]), 0);
+    assert_eq!(
+        h.workspaces[0].worktree_layout,
+        hangar::discover::WorktreeLayout::Alongside
+    );
+    assert!(h.workspaces[0].pinned);
+    for tab in h.workspaces.iter().flat_map(|w| &w.sessions) {
+        assert_eq!(tab.auth_source, AuthSource::ApiKey);
+        assert_eq!(tab.program, Program::Shell);
+        assert!(tab.claude_session_id.is_none());
+    }
+    h.select_next_waiting();
+    assert_eq!(h.profile.name, "Work");
+    h.select_waiting_any();
+    assert!(h.profile.native());
+    assert_eq!(h.selected, 1);
+    assert_eq!(
+        h.workspaces[1].sessions[0].claude_session_id.as_deref(),
+        Some("saved-1")
+    );
+    h.select_profile(index);
+    let dir = h.profile.binding().config(std::path::Path::new("/home"));
+    h.profile.source = AuthSource::OAuth;
+    assert_eq!(
+        h.profile.binding().config(std::path::Path::new("/home")),
+        dir
+    );
+    assert_eq!(
+        h.current().unwrap().sessions[0].auth_source,
+        AuthSource::ApiKey
+    );
+}
+#[test]
+fn add_profile_copy_switch_change_source_and_rename() {
+    let mut w = open(model(3), 720.);
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-add");
+    w.runtime_mut()
+        .dispatch(Event::Text("Work".into()))
+        .unwrap();
+    w.draw();
+    click(&mut w, "profile-confirm");
+    assert!(w.runtime().dom().by_id("profile-login").is_some());
+    click(&mut w, "profile-auto-nudge-on");
+    click(&mut w, "use-key");
+    click(&mut w, "profile-copy");
+    click(&mut w, "copy-all");
+    click(&mut w, "profile-confirm");
+    click(&mut w, "profile-close");
+    assert!(w.runtime().dom().by_id("workspace-2").is_some());
+    let label = |w: &Harness| {
+        let d = w.runtime().dom();
+        d.get(d.by_id("info-profile").unwrap())
+            .unwrap()
+            .name()
+            .to_owned()
+    };
+    assert!(label(&w).contains("API Key"));
+    click(&mut w, "profile-0");
+    assert!(w.runtime().dom().by_id("info-profile").is_none());
+    click(&mut w, "profile-1");
+    click(&mut w, "info-profile");
+    click(&mut w, "use-oauth");
+    click(&mut w, "profile-rename");
+    click(&mut w, "profile-confirm");
+    click(&mut w, "profile-close");
+    assert!(label(&w).contains("API Key"));
+    click(&mut w, "new-session");
+    assert!(label(&w).contains("OAuth"));
+    let b = bounds(&w, "new-session");
+    w.runtime_mut()
+        .dispatch(Event::SecondaryDown {
+            x: b.x + b.width / 2.,
+            y: b.y + b.height / 2.,
+        })
+        .unwrap();
+    w.draw();
+    click(&mut w, "tab-key");
+    assert!(label(&w).contains("API Key"));
+    click(&mut w, "info-profile");
+    click(&mut w, "profile-tab");
+    click(&mut w, "tab-oauth");
+    assert!(label(&w).contains("OAuth"));
+}
+
+#[test]
+fn local_jump_stays_put_and_cross_profile_jump_reveals_waiting_workspace() {
+    use surface_app::{Key, KeyPress, Modifiers};
+    let mut h = model(100);
+    h.workspaces[99].sessions[0].status = Status::Waiting;
+    h.filter = "project-0".into();
+    let work = h.add_profile("Work").unwrap();
+    h.select_profile(work);
+    h.copy_workspaces(0, &[0]);
+    let mut w = open(h, 460.);
+    let jump = |w: &mut Harness, shift| {
+        let key = KeyPress::new(
+            Key::Character("j".into()),
+            Modifiers {
+                meta: true,
+                shift,
+                ..Default::default()
+            },
+        );
+        assert!(w.runtime_mut().shortcut(&key).unwrap());
+        w.draw();
+        w.draw();
+    };
+    jump(&mut w, false);
+    assert!(w.runtime().dom().by_id("info-profile").is_some());
+    jump(&mut w, true);
+    assert!(w.runtime().dom().by_id("info-profile").is_none());
+    let list = bounds(&w, "workspace-list");
+    let row = bounds(&w, "workspace-99");
+    assert!(
+        row.y >= list.y - 1. && row.y + row.height <= list.y + list.height + 1.,
+        "{row:?} vs {list:?}"
+    );
+}
+
+#[test]
+fn management_switcher_and_destructive_confirmation_return_to_default() {
+    let mut h = model(2);
+    h.workspaces[0].sessions[0].status = Status::Waiting;
+    let work = h.add_profile("Work").unwrap();
+    let third = h.add_profile("A longer third profile").unwrap();
+    h.select_profile(third);
+    assert_eq!(h.copy_workspaces(third, &[0]), 0);
+    let mut w = open(h, 480.);
+    click(&mut w, "profile-menu-button");
+    click(&mut w, &format!("profile-pick-{work}"));
+    click(&mut w, "empty-connect");
+    click(&mut w, "profile-key-remove");
+    click(&mut w, "profile-close");
+    click(&mut w, "profile-check");
+    click(&mut w, "profile-login");
+    click(&mut w, "profile-copy");
+    click(&mut w, "copy-next");
+    click(&mut w, "copy-next");
+    click(&mut w, "copy-item-0");
+    click(&mut w, "copy-item-0");
+    click(&mut w, "profile-close");
+    click(&mut w, "profile-remove");
+    click(&mut w, "profile-close");
+    click(&mut w, "profile-remove");
+    click(&mut w, "profile-confirm");
+    assert!(w.runtime().dom().by_id("workspace-1").is_some());
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-manage");
+    assert!(w.runtime().dom().by_id("profile-remove").is_none());
+    assert!(w.runtime().dom().by_id("profile-rename").is_none());
+    click(&mut w, "profile-copy");
+    click(&mut w, "profile-close");
+    click(&mut w, "profile-new");
+    click(&mut w, "profile-confirm");
+    assert!(w.runtime().dom().by_id("profile-name").is_some());
+}

@@ -465,13 +465,14 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
         }
     };
 
-    // 1. tools/list advertises all 24 tools.
+    // 1. tools/list advertises tab controls and the local Hive tools.
     let list_resp = mcp_call(
         &mut win,
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 34);
+    assert!(tools.iter().any(|t| t["name"] == "hangar_pipeline_submit"));
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"hangar_update_workspace"));
     assert!(names.contains(&"hangar_pin_workspace"));
@@ -1381,4 +1382,667 @@ fn tab_list_and_reuse_existing_start_unstarted_restored_tab() {
             json!({ "workspace": "ws0", "folder": ws1.to_string_lossy() })
         )
         .is_ok());
+}
+
+fn start_tty(win: &ControlWindow, cwd: &Path, caller: u64, script: &str) -> std::process::Child {
+    use std::process::Stdio;
+    assert!(
+        hangar::cli::parse_command(&["hangar".into(), "tty".into(), "--help".into()], None)
+            .is_some()
+    );
+    Command::new(env!("CARGO_BIN_EXE_hangar"))
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HANGAR_SOCKET", &win.socket)
+        .env("HANGAR_SESSION_ID", caller.to_string())
+        .args([
+            "tty",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+            "test",
+            "$(touch injected)",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn tty_result(win: &mut ControlWindow, mut child: std::process::Child, expected: i32) -> String {
+    let until = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("tty command did not return");
+        }
+        win.harness.take_wake(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert_eq!(out.status.code(), Some(expected), "{text}");
+    assert!(
+        !text.contains("private") && !text.contains("fixture-input"),
+        "{text}"
+    );
+    text
+}
+
+fn wait_for_tty(win: &mut ControlWindow, ready: &Path) -> u64 {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(Instant::now() < until, "interactive program did not start");
+        win.harness.take_wake(Duration::from_millis(10));
+    }
+    let tabs = win.rpc_ok("tab.list", json!({}));
+    tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["active"] == true)
+        .unwrap()["session_id"]
+        .as_u64()
+        .unwrap()
+}
+
+#[test]
+fn tty_waits_for_real_keyboard_input_and_returns_only_the_status() {
+    use surface_app::{Event, Key, KeyPress, Modifiers};
+    let tmp = TempDir::new("tty");
+    let dir = tmp.path().join("space and 'quote");
+    fs::create_dir(&dir).unwrap();
+    let mut win = ControlWindow::open("tty", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    let child = start_tty(
+        &win,
+        &dir,
+        caller,
+        r#"
+        set -eu
+        test -t 0 && test -t 1 && test -t 2 || exit 3
+        test "$1" = '$(touch injected)' || exit 4
+        stty -echo
+        echo private-output
+        echo private-error >&2
+        echo started >> ready
+        IFS= read -r answer
+        test "$answer" = fixture-input || exit 5
+        exit 37
+    "#,
+    );
+    let tty_id = wait_for_tty(&mut win, &dir.join("ready"));
+    assert_ne!(tty_id, caller);
+    win.rpc_ok("config.auto_nudge", json!({"enabled":true}));
+    let status = win.rpc_ok("tab.status", json!({"session_id":tty_id}));
+    assert_eq!(status["auto_nudge_effective"], false);
+    assert_eq!(status["auto_nudge"], "off");
+    for (method, params) in [
+        ("tab.read", json!({"session_id":tty_id})),
+        ("tab.send", json!({"session_id":tty_id,"text":"bad"})),
+        ("tab.auto_nudge", json!({"session_id":tty_id,"mode":"on"})),
+        ("msg.send", json!({"to":tty_id.to_string(),"message":"bad"})),
+    ] {
+        assert!(
+            win.rpc(method, params).is_err(),
+            "{method} must not access a private TTY"
+        );
+    }
+    let rt = win.harness.runtime_mut();
+    rt.dispatch(Event::Text("fixture-input".into())).unwrap();
+    assert!(rt
+        .key(&KeyPress::new(Key::Enter, Modifiers::default()))
+        .unwrap());
+    let summary = tty_result(&mut win, child, 37);
+    assert!(summary.contains("exit 37"), "{summary}");
+    assert_eq!(fs::read_to_string(dir.join("ready")).unwrap(), "started\n");
+    assert!(!dir.join("injected").exists());
+    let tabs = win.rpc_ok("tab.list", json!({}));
+    assert_eq!(tabs["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(tabs["tabs"][0]["session_id"], caller);
+    assert_eq!(tabs["tabs"][0]["active"], true);
+    assert_eq!(win.rpc_ok("tab.closed", json!({}))["closed"], json!([]));
+}
+
+#[test]
+fn tty_exits_cancels_and_restores_only_its_own_focus() {
+    let dir = TempDir::new("tty-cancel");
+    let mut win = ControlWindow::open("ttycancel", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    for (script, code) in [("printf private", 0), ("kill -TERM $$", 143)] {
+        let child = start_tty(&win, dir.path(), caller, script);
+        let summary = tty_result(&mut win, child, code);
+        assert!(!summary.trim().is_empty());
+    }
+    let child = start_tty(&win, dir.path(), caller, "touch ready; read x");
+    let tty_id = wait_for_tty(&mut win, &dir.path().join("ready"));
+    let other = win.rpc_ok("tab.open", json!({}))["session_id"]
+        .as_u64()
+        .unwrap();
+    win.rpc_ok("tab.close", json!({"session_id":tty_id}));
+    let result = tty_result(&mut win, child, 130);
+    assert!(result.contains("cancel"), "{result}");
+    assert_eq!(
+        win.rpc_ok("tab.status", json!({"session_id":other}))["active"],
+        true
+    );
+    assert_eq!(win.rpc_ok("tab.closed", json!({}))["closed"], json!([]));
+    let mut abandoned = start_tty(&win, dir.path(), caller, "touch waiting; read x");
+    let temp_id = wait_for_tty(&mut win, &dir.path().join("waiting"));
+    abandoned.kill().unwrap();
+    abandoned.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while win.rpc("tab.status", json!({"session_id":temp_id})).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "lost caller left command running"
+        );
+        win.harness.take_wake(Duration::from_millis(20));
+    }
+    assert_eq!(
+        win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
+        true
+    );
+}
+
+#[test]
+fn terminal_button_waits_in_the_original_claude_bash_command() {
+    use std::os::unix::fs::symlink;
+    use surface_app::{Event, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase};
+    let dir = TempDir::new("tty-claude");
+    symlink(env!("CARGO_BIN_EXE_hangar"), dir.path().join("hangar")).unwrap();
+    // A minimal !-mode stand-in. Its child gets no stdin. Only the temporary
+    // tab, running the real command, should be able to read the keyboard.
+    fs::write(
+        dir.path().join("agent"),
+        r#"
+        export PATH="$PWD:/usr/bin:/bin"
+        stty -echo
+        printf '\033]7501;app=claude-code:state=blocked\007'
+        printf '%s\n' "  ! /bin/sh ./login 'two words' && printf private" READY
+        IFS= read -r cmd
+        case "$cmd" in '!hangar tty -- '*) ;; *) echo WRONG_MODE; exit 8;; esac
+        /bin/sh -c "${cmd#?}" < /dev/null
+        echo "original result $?"
+        read x
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("login"),
+        r#"
+        set -eu
+        test -t 0
+        test "$1" = 'two words'
+        stty -echo
+        printf 'private prompt'
+        echo run >> ready
+        IFS= read -r val
+        test "$val" = fixture-input
+    "#,
+    )
+    .unwrap();
+    let mut win = ControlWindow::open("tty-claude", None);
+    let original = win.rpc_ok(
+        "tab.open",
+        json!({"cwd":dir.path(),"cmd":"exec /bin/sh ./agent"}),
+    )["session_id"]
+        .as_u64()
+        .unwrap();
+    win.wait_screen_contains(original, "READY");
+    let button = format!("bang-tty-{original}-0");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while win.harness.runtime().dom().by_id(&button).is_none() {
+        assert!(Instant::now() < deadline, "missing Terminal button");
+        win.harness.take_wake(Duration::from_millis(10));
+    }
+    let rt = win.harness.runtime_mut();
+    let index = rt.dom().by_id(&button).unwrap().index();
+    let rect = rt.computed().unwrap().nodes[index].bounds;
+    for phase in [PointerPhase::Down, PointerPhase::Up] {
+        rt.dispatch_pointer_input(PointerInput {
+            phase,
+            button: Some(PointerButton::Primary),
+            position: (rect.x + rect.width / 2., rect.y + rect.height / 2.),
+            bounds: surface::Rect::default(),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+        .unwrap();
+    }
+    let id = wait_for_tty(&mut win, &dir.path().join("ready"));
+    assert_ne!(id, original);
+    let rt = win.harness.runtime_mut();
+    assert_eq!(rt.focused(), Some(format!("terminal-input-{id}").as_str()));
+    rt.dispatch(Event::Text("fixture-input".into())).unwrap();
+    rt.key(&KeyPress::new(Key::Enter, Modifiers::default()))
+        .unwrap();
+    let screen = win.wait_screen_contains(original, "original result 0");
+    let text = screen["text"].as_str().unwrap();
+    assert!(text.contains("completed (exit 0)"), "{text}");
+    assert!(!text.contains("private prompt") && !text.contains("fixture-input"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("ready")).unwrap(),
+        "run\n"
+    );
+    assert_eq!(
+        win.harness.runtime().focused(),
+        Some(format!("terminal-input-{original}").as_str())
+    );
+}
+
+#[test]
+fn tty_cancels_if_its_source_tab_is_closed() {
+    let dir = TempDir::new("tty-parent");
+    let mut win = ControlWindow::open("tty-parent", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    let child = start_tty(&win, dir.path(), caller, "touch ready; read x");
+    let id = wait_for_tty(&mut win, &dir.path().join("ready"));
+    win.rpc_ok("tab.close", json!({"session_id":caller}));
+    assert!(win.rpc("tab.status", json!({"session_id":id})).is_err());
+    tty_result(&mut win, child, 130);
+}
+
+#[test]
+fn tty_rejects_a_stale_caller_or_bad_launch_without_running_elsewhere() {
+    let dir = TempDir::new("tty-missing");
+    let mut win = ControlWindow::open("tty-missing", None);
+    let before = win.rpc_ok("tab.list", json!({}));
+    let caller = before["tabs"][0]["session_id"].as_u64().unwrap();
+    let child = start_tty(&win, dir.path(), caller + 1, "touch should-not-run");
+    let message = tty_result(&mut win, child, 125);
+    assert!(message.contains("originating"), "{message}");
+    assert!(!dir.path().join("should-not-run").exists());
+    for params in [
+        json!({"argv":[],"cwd":dir.path(),"caller":caller}),
+        json!({"argv":["/bin/true"],"cwd":".","caller":caller}),
+        json!({"argv":["./no-such-program","private"],"cwd":dir.path(),"caller":caller}),
+    ] {
+        let error = win.rpc("tty.run", params).unwrap_err();
+        assert!(!error.contains("private"), "{error}");
+    }
+    assert_eq!(win.rpc_ok("tab.list", json!({})), before);
+}
+
+#[test]
+fn tty_keyboard_ctrl_c_interrupts_the_pty_and_returns_130() {
+    use surface_app::{Key, KeyPress, Modifiers};
+    let dir = TempDir::new("tty-sigint");
+    let mut win = ControlWindow::open("tty-sigint", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    let child = start_tty(&win, dir.path(), caller, "stty -echo; touch ready; read x");
+    let tty_id = wait_for_tty(&mut win, &dir.path().join("ready"));
+    assert_ne!(tty_id, caller);
+    let control = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    assert!(win
+        .harness
+        .runtime_mut()
+        .key(&KeyPress::new(Key::Character("c".into()), control))
+        .unwrap());
+    assert_eq!(
+        tty_result(&mut win, child, 130),
+        "hangar tty cancelled (exit 130)\n"
+    );
+    assert_eq!(
+        win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
+        true
+    );
+}
+
+#[test]
+fn profile_control_lifecycle_and_private_cli_login() {
+    // Run the real shell and OAuth UX against a fake CLI in a process-local
+    // HOME. No installed login, user's settings or live daemon is involved.
+    const TEST: &str = "profile_control_lifecycle_and_private_cli_login";
+    if std::env::var_os("HANGAR_TEST_ISOLATED_HOME").is_none() {
+        let home = TempDir::new("profile-auth");
+        let bin = home.path().join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("claude");
+        fs::write(
+            &fake,
+            r#"#!/bin/sh
+case "$*" in
+  'auth login') echo 'Continue in test browser'; /bin/sleep 0.4; exit 0;;
+  'auth status --json') echo '{"loggedIn":true,"authMethod":"claude.ai"}';;
+  'auth logout') exit 0;;
+  *) exit 10;;
+esac
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("HANGAR_TEST_ISOLATED_HOME", "1");
+        if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+            child.env("LLVM_PROFILE_FILE", path);
+        }
+        let out = child
+            .args(["--exact", TEST, "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    fn click(win: &mut ControlWindow, id: &str) {
+        win.harness.draw();
+        assert!(
+            win.harness.runtime().dom().by_id(id).is_some(),
+            "Missing {id}"
+        );
+        win.harness.runtime_mut().activate(id).unwrap();
+        win.harness.draw();
+        win.harness.draw();
+    }
+    fn wait_button(win: &mut ControlWindow, id: &str) {
+        win.harness.wait(id, Duration::from_secs(6), |w| {
+            w.runtime().dom().by_id(id).is_some()
+        });
+        win.harness.draw();
+    }
+    assert!(PathBuf::from(std::env::var_os("HOME").unwrap())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("hangar-ctl-it-profile-auth-"));
+    let root = TempDir::new("profile-control");
+    let path = root.path().join("workspaces.json");
+    let repo = root.path().join("main");
+    init_repo(&repo, "main");
+    let original = json!({"version":1,"selected":0,"workspaces":[{"name":"main","folder":repo,"selected":0,"tabs":[{"folder":repo}]}]});
+    fs::write(&path, original.to_string()).unwrap();
+    let mut w = ControlWindow::open("profile", Some(path.clone()));
+    assert_eq!(w.rpc_ok("profile.current", json!({}))["name"], "Default");
+    let one = w.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"].clone();
+    let default_caller = json!({"profile_id":"default","session_id":one});
+    assert!(w
+        .rpc("profile.select", json!({"profile":"absent"}))
+        .is_err());
+    assert!(w
+        .rpc(
+            "profile.current",
+            json!({"_caller":{"session_id":888,"profile_id":"none"}})
+        )
+        .is_err());
+    assert!(w
+        .rpc(
+            "profile.current",
+            json!({"_caller":{"session_id":one,"profile_id":"wrong"}})
+        )
+        .is_err());
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-add");
+    click(&mut w, "profile-confirm");
+    click(&mut w, "profile-close");
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-add");
+    w.harness
+        .runtime_mut()
+        .dispatch(surface_app::Event::Text("Work".into()))
+        .unwrap();
+    w.harness.draw();
+    click(&mut w, "profile-confirm");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "login-cancel");
+    assert!(w.rpc("tab.list", json!({})).is_err());
+    click(&mut w, "login-cancel");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "login-cancel");
+    assert!(!w.harness.runtime_mut().request_close().unwrap());
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-check");
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-logout");
+    click(&mut w, "profile-confirm");
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-auto-nudge-on");
+    click(&mut w, "profile-copy");
+    click(&mut w, "copy-all");
+    click(&mut w, "copy-none");
+    click(&mut w, "copy-next");
+    click(&mut w, "copy-item-0");
+    click(&mut w, "profile-confirm");
+    click(&mut w, "profile-close");
+    let current = w.rpc_ok("profile.current", json!({}));
+    assert_eq!(current["name"], "Work");
+    let id = current["profile_id"].clone();
+    assert_eq!(
+        w.rpc_ok("profile.list", json!({}))["profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(w.rpc("tab.read", json!({"session_id":one})).is_err());
+    let work = w.rpc_ok("tab.list", json!({}))["tabs"][0].clone();
+    assert_eq!(work["auth_source"], "oauth");
+    assert_eq!(work["auto_nudge_source"], "profile");
+    let two = work["session_id"].clone();
+    let caller = json!({"profile_id":id,"session_id":two});
+    assert!(w
+        .rpc(
+            "tab.read",
+            json!({"session_id":two,"_caller":default_caller})
+        )
+        .is_err());
+    assert!(w
+        .rpc(
+            "profile.select",
+            json!({"_caller":caller,"profile":"default"})
+        )
+        .is_err());
+    assert!(w
+        .rpc(
+            "config.auto_nudge",
+            json!({"_caller":caller,"enabled":"off"})
+        )
+        .is_err());
+    assert_eq!(
+        w.rpc_ok("profile.list", json!({"_caller":default_caller}))["profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        w.rpc_ok("profile.current", json!({"_caller":default_caller}))["name"],
+        "Default"
+    );
+    assert_eq!(
+        w.rpc_ok("workspace.update", json!({"worktree_layout":"alongside"}))["worktree_layout"],
+        "alongside"
+    );
+    let result = w.rpc_ok(
+        "tab.open",
+        json!({"worktree":"wt-probe","auth_source":"api_key","branch":"feat/test","base":"main"}),
+    );
+    assert_eq!(
+        result["path"],
+        root.path().join("wt-probe").to_str().unwrap()
+    );
+    assert_eq!(
+        w.rpc_ok("tab.status", json!({"session_id":result["session_id"]}))["auth_source"],
+        "api_key"
+    );
+    w.rpc_ok("profile.select", json!({"profile":"default"}));
+    assert!(w.rpc("tab.open", json!({"auth_source":"api_key"})).is_err());
+    assert_eq!(
+        w.rpc_ok("workspace.list", json!({}))["workspaces"][0]["worktree_layout"],
+        "grouped"
+    );
+    assert_eq!(
+        w.rpc_ok("tab.status", json!({"session_id":two,"_caller":caller}))["profile_id"],
+        id
+    );
+    assert_eq!(
+        w.rpc_ok("profile.current", json!({}))["profile_id"],
+        "default"
+    );
+    w.rpc_ok("profile.select", json!({"profile":id}));
+    drop(w);
+    assert_eq!(
+        fs::read_to_string(path.with_extension("json.v1.bak")).unwrap(),
+        original.to_string()
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["profile"]["id"], id);
+    assert_eq!(saved["inactive"][0]["profile"]["id"], "default");
+    assert_eq!(saved["workspaces"][0]["tabs"].as_array().unwrap().len(), 2);
+    assert!(!saved.to_string().contains("Continue in test browser"));
+    let mut restored = ControlWindow::open("profile-restored", Some(path));
+    assert_eq!(
+        restored.rpc_ok("profile.current", json!({}))["name"],
+        "Work"
+    );
+    assert_eq!(
+        restored.rpc_ok("tab.list", json!({}))["tabs"][1]["auth_source"],
+        "api_key"
+    );
+    click(&mut restored, "profile-menu-button");
+    click(&mut restored, "profile-manage");
+    click(&mut restored, "profile-remove");
+    click(&mut restored, "profile-confirm");
+    assert!(restored
+        .harness
+        .runtime()
+        .dom()
+        .by_id("profile-confirm")
+        .is_some());
+}
+
+#[test]
+fn claude_shim_checks_identity_before_forwarding_commands() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let home = TempDir::new("profile-shim");
+    let shim = home.path().join("claude");
+    let binary = home.path().join(".local/bin/claude");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    symlink(env!("CARGO_BIN_EXE_hangar"), &shim).unwrap();
+    fs::write(&binary,r#"#!/bin/sh
+test -z "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_BASE_URL" || exit 23
+case "$*" in
+"auth status --json") printf '{"loggedIn":true,"authMethod":"%s","configDirectory":"%s"}' "$METHOD" "$CLAUDE_CONFIG_DIR";;
+"auth login"|"--version"|"-p hello") printf '%s' "$CLAUDE_CONFIG_DIR";;
+*) exit 9;;
+esac
+"#).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = "b".repeat(32);
+    let dir = home
+        .path()
+        .join(".hangar/profiles")
+        .join(&id)
+        .join("claude");
+    let cmd = || {
+        let mut cmd = Command::new(&shim);
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("METHOD", "claude.ai")
+            .env("HANGAR_PROFILE_ID", &id)
+            .env("HANGAR_AUTH_SOURCE", "oauth")
+            .env("CLAUDE_CONFIG_DIR", "/wrong")
+            .env("ANTHROPIC_API_KEY", "fake")
+            .env("ANTHROPIC_AUTH_TOKEN", "fake")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "fake")
+            .env("ANTHROPIC_BASE_URL", "https://example.invalid");
+        if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", path);
+        }
+        cmd
+    };
+    let status = cmd().args(["auth", "status", "--json"]).output().unwrap();
+    let body: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(body["configDirectory"], dir.to_str().unwrap());
+    for args in [&["--version"][..], &["auth", "login"], &["-p", "hello"]] {
+        let out = cmd().args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            dir.to_str().unwrap()
+        );
+    }
+    for args in [
+        &["--bare"][..],
+        &["--settings", "{}"],
+        &["--settings={}"],
+        &["--allow-account-switch"],
+    ] {
+        let out = cmd().args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Conflicting"));
+    }
+    for mut c in [
+        {
+            let mut c = cmd();
+            c.env("METHOD", "api_key_helper");
+            c
+        },
+        {
+            let mut c = cmd();
+            c.env("HANGAR_PROFILE_ID", "../bad");
+            c
+        },
+        {
+            let mut c = cmd();
+            c.env_remove("HANGAR_PROFILE_ID");
+            c
+        },
+        {
+            let mut c = cmd();
+            c.env_remove("HANGAR_AUTH_SOURCE");
+            c
+        },
+        {
+            let mut c = cmd();
+            c.env("HANGAR_PROFILE_ID", "default")
+                .env("HANGAR_AUTH_SOURCE", "native");
+            c
+        },
+    ] {
+        let out = c.args(["-p", "hello"]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("fake"));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_hangar"))
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", &dir)
+        .env("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+        .args(["__claude-key", &id])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
 }
