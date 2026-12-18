@@ -93,7 +93,10 @@ fn command(options: &SpawnOptions) -> Command {
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("TERM_PROGRAM", "hangar")
-        .env_remove("TERM_PROGRAM_VERSION")
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
+        // `LC_*` can be passed over ssh with `SendEnv`.
+        .env("LC_TERMINAL", "hangar")
+        .env("LC_TERMINAL_VERSION", env!("CARGO_PKG_VERSION"))
         // The inherited one names the folder hangar was started in.
         .env("PWD", &options.cwd);
     for name in &options.env_remove {

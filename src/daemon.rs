@@ -151,6 +151,9 @@ impl SpawnSessionRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: SessionId,
+    /// The stable tab id. An older daemon does not send one.
+    #[serde(default)]
+    pub tab_id: Option<String>,
     pub workspace: String,
     pub folder: PathBuf,
     pub branch: Option<String>,
@@ -164,6 +167,9 @@ pub struct SessionInfo {
 /// Persisted tab placement synced from GUI to daemon for seamless re-attach.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonTabLayout {
+    /// The stable tab id. An older daemon does not keep it.
+    #[serde(default)]
+    pub tab_id: Option<String>,
     pub folder: Option<PathBuf>,
     pub live: Option<SessionId>,
 }
@@ -368,6 +374,7 @@ pub type DaemonEventListener = Arc<dyn Fn(DaemonEvent) + Send + Sync>;
 
 struct ManagedSession {
     id: SessionId,
+    tab_id: String,
     workspace: String,
     fallback: Option<PathBuf>,
     folder: Arc<Mutex<PathBuf>>,
@@ -385,6 +392,7 @@ impl ManagedSession {
         let (exit, status) = self.transport.program_status();
         SessionInfo {
             id: self.id,
+            tab_id: Some(self.tab_id.clone()),
             workspace: self.workspace.clone(),
             folder: self
                 .folder
@@ -720,6 +728,15 @@ impl DaemonState {
         options
             .env
             .push(("HANGAR_SESSION_ID".into(), id.to_string().into()));
+        // The window names its tab; a request without a name gets one here.
+        let tab_id = options
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == crate::tab_id::VARIABLE)
+            .and_then(|(_, v)| v.to_str().and_then(crate::tab_id::normalized))
+            .unwrap_or_else(crate::tab_id::new);
+        crate::tab_id::set_in(&mut options.env, &tab_id);
 
         if !req.fallback && rush_bridge::is_rush_program(&options.program) {
             self.ensure_rush_bridge(&options.program);
@@ -840,6 +857,7 @@ impl DaemonState {
         let transport = Arc::new(InProcessTransport::new(terminal));
         let managed = Arc::new(ManagedSession {
             id,
+            tab_id,
             workspace: req.workspace.clone(),
             fallback,
             folder,

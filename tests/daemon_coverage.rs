@@ -111,6 +111,7 @@ fn daemon_rpc_operations_error_paths_and_transport_methods() {
             folder: Some(PathBuf::from("/")),
             selected: 0,
             tabs: vec![DaemonTabLayout {
+                tab_id: None,
                 folder: Some(PathBuf::from("/")),
                 live: Some(info.id),
             }],
@@ -257,10 +258,12 @@ fn daemon_reattach_restores_layout_placeholders_and_extra_cli_sessions() {
                 selected: 0,
                 tabs: vec![
                     DaemonTabLayout {
+                        tab_id: None,
                         folder: Some(PathBuf::from("/")),
                         live: Some(s0.id),
                     },
                     DaemonTabLayout {
+                        tab_id: None,
                         folder: Some(PathBuf::from("/tmp")),
                         live: None,
                     },

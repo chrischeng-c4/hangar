@@ -21,6 +21,7 @@ use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest};
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
+use crate::tab_id;
 use crate::transport::{self, SessionTransport};
 use crate::{
     folder, git_head, look, shown_state, shown_summary, Launch, Program, Reading, Session, Status,
@@ -371,12 +372,16 @@ impl Sessions {
     /// Re-attaches an already-running daemon session to a local [`Live`] view.
     pub fn attach_existing(&self, info: &SessionInfo) -> Session {
         let Some(daemon) = &self.daemon else {
-            return Session::new(
+            let mut session = Session::new(
                 &self.shown_folder(&info.folder),
                 info.branch.as_deref(),
                 Program::Shell,
                 Status::Idle,
             );
+            if let Some(id) = &info.tab_id {
+                session.tab_id.clone_from(id);
+            }
+            return session;
         };
         let next = self.next.get().max(info.id + 1);
         self.next.set(next);
@@ -408,6 +413,9 @@ impl Sessions {
         let (program, status) = shown_state(info.exit, info.status.as_ref());
         let (task_summary, progress) = shown_summary(info.status.as_ref());
         let mut session = Session::new(&shown, info.branch.as_deref(), program, status);
+        if let Some(id) = &info.tab_id {
+            session.tab_id.clone_from(id);
+        }
         session.live = Some(info.id);
         session.path = Some(info.folder.clone());
         session.exit = info.exit;
@@ -511,7 +519,8 @@ impl Sessions {
         session.tty_parent = Some(parent);
         session.features.auto_nudge = crate::FeatureFlag::Off;
         session.session_name = Some("Interactive TTY".into());
-        let options = options.env("HANGAR_SESSION_ID", id.to_string());
+        let mut options = options.env("HANGAR_SESSION_ID", id.to_string());
+        tab_id::set_in(&mut options.env, &session.tab_id);
         let live = self.start_local(id, options, true)?;
         self.tabs.borrow_mut().insert(
             id,
@@ -527,23 +536,34 @@ impl Sessions {
     /// shows it. Injects `HANGAR_SESSION_ID`, `HANGAR_WORKSPACE` (when known),
     /// and `HANGAR_SOCKET` (when the control server is active).
     pub fn open(&self, folder: Option<&Path>, workspace_name: Option<&str>) -> Session {
-        self.start_in(folder, workspace_name, true)
+        self.open_as(&tab_id::new(), folder, workspace_name)
+    }
+
+    /// [`Sessions::open`] for a tab that has an id already.
+    pub(crate) fn open_as(
+        &self,
+        tab: &str,
+        folder: Option<&Path>,
+        workspace_name: Option<&str>,
+    ) -> Session {
+        self.start_in(tab, folder, workspace_name, true)
     }
 
     /// Starts a shell in `folder` with explicit initial visibility (`visible =
     /// false` keeps background tabs silent until switched into view).
-    pub fn start_in(
+    pub(crate) fn start_in(
         &self,
+        tab_id: &str,
         folder: Option<&Path>,
         workspace_name: Option<&str>,
         visible: bool,
     ) -> Session {
         if self.daemon.is_some() {
-            return self.open_in_daemon(folder, workspace_name.unwrap_or(""));
+            return self.open_in_daemon(tab_id, folder, workspace_name.unwrap_or(""));
         }
         let id = self.next.get();
         self.next.set(id + 1);
-        let tab = match self.start(id, folder, workspace_name, visible) {
+        let tab = match self.start(id, tab_id, folder, workspace_name, visible) {
             Ok(tab) => tab,
             Err(error) => Tab::Failed(error.into()),
         };
@@ -561,12 +581,13 @@ impl Sessions {
         self.tabs.borrow_mut().insert(id, tab);
         self.sync_sys_roots();
         let mut session = Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
+        session.tab_id = tab_id.to_owned();
         session.live = Some(id);
         session.path = path;
         session
     }
 
-    fn open_in_daemon(&self, folder: Option<&Path>, workspace: &str) -> Session {
+    fn open_in_daemon(&self, tab_id: &str, folder: Option<&Path>, workspace: &str) -> Session {
         let Some(daemon) = &self.daemon else {
             unreachable!("checked by caller");
         };
@@ -575,6 +596,7 @@ impl Sessions {
                 launch.options.cwd = folder.to_path_buf();
             }
             crate::ensure_rush_login_arg(&mut launch);
+            tab_id::set_in(&mut launch.options.env, tab_id);
             let req = SpawnSessionRequest::from_options(
                 workspace.to_owned(),
                 launch.options,
@@ -586,7 +608,12 @@ impl Sessions {
                 .map_err(|err| err.to_string())
         });
         match result {
-            Ok(info) => self.attach_existing(&info),
+            Ok(info) => {
+                let mut session = self.attach_existing(&info);
+                // Also with an older daemon, which does not send the id back.
+                session.tab_id = tab_id.to_owned();
+                session
+            }
             Err(error) => {
                 let id = self.next.get();
                 self.next.set(id + 1);
@@ -598,6 +625,7 @@ impl Sessions {
                 self.tabs.borrow_mut().insert(id, Tab::Failed(error.into()));
                 let mut session =
                     Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
+                session.tab_id = tab_id.to_owned();
                 session.live = Some(id);
                 session.path = path;
                 session
@@ -613,6 +641,7 @@ impl Sessions {
     fn start(
         &self,
         id: SessionId,
+        tab_id: &str,
         folder: Option<&Path>,
         workspace_name: Option<&str>,
         visible: bool,
@@ -640,6 +669,7 @@ impl Sessions {
             .options
             .env
             .push(("HANGAR_SESSION_ID".into(), id.to_string().into()));
+        tab_id::set_in(&mut launch.options.env, tab_id);
         if let Some(ws) = workspace_name.filter(|s| !s.is_empty()) {
             launch
                 .options

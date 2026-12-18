@@ -131,6 +131,9 @@ pub(crate) struct SavedWorkspace {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedTab {
+    /// The stable id of the tab. A file of an older version has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
     /// Where its shell is. `None` is the folder of the launch.
     #[serde(with = "folder")]
     pub folder: Option<PathBuf>,
@@ -390,6 +393,7 @@ mod tests {
                 tab_sort: SortOrder::Manual,
                 features: FeatureOverrides::default(),
                 tabs: vec![SavedTab {
+                    tab_id: None,
                     folder: Some("/tmp".into()),
                     pinned: false,
                     claude_session_id: None,

@@ -58,6 +58,19 @@ fn read(file: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
+/// `value` without the tab ids, which a file of an older version gets when it
+/// is loaded. Every tab must have one.
+#[track_caller]
+fn without_ids(mut value: Value) -> Value {
+    for workspace in value["workspaces"].as_array_mut().unwrap() {
+        for tab in workspace["tabs"].as_array_mut().unwrap() {
+            let id = tab.as_object_mut().unwrap().remove("tab_id");
+            assert!(id.is_some(), "a tab without an id: {tab}");
+        }
+    }
+    value
+}
+
 /// Waits until the file says what `done` asks for.
 #[track_caller]
 fn saved(file: &Path, what: &str, done: impl Fn(&Value) -> bool) -> Value {
@@ -151,7 +164,8 @@ fn a_restart_brings_back_workspaces_tabs_folders_and_selections() {
     assert_eq!(kept.window.name("session-0"), "api");
     assert_eq!(kept.window.name("session-2"), "web");
     drop(kept);
-    assert_eq!(read(&file), Some(before.clone()), "nothing was lost");
+    let kept_file = read(&file).map(without_ids);
+    assert_eq!(kept_file, Some(before.clone()), "nothing was lost");
 
     // A new tab starts in the folder of its workspace.
     let mut kept = open(&file);
@@ -388,7 +402,7 @@ fn a_folder_that_is_gone_keeps_its_tab_and_can_be_tried_again() {
     kept.window.press("session-1");
     see(&mut kept.window, 1, &format!("at:{}", text(&root)));
     drop(kept);
-    let value = read(&file).unwrap();
+    let value = without_ids(read(&file).unwrap());
     assert_eq!(value["workspaces"][0]["folder"], text(&gone));
     assert_eq!(value["workspaces"][0]["tabs"], tabs);
 
@@ -433,7 +447,7 @@ fn a_folder_name_that_is_not_utf8_comes_back_unchanged() {
     kept.window.chord("t");
     kept.window.chord("w");
     drop(kept);
-    assert_eq!(read(&file), Some(value));
+    assert_eq!(read(&file).map(without_ids), Some(value));
 }
 
 #[test]

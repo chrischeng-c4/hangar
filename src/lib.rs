@@ -10,6 +10,7 @@
 
 use crate::claude_session::ClaudeSessionInfo;
 use crate::strip::StripController;
+use crate::tab_id::TabRef;
 pub mod auto_nudge;
 mod build_info;
 mod cells;
@@ -38,6 +39,7 @@ pub mod sort;
 mod store;
 mod strip;
 pub mod sys_metrics;
+mod tab_id;
 mod telemetry_view;
 pub mod terminal;
 pub mod transport;
@@ -224,6 +226,17 @@ fn parse_saved_status(raw: Option<&str>) -> Status {
     }
 }
 
+/// The id the file has for the tab at `index` of the workspace `name`, when
+/// that tab is in `folder`.
+fn kept_tab_id(kept: &Saved, name: &str, index: usize, folder: Option<&Path>) -> Option<String> {
+    let workspace = kept.workspaces.iter().find(|w| w.name == name)?;
+    let tab = workspace.tabs.get(index)?;
+    tab.tab_id
+        .as_deref()
+        .filter(|_| tab.folder.as_deref() == folder)
+        .and_then(tab_id::normalized)
+}
+
 fn apply_started_session(slot: &mut Session, started: Session) {
     slot.live = started.live;
     slot.folder = started.folder;
@@ -377,6 +390,8 @@ pub enum SessionView {
 /// One tab: a working folder and the program that runs in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
+    /// The id that stays the same across restarts (`HANGAR_TAB_ID`).
+    tab_id: String,
     /// The working folder, as shown to the user.
     pub folder: String,
     /// The git branch of the folder. `None` when it is not a git checkout.
@@ -440,6 +455,7 @@ pub struct Session {
 impl Session {
     pub fn new(folder: &str, branch: Option<&str>, program: Program, status: Status) -> Self {
         Self {
+            tab_id: tab_id::new(),
             folder: folder.to_owned(),
             branch: branch.map(str::to_owned),
             program,
@@ -469,6 +485,11 @@ impl Session {
             live: None,
             path: None,
         }
+    }
+
+    /// The id of the tab that stays the same across restarts.
+    pub fn tab_id(&self) -> &str {
+        &self.tab_id
     }
 
     /// The tab title: the last part of the folder path.
@@ -1495,6 +1516,7 @@ impl Hangar {
                     tabs: w
                         .persistent_tabs()
                         .map(|s| DaemonTabLayout {
+                            tab_id: Some(s.tab_id.clone()),
                             folder: s.path.clone(),
                             live: s.live,
                         })
@@ -1506,7 +1528,11 @@ impl Hangar {
 
     /// Reconstructs workspaces and seamlessly re-attaches all live sessions
     /// currently owned by `hangard`.
-    fn reattach_from_daemon(status: &DaemonStatus, sessions: &Sessions) -> Self {
+    fn reattach_from_daemon(
+        status: &DaemonStatus,
+        sessions: &Sessions,
+        kept: Option<&Saved>,
+    ) -> Self {
         let mut by_id: std::collections::BTreeMap<SessionId, &daemon::SessionInfo> =
             status.sessions.iter().map(|s| (s.id, s)).collect();
         let mut workspaces: Vec<Workspace> = Vec::new();
@@ -1515,10 +1541,18 @@ impl Hangar {
         if let Some(layout) = &status.layout {
             for ws_layout in &layout.workspaces {
                 let mut ws_sessions = Vec::new();
-                for tab in &ws_layout.tabs {
+                for (tab_idx, tab) in ws_layout.tabs.iter().enumerate() {
+                    // An older daemon has no tab ids: the file has them.
+                    let tab_id = tab.tab_id.clone().or_else(|| {
+                        kept_tab_id(kept?, &ws_layout.name, tab_idx, tab.folder.as_deref())
+                    });
                     if let Some(id) = tab.live {
                         if let Some(info) = by_id.remove(&id) {
-                            ws_sessions.push(sessions.attach_existing(info));
+                            let mut session = sessions.attach_existing(info);
+                            if let (None, Some(tab_id)) = (&info.tab_id, tab_id) {
+                                session.tab_id = tab_id;
+                            }
+                            ws_sessions.push(session);
                             continue;
                         }
                     }
@@ -1528,6 +1562,9 @@ impl Hangar {
                         .map_or_else(|| "~".to_owned(), |p| sessions.shown_folder(p));
                     let mut placeholder = Session::new(&shown, None, Program::Shell, Status::Idle);
                     placeholder.path.clone_from(&tab.folder);
+                    if let Some(tab_id) = tab_id {
+                        placeholder.tab_id = tab_id;
+                    }
                     ws_sessions.push(placeholder);
                 }
                 if !ws_sessions.is_empty() {
@@ -1567,6 +1604,7 @@ impl Hangar {
     /// What of this is there again after a restart.
     fn saved(&self) -> Saved {
         let tab = |session: &Session| SavedTab {
+            tab_id: Some(session.tab_id.clone()),
             folder: session.path.clone(),
             pinned: session.pinned,
             claude_session_id: session.claude_session_id.clone(),
@@ -1622,6 +1660,9 @@ impl Hangar {
             };
             let status = parse_saved_status(saved.last_status.as_deref());
             let mut session = Session::new(&folder, None, program, status);
+            if let Some(id) = saved.tab_id.as_deref().and_then(tab_id::normalized) {
+                session.tab_id = id;
+            }
             session.path.clone_from(&saved.folder);
             session.pinned = saved.pinned;
             session.task_summary.clone_from(&saved.task_summary);
@@ -1637,6 +1678,7 @@ impl Hangar {
             let mut sessions: Vec<Session> = saved.tabs.iter().map(tab).collect();
             if sessions.is_empty() {
                 let default_tab = SavedTab {
+                    tab_id: None,
                     folder: saved.folder.clone(),
                     pinned: false,
                     claude_session_id: None,
@@ -1692,7 +1734,8 @@ impl Hangar {
         let ws_name = workspace.name.clone();
         if let Some(session) = workspace.sessions.get_mut(workspace.selected) {
             if session.live.is_none() {
-                let started = sessions.open(session.path.as_deref(), Some(&ws_name));
+                let started =
+                    sessions.open_as(&session.tab_id, session.path.as_deref(), Some(&ws_name));
                 apply_started_session(session, started);
             }
         }
@@ -1717,8 +1760,12 @@ impl Hangar {
                 }
                 let is_shown = ws_idx == selected_ws && tab_idx == selected_tab;
                 if session.live.is_none() {
-                    let started =
-                        sessions.start_in(session.path.as_deref(), Some(&ws_name), is_shown);
+                    let started = sessions.start_in(
+                        &session.tab_id,
+                        session.path.as_deref(),
+                        Some(&ws_name),
+                        is_shown,
+                    );
                     apply_started_session(session, started);
                 }
                 if let Some(live) = session.live.and_then(|id| sessions.live(id)) {
@@ -1735,6 +1782,11 @@ impl Hangar {
         self.current()
             .and_then(Workspace::current)
             .and_then(|session| session.live)
+    }
+
+    fn tab_id_of(&self, id: SessionId) -> Option<String> {
+        let (ws_idx, tab_idx) = find_session_location(self, id)?;
+        Some(self.workspaces[ws_idx].sessions[tab_idx].tab_id.clone())
     }
 
     fn live_session(&mut self, id: SessionId) -> Option<&mut Session> {
@@ -2307,7 +2359,7 @@ fn window(
         let kept_for_dedupe = kept.clone();
         let daemon_status = sessions.daemon_status();
         let mut hangar = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
-            Hangar::reattach_from_daemon(&status, &sessions)
+            Hangar::reattach_from_daemon(&status, &sessions, kept.as_ref())
         } else {
             let mut h = match kept {
                 Some(saved) => Hangar::restored(&saved, |path| sessions.shown_folder(path)),
@@ -3381,7 +3433,11 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if let Some(sessions) = ui {
-            let mut s = sessions.open(target_folder.as_deref(), Some(&ws_name));
+            let mut s = sessions.open_as(
+                &entry.session.tab_id,
+                target_folder.as_deref(),
+                Some(&ws_name),
+            );
             s.session_name = saved_name;
             if let Some(cid) = claude_id {
                 s.claude_session_id = Some(cid.clone());
@@ -3848,8 +3904,12 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             }
             _ => state.with(|hangar| (hangar.folder_of(id), hangar.workspace_name_of(id))),
         };
+        let tab = state.with(|hangar| hangar.tab_id_of(id));
         sessions.close(id);
-        let next = sessions.open(folder.as_deref(), ws_name.as_deref());
+        let next = match tab {
+            Some(tab) => sessions.open_as(&tab, folder.as_deref(), ws_name.as_deref()),
+            None => sessions.open(folder.as_deref(), ws_name.as_deref()),
+        };
         show(set_state, &ui, |hangar| {
             if let Some(session) = hangar.live_session(id) {
                 let pinned = session.pinned;
@@ -4555,6 +4615,7 @@ fn dispatch_control(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let params = &resolve_tab_refs(shared, sessions, method, params)?;
     match method {
         "config.auto_nudge" => rpc_config_auto_nudge(shared, sessions, params),
         "workspace.list" => rpc_workspace_list(shared.0),
@@ -4583,6 +4644,88 @@ fn dispatch_control(
         "msg.history" => rpc_msg_history(params),
         other => Err(format!("unknown control method: {other}")),
     }
+}
+
+/// The place of the tab with the stable id `id`.
+fn find_tab(hangar: &Hangar, id: &str) -> Option<(usize, usize)> {
+    hangar
+        .workspaces
+        .iter()
+        .enumerate()
+        .find_map(|(ws_idx, ws)| {
+            let tab_idx = ws.sessions.iter().position(|s| s.tab_id == id)?;
+            Some((ws_idx, tab_idx))
+        })
+}
+
+/// The one place that reads a tab `<id>`: it puts the number of the tab where
+/// `params` name it by its stable id, so that the methods know numbers only.
+/// A restored tab with no shell has no number; all but the status methods
+/// start its shell.
+fn resolve_tab_refs(
+    (state, set_state): Shared,
+    sessions: &Rc<Sessions>,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut params = params.clone();
+    let Some(object) = params.as_object_mut() else {
+        return Ok(params);
+    };
+    for key in ["session_id", "target", "to"] {
+        let Some(raw) = object.get(key).and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let id = match TabRef::parse(raw.trim()) {
+            Some(TabRef::Id(id)) => id,
+            Some(TabRef::Number(number)) if key == "session_id" => {
+                object.insert(key.to_owned(), number.into());
+                continue;
+            }
+            None if key == "session_id" => {
+                return Err(format!(
+                    "'session_id' must be a tab number or a tab id, not {raw:?}"
+                ));
+            }
+            _ => continue,
+        };
+        let (ws_idx, tab_idx, live) = state
+            .with(|hangar| {
+                let (ws_idx, tab_idx) = find_tab(hangar, &id)?;
+                let live = hangar.workspaces[ws_idx].sessions[tab_idx].live;
+                Some((ws_idx, tab_idx, live))
+            })
+            .ok_or_else(|| format!("no tab with id {id}"))?;
+        let number = match live {
+            Some(number) => number,
+            None if matches!(method, "tab.status" | "tab.wait") => continue,
+            // It has no messages, and reading them starts nothing.
+            None if method == "msg.history" => SessionId::MAX,
+            None => {
+                let (path, ws_name) = state.with(|hangar| {
+                    let ws = &hangar.workspaces[ws_idx];
+                    (ws.sessions[tab_idx].path.clone(), ws.name.clone())
+                });
+                let started = sessions.start_in(&id, path.as_deref(), Some(&ws_name), false);
+                let number = started
+                    .live
+                    .ok_or_else(|| "failed to start the tab".to_owned())?;
+                set_state.update(|hangar| {
+                    let slot = &mut hangar.workspaces[ws_idx].sessions[tab_idx];
+                    apply_started_session(slot, started);
+                });
+                let (global, map) = state.with(Hangar::auto_nudge_sync_payload);
+                sessions.sync_auto_nudge(global, map);
+                number
+            }
+        };
+        let value = match key {
+            "session_id" => number.into(),
+            _ => number.to_string().into(),
+        };
+        object.insert(key.to_owned(), value);
+    }
+    Ok(params)
 }
 
 fn status_str(status: Status) -> &'static str {
@@ -4703,6 +4846,7 @@ fn tab_info_json(
     let (auto_nudge_effective, auto_nudge_source) = hangar.resolve_auto_nudge(ws_idx, tab_idx);
     Some(serde_json::json!({
         "session_id": session.live,
+        "tab_id": session.tab_id,
         "workspace": ws.name,
         "workspace_index": ws_idx,
         "index": tab_idx,
@@ -5281,7 +5425,9 @@ fn rpc_tab_open(
                 let session_id = if let Some(id) = existing_live {
                     id
                 } else {
-                    let started = sessions.open(Some(want_cwd), Some(&ws_name));
+                    let tab = state
+                        .with(|hangar| hangar.workspaces[ws_idx].sessions[tab_idx].tab_id.clone());
+                    let started = sessions.open_as(&tab, Some(want_cwd), Some(&ws_name));
                     let new_id = started
                         .live
                         .ok_or_else(|| "failed to start reused tab".to_owned())?;
@@ -6052,6 +6198,16 @@ fn rpc_tab_status(
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    // A tab with no shell is still named by its id.
+    let cold = state.with(|hangar| {
+        let raw = params.get("session_id").or_else(|| params.get("target"))?;
+        let id = tab_id::normalized(raw.as_str()?.trim())?;
+        let (ws_idx, tab_idx) = find_tab(hangar, &id)?;
+        tab_info_json(hangar, sessions, ws_idx, tab_idx)
+    });
+    if let Some(info) = cold {
+        return Ok(info);
+    }
     let (ws_idx, tab_idx, session_id) =
         state.with(|hangar| resolve_target_session(hangar, params))?;
     state
@@ -6181,6 +6337,7 @@ mod tests {
                 features: FeatureOverrides::default(),
                 tabs: vec![
                     SavedTab {
+                        tab_id: Some(tab_id::new()),
                         folder: Some("/x/api".into()),
                         pinned: false,
                         claude_session_id: None,
@@ -6190,6 +6347,7 @@ mod tests {
                         features: FeatureOverrides::default(),
                     },
                     SavedTab {
+                        tab_id: Some(tab_id::new()),
                         folder: None,
                         pinned: false,
                         claude_session_id: None,
@@ -6916,6 +7074,7 @@ mod tests {
                 features: FeatureOverrides::default(),
                 tabs: vec![
                     SavedTab {
+                        tab_id: None,
                         folder: Some("/x/a".into()),
                         pinned: false,
                         claude_session_id: None,
@@ -6925,6 +7084,7 @@ mod tests {
                         features: FeatureOverrides::default(),
                     },
                     SavedTab {
+                        tab_id: None,
                         folder: Some("/x/b".into()),
                         pinned: true,
                         claude_session_id: None,
@@ -6934,6 +7094,7 @@ mod tests {
                         features: FeatureOverrides::default(),
                     },
                     SavedTab {
+                        tab_id: None,
                         folder: Some("/x/c".into()),
                         pinned: true,
                         claude_session_id: None,
@@ -6969,6 +7130,7 @@ mod tests {
                 features: FeatureOverrides::default(),
                 tabs: vec![
                     SavedTab {
+                        tab_id: None,
                         folder: Some("/x/a".into()),
                         pinned: false,
                         claude_session_id: Some("uuid-1111-aaaa".to_owned()),
@@ -6978,6 +7140,7 @@ mod tests {
                         features: FeatureOverrides::default(),
                     },
                     SavedTab {
+                        tab_id: None,
                         folder: Some("/x/b".into()),
                         pinned: false,
                         claude_session_id: Some("bad; rm -rf /".to_owned()),
