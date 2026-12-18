@@ -97,6 +97,32 @@ fn instance_socket(path: PathBuf, kind: &str) -> PathBuf {
     }
 }
 
+/// Records which instance created a tab. `HANGAR_SOCKET` can be redirected to
+/// another instance, where this tab's session ID belongs to someone else.
+pub(crate) fn record_tab_owner(env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>) {
+    if let Some(socket) = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "HANGAR_SOCKET")
+        .map(|(_, v)| v.clone())
+    {
+        env.push(("HANGAR_TAB_SOCKET".into(), socket));
+    }
+}
+
+/// Whether `target` created the calling tab. Tabs from before this variable
+/// existed have no recorded owner and keep their previous behavior.
+pub(crate) fn is_tab_owner(target: &Path, var: &str) -> bool {
+    match std::env::var_os(var).filter(|v| !v.is_empty()) {
+        None => true,
+        Some(owner) => {
+            let owner = Path::new(&owner);
+            owner == target
+                || matches!((owner.canonicalize(), target.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        }
+    }
+}
+
 pub type SessionId = u64;
 use daemon::{DaemonLayout, DaemonStatus, DaemonTabLayout, DaemonWorkspaceLayout};
 use daemon_client::DaemonClient;
@@ -2224,14 +2250,16 @@ pub fn live_app(
         |_, _| {},
         sessions::default_folder_picker(),
         None,
-        Some(control::default_socket_path()),
+        None,
         Arc::new(notify::NoopNotifier),
         DEFAULT_UNDO_GRACE,
         None,
     )
 }
 
-/// [`live_app`] that keeps its workspaces and tabs in `file`.
+/// [`live_app`] that keeps its workspaces and tabs in `file`. Like
+/// [`live_app`], it serves no control socket, so an embedded or test window
+/// never takes the installed Hangar's address.
 pub fn live_app_at(
     wake: impl Fn() + Send + Sync + 'static,
     launch: impl Fn() -> Result<Launch, String> + 'static,
@@ -2245,7 +2273,7 @@ pub fn live_app_at(
         |_, _| {},
         sessions::default_folder_picker(),
         Some(file),
-        Some(control::default_socket_path()),
+        None,
         Arc::new(notify::NoopNotifier),
         DEFAULT_UNDO_GRACE,
         None,
@@ -4890,6 +4918,16 @@ fn handle_control_request(
     sessions: &Rc<Sessions>,
     envelope: control::ControlEnvelope,
 ) {
+    // A disconnected client sends its cancellation once. Always accept it, or
+    // the temporary terminal would stay open without a caller.
+    if envelope
+        .tty_client
+        .as_ref()
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+    {
+        tty::handle(shared, sessions, envelope);
+        return;
+    }
     if shared.0.with(|h| h.panel.login.is_some()) {
         let _ = envelope.reply.send(control::ControlResponse::err(
             envelope.request.id,

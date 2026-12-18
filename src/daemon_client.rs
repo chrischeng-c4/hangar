@@ -113,6 +113,15 @@ impl DaemonClient {
         Ok(client)
     }
 
+    /// Connects without the version handshake. Only for `daemon status` and
+    /// `daemon stop`, whose messages are the same in every protocol, so that
+    /// an upgraded CLI can still manage the previous daemon.
+    pub fn connect_any_version(socket_path: impl AsRef<Path>) -> io::Result<Self> {
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let conn = Mutex::new(RpcConn::connect(&socket_path)?);
+        Ok(Self { socket_path, conn })
+    }
+
     /// Connects to `hangard` at `socket_path`, spawning a detached background
     /// `hangar daemon serve --socket <socket_path>` process if none is running.
     pub fn connect_or_spawn(socket_path: impl AsRef<Path>) -> io::Result<Self> {
@@ -204,7 +213,9 @@ impl DaemonClient {
     }
 
     pub(crate) fn pipeline(&self, request: crate::hive::Request) -> io::Result<serde_json::Value> {
-        let origin = if std::env::var_os("HANGAR_PROFILE_ID").is_some() {
+        // A tab's identity means nothing to another instance's daemon.
+        let owned = crate::is_tab_owner(&self.socket_path, "HANGAR_TAB_PTY_SOCKET");
+        let origin = if owned && std::env::var_os("HANGAR_PROFILE_ID").is_some() {
             Some(crate::profiles::Binding::from_env().map_err(io::Error::other)?)
         } else {
             None

@@ -982,3 +982,56 @@ fn daemon_recovery_keeps_same_named_workspaces_and_live_tab_sources_separate() {
         client.close_session(id).unwrap();
     }
 }
+
+#[test]
+fn a_failing_check_is_repaired_with_the_users_decision_and_may_leave_reports() {
+    let f = Fixture::new();
+    f.init(
+        "claude",
+        "grep -q corrected change.txt || { echo 'EACCES: Permission denied' >&2; exit 1; }; echo ok > coverage.xml",
+    );
+    let id = f.request(&[
+        "submit",
+        "--template",
+        "crew-ship-local",
+        "--goal",
+        "NEED_USER",
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.wait(&id, "paused");
+    f.request(&["resume", &id, "--answer", "proceed-now"]);
+    // Workers block again if a correction forgets the answer.
+    let run = f.wait(&id, "passed");
+    assert_eq!(run["corrections"], 1);
+    assert!(run["decisions"].as_str().unwrap().contains("proceed-now"));
+    for a in run["attempts"].as_array().unwrap() {
+        if a["status"] == "passed" {
+            assert!(!PathBuf::from(a["worktree"].as_str().unwrap()).exists());
+        }
+    }
+    assert!(!PathBuf::from(run["result"].as_str().unwrap())
+        .join("coverage.xml")
+        .exists());
+}
+
+#[test]
+fn a_tab_of_another_daemon_is_an_external_pipeline_client() {
+    let f = Fixture::new();
+    let list = |owner: PathBuf| {
+        f.command()
+            .env("HANGAR_PROFILE_ID", "default")
+            .env("HANGAR_AUTH_SOURCE", "native")
+            .env("HANGAR_SESSION_ID", "12")
+            .env("HANGAR_TAB_PTY_SOCKET", owner)
+            .args(["pipeline", "list"])
+            .output()
+            .unwrap()
+    };
+    assert!(list("/tmp/hangar-another-daemon.sock".into())
+        .status
+        .success());
+    let out = list(f.root.join("socket"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown pipeline caller"));
+}

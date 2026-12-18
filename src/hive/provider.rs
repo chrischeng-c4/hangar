@@ -198,7 +198,10 @@ impl Profile {
             },
         )?;
         log.chunk(self.provider, b"\n", &mut progress);
-        if !result.status.success() || denied(&result.stderr) {
+        // Antigravity reports a headless refusal on stderr and still exits 0.
+        // The other providers use structured events, and their stderr may
+        // quote ordinary command output.
+        if !result.status.success() || (self.provider == Provider::Agy && denied(&result.stderr)) {
             return Err(failure(
                 &result.stderr,
                 &format!("{} exited with {}", self.provider.name(), result.status),
@@ -319,13 +322,27 @@ impl Events {
         }
         match (p, kind) {
             (Provider::Claude, "result") => {
-                if v["is_error"] == true
-                    || v["subtype"] != "success"
-                    || v["permission_denials"]
-                        .as_array()
-                        .is_some_and(|a| !a.is_empty())
-                {
-                    self.fault = Some(failure(&v.to_string(), "Claude did not complete the task"));
+                let refused = v["permission_denials"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty());
+                if v["is_error"] == true || v["subtype"] != "success" {
+                    // Never search the whole event. Its field names alone
+                    // mention permissions.
+                    let detail = ["subtype", "result", "error", "errors"]
+                        .map(|k| &v[k])
+                        .into_iter()
+                        .filter(|d| !d.is_null())
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let default = "Claude did not complete the task";
+                    let reason = failure(&detail, default);
+                    if !refused || reason != default {
+                        self.fault = Some(reason);
+                    }
+                }
+                if refused && self.fault.is_none() {
+                    self.fault = Some(failure("permission denied", ""));
                 }
                 self.complete = true;
                 self.report = v.get("structured_output").cloned();
@@ -338,10 +355,8 @@ impl Events {
                     .as_str()
                     .and_then(|s| serde_json::from_str(s).ok());
             }
-            (Provider::Codex, "item.completed")
-                if v["item"]["status"] == "declined"
-                    || denied(v["item"]["aggregated_output"].as_str().unwrap_or_default()) =>
-            {
+            // Command output is data. It may quote any error text.
+            (Provider::Codex, "item.completed") if v["item"]["status"] == "declined" => {
                 self.fault = Some("Codex tool permission denied".into());
             }
             (Provider::Codex, "turn.completed") => self.complete = true,
@@ -462,6 +477,21 @@ mod tests {
                 Claude,
                 json!({"type":"result","is_error":true,"result":"rate limit"}),
                 "Quota",
+            ),
+            (
+                Claude,
+                json!({"type":"result","is_error":true,"result":"rate limit","permission_denials":[]}),
+                "Quota",
+            ),
+            (
+                Claude,
+                json!({"type":"result","subtype":"error_max_turns","is_error":true,"permission_denials":[]}),
+                "did not complete",
+            ),
+            (
+                Codex,
+                json!({"type":"item.completed","item":{"type":"command_execution","status":"completed","aggregated_output":"permission denied, requires approval"}}),
+                "completion",
             ),
             (
                 Codex,

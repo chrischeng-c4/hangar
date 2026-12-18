@@ -391,8 +391,7 @@ impl Engine {
         let outcome = outcome.and_then(|(report, commit)| {
             let head = git::integrate(&run.project, &run.head, &attempt.start_head, &commit)?;
             if head != run.head {
-                let expected = (run.head != run.base).then_some(run.head.as_str());
-                git::pin(&run.project, &run.id, expected, &head)?;
+                git::pin(&run.project, &run.id, &run.base, &run.head, &head)?;
             }
             Ok((report, head))
         });

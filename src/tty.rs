@@ -25,6 +25,7 @@ struct Request {
 pub(crate) fn run(socket: &Path, argv: Vec<String>) -> Result<(&'static str, i32), String> {
     let caller = std::env::var("HANGAR_SESSION_ID")
         .ok()
+        .filter(|_| crate::is_tab_owner(socket, "HANGAR_TAB_SOCKET"))
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().map_err(|_| "invalid HANGAR_SESSION_ID"))
         .transpose()?;

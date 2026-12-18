@@ -2508,6 +2508,14 @@ pub(crate) fn daemon_upgrade() -> V {
             ON_SURFACE_VARIANT,
         ),
         text(
+            &format!(
+                "If that version is gone, run `{} daemon stop` in Terminal. This ends its sessions.",
+                crate::instance_name()
+            ),
+            14.,
+            ON_SURFACE_VARIANT,
+        ),
+        text(
             "Then reopen this version of Hangar.",
             14.,
             ON_SURFACE_VARIANT,

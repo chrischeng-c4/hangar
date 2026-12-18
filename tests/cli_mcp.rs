@@ -1608,3 +1608,46 @@ fn preview_bundle_and_its_private_hangar_symlink_use_the_same_identity() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_tab_is_an_external_client_of_another_instance() {
+    let mock = MockServer::start(
+        "foreign",
+        4,
+        |r| json!({"id":r["id"],"ok":true,"result":{"code":0,"tabs":[]}}),
+    );
+    let run = |owner: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+            .env_clear()
+            .env("HANGAR_SOCKET", &mock.path)
+            .env("HANGAR_TAB_SOCKET", owner)
+            .env("HANGAR_PROFILE_ID", "default")
+            .env("HANGAR_SESSION_ID", "12")
+            .env("HANGAR_WORKSPACE", "mine")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let other = std::path::Path::new("/tmp/hangar-another-instance.sock");
+    run(other, &["msg", "send", "3", "hello"]);
+    run(other, &["tty", "--", "true"]);
+    run(&mock.path, &["msg", "send", "3", "hello"]);
+    run(&mock.path, &["tty", "--", "true"]);
+    let requests = mock.finish();
+    for r in &requests[..2] {
+        for key in ["_caller", "from_session_id", "caller_workspace", "caller"] {
+            assert!(r["params"][key].is_null(), "{key}: {r}");
+        }
+    }
+    for r in &requests[2..] {
+        assert_eq!(r["params"]["_caller"]["session_id"], 12);
+    }
+    assert_eq!(requests[2]["params"]["from_session_id"], 12);
+    assert_eq!(requests[2]["params"]["caller_workspace"], "mine");
+    assert_eq!(requests[3]["params"]["caller"], 12);
+}

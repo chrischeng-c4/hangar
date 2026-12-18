@@ -34,6 +34,7 @@ pub fn socket_path() -> PathBuf {
 fn env_default_workspace() -> Option<String> {
     std::env::var("HANGAR_WORKSPACE")
         .ok()
+        .filter(|_| crate::is_tab_owner(&socket_path(), "HANGAR_TAB_SOCKET"))
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
@@ -67,7 +68,10 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
     if let Some(obj) = params.as_object_mut() {
         // Session scope comes from the client process, not MCP arguments.
         obj.remove("_caller");
-        if let (Ok(profile), Ok(id)) = (
+        // Another instance must treat this tab as an external client.
+        let owned = crate::is_tab_owner(socket, "HANGAR_TAB_SOCKET");
+        if let (true, Ok(profile), Ok(id)) = (
+            owned,
             std::env::var("HANGAR_PROFILE_ID"),
             std::env::var("HANGAR_SESSION_ID"),
         ) {
@@ -1801,7 +1805,8 @@ fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
                 params.insert("caller_workspace".to_owned(), Value::String(ws.to_owned()));
             }
             if let Ok(sid) = std::env::var("HANGAR_SESSION_ID") {
-                if let Ok(id) = sid.parse::<u64>() {
+                let owned = crate::is_tab_owner(&socket_path(), "HANGAR_TAB_SOCKET");
+                if let (true, Ok(id)) = (owned, sid.parse::<u64>()) {
                     params.insert("from_session_id".to_owned(), Value::from(id));
                 }
             }

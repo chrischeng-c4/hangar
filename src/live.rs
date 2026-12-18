@@ -840,13 +840,17 @@ impl Live {
             .take(3)
             .eq(["hangar", "tty", "--"])
         {
-            self.run_bang_command(cmd);
+            let args = cmd.trim_start().strip_prefix("hangar").unwrap_or(cmd);
+            self.run_bang_command(&format!("{}{args}", crate::instance_name()));
             return;
         }
         // Quote once for the caller. Run expansions, redirections and
         // pipelines only in the shell connected to the temporary PTY.
         let quoted = cmd.replace('\'', "'\\''");
-        self.run_bang_command(&format!("hangar tty -- /bin/sh -c '{quoted}'"));
+        self.run_bang_command(&format!(
+            "{} tty -- /bin/sh -c '{quoted}'",
+            crate::instance_name()
+        ));
     }
 
     /// Copies an extracted `! <cmd>` shell command to the clipboard and restores

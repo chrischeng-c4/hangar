@@ -102,7 +102,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
             server.join();
             ExitCode::SUCCESS
         }
-        "status" => match DaemonClient::connect(&socket).and_then(|c| c.status()) {
+        "status" => match DaemonClient::connect_any_version(&socket).and_then(|c| c.status()) {
             Ok(status) => {
                 println!(
                     "hangard running (pid={}, protocol={}, uptime={}s, sessions={}, socket={})",
@@ -119,7 +119,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        "stop" => match DaemonClient::connect(&socket).and_then(|c| c.shutdown()) {
+        "stop" => match DaemonClient::connect_any_version(&socket).and_then(|c| c.shutdown()) {
             Ok(()) => {
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 while socket.exists() && std::time::Instant::now() < deadline {

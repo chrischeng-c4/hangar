@@ -90,6 +90,29 @@ fn link_cli(bin: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(link)
 }
 
+/// Other shells have no shim directory. Without this, `hangar` in a Preview
+/// tab would find the stable CLI first.
+fn link_preview_cli(home: &Path, opts: &mut SpawnOptions) -> Result<(), String> {
+    let bin = home.join(".hangar/preview-bin");
+    private_dir(&bin)?;
+    link_cli(&bin, "hangar")?;
+    link_cli(&bin, "hangar-preview")?;
+    let path = opts
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone()).chain(std::env::split_paths(&path).filter(|p| p != &bin)),
+    )
+    .map_err(|e| e.to_string())?;
+    opts.env.push(("PATH".into(), path));
+    Ok(())
+}
+
 impl Binding {
     pub fn from_env() -> Result<Self, String> {
         let Ok(profile_id) = std::env::var("HANGAR_PROFILE_ID") else {
@@ -160,6 +183,9 @@ impl Binding {
                     .any(|(k, v)| k == "RUSH_SHIM_DIR" && Path::new(v) == bin)
                 {
                     link_cli(&bin, "hangar")?;
+                } else {
+                    let home = std::env::var_os("HOME").ok_or("HOME unavailable")?;
+                    link_preview_cli(Path::new(&home), opts)?;
                 }
             }
             return Ok(());
@@ -485,8 +511,26 @@ fn helper_parent() -> bool {
     binary()
         .ok()
         .and_then(|p| fs::canonicalize(p).ok())
-        .as_deref()
-        == Some(parent)
+        .is_some_and(|current| same_install(&current, parent))
+}
+
+/// A running CLI keeps its old path after an update moves the symlink. Accept
+/// another version of the same installation, and nothing else:
+/// `…/claude/versions/<v>` natively or `…/Caskroom/<cask>/<v>/claude`.
+fn same_install(current: &Path, parent: &Path) -> bool {
+    if current == parent {
+        return true;
+    }
+    let versions = current.parent().filter(|d| d.ends_with("claude/versions"));
+    if versions.is_some() {
+        return parent.parent() == versions;
+    }
+    let cask = |p: &Path| p.parent().and_then(Path::parent).map(Path::to_path_buf);
+    cask(current).is_some_and(|dir| {
+        dir.parent().is_some_and(|d| d.ends_with("Caskroom"))
+            && cask(parent).as_ref() == Some(&dir)
+            && current.file_name() == parent.file_name()
+    })
 }
 
 pub fn entry() -> Option<ExitCode> {
@@ -607,6 +651,52 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
         assert!(b.read_key(&store).is_err());
         fs::remove_dir_all(folder).unwrap();
     }
+    #[test]
+    fn an_updated_cli_keeps_its_key_and_other_programs_get_none() {
+        let same = |a: &str, b: &str| same_install(Path::new(a), Path::new(b));
+        let native = "/Users/a/.local/share/claude/versions";
+        assert!(same(
+            &format!("{native}/2.1.353"),
+            &format!("{native}/2.1.352")
+        ));
+        assert!(!same(&format!("{native}/2.1.353"), "/usr/bin/python3"));
+        assert!(!same(
+            &format!("{native}/2.1.353"),
+            &format!("{native}/x/claude")
+        ));
+        let cask = "/opt/homebrew/Caskroom/claude-code";
+        assert!(same(
+            &format!("{cask}/2/claude"),
+            &format!("{cask}/1/claude")
+        ));
+        assert!(!same(
+            &format!("{cask}/2/claude"),
+            &format!("{cask}/1/other")
+        ));
+        assert!(!same("/usr/local/bin/claude", "/usr/local/bin/other"));
+        assert!(!same("/a/b/c/claude", "/a/b/d/claude"));
+    }
+
+    #[test]
+    fn preview_tabs_without_rush_find_their_own_cli_first() {
+        let home = std::env::temp_dir().join(format!("hangar-preview-bin-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let mut opts = SpawnOptions::new("/bin/zsh", "/").env("PATH", "/a:/b");
+        link_preview_cli(&home, &mut opts).unwrap();
+        link_preview_cli(&home, &mut opts).unwrap();
+        let bin = home.join(".hangar/preview-bin");
+        let (_, path) = opts.env.iter().rfind(|(k, _)| k == "PATH").unwrap();
+        let dirs: Vec<_> = std::env::split_paths(path).collect();
+        assert_eq!(dirs, [bin.clone(), "/a".into(), "/b".into()]);
+        for name in ["hangar", "hangar-preview"] {
+            assert_eq!(
+                fs::canonicalize(bin.join(name)).unwrap(),
+                fs::canonicalize(std::env::current_exe().unwrap()).unwrap()
+            );
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn credential_types_never_fall_through() {
         for (method, expected) in [

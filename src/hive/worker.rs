@@ -55,6 +55,7 @@ impl Job {
         }
         git::checkout(&self.project, &self.dir, &self.head)?;
         let mut write = false;
+        let is_check = matches!(self.kind, Kind::Check(_));
         let report = match self.kind {
             Kind::Agent {
                 profile,
@@ -88,7 +89,9 @@ impl Job {
                 check(&argv, &self.dir, scratch, self.timeout, cancel)?
             }
         };
-        let commit = if report.status == Verdict::Done {
+        let commit = if report.status == Verdict::Done && is_check {
+            git::finish_check(&self.dir, &self.head)?
+        } else if report.status == Verdict::Done {
             git::finish(&self.dir, &self.head, write, &self.task)?
         } else {
             self.head
@@ -147,10 +150,13 @@ fn check(
     let output = process::run(&mut cmd, &[], timeout, cancel, |_, _| {})?;
     let status = if output.status.success() {
         Verdict::Done
+    // A failing test may itself print a permission error. Only the sandbox
+    // launcher and the shell's launch codes mean that the check never ran.
     } else if output.status.code().is_none()
-        || output.stderr.contains("sandbox-exec:")
-        || output.stderr.contains("Operation not permitted")
-        || output.stderr.contains("Permission denied")
+        || output
+            .stderr
+            .lines()
+            .any(|l| l.starts_with("sandbox-exec:"))
         || matches!(output.status.code(), Some(126 | 127))
     {
         return Err(format!(

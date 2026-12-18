@@ -21,6 +21,7 @@ When Hangar starts a live window, `src/control.rs` (`ControlServer`) binds a new
   - `HANGAR_SESSION_ID`: numeric session ID of that tab.
   - `HANGAR_WORKSPACE`: display name of the owning workspace (when non-empty).
   - `HANGAR_SOCKET`: active control socket path (when the control server is running).
+  - `HANGAR_TAB_SOCKET` and `HANGAR_TAB_PTY_SOCKET`: sockets of the instance that created the tab. Do not override them. When `HANGAR_SOCKET` or `HANGAR_PTY_SOCKET` points to another instance, the CLI acts as an external client and does not send this tab's session, workspace or profile.
 
 The CLI uses `HANGAR_SOCKET` to reach the instance. `HANGAR_WORKSPACE` records the name at launch. Some commands use that name as a default, while `hangar tab list` lists all workspaces unless given `--ws`. For the caller's current workspace, use `hangar tab status "$HANGAR_SESSION_ID" --json` even when another tab has focus.
 
@@ -30,7 +31,7 @@ The CLI and MCP server derive the caller from the managed terminal environment. 
 
 Custom profiles use `CLAUDE_CONFIG_DIR=~/.hangar/profiles/<id>/claude`, with the home path expanded. Server replies carry a non-secret binding. A tab retains its source after the new-tab default changes. Reuse requires a matching path and source. Profile setup and credential changes are available in the GUI.
 
-The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline requests. The GUI will leave an incompatible daemon running. Finish existing work and stop the old daemon before starting the upgraded GUI.
+The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline requests. The GUI will leave an incompatible daemon running. Finish existing work and stop the old daemon before starting the upgraded GUI. `hangar daemon status` and `hangar daemon stop` work with both protocol versions.
 
 ### Agent instructions
 

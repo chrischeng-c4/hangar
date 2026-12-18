@@ -656,3 +656,50 @@ fn old_daemon_remains_untouched_and_gui_explains_the_upgrade() {
     assert!(socket.exists());
     std::fs::remove_file(socket).unwrap();
 }
+
+#[test]
+fn upgraded_cli_can_inspect_and_stop_the_previous_daemon() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let socket = isolated_socket("v1");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let path = socket.clone();
+    let old = std::thread::spawn(move || {
+        // Protocol 1 sessions have no profile binding.
+        for (op, reply) in [
+            (
+                "status",
+                serde_json::json!({"kind":"status","protocol_version":1,"daemon_pid":10,"uptime_secs":12,"layout":null,
+                    "sessions":[{"id":0,"workspace":"home","folder":"/","branch":null,"fallback":null,"pid":11,"exit":null,"status":null,"user_input_seq":0}]}),
+            ),
+            ("shutdown", serde_json::json!({"kind":"ok"})),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["op"], op);
+            if op == "shutdown" {
+                std::fs::remove_file(&path).unwrap();
+            }
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+    let run = |op: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+            .args(["daemon", op, "--socket"])
+            .arg(&socket)
+            .output()
+            .unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(out.status.success(), "{text}");
+        text
+    };
+    let status = run("status");
+    assert!(
+        status.contains("pid=10") && status.contains("protocol=1") && status.contains("sessions=1"),
+        "{status}"
+    );
+    run("stop");
+    old.join().unwrap();
+}

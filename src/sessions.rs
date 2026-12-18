@@ -348,9 +348,15 @@ impl Sessions {
     pub fn check_profile_idle(&self, id: &str) -> Result<(), String> {
         if let Some(d) = &self.daemon {
             d.client
-                .pipeline(crate::hive::Request::CheckIdle {
-                    profile_id: id.to_owned(),
-                })
+                // The window may have been started from a tab of another
+                // instance. Never use that inherited identity here.
+                .pipeline_for(
+                    crate::hive::Request::CheckIdle {
+                        profile_id: id.to_owned(),
+                    },
+                    Some(Default::default()),
+                    None,
+                )
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -517,7 +523,8 @@ impl Sessions {
         session.tty_parent = Some(parent);
         session.features.auto_nudge = crate::FeatureFlag::Off;
         session.session_name = Some("Interactive TTY".into());
-        let options = options.env("HANGAR_SESSION_ID", id.to_string());
+        let mut options = options.env("HANGAR_SESSION_ID", id.to_string());
+        crate::record_tab_owner(&mut options.env);
         let live = self.start_local(id, options, true)?;
         self.tabs.borrow_mut().insert(
             id,
@@ -654,6 +661,7 @@ impl Sessions {
                 transport::default_control_socket_path().into_os_string(),
             ));
         }
+        crate::record_tab_owner(&mut launch.options.env);
         launch
             .options
             .env

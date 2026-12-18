@@ -165,6 +165,15 @@ pub fn run(
 }
 
 pub fn excerpt(text: &str, limit: usize) -> String {
+    clean(text, limit, false)
+}
+
+/// Like [`excerpt`], but keeps the tabs that source code depends on.
+pub fn excerpt_code(text: &str, limit: usize) -> String {
+    clean(text, limit, true)
+}
+
+fn clean(text: &str, limit: usize, tabs: bool) -> String {
     let mut safe = String::new();
     for line in text.lines() {
         let lower = line.to_ascii_lowercase();
@@ -186,7 +195,11 @@ pub fn excerpt(text: &str, limit: usize) -> String {
         {
             safe.push_str("[redacted]");
         } else {
-            safe.extend(line.chars().filter(|c| !c.is_control()).take(limit));
+            safe.extend(
+                line.chars()
+                    .filter(|c| !c.is_control() || (tabs && *c == '\t'))
+                    .take(limit),
+            );
         }
         safe.push('\n');
         if safe.len() >= limit {

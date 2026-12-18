@@ -8,6 +8,11 @@ use std::time::Duration;
 use super::{error, process, Result};
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    observe(cwd, args, |_| {})
+}
+
+/// The returned text is a bounded tail. `seen` receives every stdout byte.
+fn observe(cwd: &Path, args: &[&str], mut seen: impl FnMut(&[u8])) -> Result<String> {
     let mut cmd = process::command(Path::new("/usr/bin/git"), cwd);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -31,7 +36,11 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         &[],
         Duration::from_secs(60),
         &AtomicBool::new(false),
-        |_, _| {},
+        |stderr, bytes| {
+            if !stderr {
+                seen(bytes);
+            }
+        },
     )?;
     if !output.status.success() {
         return Err(format!(
@@ -74,15 +83,112 @@ pub fn diff(dir: &Path, base: &str) -> Result<String> {
         dir,
         &["diff", "--stat", "--no-ext-diff", base, "HEAD", "--"],
     )?;
-    let patch = git(
+    // Keep the start of the patch. A tail would begin inside an unnamed hunk.
+    let mut patch = Vec::new();
+    let mut total = 0;
+    observe(
         dir,
-        &["diff", "--no-ext-diff", "--no-textconv", base, "HEAD", "--"],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--submodule=short",
+            base,
+            "HEAD",
+            "--",
+        ],
+        |bytes| {
+            total += bytes.len();
+            let room = PATCH_LIMIT - patch.len();
+            patch.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        },
     )?;
-    Ok(format!(
-        "{}\n{}",
-        process::excerpt(&stat, 2000),
-        process::excerpt(&patch, 20000)
-    ))
+    let shown = process::excerpt_code(&String::from_utf8_lossy(&patch), PATCH_LIMIT);
+    let mut result = format!("{}\n{shown}", process::excerpt(&stat, 2000));
+    if total > PATCH_LIMIT || shown.len() >= PATCH_LIMIT {
+        let mut names = Vec::new();
+        observe(
+            dir,
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                base,
+                "HEAD",
+                "--",
+            ],
+            |bytes| names.extend_from_slice(bytes),
+        )?;
+        let names = String::from_utf8_lossy(&names);
+        // Both commands use the same file order. The last visible file may
+        // have been cut, so list it with the files that are missing.
+        let complete = shown
+            .lines()
+            .filter(|l| l.starts_with("diff --git "))
+            .count()
+            .saturating_sub(1);
+        let missing: Vec<_> = names
+            .split('\0')
+            .filter(|n| !n.is_empty())
+            .skip(complete)
+            .map(|n| format!("- {}", n.escape_debug()))
+            .collect();
+        result.push_str(&format!(
+            "\n\nPATCH TRUNCATED. {} files are cut or missing above. Read each of them in this checkout before accepting:\n{}",
+            missing.len(),
+            process::excerpt(&missing.join("\n"), 8000)
+        ));
+    }
+    Ok(result)
+}
+
+const PATCH_LIMIT: usize = 20_000;
+
+/// Whitespace style is for the project's own checks to decide. Only refuse
+/// changes that still contain an unresolved merge.
+fn has_conflict_markers(dir: &Path) -> Result<bool> {
+    let mut found = false;
+    // Only the beginning of a line matters, however long that line is.
+    let mut line = Vec::new();
+    observe(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--unified=0",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+        ],
+        |bytes| {
+            for b in bytes {
+                if *b == b'\n' {
+                    line.clear();
+                } else if line.len() < 9 {
+                    line.push(*b);
+                    found |= line == b"+<<<<<<< " || line == b"+>>>>>>> ";
+                }
+            }
+        },
+    )?;
+    Ok(found)
+}
+
+/// A check may leave reports in its disposable worktree. Tracked files must
+/// stay intact, or the check did not test the commit that will be delivered.
+pub fn finish_check(dir: &Path, start: &str) -> Result<String> {
+    if head(dir)? != start {
+        return Err("Check changed Git HEAD. Inspect its worktree.".into());
+    }
+    if !git(dir, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+        return Err("Check modified tracked files. Inspect its worktree.".into());
+    }
+    // Without this, releasing the worktree would refuse to remove it.
+    git(dir, &["clean", "-fdq"])?;
+    Ok(start.to_owned())
 }
 
 pub fn finish(dir: &Path, start: &str, write: bool, task: &str) -> Result<String> {
@@ -101,7 +207,9 @@ pub fn finish(dir: &Path, start: &str, write: bool, task: &str) -> Result<String
         return Err("Write task returned no changes".into());
     }
     git(dir, &["add", "--all", "--", "."])?;
-    git(dir, &["diff", "--cached", "--check"])?;
+    if has_conflict_markers(dir)? {
+        return Err("Changes contain unresolved conflict markers".into());
+    }
     git(
         dir,
         &[
@@ -140,12 +248,23 @@ pub fn integrate(project: &Path, current: &str, start: &str, commit: &str) -> Re
 
 /// Pin combined commits before retiring their detached worktrees. The ref
 /// provides a stable local handoff and protects paused runs from Git GC.
-pub fn pin(project: &Path, run: &str, previous: Option<&str>, commit: &str) -> Result<()> {
+///
+/// The ref moves before the run is saved, so an interruption can leave it one
+/// integration ahead of `head`. Only this run writes the ref. Accept a value
+/// that descends from the saved head, and refuse anything else.
+pub fn pin(project: &Path, run: &str, base: &str, head: &str, commit: &str) -> Result<()> {
     let reference = format!("refs/hangar/hive/{run}");
-    git(
-        project,
-        &["update-ref", &reference, commit, previous.unwrap_or("")],
-    )?;
+    let expected = if head == base { "" } else { head };
+    let Err(reason) = git(project, &["update-ref", &reference, commit, expected]) else {
+        return Ok(());
+    };
+    let Ok(current) = git(project, &["rev-parse", "--verify", "--quiet", &reference]) else {
+        return Err(reason);
+    };
+    if git(project, &["merge-base", "--is-ancestor", head, &current]).is_err() {
+        return Err(reason);
+    }
+    git(project, &["update-ref", &reference, commit, &current])?;
     Ok(())
 }
 
@@ -153,5 +272,100 @@ pub fn pin(project: &Path, run: &str, previous: Option<&str>, commit: &str) -> R
 pub fn release(project: &Path, dir: &Path) {
     if let Some(path) = dir.to_str() {
         let _ = git(project, &["worktree", "remove", path]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Repo(PathBuf);
+    impl Repo {
+        fn new() -> (Self, String) {
+            let dir = std::env::temp_dir().join(super::super::new_key().unwrap());
+            fs::create_dir(&dir).unwrap();
+            let repo = Self(dir);
+            git(&repo.0, &["init", "-q"]).unwrap();
+            let base = repo.commit("base.txt", "base\n");
+            (repo, base)
+        }
+        fn commit(&self, name: &str, text: &str) -> String {
+            fs::write(self.0.join(name), text).unwrap();
+            git(&self.0, &["add", "--all"]).unwrap();
+            git(&self.0, &["commit", "-q", "-m", name]).unwrap();
+            head(&self.0).unwrap()
+        }
+    }
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn whitespace_is_accepted_but_unresolved_merges_are_not() {
+        let (r, base) = Repo::new();
+        fs::write(r.0.join("a.md"), "break  \ncrlf\r\nTitle\n=======\n").unwrap();
+        let next = finish(&r.0, &base, true, "dev").unwrap();
+        assert_ne!(next, base);
+        fs::write(
+            r.0.join("b"),
+            "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n",
+        )
+        .unwrap();
+        assert!(finish(&r.0, &next, true, "dev")
+            .unwrap_err()
+            .contains("conflict markers"));
+    }
+
+    #[test]
+    fn checks_may_leave_reports_but_not_edit_tracked_files() {
+        let (r, base) = Repo::new();
+        fs::write(r.0.join("coverage.xml"), "report").unwrap();
+        assert!(finish(&r.0, &base, false, "read").is_err());
+        assert_eq!(finish_check(&r.0, &base).unwrap(), base);
+        assert!(!r.0.join("coverage.xml").exists());
+        fs::write(r.0.join("base.txt"), "edited").unwrap();
+        assert!(finish_check(&r.0, &base).unwrap_err().contains("tracked"));
+    }
+
+    #[test]
+    fn a_large_diff_starts_at_the_first_file_and_names_the_rest() {
+        let (r, base) = Repo::new();
+        r.commit("a.go", "func a() {\n\treturn\n}\n");
+        let small = diff(&r.0, &base).unwrap();
+        assert!(small.contains("+\treturn") && !small.contains("TRUNCATED"));
+        r.commit("b.txt", &"a long line\n".repeat(20_000));
+        r.commit("c.txt", "last\n");
+        let text = diff(&r.0, &base).unwrap();
+        assert!(text.contains("diff --git a/a.go") && text.contains("+\treturn"));
+        let (_, missing) = text.split_once("PATCH TRUNCATED. 2 files").unwrap();
+        assert!(missing.contains("- b.txt\n- c.txt") && !missing.contains("a.go"));
+    }
+
+    #[test]
+    fn pin_recovers_its_own_unsaved_result_only() {
+        let (r, base) = Repo::new();
+        let lost = r.commit("lost", "1");
+        pin(&r.0, "run", &base, &base, &lost).unwrap();
+        // The daemon stopped here. The saved run still has head == base.
+        git(&r.0, &["checkout", "-q", "--detach", &base]).unwrap();
+        let retry = r.commit("retry", "2");
+        pin(&r.0, "run", &base, &base, &retry).unwrap();
+        let ahead = r.commit("ahead", "3");
+        pin(&r.0, "run", &base, &retry, &ahead).unwrap();
+        let newer = r.commit("newer", "4");
+        pin(&r.0, "run", &base, &retry, &newer).unwrap();
+        assert_eq!(
+            git(&r.0, &["rev-parse", "refs/hangar/hive/run"]).unwrap(),
+            newer
+        );
+        // `lost` is on another branch, so the ref was not written by this run.
+        assert!(pin(&r.0, "run", &base, &lost, &ahead).is_err());
+        assert_eq!(
+            git(&r.0, &["rev-parse", "refs/hangar/hive/run"]).unwrap(),
+            newer
+        );
     }
 }

@@ -68,7 +68,7 @@ MCP 的 `hangar_pipeline_submit` 收到的參數為 `{"project":"/absolute/check
 - 有寫入任務時，至少需要一個測試和一個審查。所有測試和審查都必須直接或間接等待全部寫入任務。要先測試再審查時，像範例一樣讓審查依賴測試。
 - 任務從提交時的 Git HEAD 起算，**不含未提交的檔案**。Worker 取得目標、角色說明、自己的 prompt、上游回報與退回原因。Hangar 會建立分離 HEAD 的 worktree，並用 Git 整合已完成的變更。平行修改需要 Git 2.38 以上的 `merge-tree --write-tree`。
 - Worker 回報的 `status` 為 `done`、`reject` 或 `blocked`，並附上 `summary`。Hangar 同時檢查程序狀態、完成事件、結構化結果和 Git 狀態。唯讀角色不能交回變更。寫入角色要交付實際改動，由 Hangar 在本機建立 commit。
-- 測試失敗或審查退回時，Hangar 會把錯誤和整合後的 diff 交給最近派出的成功寫入角色，重新跑所有驗收和受影響的下游工作。最多兩輪修正。無法執行、缺少登入、權限被拒、額度耗盡、合併衝突或回報不完整時暫停。
+- 測試失敗或審查退回時，Hangar 會把錯誤和整合後的 diff 交給最近派出的成功寫入角色，重新跑所有驗收和受影響的下游工作。最多兩輪修正，`resume --answer` 給過的決定會一直保留。測試只要有執行並以非零狀態結束就算失敗。無法執行、缺少登入、權限被拒、額度耗盡、合併衝突或回報不完整時暫停。
 
 ## 查看與恢復
 
@@ -101,4 +101,4 @@ hangar pipeline cancel <run-id>
 
 Hangar 透過原版 CLI 的登入檢查取得可用狀態，並以最小環境啟動 Worker。請在原版 CLI 完成登入。不要把密碼、token、私鑰或機密資訊填入任務、指令、輸入欄位或回報。SQLite 會保留任務和回報。授權資料由各 CLI 管理。Profile 無法取代作業系統的使用者隔離，請只在可信任的單人環境使用。
 
-本機測試透過 macOS `sandbox-exec` 限制網路與檔案寫入，建置輸出應寫入工作目錄或 `TMPDIR`。Agent 依各家 CLI 的權限和沙箱執行。雲端模型仍可能接收程式碼。公司專案請使用公司允許的服務、帳號和資料設定。參閱 [Claude Code 使用規範](https://code.claude.com/docs/en/legal-and-compliance)、[Codex 非互動模式](https://learn.chatgpt.com/docs/non-interactive-mode) 和 [Antigravity 條款](https://antigravity.google/terms/)。
+本機測試透過 macOS `sandbox-exec` 限制網路與檔案寫入，建置輸出應寫入工作目錄或 `TMPDIR`。測試產生的未追蹤檔案會隨暫用 worktree 清除，改動已追蹤的檔案則會暫停流程。Agent 依各家 CLI 的權限和沙箱執行。雲端模型仍可能接收程式碼。公司專案請使用公司允許的服務、帳號和資料設定。參閱 [Claude Code 使用規範](https://code.claude.com/docs/en/legal-and-compliance)、[Codex 非互動模式](https://learn.chatgpt.com/docs/non-interactive-mode) 和 [Antigravity 條款](https://antigravity.google/terms/)。

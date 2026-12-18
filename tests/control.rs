@@ -390,12 +390,13 @@ fn env_vars_are_injected_and_bracketed_paste_works() {
         "tab.send",
         json!({
             "session_id": sid,
-            "text": "printf 'ENV:%s|%s|%s\\n' \"$HANGAR_SOCKET\" \"$HANGAR_WORKSPACE\" \"$HANGAR_SESSION_ID\"",
+            "text": "printf 'ENV:%s|%s|%s\\n' \"$HANGAR_SOCKET\" \"$HANGAR_WORKSPACE\" \"$HANGAR_SESSION_ID\"; test \"$HANGAR_TAB_SOCKET\" = \"$HANGAR_SOCKET\" && echo OWNER_OK",
             "enter": true,
         }),
     );
     let expected_line = format!("ENV:{expected_sock}|env-ws|{sid}");
     win.wait_screen_contains(sid, &expected_line);
+    win.wait_screen_contains(sid, "\nOWNER_OK");
 
     // Test paste: true wraps text in bracketed paste markers (\x1b[200~ ... \x1b[201~).
     let paste_tab = win.rpc_ok(
@@ -1891,6 +1892,33 @@ esac
     assert_eq!(
         w.rpc_ok("tab.status", json!({"session_id":result["session_id"]}))["auth_source"],
         "api_key"
+    );
+    // A caller that disconnects during a sign-in still cancels its terminal.
+    let parent = two.as_u64().unwrap();
+    let mut child = start_tty(&w, root.path(), parent, "touch tty-ready; read x");
+    let tty = wait_for_tty(&mut w, &root.path().join("tty-ready"));
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-manage");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "login-cancel");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    for _ in 0..40 {
+        w.harness.take_wake(Duration::from_millis(20));
+    }
+    if w.harness.runtime().dom().by_id("login-cancel").is_some() {
+        click(&mut w, "login-cancel");
+    }
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-close");
+    let tabs = w.rpc_ok("tab.list", json!({}));
+    assert!(
+        !tabs["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["session_id"] == tty),
+        "{tabs}"
     );
     w.rpc_ok("profile.select", json!({"profile":"default"}));
     assert!(w.rpc("tab.open", json!({"auth_source":"api_key"})).is_err());

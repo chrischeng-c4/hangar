@@ -152,6 +152,8 @@ impl SpawnSessionRequest {
 /// Metadata snapshot for one live or exited daemon-owned session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
+    /// Missing from protocol 1, which `daemon status` can still read.
+    #[serde(default)]
     pub binding: crate::profiles::Binding,
     pub id: SessionId,
     pub workspace: String,
@@ -738,9 +740,11 @@ impl DaemonState {
         // even when it was started with --socket or inherit_env is false.
         if let Some(socket) = self.hive_socket.get() {
             let path = std::path::absolute(socket).map_err(|error| error.to_string())?;
-            options
-                .env
-                .push(("HANGAR_PTY_SOCKET".into(), path.into_os_string()));
+            for key in ["HANGAR_PTY_SOCKET", "HANGAR_TAB_PTY_SOCKET"] {
+                options
+                    .env
+                    .push((key.into(), path.clone().into_os_string()));
+            }
         }
         if !options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
             options.env.push((
@@ -748,6 +752,7 @@ impl DaemonState {
                 transport::default_control_socket_path().into_os_string(),
             ));
         }
+        crate::record_tab_owner(&mut options.env);
         options
             .env
             .push(("HANGAR_WORKSPACE".into(), req.workspace.clone().into()));
