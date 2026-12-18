@@ -1,5 +1,7 @@
 # Hive 本機工作流
 
+> **尚未正式推出，預設關閉。** 一般的 Hangar 不會顯示 Pipelines 和 Agent profiles，也會停用 `hangar pipeline` 與對應的 MCP 工具。請用 [`scripts/hive-preview`](#與舊版一起試用) 試用。這個入口會設定 `HANGAR_HIVE=1`，GUI、CLI、MCP 和 `hangard` 都要帶有這個設定。
+
 在 Claude Code、Codex 或 Antigravity 裡提交一次工作。Hangar 的背景程序 `hangard` 會記住每一步，依照相依關係派工、整合變更、執行測試和檢查審查結果。關閉提交者的對話或選擇 **Detach** 後仍會繼續。
 
 這一版交付本機 Git worktree 和 commit。內建的 `crew-ship-local` 涵蓋規劃、規格、開發、測試和審查。正式的 GitLab MR、合併、部署、UAT、回滾與 Claude Design 仍走既有的 `crew-ship`。原來的 Skill、Workflow 和 Mod 都會保留。

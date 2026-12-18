@@ -21,6 +21,15 @@ use config::{Config, Provider, Submission};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Hive has not been released. Nothing is shown, stored or scheduled unless
+/// the process was started with `HANGAR_HIVE=1`, as scripts/hive-preview does.
+pub(crate) fn enabled() -> bool {
+    std::env::var_os("HANGAR_HIVE").is_some_and(|v| v == "1")
+}
+
+pub(crate) const DISABLED: &str =
+    "Hive pipelines are off in this Hangar. Use scripts/hive-preview to try them.";
+
 type Result<T> = std::result::Result<T, String>;
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()

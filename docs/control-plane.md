@@ -245,7 +245,7 @@ claude mcp add hangar -- ~/.local/bin/hangar mcp
 
 ### Exposed MCP Tools (34 Tools)
 
-The 7 [Hive tools](hive.md) connect directly to the local `hangard` socket, including while the GUI is detached. The other 27 tools use the GUI control socket.
+The 7 [Hive tools](hive.md) are hidden unless Hangar runs with `HANGAR_HIVE=1`. They connect directly to the local `hangard` socket, including while the GUI is detached. The other 27 tools use the GUI control socket.
 
 | MCP Tool | Backing RPC Method |
 |---|---|

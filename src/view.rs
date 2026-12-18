@@ -644,21 +644,19 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
         ],
     )
     .on_press(crate::hive_view::open(state, false));
-    let column = group(
-        "",
-        Style::column().grow(1.).clip(true),
-        [
-            gap(4.),
-            crate::profile_view::switcher(app, state, ui),
-            gap(6.),
-            top,
-            gap(8.),
-            list,
-            pipelines,
-            settings_btn,
-            gap(8.),
-        ],
-    );
+    let mut rows = vec![
+        gap(4.),
+        crate::profile_view::switcher(app, state, ui),
+        gap(6.),
+        top,
+        gap(8.),
+        list,
+    ];
+    if crate::hive::enabled() {
+        rows.push(pipelines);
+    }
+    rows.extend([settings_btn, gap(8.)]);
+    let column = group("", Style::column().grow(1.).clip(true), rows);
     View::new(
         Node::new(Role::Navigation, "Workspaces")
             .id("sidebar")

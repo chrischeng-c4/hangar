@@ -198,6 +198,18 @@ fn execute_parsed<W: Write, E: Write>(
     match parsed {
         Ok(Command::Help(topic)) => {
             let _ = write!(stdout, "{}", help_text(topic));
+            if crate::hive::enabled() {
+                let _ = match topic {
+                    HelpTopic::Main => write!(
+                        stdout,
+                        "\nHIVE PREVIEW:\n  hangar pipeline <subcommand>    Submit and monitor local Hive workflows\n"
+                    ),
+                    HelpTopic::Agent => {
+                        write!(stdout, "\n{}", include_str!("../docs/agent-pipeline.md"))
+                    }
+                    _ => Ok(()),
+                };
+            }
             0
         }
         Ok(Command::Version { json }) => {
@@ -224,6 +236,10 @@ fn execute_parsed<W: Write, E: Write>(
                 125
             }
         },
+        Ok(Command::Pipeline(_)) if !crate::hive::enabled() => {
+            let _ = writeln!(stderr, "hangar pipeline: {}", crate::hive::DISABLED);
+            1
+        }
         Ok(Command::Pipeline(args)) => match crate::hive::cli::execute(&args) {
             Ok(output) => {
                 let _ = writeln!(stdout, "{output}");
@@ -2409,6 +2425,9 @@ fn write_pretty_fallback<W: Write>(result: &Value, out: &mut W) {
 /// Returns usage text for the given [`HelpTopic`].
 pub fn help_text(topic: HelpTopic) -> &'static str {
     match topic {
+        HelpTopic::Pipeline if !crate::hive::enabled() => {
+            "Hive pipelines are off in this Hangar. Use scripts/hive-preview to try them.\n"
+        }
         HelpTopic::Pipeline => crate::hive::cli::HELP,
         HelpTopic::Main => concat!(
             "hangar — terminal for running many AI coding agents side by side\n\n",
@@ -2416,11 +2435,10 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  hangar                          Launch the Hangar GUI\n",
             "  hangar ws <subcommand>          Manage workspaces (alias: workspace)\n",
             "  hangar tab <subcommand>         Manage terminal tabs\n",
-            "  hangar pipeline <subcommand>    Submit and monitor local Hive workflows\n",
             "  hangar tty -- <program> [args]  Wait for an interactive command in a temporary tab\n",
             "  hangar mcp                      Run MCP JSON-RPC 2.0 server over stdio\n",
             "  hangar help agent               Coordinate workspaces, tabs, and agents\n",
-            "  hangar help [ws|tab|mcp|pipeline] Show help\n\n",
+            "  hangar help [ws|tab|mcp]      Show help\n\n",
             "  hangar profile list | current | select <name-or-id> [--json]\n",
             "WORKSPACE COMMANDS:\n",
             "  hangar ws list [--json]\n",
@@ -2501,7 +2519,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "USAGE:\n",
             "  hangar mcp\n\n",
             "Runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdin/stdout,\n",
-            "using HANGAR_PTY_SOCKET for pipelines and HANGAR_SOCKET for GUI tools\n",
+            "using the control socket in HANGAR_SOCKET\n",
             "(default: /tmp/hangar-ctl-<uid>.sock).\n",
         ),
     }

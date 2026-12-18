@@ -1125,8 +1125,10 @@ impl DaemonServer {
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let _ = state.hive_socket.set(socket_path.clone());
-        if let Err(e) = state.hive.recover(&socket_path) {
-            eprintln!("hangard: Hive recovery unavailable: {e}");
+        if crate::hive::enabled() {
+            if let Err(e) = state.hive.recover(&socket_path) {
+                eprintln!("hangard: Hive recovery unavailable: {e}");
+            }
         }
 
         let server_state = Arc::clone(&state);
@@ -1287,6 +1289,17 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             caller,
             binding,
         } => {
+            if !crate::hive::enabled() {
+                // Removing a profile asks this first. Nothing can be running.
+                return match *request {
+                    crate::hive::Request::CheckIdle { .. } => DaemonResponse::Pipeline {
+                        value: serde_json::json!(true),
+                    },
+                    _ => DaemonResponse::Error {
+                        message: crate::hive::DISABLED.into(),
+                    },
+                };
+            }
             let binding = if let Some(id) = caller {
                 let Some(info) = state.get_session_info(id) else {
                     return DaemonResponse::Error {

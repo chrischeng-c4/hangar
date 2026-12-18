@@ -131,8 +131,13 @@ fn handle_initialize(params: Option<&Value>) -> Value {
         "instructions": format!(
             "{}\nUse `hangar_list_workspaces` and `hangar_discover_workspace` to locate repositories. \
              Check `hangar_list_tabs` and `hangar_tab_status` before opening a new tab with `hangar_open_tab` (focus=false for background). \
-             Both `hangar_send_message` and `hangar_send_input` submit live input by default.",
+             Both `hangar_send_message` and `hangar_send_input` submit live input by default.{}",
             crate::cli::AGENT_BRIEF,
+            if crate::hive::enabled() {
+                concat!("\n", include_str!("../docs/agent-pipeline.md"))
+            } else {
+                ""
+            },
         ),
         "capabilities": {
             "tools": {}
@@ -161,7 +166,9 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         );
     };
 
-    let pipeline = tool_name.strip_prefix("hangar_pipeline_");
+    let pipeline = tool_name
+        .strip_prefix("hangar_pipeline_")
+        .filter(|_| crate::hive::enabled());
     let Some(rpc_method) = tool_to_rpc_method(tool_name).or(pipeline) else {
         return jsonrpc_error(
             id,
@@ -885,9 +892,11 @@ pub fn tool_definitions() -> Value {
             }
         }
     ]);
-    tools
-        .as_array_mut()
-        .unwrap()
-        .extend(crate::hive::cli::tools());
+    if crate::hive::enabled() {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .extend(crate::hive::cli::tools());
+    }
     tools
 }

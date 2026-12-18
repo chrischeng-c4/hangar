@@ -65,6 +65,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        // The window runs in this process. Set this before it is opened.
+        static ENABLE: std::sync::Once = std::sync::Once::new();
+        ENABLE.call_once(|| std::env::set_var("HANGAR_HIVE", "1"));
         let root = PathBuf::from(format!(
             "/private/tmp/ht-{}-{}",
             std::process::id(),
@@ -117,7 +120,8 @@ impl Fixture {
             .env("HOME", &self.root)
             .env("PATH", "/usr/bin:/bin")
             .env("HANGAR_PTY_SOCKET", self.root.join("socket"))
-            .env("HANGAR_HIVE_HOME", self.root.join("store"));
+            .env("HANGAR_HIVE_HOME", self.root.join("store"))
+            .env("HANGAR_HIVE", "1");
         if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
             c.env("LLVM_PROFILE_FILE", path);
         }
@@ -1034,4 +1038,84 @@ fn a_tab_of_another_daemon_is_an_external_pipeline_client() {
         .success());
     let out = list(f.root.join("socket"));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown pipeline caller"));
+}
+
+#[test]
+fn hive_is_off_and_invisible_unless_the_process_enables_it() {
+    let mut f = Fixture::new();
+    f.stop();
+    // An existing journal must not start a scheduler either.
+    fs::create_dir_all(f.root.join("store")).unwrap();
+    fs::write(f.root.join("store/runs.sqlite3"), "untouched").unwrap();
+    let off = |args: &[&str]| {
+        let mut c = f.command();
+        c.env_remove("HANGAR_HIVE").args(args);
+        c
+    };
+    let mut daemon = off(&["daemon", "serve"]).spawn().unwrap();
+    let start = Instant::now();
+    while !f.root.join("socket").exists() {
+        assert!(start.elapsed().as_secs() < 5);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let text = |mut c: Command| {
+        let out = c.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8([out.stdout, out.stderr].concat()).unwrap(),
+        )
+    };
+    let (ok, said) = text(off(&["pipeline", "list"]));
+    assert!(!ok && said.contains("are off"), "{said}");
+    // An enabled client cannot turn it on in this daemon.
+    let (ok, said) = text({
+        let mut c = f.command();
+        c.args(["pipeline", "list"]);
+        c
+    });
+    assert!(!ok && said.contains("are off"), "{said}");
+    for topic in [&["help"][..], &["help", "agent"]] {
+        let (ok, said) = text(off(topic));
+        assert!(ok && !said.contains("pipeline"), "{said}");
+        let mut on = f.command();
+        on.args(topic);
+        assert!(text(on).1.contains("hangar pipeline"));
+    }
+    let mcp = |mut c: Command| {
+        let mut child = c
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for (id, method, params) in [
+            (1, "initialize", json!({})),
+            (2, "tools/list", json!({})),
+            (
+                3,
+                "tools/call",
+                json!({"name":"hangar_pipeline_list","arguments":{}}),
+            ),
+        ] {
+            writeln!(
+                input,
+                "{}",
+                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+            )
+            .unwrap();
+        }
+        drop(input);
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let hidden = mcp(off(&[]));
+    assert!(hidden.contains("Unknown tool: hangar_pipeline_list"));
+    assert_eq!(hidden.matches("pipeline").count(), 1, "{hidden}");
+    assert!(mcp(f.command()).contains("hangar_pipeline_submit"));
+    assert_eq!(
+        fs::read_to_string(f.root.join("store/runs.sqlite3")).unwrap(),
+        "untouched"
+    );
+    assert!(off(&["daemon", "stop"]).status().unwrap().success());
+    daemon.wait().unwrap();
 }

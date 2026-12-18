@@ -1009,7 +1009,11 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     .children([pad(14.), medium("Agent profiles", 13., PRIMARY), pad(14.)])
     .cursor(CursorStyle::Pointer)
     .on_press(crate::hive_view::open(state, true));
-    let footer = inline(8., [profiles, spacer(), close_btn]);
+    let mut footer = vec![spacer(), close_btn];
+    if crate::hive::enabled() {
+        footer.insert(0, profiles);
+    }
+    let footer = inline(8., footer);
 
     let width = 480_f32.min((app.window.0 - 32.).max(360.));
     let left = ((app.window.0 - width) / 2.).max(16.);

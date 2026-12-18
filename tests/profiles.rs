@@ -61,13 +61,13 @@ fn many_workspaces_keep_chrome_stationary_and_the_last_row_reachable() {
             let filter = bounds(&w, "workspace-filter");
             let list = bounds(&w, "workspace-list");
             let bottom = bounds(&w, "app-settings-button");
-            let hive = bounds(&w, "hive-button");
+            assert!(w.runtime().dom().by_id("hive-button").is_none());
             assert!(
                 top.y >= 0. && filter.y > top.y && list.y > filter.y && list.height > 60.,
                 "{top:?} {list:?}"
             );
             assert!(
-                list.y + list.height <= hive.y + 0.5 && bottom.y + bottom.height <= height + 0.5
+                list.y + list.height <= bottom.y + 0.5 && bottom.y + bottom.height <= height + 0.5
             );
             assert_eq!(
                 bounds(&w, "workspace-0").height,

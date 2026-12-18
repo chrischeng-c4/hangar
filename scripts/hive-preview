@@ -10,6 +10,7 @@ fi
 runtime="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)hangar-hive"
 umask 077
 mkdir -p "$runtime"
+export HANGAR_HIVE=1
 export HANGAR_HIVE_PREVIEW=1
 export HANGAR_PTY_SOCKET="$runtime/pty.sock"
 export HANGAR_SOCKET="$runtime/control.sock"

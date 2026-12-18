@@ -466,14 +466,13 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
         }
     };
 
-    // 1. tools/list advertises tab controls and the local Hive tools.
+    // 1. tools/list advertises tab controls. Hive stays hidden by default.
     let list_resp = mcp_call(
         &mut win,
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 34);
-    assert!(tools.iter().any(|t| t["name"] == "hangar_pipeline_submit"));
+    assert_eq!(tools.len(), 27);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"hangar_update_workspace"));
     assert!(names.contains(&"hangar_pin_workspace"));
