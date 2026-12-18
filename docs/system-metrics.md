@@ -91,5 +91,5 @@ Placed in the Top Bar beside `rush-capsule`, clicking `sys-capsule` toggles the 
    - Context Row displays the current session's process-tree badge (`procs · CPU% · RSS`).
    - Telemetry Panel displays Host CPU, GPU, Memory, and Disk cards plus `VISIBLE_SESSION_ROWS = 6` fixed slots (`telemetry-session-row-0..5`).
    - Harness test proves `telemetry-panel` `MicroDom` node count is **100% invariant** across 0, 3, 6, and 50 sessions.
-6. **No Persistence Churn & Clean `--sample`**: Updating `Hangar.sys_metrics` never triggers `Saver` writes; `--sample` (`src/sample.rs`) populates realistic host and per-session metrics matching the Stitch `Hangar Design` screen.
+6. **No Persistence Churn & Clean `--sample`**: Updating `Hangar.sys_metrics` never triggers `Saver` writes; `--sample` (`src/sample.rs`) populates realistic host and per-session metrics matching the `Hangar Design` canvas (Telemetry artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Telemetry-Rush-telemetry).
 7. **Verification**: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and all unit + Harness tests pass sandboxed (`BypassSandbox: false`) with pinned `surface`/`weave` revisions untouched.

@@ -100,8 +100,9 @@ Replaces the hand-rolled `auto_nudge_strip` and `notice` bars in `src/view.rs` w
 ## 4. Verification & Design References
 
 - **Automated checks:** Hangar's unit and UI integration test suite (`cargo test`), strict `clippy --all-targets -- -D warnings`, and release `Hangar.app` bundle (`./scripts/bundle-app.sh`) verify settings segment toggles, menu open/flip/typeahead/dismissal, and banner rendering & dismissal.
-- **Stitch design project:** **Hangar Design** (`projects/1243902359836146073`) — Settings Dialogs (MD3 Expressive Compact Segmented Buttons), Context & Sort Menus (MD3 Anchored Menu with Typeahead/Checkmarks), and Auto-Ask MD3 Compact Banner (`hangar/design/`):
+- **Claude Design canvas:** **Hangar Design** (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) — Settings Dialogs (MD3 Expressive Compact Segmented Buttons), Context & Sort Menus (MD3 Anchored Menu with Typeahead/Checkmarks), and Auto-Ask MD3 Compact Banner (`hangar/design/`). The screens were ported from the Stitch project `projects/1243902359836146073`, which is a reference only:
   - **Hangar — MD3 Expressive Compact (Density -2) Adoption via `weave_surface::desktop`**:
-    - Screen ID: `0614cfee88954463b3c10eca5e6eabaf` (`projects/1243902359836146073/screens/0614cfee88954463b3c10eca5e6eabaf`)
+    - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Explorations-MD3-adoption
+    - Ported from Stitch screen: `0614cfee88954463b3c10eca5e6eabaf` (`projects/1243902359836146073/screens/0614cfee88954463b3c10eca5e6eabaf`)
     - HTML resource: `projects/1243902359836146073/files/b221a94cce4f4ab498dd90257f070bd2` ([md3-expressive-adoption.html](../design/md3-expressive-adoption.html))
     - PNG resource: `projects/1243902359836146073/files/6fc7a971f00b480cb6175fd007b4ea99` ([md3-expressive-adoption.png](../design/md3-expressive-adoption.png))

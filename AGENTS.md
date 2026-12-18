@@ -10,7 +10,7 @@ Follow these steps in this order for every change:
 
 1. **Issue.** Look for an open GitHub issue that already covers the work. If there is none, open one with `gh issue create`. It states the goal, the scope and acceptance criteria that a test can check.
 2. **Docs.** Update `docs/` (and README.md if it is affected) to describe the change.
-3. **Design.** If the change is visible to the user, update the Stitch project "Hangar Design" first. A change with no visible effect skips this step.
+3. **Design.** If the change is visible to the user, update the Claude Design canvas "Hangar Design" first: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy (one artboard for each screen; the artboard links are in `docs/auto-nudge.md`, `docs/md3-adoption.md` and `docs/system-metrics.md`). A change with no visible effect skips this step. The Stitch project is only a reference now and is not updated.
 4. **TDD.** Write the tests first. Run them and confirm that they fail because the behavior is missing. Commit the tests, then write the code until they pass. Do not weaken or remove a test to make it pass. A bug fix starts with a test that shows the bug.
 
 ## Build and test

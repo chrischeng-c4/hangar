@@ -90,9 +90,10 @@ All fields are backward- and forward-compatible with existing `VERSION = 1` stat
   - Option list (`>= 2` numbered/lettered/bulleted items) adjacent to a trailing decision question (excluding generic summary + "這樣可以嗎？" / "looks good?" sign-offs).
   - Direct binary proceed/confirmation questions（「要繼續嗎」「要我直接…嗎」「Should I proceed」等）。
 
-## 6. UI & Stitch Design References
+## 6. UI & Design References
 
-Stitch project: **Hangar Design** (`projects/1243902359836146073`)
+Design canvas: **Hangar Design** (Claude Design): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy
+The screens were ported from the Stitch project `projects/1243902359836146073`. That project is a reference only and is not updated any more.
 
 - **App Settings Dialog (`⌘,` / sidebar `Settings`)**: `Feature flags` section + scalable flag list; each flag has a 2-segment (`Off | On`) control with sensible out-of-the-box defaults.
 - **Workspace Settings Dialog**: Workspace metadata (`Folder`, `Name`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited App Settings value.
@@ -101,20 +102,20 @@ Stitch project: **Hangar Design** (`projects/1243902359836146073`)
 - **Quit Choice Dialog**: Lets the user choose **Detach (keep `hangard` sessions alive)** vs **Quit all** vs **Cancel**.
 - **Floating `! <cmd>` Run/Copy Overlay Pill**: Height scaled to `cell_height.clamp(22.0, 28.0)` and vertically centered on `start_row..=end_row` so its midline aligns with the command row.
 
-### Stitch Screen IDs & Exported Previews
+### Artboards & Exported Previews
 
 - **Main Window — Auto-Ask Context Row, Inline Notice Strip & Aligned `! <cmd>` Pill**:
-  - Stitch Screen: `projects/1243902359836146073/screens/8aa7466daae548b5a076f6df17113f1a`
+  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Auto-ask-main (ported from Stitch screen `8aa7466daae548b5a076f6df17113f1a`)
   - Exported previews: `design/auto-ask-main-window.html`, `design/auto-ask-main-window.png`
 - **App Settings Dialog — Global `Feature flags` List (`Off | On`, `⌘,`)**:
-  - Stitch Screen: `projects/1243902359836146073/screens/050e7fceadef428a8b91bb43dd44de2a`
+  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-App-settings (ported from Stitch screen `050e7fceadef428a8b91bb43dd44de2a`)
   - Exported previews: `design/app-settings-dialog.html`, `design/app-settings-dialog.png`
 - **Workspace Settings Dialog — Workspace `Feature flags` List (`Inherit | On | Off`)**:
-  - Stitch Screen: `projects/1243902359836146073/screens/95f8731edfc7459c9c02e9f2eb6e8ddb`
+  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Workspace-settings (ported from Stitch screen `95f8731edfc7459c9c02e9f2eb6e8ddb`)
   - Exported previews: `design/workspace-settings-auto-nudge.html`, `design/workspace-settings-auto-nudge.png`
 - **Tab Settings Dialog — Session Title + Tab `Feature flags` List (`Inherit | On | Off`)**:
-  - Stitch Screen: `projects/1243902359836146073/screens/46a99edcc08c43b6a79539a6b09f7a21`
+  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Tab-settings (ported from Stitch screen `46a99edcc08c43b6a79539a6b09f7a21`)
   - Exported previews: `design/tab-settings-dialog.html`, `design/tab-settings-dialog.png`
 - **Quit Choice Dialog (`hangard` Detach vs Quit all)**:
-  - Stitch Screen: `projects/1243902359836146073/screens/073bfff5bcbd4f44ab3ab98813656974`
+  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Quit-hangar (ported from Stitch screen `073bfff5bcbd4f44ab3ab98813656974`)
   - Exported previews: `design/quit-choice-dialog.html`, `design/quit-choice-dialog.png`
