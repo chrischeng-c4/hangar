@@ -819,7 +819,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
     // 4. tools/list completeness
     assert_eq!(responses[3]["id"], json!(3));
     let tools = responses[3]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 31);
     let expected_names = [
         "hangar_list_workspaces",
         "hangar_create_workspace",
@@ -845,6 +845,13 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         "hangar_wait_session",
         "hangar_send_message",
         "hangar_message_history",
+        "hangar_pipeline_submit",
+        "hangar_pipeline_list",
+        "hangar_pipeline_status",
+        "hangar_pipeline_pause",
+        "hangar_pipeline_resume",
+        "hangar_pipeline_cancel",
+        "hangar_pipeline_profiles",
     ];
     let actual_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(actual_names, expected_names);
