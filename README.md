@@ -344,6 +344,7 @@ CARGO_TARGET_DIR=/tmp/cargo-target/hangar-<worktree 或 main 名稱> cargo doc
 
 `.github/workflows/ci.yml` 在每個 pull request 和 `main` 的每次 push 執行 `lint` → `test-workspace` → `gate`，
 依照 [CI standard](https://github.com/faberline/aw/blob/main/docs/standards/ci.md)。
+`lint` 跑 fmt 和 clippy，`test-workspace` 跑 `cargo test --workspace --locked`；沒有覆蓋率門檻。
 
 - 工具鏈版本固定在 `rust-toolchain.toml`，和 `ci.yml` 裡的 `toolchain:` 要一致。只有 rustup 的 `cargo` 會讀這個檔案；
   `PATH` 上先找到別的 `cargo`（例如 Homebrew）時，版本會不同，而且不會有任何提示。
