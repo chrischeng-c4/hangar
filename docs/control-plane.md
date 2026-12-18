@@ -203,7 +203,9 @@ Register it in Claude Code:
 claude mcp add hangar -- ~/.local/bin/hangar mcp
 ```
 
-### Exposed MCP Tools (24 Tools)
+### Exposed MCP Tools (31 Tools)
+
+The 7 [Hive tools](hive.md) connect directly to the local `hangard` socket, including while the GUI is detached. The other 24 tools use the GUI control socket.
 
 | MCP Tool | Backing RPC Method |
 |---|---|
@@ -231,3 +233,10 @@ claude mcp add hangar -- ~/.local/bin/hangar mcp
 | `hangar_set_tab_auto_nudge` | `tab.auto_nudge` |
 | `hangar_send_message` | `msg.send` |
 | `hangar_message_history` | `msg.history` |
+| `hangar_pipeline_profiles` | `pipeline` / `profiles` |
+| `hangar_pipeline_submit` | `pipeline` / `submit` |
+| `hangar_pipeline_list` | `pipeline` / `list` |
+| `hangar_pipeline_status` | `pipeline` / `status` |
+| `hangar_pipeline_pause` | `pipeline` / `pause` |
+| `hangar_pipeline_resume` | `pipeline` / `resume` |
+| `hangar_pipeline_cancel` | `pipeline` / `cancel` |
