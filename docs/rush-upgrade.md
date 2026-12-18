@@ -1,6 +1,6 @@
 # Hangar 與 Rush 升級
 
-用乾淨的 Rush checkout 與指定的完整 SHA 執行發行腳本。兩個二進位檔都通過驗證後才安裝。重新使用建置產物時也要傳相同的 SHA。
+用乾淨的 Rush checkout 與指定的完整 SHA 執行發行腳本。兩個二進位檔都通過驗證後才安裝。重新使用建置產物時也要傳相同的 SHA。打包沿用此 checkout 的建置目錄與簽章身分。Rush 使用固定識別碼 com.faberline.rush，簽章後再核對版本。可用 scripts/bundle-app.sh --print-sign-identity 預查，顯示 adhoc 時 macOS 可能重新詢問權限。
 
     RUSH_SHA="$(git -C ../rush rev-parse HEAD)" bash scripts/bundle-app.sh
     hangar --version --json
