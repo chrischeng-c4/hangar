@@ -172,7 +172,7 @@ pub(crate) struct Sessions {
     /// The size of the window, for the dialog.
     viewport: Cell<(f32, f32)>,
     queue: RefCell<Option<Queue<Action>>>,
-    rush_runtime_dir: PathBuf,
+    rush_dirs: Option<rush_bridge::RushDirs>,
     /// Automatic `rush --daemon` supervision & telemetry bridge (initialized on
     /// first non-fallback `rush` shell launch).
     rush: RefCell<Option<RushBridge>>,
@@ -319,7 +319,7 @@ impl Sessions {
             // The daemon assigns increasing IDs from zero. Temporary PTYs
             // are GUI-local even in daemon mode. Keep IDs exact in JSON.
             next_tty: Cell::new((1 << 53) - 1),
-            rush_runtime_dir: rush_bridge::default_runtime_dir(),
+            rush_dirs: rush_bridge::default_dirs(),
             rush: RefCell::new(None),
             telemetry,
             sys_metrics,
@@ -335,8 +335,12 @@ impl Sessions {
         self.auto_nudge_notices.lock().ok()?.remove(&id)
     }
 
+    /// The `--dir` of the `rush --daemon` these tabs talk to. Without a
+    /// `HOME` there is none, and the path leads nowhere.
     pub(crate) fn rush_runtime_dir(&self) -> PathBuf {
-        self.rush_runtime_dir.clone()
+        self.rush_dirs
+            .as_ref()
+            .map_or_else(|| PathBuf::from("/dev/null"), |dirs| dirs.daemon.clone())
     }
 
     pub fn is_daemon_connected(&self) -> bool {
@@ -646,7 +650,10 @@ impl Sessions {
         if !launch.fallback && rush_bridge::is_rush_program(&launch.options.program) {
             self.ensure_rush_bridge(&launch.options.program);
             if let Some(bridge) = self.rush.borrow().as_ref() {
-                bridge.inject_session_env(id, &mut launch.options);
+                let rush = launch.options.program.clone();
+                if let Err(err) = bridge.prepare_session(&rush, id, &mut launch.options) {
+                    eprintln!("hangar: rush shims unavailable: {err}");
+                }
             }
         }
         let fallback = launch.fallback.then(|| launch.options.program.clone());
@@ -677,12 +684,18 @@ impl Sessions {
             return;
         }
         let tx = self.telemetry.clone();
-        let runtime_dir = self.rush_runtime_dir.clone();
-        if let Ok(bridge) =
-            RushBridge::start(rush_program.to_path_buf(), runtime_dir, move |snap| {
+        let Some(dirs) = self.rush_dirs.clone() else {
+            eprintln!("hangar: rush shims unavailable: HOME is not set");
+            return;
+        };
+        if let Ok(bridge) = RushBridge::start_with(
+            rush_program.to_path_buf(),
+            dirs,
+            rush_bridge::REPAIR_INTERVAL,
+            move |snap| {
                 tx.send(snap);
-            })
-        {
+            },
+        ) {
             *self.rush.borrow_mut() = Some(bridge);
         }
     }
@@ -1170,7 +1183,8 @@ mod tests {
                     s2,
                     Arc::new(|_, _| {}),
                 );
-                local_sessions.rush_runtime_dir = fake_dir.join("runtime");
+                local_sessions.rush_dirs =
+                    Some(rush_bridge::RushDirs::under(fake_dir.join("runtime")));
                 let rush_tab = local_sessions.open(Some(Path::new("/tmp")), Some("ws-local"));
                 rush_bridge::assert_test_shims(&fake_dir.join("runtime"), &fake_dir.join("rush"));
                 local_sessions.set_telemetry_open(true);

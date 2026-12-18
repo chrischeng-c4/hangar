@@ -67,6 +67,8 @@ pub struct SpawnOptions {
     /// Variables set for the program. They win over inherited ones and over
     /// `TERM`, `COLORTERM`, `TERM_PROGRAM`, `PWD` and `LC_CTYPE` set by hangar.
     pub env: Vec<(OsString, OsString)>,
+    /// Inherited variables the program does not get.
+    pub env_remove: Vec<OsString>,
     /// Start from hangar's own environment. When false, the program gets
     /// only `env` and the terminal variables.
     pub inherit_env: bool,
@@ -89,6 +91,7 @@ impl SpawnOptions {
             args: Vec::new(),
             cwd: cwd.into(),
             env: Vec::new(),
+            env_remove: Vec::new(),
             inherit_env: true,
             columns: 80,
             rows: 24,

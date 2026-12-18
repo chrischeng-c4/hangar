@@ -182,7 +182,12 @@ Hangar 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，讓
 
 ## Rush 加速與遙測面板
 
-當分頁使用 `rush` 作為 shell 時，hangar 會自動在 `/tmp/hangar-rush-<uid>`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `HANGAR_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
+當分頁使用 `rush` 作為 shell 時，hangar 會自動在 `~/Library/Application Support/hangar/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `HANGAR_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
+
+- 這些檔案不放在 `/tmp`：啟動分頁前和之後每 2 秒檢查一次，缺少或指向舊執行檔的 shim 會重建，沒回應的 daemon 會重啟。
+- shims 建不起來時，分頁照常啟動但不注入 `CLAUDE_CODE_SHELL_PREFIX` 與 shim `PATH`，原因寫到 stderr。
+- 這個變更之前啟動的分頁仍使用舊的 `/tmp/hangar-rush-<uid>`，重新啟動分頁後才換到新位置。
+- 路徑長度上限、退回行為等細節見 [docs/rush-runtime.md](docs/rush-runtime.md)。
 
 - 頂部列右側的 `sys-capsule`（`CPU · Mem`，GPU ≥ 20% 或可用磁碟 < 60 GB 時動態追加）與 `rush` 膠囊均可點擊或按 `⌘⇧M` 切換遙測面板（按 `Esc` 回到終端機）；主機資源採 2 秒週期與 deadband 節流，不觸發非必要重繪或磁碟寫入。
 - 資訊列會顯示資料夾路徑、git branch、目前分頁執行中的子命令數量、程序樹資源（程序數／CPU%／記憶體），以及 OSC 7501 任務摘要／進度。
