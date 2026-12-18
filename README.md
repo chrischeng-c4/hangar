@@ -9,6 +9,14 @@
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 
+## 查看版本
+
+按 `⌘,` 開啟 **App settings**，在 **Build versions** 查看 Hangar、Rush、Weave 和 Surface 的版本。終端可執行 `hangar --version`、`hangar -V` 或 `hangar version`。
+
+每次開啟設定或查詢 CLI 版本時，Hangar 依新分頁的 shell 優先順序（`HANGAR_SHELL`、`~/.local/bin/rush`、`PATH`）查詢 `rush --version --json`，舊版則讀取 `rush --version`。更新 Rush 後重開設定即可查看新版本。已經在執行的 shell 仍使用原版本。設定頁在背景查詢，找不到 Rush、指定其他 shell 或查詢失敗時顯示 `unavailable`。範例模式不啟動 Rush。
+
+Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本取自 `Cargo.lock`。更新 App 後，CLI 會顯示磁碟上的版本，已開啟的視窗則保留原版本直到重啟。`hangar --version --json` 提供 `rush`、`weave`、`surface` 各自的 `version` 和 `git_sha`。`expected_rush_sha` 是打包時指定的 Rush 版本。舊版 Rush 缺少 SHA 時顯示 `null`。設定頁另列出執行中的 daemon 版本和同步狀態。參閱[版本同步、首次遷移及回復流程](docs/rush-upgrade.md)。
+
 ## 模型
 
 - **Profile** 在 Workspace 上一層。每個 Profile 各自保留 Workspace 清單、排序與篩選、選取位置、分頁和 Claude Code 登入設定。
@@ -106,7 +114,9 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
   與終端機背景的對比至少 4.5:1；當背景時，與預設文字的對比至少 3.2:1。
 - 視窗大小改變時，PTY 的欄列數跟著改變；`⌘+`／`⌘-`／`⌘0` 與觸控板捏合手勢可動態縮放終端機字體（9–28 px）。
 - 捲動與邊緣自動捲動：滑鼠滾輪支援 scrollback、TUI mouse reporting、alternate screen（`?1007h`），按住 `Option` 可強制捲動本地 scrollback；拖曳選取超出上下邊緣時會依距離自動捲動。
-- 按鍵、輸入法與貼上：支援 `Shift+Enter`（`\x1b[13;2u`）、Kitty CSI-u、`Option+←/→`、`Option+Backspace`/`Enter`、`terminal-screen` 鍵盤焦點自動復原；非拉丁／中文注音輸入法下透過視窗級 `⌘C`／`⌘V` 快捷鍵保持剪貼簿可用；可視 `! <cmd>` 區塊右側提供浮動 Run（`▷`）、互動終端（`>_`）與 Copy（`❐`）按鈕（亦支援貼上或 `⌘+Click` 自動展開換行並在 Claude Code 內送出 `!` 進入 bash mode，細節見 [docs/terminal-input-and-rendering.md](docs/terminal-input-and-rendering.md)）。
+- 終端支援 `Shift+Enter`（`\x1b[13;2u`）、Kitty CSI-u、`Option+←/→`、`Option+Backspace`/`Enter`，並會自動復原 `terminal-screen` 的鍵盤焦點。
+- 使用注音輸入法時，終端依 macOS 鍵盤配置處理 `⌘C`／`⌘V`。組字期間由輸入法接管按鍵。
+- 可視 `! <cmd>` 區塊右側提供浮動 Run（`▷`）、互動終端（`>_`）與 Copy（`❐`）按鈕（亦支援貼上或 `⌘+Click` 自動展開換行並在 Claude Code 內送出 `!` 進入 bash mode，細節見 [docs/terminal-input-and-rendering.md](docs/terminal-input-and-rendering.md)）。
 
 ## 重新啟動之後
 
@@ -229,7 +239,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | `⌘F`、`⌘G`、`⌘⇧G` | 開啟終端機搜尋列、跳到下一個／上一個符合項目（搜尋列內可用 `Enter` / `Shift+Enter` / `Esc`） |
 | `⌘+`（`⌘=`）、`⌘-`、`⌘0` | 放大、縮小、重設終端機字體大小（亦支援觸控板雙指捏合縮放） |
 | `⌘K` | 清除目前分頁的 scrollback 歷史紀錄 |
-| `⌘C`、`⌘V` | 複製選取文字／貼上剪貼簿（含非拉丁／中文注音輸入法下的視窗級 ASCII 鍵位對應，及 Claude Code `! <cmd>` 智慧展開貼上） |
+| `⌘C`、`⌘V` | 複製選取文字／貼上剪貼簿（支援中文注音鍵位對應及 Claude Code `! <cmd>` 智慧展開貼上） |
 
 對話框開著時這些視窗快捷鍵不作用（`⌘C`/`⌘V` 在搜尋列開啟時亦交給搜尋輸入框）。游標在側欄篩選欄位時，導覽快捷鍵同樣作用。
 
@@ -242,7 +252,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | **Claude Code 與 `?1000h` Click 模式** | `ClickOrSelect`：拖曳（> 3 px 或跨格）優先轉為本地文字選取，單純點擊則傳送 SGR Press+Release 給程式 |
 | **`Option` 或 `Shift` + 拖曳** | 在啟用 `?1002h`/`?1003h` 滑鼠回報的 TUI 中強制進行本地選取；`Option` + 滾輪強制捲動本地 scrollback |
 | **`⌘+Click`** | 開啟 `http(s)://` URL、檔案路徑（`path`、`path:line`、`path:line:col`、`file://`），或展開並貼上 Claude Code `! <cmd>` 指令區塊 |
-| **浮動 `▷`／`❐` 按鈕** | 顯示在可視 `! <cmd>` 指令區塊右側，單擊直接執行（`▷`）或複製展開後的 shell 指令（`❐`）並維持終端機焦點 |
+| **浮動 `▷`／`❐` 按鈕** | 只在 `! <cmd>` 指令建議右側顯示。滑鼠移到執行（`▷`）或複製（`❐`）按鈕時，整條指令連同續行會淡淡反白，移開就恢復。按住期間若指令或位置變動，放開時會取消點擊。操作後焦點留在終端機。已送出、執行中及排隊中的指令列不顯示按鈕。 |
 | **雙指捏合** | 動態調整終端機字體大小（`9.0`–`28.0` px） |
 
 設計稿在 `design/main-window.html`（截圖 `design/main-window.png`），來自 Stitch 專案「Hangar Design」。
@@ -284,7 +294,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 - 執行 `./scripts/package-dmg.sh` 封裝已安裝的正式版，或加上 `--preview` 封裝測試版。DMG 會放在 `target/release/`，只包含 App 和 Applications 捷徑。安裝到其他 Mac 時，需要另備 CLI。
 - 只想打包、不想安裝時，可用 `./scripts/bundle-app.sh --stage-dir <暫存目錄>`，再將 App 路徑傳給 `./scripts/package-dmg.sh`。測試版兩步都加上 `--preview`。備份建議保存為 ZIP，避免 macOS 把每份備份當成可啟動的 App。
 
-建立 DMG 和本機 ad hoc 簽章不需要加入 Apple Developer Program。透過網路下載時，macOS 可能阻擋未經公證的程式。若要對外發行並通過 Gatekeeper 的標準檢查，需用 Developer ID Application 憑證簽署並完成 Apple 公證。
+建立 DMG 和本機簽章（固定身分或 ad hoc）不需要加入 Apple Developer Program。透過網路下載時，macOS 可能阻擋未經公證的程式。若要對外發行並通過 Gatekeeper 的標準檢查，需用 Developer ID Application 憑證簽署並完成 Apple 公證。
 
 ### 打包並安裝 `Hangar.app`、`rush` 與 `hangar` CLI
 
@@ -295,19 +305,67 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 ```
 
 它會依序完成：
-1. 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush/main`）。
-2. 編譯 `hangar`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Hangar.app`（`com.faberline.hangar`，向 LaunchServices 註冊）。
+1. 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」），並以簽章身分簽章（見下方「簽章身分」）。
+2. 編譯 `hangar`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Hangar.app`（`com.faberline.hangar`，向 LaunchServices 註冊），並以同一個簽章身分簽章。
 3. 建立 CLI symlink：`~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar`。
 
-常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
+常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`--print-sign-identity`（只印出將使用的簽章身分，或 `adhoc`，不編譯）、`--sign-only <path> [--identifier <id>]`（只以目前的簽章身分簽章指定的 app 或 binary，不編譯；`--identifier` 固定 code identifier）、`HANGAR_SIGN_IDENTITY`（覆寫簽章身分名稱）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
 
-> **Apple Silicon 安裝注意事項**：原地覆寫既有執行檔會讓 macOS vnode / AMFI 快取到舊簽章而造成啟動失敗（`SIGKILL`）。因此更新 `~/.local/bin/rush` 與 `Hangar.app/Contents/MacOS/hangar` 時，必須先複製到同目錄的暫存檔以取得**全新的 inode**、再 `mv -f` 原子替換，最後執行 `/usr/bin/codesign --force --sign -`（對 `Hangar.app` 則為 `codesign --force --deep --sign -`）。`scripts/bundle-app.sh` 已自動處理這個流程。
+#### 簽章身分（保留 macOS 權限）
+
+macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、通知等，即 TCC）綁在 app 的 designated requirement 上。Ad-hoc 簽章（`codesign --sign -`）沒有憑證，它的 designated requirement 就是 cdhash，而 cdhash 每次建置都會改變，所以每次重新建置並安裝後，macOS 都會把 Hangar 當成新的 app，重新詢問權限。Hangar 分頁中執行的程式都算作 Hangar 的權限，所以重新啟動後若有很多分頁被還原，對話框會一再出現。
+
+有固定的簽章身分時，designated requirement 會改為「bundle id 加上憑證」，重新建置後不會改變，已授予的權限會保留。
+
+- 預設身分名稱是 `Hangar Local Signing`，可用 `HANGAR_SIGN_IDENTITY` 覆寫。
+- `scripts/bundle-app.sh` 會以 `security find-identity -v -p codesigning` 查詢身分。找到時以 `codesign --force --deep --sign "<身分>"` 簽章 `Hangar.app` 與 `~/.local/bin/rush`；找不到時改用 ad-hoc 簽章，並印出一行警告。
+- 執行 `./scripts/bundle-app.sh --print-sign-identity` 可查看將使用的身分（找不到時印出 `adhoc`）。
+
+**一次性設定**（只需做一次；安裝腳本不會自動建立憑證）：
+
+```sh
+./scripts/create-signing-identity.sh
+```
+
+腳本會在暫存資料夾產生自簽的 code-signing 憑證，匯入登入鑰匙圈（`login.keychain-db`），並把它設為信任 code signing。金鑰與憑證不會寫入這個 repo，暫存資料夾在結束時刪除。完成後執行 `security find-identity -v -p codesigning`，應能看到 `Hangar Local Signing`。
+
+- 腳本使用 `openssl`（取 `PATH` 上的第一個；可用 `HANGAR_OPENSSL` 指定），並明確指定 PKCS#12 的舊式 PBE 與 SHA-1 MAC 參數。Homebrew 的 OpenSSL 3 預設值會被 macOS `security import` 拒絕（"MAC verification failed"），所以不依賴預設值。
+- 若同名的憑證已在鑰匙圈中但不是有效身分（例如上次信任步驟被取消），腳本**不會再匯入**，只會重做信任步驟。若同名憑證有兩張以上，腳本會停止並請你手動刪除多出的那一張（腳本不會替你刪除）。
+- 重複執行是安全的：已有有效身分時直接結束。
+
+**設定過程中你會看到的提示**：
+
+1. **信任對話框**：信任憑證時，macOS 可能跳出對話框或要求輸入登入密碼。請確認。
+2. **第一次簽章時的鑰匙圈提示**：`codesign` 第一次使用金鑰時，會出現「codesign 想要使用鑰匙圈中的私密金鑰」之類的對話框。請選 **「一律允許」（Always Allow）**；只按「允許」的話，每次建置都會再問一次。
+3. **第一次以新身分安裝後的權限提示**：舊的 ad-hoc 簽章與新身分的 designated requirement 不同，所以第一次改用這個身分安裝時，macOS 會再詢問一次資料夾與通知權限。之後的重新建置與安裝就會保留。
+
+另外，`rush` 固定使用 identifier `com.faberline.rush`，不會因為暫存檔名而改變 designated requirement。若要換成其他身分，設定 `HANGAR_SIGN_IDENTITY` 即可。這不是 Developer ID 簽章，也不做 notarization。
+
+#### 每個 checkout 各自的 target 目錄
+
+主 checkout 與每個 linked worktree 各用自己的目錄，同時建置時不會互相等待同一把 Cargo lock，也不會把別的分支的 binary 打包進來：
+
+- `<name>`：主 checkout 是 `main`；linked worktree 是該 worktree 的資料夾名稱。
+- `<repo>`：主 checkout 的資料夾名稱（即使在 worktree 執行，也取自 git 的 common dir）。
+- hangar：`/tmp/cargo-target/<repo>-<name>`，例如主 checkout 是 `/tmp/cargo-target/hangar-main`。
+- rush：`/tmp/cargo-target/rush-for-<repo>-<name>`，每個 hangar checkout 一個目錄。
+- 環境變數 `HANGAR_TARGET_DIR` 與 `RUSH_TARGET_DIR` 仍可覆寫預設值。
+
+執行 `./scripts/bundle-app.sh --print-target-dirs` 可查看目前 checkout 的兩個目錄。
+
+> **Apple Silicon 安裝注意事項**：原地覆寫既有執行檔會讓 macOS vnode / AMFI 快取到舊簽章而造成啟動失敗（`SIGKILL`）。因此更新 `~/.local/bin/rush` 與 `Hangar.app/Contents/MacOS/hangar` 時，必須先複製到同目錄的暫存檔以取得**全新的 inode**、再 `mv -f` 原子替換，最後簽章（找到簽章身分時為 `codesign --force --sign "<身分>"`，對 `Hangar.app` 則加上 `--deep`；找不到時為 ad-hoc `--sign -`，見上方「簽章身分」）。`scripts/bundle-app.sh` 已自動處理這個流程，順序是先產生全新 inode、再簽章。
 
 ### 開發模式直接執行
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo run --target-dir /tmp/cargo-target/hangar/main
+cargo run
+```
+
+若 Cargo 的 `build.build-dir` 已依 checkout 設定，`cargo build`、`cargo test` 與 `cargo run` 不需要 `--target-dir`，中間產物會自動放在每個 checkout 各自的目錄。需要指定最終輸出目錄時（例如 `cargo doc`，或 Cargo 1.91 之前的版本），請使用該 checkout 自己的目錄：
+
+```sh
+CARGO_TARGET_DIR=/tmp/cargo-target/hangar-<worktree 或 main 名稱> cargo doc
 ```
 
 第一次建置要抓取 Weave、Surface 和 jet-bridge。三個都是 public repo，Cargo 用 HTTPS 抓取，不需要登入。

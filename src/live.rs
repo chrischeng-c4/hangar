@@ -1577,6 +1577,7 @@ impl Live {
         children.push(
             View::new(screen)
                 .cursor(CursorStyle::Text)
+                .translate_command_keys()
                 .on_key(move |press: &KeyPress| {
                     if let Some(act) = screen_keys.key(press) {
                         let live = Rc::clone(&screen_keys);
@@ -1698,6 +1699,9 @@ impl Live {
                 .text_input_caret_color(Color(0, 0, 0, 0))
                 .styled(style),
         )
+        // The editor owns clipboard chords. Handle the layout key here,
+        // where copy can read the grid and paste can use the PTY protocol.
+        .translate_command_keys()
         .on_key(move |press| keys.key(press))
         .on_input(move |typed| {
             let live = Rc::clone(&text);

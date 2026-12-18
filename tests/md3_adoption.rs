@@ -691,3 +691,153 @@ fn menu_escape_dismissal_restores_focus_to_live_terminal_and_warning_banner_is_a
     assert!(window.runtime().dom().by_id("tab-list").is_none());
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
 }
+
+#[test]
+fn app_settings_show_the_same_build_as_the_cli_even_in_a_narrow_window() {
+    let mut output = Vec::new();
+    let args = ["hangar".to_owned(), "--version".to_owned()];
+    assert_eq!(
+        hangar::cli::run_with_io(
+            &args,
+            std::path::Path::new("/unused"),
+            None,
+            &mut output,
+            &mut Vec::new()
+        ),
+        Some(0)
+    );
+    let versions = String::from_utf8(output).unwrap();
+    assert!(versions.lines().nth(1).unwrap().starts_with("Rush "));
+    let mut ts = real_text_system();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut runtime = Runtime::new(hangar::live_app_with_undo_grace(
+        move || {
+            let _ = tx.send(());
+        },
+        || Err("no PTY for the settings test".to_owned()),
+        surface_platform::Clipboard::memory(),
+        None,
+        None,
+        hangar::DEFAULT_UNDO_GRACE,
+    ))
+    .unwrap();
+    render_with_fonts(&mut runtime, 1024., 680., &mut ts);
+    runtime.activate("app-settings-button").unwrap();
+    render_with_fonts(&mut runtime, 1024., 680., &mut ts);
+    let deadline = std::time::Instant::now() + support::PATIENCE;
+    let checking = |runtime: &Runtime<WeaveApp>| {
+        let dom = runtime.dom();
+        let key = dom.by_id("app-build-versions").unwrap();
+        let row = dom.children(key).nth(1).unwrap();
+        let value = dom.children(row).last().unwrap();
+        dom.get(value).unwrap().text_value() == Some("Checking…")
+    };
+    while checking(&runtime) {
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+        runtime.wake().unwrap();
+        render_with_fonts(&mut runtime, 1024., 680., &mut ts);
+    }
+    let initial_focus = runtime
+        .focused()
+        .expect("an interactive settings control")
+        .to_owned();
+    assert!(matches!(
+        initial_focus.as_str(),
+        "app-auto-nudge-off" | "app-auto-nudge-on" | "app-settings-close"
+    ));
+    for (width, height) in [(1024., 680.), (400., 480.), (360., 400.)] {
+        render_with_fonts(&mut runtime, width, height, &mut ts);
+        let card = runtime_bounds(&runtime, "app-build-versions");
+        let panel = runtime_bounds(&runtime, "app-settings-dialog");
+        let close = runtime_bounds(&runtime, "app-settings-close");
+        assert!(
+            panel.x >= 0.
+                && panel.x + panel.width <= width
+                && panel.y >= 0.
+                && panel.y + panel.height <= height,
+            "{width} x {height} {panel:?}"
+        );
+        assert!(
+            card.y + card.height <= close.y && close.y + close.height <= height,
+            "{card:?} {close:?}"
+        );
+        let dom = runtime.dom();
+        let rows = dom
+            .children(dom.by_id("app-build-versions").unwrap())
+            .collect::<Vec<_>>();
+        // Four executable/library versions plus a live daemon status. This
+        // fixture starts no PTY, so the daemon must remain unavailable.
+        assert_eq!(versions.lines().count(), 4);
+        assert_eq!(rows.len(), 5);
+        let expected = versions
+            .lines()
+            .map(|line| line.split_once(' ').unwrap())
+            .chain([("Rush daemon", "Unavailable")]);
+        for (row, (label, value)) in rows.into_iter().zip(expected) {
+            let texts = dom
+                .children(row)
+                .filter_map(|id| {
+                    let node = dom.get(id).ok()?;
+                    let text = node.text_value()?;
+                    let bounds = runtime.computed().unwrap().nodes[id.index()].bounds;
+                    assert!(
+                        bounds.x >= card.x
+                            && bounds.x + bounds.width <= card.x + card.width + 0.5
+                            && bounds.height <= 20.5,
+                        "{text} {bounds:?} {card:?}"
+                    );
+                    Some(text)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(texts.len(), 2);
+            assert!(texts[0].eq_ignore_ascii_case(label));
+            assert_eq!(texts[1], value);
+        }
+        assert_eq!(runtime.focused(), Some(initial_focus.as_str()));
+    }
+}
+
+#[test]
+fn a_short_settings_window_keeps_close_visible_while_versions_scroll() {
+    let mut ts = real_text_system();
+    let mut runtime = Runtime::new(hangar::app(|| {}, Hangar::default())).unwrap();
+    let (w, h) = (360., 280.);
+    render_with_fonts(&mut runtime, w, h, &mut ts);
+    let cmd = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    assert!(runtime
+        .shortcut(&KeyPress::new(Key::Character(",".into()), cmd))
+        .unwrap());
+    render_with_fonts(&mut runtime, w, h, &mut ts);
+    let body = runtime_bounds(&runtime, "app-settings-body");
+    let close = runtime_bounds(&runtime, "app-settings-close");
+    let card = runtime_bounds(&runtime, "app-build-versions");
+    assert!(
+        close.y + close.height <= h && close.y >= body.y + body.height,
+        "{close:?} {body:?}"
+    );
+    assert!(
+        card.y + card.height > body.y + body.height,
+        "{card:?} {body:?}"
+    );
+    runtime
+        .dispatch(Event::Scroll {
+            x: body.x + body.width / 2.,
+            y: body.y + body.height / 2.,
+            delta_x: 0.,
+            delta_y: 500.,
+        })
+        .unwrap();
+    render_with_fonts(&mut runtime, w, h, &mut ts);
+    let moved = runtime_bounds(&runtime, "app-build-versions");
+    assert!(
+        moved.y < card.y && moved.y + moved.height <= body.y + body.height + 0.5,
+        "{moved:?} {body:?}"
+    );
+    assert_eq!(runtime_bounds(&runtime, "app-settings-close"), close);
+    runtime.activate("app-settings-close").unwrap();
+    assert!(runtime.dom().by_id("app-build-versions").is_none());
+}

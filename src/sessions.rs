@@ -337,6 +337,10 @@ impl Sessions {
         self.auto_nudge_notices.lock().ok()?.remove(&id)
     }
 
+    pub(crate) fn rush_runtime_dir(&self) -> PathBuf {
+        self.rush_runtime_dir.clone()
+    }
+
     pub fn is_daemon_connected(&self) -> bool {
         self.daemon.is_some()
     }

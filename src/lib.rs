@@ -11,6 +11,7 @@ use crate::claude_session::ClaudeSessionInfo;
 use crate::strip::StripController;
 pub mod auth;
 pub mod auto_nudge;
+mod build_info;
 mod cells;
 pub mod claude_session;
 pub mod cli;
@@ -893,6 +894,10 @@ pub struct Hangar {
     pub(crate) close_confirm: Option<usize>,
     /// Whether the App Settings dialog (`⌘,`) is open.
     pub app_settings_open: bool,
+    /// The result is transient. Sample windows never launch a version probe.
+    rush_version: Option<String>,
+    rush_query: u64,
+    rush_results: Option<weave_desktop::Sender<(u64, Option<String>)>>,
     /// Whether the Tab Settings dialog is open.
     pub tab_settings_open: bool,
     /// The Material 3 Quit Choice Dialog, while it is open.
@@ -928,6 +933,8 @@ pub struct Hangar {
     /// Latest native macOS host + per-session resource snapshot.
     pub sys_metrics: Option<SystemMetrics>,
     /// Whether the Telemetry & Gate Control panel is open.
+    history_minutes: u64,
+    history: serde_json::Value,
     pub telemetry_open: bool,
     /// Whether `workspace-filter` currently holds keyboard focus (set on filter
     /// press/input, cleared on tab/workspace/terminal focus so Esc/Cancel restores it).
@@ -975,6 +982,9 @@ impl Hangar {
 
             close_confirm: None,
             app_settings_open: false,
+            rush_version: None,
+            rush_query: 0,
+            rush_results: None,
             tab_settings_open: false,
             quit_dialog: None,
             quit_confirmed: false,
@@ -992,6 +1002,8 @@ impl Hangar {
             picker: None,
             telemetry: None,
             sys_metrics: None,
+            history_minutes: 30,
+            history: serde_json::Value::Null,
             telemetry_open: false,
             filter_focused: Cell::new(false),
             telemetry_scroll: 0,
@@ -2591,7 +2603,35 @@ fn window(
         if sessions.is_daemon_connected() {
             sessions.save_daemon_layout(hangar.daemon_layout());
         }
+        let (rush_results, versions) = cx.channel();
+        hangar.rush_results = Some(rush_results);
         let (state, set_state) = signal(hangar);
+        let (history_tx, history_rx) = cx.channel();
+        let (select, requests) = std::sync::mpsc::channel();
+        let history_dir = sessions.rush_runtime_dir();
+        std::thread::spawn(move || {
+            rush_bridge::history_worker(&history_dir, requests, |row| {
+                history_tx.send(row);
+            })
+        });
+        let last = std::cell::Cell::new(None);
+        effect(move || {
+            let next = state.with(|h| h.telemetry_open.then_some(h.history_minutes));
+            if last.replace(next) != next {
+                let _ = select.send(next);
+            }
+        });
+        cx.receive(history_rx, move |(n, value)| {
+            if state.with(|h| h.telemetry_open && h.history_minutes == n && h.history != value) {
+                set_state.update(|h| h.history = value);
+            }
+        });
+        cx.receive(versions, move |(query, version)| {
+            // Closing and reopening settings can leave an earlier probe in flight.
+            if state.with(|h| h.app_settings_open && h.rush_query == query) {
+                set_state.update(|h| h.rush_version = version);
+            }
+        });
         if sessions.is_daemon_connected() {
             // Covers non-focused RPC opens, reattach and background tabs too.
             let nudge_sessions = Rc::clone(&sessions);
@@ -3852,7 +3892,20 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
             hangar.picker = None;
             hangar.tab_settings_open = false;
             hangar.hive = None;
-            hangar.app_settings_open = true;
+            if !hangar.app_settings_open {
+                hangar.app_settings_open = true;
+                if let Some(results) = hangar.rush_results.clone() {
+                    hangar.rush_query += 1;
+                    let query = hangar.rush_query;
+                    hangar.rush_version = std::thread::Builder::new()
+                        .name("rush version".into())
+                        .spawn(move || {
+                            results.send((query, build_info::rush_version()));
+                        })
+                        .ok()
+                        .map(|_| "Checking…".into());
+                }
+            }
         });
     })
 }
@@ -4832,9 +4885,8 @@ fn shortcuts(
             to(Hangar::next_tab),
         ));
     }
-    // Bind ⌘C / ⌘V as window shortcuts when no modal dialog or search bar is
-    // open so Surface's macOS ASCII layout translation handles Copy/Paste in
-    // the terminal even under non-Latin / Chinese IMEs (e.g. Zhuyin).
+    // Fallback when focus is outside a text field. The terminal's own
+    // hidden IME field handles clipboard chords in Live::input_view.
     if state.with(|hangar| !hangar.has_modal_open() && !hangar.search_open) {
         let ui_copy = ui.clone();
         shortcuts.push(Shortcut::new(

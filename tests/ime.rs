@@ -10,7 +10,7 @@ use std::time::Duration;
 use hangar::terminal::SpawnOptions;
 use support::*;
 use surface::CellFlags;
-use surface_app::{ImeEvent, Key, KeyPress, Modifiers};
+use surface_app::{ImeEvent, Key, KeyOutcome, KeyPress, KeyStroke, Modifiers};
 
 /// What is composed before "你" is chosen.
 const PREEDIT: &str = "ㄋㄧˇ";
@@ -330,5 +330,195 @@ fn shift_enter_and_option_chords_do_not_bypass_active_composition() {
         Routed::Composing
     );
     window.ime(ImeEvent::Cancel);
+    assert_nothing_was_sent(&mut window, 0);
+}
+
+// Drive the same route as the macOS host. A non-Latin input source may
+// report a logical character or only a physical key.
+fn layout_key(
+    window: &mut Window,
+    symbol: Option<&str>,
+    latin: &str,
+    mods: Modifiers,
+) -> KeyOutcome {
+    let stroke = match symbol {
+        Some(s) => KeyStroke::new(Some(Key::Character(s.into())), mods).with_text(s),
+        None => KeyStroke::new(None, mods),
+    };
+    window
+        .runtime_mut()
+        .key_stroke(&stroke, || Some(Key::Character(latin.into())))
+        .unwrap()
+}
+
+fn command() -> Modifiers {
+    Modifiers {
+        meta: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn zhuyin_command_c_copies_the_grid_selection() {
+    let mut window = Window::sh("echo 'hello world'; read line");
+    window.see("hello world");
+    window.pointer(down, 0., 0.);
+    window.pointer(moved, 4., 0.);
+    window.pointer(up, 4., 0.);
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    for logical in [Some("ㄏ"), None] {
+        window.clipboard.set_text("before").unwrap();
+        let result = layout_key(&mut window, logical, "c", command());
+        assert!(matches!(result, KeyOutcome::Consumed), "{result:?}");
+        assert_eq!(window.clipboard.get_text(), Ok(Some("hello".into())));
+    }
+
+    window.pointer(down, 1., 0.);
+    window.pointer(up, 1., 0.);
+    window.clipboard.set_text("keep").unwrap();
+    assert!(matches!(
+        layout_key(&mut window, Some("ㄏ"), "c", command()),
+        KeyOutcome::Consumed
+    ));
+    assert_eq!(window.clipboard.get_text(), Ok(Some("keep".into())));
+}
+
+#[test]
+fn zhuyin_command_v_uses_terminal_bracketed_paste_once() {
+    let scratch = Scratch::new("ime-paste");
+    let out = scratch.0.join("bytes");
+    let expected = "\x1b[200~你好\r世界\x1b[201~.";
+    for logical in [Some("ㄒ"), None] {
+        let script = "stty raw -echo; printf '\\033[?2004hready\\r\\n'; \
+                         head -c \"$COUNT\" > \"$OUT\"; echo end; read x";
+        let options = sh(script)
+            .env("COUNT", expected.len().to_string())
+            .env("OUT", &out);
+        let mut window = Window::open(Ok(options));
+        window.see("ready");
+        window.clipboard.set_text("你好\n世界").unwrap();
+        let result = layout_key(&mut window, logical, "v", command());
+        assert!(matches!(result, KeyOutcome::Consumed), "{result:?}");
+        // A duplicate paste would arrive before the full stop.
+        window.type_text(".");
+        window.see("end");
+        assert_eq!(std::fs::read(&out).unwrap(), expected.as_bytes());
+        assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    }
+}
+
+#[test]
+fn zhuyin_control_chords_still_send_terminal_bytes() {
+    let mut window =
+        Window::sh("stty raw -echo; echo ready; head -c 3 | od -An -tx1; echo end; read x");
+    window.see("ready");
+    window.clipboard.set_text("keep").unwrap();
+    let control = Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    for (symbol, latin) in [("ㄏ", "c"), ("ㄒ", "v")] {
+        assert!(matches!(
+            layout_key(&mut window, Some(symbol), latin, control),
+            KeyOutcome::Consumed
+        ));
+    }
+    window.type_text(".");
+    window.see("end");
+    assert_eq!(bytes_on(&window.grid().text()), "03 16 2e");
+    assert_eq!(window.clipboard.get_text(), Ok(Some("keep".into())));
+}
+
+#[test]
+fn zhuyin_typing_and_preedit_keep_their_own_keys() {
+    let mut window = Window::sh(&reads(4));
+    window.see("ready");
+    window.clipboard.set_text("keep").unwrap();
+    for (symbol, latin) in [("ㄏ", "c"), ("ㄒ", "v")] {
+        let outcome = layout_key(&mut window, Some(symbol), latin, Modifiers::default());
+        assert!(
+            matches!(outcome, KeyOutcome::Dispatch(surface_app::Event::Text(t)) if t == symbol)
+        );
+    }
+    window.preedit(PREEDIT);
+    for (symbol, latin) in [("ㄏ", "c"), ("ㄒ", "v")] {
+        assert!(matches!(
+            layout_key(&mut window, Some(symbol), latin, command()),
+            KeyOutcome::Composing
+        ));
+    }
+    assert!(window.composing() && window.draws(PREEDIT));
+    window.ime(commit("你"));
+    window.type_text(".");
+    window.see("end");
+    assert_eq!(bytes_on(&window.grid().text()), "e4 bd a0 2e");
+    assert_eq!(window.clipboard.get_text(), Ok(Some("keep".into())));
+}
+
+#[test]
+fn zhuyin_clipboard_chords_stay_in_search_and_dialog_fields() {
+    let mut window = Window::sh(&reads(1));
+    window.see("ready");
+    window.clipboard.set_text("keep").unwrap();
+    window.chord("f");
+    for field in ["terminal-search-input", "workspace-name"] {
+        if field == "workspace-name" {
+            window.key(Key::Escape, Modifiers::default());
+            window.draw();
+            window.press("new-workspace");
+            window.press(field);
+        }
+        assert_eq!(window.runtime().focused(), Some(field));
+        assert!(matches!(
+            layout_key(&mut window, Some("ㄏ"), "c", command()),
+            KeyOutcome::Copy
+        ));
+        assert!(matches!(
+            layout_key(&mut window, Some("ㄒ"), "v", command()),
+            KeyOutcome::Paste
+        ));
+    }
+    window.press("new-workspace-dialog-cancel");
+    assert_nothing_was_sent(&mut window, 0);
+}
+
+#[test]
+fn zhuyin_paste_on_the_screen_restores_terminal_input_focus() {
+    let mut window = Window::sh(&reads(2));
+    window.see("ready");
+    window.clipboard.set_text("v").unwrap();
+    window.press("terminal-screen-0");
+    assert_eq!(window.runtime().focused(), Some("terminal-screen-0"));
+    let outcome = layout_key(&mut window, Some("ㄒ"), "v", command());
+    assert!(matches!(outcome, KeyOutcome::Consumed), "{outcome:?}");
+    window.draw();
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    window.type_text(".");
+    window.see("end");
+    assert_eq!(bytes_on(&window.grid().text()), "76 2e");
+}
+
+#[test]
+fn zhuyin_command_with_extra_modifiers_bypasses_terminal_clipboard_actions() {
+    let mut window = Window::sh(&reads(1));
+    window.see("ready");
+    window.clipboard.set_text("keep").unwrap();
+    for mods in [
+        Modifiers {
+            shift: true,
+            ..command()
+        },
+        Modifiers {
+            alt: true,
+            ..command()
+        },
+        Modifiers {
+            control: true,
+            ..command()
+        },
+    ] {
+        let outcome = layout_key(&mut window, Some("ㄒ"), "v", mods);
+        assert!(!matches!(outcome, KeyOutcome::Consumed), "{mods:?}");
+    }
     assert_nothing_was_sent(&mut window, 0);
 }

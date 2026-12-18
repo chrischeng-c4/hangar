@@ -2073,3 +2073,92 @@ esac
         .unwrap();
     assert!(!out.status.success() && out.stdout.is_empty());
 }
+
+/// Keep a GUI-owned private PTY open across a real Rush daemon handoff.
+/// The old daemon is idle because the fixture opens the CLI directly.
+#[test]
+#[ignore = "requires TEST_RUSH_OLD and TEST_RUSH_NEW protocol 2 executables"]
+fn tty_survives_rush_upgrade_while_waiting() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use surface_app::{Event, Key, KeyPress, Modifiers};
+    struct Service(std::process::Child);
+    impl Drop for Service {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let tmp = TempDir::new("upgrade");
+    let dir = tmp.path();
+    let runtime = PathBuf::from(format!("/tmp/hangar-tty-upgrade-{}", std::process::id()));
+    fs::create_dir(&runtime).unwrap();
+    let socket = runtime.join("rpc.sock");
+    let rpc = |op: &str, pid: u32| {
+        let mut s = UnixStream::connect(&socket).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        writeln!(s, "{}", json!({"op":op,"pid":pid,"limit":17})).unwrap();
+        let mut resp = String::new();
+        BufReader::new(s).read_line(&mut resp).unwrap();
+        serde_json::from_str::<Value>(&resp).unwrap()
+    };
+    let start = |key: &str| {
+        let mut cmd = Command::new(std::env::var_os(key).unwrap());
+        cmd.arg("--daemon").arg("--dir").arg(&runtime);
+        if key == "TEST_RUSH_NEW" {
+            cmd.arg("--candidate");
+        }
+        let mut service = Service(cmd.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(&socket).is_err() {
+            assert!(Instant::now() < deadline && service.0.try_wait().unwrap().is_none());
+            thread::sleep(Duration::from_millis(20));
+        }
+        service
+    };
+    let mut old = start("TEST_RUSH_OLD");
+    let pid = old.0.id();
+    let before = rpc("status", pid);
+    assert_eq!(before["daemon_pid"], pid);
+    assert_eq!(rpc("set_gate", pid)["ok"], true);
+    let mut win = ControlWindow::open("upgrade", None);
+    let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
+        .as_u64()
+        .unwrap();
+    let mut cli = start_tty(
+        &win,
+        dir,
+        caller,
+        "stty -echo; echo once >> ready; read -r value; test \"$value\" = private-fixture",
+    );
+    let tty = wait_for_tty(&mut win, &dir.join("ready"));
+    let deadline = Instant::now() + Duration::from_secs(16);
+    while Instant::now() < deadline {
+        win.harness.take_wake(Duration::from_millis(40));
+    }
+    assert_eq!(rpc("prepare_upgrade", pid)["ok"], true);
+    assert_eq!(rpc("shutdown_for_upgrade", pid)["ok"], true);
+    assert!(old.0.wait().unwrap().success());
+    let new = start("TEST_RUSH_NEW");
+    let next = new.0.id();
+    let after = rpc("status", next);
+    assert_ne!(before["build"]["build_id"], after["build"]["build_id"]);
+    assert_eq!(after["state_ok"], true);
+    assert_eq!(after["gate_limit"], 17);
+    assert_eq!(rpc("activate", next)["ok"], true);
+    assert!(cli.try_wait().unwrap().is_none());
+    assert_eq!(
+        win.rpc_ok("tab.status", json!({"session_id":tty}))["session_id"],
+        tty
+    );
+    let rt = win.harness.runtime_mut();
+    rt.dispatch(Event::Text("private-fixture".into())).unwrap();
+    assert!(rt
+        .key(&KeyPress::new(Key::Enter, Modifiers::default()))
+        .unwrap());
+    let status = tty_result(&mut win, cli, 0);
+    assert!(!status.contains("private-fixture"));
+    assert_eq!(fs::read_to_string(dir.join("ready")).unwrap(), "once\n");
+    drop(new);
+    fs::remove_dir_all(runtime).unwrap();
+}

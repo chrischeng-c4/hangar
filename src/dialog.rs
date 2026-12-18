@@ -932,8 +932,74 @@ fn feature_flag_card(title: &str, subtitle: &str, segments: V) -> V {
     .children([header, segments])
 }
 
+fn build_versions(app: &Hangar) -> V {
+    let rush = app.rush_version.as_deref();
+    use crate::build_info::{components, HANGAR};
+
+    let rows = std::iter::once(("Hangar", HANGAR))
+        .chain(components(rush))
+        .map(|(name, version)| {
+            inline(
+                8.,
+                [
+                    medium(name, 12., ON_SURFACE),
+                    spacer(),
+                    mono(&version.to_string(), 12., ON_SURFACE_VARIANT),
+                ],
+            )
+        });
+    View::new(
+        Node::new(Role::Group, "Build versions")
+            .id("app-build-versions")
+            .styled(
+                Style::column()
+                    .width(Length::Percent(1.))
+                    .gap(6.)
+                    .padding(12.)
+                    .radius(12.)
+                    .background(SURFACE_HIGH),
+            ),
+    )
+    .children(rows.chain(std::iter::once({
+        let snap = app.telemetry.as_ref();
+        let build = snap.map(|s| &s.build);
+        let state = match snap {
+            None => "Unavailable",
+            Some(s) if s.sync_state.is_empty() => "Restart required · hangard",
+            Some(_)
+                if option_env!("HANGAR_RUSH_SHA").is_some_and(|expected| {
+                    rush.and_then(|r| r.split_once('@'))
+                        .is_none_or(|(_, id)| id != expected)
+                }) =>
+            {
+                "Mismatch"
+            }
+            Some(s) => &s.sync_state,
+        };
+        let version = build
+            .and_then(|b| b["version"].as_str())
+            .unwrap_or("unknown");
+        let sha = build
+            .and_then(|b| b["build_id"].as_str())
+            .unwrap_or("unknown");
+        let detail = if build.is_some_and(|b| b["version"].is_string()) {
+            format!("{version} ({sha:.8}) · {state}")
+        } else {
+            state.to_string()
+        };
+        inline(
+            8.,
+            [
+                medium("Rush daemon", 12., ON_SURFACE),
+                spacer(),
+                mono(&detail, 11., ON_SURFACE_VARIANT),
+            ],
+        )
+    })))
+}
+
 /// App Settings dialog (`⌘,` / sidebar `Settings`) — Stitch screen
-/// `050e7fceadef428a8b91bb43dd44de2a`. Houses Global Feature Flags (`Off | On`).
+/// `050e7fceadef428a8b91bb43dd44de2a`. Shows feature flags and build versions.
 pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     if !app.app_settings_open {
         return None;
@@ -966,17 +1032,12 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     let auto_nudge_row = feature_flag_row_2(
         "app-auto-nudge",
         "Auto-Ask Nudge",
-        "Global default for workspaces set to Inherit. Auto-nudges Claude Code to use AskUserQuestion.",
+        "Remind Claude Code to use AskUserQuestion. Workspaces and tabs can override this default.",
         app.features.auto_nudge,
         move |enabled| {
             let ui = ui_flag.clone();
             action(move || crate::set_global_auto_nudge(state, &ui, enabled))
         },
-    );
-    let note = text(
-        "Individual workspaces and tabs can override defaults with Inherit / On / Off.",
-        11.,
-        ON_SURFACE_VARIANT,
     );
     let close_btn = View::new(
         Node::new(Role::Button, "Close")
@@ -1015,41 +1076,61 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     }
     let footer = inline(8., footer);
 
-    let width = 480_f32.min((app.window.0 - 32.).max(360.));
-    let left = ((app.window.0 - width) / 2.).max(16.);
-    let top = ((app.window.1 - 280.) / 2.).max(48.);
+    let (padding, spacing) = if app.window.1 < 460. {
+        (12., 6.)
+    } else {
+        (24., 14.)
+    };
+    let width = (app.window.0 - 32.).clamp(280., 480.);
+    // The header and close button stay visible when the window is short.
+    let chrome = 24. + 36. + 2. * (padding + spacing);
+    let body = View::new(
+        Node::new(Role::Group, "Settings and build versions")
+            .id("app-settings-body")
+            .styled(Style {
+                max_height: Length::Px((app.window.1 - 24. - chrome).max(0.)),
+                ..Style::column().clip(true)
+            }),
+    )
+    .children([group(
+        "",
+        Style::column().gap(spacing),
+        [
+            section_heading,
+            auto_nudge_row,
+            group(
+                "",
+                Style::column().gap(6.),
+                [
+                    mono("BUILD VERSIONS", 11., ON_SURFACE_VARIANT),
+                    build_versions(app),
+                ],
+            ),
+        ],
+    )])
+    .vertical_touch_scroll()
+    .accessibility_scroll_pages();
     let panel = View::new(
         Node::new(Role::Dialog, "App settings")
             .id("app-settings-dialog")
             .styled(
                 Style::column()
                     .width(Length::Px(width))
-                    .padding(24.)
-                    .gap(14.)
+                    .padding(padding)
+                    .gap(spacing)
                     .radius(16.)
                     .background(DIALOG)
-                    .foreground(ON_SURFACE)
-                    .absolute(Insets {
-                        left: Length::Px(left),
-                        top: Length::Px(top),
-                        right: Length::Auto,
-                        bottom: Length::Auto,
-                    }),
+                    .foreground(ON_SURFACE),
             ),
     )
-    .children([
-        header,
-        section_heading,
-        auto_nudge_row,
-        note,
-        gap(4.),
-        footer,
-    ]);
+    .children([header, body, footer]);
 
     let backdrop = Node::new(Role::Group, "")
         .id("app-settings-backdrop")
         .styled(
-            Style::default()
+            Style::column()
+                .align(Align::Center)
+                .justify(Align::Center)
                 .background(Color(0, 0, 0, 153))
                 .absolute(Insets::all(0.)),
         );

@@ -45,7 +45,7 @@ hangar pipeline list
 
 ## 讓 Agent 提交流程
 
-三種 CLI 都能呼叫 `hangar pipeline`。支援 MCP 的 Agent 也可以透過本機 stdio server `hangar mcp` 使用 [七個 pipeline 工具](control-plane.md#exposed-mcp-tools-31-tools)。MCP 不需要控制 GUI 分頁，也不提供編輯 Profile 或執行任意 shell 的工具來設定流程。
+三種 CLI 都能呼叫 `hangar pipeline`。支援 MCP 的 Agent 也可以透過本機 stdio server `hangar mcp` 使用 [七個 pipeline 工具](control-plane.md#exposed-mcp-tools-34-tools)。MCP 不需要控制 GUI 分頁，也不提供編輯 Profile 或執行任意 shell 的工具來設定流程。
 
 以下工作會先產生規格，平行開發兩部分，再測試和審查整合後的結果。可將 JSON 存為 `pipeline.json`，執行 `hangar pipeline submit pipeline.json --key login-1`。輸入檔名為 `-` 時從 stdin 讀取。
 

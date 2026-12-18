@@ -1160,6 +1160,94 @@ fn adjacent_command_buttons_stay_inside_their_own_terminal_rows() {
 }
 
 #[test]
+fn command_actions_highlight_only_the_hovered_command_and_its_wrapped_rows() {
+    use surface::{ExtendedPaintOp, PaintOp};
+    use surface_app::Event;
+
+    let mut window = Window::tabs_with_undo_grace(
+        &[concat!(
+            "stty -echo; printf '\\033[38;2;181;191;255m! echo first\\n! echo second --mode preview\\033[0m\\n",
+            "- 在 Web 查看畫面\\n\\n  ! echo third\\n    --option value\\n\\nREADY\\n'; read x",
+        )],
+        Duration::ZERO,
+    );
+    window.see("READY");
+    let grid = window.grid();
+    let height = grid.row_height();
+    let (left, top) = window.origin_of(0);
+    let highlights = |window: &mut Window| {
+        let frame = window
+            .runtime_mut()
+            .render_extended(1000., 600., &mut Metrics)
+            .unwrap();
+        frame
+            .ops()
+            .iter()
+            .filter_map(|op| {
+                let ExtendedPaintOp::Legacy(PaintOp::Quad {
+                    rect, clip, color, ..
+                }) = op
+                else {
+                    return None;
+                };
+                let visible = rect.intersect(*clip);
+                (visible.x <= left + 1.
+                    && visible.width > 300.
+                    && visible.y >= top
+                    && visible.y < top + 6. * height
+                    && color.3 > 0
+                    && color.3 <= 25)
+                    .then_some(visible)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(highlights(&mut window).is_empty());
+    for (key, start_row, rows) in [
+        ("bang-run-0-0", 0, 1),
+        ("bang-copy-0-0", 0, 1),
+        ("bang-run-0-1", 1, 1),
+        ("bang-copy-0-1", 1, 1),
+        ("bang-run-0-2", 4, 2),
+        ("bang-copy-0-2", 4, 2),
+    ] {
+        let point = button_center(&window, key);
+        button_pointer(&mut window, point, PointerPhase::Move);
+        let marks = highlights(&mut window);
+        assert_eq!(marks.len(), 1, "{key} {marks:?}");
+        assert_eq!(marks[0].y, top + start_row as f32 * height);
+        assert_eq!(marks[0].height, rows as f32 * height);
+        let runtime = window.runtime();
+        let dom = runtime.dom();
+        assert_eq!(
+            runtime
+                .computed()
+                .unwrap()
+                .hit_test(dom, left + 50., marks[0].y),
+            dom.by_id("terminal-screen-0")
+        );
+        assert!(window.grid().shares_cells(&grid));
+        assert_eq!(runtime.focused(), Some("terminal-input-0"));
+    }
+    window
+        .runtime_mut()
+        .dispatch(Event::PointerMove {
+            x: left + 50.,
+            y: top + 4.5 * height,
+        })
+        .unwrap();
+    assert!(
+        highlights(&mut window).is_empty(),
+        "text itself is not a button"
+    );
+    let point = button_center(&window, "bang-run-0-1");
+    button_pointer(&mut window, point, PointerPhase::Move);
+    assert_eq!(highlights(&mut window).len(), 1);
+    window.runtime_mut().dispatch(Event::PointerLeave).unwrap();
+    assert!(highlights(&mut window).is_empty());
+    assert_eq!(window.clipboard.get_text(), Ok(None));
+}
+
+#[test]
 fn command_actions_cancel_a_held_click_if_the_command_changes() {
     // The new command reuses the same row and overlay index. Only a fresh
     // click on it should copy or send it, even while terminal output streams.
@@ -1200,6 +1288,97 @@ fn command_actions_cancel_a_held_click_if_the_command_changes() {
             window.see("fresh=<echo other>");
         }
     }
+}
+
+#[test]
+fn run_and_copy_use_only_the_suggestion_before_the_next_bullet() {
+    // Capture the bytes sent by Run as data, without executing them.
+    let mut window = Window::sh(concat!(
+        "stty -echo; printf '  ! echo first\\n  ! echo second --mode preview\\n",
+        "  - 其他事項在下方\\n\\nREADY\\n'; ",
+        "IFS= read -r cmd; printf 'received=<%s>\\n' \"$cmd\"; ",
+        "IFS= read -r cmd; printf 'clicked=<%s>\\n' \"$cmd\"; read end",
+    ));
+    window.see("READY");
+    window.press("bang-copy-0-1");
+    assert_eq!(
+        window.clipboard.get_text(),
+        Ok(Some("echo second --mode preview".into()))
+    );
+    window.press("bang-run-0-1");
+    window.see("received=<echo second --mode preview>");
+    let meta = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    for (phase, count) in [(PointerPhase::Down, 1), (PointerPhase::Up, 0)] {
+        window.pointer_raw(phase, Some(PointerButton::Primary), 6., 1., meta, count);
+    }
+    window.enter();
+    window.see("clicked=<echo second --mode preview>");
+}
+
+#[test]
+fn second_command_buttons_exclude_the_following_chinese_web_bullet() {
+    // Claude Code paints adjacent suggestions in the accent color and returns
+    // to normal text for the next list item, without leaving a blank line.
+    // Read what Run actually sends. Never execute the captured text.
+    let mut window = Window::tabs_with_undo_grace(
+        &[concat!(
+            "stty -echo; printf '\\033[38;2;181;191;255m! echo first\\n",
+            "! echo demo_01234567-89ab-cdef-0123-456789abcdef --action preview\\033[0m\\n",
+            "- 在 Web 查看畫面，這些說明不屬於指令。\\n\\nREADY\\n'; ",
+            "IFS= read -r cmd; printf 'received=<%s>\\n' \"$cmd\"; read end",
+        )],
+        Duration::ZERO,
+    );
+    window.see("READY");
+    let expected = "echo demo_01234567-89ab-cdef-0123-456789abcdef --action preview";
+    for key in ["bang-copy-0-1", "bang-run-0-1"] {
+        let point = button_center(&window, key);
+        for phase in [PointerPhase::Move, PointerPhase::Down, PointerPhase::Up] {
+            button_pointer(&mut window, point, phase);
+        }
+        assert_eq!(
+            window.clipboard.get_text().unwrap().as_deref(),
+            Some(expected)
+        );
+    }
+    let grid = window.see("received=<");
+    let received = format!("received=<{expected}>");
+    assert!(
+        grid.text().lines().any(|line| line.trim() == received),
+        "{}",
+        grid.text()
+    );
+}
+
+#[test]
+fn floating_bang_actions_follow_suggestions_and_disappear_on_submission() {
+    // Write terminal output only. The same command is first suggested, then
+    // redrawn as submitted input, followed by a separate queued command.
+    let mut window = Window::sh(concat!(
+        "stty -echo; printf '  ! echo demo\\n\\nFIRST\\n'; read x; ",
+        "printf '\\033[2J\\033[H\\033[48;2;65;60;65m\\033[35m! \\033[37mecho demo\\033[K\\033[0m\\n\\n",
+        "! echo pending\\n  ⎿  Queued · ctrl+enter to send now\\n\\nSECOND\\n'; read x; ",
+        "printf '\\n  ! echo next\\n\\nTHIRD\\n'; read x",
+    ));
+    window.see("FIRST");
+    assert!(window.has("bang-run-0-0"));
+    assert!(window.has("bang-copy-0-0"));
+    window.enter();
+    let grid = window.see("SECOND");
+    assert!(grid.text().contains("! echo demo"));
+    assert!(grid.text().contains("Queued"));
+    assert!(!window.has("bang-overlay-0-0"));
+    assert!(!window.has("bang-run-0-0"));
+    assert!(!window.has("bang-copy-0-0"));
+    window.enter();
+    window.see("THIRD");
+    assert!(window.has("bang-run-0-0"));
+    assert!(!window.has("bang-overlay-0-1"));
+    window.press("bang-copy-0-0");
+    assert_eq!(window.clipboard.get_text(), Ok(Some("echo next".into())));
 }
 
 #[test]

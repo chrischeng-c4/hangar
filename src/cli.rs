@@ -213,16 +213,32 @@ fn execute_parsed<W: Write, E: Write>(
             0
         }
         Ok(Command::Version { json }) => {
-            let version = env!("CARGO_PKG_VERSION");
-            let sha = env!("HANGAR_GIT_SHA");
+            use crate::build_info::{components, rush_version, HANGAR};
+            let rush = rush_version();
+            let versions = components(rush.as_deref());
             if json {
-                let mut info = json!({ "name": "hangar", "version": version, "git_sha": sha });
+                let mut info = json!({
+                    "name": "hangar",
+                    "version": HANGAR.version,
+                    "git_sha": HANGAR.git_sha,
+                    "expected_rush_sha":option_env!("HANGAR_RUSH_SHA"),
+                });
+                for (name, version) in versions {
+                    info[name.to_ascii_lowercase()] = json!(version);
+                }
                 if crate::instance_name() != "hangar" {
                     info["instance"] = json!(crate::instance_name());
                 }
+                if let Some(sha) = versions[0].1.git_sha {
+                    info["rush"]["git_sha"] = json!(sha.trim_end_matches("-dirty"));
+                    info["rush"]["dirty"] = json!(sha.ends_with("-dirty"));
+                }
                 let _ = writeln!(stdout, "{info}");
             } else {
-                let _ = writeln!(stdout, "hangar {version} ({sha})");
+                let _ = writeln!(stdout, "hangar {HANGAR}");
+                for (name, version) in versions {
+                    let _ = writeln!(stdout, "{name} {version}");
+                }
             }
             0
         }
@@ -2433,12 +2449,13 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "hangar — terminal for running many AI coding agents side by side\n\n",
             "USAGE:\n",
             "  hangar                          Launch the Hangar GUI\n",
+            "  hangar --version [--json]       Show Hangar, Rush, Weave and Surface versions\n",
             "  hangar ws <subcommand>          Manage workspaces (alias: workspace)\n",
             "  hangar tab <subcommand>         Manage terminal tabs\n",
             "  hangar tty -- <program> [args]  Wait for an interactive command in a temporary tab\n",
             "  hangar mcp                      Run MCP JSON-RPC 2.0 server over stdio\n",
             "  hangar help agent               Coordinate workspaces, tabs, and agents\n",
-            "  hangar help [ws|tab|mcp]      Show help\n\n",
+            "  hangar help [ws|tab|mcp]        Show help\n\n",
             "  hangar profile list | current | select <name-or-id> [--json]\n",
             "WORKSPACE COMMANDS:\n",
             "  hangar ws list [--json]\n",
