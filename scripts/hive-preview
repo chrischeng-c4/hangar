@@ -1,0 +1,21 @@
+#!/bin/bash
+# Run this checkout alongside the installed Hangar without touching its sessions.
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+target="${HANGAR_TARGET_DIR:-${CARGO_TARGET_DIR:-/tmp/cargo-target/hangar-hive}}"
+bin="$target/release/hangar"
+if [[ ! -x "$bin" ]]; then
+    echo "Build Hangar first with cargo build --release --locked --target-dir $target" >&2
+    exit 1
+fi
+runtime="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)hangar-hive"
+umask 077
+mkdir -p "$runtime"
+export HANGAR_HIVE_PREVIEW=1
+export HANGAR_PTY_SOCKET="$runtime/pty.sock"
+export HANGAR_SOCKET="$runtime/control.sock"
+export HANGAR_HIVE_HOME="$HOME/Library/Application Support/hangar/hive-preview"
+# Keep the installed Rush bridge and shims out of this second instance.
+export HANGAR_SHELL=/bin/zsh
+export PATH="$target/release:$PATH"
+exec "$bin" "$@"

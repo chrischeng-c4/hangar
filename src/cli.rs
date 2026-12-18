@@ -105,6 +105,7 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
 /// Which help text to display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelpTopic {
+    Pipeline,
     Main,
     Workspace,
     Tab,
@@ -122,6 +123,7 @@ pub struct RpcCall {
 /// Parsed CLI command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    Pipeline(Vec<String>),
     Help(HelpTopic),
     Version { json: bool },
     Mcp,
@@ -195,6 +197,16 @@ fn execute_parsed<W: Write, E: Write>(
             }
             0
         }
+        Ok(Command::Pipeline(args)) => match crate::hive::cli::execute(&args) {
+            Ok(output) => {
+                let _ = writeln!(stdout, "{output}");
+                0
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "hangar pipeline: {err}");
+                1
+            }
+        },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
         Ok(Command::Rpc(call)) => execute_rpc(&call, socket, stdout, stderr),
         Err(err) => {
@@ -218,6 +230,10 @@ pub fn parse_command(
     match sub {
         "help" | "--help" | "-h" => Some(parse_help(rest)),
         "version" | "--version" | "-V" => Some(parse_version(rest)),
+        "pipeline" => Some(Ok(match rest.first().map(String::as_str) {
+            None | Some("help" | "-h" | "--help") => Command::Help(HelpTopic::Pipeline),
+            _ => Command::Pipeline(rest.to_vec()),
+        })),
         "mcp" => Some(parse_mcp(rest)),
         "config" => Some(parse_config(rest)),
         "msg" => Some(parse_msg(rest, default_ws)),
@@ -247,6 +263,7 @@ fn parse_help(args: &[String]) -> Result<Command, String> {
         None => Ok(Command::Help(HelpTopic::Main)),
         Some("ws" | "workspace") if args.len() == 1 => Ok(Command::Help(HelpTopic::Workspace)),
         Some("tab") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tab)),
+        Some("pipeline") if args.len() == 1 => Ok(Command::Help(HelpTopic::Pipeline)),
         Some("mcp") if args.len() == 1 => Ok(Command::Help(HelpTopic::Mcp)),
         Some(other) => Err(format!(
             "unknown help topic '{other}'. Run 'hangar --help' for usage."
@@ -2264,6 +2281,7 @@ fn write_pretty_fallback<W: Write>(result: &Value, out: &mut W) {
 /// Returns usage text for the given [`HelpTopic`].
 pub fn help_text(topic: HelpTopic) -> &'static str {
     match topic {
+        HelpTopic::Pipeline => crate::hive::cli::HELP,
         HelpTopic::Main => concat!(
             "hangar — terminal for running many AI coding agents side by side\n\n",
             "USAGE:\n",
@@ -2271,8 +2289,9 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  hangar --version [--json]       Show Hangar, Rush, Weave and Surface versions\n",
             "  hangar ws <subcommand>          Manage workspaces (alias: workspace)\n",
             "  hangar tab <subcommand>         Manage terminal tabs\n",
+            "  hangar pipeline <subcommand>    Submit and monitor local Hive workflows\n",
             "  hangar mcp                      Run MCP JSON-RPC 2.0 server over stdio\n",
-            "  hangar help [ws|tab|mcp]        Show help\n\n",
+            "  hangar help [ws|tab|mcp|pipeline] Show help\n\n",
             "WORKSPACE COMMANDS:\n",
             "  hangar ws list [--json]\n",
             "  hangar ws create <folder> [--name <name>] [--bg] [--json]\n",
@@ -2337,7 +2356,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "USAGE:\n",
             "  hangar mcp\n\n",
             "Runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdin/stdout,\n",
-            "forwarding tool calls to the running Hangar instance via HANGAR_SOCKET\n",
+            "using HANGAR_PTY_SOCKET for pipelines and HANGAR_SOCKET for GUI tools\n",
             "(default: /tmp/hangar-ctl-<uid>.sock).\n",
         ),
     }

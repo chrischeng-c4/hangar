@@ -22,6 +22,8 @@ mod dialog;
 pub mod discover;
 mod folder;
 mod git_head;
+mod hive;
+mod hive_view;
 mod input;
 pub(crate) mod links;
 mod live;
@@ -788,6 +790,8 @@ pub(crate) struct QuitDialog {
 }
 
 pub struct Hangar {
+    hive: Option<hive_view::Panel>,
+    hive_link: Option<hive_view::Link>,
     pub workspaces: Vec<Workspace>,
     pub selected: usize,
     /// Text of the sidebar filter. It hides rows; it does not change `selected`.
@@ -877,6 +881,8 @@ impl Default for Hangar {
 impl Hangar {
     pub fn new(workspaces: Vec<Workspace>) -> Self {
         Self {
+            hive: None,
+            hive_link: None,
             workspaces,
             selected: 0,
             filter: String::new(),
@@ -918,7 +924,8 @@ impl Hangar {
     }
 
     fn has_modal_open(&self) -> bool {
-        self.form.is_some()
+        self.hive.is_some()
+            || self.form.is_some()
             || self.quick_tab_picker.is_some()
             || self.close_confirm.is_some()
             || self.app_settings_open
@@ -2133,6 +2140,17 @@ pub fn live_app_auto_daemon(
     notifier: Arc<dyn notify::Notifier>,
     socket_path: PathBuf,
 ) -> WeaveApp {
+    // The opt-in preview launcher runs alongside an installed Hangar. Never
+    // restore live sessions from its layout or claim its GUI control socket.
+    let preview =
+        std::env::var_os("HANGAR_HIVE_PREVIEW").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let file = file.map(|path| {
+        if preview {
+            path.with_file_name("hive-preview-workspaces.json")
+        } else {
+            path
+        }
+    });
     let client = match DaemonClient::connect_or_spawn(&socket_path) {
         Ok(client) => Some(Arc::new(client)),
         Err(err) => {
@@ -2143,7 +2161,13 @@ pub fn live_app_auto_daemon(
             None
         }
     };
-    let control_socket = file.as_ref().map(|_| control::default_socket_path());
+    let control_socket = file.as_ref().map(|_| {
+        if preview {
+            control::client_socket_path()
+        } else {
+            control::default_socket_path()
+        }
+    });
     window(
         wake,
         launch,
@@ -2247,6 +2271,12 @@ fn window(
         let (answered, answers) = cx.channel::<Answer>();
         let (telemetry_tx, telemetry_rx) = cx.channel::<TelemetrySnapshot>();
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
+        let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
+        let hive_link = daemon_client.as_ref().map(|client| hive_view::Link {
+            socket: client.socket_path().to_owned(),
+            tx: hive_tx,
+            clipboard: clipboard.clone(),
+        });
         let (control_tx, control_rx) = cx.channel::<control::ControlEnvelope>();
         let control_server = control_socket.and_then(|socket_path| {
             let tx = control_tx.clone();
@@ -2296,6 +2326,7 @@ fn window(
             h.daemon_pid = sessions.daemon_pid();
             h
         };
+        hangar.hive_link = hive_link;
         sessions.set_font_size(hangar.font_size);
         hangar.start_shown(&sessions);
         hangar.resume_saved_claude_tabs(&sessions);
@@ -2402,11 +2433,15 @@ fn window(
                 hangar.telemetry = Some(snapshot);
             });
         });
+        cx.receive(hive_rx, move |reply| {
+            set_state.update(|hangar| hive_view::receive(hangar, reply));
+        });
         let reap_sessions = Rc::clone(&sessions);
         cx.receive(sys_rx, move |snapshot| {
             reap_sessions.reap_expired_parked(Instant::now());
             set_state.update(|hangar| {
                 hangar.sys_metrics = Some(snapshot);
+                hive_view::refresh_if_open(hangar);
             });
         });
         let ctl_sessions = Rc::clone(&sessions);
@@ -3414,6 +3449,7 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
             hangar.workspace_menu = None;
             hangar.workspace_sort_menu = false;
             hangar.picker = None;
+            hangar.hive = None;
             hangar.tab_settings_open = false;
             if !hangar.app_settings_open {
                 hangar.app_settings_open = true;

@@ -217,6 +217,9 @@ pub struct ProgramStatusReply {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum DaemonRequest {
+    Pipeline {
+        request: Box<crate::hive::Request>,
+    },
     Hello {
         client_protocol: u32,
     },
@@ -295,6 +298,7 @@ pub(crate) enum DaemonRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum DaemonResponse {
+    Pipeline { value: serde_json::Value },
     Ok,
     Error { message: String },
     Hello(HelloInfo),
@@ -483,6 +487,8 @@ impl Subscriber {
 /// auto-nudge (`#36`) attach directly onto `Arc<DaemonState>` without
 /// duplicating PTY or session ownership.
 pub struct DaemonState {
+    hive: crate::hive::Service,
+    hive_socket: std::sync::OnceLock<PathBuf>,
     sessions: Mutex<BTreeMap<SessionId, Arc<ManagedSession>>>,
     next_id: AtomicU64,
     started_at: Instant,
@@ -504,6 +510,8 @@ impl Default for DaemonState {
 impl DaemonState {
     pub fn new() -> Self {
         Self {
+            hive: crate::hive::Service::default(),
+            hive_socket: std::sync::OnceLock::new(),
             sessions: Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -699,6 +707,14 @@ impl DaemonState {
             });
         }
         // Unconditionally inject Hangar session identity & control socket env.
+        // A CLI launched in a tab should submit to the daemon owning that tab,
+        // even when it was started with --socket or inherit_env is false.
+        if let Some(socket) = self.hive_socket.get() {
+            let path = std::path::absolute(socket).map_err(|error| error.to_string())?;
+            options
+                .env
+                .push(("HANGAR_PTY_SOCKET".into(), path.into_os_string()));
+        }
         if !options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
             options.env.push((
                 "HANGAR_SOCKET".into(),
@@ -975,6 +991,9 @@ impl DaemonState {
     /// and notifies all subscribers & listeners.
     pub fn shutdown(&self) {
         let first = !self.shutting_down.swap(true, Ordering::AcqRel);
+        // The RPC thread and the accept loop race here. Both must wait for
+        // worker reaping before the daemon's main thread can exit.
+        self.hive.shutdown();
         let drained: Vec<Arc<ManagedSession>> = {
             let mut map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *map).into_values().collect()
@@ -1055,6 +1074,10 @@ impl DaemonServer {
         let listener = UnixListener::bind(&socket_path)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
+        let _ = state.hive_socket.set(socket_path.clone());
+        if let Err(e) = state.hive.recover(&socket_path) {
+            eprintln!("hangard: Hive recovery unavailable: {e}");
+        }
 
         let server_state = Arc::clone(&state);
         let server_path = socket_path.clone();
@@ -1209,6 +1232,19 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>, socket_path: P
 
 fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonResponse {
     match req {
+        DaemonRequest::Pipeline { request } => {
+            if !state.is_shutting_down() {
+                if let Some(socket) = state.hive_socket.get() {
+                    return match state.hive.request(socket, *request) {
+                        Ok(value) => DaemonResponse::Pipeline { value },
+                        Err(message) => DaemonResponse::Error { message },
+                    };
+                }
+            }
+            DaemonResponse::Error {
+                message: "Hive is offline".into(),
+            }
+        }
         DaemonRequest::Hello { client_protocol } => {
             if client_protocol != DAEMON_PROTOCOL_VERSION {
                 return DaemonResponse::Error {

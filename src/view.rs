@@ -282,6 +282,7 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
             .into_iter()
             .chain(dialog(app, state, ui))
             .chain(crate::dialog::app_settings_dialog(app, state, ui))
+            .chain(crate::hive_view::dialog(app, state, ui))
             .chain(crate::dialog::tab_settings_dialog(app, state, ui))
             .chain(crate::dialog::quit_dialog(app, state, ui))
             .chain(tab_list(app, state, ui))
@@ -595,6 +596,25 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
         ],
     )
     .on_press(open_app_settings(state, ui));
+    let pipelines = control(
+        "hive-button",
+        "Pipelines",
+        Style::row()
+            .height(Length::Px(36.))
+            .radius(10.)
+            .gap(8.)
+            .align(Align::Center)
+            .foreground(ON_SURFACE_VARIANT)
+            .state_layer(ON_SURFACE),
+        [
+            pad(10.),
+            symbol("hive-icon", MaterialSymbol::CallSplit, ON_SURFACE_VARIANT),
+            medium("Pipelines", 12., ON_SURFACE_VARIANT),
+            spacer(),
+            pad(10.),
+        ],
+    )
+    .on_press(crate::hive_view::open(state, false));
     let column = group(
         "",
         Style::column().grow(1.).clip(true),
@@ -604,6 +624,7 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
             gap(12.),
             list,
             spacer(),
+            pipelines,
             settings_btn,
             gap(8.),
         ],

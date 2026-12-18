@@ -128,6 +128,7 @@ fn handle_initialize(params: Option<&Value>) -> Value {
 
     json!({
         "protocolVersion": negotiated,
+        "instructions": "For a requested local pipeline, check hangar_pipeline_profiles and use hangar_pipeline_submit once with a stable key. Return the run ID. Leave profile configuration and logins to the user.",
         "capabilities": {
             "tools": {}
         },
@@ -155,7 +156,8 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         );
     };
 
-    let Some(rpc_method) = tool_to_rpc_method(tool_name) else {
+    let pipeline = tool_name.strip_prefix("hangar_pipeline_");
+    let Some(rpc_method) = tool_to_rpc_method(tool_name).or(pipeline) else {
         return jsonrpc_error(
             id,
             ERR_INVALID_PARAMS,
@@ -178,7 +180,11 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         return jsonrpc_result(id, tool_error_result(&validation_err));
     }
 
-    match send_request(socket, rpc_method, Value::Object(args_obj)) {
+    let result = match pipeline {
+        Some(action) => crate::hive::cli::mcp(action, Value::Object(args_obj)),
+        None => send_request(socket, rpc_method, Value::Object(args_obj)),
+    };
+    match result {
         Ok(result) => {
             let text = format_tool_output(tool_name, &result);
             jsonrpc_result(
@@ -449,9 +455,9 @@ fn workspace_selector_schema(description: &str) -> Value {
     })
 }
 
-/// Returns the JSON Schema definitions for all 24 Hangar MCP tools.
+/// Returns the JSON Schema definitions for Hangar MCP tools.
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "hangar_list_workspaces",
             "description": "List all Hangar workspaces with their index, name, folder, selection, pinned state, tab sort mode, tab counts, repository kind, and overall workspace sort mode.",
@@ -862,5 +868,10 @@ pub fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         }
-    ])
+    ]);
+    tools
+        .as_array_mut()
+        .unwrap()
+        .extend(crate::hive::cli::tools());
+    tools
 }

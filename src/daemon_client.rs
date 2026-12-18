@@ -159,8 +159,11 @@ impl DaemonClient {
         match conn.call(&req) {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
-                // Retry once on transient broken-pipe / reconnect except for Shutdown.
-                if matches!(req, DaemonRequest::Shutdown) {
+                // Never replay shutdown or a possibly accepted pipeline action.
+                if matches!(
+                    req,
+                    DaemonRequest::Shutdown | DaemonRequest::Pipeline { .. }
+                ) {
                     return Err(first_err);
                 }
                 if let Ok(mut fresh) = RpcConn::connect(&self.socket_path) {
@@ -181,6 +184,20 @@ impl DaemonClient {
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected hello response: {other:?}"),
+            )),
+        }
+    }
+
+    pub(crate) fn pipeline(&self, request: crate::hive::Request) -> io::Result<serde_json::Value> {
+        match self.request(DaemonRequest::Pipeline {
+            request: Box::new(request),
+        })? {
+            DaemonResponse::Pipeline { value } => Ok(value),
+            DaemonResponse::Error { message } if message.contains("unknown variant") && message.contains("pipeline") =>
+                Err(io::Error::other("This hangard predates Hive. Save active sessions before restarting it, or use a separate HANGAR_PTY_SOCKET.")),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other(
+                "Unexpected Hive response. Update hangard.",
             )),
         }
     }

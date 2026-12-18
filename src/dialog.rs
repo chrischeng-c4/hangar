@@ -961,7 +961,22 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     .children([pad(18.), medium("Close", 13., SURFACE_LOWEST), pad(18.)])
     .cursor(CursorStyle::Pointer)
     .on_press(close());
-    let footer = inline(8., [spacer(), close_btn]);
+    let profiles = View::new(
+        Node::new(Role::Button, "Agent profiles")
+            .id("app-agent-profiles")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .background(SURFACE_HIGH)
+                    .state_layer(ON_SURFACE),
+            ),
+    )
+    .children([pad(14.), medium("Agent profiles", 13., PRIMARY), pad(14.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(crate::hive_view::open(state, true));
+    let footer = inline(8., [profiles, spacer(), close_btn]);
 
     let (padding, spacing) = if app.window.1 < 460. {
         (12., 6.)
