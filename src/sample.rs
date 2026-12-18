@@ -113,6 +113,10 @@ pub fn workspaces() -> Vec<Workspace> {
 pub fn telemetry() -> TelemetrySnapshot {
     TelemetrySnapshot {
         ok: true,
+        build: Default::default(),
+        candidate: false,
+        state_ok: true,
+        sync_state: "Synced".into(),
         daemon_pid: 42180,
         uptime_secs: 3842,
         total_calls: 18420,

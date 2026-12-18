@@ -128,6 +128,12 @@ fn handle_initialize(params: Option<&Value>) -> Value {
 
     json!({
         "protocolVersion": negotiated,
+        "instructions": format!(
+            "{}\nUse `hangar_list_workspaces` and `hangar_discover_workspace` to locate repositories. \
+             Check `hangar_list_tabs` and `hangar_tab_status` before opening a new tab with `hangar_open_tab` (focus=false for background). \
+             Both `hangar_send_message` and `hangar_send_input` submit live input by default.",
+            crate::cli::AGENT_BRIEF,
+        ),
         "capabilities": {
             "tools": {}
         },
@@ -822,7 +828,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_wait_session",
-            "description": "Inspect or wait for a tab's status using numeric session_id or target selector.",
+            "description": "Get a single status snapshot using session_id or target. This call returns immediately.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -835,7 +841,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_send_message",
-            "description": "Send a cross-session message with sender identity to a target tab or '@all' in the workspace.",
+            "description": "Immediately submit a labeled message as terminal input to a tab or '@all' in the workspace. Verify the target agent is ready first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

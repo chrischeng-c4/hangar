@@ -41,6 +41,7 @@ pub mod sys_metrics;
 mod telemetry_view;
 pub mod terminal;
 pub mod transport;
+mod tty;
 mod view;
 mod wake;
 pub mod worktree_diff;
@@ -416,6 +417,8 @@ pub struct Session {
     pub claude_session_id: Option<String>,
     /// Active or restored Claude Code / user session name (e.g. from `/rename`), if any.
     pub session_name: Option<String>,
+    /// Only temporary interactive PTYs have a parent. Never persist them.
+    tty_parent: Option<SessionId>,
     /// True while an auto-resumed `claude --resume <id>` is booting on startup,
     /// preventing early shell output from clearing `claude_session_id`.
     resume_pending: bool,
@@ -458,6 +461,7 @@ impl Session {
             last_active_seq: 0,
             claude_session_id: None,
             session_name: None,
+            tty_parent: None,
             resume_pending: false,
             restored_status_pending: false,
             fallback_dismissed: false,
@@ -544,11 +548,28 @@ impl Workspace {
         self.sessions.iter().take_while(|s| s.pinned).count()
     }
 
+    fn persistent_tabs(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.iter().filter(|s| s.tty_parent.is_none())
+    }
+
+    fn persistent_selection(&self) -> usize {
+        let target = self
+            .current()
+            .and_then(|s| s.tty_parent)
+            .and_then(|id| self.sessions.iter().position(|s| s.live == Some(id)))
+            .unwrap_or(self.selected);
+        self.sessions
+            .iter()
+            .take(target)
+            .filter(|s| s.tty_parent.is_none())
+            .count()
+    }
+
     /// Pins or unpins the tab at `index`, moving it into the pinned/unpinned
     /// partition while keeping `self.selected` tracking the same tab.
     /// Returns the tab's new index, or `None` if `index` is out of range.
     pub fn set_pinned(&mut self, index: usize, pinned: bool) -> Option<usize> {
-        if index >= self.sessions.len() {
+        if index >= self.sessions.len() || self.sessions[index].tty_parent.is_some() {
             return None;
         }
         if self.sessions[index].pinned == pinned {
@@ -843,6 +864,8 @@ pub struct Hangar {
     /// Latest native macOS host + per-session resource snapshot.
     pub sys_metrics: Option<SystemMetrics>,
     /// Whether the Telemetry & Gate Control panel is open.
+    history_minutes: u64,
+    history: serde_json::Value,
     pub telemetry_open: bool,
     /// Whether `workspace-filter` currently holds keyboard focus (set on filter
     /// press/input, cleared on tab/workspace/terminal focus so Esc/Cancel restores it).
@@ -906,6 +929,8 @@ impl Hangar {
             picker: None,
             telemetry: None,
             sys_metrics: None,
+            history_minutes: 30,
+            history: serde_json::Value::Null,
             telemetry_open: false,
             filter_focused: Cell::new(false),
             telemetry_scroll: 0,
@@ -1239,7 +1264,7 @@ impl Hangar {
         let mut sessions = Vec::new();
         for (ws_idx, ws) in self.workspaces.iter().enumerate() {
             for (tab_idx, tab) in ws.sessions.iter().enumerate() {
-                if let Some(id) = tab.live {
+                if let Some(id) = tab.live.filter(|_| tab.tty_parent.is_none()) {
                     let (eff, _) = self.resolve_auto_nudge(ws_idx, tab_idx);
                     sessions.push((id, eff));
                 }
@@ -1466,10 +1491,9 @@ impl Hangar {
                 .map(|w| DaemonWorkspaceLayout {
                     name: w.name.clone(),
                     folder: w.folder.clone(),
-                    selected: w.selected,
+                    selected: w.persistent_selection(),
                     tabs: w
-                        .sessions
-                        .iter()
+                        .persistent_tabs()
                         .map(|s| DaemonTabLayout {
                             folder: s.path.clone(),
                             live: s.live,
@@ -1555,11 +1579,11 @@ impl Hangar {
         let workspace = |workspace: &Workspace| SavedWorkspace {
             name: workspace.name.clone(),
             folder: workspace.folder.clone(),
-            selected: workspace.selected,
+            selected: workspace.persistent_selection(),
             pinned: workspace.pinned,
             tab_sort: workspace.tab_sort,
             features: workspace.features,
-            tabs: workspace.sessions.iter().map(tab).collect(),
+            tabs: workspace.persistent_tabs().map(tab).collect(),
         };
         let font_size =
             ((self.font_size - FONT_SIZE_DEFAULT).abs() > f32::EPSILON).then_some(self.font_size);
@@ -2306,6 +2330,26 @@ fn window(
         let (rush_results, versions) = cx.channel();
         hangar.rush_results = Some(rush_results);
         let (state, set_state) = signal(hangar);
+        let (history_tx, history_rx) = cx.channel();
+        let (select, requests) = std::sync::mpsc::channel();
+        let history_dir = sessions.rush_runtime_dir();
+        std::thread::spawn(move || {
+            rush_bridge::history_worker(&history_dir, requests, |row| {
+                history_tx.send(row);
+            })
+        });
+        let last = std::cell::Cell::new(None);
+        effect(move || {
+            let next = state.with(|h| h.telemetry_open.then_some(h.history_minutes));
+            if last.replace(next) != next {
+                let _ = select.send(next);
+            }
+        });
+        cx.receive(history_rx, move |(n, value)| {
+            if state.with(|h| h.telemetry_open && h.history_minutes == n && h.history != value) {
+                set_state.update(|h| h.history = value);
+            }
+        });
         cx.receive(versions, move |(query, version)| {
             // Closing and reopening settings can leave an earlier probe in flight.
             if state.with(|h| h.app_settings_open && h.rush_query == query) {
@@ -2355,6 +2399,12 @@ fn window(
             if state.with(|hangar| hangar.shown_live() == Some(id)) {
                 live.refresh();
             }
+            if woken_sessions.is_tty(id) {
+                if let Some(exit) = live.exit() {
+                    tty::finish((state, set_state), &woken_sessions, id, Some(exit));
+                }
+                return;
+            }
             woken_sessions.sync_remote_location(id);
             let path = live.folder();
             let branch = live.branch();
@@ -2364,6 +2414,9 @@ fn window(
                 set_state.update(|hangar| hangar.session_moved(id, path, folder, branch));
             }
             let (exit, report) = live.program_status();
+            if exit.is_some() {
+                tty::cancel_children((state, set_state), &woken_sessions, id);
+            }
             let claude_info = live.claude_session();
             let nudge_notice = woken_sessions.take_auto_nudge_notice(id);
             if nudge_notice.is_some()
@@ -3158,6 +3211,14 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
     let ui = ui.clone();
     action(move || {
         if let Some(sessions) = &ui {
+            let target = state.with(|h| {
+                let ws = h.current()?;
+                ws.sessions.get(index.unwrap_or(ws.selected))?.live
+            });
+            if let Some(id) = target.filter(|&id| sessions.is_tty(id)) {
+                tty::finish((state, set_state), sessions, id, None);
+                return;
+            }
             sessions.reap_expired_parked(Instant::now());
         }
         let mut closed_ctx = None;
@@ -3181,6 +3242,7 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         if let Some(sessions) = &ui {
             snapshot_live_session(&mut closed, sessions);
             if let Some(id) = closed.live {
+                tty::cancel_children((state, set_state), sessions, id);
                 if closed.exit.is_some() {
                     sessions.hard_close(id);
                     closed.live = None;
@@ -3506,6 +3568,7 @@ pub(crate) fn set_tab_auto_nudge(
             .workspaces
             .get_mut(ws_idx)
             .and_then(|ws| ws.sessions.get_mut(tab_idx))
+            .filter(|session| session.tty_parent.is_none())
         {
             session.features.auto_nudge = flag;
         }
@@ -4468,6 +4531,10 @@ fn handle_control_request(
     sessions: &Rc<Sessions>,
     envelope: control::ControlEnvelope,
 ) {
+    if envelope.request.method == "tty.run" {
+        tty::handle(shared, sessions, envelope);
+        return;
+    }
     let id = envelope.request.id.clone();
     let result = dispatch_control(
         shared,
@@ -4583,7 +4650,11 @@ fn tab_info_json(
         exit,
         claude_session_id,
         session_name,
-    ) = if let Some(live) = session.live.and_then(|id| sessions.live(id)) {
+    ) = if let Some(live) = session
+        .live
+        .filter(|_| session.tty_parent.is_none())
+        .and_then(|id| sessions.live(id))
+    {
         let live_path = live.folder();
         let live_folder = sessions.shown_folder(&live_path);
         let live_branch = live.branch();
@@ -5194,6 +5265,9 @@ fn rpc_tab_open(
             let existing = state.with(|hangar| {
                 let ws = hangar.workspaces.get(ws_idx)?;
                 ws.sessions.iter().enumerate().find_map(|(tab_idx, s)| {
+                    if s.tty_parent.is_some() {
+                        return None;
+                    }
                     let tab_path = s
                         .live
                         .and_then(|id| sessions.live(id).map(|l| l.folder()))
@@ -5486,6 +5560,9 @@ fn rpc_tab_pin(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let session_id = required_session_id(params)?;
+    if sessions.is_tty(session_id) {
+        return Err("temporary TTY tabs cannot be pinned".into());
+    }
     let requested = match params.get("pinned") {
         None | Some(serde_json::Value::Null) => None,
         Some(val) => match val.as_bool() {
@@ -5534,6 +5611,12 @@ fn rpc_tab_close(
             .as_bool()
             .ok_or_else(|| "'force' must be a boolean".to_owned())?,
     };
+    if sessions.is_tty(session_id) {
+        tty::finish((state, set_state), sessions, session_id, None);
+        return Ok(
+            serde_json::json!({"closed":true,"session_id":session_id,"forced":true,"parked":false}),
+        );
+    }
     sessions.reap_expired_parked(Instant::now());
     let (ws_idx, tab_idx, ws_name, ws_folder, was_selected_ws, is_pinned) = state
         .with(|hangar| {
@@ -5569,6 +5652,7 @@ fn rpc_tab_close(
     });
     let mut parked = false;
     if let Some(mut session) = closed {
+        tty::cancel_children((state, set_state), sessions, session_id);
         snapshot_live_session(&mut session, sessions);
         if force || session.exit.is_some() {
             sessions.hard_close(session_id);
@@ -5778,6 +5862,7 @@ fn rpc_tab_auto_nudge(
         .ok_or_else(|| "parameter 'mode' must be 'inherit', 'on', or 'off'".to_owned())?;
     let (ws_idx, tab_idx, session_id) =
         state.with(|hangar| resolve_target_session(hangar, params))?;
+    sessions.check_control_access(session_id)?;
     set_state.update(|hangar| {
         if let Some(session) = hangar
             .workspaces
@@ -5864,7 +5949,7 @@ fn rpc_msg_send(
                 .iter()
                 .filter_map(|s| {
                     let id = s.live?;
-                    if from_session_id == Some(id) {
+                    if from_session_id == Some(id) || s.tty_parent.is_some() {
                         None
                     } else {
                         Some((id, ws.name.clone()))
@@ -5878,6 +5963,7 @@ fn rpc_msg_send(
             "caller_workspace": caller_ws,
         });
         let (ws_idx, _, id) = state.with(|hangar| resolve_target_session(hangar, &lookup))?;
+        sessions.check_control_access(id)?;
         let ws_name = state.with(|hangar| hangar.workspaces[ws_idx].name.clone());
         vec![(id, ws_name)]
     };
@@ -5979,6 +6065,7 @@ fn rpc_tab_read(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let (_, _, session_id) = state.with(|hangar| resolve_target_session(hangar, params))?;
+    sessions.check_control_access(session_id)?;
     let live = sessions
         .live(session_id)
         .ok_or_else(|| format!("session {session_id} not found"))?;
@@ -6003,6 +6090,7 @@ fn rpc_tab_send(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let (_, _, session_id) = state.with(|hangar| resolve_target_session(hangar, params))?;
+    sessions.check_control_access(session_id)?;
     let text = params
         .get("text")
         .and_then(serde_json::Value::as_str)

@@ -91,6 +91,134 @@ fn cli_passthrough_for_gui_invocations() {
 }
 
 #[test]
+fn tty_requires_a_program_and_preserves_every_argument() {
+    for argv in [
+        &["hangar", "tty"][..],
+        &["hangar", "tty", "--"],
+        &["hangar", "tty", "sh"],
+    ] {
+        assert!(parse_command(&s(argv), None)
+            .expect("tty must not open GUI")
+            .is_err());
+    }
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        run_with_io(
+            &s(&["hangar", "tty", "--help"]),
+            &temp_socket_path("tty-help"),
+            None,
+            &mut out,
+            &mut err
+        ),
+        Some(0)
+    );
+    assert!(String::from_utf8(out).unwrap().contains("hangar tty --"));
+    let server = MockServer::start(
+        "tty-cli",
+        1,
+        |req| json!({"id": req["id"], "ok": true, "result": {"code": 37, "stdout": "private"}}),
+    );
+    let argv = [
+        "hangar",
+        "tty",
+        "--",
+        "tool",
+        "--help",
+        "it's literal",
+        "",
+        "$HOME",
+        "--json",
+    ];
+    let mut out = Vec::new();
+    assert_eq!(
+        run_with_io(&s(&argv), &server.path, None, &mut out, &mut err),
+        Some(37)
+    );
+    let requests = server.finish();
+    assert_eq!(requests[0]["method"], "tty.run");
+    assert_eq!(requests[0]["params"]["argv"], json!(&argv[3..]));
+    let text = String::from_utf8([out, err].concat()).unwrap();
+    assert!(text.contains("exit 37"), "{text}");
+    assert!(!text.contains("private"));
+    assert!(!text.contains("literal"));
+}
+
+#[test]
+fn agent_help_is_offline_and_documents_the_launch_brief() {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = run_with_io(
+        &s(&["hangar", "help", "agent"]),
+        &temp_socket_path("offline-agent"),
+        Some("untrusted-workspace-name"),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(status, Some(0), "{}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty());
+    let help = String::from_utf8(out).unwrap();
+    let brief = include_str!("../docs/agent-context.md");
+    assert!(help.starts_with(brief));
+    assert!(!help.contains("untrusted-workspace-name"));
+    assert!(hangar::cli::help_text(HelpTopic::Main).contains("hangar help agent"));
+    assert!(
+        parse_command(&s(&["hangar", "help", "agent", "extra"]), None)
+            .unwrap()
+            .is_err()
+    );
+    for command in [
+        "hangar ws discover",
+        "hangar tab status \"$HANGAR_SESSION_ID\"",
+        "hangar tab list",
+        "hangar tab open",
+        "hangar msg send",
+        "hangar help agent",
+    ] {
+        assert!(brief.contains(command), "missing {command}");
+    }
+    for example in [
+        "hangar ws create",
+        "--cmd 'claude --name",
+        "--worktree",
+        "hangar tab read",
+        "--no-enter",
+        "hangar msg history",
+        "hangar tab open --cwd \"$PWD\" --cmd 'tool login'",
+    ] {
+        assert!(help.contains(example), "missing {example}");
+    }
+    assert!(brief.contains("TTY") && brief.contains("foreground tab"));
+}
+
+#[test]
+fn agent_mcp_instructions_are_available_without_a_control_connection() {
+    let mut out = Vec::new();
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-06-18"}});
+    serve_io(
+        Cursor::new(request.to_string()),
+        &mut out,
+        &temp_socket_path("offline-init"),
+    )
+    .unwrap();
+    let response: Value = serde_json::from_slice(&out).unwrap();
+    let instructions = response["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("session_id"));
+    assert!(instructions.contains("hangar_list_tabs"));
+    assert!(instructions.contains("hangar_open_tab"));
+    assert!(instructions.contains("hangar_send_message"));
+    assert!(instructions.contains("untrusted"));
+    let tools = hangar::mcp::tool_definitions();
+    for name in instructions.split('`').filter(|s| s.starts_with("hangar_")) {
+        assert!(
+            tools.as_array().unwrap().iter().any(|t| t["name"] == name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn cli_parses_help_and_mcp() {
     assert_eq!(
         parse_command(&s(&["hangar", "--help"]), None),

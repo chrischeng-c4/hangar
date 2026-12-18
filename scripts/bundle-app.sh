@@ -27,6 +27,7 @@ set -euo pipefail
 #
 # Environment overrides:
 #   HANGAR_DIR        Path to hangar repo (auto-detected when run from hangar/scripts/)
+#   RUSH_SHA          Required Rush revision (default: Rush checkout HEAD)
 #   RUSH_DIR          Path to rush repo (defaults to sibling of HANGAR_DIR)
 #   HANGAR_TARGET_DIR Cargo target dir for hangar (default: per checkout, see above)
 #   RUSH_TARGET_DIR   Cargo target dir for rush (default: per hangar checkout, see above)
@@ -531,13 +532,18 @@ if [[ ! -x "$RUSH_BIN" ]]; then
     exit 1
 fi
 
-mkdir -p "$HOME/.local/bin"
-RUSH_STAGE="$HOME/.local/bin/.rush.tmp.$$"
-cp "$RUSH_BIN" "$RUSH_STAGE"
-chmod 755 "$RUSH_STAGE"
-sign_path "$RUSH_STAGE" "$RUSH_SIGN_IDENTIFIER"
-mv -f "$RUSH_STAGE" "$HOME/.local/bin/rush"
-echo "==> Installed $HOME/.local/bin/rush (fresh inode)"
+export HANGAR_RUSH_SHA="${RUSH_SHA:-$(git -C "$RUSH_DIR" rev-parse HEAD)}"
+if [[ -d "$RUSH_DIR" && -n "$(git -C "$RUSH_DIR" status --porcelain)" ]]; then
+    echo "error: commit or isolate Rush changes before release" >&2
+    exit 1
+fi
+validate_rush() {
+    "$1" --version --json | python3 -c 'import json,os,sys
+b=json.load(sys.stdin)
+if b.get("git_sha")!=os.environ["HANGAR_RUSH_SHA"] or b.get("dirty") is not False or b.get("protocol_version")!=2:
+    sys.exit("Rush build mismatch or dirty tree")'
+}
+validate_rush "$RUSH_BIN"
 
 # 2. Build (unless --skip-build) and assemble ~/Applications/Hangar.app
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
@@ -554,6 +560,10 @@ if [[ ! -x "$HANGAR_BIN" ]]; then
     echo "error: built hangar binary missing at $HANGAR_BIN" >&2
     exit 1
 fi
+
+"$HANGAR_BIN" --version --json | python3 -c 'import json,os,sys
+if json.load(sys.stdin).get("expected_rush_sha")!=os.environ["HANGAR_RUSH_SHA"]:
+    sys.exit("Hangar does not match the requested Rush build")'
 
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"
@@ -615,6 +625,21 @@ mv -f "$ICNS_DEST_STAGE" "$RESOURCES_DIR/AppIcon.icns"
 sign_path "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
 
+mkdir -p "$HOME/.local/bin"
+RUSH_STAGE="$HOME/.local/bin/.rush.tmp.$$"
+cp "$RUSH_BIN" "$RUSH_STAGE"
+chmod 755 "$RUSH_STAGE"
+sign_path "$RUSH_STAGE" "$RUSH_SIGN_IDENTIFIER"
+validate_rush "$RUSH_STAGE"
+if [[ -x "$HOME/.local/bin/rush" ]]; then
+    cp "$HOME/.local/bin/rush" "$RUSH_STAGE.previous"
+    mv -f "$RUSH_STAGE.previous" "$HOME/.local/bin/rush.previous"
+fi
+mv -f "$RUSH_STAGE" "$HOME/.local/bin/rush"
+echo "==> Installed $HOME/.local/bin/rush (fresh inode)"
+
+printf '%s\n' "$HANGAR_RUSH_SHA" > "$RUSH_STAGE.sha"
+mv -f "$RUSH_STAGE.sha" "$HOME/.local/bin/rush.sha"
 echo "==> Installed and registered $APP_DIR"
 
 # Install CLI symlink ~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar

@@ -874,7 +874,8 @@ fn feature_flag_card(title: &str, subtitle: &str, segments: V) -> V {
     .children([header, segments])
 }
 
-fn build_versions(rush: Option<&str>) -> V {
+fn build_versions(app: &Hangar) -> V {
+    let rush = app.rush_version.as_deref();
     use crate::build_info::{components, HANGAR};
 
     let rows = std::iter::once(("Hangar", HANGAR))
@@ -901,7 +902,42 @@ fn build_versions(rush: Option<&str>) -> V {
                     .background(SURFACE_HIGH),
             ),
     )
-    .children(rows)
+    .children(rows.chain(std::iter::once({
+        let snap = app.telemetry.as_ref();
+        let build = snap.map(|s| &s.build);
+        let state = match snap {
+            None => "Unavailable",
+            Some(s) if s.sync_state.is_empty() => "Restart required · hangard",
+            Some(_)
+                if option_env!("HANGAR_RUSH_SHA").is_some_and(|expected| {
+                    rush.and_then(|r| r.split_once('@'))
+                        .is_none_or(|(_, id)| id != expected)
+                }) =>
+            {
+                "Mismatch"
+            }
+            Some(s) => &s.sync_state,
+        };
+        let version = build
+            .and_then(|b| b["version"].as_str())
+            .unwrap_or("unknown");
+        let sha = build
+            .and_then(|b| b["build_id"].as_str())
+            .unwrap_or("unknown");
+        let detail = if build.is_some_and(|b| b["version"].is_string()) {
+            format!("{version} ({sha:.8}) · {state}")
+        } else {
+            state.to_string()
+        };
+        inline(
+            8.,
+            [
+                medium("Rush daemon", 12., ON_SURFACE),
+                spacer(),
+                mono(&detail, 11., ON_SURFACE_VARIANT),
+            ],
+        )
+    })))
 }
 
 /// App Settings dialog (`⌘,` / sidebar `Settings`) — Stitch screen
@@ -990,7 +1026,7 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
                 Style::column().gap(6.),
                 [
                     mono("BUILD VERSIONS", 11., ON_SURFACE_VARIANT),
-                    build_versions(app.rush_version.as_deref()),
+                    build_versions(app),
                 ],
             ),
         ],

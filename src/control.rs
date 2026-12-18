@@ -22,7 +22,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Timeout for client reads/writes and waiting on UI dispatch.
+/// Timeout for ordinary client reads/writes and waiting on UI dispatch.
+/// A tty.run reply can take as long as the user's interaction.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum size of a single line-delimited JSON request (1 MiB).
@@ -101,6 +102,9 @@ impl ControlResponse {
 pub struct ControlEnvelope {
     pub request: ControlRequest,
     pub reply: mpsc::SyncSender<ControlResponse>,
+    // Identity is local to the connection. A client cannot cancel another
+    // request by reusing its JSON id.
+    pub(crate) tty_client: Option<Arc<AtomicBool>>,
 }
 
 /// Background Unix-domain-socket server that forwards RPCs to the UI loop.
@@ -442,10 +446,41 @@ fn handle_client(
 
         let id = request.id.clone();
         let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
+        let tty_client = (request.method == "tty.run").then(|| Arc::new(AtomicBool::new(false)));
         dispatch(ControlEnvelope {
             request,
             reply: reply_tx,
+            tty_client: tty_client.clone(),
         });
+
+        if let Some(client) = tty_client {
+            // One private command owns this connection until it finishes.
+            // Wait here, never on the GUI thread. No terminal data is streamed.
+            loop {
+                match reply_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(response) => {
+                        let _ = write_response(&stream, &response);
+                        return;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if shutdown.load(Ordering::Acquire) || peer_closed(&stream) {
+                    client.store(true, Ordering::Release);
+                    let (reply, _) = mpsc::sync_channel(1);
+                    dispatch(ControlEnvelope {
+                        request: ControlRequest {
+                            id,
+                            method: "tty.run".into(),
+                            params: Value::Null,
+                        },
+                        reply,
+                        tty_client: Some(client),
+                    });
+                    return;
+                }
+            }
+        }
 
         let response = match reply_rx.recv_timeout(REQUEST_TIMEOUT) {
             Ok(resp) => resp,
@@ -461,6 +496,26 @@ fn handle_client(
             break;
         }
     }
+}
+
+fn peer_closed(stream: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: the stream owns the fd and byte is writable for exactly one
+    // byte. Peek without changing the socket's blocking mode or consuming data.
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            std::ptr::addr_of_mut!(byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    n == 0
+        || (n < 0
+            && !matches!(
+                io::Error::last_os_error().kind(),
+                ErrorKind::WouldBlock | ErrorKind::Interrupted
+            ))
 }
 
 enum ReadLineError {
@@ -512,7 +567,9 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
             socket.display()
         )
     })?;
-    let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
+    if method != "tty.run" {
+        let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
+    }
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
 
     let req = ControlRequest {

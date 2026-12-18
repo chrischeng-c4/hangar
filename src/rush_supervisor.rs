@@ -1,0 +1,288 @@
+// Runs on the single RushBridge polling thread, never on the UI or PTY threads.
+use super::*;
+use serde_json::{json, Value};
+
+#[derive(Default)]
+pub(super) struct Supervisor {
+    pub(super) active_id: String,
+    check: Option<Instant>,
+    state: String,
+    failed: bool,
+}
+fn revision(path: &Path) -> Option<String> {
+    crate::build_info::probe(path)?
+        .split_once('@')
+        .map(|(_, id)| id.to_string())
+}
+fn rpc(dir: &Path, op: &str, pid: u32) -> bool {
+    rpc_roundtrip(dir, &json!({"op":op,"pid":pid}))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .is_some_and(|v| v["ok"] == true)
+}
+fn start(dir: &Path, path: &Path, sha: &str, candidate: bool) -> bool {
+    let Ok(mut child) = Command::new(path)
+        .arg("--daemon")
+        .args(candidate.then_some("--candidate"))
+        .arg("--dir")
+        .arg(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        if let Ok(s) = fetch_status(dir) {
+            if s.ok && s.state_ok && s.daemon_pid == child.id() && s.build["build_id"] == sha {
+                if candidate
+                    && (!s.candidate || !rpc(dir, "activate", s.daemon_pid))
+                    && !fetch_status(dir)
+                        .is_ok_and(|v| v.daemon_pid == child.id() && v.state_ok && !v.candidate)
+                {
+                    continue;
+                }
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Never signal an unrelated PID or a daemon that may have admitted work.
+    if !candidate || fetch_status(dir).is_ok_and(|s| s.daemon_pid == child.id() && !s.candidate) {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    false
+}
+impl Supervisor {
+    pub(super) fn tick(&mut self, dir: &Path, program: &Path, s: &TelemetrySnapshot) -> String {
+        if !s.ok {
+            return "Unavailable".into();
+        }
+        if s.build["protocol_version"] != 2 {
+            return "Restart required".into();
+        }
+        if !s.state_ok {
+            return "Mismatch".into();
+        }
+        if self.failed
+            || (s.build["build_id"] == self.active_id.as_str()
+                && self
+                    .check
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30)))
+        {
+            return self.state.clone();
+        }
+        self.active_id = s.build["build_id"].as_str().unwrap_or_default().into();
+        self.check = Some(Instant::now());
+        self.state = self.check_build(dir, program, s).into();
+        self.state.clone()
+    }
+    fn check_build(&mut self, dir: &Path, program: &Path, s: &TelemetrySnapshot) -> &'static str {
+        let Some(old) = s.build["build_id"].as_str() else {
+            return "Restart required";
+        };
+        let Some(new) = revision(program) else {
+            return "Unavailable";
+        };
+        let manifest = fs::read_to_string(program.with_extension("sha")).ok();
+        let expected = manifest
+            .as_deref()
+            .map(str::trim)
+            .or(option_env!("HANGAR_RUSH_SHA"));
+        if fs::read_to_string(dir.join("upgrade-error"))
+            .is_ok_and(|s| s.starts_with(&format!("Failed {new},")))
+        {
+            self.failed = true;
+            return "Mismatch";
+        }
+        if expected.is_some_and(|id| id != new) || !s.state_ok {
+            return "Mismatch";
+        }
+        if old == new {
+            return if new.ends_with("-dirty") {
+                "Mismatch"
+            } else {
+                "Synced"
+            };
+        }
+        let previous = program.with_extension("previous");
+        if expected.is_none()
+            || new.ends_with("-dirty")
+            || revision(&previous).as_deref() != Some(old)
+            || s.build["state_schema_version"] != 1
+        {
+            return "Restart required";
+        }
+        if !rpc(dir, "prepare_upgrade", s.daemon_pid) {
+            return "Update pending";
+        }
+        if revision(program).as_deref() != Some(&new)
+            || !rpc(dir, "shutdown_for_upgrade", s.daemon_pid)
+        {
+            rpc(dir, "cancel_upgrade", s.daemon_pid);
+            return "Update pending";
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while dir.join("daemon.pid").exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(25))
+        }
+        if !dir.join("daemon.pid").exists() && start(dir, program, &new, true) {
+            self.active_id = new;
+            return "Synced";
+        }
+        self.failed = true;
+        let restored = fetch_status(dir).is_ok_and(|s| s.build["build_id"] == old)
+            || start(dir, &previous, old, false);
+        let _ = fs::write(
+            dir.join("upgrade-error"),
+            format!("Failed {new}, rollback {old}, restored={restored}\n"),
+        );
+        if restored {
+            "Mismatch"
+        } else {
+            "Unavailable"
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn legacy_never_shuts_down() {
+    let s = TelemetrySnapshot {
+        ok: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        Supervisor::default().tick(Path::new("/nonexistent"), Path::new("/missing"), &s),
+        "Restart required"
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires two distinct, clean Rush v2 binaries"]
+fn real_upgrade_and_rollback() {
+    let old = PathBuf::from(std::env::var_os("TEST_RUSH_OLD").unwrap());
+    let new = PathBuf::from(std::env::var_os("TEST_RUSH_NEW").unwrap());
+    check_handoff(&old, &new, Duration::from_millis(10300));
+}
+
+/// Exercise the same supervisor paths on CI without downloading an external build.
+#[cfg(test)]
+#[test]
+fn protocol_handoff_and_rollback() {
+    let dir = PathBuf::from(format!("/tmp/hv1-bin-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let fixture = dir.join("daemon.py");
+    fs::write(&fixture, include_str!("../tests/fixtures/rush_daemon.py")).unwrap();
+    let make = |name: &str| {
+        let exe = dir.join(name);
+        let sha = name.repeat(40);
+        let info = json!({"git_sha":sha,"version":"0.2.0","dirty":false});
+        fs::write(
+            &exe,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo '{info}'
+  exit 0
+fi
+exec /usr/bin/python3 -I '{}' {sha} "$@"
+"#,
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        exe
+    };
+    check_handoff(&make("a"), &make("b"), Duration::ZERO);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+fn check_handoff(old: &Path, new: &Path, delay: Duration) {
+    let old_id = revision(old).unwrap();
+    let id = revision(new).unwrap();
+    assert_ne!(old_id, id);
+    for fail in [true, false] {
+        let dir = PathBuf::from(format!(
+            "/tmp/hv1-{}-{fail}-{}",
+            std::process::id(),
+            delay.as_millis()
+        ));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let program = dir.join("rush");
+        symlink(old, dir.join("rush.previous")).unwrap();
+        if fail {
+            let info = Command::new(new)
+                .args(["--version", "--json"])
+                .output()
+                .unwrap();
+            fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho '{}'\n",
+                    String::from_utf8(info.stdout).unwrap().trim()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        } else {
+            symlink(new, &program).unwrap();
+        }
+        fs::write(dir.join("rush.sha"), &id).unwrap();
+        assert!(start(&dir, old, &old_id, false));
+        set_gate(&dir, 17).unwrap();
+        let before = fetch_status(&dir).unwrap();
+        let mut probe = Supervisor::default();
+        assert_eq!(
+            probe.tick(&dir, &program, &TelemetrySnapshot::default()),
+            "Unavailable"
+        );
+        let mut invalid = before.clone();
+        invalid.state_ok = false;
+        assert_eq!(probe.tick(&dir, &program, &invalid), "Mismatch");
+        fs::write(dir.join("rush.sha"), &old_id).unwrap();
+        assert_eq!(probe.tick(&dir, &program, &before), "Mismatch");
+        fs::write(dir.join("rush.sha"), &id).unwrap();
+        let mut sup = Supervisor::default();
+        assert_eq!(sup.tick(&dir, &program, &before), "Update pending");
+        thread::sleep(delay);
+        sup.check = None;
+        let status = sup.tick(&dir, &program, &before);
+        let after = fetch_status(&dir).unwrap();
+        // This private runtime is created exclusively by the test.
+        unsafe {
+            libc::kill(after.daemon_pid as _, libc::SIGTERM);
+        }
+        assert_eq!(status, if fail { "Mismatch" } else { "Synced" });
+        assert_ne!(before.daemon_pid, after.daemon_pid);
+        assert_eq!(Supervisor::default().tick(&dir, &program, &after), status);
+        assert_eq!(
+            after.build["build_id"],
+            if fail { old_id.as_str() } else { id.as_str() }
+        );
+        assert_eq!(after.gate_limit, 17);
+        assert!(!after.candidate);
+        for _ in 0..100 {
+            if !dir.join("daemon.pid").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

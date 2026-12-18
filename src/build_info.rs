@@ -11,14 +11,18 @@ use crate::{rush_bridge, terminal};
 #[derive(Clone, Copy, serde::Serialize)]
 pub(crate) struct Version<'a> {
     pub version: Option<&'a str>,
-    pub git_sha: Option<&'static str>,
+    pub git_sha: Option<&'a str>,
 }
 
 impl fmt::Display for Version<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.version.unwrap_or("unavailable"))?;
         if let Some(sha) = self.git_sha {
-            write!(f, " ({sha:.8})")?;
+            write!(
+                f,
+                " ({sha:.8}{})",
+                if sha.ends_with("-dirty") { "*" } else { "" }
+            )?;
         }
         Ok(())
     }
@@ -34,8 +38,8 @@ pub(crate) fn components(rush: Option<&str>) -> [(&'static str, Version<'_>); 3]
         (
             "Rush",
             Version {
-                version: rush,
-                git_sha: None,
+                version: rush.map(|v| v.split('@').next().unwrap_or(v)),
+                git_sha: rush.and_then(|v| v.split_once('@').map(|(_, sha)| sha)),
             },
         ),
         (
@@ -67,12 +71,39 @@ pub(crate) fn rush_version() -> Option<String> {
         return None;
     }
 
+    probe(&shell.program)
+}
+pub(crate) fn probe(path: &std::path::Path) -> Option<String> {
+    let line = read_version(path, true).or_else(|| read_version(path, false))?;
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+        let version = validate(v["version"].as_str()?)?;
+        let sha = v["git_sha"].as_str()?;
+        if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(format!(
+                "{version}@{sha}{}",
+                if v["dirty"].as_bool() == Some(false) {
+                    ""
+                } else {
+                    "-dirty"
+                }
+            ));
+        }
+        return Some(version);
+    }
+    validate(
+        line.strip_suffix('\n')
+            .unwrap_or(&line)
+            .strip_prefix("rush ")?,
+    )
+}
+fn read_version(path: &std::path::Path, json: bool) -> Option<String> {
     // A wrapper may hang, flood stdout or leave it open in a descendant.
     // A version fits in the socket buffer. Read only after exit, without blocking.
     let (reader, writer) = UnixStream::pair().ok()?;
     reader.set_nonblocking(true).ok()?;
-    let mut child = Command::new(shell.program)
+    let mut child = Command::new(path)
         .arg("--version")
+        .args(json.then_some("--json"))
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
@@ -96,11 +127,10 @@ pub(crate) fn rush_version() -> Option<String> {
         }
     }
     let mut line = String::new();
-    reader.take(64).read_to_string(&mut line).ok()?;
-    let version = line
-        .strip_suffix('\n')
-        .unwrap_or(&line)
-        .strip_prefix("rush ")?;
+    reader.take(1024).read_to_string(&mut line).ok()?;
+    Some(line)
+}
+fn validate(version: &str) -> Option<String> {
     // Only display a short version, never arbitrary output or control sequences.
     let core = version.split(['-', '+']).next()?;
     let mut fields = core.split('.');

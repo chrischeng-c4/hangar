@@ -180,14 +180,19 @@ pub(crate) fn panel(app: &Hangar, state: Shared, ui: &Ui) -> V {
         .map_or_else(|| "0".to_owned(), |id| id.to_string());
 
     let hardware = host_hardware_cards(sys);
-    let metrics = metric_cards(snap, state, ui);
+    let history = history_bar(app, state, snap);
+    let window = app.history["current"]
+        .is_object()
+        .then(|| window_snapshot(snap, &app.history["current"]));
+    let selected = window.as_ref().unwrap_or(snap);
+    let metrics = metric_cards(selected, state, ui);
     let forms_card = top_forms_card(snap, app.telemetry_scroll, state);
     let right_column = group(
         "Telemetry side cards",
         Style::column().grow(1.).gap(10.).clip(true),
         [
             session_resources_card(app, sys),
-            fallbacks_card(snap),
+            fallbacks_card(selected),
             debug_trace_card(snap, &session_id, state, ui),
         ],
     );
@@ -210,7 +215,7 @@ pub(crate) fn panel(app: &Hangar, state: Shared, ui: &Ui) -> V {
                     .background(SURFACE_LOWEST),
             ),
     )
-    .children([hardware, metrics, split]);
+    .children([hardware, history, metrics, split]);
 
     group(
         "",
@@ -417,16 +422,27 @@ fn metric_cards(snap: &TelemetrySnapshot, state: Shared, ui: &Ui) -> V {
     let no_shell = snap
         .rush_inproc_calls
         .saturating_add(snap.rush_daemon_calls)
-        .saturating_add(snap.rush_ext_calls);
+        .saturating_add(snap.rush_ext_calls)
+        .saturating_add(snap.blocked_calls);
+    let rate = |p: f64| {
+        if snap.total_calls == 0 {
+            "N/A".to_string()
+        } else {
+            format!("{p:.1}%")
+        }
+    };
     let m1 = card(
         "metric-m1",
         "Shell-Free M1 Rate",
         card_style(),
         [
             text("Shell-Free M1 Rate", 11., ON_SURFACE_VARIANT),
-            medium(&format!("{:.1}%", snap.m1_no_shell_pct), 20., DONE),
+            medium(&rate(snap.m1_no_shell_pct), 20., DONE),
             text(
-                &format!("{no_shell} / {} calls bypassed zsh", snap.total_calls),
+                &format!(
+                    "{no_shell} / {} calls bypassed zsh · {} blocked",
+                    snap.total_calls, snap.blocked_calls
+                ),
                 11.,
                 ON_SURFACE_VARIANT,
             ),
@@ -439,7 +455,7 @@ fn metric_cards(snap: &TelemetrySnapshot, state: Shared, ui: &Ui) -> V {
         card_style(),
         [
             text("In-Process M2 Rate", 11., ON_SURFACE_VARIANT),
-            medium(&format!("{:.1}%", snap.m2_inproc_pct), 20., PRIMARY),
+            medium(&rate(snap.m2_inproc_pct), 20., PRIMARY),
             text(
                 &format!(
                     "{} builtins & tools · {} pooled gh",
@@ -451,18 +467,21 @@ fn metric_cards(snap: &TelemetrySnapshot, state: Shared, ui: &Ui) -> V {
         ],
     );
 
-    let saved_s = snap.estimated_saved_cpu_us as f64 / 1_000_000.0;
     let cpu_s = snap.total_cpu_us as f64 / 1_000_000.0;
     let wall_s = snap.total_wall_us as f64 / 1_000_000.0;
     let cpu = card(
         "metric-cpu",
-        "CPU Time Saved",
+        "CPU time",
         card_style(),
         [
-            text("CPU Time Saved", 11., ON_SURFACE_VARIANT),
-            medium(&format!("{saved_s:.1} s"), 20., ON_SURFACE),
+            text("CPU time", 11., ON_SURFACE_VARIANT),
+            medium(&format!("{cpu_s:.2} s"), 20., ON_SURFACE),
             text(
-                &format!("{cpu_s:.1} s actual CPU · {wall_s:.1} s wall"),
+                &format!(
+                    "{wall_s:.1}s wall · {} ext · {} fallback",
+                    snap.rush_ext_calls,
+                    snap.total_calls.saturating_sub(no_shell)
+                ),
                 11.,
                 ON_SURFACE_VARIANT,
             ),
@@ -669,7 +688,7 @@ fn top_forms_card(snap: &TelemetrySnapshot, scroll: usize, (_, set_state): Share
             medium("Top Command Forms", 13., ON_SURFACE),
             spacer(),
             text(
-                &format!("{} shapes", snap.top_forms.len()),
+                &format!("{} shapes · cumulative", snap.top_forms.len()),
                 11.,
                 ON_SURFACE_VARIANT,
             ),
@@ -904,5 +923,210 @@ fn debug_trace_card(snap: &TelemetrySnapshot, session_id: &str, state: Shared, u
                 ON_SURFACE_VARIANT,
             ),
         ],
+    )
+}
+
+#[test]
+fn window_keeps_live_gate() {
+    let live = TelemetrySnapshot {
+        gate_active: 3,
+        total_calls: 500,
+        ..Default::default()
+    };
+    let v = serde_json::json!({"calls":5,"m1":80.0,"m2":20.0,"blocked":1,"reasons":{"legacy":1}});
+    let s = window_snapshot(&live, &v);
+    assert_eq!((s.total_calls, s.gate_active, s.blocked_calls), (5, 3, 1));
+    assert_eq!(s.top_fallbacks[0].count, 1);
+}
+
+fn window_snapshot(live: &TelemetrySnapshot, v: &serde_json::Value) -> TelemetrySnapshot {
+    let n = |k: &str| v[k].as_u64().unwrap_or_default();
+    let mut reasons: Vec<_> = v["reasons"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(reason, count)| FallbackTelemetry {
+            reason: reason.clone(),
+            count: count.as_u64().unwrap_or(0),
+        })
+        .collect();
+    reasons.sort_by_key(|r| std::cmp::Reverse(r.count));
+    TelemetrySnapshot {
+        total_calls: n("calls"),
+        rush_inproc_calls: n("rush_inproc"),
+        rush_daemon_calls: n("rush_daemon"),
+        rush_ext_calls: n("rush_ext"),
+        blocked_calls: n("blocked"),
+        fallback_zsh_calls: n("fallback_zsh"),
+        fallback_bash_calls: n("fallback_bash"),
+        fallback_sh_calls: n("fallback_sh"),
+        total_cpu_us: n("cpu_us"),
+        total_wall_us: n("wall_us"),
+        m1_no_shell_pct: v["m1"].as_f64().unwrap_or_default(),
+        m2_inproc_pct: v["m2"].as_f64().unwrap_or_default(),
+        top_fallbacks: reasons,
+        ..live.clone()
+    }
+}
+fn history_bar(app: &Hangar, state: Shared, snap: &TelemetrySnapshot) -> V {
+    let (_, set) = state;
+    let buttons = [
+        (30, "30m"),
+        (60, "1h"),
+        (1440, "24h"),
+        (10080, "7d"),
+        (0, "Since upgrade"),
+    ]
+    .map(|(m, label)| {
+        let active = m == app.history_minutes;
+        control(
+            &format!("history-{m}"),
+            label,
+            Style::row().padding(6.).radius(8.).background(if active {
+                SECONDARY_CONTAINER
+            } else {
+                SURFACE_HIGH
+            }),
+            [text(
+                label,
+                11.,
+                if active {
+                    ON_SECONDARY_CONTAINER
+                } else {
+                    ON_SURFACE
+                },
+            )],
+        )
+        .on_press(action(move || {
+            set.update(|h| {
+                if h.history_minutes != m {
+                    h.history_minutes = m;
+                    h.history = serde_json::Value::Null;
+                }
+            })
+        }))
+    });
+    let cur = &app.history["current"];
+    let prev = &app.history["previous"];
+    let delta = |k: &str| match (cur[k].as_f64(), prev[k].as_f64()) {
+        (Some(a), Some(b)) => format!("{:+.1} pp", a - b),
+        _ => "N/A".into(),
+    };
+    let comparison = if prev["calls"].as_u64().unwrap_or(0) > 0
+        && cur["calls"].as_u64().unwrap_or(0) > 0
+    {
+        let diff =
+            |k: &str| cur[k].as_f64().unwrap_or_default() - prev[k].as_f64().unwrap_or_default();
+        format!(
+            "vs prior {} min · CPU {:+.2}s · fallback {:+.0}",
+            prev["covered"],
+            diff("cpu_us") / 1e6,
+            diff("fallbacks")
+        )
+    } else {
+        "No comparison samples".into()
+    };
+    let coverage = if cur.is_object() {
+        format!(
+            "{} / {} min · M1 {} · M2 {}",
+            cur["covered"],
+            cur["minutes"],
+            delta("m1"),
+            delta("m2")
+        )
+    } else {
+        "History unavailable · cumulative totals".into()
+    };
+    let sync = if snap.sync_state.is_empty() {
+        "Restart required"
+    } else {
+        &snap.sync_state
+    };
+    let selections = group(
+        "History window",
+        Style::row().gap(6.).align(Align::Center),
+        buttons.into_iter().chain([
+            spacer(),
+            text(&coverage, 11., ON_SURFACE_VARIANT),
+            text(sync, 11., PRIMARY),
+        ]),
+    );
+    let mut trends = Vec::new();
+    let slots = cur["series"].as_array().map_or(0, Vec::len);
+    let offset = 30usize.saturating_sub(slots);
+    for i in 0usize..30 {
+        let b = i
+            .checked_sub(offset)
+            .and_then(|n| cur["series"].get(n))
+            .unwrap_or(&serde_json::Value::Null);
+        let gap = b[3] != b[4] || b[3] == 0;
+        let bar = |idx: usize, color: Color| {
+            let height = b[idx].as_f64().unwrap_or(0.) as f32 * 0.24;
+            group(
+                "",
+                Style::row()
+                    .grow(1.)
+                    .height(Length::Px(height.max(1.)))
+                    .background(if b[idx].is_null() {
+                        Color::TRANSPARENT
+                    } else {
+                        color
+                    }),
+                [],
+            )
+        };
+        trends.push(group(
+            "M1 and M2",
+            Style::row()
+                .grow(1.)
+                .height(Length::Px(26.))
+                .gap(1.)
+                .align(Align::End)
+                .background(if b[5] == true {
+                    WAITING
+                } else if gap {
+                    SURFACE_HIGH
+                } else {
+                    Color::TRANSPARENT
+                }),
+            [bar(1, DONE), bar(2, PRIMARY)],
+        ));
+    }
+    let graph = group(
+        "History trend",
+        Style::row().gap(3.).height(Length::Px(26.)),
+        trends,
+    );
+    let versions = cur["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| {
+            let a = v["client"].as_str().unwrap_or("unknown");
+            let b = v["daemon"].as_str().unwrap_or("unknown");
+            let stats = &v["stats"];
+            format!(
+                "{a:.7}/{b:.7} · {} calls · M1 {}% · M2 {}%",
+                stats["calls"], stats["m1"], stats["m2"]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("   ");
+    let legend = group(
+        "Trend legend",
+        Style::row().gap(8.).clip(true),
+        [
+            text("M1", 11., DONE),
+            text("M2", 11., PRIMARY),
+            text("Upgrade", 11., WAITING),
+            text("Shaded gaps", 11., ON_SURFACE_VARIANT),
+            text(&comparison, 11., ON_SURFACE_VARIANT),
+            mono(&versions, 11., ON_SURFACE),
+        ],
+    );
+    group(
+        "Rush history",
+        Style::column().gap(4.),
+        [selections, graph, legend],
     )
 }

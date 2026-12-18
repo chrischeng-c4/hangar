@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::live::SessionId;
 use crate::terminal::SpawnOptions;
 
+#[path = "rush_supervisor.rs"]
+mod supervisor;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const RPC_TIMEOUT: Duration = Duration::from_millis(500);
 const SHIM_NAMES: [&str; 4] = ["rush-agent", "sh", "bash", "zsh"];
@@ -28,6 +30,14 @@ const SHIM_NAMES: [&str; 4] = ["rush-agent", "sh", "bash", "zsh"];
 /// on `rpc.sock` for `{"op":"status"}\n` (Frozen Contract v1).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
+    #[serde(default)]
+    pub build: serde_json::Value,
+    #[serde(default)]
+    pub state_ok: bool,
+    #[serde(default)]
+    pub candidate: bool,
+    #[serde(default)]
+    pub sync_state: String,
     #[serde(default)]
     pub ok: bool,
     #[serde(default)]
@@ -134,6 +144,8 @@ pub struct FallbackTelemetry {
 /// waking Weave on background stat changes that affect nothing on screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VisibleSummary {
+    sync_state: String,
+    daemon_pid: u32,
     m1_rounded: i64,
     gate_active: usize,
     gate_limit: usize,
@@ -151,6 +163,8 @@ impl VisibleSummary {
             .collect();
         active_by_session.sort();
         Self {
+            sync_state: snap.sync_state.clone(),
+            daemon_pid: snap.daemon_pid,
             m1_rounded: snap.m1_no_shell_pct.round() as i64,
             gate_active: snap.gate_active,
             gate_limit: snap.gate_limit,
@@ -232,6 +246,12 @@ pub(crate) fn inject_env(
     options.env.push((
         OsString::from("HANGAR_SESSION_ID"),
         OsString::from(session_id.to_string()),
+    ));
+    // The interactive shell consumes this before reading startup files. Never
+    // interpolate workspace names, repository data or PTY output into it.
+    options.env.push((
+        OsString::from("HANGAR_AGENT_BRIEF"),
+        OsString::from(crate::cli::AGENT_BRIEF),
     ));
     options.env.push((
         OsString::from("RUSH_DAEMON_DIR"),
@@ -535,9 +555,17 @@ impl RushBridge {
         runtime_dir: PathBuf,
         on_update: impl Fn(TelemetrySnapshot) + Send + 'static,
     ) -> io::Result<Self> {
+        // Fail before a test can replace live shims or send RPCs to the user's daemon.
+        #[cfg(test)]
+        assert_ne!(
+            runtime_dir,
+            default_runtime_dir(),
+            "use a private Rush runtime in tests"
+        );
         let shims_dir = setup_shims(&runtime_dir, &rush_program)?;
         ensure_daemon(&runtime_dir, &rush_program);
         let poll_dir = runtime_dir.clone();
+        let program = rush_program.clone();
         let panel_open = Arc::new(AtomicBool::new(false));
         let signal = Arc::new((
             Mutex::new(PollSignal {
@@ -551,7 +579,7 @@ impl RushBridge {
         let poller = thread::Builder::new()
             .name("hangar-rush-telemetry".to_owned())
             .spawn(move || {
-                poll_loop(&poll_dir, &poll_panel, &poll_signal, on_update);
+                poll_loop(&program, &poll_dir, &poll_panel, &poll_signal, on_update);
             })?;
         Ok(Self {
             runtime_dir,
@@ -625,16 +653,28 @@ impl Drop for RushBridge {
 }
 
 fn poll_loop(
+    program: &Path,
     runtime_dir: &Path,
     panel_open: &AtomicBool,
     signal: &(Mutex<PollSignal>, Condvar),
     on_update: impl Fn(TelemetrySnapshot),
 ) {
+    let mut supervisor = supervisor::Supervisor::default();
     let mut last_full: Option<TelemetrySnapshot> = None;
     let mut last_summary: Option<VisibleSummary> = None;
     let mut last_poke = 0u64;
     loop {
-        if let Ok(snap) = fetch_status(runtime_dir) {
+        {
+            let mut snap = fetch_status(runtime_dir).unwrap_or_default();
+            snap.sync_state = supervisor.tick(runtime_dir, program, &snap);
+            if snap.sync_state == "Synced"
+                && snap.build["build_id"] != supervisor.active_id.as_str()
+            {
+                if let Ok(fresh) = fetch_status(runtime_dir) {
+                    snap = fresh;
+                    snap.sync_state = supervisor.tick(runtime_dir, program, &snap);
+                }
+            }
             let open = panel_open.load(Ordering::SeqCst);
             let summary = VisibleSummary::of(&snap);
             let changed = if open {
@@ -669,6 +709,47 @@ fn poll_loop(
 }
 
 #[cfg(test)]
+pub(crate) fn assert_test_shims(runtime: &Path, program: &Path) {
+    for name in SHIM_NAMES {
+        let link = runtime.join("shims").join(name);
+        assert_eq!(fs::read_link(&link).unwrap(), program, "{name}");
+    }
+}
+
+/// Each open panel owns its selected time range. No history RPCs while closed.
+pub(crate) fn history_worker(
+    runtime_dir: &Path,
+    input: std::sync::mpsc::Receiver<Option<u64>>,
+    output: impl Fn((u64, serde_json::Value)),
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut selection = None;
+    loop {
+        selection = match selection {
+            None => match input.recv() {
+                Ok(v) => v,
+                Err(_) => return,
+            },
+            Some(n) => match input.recv_timeout(Duration::from_secs(10)) {
+                Ok(v) => v,
+                Err(RecvTimeoutError::Timeout) => Some(n),
+                Err(_) => return,
+            },
+        };
+        if let Some(n) = selection {
+            let result = rpc_roundtrip(
+                runtime_dir,
+                &serde_json::json!({"op":"history","minutes":n}),
+            )
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+            output((n, result));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
@@ -681,6 +762,40 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn history_uses_session_runtime() {
+        use std::os::unix::net::UnixListener;
+        let runtime = scratch("history");
+        let server = UnixListener::bind(runtime.join("rpc.sock")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (send, results) = std::sync::mpsc::channel();
+        let dir = runtime.clone();
+        let worker = thread::spawn(move || history_worker(&dir, rx, |v| send.send(v).unwrap()));
+        tx.send(Some(30)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut socket = loop {
+            if let Ok((s, _)) = server.accept() {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        };
+        let mut request = String::new();
+        BufReader::new(&socket).read_line(&mut request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request).unwrap(),
+            serde_json::json!({"op":"history","minutes":30})
+        );
+        writeln!(socket, "{}", serde_json::json!({"fixture":true})).unwrap();
+        assert_eq!(
+            results.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (30, serde_json::json!({"fixture":true}))
+        );
+        drop(tx);
+        worker.join().unwrap();
+        fs::remove_dir_all(runtime).unwrap();
+    }
     #[test]
     fn setup_shims_creates_0700_dirs_and_all_four_symlinks() {
         let dir = scratch("shims");
@@ -721,6 +836,11 @@ mod tests {
                 .map(|(_, v)| v.to_string_lossy().into_owned())
         };
         assert_eq!(get("HANGAR_SESSION_ID").as_deref(), Some("42"));
+        let brief = get("HANGAR_AGENT_BRIEF").expect("Hangar provides the startup prompt");
+        assert_eq!(brief, include_str!("../docs/agent-context.md"));
+        assert!(!brief.contains("--when-idle"));
+        assert!(!brief.contains("tab wait"));
+        assert!(!brief.contains("/tmp/hangar-rush-501"));
         assert_eq!(
             get("RUSH_DAEMON_DIR").as_deref(),
             Some("/tmp/hangar-rush-501")

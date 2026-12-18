@@ -16,6 +16,9 @@ use crate::sort::SortOrder;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Only this short, static part of the guide is included at agent startup.
+pub(crate) const AGENT_BRIEF: &str = include_str!("../docs/agent-context.md");
+
 /// Default Unix domain socket path for the current user:
 /// `/tmp/hangar-ctl-<euid>.sock`.
 pub fn default_socket_path() -> PathBuf {
@@ -53,9 +56,13 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
         ),
     })?;
 
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|err| format!("Failed to configure socket read timeout: {err}"))?;
+    // The interactive user can take longer than an ordinary RPC. Closing the
+    // terminal or this connection cancels the request.
+    if method != "tty.run" {
+        stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .map_err(|err| format!("Failed to configure socket read timeout: {err}"))?;
+    }
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|err| format!("Failed to configure socket write timeout: {err}"))?;
@@ -106,6 +113,8 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelpTopic {
     Main,
+    Agent,
+    Tty,
     Workspace,
     Tab,
     Mcp,
@@ -123,6 +132,7 @@ pub struct RpcCall {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Help(HelpTopic),
+    Tty(Vec<String>),
     Version { json: bool },
     Mcp,
     Rpc(RpcCall),
@@ -182,9 +192,14 @@ fn execute_parsed<W: Write, E: Write>(
                     "name": "hangar",
                     "version": HANGAR.version,
                     "git_sha": HANGAR.git_sha,
+                    "expected_rush_sha":option_env!("HANGAR_RUSH_SHA"),
                 });
                 for (name, version) in versions {
                     info[name.to_ascii_lowercase()] = json!(version);
+                }
+                if let Some(sha) = versions[0].1.git_sha {
+                    info["rush"]["git_sha"] = json!(sha.trim_end_matches("-dirty"));
+                    info["rush"]["dirty"] = json!(sha.ends_with("-dirty"));
                 }
                 let _ = writeln!(stdout, "{info}");
             } else {
@@ -195,6 +210,16 @@ fn execute_parsed<W: Write, E: Write>(
             }
             0
         }
+        Ok(Command::Tty(argv)) => match crate::tty::run(socket, argv) {
+            Ok((status, code)) => {
+                let _ = writeln!(stdout, "hangar tty {status} (exit {code})");
+                code
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "hangar tty: {err}");
+                125
+            }
+        },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
         Ok(Command::Rpc(call)) => execute_rpc(&call, socket, stdout, stderr),
         Err(err) => {
@@ -218,6 +243,13 @@ pub fn parse_command(
     match sub {
         "help" | "--help" | "-h" => Some(parse_help(rest)),
         "version" | "--version" | "-V" => Some(parse_version(rest)),
+        "tty" => Some(match rest {
+            [help] if matches!(help.as_str(), "--help" | "-h") => Ok(Command::Help(HelpTopic::Tty)),
+            [sep, program, ..] if sep == "--" && !program.is_empty() => {
+                Ok(Command::Tty(rest[1..].to_vec()))
+            }
+            _ => Err(help_text(HelpTopic::Tty).to_owned()),
+        }),
         "mcp" => Some(parse_mcp(rest)),
         "config" => Some(parse_config(rest)),
         "msg" => Some(parse_msg(rest, default_ws)),
@@ -245,6 +277,8 @@ fn parse_version(args: &[String]) -> Result<Command, String> {
 fn parse_help(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         None => Ok(Command::Help(HelpTopic::Main)),
+        Some("agent") if args.len() == 1 => Ok(Command::Help(HelpTopic::Agent)),
+        Some("tty") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tty)),
         Some("ws" | "workspace") if args.len() == 1 => Ok(Command::Help(HelpTopic::Workspace)),
         Some("tab") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tab)),
         Some("mcp") if args.len() == 1 => Ok(Command::Help(HelpTopic::Mcp)),
@@ -2271,7 +2305,9 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  hangar --version [--json]       Show Hangar, Rush, Weave and Surface versions\n",
             "  hangar ws <subcommand>          Manage workspaces (alias: workspace)\n",
             "  hangar tab <subcommand>         Manage terminal tabs\n",
+            "  hangar tty -- <program> [args]  Wait for an interactive command in a temporary tab\n",
             "  hangar mcp                      Run MCP JSON-RPC 2.0 server over stdio\n",
+            "  hangar help agent               Coordinate workspaces, tabs, and agents\n",
             "  hangar help [ws|tab|mcp]        Show help\n\n",
             "WORKSPACE COMMANDS:\n",
             "  hangar ws list [--json]\n",
@@ -2299,9 +2335,24 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  hangar tab status <id> [--json]\n",
             "  hangar tab read <id> [--lines <n>] [--json]\n",
             "  hangar tab send <id> <text> [--no-enter] [--paste] [--json]\n\n",
+            "MESSAGES (immediate terminal input):\n",
+            "  hangar msg send <to> <message> [--json]\n",
+            "  hangar msg history [--ws <ws>] [--session <id>] [--limit <n>] [--json]\n\n",
             "ENVIRONMENT:\n",
+            "  HANGAR_SESSION_ID Numeric ID of the calling tab, independent of focus\n",
             "  HANGAR_SOCKET     Control socket path (default: /tmp/hangar-ctl-<uid>.sock)\n",
             "  HANGAR_WORKSPACE  Default workspace for 'ws update', 'ws discover', 'tab open', and 'tab sort'\n",
+        ),
+        HelpTopic::Agent => concat!(
+            include_str!("../docs/agent-context.md"),
+            "\n",
+            include_str!("../docs/agent-guide.md"),
+        ),
+        HelpTopic::Tty => concat!(
+            "Usage: hangar tty -- <program> [args...]\n",
+            "Run in a fresh interactive tab in the current directory. Wait for the exit code.\n",
+            "Only a status summary is returned. Enter secrets in the new terminal, never in arguments.\n",
+            "Closing the tab cancels the command (exit 130).\n",
         ),
         HelpTopic::Workspace => concat!(
             "USAGE:\n",
