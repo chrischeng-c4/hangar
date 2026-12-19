@@ -898,4 +898,38 @@ mod tests {
 
         fs::remove_dir_all(folder).unwrap();
     }
+
+    /// The handoff (#125): the old window keeps its saver while the new one
+    /// starts, so a change made during the wait is written.
+    #[test]
+    fn a_change_made_while_a_restart_waits_is_written() {
+        let folder = scratch("handoff-wait");
+        let file = folder.join("workspaces.json");
+        let saver = Saver::new(file.clone(), None).unwrap();
+        saver.save(saved(1));
+        // The restart is requested; the window does not drop the saver.
+        saver.save(saved(2));
+        // The new window never starts: the old window keeps running and keeps saving.
+        saver.save(saved(3));
+        drop(saver);
+        assert_eq!(load(&file), Loaded::Saved(saved(3)));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The saver was dropped for the handoff, and the new window then failed:
+    /// a saver made again from the state last written keeps the later changes.
+    #[test]
+    fn a_saver_made_again_after_a_failed_handoff_writes_later_changes() {
+        let folder = scratch("handoff-again");
+        let file = folder.join("workspaces.json");
+        let saver = Saver::new(file.clone(), None).unwrap();
+        saver.save(saved(1));
+        drop(saver);
+        assert_eq!(load(&file), Loaded::Saved(saved(1)));
+        let again = Saver::new(file.clone(), Some(saved(1))).unwrap();
+        again.save(saved(4));
+        drop(again);
+        assert_eq!(load(&file), Loaded::Saved(saved(4)));
+        fs::remove_dir_all(folder).unwrap();
+    }
 }
