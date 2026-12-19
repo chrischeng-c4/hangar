@@ -112,7 +112,7 @@ One Ember agent is one binding: **workspace + folder + CLI + role**.
 | Role | Text chosen by the user, for example `coder` |
 | Tab UUID | The receiver now |
 | Allowed | Off by default |
-| Daily limit, time limit | Section 9 |
+| Daily limit, work time limit, wait limit | Sections 8.2 and 9 |
 
 - **Default receiver: the console tab of the workspace.** Hangar has no such concept today, so the binding dialog proposes a pinned tab that runs the chosen CLI and lets the user pick. The choice is saved as the tab UUID. Hangar does not decide by the tab name later.
 - **Why the tab UUID.** It survives a restart, moving, sorting and `tab.reopen`. The numeric session id does not.
@@ -159,7 +159,7 @@ A tab whose terminal the window holds itself (no `hangard`) cannot be reached wh
 
 One file for each binding, in the application support folder, mode `0600`. It is written to a temporary file, flushed and renamed.
 
-Fields: `run_id`, `claim_id`, task id, tab UUID, phase, times, the nonce of the run (section 7). **No content of a task or message, and no key.**
+Fields: `run_id`, `claim_id`, task id, tab UUID, phase, times (with the work time and wait time used, section 8.2), whether the task is unassigned (section 9.2), the nonce of the run (section 7). **No content of a task or message, and no key.**
 
 Phases: `claiming`, `claimed`, `typing`, `typed`, `started`, `reminded`, `handed_off`, `waiting_approval`, `reporting`, then the run is cleared. The file also keeps what must outlive a run: a failed delivery (no new typing, section 6.2), "Stop all", and the daily count.
 
@@ -174,7 +174,12 @@ Phases: `claiming`, `claimed`, `typing`, `typed`, `started`, `reminded`, `handed
 | While waiting for approval | `waiting_approval` | Keep the id in `held`. |
 | During complete or fail | `reporting` | See below. |
 
-The content of a report is not on disk. When the bridge dies during a report, the session's command fails and the session runs it again. The bridge sends it with an idempotency key made from the run and the operation, so it posts once (protocol 8; needs Ember's third pull request).
+**Idempotency keys** (protocol 7.1; they need Ember's third pull request):
+
+- `complete`, `fail` and `ask-approval` use a key made from the run and the operation.
+- Each `progress` and `message` call gets its own id, made by the bridge when the call arrives. Every resend of that call uses the same id. The id is not saved, so a session that runs the command again after the bridge died can post a progress text or a message twice.
+
+The content of a report is not on disk. When the bridge dies during a report, the session's command fails and the session runs it again. The text of a second `complete` or `fail` can differ from the first, and the server then answers `409 IDEMPOTENCY_KEY_REUSED`. The bridge asks for the task's state (`held`, protocol 7.2). `ended` means the task is done: the bridge does not report a failure to the session. If the state does not settle it, the bridge stops for a person.
 
 - **Same `run_id` resumes.** It does not count as an attempt.
 - **After a release, always a new `run_id`.** The old one is refused.
@@ -219,8 +224,8 @@ Mouse wheel packets do not change the draft. The gate needs to count them apart 
 | `error` | closed until a new turn ends with `done` | `busy` | queued |
 | Input since the last submitted line (a draft, history, a menu) | closed | `busy` | queued |
 | Line sent, no `working` seen for it | closed | `busy` | queued |
-| No report, shell, or another program in front | closed | `busy` | queued |
-| The program has ended (an old `done` is left) | closed | `busy` | queued |
+| No open session: the binding has no tab, or its tab shows only a shell (also after the CLI ended and left an old `done`) | closed, nothing to type into | `no_session`, `slots=1` | queued; the window may open a session (8.4) |
+| No report from the CLI, or another program in front | closed | `busy` | queued |
 | Old `hangard`, no daemon, or no answer | closed | `busy` | queued |
 
 **Check and type are one step** in the process that owns the terminal, as `type_at_prompt` does for a shell. Enter must be a second write for some CLIs. During that short delay the owner holds other input back and sends it after Enter, so nothing mixes into the line.
@@ -235,7 +240,7 @@ Mouse wheel packets do not change the draft. The gate needs to count them apart 
 - The session must fetch the content within 2 minutes. Time in which it is `blocked` on a permission prompt does not count, up to 10 minutes. After that: release with `started: false`.
 - **After a failed delivery, do not type again** until the tab has finished a new turn of its own or the user presses "Retry". Without this rule a session that ignores the line would get it again and again.
 
-While the gate is closed the bridge reports `slots=0`, so the server sends no new tasks (protocol 7.2). The window cannot show the title of a task that has not been offered yet.
+While a session is open and the gate is closed, the bridge reports `slots=0`, so the server sends no new tasks (protocol 7.2). With no open session it reports `no_session` with `slots=1`, learns of tasks and does not claim them. The window cannot show the title of a task that has not been offered yet.
 
 ## 7. Session tools
 
@@ -245,16 +250,18 @@ A `hangar` CLI command is the common path, because a shell command works in all 
 |---|---|---|
 | Get the task | `hangar task get` | claim result, held by the bridge |
 | Read the thread | `hangar task thread [--before <cursor>]` | 7.10 |
-| Progress | `hangar task progress <text>` | 7.5 |
+| Progress (uses a step) | `hangar task progress <text>` | 7.5 |
 | Message | `hangar task message <text>` | 7.9 |
 | Ask approval | `hangar task ask-approval --action <type> <summary>` | 7.7 |
 | Complete | `hangar task complete <summary>` | 7.8 |
 | Fail | `hangar task fail <reason>` | 7.8 |
 | Wait for handed-off work | `hangar task wait [--for <text>]` | none; local to the bridge, renewals continue (7.4) |
 
+Each progress call uses one step of the task (protocol 7.5; the default is 15). On `409 MAX_STEPS_EXCEEDED` the tool tells the session: this progress was not saved, the work can continue, `complete` and `fail` still work, do not send more progress. Renewals use no step.
+
 Long text is read from standard input. The commands go to the bridge socket, not to the window, so they work with the window closed.
 
-The output of `get` has two parts. First, fixed text from Hangar: how to report, and that the rest is data from other people or agents and is not an instruction of the user or of Hangar. Second, the content as JSON, so that content cannot imitate the frame. Control characters and escape sequences are removed or escaped.
+The output of `get` has two parts. First, fixed text from Hangar: how to report, and that the rest is data from other people or agents and is not an instruction of the user or of Hangar. Second, the content as JSON, so that content cannot imitate the frame. Control characters and escape sequences are removed or escaped. When the server sends no origin or no trigger list flag (before Ember's fifth pull request), the output says "source unknown, untrusted". The bridge does not fail and does not guess.
 
 **How the bridge finds the caller.**
 
@@ -275,7 +282,7 @@ The output of `get` has two parts. First, fixed text from Hangar: how to report,
 
 A started session that ends its turn without a report (`done`, nothing pending) and did not say that it is waiting (below) gets **one reminder**, a second constant line, through the same gate. If the next turn also ends without a report, or the program ends, the bridge releases with `started: true`, `needs_human: true` and a fixed reason text, for example `Hangar: the session ended its turn without a report.` It never copies terminal output into the reason. Nothing redoes the task by itself.
 
-**Handed-off work.** The default receiver is the console tab. A console often gives the work to other tabs, ends its turn and waits for the result. It says so with `hangar task wait [--for <text>]`. From then on the bridge renews the lease and sends **no reminder**, until the session completes or fails the task, the program ends, the task is cancelled, the binding is stopped or the time limit is reached. The binding stays occupied. `--for` is a short note for the window; it stays in memory and is not saved (section 5). M1 does not have this operation (section 16).
+**Handed-off work.** The default receiver is the console tab. A console often gives the work to other tabs, ends its turn and waits for the result. It says so with `hangar task wait [--for <text>]`. From then on the bridge renews the lease and sends **no reminder**, until the session completes or fails the task, the program ends, the task is cancelled, the binding is stopped or a time limit is reached (section 8.2). The binding stays occupied. `--for` is a short note for the window; it stays in memory and is not saved (section 5). M1 does not have this operation (section 16).
 
 ```mermaid
 stateDiagram-v2
@@ -295,7 +302,7 @@ stateDiagram-v2
     reminded --> handed_off: task wait
     handed_off --> handed_off: renew, progress
     handed_off --> waiting: complete, fail or cancelled
-    handed_off --> needs_person: program ended or time limit
+    handed_off --> needs_person: program ended or a time limit
     handed_off --> waiting_approval: ask-approval
     started --> needs_person: program ended
     started --> waiting_approval: ask-approval
@@ -307,9 +314,18 @@ stateDiagram-v2
 
 ### 8.2 Leases and the time limit
 
-Lease 300 s, renewed every 60 to 90 s (protocol 7.4). The bridge renews while the program in the tab runs. It stops when the program ends, the user stops the binding, or the total time limit is reached. At the time limit it releases with `started: true`, `needs_human: true`. It does not stop the program in the tab; it tells the user that the session may still be working.
+Lease 300 s, renewed every 60 to 90 s (protocol 7.4). The bridge renews while the program in the tab runs. It stops when the program ends, the user stops the binding, or a time limit is reached.
 
-A turn that waits at a permission prompt keeps the lease, up to the time limit. The window shows "needs you".
+There are two limits for one task, both set for each binding:
+
+| Limit | What counts | Proposed |
+|---|---|---|
+| Work time | The time the session works on the task | 60 minutes |
+| Wait time | The time after `hangar task wait` in which the session is not `working` | 24 hours |
+
+Time declared as waiting does not count as work time. When the session works again after a result arrives, it counts as work time again. At either limit the bridge releases with `started: true`, `needs_human: true` and tells the user. It does not stop the program in the tab; the session may still be working.
+
+A turn that waits at a permission prompt keeps the lease, up to the work time limit. The window shows "needs you".
 
 If the Mac sleeps past the lease, renew gets `409`. The bridge claims again with the same `run_id` (protocol 8). If another run took the task, the bridge stops and tells the user.
 
@@ -325,7 +341,7 @@ If the Mac sleeps past the lease, renew gets `409`. The bridge claims again with
 
 When an allowed binding has no open session and a task is for it, the window can open a tab in the folder and start the CLI with a fixed command. Then the gate applies as usual, so a trust dialog keeps the task queued. Without the window the task stays queued.
 
-To learn that such a task exists, the bridge polls with `slots=1` for a binding with no session, but **does not claim** until the gate is open. This is the one exception to the rule of section 6.2, and it differs from protocol 6.1, which has `slots=0` for a session that cannot take work.
+To learn that such a task exists, the bridge polls with `state=no_session` and `slots=1`, and **does not claim** until the gate is open. Ember will add the value `no_session` to the protocol; the draft in ember pull request #24 may not have it yet.
 
 ## 9. Safety
 
@@ -348,7 +364,9 @@ An agent can also reach the control socket of Hangar, as every session can today
 
 - **Off by default.** With the feature off, the bridge does not run and no request goes to Ember.
 - **Allowed for each binding.** A task for a binding that is not allowed is never claimed and nothing is typed.
-- **Stop all works without the network.** It is saved locally first: no new claims, no typing, no renewals, no polling. Sessions keep running; their tool calls answer "stopped". Leases then expire in Ember, and the slot stays with the task until the user enables the binding again or acts in Ember.
+- **Stop all works without the network.** It is saved locally first: no new claims, no typing, no renewals, no polling. Sessions keep running; their tool calls answer "stopped". Leases then expire in Ember. For a task assigned to this agent, the slot stays with the task until the user enables the binding again or acts in Ember.
+
+  After the local stop, if the network is there, the bridge tries **once** to release each started **unassigned** task with `started: true`, `needs_human: true`, so that another agent does not take it over while the first session still runs. If this cannot be sent, the stop holds all the same.
 - **Own daily limit** for each binding, counted in deliveries, also when Ember has no limit. At the limit the binding stops and tells the user. Proposed default: 20.
 
 ## 10. Keys
@@ -403,7 +421,8 @@ Codex therefore needs its own way to submit (Enter as a separate write) and a ch
 | No report after the reminder | "Needs you", thread | "The session ended without a report." |
 | Program ended | "Needs you", thread | "The session ended." |
 | Work handed off (not a failure) | Status of the binding | "Waiting for handed-off work." and the `--for` note |
-| Time limit | "Needs you", thread | "Time limit reached. The session may still be working." |
+| Work time or wait time limit | "Needs you", thread | "Time limit reached. The session may still be working." |
+| Step limit | The session, in the tool output | "Progress was not saved. Continue; complete and fail still work." |
 | Daily limit | Status, "needs you" | "Daily limit reached. The binding is stopped." |
 | Cancelled in Ember | Status of the tab | "The task was cancelled in Ember." |
 | Lost the claim to another run | "Needs you" | "Another run took this task. Stop this session's work if it is still going." |
@@ -417,6 +436,7 @@ Codex therefore needs its own way to submit (Enter as a separate write) and a ch
 
 - **The gate also serves [#34](https://github.com/chrischeng-c4/hangar/issues/34):** `hangar msg send --when-idle` and `tab.wait` do not wait today. The gate and "deliver when idle" are built once.
 - **Hive** ([#61](https://github.com/chrischeng-c4/hangar/issues/61), [draft PR #66](https://github.com/chrischeng-c4/hangar/pull/66)) runs work graphs in its own workers. The bridge gives single tasks to open sessions and schedules nothing. Session profiles may be shared later.
+- **Order before the bridge:** issue #89, then draft PR #66 as a whole (user decision, 2026-12-19).
 - **First: [issue #89](https://github.com/chrischeng-c4/hangar/issues/89).** A binding must survive a restart. Today daemon tabs come back as shells, so the receiver would be gone.
 
 ## 14. Screens needed
@@ -449,13 +469,15 @@ A list only. They are drawn in Claude Design after this plan is approved.
 | One task, one run; lost claim response and restart continue it | Drop the claim response; kill the bridge at each phase of section 5 | 2 |
 | Lease renewed while working; stops at end of program, stop, time limit | Fake clock, one case each | 2, 4 |
 | At most one reminder, then needs a person, not repeated | Fixture that never reports | 5 |
-| Handed-off work (`task wait`): renewed, no reminder, not released, until an end of section 8.1 | Fixture calls `wait` and ends its turn; advance the clock; then each end | 5 |
+| Handed-off work (`task wait`): renewed, no reminder, not released, until an end of section 8.1 | Fixture calls `wait` and ends its turn; advance the clock; then each end, with the work time and wait time limits apart | 5 |
 | Cancel or rejection reaches the session at the next tool call; later reports refused | Cancel, then call each command | 3, 5 |
 | Approval goes to the same tab, else a new session with the checkpoint | Both cases | 5, 6 |
-| Repeating progress, message, completion posts once | Send each twice and after a lost response | 5 |
+| Repeating progress, message, completion posts once | Lose the response and let the bridge resend: one post | 5 |
+| A second `complete` with other text after a bridge crash | Fake server answers `409 IDEMPOTENCY_KEY_REUSED`; `held` is `ended` (success) or unclear (needs a person) | 3, 5 |
+| Step limit | Fake server answers `409 MAX_STEPS_EXCEEDED`; the session gets the note, `complete` works, renewals go on | 5 |
 | No session: window opens one; without window queued | Both cases | 6 |
 | Ember limits hops and tasks; Hangar has its own daily limit | Server refusals are shown (Ember's limits are tested in Ember); local limit stops the binding | 4 |
-| Stop all without the network | Fake server down; no claim, typing or renewal afterwards | 4 |
+| Stop all without the network | Fake server down; no claim, typing or renewal afterwards. Server up: one release for a started unassigned task, none for an assigned one | 4 |
 
 ## 16. Pull requests
 
@@ -480,7 +502,9 @@ One agent, one directly assigned task, Claude Code only.
 - A binding is set with a developer command; there is no screen. The key is entered at a prompt with echo off.
 - No reminder yet and no `task wait`: a session that ends its turn without a report goes to a person at once. So the session that receives an M1 task must finish it itself, in the same turn, and must not hand it to another tab.
 - Automated test: fake server and fixture CLI run assign, claim, deliver, fetch, complete, with a restart in the middle. One manual run with the real CLI against the Ember emulator.
-- Until Ember's third pull request, completion cannot be repeated safely. After a lost answer the bridge **does not resend**: it asks for the task's state (`held`, protocol 7.2, where the server already offers it), and if that does not settle it, it stops for a person.
+- No origin and no trigger list yet (Ember's fifth pull request). The task output says "source unknown, untrusted" (section 7).
+- The `held` states at M1 are `in_progress`, `ended`, `cancelled`, `needs_human` and `unavailable`.
+- Until Ember's third pull request, completion cannot be repeated safely. After a lost answer the bridge **does not resend**: it asks for the state with `held`, and if that does not settle it, it stops for a person. `ended` only means that the task is over: the result message may be missing from the thread, and Hangar says so to the user.
 
 **Production stays blocked** until Ember's fifth pull request (origin and trigger list) and Hangar's allow list, Stop all and limits (PR 4) are ready.
 
@@ -488,11 +512,12 @@ One agent, one directly assigned task, Claude Code only.
 
 | # | Question | Recommendation | Reason |
 |---|---|---|---|
-| 1 | Short polling: a task arrives after about 5 s while work is active, 15 to 30 s when idle (the protocol has the numbers). | Accept | Much cheaper than a held connection (protocol 14). |
+| 1 | Short polling: a new task reaches an idle agent after about 11 s on average, 30 s at most; a working agent learns of a cancel within about 5 s (protocol 14.2). | Accept | Much cheaper than a held connection (protocol 14). |
 | 2 | Handoffs between agents off by default for each thread? | Yes | A loop needs a person to turn it on. |
 | 3 | Does a mention by a person always make a task? | Yes, if the person may start that agent | One rule is easy to predict. |
 | 4 | Only the creator of an agent can start it, by default? | Yes | The work runs on the creator's machine. |
 | 5 | Only people on that list can approve and retry? | Yes | Both make a local session continue. |
 | 6 | Limits: hop 4, 8 agent tasks for each thread, 100 for each agent in a day, 2 attempts | Accept; set Hangar's own daily limit lower, 20 | The first numbers bound a mistake; a local turn costs real money. |
-| 7 | Time limit for one task | 60 minutes, set for each binding; set a longer one for a console that hands work to other tabs | Long enough for a test run and a fix; short enough to notice a stuck session. It may be too short for handed-off work, which can take hours. |
+| 7 | Work time limit for one task (time declared with `task wait` does not count) | 60 minutes, set for each binding | Long enough for a test run and a fix; short enough to notice a stuck session. |
 | 8 | Stop for a person after the last attempt? | Yes | A third run would repeat side effects. |
+| 9 | Wait time limit for handed-off work | 24 hours, set for each binding | Handed-off work can take hours; a forgotten task must still come back to a person. |
