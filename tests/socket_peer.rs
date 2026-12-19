@@ -13,6 +13,7 @@ use hangar::daemon::DaemonServer;
 use hangar::daemon_client::DaemonClient;
 use serde_json::json;
 use support::sh;
+use surface_app::Application;
 use weave_desktop::testing::Harness;
 
 fn temporary(tag: &str) -> PathBuf {
@@ -148,6 +149,10 @@ fn refuses(path: PathBuf) {
     assert!(shown.contains("Nothing was started or stopped."), "{shown}");
     assert!(!shown.contains("does not answer"), "{shown}");
     assert_eq!(
+        harness.runtime().app().title(),
+        "Hangar · cannot reach hangard"
+    );
+    assert_eq!(
         launched.load(Ordering::SeqCst),
         0,
         "a local shell was started"
@@ -217,5 +222,36 @@ fn the_window_says_how_long_it_waited_for_a_silent_hangard() {
         "{shown}"
     );
     assert!(!shown.contains("os error"), "{shown}");
+    assert_eq!(
+        harness.runtime().app().title(),
+        "Hangar · hangard does not answer"
+    );
     let _ = std::fs::remove_file(&socket);
+}
+
+/// `daemon status` and `daemon stop` name the reason. The socket is always
+/// given, so that no run can reach the hangard of the user.
+#[test]
+fn the_daemon_commands_say_why_they_do_not_connect() {
+    let socket = temporary("cli.sock");
+    let link = temporary("cli-link.sock");
+    let server = DaemonServer::start(&socket).unwrap();
+    symlink(&socket, &link).unwrap();
+    for command in ["status", "stop"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+            .args(["daemon", command, "--socket"])
+            .arg(&link)
+            .env("HANGAR_PTY_SOCKET", &link)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{command}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            format!("Not connected: {} is a symbolic link.", link.display()),
+            "{command}"
+        );
+    }
+    assert!(DaemonClient::connect(&socket).is_ok(), "it was not stopped");
+    server.shutdown();
+    let _ = std::fs::remove_file(&link);
 }

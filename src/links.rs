@@ -755,6 +755,36 @@ mod tests {
     use crate::terminal::Terminal;
     use crate::transport::InProcessTransport;
 
+    /// What ⌘+Click on the first row finds in a block of `rows` rows.
+    fn clicked_block_of(rows: u16) -> Option<LinkTarget> {
+        let script = format!(
+            "printf '  ! echo a &&\\n'; i=2; while [ $i -lt {rows} ]; do \
+             printf '    echo b &&\\n'; i=$((i + 1)); done; \
+             printf '    echo end\\n\\nDone.\\n'; read x"
+        );
+        let options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+            .args(["-c", script.as_str()])
+            .size(80, 60);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let terminal = Terminal::spawn(options, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        while !terminal.snapshot().text().contains("Done.") {
+            rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        }
+        let transport = InProcessTransport::new(terminal);
+        let first = Position { line: 0, column: 4 };
+        detect_at(&transport, Path::new("/tmp"), first)
+    }
+
+    #[test]
+    fn cmd_click_does_not_type_a_block_that_is_longer_than_the_scan() {
+        let limit = MAX_BANG_BLOCK_SCAN as u16 + 1;
+        assert!(clicked_block_of(limit).is_some());
+        assert_eq!(clicked_block_of(limit + 1), None);
+    }
+
     fn scratch_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "hangar-links-{name}-{}-{:?}",

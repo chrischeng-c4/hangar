@@ -269,6 +269,32 @@ fn copy_keeps_emoji_and_chinese_text_as_it_is() {
 }
 
 #[test]
+fn an_emoji_with_one_selector_can_be_run() {
+    let window = block("printf '  ! echo ✔\u{fe0f} ⚠\u{fe0f}\\n'");
+    assert!(window.has("bang-run-0-0"));
+}
+
+#[test]
+fn a_selector_that_is_alone_or_repeated_has_no_run_button() {
+    for (name, command) in [
+        ("after a Chinese character", "echo 中\u{fe0f}"),
+        ("two after an emoji", "echo ✔\u{fe0f}\u{fe0f}"),
+        ("another selector", "echo ✔\u{fe01}"),
+    ] {
+        let printed: String = command.chars().map(octal).collect();
+        assert_no_run(&block(&format!("printf '  ! {printed}\\n'")), name);
+    }
+}
+
+#[test]
+fn copy_numbers_a_selector_that_is_alone_or_repeated() {
+    assert_eq!(
+        copied("echo 中\u{fe0f} ✔\u{fe0f}\u{fe0f}"),
+        "echo 中<U+FE0F> ✔\u{fe0f}<U+FE0F>"
+    );
+}
+
+#[test]
 fn copy_gives_the_text_that_is_in_the_background_color() {
     let mut window = colored("38;2;1;2;3;48;2;1;2;3");
     window.press("bang-copy-0-0");
