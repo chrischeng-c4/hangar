@@ -633,6 +633,7 @@ fn an_assume_unchanged_edit_does_not_reach_the_build() {
 fn an_ignored_file_does_not_reach_the_build() {
     let env = Env::new("ignored");
     let output = installed_then(&env, |folder| {
+        fs::create_dir_all(folder.join(".git/info")).unwrap();
         fs::write(folder.join(".git/info/exclude"), ".cargo/\n").unwrap();
         fs::create_dir_all(folder.join(".cargo")).unwrap();
         fs::write(folder.join(".cargo/config.toml"), "[build]\n").unwrap();
