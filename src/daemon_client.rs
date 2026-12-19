@@ -24,7 +24,8 @@ use crate::daemon::{
 use crate::live::SessionId;
 use crate::rush_bridge::TelemetrySnapshot;
 use crate::terminal::{
-    ExitStatus, KeyboardFlags, MouseMode, Position, ProgramStatus, Prompt, Size, Snapshot,
+    Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
+    ProgramStatus, Prompt, Size, Snapshot,
 };
 use crate::transport::SessionTransport;
 
@@ -606,6 +607,162 @@ impl SessionTransport for DaemonSessionTransport {
             .map(|r| r.user_input_seq)
             .unwrap_or(0)
     }
+
+    /// Rebuilds the line from the screen that is shown, so a `hangard` that
+    /// is already running needs no new request. `None` for a line that is
+    /// not in view.
+    fn logical_line(&self, line: usize) -> Option<LogicalLine> {
+        let snapshot = Arc::clone(
+            &self
+                .cached_snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let top = snapshot.history.checked_sub(snapshot.scroll_offset)?;
+        let row = u16::try_from(line.checked_sub(top)?).ok()?;
+        if row >= snapshot.size.rows || snapshot.size.columns == 0 {
+            return None;
+        }
+        let mut first = row;
+        while first > 0 && snapshot.row_wrapped(first - 1) {
+            first -= 1;
+        }
+        let mut last = row;
+        while last + 1 < snapshot.size.rows && snapshot.row_wrapped(last) {
+            last += 1;
+        }
+        let mut logical = LogicalLine {
+            start_line: top + usize::from(first),
+            end_line: top + usize::from(last),
+            text: String::new(),
+            cells: Vec::new(),
+        };
+        if first == 0 && top > 0 {
+            let before = self.text_above(&snapshot, top)?;
+            push_unseen(&mut logical, &before, top - 1);
+        }
+        for row in first..=last {
+            push_row(&mut logical, &snapshot, row, top + usize::from(row));
+        }
+        let below = top + usize::from(snapshot.size.rows);
+        let total = snapshot.history + usize::from(snapshot.size.rows);
+        if snapshot.row_wrapped(last) && below < total {
+            let after = self.text_below(&snapshot, below, total)?;
+            push_unseen(&mut logical, &after, below);
+        }
+        Some(logical)
+    }
+}
+
+/// The most rows of one wrapped line that are read outside the view.
+const UNSEEN_ROWS: usize = 512;
+
+impl DaemonSessionTransport {
+    /// The start of the wrapped line that reaches the top row of the view
+    /// from above. `None` when it cannot be read whole: half of an address
+    /// must not be opened.
+    fn text_above(&self, snapshot: &Snapshot, top: usize) -> Option<String> {
+        let end = snapshot.size.columns - 1;
+        let at = |line, column| Position { line, column };
+        let from = top.saturating_sub(UNSEEN_ROWS);
+        let through = self
+            .client
+            .text_between(self.id, at(from, 0), at(top, end))
+            .ok()?;
+        let row = self
+            .client
+            .text_between(self.id, at(top, 0), at(top, end))
+            .ok()?;
+        // A line break ends each row that did not wrap, so what follows the
+        // last one belongs to the line of the top row.
+        let line = match through.rsplit_once('\n') {
+            Some((_, line)) => line,
+            None if from == 0 => &through,
+            None => return None,
+        };
+        line.strip_suffix(&row).map(str::to_owned)
+    }
+
+    /// The rest of the wrapped line that leaves the view at the bottom.
+    fn text_below(&self, snapshot: &Snapshot, below: usize, total: usize) -> Option<String> {
+        let through = total.min(below + UNSEEN_ROWS) - 1;
+        let text = self
+            .client
+            .text_between(
+                self.id,
+                Position {
+                    line: below,
+                    column: 0,
+                },
+                Position {
+                    line: through,
+                    column: snapshot.size.columns - 1,
+                },
+            )
+            .ok()?;
+        match text.split_once('\n') {
+            Some((line, _)) => Some(line.to_owned()),
+            None if through + 1 == total => Some(text),
+            None => None,
+        }
+    }
+}
+
+/// Adds text that is not in view. Its cells name `line`, which is outside the
+/// view, so no click lands on them.
+fn push_unseen(logical: &mut LogicalLine, text: &str, line: usize) {
+    let position = Position { line, column: 0 };
+    for character in text.chars() {
+        logical.text.push(character);
+        logical.cells.push((position, position));
+    }
+}
+
+/// Adds one row of the view, as `Screen::line_span` reads it.
+fn push_row(logical: &mut LogicalLine, snapshot: &Snapshot, row: u16, line: usize) {
+    let cells = snapshot.row(row);
+    let wrapped = snapshot.row_wrapped(row);
+    let occupied = if wrapped {
+        // A wide character that did not fit leaves the last column empty.
+        let spacer = row + 1 < snapshot.size.rows
+            && snapshot.row(row + 1)[0].flags.contains(CellFlags::WIDE)
+            && cells.last().is_some_and(|cell| cell.character == ' ');
+        cells.len() - usize::from(spacer)
+    } else {
+        cells
+            .iter()
+            .rposition(|cell| !is_blank(cell))
+            .map_or(0, |index| index + 1)
+    };
+    for (column, cell) in cells[..occupied].iter().enumerate() {
+        if cell.character == '\0' {
+            continue;
+        }
+        let wide = cell.flags.contains(CellFlags::WIDE) && column + 1 < cells.len();
+        let at = |column: usize| Position {
+            line,
+            column: column as u16,
+        };
+        let span = (at(column), at(column + usize::from(wide)));
+        let extra = cell.extra.as_deref().unwrap_or_default();
+        for character in std::iter::once(cell.character).chain(extra.chars()) {
+            logical.text.push(character);
+            logical.cells.push(span);
+        }
+    }
+}
+
+fn is_blank(cell: &Cell) -> bool {
+    let marked = [
+        CellFlags::INVERSE,
+        CellFlags::UNDERLINE,
+        CellFlags::STRIKETHROUGH,
+    ];
+    cell.character == ' '
+        && cell.extra.is_none()
+        && cell.foreground == Color::Default
+        && cell.background == Color::Default
+        && !marked.iter().any(|&flag| cell.flags.contains(flag))
 }
 
 #[cfg(test)]

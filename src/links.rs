@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::input;
-use crate::terminal::{Color, Position, Snapshot};
+use crate::terminal::{Color, LogicalLine, Position, Snapshot};
 use crate::transport::SessionTransport;
 
 /// Maximum logical lines to scan above or below the clicked row when extracting
@@ -39,10 +39,60 @@ pub fn detect_at(
         .position(|&(start, end)| start <= pos && pos <= end)
     {
         if let Some(target) = detect_in_line(&logical.text, char_index, cwd) {
-            return Some(target);
+            match &target {
+                LinkTarget::Url(url) if cut_by_program(transport, &logical, url, char_index) => {}
+                _ => return Some(target),
+            }
         }
     }
     detect_bang_block(transport, &logical).map(LinkTarget::BangCommand)
+}
+
+/// How far from the right edge an address can end when the program broke it:
+/// a program leaves a margin of its own.
+const BREAK_MARGIN: u16 = 4;
+
+/// Whether the clicked `url` is only the first part of an address that the
+/// program broke itself, as Claude Code does. The terminal does not join such
+/// rows. The sign is an address that ends its row near the right edge, above
+/// an indented row that goes on like an address.
+fn cut_by_program(
+    transport: &dyn SessionTransport,
+    logical: &LogicalLine,
+    url: &str,
+    char_index: usize,
+) -> bool {
+    let Some(before) = logical.text.trim_end().strip_suffix(url) else {
+        return false;
+    };
+    if char_index < before.chars().count() {
+        return false;
+    }
+    let snapshot = transport.snapshot();
+    let columns = snapshot.size.columns;
+    let next = logical.end_line + 1;
+    let last_column = logical.cells[before.chars().count() + url.chars().count() - 1]
+        .1
+        .column;
+    if next >= snapshot.history + usize::from(snapshot.size.rows)
+        || last_column.saturating_add(BREAK_MARGIN) + 1 < columns
+    {
+        return false;
+    }
+    let row = transport.text_between(
+        Position {
+            line: next,
+            column: 0,
+        },
+        Position {
+            line: next,
+            column: columns - 1,
+        },
+    );
+    row.starts_with(' ')
+        && row.split_whitespace().next().is_some_and(|word| {
+            !word.starts_with("http") && word.contains(['/', '?', '&', '=', '%', '#'])
+        })
 }
 
 /// Detects a URL or existing file path at `char_index` within a logical line.
@@ -1116,5 +1166,345 @@ mod tests {
         );
         assert_eq!(detect_in_line("not_a_real_file_xyz.rs", 5, &cwd), None);
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A tab of `hangard` on a socket of its own. The daemon and its session
+    /// stop when this is dropped.
+    struct DaemonTab {
+        transport: std::sync::Arc<crate::daemon_client::DaemonSessionTransport>,
+        server: crate::daemon::DaemonServer,
+        socket: PathBuf,
+    }
+
+    impl DaemonTab {
+        fn start(name: &str, columns: u16, rows: u16, script: &str) -> Self {
+            let socket = PathBuf::from(format!("/tmp/hg-ln-{}-{name}.sock", std::process::id()));
+            let server = crate::daemon::DaemonServer::start(&socket).unwrap();
+            let client =
+                std::sync::Arc::new(crate::daemon_client::DaemonClient::connect(&socket).unwrap());
+            let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/")
+                .args(["-c", script])
+                .env("PATH", "/usr/bin:/bin")
+                .size(columns, rows);
+            options.inherit_env = false;
+            let request =
+                crate::daemon::SpawnSessionRequest::from_options("links".into(), options, false);
+            let id = client.spawn_session(request).unwrap().id;
+            let transport = std::sync::Arc::new(crate::daemon_client::DaemonSessionTransport::new(
+                client, id,
+            ));
+            Self {
+                transport,
+                server,
+                socket,
+            }
+        }
+
+        fn wait(&self, needle: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !self.transport.snapshot().text().contains(needle) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no {needle:?} on the screen:\n{}",
+                    self.transport.snapshot().text()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        /// What is under a cell of the screen as it is shown.
+        fn at(&self, row: u16, column: u16) -> Option<LinkTarget> {
+            let position = crate::cells::position(&self.transport.snapshot(), row, column);
+            detect_at(self.transport.as_ref(), Path::new("/"), position)
+        }
+    }
+
+    impl Drop for DaemonTab {
+        fn drop(&mut self) {
+            self.server.shutdown();
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    fn url(text: &str) -> Option<LinkTarget> {
+        Some(LinkTarget::Url(text.to_owned()))
+    }
+
+    #[test]
+    fn a_tab_of_hangard_finds_an_address() {
+        let tab = DaemonTab::start(
+            "shell",
+            80,
+            6,
+            "echo 'see https://example.com/page now'; echo READY; exec sleep 30",
+        );
+        tab.wait("READY");
+        assert_eq!(tab.at(0, 6), url("https://example.com/page"));
+        assert_eq!(tab.at(0, 0), None);
+    }
+
+    #[test]
+    fn a_tab_of_hangard_finds_an_address_while_the_program_reads_the_mouse() {
+        let tab = DaemonTab::start(
+            "agent",
+            80,
+            6,
+            "printf '\\033[?1003h\\033[?1006h'; echo 'https://example.com/agent'; \
+             echo READY; exec sleep 30",
+        );
+        tab.wait("READY");
+        assert_eq!(tab.at(0, 3), url("https://example.com/agent"));
+    }
+
+    #[test]
+    fn a_tab_of_hangard_joins_a_wrapped_address() {
+        let tab = DaemonTab::start(
+            "wrap",
+            20,
+            8,
+            "echo 'https://example.com/a/very/long/path'; echo READY; exec sleep 30",
+        );
+        tab.wait("READY");
+        let whole = url("https://example.com/a/very/long/path");
+        assert_eq!(tab.at(0, 2), whole);
+        assert_eq!(tab.at(1, 2), whole);
+    }
+
+    /// Opening half of an address would open another page.
+    #[test]
+    fn a_tab_of_hangard_reads_a_wrapped_address_beyond_the_top_of_the_screen() {
+        // 80 characters on 4 rows of 20, then blank rows push 2 of them out.
+        let address = "https://example.com/0123456789/0123456789/0123456789/0123456789/end-of-it";
+        let tab = DaemonTab::start(
+            "top",
+            20,
+            4,
+            &format!("echo '{address}'; printf 'READY'; exec sleep 30"),
+        );
+        tab.wait("READY");
+        let snapshot = tab.transport.snapshot();
+        assert!(!snapshot.row_text(0).starts_with("https://"));
+        assert_eq!(tab.at(0, 2), url(address));
+    }
+
+    #[test]
+    fn a_tab_of_hangard_reads_a_wrapped_address_beyond_the_bottom_of_the_screen() {
+        let address = "https://example.com/0123456789/0123456789/0123456789/0123456789/end-of-it";
+        let tab = DaemonTab::start(
+            "bottom",
+            20,
+            4,
+            &format!(
+                "printf '1\\n2\\n3\\n'; echo '{address}'; printf '4\\n5\\nREADY'; exec sleep 30"
+            ),
+        );
+        tab.wait("READY");
+        // Scroll up until only the first row of the address is in view.
+        tab.transport.scroll(i32::MAX);
+        let row = (0..4).find(|&row| {
+            tab.transport
+                .snapshot()
+                .row_text(row)
+                .starts_with("https://")
+        });
+        let row = match row {
+            Some(row) => row,
+            None => panic!("{}", tab.transport.snapshot().text()),
+        };
+        assert_eq!(tab.at(row, 2), url(address));
+    }
+
+    /// A tab of `hangard` and a tab of the window read the same lines.
+    #[test]
+    fn a_tab_of_hangard_reads_the_same_logical_lines() {
+        let script = "printf 'plain\\n\\344\\270\\255\\346\\226\\207 https://example.com/wide/and/long\\n\\n\
+                      e\\314\\201 combining\\nREADY'; exec sleep 30";
+        let tab = DaemonTab::start("parity", 20, 10, script);
+        tab.wait("READY");
+        let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/")
+            .args(["-c", script])
+            .env("PATH", "/usr/bin:/bin")
+            .size(20, 10);
+        options.inherit_env = false;
+        let (woken, wakes) = std::sync::mpsc::channel();
+        let terminal = Terminal::spawn(options, move || {
+            let _ = woken.send(());
+        })
+        .unwrap();
+        let local = InProcessTransport::new(terminal);
+        while !local.snapshot().text().contains("READY") {
+            wakes
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("output");
+        }
+        for line in 0..10 {
+            assert_eq!(
+                tab.transport.logical_line(line),
+                local.logical_line(line),
+                "line {line}"
+            );
+        }
+    }
+
+    impl DaemonTab {
+        /// The view of this tab, as the window holds it.
+        fn view(&self, clipboard: &surface_platform::Clipboard) -> std::rc::Rc<crate::live::Live> {
+            crate::live::Live::from_transport(
+                0,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                std::sync::Arc::new(std::sync::Mutex::new(PathBuf::from("/"))),
+                std::sync::Arc::new(std::sync::Mutex::new(None)),
+                self.transport.clone(),
+                clipboard.clone(),
+            )
+        }
+    }
+
+    /// A primary button event over column 1 of the top row.
+    fn pointer(
+        live: &crate::live::Live,
+        phase: surface_app::PointerPhase,
+        meta: bool,
+        click_count: u8,
+    ) {
+        live.pointer_input(surface_app::PointerInput {
+            phase,
+            button: Some(surface_app::PointerButton::Primary),
+            // A cell is 0.6 of the font size wide before the first layout.
+            position: (crate::look::FONT_SIZE * 0.6 * 1.5, 1.),
+            bounds: surface::Rect::default(),
+            modifiers: surface_app::Modifiers {
+                meta,
+                ..surface_app::Modifiers::default()
+            },
+            click_count,
+        });
+    }
+
+    /// The text that a double or triple click selects and `⌘C` copies.
+    fn selected(tab: &DaemonTab, click_count: u8) -> String {
+        let clipboard = surface_platform::Clipboard::memory();
+        let live = tab.view(&clipboard);
+        pointer(&live, surface_app::PointerPhase::Down, false, click_count);
+        pointer(&live, surface_app::PointerPhase::Up, false, 0);
+        live.copy();
+        clipboard.get_text().unwrap().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_tab_of_hangard_selects_a_wrapped_word_and_line() {
+        let tab = DaemonTab::start(
+            "select",
+            20,
+            8,
+            "echo 'abcdefghij_0123456789_abcdefghij end'; echo READY; exec sleep 30",
+        );
+        tab.wait("READY");
+        assert_eq!(selected(&tab, 2), "abcdefghij_0123456789_abcdefghij");
+        assert_eq!(selected(&tab, 3), "abcdefghij_0123456789_abcdefghij end");
+    }
+
+    #[test]
+    fn a_tab_of_hangard_reads_an_address_cut_at_both_ends_of_the_view() {
+        let address = format!("https://example.com/{}end", "0123456789/".repeat(12));
+        let tab = DaemonTab::start(
+            "middle",
+            20,
+            3,
+            &format!("echo '{address}'; printf '1\\n2\\n3\\n4\\nREADY'; exec sleep 30"),
+        );
+        tab.wait("READY");
+        // 8 rows of the address, then 5 rows. Show rows 3 to 5 of it.
+        tab.transport.scroll(i32::MAX);
+        tab.transport.scroll(-3);
+        assert!(!tab.transport.snapshot().row_text(0).starts_with("https://"));
+        for row in 0..3 {
+            assert_eq!(tab.at(row, 2), url(&address), "row {row}");
+        }
+    }
+
+    #[test]
+    fn a_tab_of_hangard_finds_an_address_after_wide_characters() {
+        let tab = DaemonTab::start(
+            "wide",
+            20,
+            8,
+            "printf '\\344\\270\\255\\346\\226\\207\\344\\270\\255\\346\\226\\207 https://example.com/wide\\nREADY'; exec sleep 30",
+        );
+        tab.wait("READY");
+        assert_eq!(tab.at(0, 10), url("https://example.com/wide"));
+        assert_eq!(tab.at(1, 2), url("https://example.com/wide"));
+    }
+
+    /// An address that is too long to read whole opens nothing.
+    #[test]
+    fn a_tab_of_hangard_opens_no_part_of_an_address_it_cannot_read_whole() {
+        let tab = DaemonTab::start(
+            "long",
+            20,
+            4,
+            "printf 'https://example.com/'; i=0; while [ $i -lt 1100 ]; do printf '0123456789'; \
+             i=$((i+1)); done; printf '\\nREADY'; exec sleep 30",
+        );
+        tab.wait("READY");
+        assert_eq!(tab.at(0, 2), None);
+    }
+
+    /// A program such as Claude Code breaks a long address itself. The rows
+    /// are not joined by the terminal, so the first part is not the address.
+    #[test]
+    fn an_address_that_the_program_broke_is_not_opened_in_part() {
+        let tab = DaemonTab::start(
+            "hard",
+            40,
+            8,
+            "printf '  https://example.com/a/long/path?q=1\\r\\n  234567&page=2\\r\\n'; \
+             printf '  see https://example.com/a/path/to/x\\r\\n  y/z\\r\\nREADY'; exec sleep 30",
+        );
+        tab.wait("READY");
+        assert_eq!(tab.at(0, 10), None);
+        assert_eq!(tab.at(2, 10), None);
+    }
+
+    /// Text on the next row does not by itself mean that an address was cut.
+    #[test]
+    fn an_address_before_other_text_is_still_opened() {
+        let tab = DaemonTab::start(
+            "whole",
+            40,
+            12,
+            "printf 'https://example.com/short\\r\\n  next/item\\r\\n'; \
+             printf '  https://example.com/to/the/edge/12\\r\\nDone.\\r\\n'; \
+             printf '  https://example.com/to/the/edge/34\\r\\n  Then this\\r\\n'; \
+             printf '  https://example.com/to/the/edge/56\\r\\nhttps://example.com/b\\r\\n'; \
+             printf READY; exec sleep 30",
+        );
+        tab.wait("READY");
+        assert_eq!(tab.at(0, 3), url("https://example.com/short"));
+        assert_eq!(tab.at(2, 3), url("https://example.com/to/the/edge/12"));
+        assert_eq!(tab.at(4, 3), url("https://example.com/to/the/edge/34"));
+        assert_eq!(tab.at(6, 3), url("https://example.com/to/the/edge/56"));
+    }
+
+    /// The command that was under the pointer on `Down` is the one that is
+    /// typed, also when the screen changed before `Up`.
+    #[test]
+    fn cmd_click_takes_what_was_under_the_pointer_when_the_button_went_down() {
+        let tab = DaemonTab::start(
+            "press",
+            40,
+            8,
+            "stty -echo -icanon; printf '! echo first\\r\\n\\r\\nREADY'; dd bs=1 count=1 2>/dev/null; \
+             printf '\\033[H! echo second\\033[K\\033[4;1HCHANGED\\r\\n'; exec cat -v",
+        );
+        tab.wait("READY");
+        let live = tab.view(&surface_platform::Clipboard::memory());
+        pointer(&live, surface_app::PointerPhase::Down, true, 1);
+        tab.transport.write_user(b"x").unwrap();
+        tab.wait("CHANGED");
+        live.refresh();
+        pointer(&live, surface_app::PointerPhase::Up, true, 0);
+        tab.wait("echo first");
+        assert!(tab.transport.snapshot().text().contains("echo second"));
     }
 }

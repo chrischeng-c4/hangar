@@ -82,7 +82,7 @@ enum SelectionMode {
 #[derive(Clone, Copy, Debug)]
 enum PointerGesture {
     /// Primary `⌘+Click` on a detected link; activates on `Up` unless dragged away.
-    CmdClick { origin: (f32, f32), pos: Position },
+    CmdClick { origin: (f32, f32) },
     /// Deferred primary press in Claude Code or click-only mouse mode:
     /// dragging promotes to local text selection, while releasing without
     /// dragging sends SGR/X10 Press + Release to the PTY.
@@ -146,6 +146,9 @@ struct Shown {
     selection: Option<Selection>,
     /// Active raw pointer interaction between `Down` and `Up`/`Cancel`.
     gesture: Option<PointerGesture>,
+    /// What was under the pointer when a `⌘+Click` began. `Up` opens this,
+    /// also when the screen changed in between.
+    pressed_link: Option<links::LinkTarget>,
     /// Last hover cell reported in `MouseMode::Motion` (`?1003h`), to avoid duplicates.
     last_hover_cell: Option<(u16, u16)>,
     /// The size of a cell, known after the first layout.
@@ -176,6 +179,7 @@ impl Shown {
             snapshot,
             selection: None,
             gesture: None,
+            pressed_link: None,
             last_hover_cell: None,
             cell: CellMetrics {
                 width: font_size * 0.6,
@@ -992,19 +996,18 @@ impl Live {
 
         // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
         // even inside a TUI with mouse reporting enabled.
-        if input.modifiers.meta
-            && input.button == Some(PointerButton::Primary)
-            && links::detect_at(self.transport.as_ref(), &self.folder(), pos).is_some()
-        {
-            let mut shown = self.shown.borrow_mut();
-            shown.gesture = Some(PointerGesture::CmdClick {
-                origin: input.position,
-                pos,
-            });
-            shown.last_hover_cell = None;
-            drop(shown);
-            self.focus();
-            return;
+        if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
+            if let Some(target) = links::detect_at(self.transport.as_ref(), &self.folder(), pos) {
+                let mut shown = self.shown.borrow_mut();
+                shown.gesture = Some(PointerGesture::CmdClick {
+                    origin: input.position,
+                });
+                shown.pressed_link = Some(target);
+                shown.last_hover_cell = None;
+                drop(shown);
+                self.focus();
+                return;
+            }
         }
 
         // TUI mouse reporting (unless Alt or Shift is held to bypass for local selection).
@@ -1288,18 +1291,17 @@ impl Live {
     fn pointer_up(&self, input: PointerInput) {
         let gesture = self.shown.borrow_mut().gesture.take();
         match gesture {
-            Some(PointerGesture::CmdClick { pos, .. }) => {
-                if let Some(target) = links::detect_at(self.transport.as_ref(), &self.folder(), pos)
-                {
-                    match target {
-                        links::LinkTarget::BangCommand(cmd) => {
-                            let bracketed = self.shown.borrow().snapshot.bracketed_paste;
-                            let claude_code = self.is_claude_code();
-                            let bytes = input::encode_bang_command(&cmd, bracketed, claude_code);
-                            self.send(&bytes);
-                        }
-                        other => links::open_target(&other),
+            Some(PointerGesture::CmdClick { .. }) => {
+                let target = self.shown.borrow_mut().pressed_link.take();
+                match target {
+                    Some(links::LinkTarget::BangCommand(cmd)) => {
+                        let bracketed = self.shown.borrow().snapshot.bracketed_paste;
+                        let claude_code = self.is_claude_code();
+                        let bytes = input::encode_bang_command(&cmd, bracketed, claude_code);
+                        self.send(&bytes);
                     }
+                    Some(other) => links::open_target(&other),
+                    None => {}
                 }
                 self.focus();
             }
@@ -2657,7 +2659,6 @@ mod tests {
         };
         live.shown.borrow_mut().gesture = Some(PointerGesture::CmdClick {
             origin: (20.0, 30.0),
-            pos: Position { line: 0, column: 0 },
         });
         live.pointer_input(raw_pointer(
             PointerPhase::Move,
