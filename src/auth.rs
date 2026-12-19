@@ -993,3 +993,68 @@ esac"#,
         assert!(Job::Logout.execute(&oauth).is_err());
     }
 }
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hangar-link-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    /// Two shells of one profile can start at the same time: each of them
+    /// makes the same links.
+    #[test]
+    fn shells_that_start_together_all_get_the_link() {
+        let dir = scratch("together");
+        let exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        for round in 0..200 {
+            let bin = dir.join(round.to_string());
+            fs::create_dir(&bin).unwrap();
+            // Every second round starts with the link of an older Hangar.
+            if round % 2 == 1 {
+                symlink("/old/hangar", bin.join("claude")).unwrap();
+            }
+            let gate = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                let started: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            gate.wait();
+                            link_cli(&bin, "claude")
+                        })
+                    })
+                    .collect();
+                for shell in started {
+                    let link = shell
+                        .join()
+                        .unwrap()
+                        .unwrap_or_else(|e| panic!("round {round}: the shell did not start: {e}"));
+                    assert_eq!(fs::read_link(link).unwrap(), exe);
+                }
+            });
+            assert_eq!(fs::read_dir(&bin).unwrap().count(), 1, "left a temporary");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_the_place_of_a_link_is_kept_and_a_right_link_is_not_written_again() {
+        let dir = scratch("kept");
+        fs::write(dir.join("claude"), "a program of the user").unwrap();
+        assert!(link_cli(&dir, "claude").is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("claude")).unwrap(),
+            "a program of the user"
+        );
+        let link = link_cli(&dir, "hangar").unwrap();
+        let first = fs::symlink_metadata(&link).unwrap().ino();
+        link_cli(&dir, "hangar").unwrap();
+        assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), first);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
