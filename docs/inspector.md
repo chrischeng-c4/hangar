@@ -80,48 +80,62 @@ Shell tab states that already exist in the design: `Shell/Shell-fallback` (rush 
 
 The window only reads snapshots. The background parts run on their own threads and send results over a channel. Each send wakes the window through the `wake` handle that the app already receives (`live_app`, `src/main.rs`; the wake rate is limited by `src/wake.rs`). A slow request never blocks the window or the terminal (#65, criterion 6).
 
-### 3.1 Process list (#64): planned contract
+### 3.1 Process list (#64): data contract
 
-Today the sampler gives totals only: `ProcSample { pid, ppid, rss_bytes, cpu_time_ns }` (`src/sys_metrics.rs:180`), read with `list_proc_samples` (`src/sys_metrics.rs:627`). The command text and the listening ports are not read yet.
-
-Proposed types, not yet written (name and module are proposals):
+The data part is in `src/processes.rs` (types, the tracker, the macOS reads). The window part (the page) is not written yet. The walk of the tree is the sampler's walk (`ProcTree` in `src/sys_metrics.rs`). Nothing runs a second walk.
 
 ```rust
-// proposed: a new module, for example src/processes.rs
-pub struct ProcessRow {
+// src/processes.rs
+pub(crate) struct ProcessRow {
     pub pid: u32,
     pub ppid: u32,
-    pub command: String,      // secrets already masked (section 3.1.3)
-    pub started_at: Instant,  // running time is derived from it
+    pub command: String,      // secrets already masked (3.1.3); empty when not read
+    pub started_us: u64,      // kernel start time, Unix microseconds; (pid, started_us) identifies a process
     pub cpu_pct: f32,
     pub rss_bytes: u64,
-    pub ports: Vec<u16>,      // TCP ports in LISTEN state
+    pub ports: Vec<u16>,      // TCP ports in LISTEN state; empty when not read
     pub origin: RowOrigin,    // InTree | Detached | RushRun
 }
 
-pub struct TabProcesses {
+pub(crate) struct TabProcesses {
     pub tab_id: String,       // HANGAR_TAB_ID, not HANGAR_SESSION_ID
     pub rows: Vec<ProcessRow>,
-    pub collected_at: Instant,
 }
 ```
 
-**Key.** The key is `tab_id`. The README says `HANGAR_SESSION_ID` is a small integer that can change after a restart. `HANGAR_TAB_ID` does not change.
+Differences from the first proposal: the start time is a `u64` of Unix microseconds, because the kernel gives wall-clock time and it is needed for the identity of a process. `Instant` cannot be derived from it. The running time is `now` minus that value.
 
-**3.1.1 Refresh.** The walk of the process tree runs with the sampler, every 2.0 s, as today. CPU and memory are read every tick. Command text and ports are read only while the Processes page is open. This follows the telemetry gate (section 2). The gate is a flag that the window sets when the page opens and clears when it closes, the same way `telemetry_open` works.
+**Key.** The key is `tab_id`. `HANGAR_TAB_ID` does not change across restarts. `HANGAR_SESSION_ID` can change.
+
+**Where the work runs.** The window process walks the tree, also when it is attached to `hangard`. The daemon gives only the pid of each tab's shell (`DaemonSessionTransport::pid`), so the daemon protocol does not change. Each tab is a root in `SysMetricsSampler::set_process_roots`. The tab id of each session is recorded in `Sessions` where the session is created or re-attached (`src/sessions.rs`).
+
+**3.1.1 Refresh.** The tree walk runs every 2.0 s with the sampler, as before. CPU and memory are read every tick. Command text and ports are read only while the flag `detail` is on (`SysMetricsSampler::set_process_detail`, called by `Sessions::set_process_detail`). With the flag off, no code path calls `Probe::arguments` or `Probe::listen_ports` (test `no_command_text_collected_while_closed`). The window will set the flag when the Processes page opens and clear it when the page closes.
 
 **3.1.2 What stops while the page is closed.**
 - Command text and ports are not collected (#64, criterion 7).
-- The tree walk may keep running while the page is closed. It runs today. Criterion 3 needs the processes seen in the tree before they detached, so the walk keeps the pids and start times of those processes until each one ends.
-- Totals (CPU, memory) keep running, as today.
+- The tree walk keeps running, with the totals. The tracker keeps the (pid, start time) of each process it saw in a tree until the process ends (criterion 3).
+- The tracker forgets a tab when the tab is no longer a root.
 
-**3.1.3 Secrets.** Before a command is stored in `ProcessRow.command`, the producer hides: arguments that look like a token or a password (`--token VALUE`, `--password=VALUE`, `NAME=VALUE` with a secret-like name); credentials in URLs (`user:password@host` becomes `user:••••••@host`); and the values after `Authorization:` or `Bearer` in the arguments. Hiding is best effort. It covers these patterns, not every form of secret. The rule is applied in the producer, so the window never holds the raw text.
+**3.1.3 Secrets.** The producer hides them before the text is stored (`mask_secrets`, `command_text`). Rules, applied to each whitespace-separated word, so they also work inside a shell line such as `sh -c "TOKEN=abc cmd"`:
+- An option whose name holds a secret word (`token`, `password`, `passwd`, `secret`, `apikey`, `api-key`, `api_key`, `credential`, `auth`): the next word, or the value after `=`, is hidden. `--token VALUE`, `--password=VALUE`.
+- `NAME=VALUE` where the name holds a secret word: the value is hidden.
+- Credentials in a URL: `scheme://user:password@host` becomes `scheme://user:••••••@host`.
+- The word after `Authorization:`, and the value after `Bearer` or `Basic`.
 
-**3.1.4 Detached processes.** A process that leaves the tree has parent 1. Its environment still holds `HANGAR_SESSION_ID`, but macOS does not show another process's environment to the user. So the producer remembers each pid it has seen in a tab's tree. The row moves to the "Left this tab" group and stays until the process ends (#64, criterion 3).
+The mask is `••••••`. The method is best effort. It covers these forms, not every form of secret. The raw text never goes into `Debug` output, and the reads return no error text. Control characters are removed, invalid UTF-8 becomes U+FFFD, and the text is cut to 512 characters with an ellipsis.
 
-**3.1.5 Commands run by rush.** Rush reports only a count of active commands per tab (`src/rush_bridge.rs`, through `rpc.sock`). The command text is not reported. Decided: rush must report the commands, as `{ tab_id, command, started_at }` per active command. That change is in `faberline/rush`. hangar:console asks rush:console when #64 starts. Until it exists, the page shows the arguments of the process (`rush-agent`). **Planned, depends on rush.**
+**3.1.4 Detached processes.** A process that leaves the tree has parent 1, and macOS does not show its environment. So the tracker keeps each (pid, start time) it saw in a tab's tree. Its row has origin `Detached` until the process ends. The first refresh after the process ends removes it. A reused pid with a new start time is a new row, not the old one (test `reused_pid_with_new_start_time_is_a_new_row`).
 
-**Candidate macOS calls** (to verify when the code is written, no subprocess): `sysctl` with `KERN_PROCARGS2` for the arguments, and `proc_pidinfo` with the socket flavour for the ports. These are not verified yet.
+**3.1.5 Commands run by rush.** Rush reports no command text. Its own process arguments show the command, so the sampler reads them, and this is the rule now (hangar:console, 2026-12-19; rush measured it):
+- `rush-agent '<command>'` shows `<command>`. A `-c` or `--agent-prefix` after the name is dropped.
+- `rush -c '<command>'` and `rush --agent-prefix '<command>'` show `<command>`.
+- `rush <script>` shows only the script path. A script from stdin shows only `rush`, and the part that runs now is not known.
+- An interactive rush (`rush`, `rush -l`, any flag) is not a rush command and is not marked.
+- A command that rush starts as an external program, for example `/bin/sleep 8`, is an ordinary row with its own arguments.
+
+A row for a rush command has origin `RushRun`. The place for a later report from rush (rush issue 93: pid, tab, start time) is `RushMark` (`pid` and `started_us`) in `ProcessRequest::marks`. Nothing fills it yet, and the wire format is not defined here.
+
+**Checked on macOS (2026-12-19).** A test program started a Python child that listened on a loopback port and was given `--token hunter2` and `url=https://u:pw@h/x`. The `KERN_PROCARGS2` read returned the arguments and not the environment. `proc_pidinfo` with `PROC_PIDLISTFDS`, then `proc_pidfdinfo` with `PROC_PIDFDSOCKETINFO`, returned the listening port and state LISTEN. The offsets are in `src/processes.rs` (`TCP_STATE_AT` and the others). The test `real_child_arguments_port_and_environment` runs the same check. Reading pid 1 gives no arguments and no error.
 
 ### 3.2 Pull request line (#65): contract
 
@@ -300,7 +314,7 @@ No code exists yet, so every test below is **planned**. Each test is written bef
 | #63 | 7. Below the minimum width the panel is hidden | `inspector_hidden_below_60_columns`: hidden when the terminal would get fewer than 60 columns; visible at 1280 px with the default font | unit (column arithmetic) |
 | #63 | 8. Shell shows shell content; changes to agent content when an agent starts | `shell_content_then_agent_content` | unit |
 | #64 | 1. Command started by an agent through rush appears only in its tab | `process_list_scoped_to_tab_id` | unit (fixture tree) |
-| #64 | 2. Rush command shows its text when rush reports it | `rush_reported_command_text_used` | unit (fixture report) |
+| #64 | 2. Rush command shows its text, from its arguments (rush reports none) | `rush_run_command_text_from_arguments`, `rush_run_row_is_marked_and_interactive_rush_is_not` | unit (fixture arguments) |
 | #64 | 3. Detached process stays under its tab in the background group until it ends | `detached_process_remembered_until_exit` | unit (fixture tree) |
 | #64 | 4. A listening TCP port is shown | `listening_port_shown` | unit (fixture socket) |
 | #64 | 5. Token or password is hidden | `secrets_masked_in_args_and_env` | unit |
@@ -360,7 +374,7 @@ No code exists yet, so every test below is **planned**. Each test is written bef
 2. **How to tell that text is typed at the prompt** (4.3). To be found in #75. Until then the button is disabled when unsure.
 3. **`claude --name=VALUE` and the quoting in rush, zsh and bash** (4.2). To be checked with the installed tools in #75.
 4. **Pull request types** (3.2). If the types of `src/pull_request.rs` change, section 3.2 changes too.
-5. **macOS calls for arguments and listening ports** (3.1). Candidates only. To be verified in #64.
+5. **macOS calls for arguments and listening ports** (3.1). Verified on 2026-12-19 with a real child process (3.1, last paragraph).
 6. **Panel hiding width** (1.3). The layout estimate is about 1,200 px of window width at the default 13 px font. To be measured in #63.
 
 ## 10. Design artboards
