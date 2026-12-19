@@ -158,7 +158,7 @@ fn number_note(base: &str, app: &Hangar, session: &Session) -> V {
         .into_iter()
         .find(|(name, _)| name.to_lowercase() == base.to_lowercase())
         .map(|(_, other)| {
-            let folder = folder_name(other);
+            let folder = clean(&folder_name(other));
             let program = match other.program {
                 Program::Claude => "Claude Code",
                 Program::Codex => "Codex",
@@ -175,7 +175,12 @@ fn number_note(base: &str, app: &Hangar, session: &Session) -> V {
     let body = View::new(
         Node::new(Role::Text, words.clone())
             .text(words.clone())
-            .styled(type_style(11., WAITING, UI_FONT_FAMILY).grow(1.)),
+            .styled(
+                // The card less the padding, the icon and the gap.
+                type_style(11., WAITING, UI_FONT_FAMILY)
+                    .width(Length::Px(CARD_INNER - 16. - 24. - 8.))
+                    .wrap(true),
+            ),
     );
     V::new(
         Node::new(Role::Group, words)

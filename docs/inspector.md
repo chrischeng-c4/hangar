@@ -219,7 +219,7 @@ pub enum Status { Ready(Lookup), Pending }
 
 **Details.**
 - The name "of another tab" is its session name (`Session.session_name`).
-- The name a tab had before (rule 1) is kept in `Session.former_name` when Claude Code reports a name, and saved as `SavedTab.former_name`.
+- The name a tab had before (rule 1) is kept in `Session.former_name` when Claude Code reports a name, and saved as `SavedTab.former_name` when the tab no longer has that name.
 - A linked worktree is a folder whose `.git` is a file that points into `.git/worktrees/`. A submodule is not one. The worktree name is the name of that folder.
 - Rule 4 without a folder name uses the branch; without both, the name is the workspace name alone.
 - Characters that the name may not hold (section 4.2) are removed from a proposal, and it is cut to the length limit.
@@ -273,7 +273,7 @@ The click does not trust the drawn button. The holder of the PTY checks all of t
 | Shell ended | `Start Claude unavailable: the shell has ended` |
 | `hangard` of an older version | `Start Claude unavailable: the background session is from an older Hangar` |
 
-Limits: a program that the shell runs inside itself (a built-in `read`) and prints a forged mark while it also turns on raw mode and bracketed paste is not told apart. Deleting typed text with Backspace does not enable the button again; Enter or Ctrl+C does.
+Limits: a program that the shell runs inside itself (a built-in `read`) and prints a forged mark while it also turns on raw mode and bracketed paste is not told apart. Deleting typed text with Backspace does not enable the button again; Enter or Ctrl+C does. A shell that draws text to the right of the cursor at an empty prompt, such as a right prompt, keeps the button off.
 
 After the start, keyboard focus is in the terminal, and the panel shows the agent content when the report arrives. When `claude` is not installed, the shell shows its own error.
 
