@@ -2,9 +2,10 @@
 
 `src/pull_request.rs` finds the pull request (GitHub) or merge request (GitLab)
 of a folder's branch, and the state of its checks. It is the lookup part of
-issue 65. The Inspector line that shows the result comes later (issue 63), so
-nothing in the app calls this module yet. The module is public so that the
-Inspector can use it.
+issue 65. The window part is `src/pull_line.rs`: it asks this lookup for the
+selected tab only, keeps the answer for that tab, and draws the section of the
+Inspector (`docs/inspector.md`, 3.2). The window asks again when the folder or
+branch changes, when a request finishes, and when an answer expires.
 
 ## What it reads
 
@@ -166,5 +167,11 @@ scheduler thread:
 
 `tests/pull_request.rs` uses stub `gh` and `glab` programs and a fake clock.
 It makes no network request. Acceptance criteria 1 to 7 of issue 65 are covered
-as far as they apply without the window. Criterion 4 (the rest of the Inspector
-still works) and the visible line of criterion 2 wait for issue 63.
+as far as they apply without the window.
+
+The window part is tested in `tests/pull_line.rs` (words of every state and every
+quiet kind, a long title and control characters, the link check, the branch
+change, a result for another tab, many quick selections, a slow program while the
+caller keeps going and the drop, the expiry of an answer) and in
+`tests/inspector_pull_request.rs` (an agent tab in the real window with a stub
+`gh` on `PATH`).
