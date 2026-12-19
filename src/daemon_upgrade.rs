@@ -469,6 +469,14 @@ pub(crate) fn silence(error: &io::Error) -> String {
 }
 
 impl Unreachable {
+    /// The title of the window.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Silent => "Hangar · hangard does not answer",
+            Self::Refused => "Hangar · cannot reach hangard",
+        }
+    }
+
     /// The text between the heading and the error.
     fn explanation(self) -> &'static [&'static str] {
         match self {
@@ -494,7 +502,7 @@ pub(crate) fn unreachable(
     relaunch: impl Fn() + 'static,
 ) -> WeaveApp {
     WeaveApp::new(wake, move |cx| {
-        cx.title("Hangar · hangard does not answer");
+        cx.title(why.title());
         let close: Close = Rc::default();
         let attached = Rc::clone(&close);
         cx.attach_queue(move |queue: Queue<Action>| {

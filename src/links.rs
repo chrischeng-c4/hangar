@@ -427,10 +427,23 @@ fn shows_all_of(snapshot: &Snapshot, start: u16, end: u16, command: &str) -> boo
 }
 
 /// A character that changes what a program receives and has no picture of its
-/// own on the screen.
+/// own on the screen. One `U+FE0F` right after an emoji is part of its picture.
 fn has_unseen_character(text: &str) -> bool {
-    text.chars()
-        .any(|c| c.is_control() || (c != ' ' && c.is_whitespace()) || is_invisible(c))
+    let mut previous = ' ';
+    text.chars().any(|c| {
+        let styles_emoji = c == '\u{fe0f}' && is_emoji(previous);
+        previous = c;
+        !styles_emoji && (c.is_control() || (c != ' ' && c.is_whitespace()) || is_invisible(c))
+    })
+}
+
+/// The blocks of characters that have an emoji picture.
+fn is_emoji(c: char) -> bool {
+    matches!(c,
+        '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
+        | '\u{2194}'..='\u{21aa}' | '\u{231a}'..='\u{23ff}' | '\u{24c2}' | '\u{25aa}'..='\u{27bf}'
+        | '\u{2934}'..='\u{2935}' | '\u{2b05}'..='\u{2b55}' | '\u{3030}' | '\u{303d}'
+        | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}')
 }
 
 /// `command` as Copy gives it: a character without a picture is written as its
@@ -441,13 +454,15 @@ pub(crate) fn visible_copy(command: &str) -> String {
     let mut characters = command.chars().peekable();
     let mut previous = ' ';
     while let Some(c) = characters.next() {
-        let part_of_symbol = !previous.is_ascii()
-            && match c {
-                '\u{fe00}'..='\u{fe0f}' => true,
-                '\u{200d}' => characters.peek().is_some_and(|next| !next.is_ascii()),
-                _ => false,
-            };
-        if !part_of_symbol && (c.is_control() || is_invisible(c)) {
+        let part_of_emoji = match c {
+            '\u{fe0e}' | '\u{fe0f}' => is_emoji(previous),
+            '\u{200d}' => {
+                (is_emoji(previous) || previous == '\u{fe0f}')
+                    && characters.peek().is_some_and(|&next| is_emoji(next))
+            }
+            _ => false,
+        };
+        if !part_of_emoji && (c.is_control() || is_invisible(c)) {
             out.push_str(&format!("<U+{:04X}>", u32::from(c)));
         } else {
             out.push(c);
