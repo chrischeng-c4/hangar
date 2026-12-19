@@ -183,6 +183,8 @@ pub struct ProcSample {
     pub rss_bytes: u64,
     /// Cumulative user + system CPU time in nanoseconds.
     pub cpu_time_ns: u64,
+    /// Kernel start time in Unix microseconds. With `pid`, it identifies the process.
+    pub started_us: u64,
 }
 
 /// Pure function that walks `procs` parent->children edges rooted at each
@@ -676,11 +678,16 @@ fn list_proc_samples(numer: u64, denom: u64) -> Vec<ProcSample> {
             } else {
                 (0, 0)
             };
+            let started_us = bsd
+                .pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(bsd.pbi_start_tvusec);
             out.push(ProcSample {
                 pid: pid as u32,
                 ppid: bsd.pbi_ppid,
                 rss_bytes,
                 cpu_time_ns,
+                started_us,
             });
         }
         out
@@ -944,18 +951,21 @@ mod tests {
                 ppid: 1,
                 rss_bytes: 100 * 1024 * 1024,
                 cpu_time_ns: 1_000_000_000,
+                started_us: 0,
             },
             ProcSample {
                 pid: 101,
                 ppid: 100,
                 rss_bytes: 200 * 1024 * 1024,
                 cpu_time_ns: 2_000_000_000,
+                started_us: 0,
             },
             ProcSample {
                 pid: 102,
                 ppid: 101,
                 rss_bytes: 300 * 1024 * 1024,
                 cpu_time_ns: 3_000_000_000,
+                started_us: 0,
             },
             // Session 1 tree: 200 only
             ProcSample {
@@ -963,6 +973,7 @@ mod tests {
                 ppid: 1,
                 rss_bytes: 50 * 1024 * 1024,
                 cpu_time_ns: 500_000_000,
+                started_us: 0,
             },
             // Unrelated PID
             ProcSample {
@@ -970,6 +981,7 @@ mod tests {
                 ppid: 1,
                 rss_bytes: 900 * 1024 * 1024,
                 cpu_time_ns: 9_000_000_000,
+                started_us: 0,
             },
         ];
         let mut prev = HashMap::new();
