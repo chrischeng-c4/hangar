@@ -171,3 +171,11 @@ The old window's `Saver` stays alive until `started` (see section 1). A `failed`
 
 Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.restart`), the ⌘Q third row and the App settings button in `dialog.rs`. They wait for the security fixes to merge.
 
+## Wiring order (after the security fixes merge; no build until then)
+
+1. **Off the UI thread.** `request_restart` blocks for up to 15 s, so the window starts it on a worker thread. The worker reports back through a channel, and the UI thread applies the result. The UI thread never waits for `started`.
+2. **Old window order.** `request_restart` returns `Ok` → the window writes its last state through the `Saver` and drops it (joins the writer thread) → it answers `hangar restart` over the control socket with *restarting* → it closes its control server → only then it closes the window. A refusal or failure answers the control call with the error and the window stays open.
+3. **New window.** At startup, if `restart.json` holds a `requested` marker with the token from `--restart <token>`: call `new_window_starts`, then `wait_for_old_window` on the window's own loop (no UI blocking). Only after that: read `workspaces.json`, create the `Saver`, attach to hangard, create the control socket, then `attach_and_check`. Before the old pid is gone, the new window does not read the workspace file and does not create the control socket.
+4. **CLI.** `hangar restart` sends `app.restart`, gets *restarting*, then polls `restart.json` (250 ms, up to 60 s) and exits with `outcome(marker)`.
+5. **Checks.** Clippy and the full workspace tests run once after step 4 (not earlier).
+
