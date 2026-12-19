@@ -39,7 +39,7 @@ Every panel has one status line at the top, in the same place for every state, w
 | Overview: changes | `5 files +120 -34` | `worktree_diff::inspect` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | Module exists. **No UI caller** today. **Planned** |
 | Overview: resources | Processes, CPU, memory of the tab | `SessionMetrics` (`src/sys_metrics.rs:54`) | Totals **today** (`telemetry_view.rs` shows them). Inspector line **planned** |
 | Status line | The state of the agent, one line at the top. Every state is shown in `Main-status-line` | `Session.status` | see 1.3 |
-| Overview: pull request | PR or MR of the branch: number, title, review and checks, in words. Placed last in the Overview, below Resources. Its heading shows only when a line exists | none | **Planned** (#65, section 3.2) |
+| Overview: pull request | PR or MR of the branch: number, title, review and checks, in words. Placed last in the Overview, below Resources. Its heading shows only when a line exists | `src/pull_line.rs` (`section`), lookup in `src/pull_request.rs` | **Today** for agent tabs (#65, section 3.2). Not for shell tabs |
 | Processes page | Commands, time, CPU, memory, ports | none | **Planned** (#64, section 3.1) |
 
 ### 1.2 Shell tab
@@ -66,9 +66,9 @@ A shell tab changes to the agent content when an agent starts in it (#63, criter
 | **idle** | `State::Idle` becomes `Status::Idle` | Status line "Idle", no elapsed time | `Main-status-line` | Today for the state |
 | **no report** | The tab has no OSC 7501 report. Decided: no status line and no invented state. The panel shows the shell content, and a process that ended is shown by the terminal area as today | No status line | `Main-status-line` (state 8) | **Change**: today `shown_state` (`src/lib.rs:165`) gives `Status::Idle`, or `Status::Done` after a successful exit. The code must stop that |
 | **narrow window** | Decided: the terminal would get fewer than 60 columns at the current font size. The panel hides and the terminal keeps the width. No fixed window width is used. At 1280 px with the default font the panel is visible | Panel hidden. Context row with path, branch and the Inspector button, which is shown as not available | `Main-narrow` | **Planned** |
-| **missing tool** | `gh` or `glab` is not installed: `Quiet(ToolMissing)` (#65, criterion 4) | One quiet line in the Overview, in the pull request section: "gh is not installed. Pull request status is unavailable." Not an error color | `Main-pr-line` (card 5) | **Planned** |
-| **offline** | No network, or the host does not answer | One quiet line, the rest of the panel keeps working | none new (same line as missing tool) | **Planned**. Wording open |
-| **signed out** | `gh` or `glab` has no session for the host | One quiet line, as offline | none new | **Planned**. Wording open |
+| **missing tool** | `gh` or `glab` is not installed: `Quiet(ToolMissing)` (#65, criterion 4) | One quiet line in the Overview, in the pull request section: "gh is not installed. Pull request status is unavailable." Not an error color | `Main-pr-line` (card 5) | **Today** (window part of #65) |
+| **offline** | No network, or the host does not answer | One quiet line, the rest of the panel keeps working: "No connection to the host. Pull request status is unavailable." | none new (same line as missing tool) | **Today**. Wording decided (see 3.2) |
+| **signed out** | `gh` or `glab` has no session for the host | One quiet line: "Not signed in to gh. Pull request status is unavailable." (`glab` for GitLab) | none new | **Today**. Wording decided (see 3.2) |
 
 Shell tab states that already exist in the design: `Shell/Shell-fallback` (rush not found, the tab uses zsh), `Shell/Shell-failed` (shell did not start), `Shell/Shell-exited` (shell ended). The behavior is **today** as described in `README.md` ("重新啟動之後" and "分頁列" sections: exit code shown, error shown when the start fails, fallback notice when rush is missing).
 
@@ -189,15 +189,22 @@ pub enum Status { Ready(Lookup), Pending }
 | `Ready(Quiet(q))` | One quiet line, not an error color. The rest of the panel keeps working (#65, criterion 4) |
 | `Pending` | Nothing. While the first result is pending, the other lines do not move when it arrives |
 
-**Position.** The pull request section is the last part of the Overview, below Resources. Its heading is shown only when a line exists (`Found` or `Quiet`). `Pending` and `None` draw the same empty state. So nothing above the section moves when a lookup finishes.
+**Position.** The pull request section is the last part of the Overview, below Resources. Its heading is shown only when a line exists (`Found` or `Quiet`). `Pending` and `None` draw the same empty state. So nothing above the section moves when a lookup finishes. The Auto-Ask pill of shell tabs stays after it in the panel code, but the approved artboard has no pill.
+
+**Shown for agent tabs only.** The Overview of a shell tab has no pull request section. The section needs the program of the tab to be an agent (`Program` is not `Shell`), which an agent report sets. The artboard shows only agent tabs, so the rule of 1.2 is kept here.
+
+**Words.** Found: the number and the title in one line (cut by width), then the checks state and the review state, separated by a dot: `Checks passing · Approved`, `Checks failing · Changes requested`, `Checks running · Review required`, `No checks · No review`, and `Checks unknown` or `Review unknown` for an unknown state, which is never shown as passed. The icon is only a help for the words: check (passing), error (failing), sync (running), a dash (no checks), help (unknown). The artboard uses a progress icon for running and a radio icon for no checks; the symbols of the installed Material set are `Sync` and `Remove`. Quiet: one plain line, not an error color, in the words of `quiet_words`: "gh is not installed. Pull request status is unavailable.", "Not signed in to gh. Pull request status is unavailable.", "No connection to the host. Pull request status is unavailable.", "Pull request status timed out. It is asked again later.", "Pull request status is unavailable." (`glab` for GitLab).
+
+**Link.** The line is a button only when the link is `https` on the host of the folder's remote, without user information (`safe_link`; the lookup checks it first). Another scheme or host gives no button, and the line is still shown. A click opens the link with `/usr/bin/open`, as the links of the terminal do.
 
 **Lookup key and cache.** `Lookups::request` is keyed by repository and branch. The cache holds a result for 60 s. A request times out after 10 s. Hangar sends at least 2 s between two requests (#65, criterion 5).
 
-**Wake, not polling.** `Lookups` takes a callback that wakes the window when a pending request is done. The window does not poll (#65, criterion 6: a slow request never blocks the window or the terminal).
+**Wake, not polling.** `Lookups` takes a callback that wakes the window when a pending request is done. The callback only sends a message to the window, and it never drops the `Lookups` (its drop waits for the callback). The window does not poll (#65, criterion 6: a slow request never blocks the window or the terminal). One `PullLines` is made for the window (`src/pull_line.rs`). A timer thread sleeps until the earliest expiry of a fresh answer, then wakes the window, which asks again for the selected tab. Nothing runs while the Inspector is hidden: the timer's wake finds no tab to ask for and does nothing. Closing the window drops the `PullLines`: the running `gh` is killed at once, and the window does not wait for it.
 
 **Refresh.**
-- A change of branch calls `request` for the new branch (criterion 2).
-- Selecting a tab calls `request` only when the cache has no entry, or the entry has expired (criterion 5).
+- A change of folder or branch of the selected tab asks for the new key (criterion 2). The answer is kept with its folder and branch, and shown only for that key (`line_for`), so an answer that arrives after another tab was selected does not appear there.
+- Selecting a tab asks the lookup, which answers from its cache (criterion 5). Many quick selections start one request, for the last tab (the other tabs share the minimum interval).
+- A `Pending` answer clears the line, as the table above says. So the line disappears for the time of a refresh, once every 60 seconds while a tab stays selected. This is a known effect of the rule that `Pending` shows nothing.
 - Lookups run only while the Inspector is open and the tab is selected. When the Inspector closes, no new requests start.
 
 **Auth.** Hangar stores no token. It calls the user's own `gh` or `glab`, which use their own sign-in. Hangar asks `glab` whether it knows a host, and does not read the `glab` config file. The field `Settings.glab_config` goes away in that branch (#65).
@@ -398,6 +405,8 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 4. **Pull request types** (3.2). If the types of `src/pull_request.rs` change, section 3.2 changes too.
 5. **macOS calls for arguments and listening ports** (3.1). Verified on 2026-12-19 with a real child process (3.1, last paragraph).
 6. **Panel hiding width** (1.3). Settled in #63: 1116 px at the default 13 px font.
+7. **Pull request line: visual check** (3.2). The approved artboard `Main-pr-line` is the reference for the words, colors and place. The test harness has no picture output, so the layout at 1280x800, 1120x400 and 900x800 is not checked on an image yet. The DOM test `tests/inspector_pull_request.rs` checks the line and its words in the window.
+8. **Pull request line: refresh flicker** (3.2). The line clears while a refresh runs, once every 60 seconds, because `Pending` shows nothing. Whether a cached line should stay during a refresh is for the owner to decide.
 
 ## 10. Design artboards
 
