@@ -1809,6 +1809,9 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
     View::new(row).children([pad(12.)].into_iter().chain(parts).chain([pad(12.)]))
 }
 
+/// Below this width the shortcut bar shows the short list.
+const NARROW: f32 = 1000.;
+
 fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
     let mut hint_pairs = vec![
         ("⌘T", "New tab"),
@@ -1819,6 +1822,10 @@ fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
         ("⌘F", "Find"),
         ("⌘I", "Inspector"),
     ];
+    // A narrow window has no room for all of them beside the size.
+    if app.window.0 < NARROW {
+        hint_pairs.retain(|(keys, _)| ["⌘T", "⌘P", "⌘J", "⌘I"].contains(keys));
+    }
     if app.telemetry_open {
         hint_pairs.push(("Esc", "Terminal"));
     } else if app.search_open {
