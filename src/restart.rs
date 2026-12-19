@@ -467,6 +467,13 @@ pub(crate) fn attach_and_check(
     Ok(running.len())
 }
 
+/// A number that tells one process start from another, from the text that
+/// `ps -o lstart=` prints for it.
+pub(crate) fn stamp(lstart: &str) -> u64 {
+    let _ = lstart;
+    todo!("stamp")
+}
+
 /// Collects the install facts of the bundle at `bundle`: a staging file of an
 /// install in progress, the age of the binary `exe`, and the probed build.
 /// `codesign_ok` is the result of `codesign --verify`, run by the caller.
@@ -1114,6 +1121,14 @@ mod tests {
         assert_eq!(new_side.join().unwrap(), 2);
         assert_eq!(read_marker(&dir).unwrap().state, State::Attached);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_process_start_stamp_is_stable_and_tells_starts_apart() {
+        let a = stamp("Sat Dec 19 23:10:01 2026");
+        assert_eq!(a, stamp("Sat Dec 19 23:10:01 2026"));
+        assert_ne!(a, stamp("Sat Dec 19 23:10:02 2026"));
+        assert_ne!(a, 0);
     }
 
     #[test]
