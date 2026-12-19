@@ -82,55 +82,109 @@ pub(crate) enum Outcome {
 
 /// Reads `restart.json` in `dir`. A missing or damaged file is `None`.
 pub(crate) fn read_marker(dir: &Path) -> Option<Marker> {
-    todo!("read_marker: {}", dir.display())
+    let bytes = std::fs::read(dir.join(MARKER_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Replaces `restart.json` in `dir` in one step (temporary file, then rename).
 pub(crate) fn write_marker(dir: &Path, marker: &Marker) -> io::Result<()> {
-    let _ = (dir, marker);
-    todo!("write_marker")
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
+    let temporary = dir.join(format!("{MARKER_FILE}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, dir.join(MARKER_FILE))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// True when a restart is already waiting: `requested` or `started`, and not
 /// older than [`MARKER_MAX_AGE`]. A second restart is refused then.
 pub(crate) fn blocks_new_restart(existing: Option<&Marker>, now_secs: u64) -> bool {
-    let _ = (existing, now_secs);
-    todo!("blocks_new_restart")
+    match existing {
+        Some(m) if matches!(m.state, State::Requested | State::Started) => {
+            now_secs.saturating_sub(m.created) <= MARKER_MAX_AGE.as_secs()
+        }
+        _ => false,
+    }
 }
 
 /// True when the old process has gone: no such pid, or a pid with another
 /// start time (the pid was reused).
 pub(crate) fn old_is_gone(start_time_of: impl Fn(u32) -> Option<u64>, old: &OldProcess) -> bool {
-    let _ = (start_time_of, old);
-    todo!("old_is_gone")
+    match start_time_of(old.pid) {
+        None => true,
+        Some(started) => started != old.started,
+    }
 }
 
 /// Exact equality of the tab ids before and after the restart. A count that
 /// happens to match is not enough.
 pub(crate) fn tabs_attached(saved: &BTreeSet<String>, running: &BTreeSet<String>) -> bool {
-    let _ = (saved, running);
-    todo!("tabs_attached")
+    saved == running
+}
+
+/// Same rule as the rush version probe: short, dotted numbers only.
+fn valid_version(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let fields: Vec<&str> = core.split('.').collect();
+    version.len() <= 24
+        && fields.len() == 3
+        && fields
+            .iter()
+            .all(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
 /// Reads the output of `hangar --version --json`. Only a valid version, a
 /// 40-character hex sha and a protocol number are accepted.
 pub(crate) fn parse_version(json: &str) -> Option<InstalledBuild> {
-    let _ = json;
-    todo!("parse_version")
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let version = value["version"].as_str()?;
+    let git_sha = value["git_sha"].as_str()?;
+    let protocol = u32::try_from(value["hangard_protocol"].as_u64()?).ok()?;
+    if !valid_version(version)
+        || git_sha.len() != 40
+        || !git_sha.bytes().all(|b| b.is_ascii_hexdigit())
+        || protocol == 0
+    {
+        return None;
+    }
+    Some(InstalledBuild {
+        version: version.to_owned(),
+        git_sha: git_sha.to_owned(),
+        protocol,
+    })
+}
+
+/// The build as the notice and the plist name it: `<version>+<short sha>`.
+fn key(installed: &InstalledBuild) -> String {
+    format!("{}+{}", installed.version, &installed.git_sha[..7])
 }
 
 /// True when the plist build (`<version>+<short sha>`) is the build the binary
 /// reports. The plist has a short sha, the binary a full one.
 pub(crate) fn plist_matches(plist_build: &str, installed: &InstalledBuild) -> bool {
-    let _ = (plist_build, installed);
-    todo!("plist_matches")
+    match plist_build.split_once('+') {
+        Some((version, sha)) => {
+            version == installed.version && sha.len() >= 7 && installed.git_sha.starts_with(sha)
+        }
+        None => false,
+    }
 }
 
 /// Whether the bundle needs a probe at all: only when its plist build differs
 /// from the build of the running window.
 pub(crate) fn needs_probe(plist_build: &str, running_build: &str) -> bool {
-    let _ = (plist_build, running_build);
-    todo!("needs_probe")
+    plist_build != running_build
 }
 
 /// What the update notice shows for `installed`, given the running window and
@@ -141,8 +195,15 @@ pub(crate) fn notice_for(
     running_protocol: u32,
     dismissed: Option<&str>,
 ) -> Notice {
-    let _ = (installed, running_build, running_protocol, dismissed);
-    todo!("notice_for")
+    let build = key(installed);
+    if build == running_build || dismissed == Some(build.as_str()) {
+        return Notice::None;
+    }
+    if installed.protocol != running_protocol {
+        Notice::StopAll
+    } else {
+        Notice::Normal
+    }
 }
 
 /// The facts that say an install is finished.
@@ -156,8 +217,10 @@ pub(crate) struct InstallFacts {
 
 /// True when every check of the install holds.
 pub(crate) fn install_complete(facts: &InstallFacts) -> bool {
-    let _ = facts;
-    todo!("install_complete")
+    !facts.staging_file_present
+        && facts.codesign_ok
+        && facts.plist_matches_binary
+        && facts.binary_age >= INSTALL_QUIET
 }
 
 /// The notice appears only after two polls in a row say the same build is
@@ -170,15 +233,20 @@ pub(crate) struct Stability {
 impl Stability {
     /// Records one poll and returns true when the answer has held twice.
     pub(crate) fn poll(&mut self, answer: bool) -> bool {
-        let _ = answer;
-        todo!("Stability::poll")
+        let held = answer && self.last == Some(true);
+        self.last = Some(answer);
+        held
     }
 }
 
 /// The exit code of `hangar restart`.
 pub(crate) fn exit_code(outcome: Outcome) -> i32 {
-    let _ = outcome;
-    todo!("exit_code")
+    match outcome {
+        Outcome::Attached => 0,
+        Outcome::Cancelled => 1,
+        Outcome::NotStarted => 2,
+        Outcome::Failed => 3,
+    }
 }
 
 #[cfg(test)]

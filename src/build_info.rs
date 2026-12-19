@@ -179,7 +179,16 @@ mod restart_probe_tests {
             "reads",
             &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'"#),
         );
-        let built = probe_installed(&path).expect("a build");
+        // A fork of another test can still hold the script open for writing
+        // (ETXTBSY), which makes this one spawn fail once. Try again.
+        let built = (0..5)
+            .find_map(|_| {
+                probe_installed(&path).or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    None
+                })
+            })
+            .expect("a build");
         assert_eq!(built.version, "0.6.3");
         assert_eq!(built.git_sha, SHA);
         assert_eq!(built.protocol, 2);
