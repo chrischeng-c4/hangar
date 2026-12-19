@@ -102,7 +102,7 @@ fn text_in_the_color_of_the_background_has_no_run_button() {
 
 #[test]
 fn the_buttons_do_not_cover_the_command_they_run() {
-    let mut window = block(
+    let window = block(
         "cols=$(stty size | cut -d' ' -f2); \
          printf '  ! echo a%*s; echo tail\\n' $((cols - 22)) ''",
     );
