@@ -26,12 +26,14 @@ Issue: #125. Epic: #35 (background hangard). This document is the design. It is 
 
 Sequence:
 
-1. **Old window** (on `restart` or the menu item, after confirmation if needed): it does not stop anything in hangard. It drops its `Saver` so the last state is on disk, writes `restart.json` with `state: requested`, and starts `open -n <bundle> --args --restart <token>`. It waits up to 15 s for `state: started`.
+1. **Old window** (on `restart` or the menu item, after confirmation if needed): it does not stop anything in hangard. It writes its current state through its `Saver` and keeps the `Saver` running; it does **not** drop it before `started`. It writes `restart.json` with `state: requested` and starts `open -n <bundle> --args --restart <token>`. It waits up to 15 s for `state: started`. Changes made during this wait are queued in the same `Saver`, so they are written too.
 2. **New window** starts with `--restart <token>`. It writes `state: started` and its own pid. It shows *Waiting for the previous window to close*. It does not read the workspace file and does not create a saver yet.
-3. **Old window** sees `started`. It answers the control call (see 5), closes its control server (so the socket path is free) and closes the window. It exits.
+3. **Old window** sees `started`. It answers the control call (see 5), drops its `Saver` (the drop joins the writer thread, so the last state is on disk), closes its control server (so the socket path is free) and closes the window. It exits.
 4. **New window** polls the old pid. It is gone when the pid does not exist or the start time differs (pid reuse). Only then does it read the workspace file, create the saver, attach to hangard by the same ids, and write `state: attached` with the tab count. On any error it writes `state: failed` with the reason and keeps its window open with the error.
 
 If step 2 does not happen within 15 s, the old window stays open and says why (*Hangar could not start the new window: …*). Nothing is stopped. If `open` itself fails, the same happens.
+
+**Failed start after a dropped Saver.** If the old window has already dropped its `Saver` (for example after `started`, and the new window then fails before it attaches) the tabs stay in hangard and the old window is gone. If the handoff is abandoned in any other way after a `Saver` was dropped, the old window recreates it with `store::Saver::new(file, known)`, where `known` is the state last written, and saves the current state again. Changes made after the recreation are written as usual. Test: a failed start leaves every change made during the wait in the file, and a later change is still written.
 
 A marker whose `state` is `attached` or `failed` is removed by the new window after it has been read once. A marker older than 5 minutes is ignored.
 
@@ -52,10 +54,12 @@ The ⌘Q dialog gets a third choice *重新啟動 Hangar* between the two existi
 Two facts are needed: the build (version and git sha) and the hangard protocol it speaks.
 
 - **Build.** `scripts/bundle-app.sh` writes `CFBundleShortVersionString` and `CFBundleVersion` (`<version>+<sha>`) into `Contents/Info.plist`. It is read with a plain file read, no process. This is the first check.
-- **Protocol.** The plist does not carry it. The protocol is a constant in `src/daemon.rs` (`DAEMON_PROTOCOL_VERSION`). The installed binary reports it with a new `hangar version --json` command. It is handled in `main.rs` before the GUI starts, like `hangar daemon`, so it starts no window. It is probed like rush's version (`src/build_info.rs` `probe`): `env_clear`, `PATH=/usr/bin:/bin`, stdin and stderr null, 500 ms limit, a 1 KiB read, and strict validation of the output. Output: `{"version": "...", "git_sha": "...", "hangard_protocol": 2}`.
+- **Protocol.** The plist does not carry it. The protocol is a constant in `src/daemon.rs` (`DAEMON_PROTOCOL_VERSION`). The installed binary reports it with a new `hangar --version --json` command. It is handled in `main.rs` before the GUI starts, like `hangar daemon`, so it starts no window. It is probed like rush's version (`src/build_info.rs` `probe`): `env_clear`, `PATH=/usr/bin:/bin`, stdin and stderr null, 500 ms limit, a 1 KiB read, and strict validation of the output. Output: `{"version": "...", "git_sha": "...", "hangard_protocol": 2}`. It is the same flag rush uses (`rush --version --json`); no separate `hangar version` command is added.
 - **Running hangard.** Its protocol comes from `status.protocol_version`. A protocol 1 daemon does not send that field (`src/daemon.rs`), so a missing field means 1.
 
 The notice compares the installed build with the window's own build and the installed protocol with the running hangard's protocol.
+
+Cost and threads: the version probe and `codesign --verify` run only when the Info.plist build differs from the running window's build. They run on a worker thread, never on the UI thread, and the result comes back to the window through a channel.
 
 ## 4. How a half-finished install is recognised
 
@@ -65,7 +69,7 @@ The notice is shown only when **all** of these hold, checked on two polls in a r
 
 1. No `MacOS/.hangar.tmp.*` file exists in the bundle.
 2. `codesign --verify --deep --strict` on the bundle passes.
-3. The plist `CFBundleVersion` equals the build reported by the binary (`hangar version --json`).
+3. The plist `CFBundleVersion` equals the build reported by the binary (`hangar --version --json`).
 4. The binary's modification time is at least 10 s old.
 
 Polls run every 20 s, so the notice appears within about a minute of a finished install, also when the version number is the same (the sha differs). A build that fails check 2 or 3 is never shown as installed.
@@ -80,6 +84,8 @@ Protocol change: if the installed protocol differs from the running hangard's, t
 
 - The CLI sends a new control method `app.restart` with `{"confirm": false}` to the channel's control socket (stable or Preview, as `client_socket_path` picks it).
 - If nothing would end, the window starts the sequence of section 1 at once. If something would end, the window shows the dialog of section 2 and the request waits for the answer. The CLI prints *waiting for confirmation in the Hangar window*. Cancel answers with an error.
+- Protocol change: the window first asks in the old window (the existing *Stop all and update…* confirmation). Only after the confirmation does it stop hangard, then restart. If the user cancels, or the stop fails, the old window and its tabs stay as they are: no marker, no spawn, no stop.
+- After the new window attaches, it compares the set of tab ids in hangard with the set of ids saved before the restart (not only the count). A different set is `state: failed` with the reason, and the window shows the error.
 - The old window answers the control call when it has `state: started`. The answer is *restarting*, not *restarted*: the old window is about to end.
 - The CLI then polls `restart.json` every 250 ms, up to 60 s. It prints the result of the new window: `attached` (with the tab count) or `failed` (with the reason).
 
@@ -122,4 +128,18 @@ Open questions for the approval:
 3. The ⌘Q dialog gets *重新啟動 Hangar* as a separate row, because four buttons do not fit in 540 px.
 4. Tabs counted as *would end*: in-process tabs and private TTY tabs. Step 4 verifies whether `hangar tty` tabs run in hangard.
 5. Completion marker: a `bundle-app.sh` change that writes a marker last would make the install check exact. The script is held by another session.
-6. New command `hangar version --json`, and the dismissed build kept in `dismissed-build.json`.
+6. New command `hangar --version --json`, and the dismissed build kept in `dismissed-build.json`.
+
+## Decisions (approved in review, 2026-12-19 session)
+
+- a. Language: notice and menu in English; ⌘Q dialog and the "would end" question in Chinese.
+- b. No keyboard shortcut for *Restart Hangar*.
+- c. The ⌘Q dialog has *重新啟動 Hangar* as a separate row.
+- d. "Would end" covers in-process tabs and private tty tabs; step 4 verifies whether `hangar tty` runs in hangard.
+- e. `scripts/bundle-app.sh` is not changed; the install check uses the four checks of section 4.
+- f. `dismissed-build.json` in the channel folder stores the "Later" build.
+- g. The issue is a sub-issue of epic #35.
+
+## Notice layout
+
+The notices are one line in the content column, between the tab strip and the terminal. They do not cover the traffic lights, the sidebar, the tab strip or the terminal. Both notices use *Later* as the secondary button. Artboards: `#artboard-Restart-notice`, `#artboard-Restart-notice-stop-all`.
