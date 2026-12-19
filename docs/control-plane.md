@@ -30,7 +30,7 @@ The CLI uses `HANGAR_SOCKET` to reach the instance. `HANGAR_WORKSPACE` records t
 
 ### Profile scope
 
-The CLI and MCP server derive the caller from the managed terminal environment. The GUI checks its session ID and profile ID. A hidden tab continues to resolve workspaces, sessions, messages and closed tabs in its own profile. It cannot switch the visible profile. External commands follow the GUI selection. This routing helps avoid accidental cross-account operations. All processes under the same macOS user still share filesystem and local socket access.
+The CLI and MCP server derive the caller from the managed terminal environment. The GUI checks its session ID and profile ID. A hidden tab continues to resolve workspaces, sessions, messages and closed tabs in its own profile. It cannot switch the visible profile. External commands follow the GUI selection, with one exception: a `tab_id` names one tab of any profile (`session_id`, `target` or `to`), and a tab without a shell then starts with that profile's own sign-in. `tab.focus` on such a tab also selects its profile. Numbers, names and workspaces always refer to the selected profile. This routing helps avoid accidental cross-account operations. All processes under the same macOS user still share filesystem and local socket access.
 
 Custom profiles use `CLAUDE_CONFIG_DIR=~/.hangar/profiles/<id>/claude`, with the home path expanded. Server replies carry a non-secret binding. A tab retains its source after the new-tab default changes. Reuse requires a matching path and source. Profile setup and credential changes are available in the GUI.
 

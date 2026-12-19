@@ -314,3 +314,86 @@ fn a_reattach_keeps_the_tab_ids_of_every_profile() {
     drop(window);
     server.state().shutdown();
 }
+
+/// Sends one request of an external client, and keeps the window drawing
+/// while it waits for the answer.
+fn rpc(window: &mut Harness, socket: &Path, method: &str, params: Value) -> Result<Value, String> {
+    let control = home().join(format!(
+        "c-{}.sock",
+        socket.file_stem().unwrap().to_string_lossy()
+    ));
+    let method = method.to_owned();
+    let client =
+        std::thread::spawn(move || hangar::control::send_request(&control, &method, params));
+    while !client.is_finished() {
+        window.draw();
+        let _ = window.take_wake(Duration::from_millis(20));
+    }
+    window.draw();
+    client.join().unwrap()
+}
+
+#[test]
+fn an_external_client_reaches_a_tab_of_another_profile_by_its_id() {
+    const TAB: &str = "33333333-3333-4333-8333-333333333333";
+    let (folder, file, socket) = scratch("control");
+    let mut start = saved(&folder, false, false);
+    start["inactive"][0]["workspaces"][0]["tabs"][0]["tab_id"] = json!(TAB);
+    std::fs::write(&file, start.to_string()).unwrap();
+    let server = DaemonServer::start(&socket).unwrap();
+    let mut window = open(&file, &socket, AGENT);
+    wait(&mut window, "the Default tab", |w| {
+        texts(w).contains("ready")
+    });
+
+    // The Work tab has no shell yet. It gets one of its own profile.
+    rpc(
+        &mut window,
+        &socket,
+        "tab.send",
+        json!({"target": TAB, "text": "one"}),
+    )
+    .unwrap();
+    let status = rpc(
+        &mut window,
+        &socket,
+        "tab.status",
+        json!({"session_id": TAB}),
+    )
+    .unwrap();
+    assert_eq!(status["profile_id"], WORK, "{status}");
+    assert_eq!(status["auth_source"], "oauth", "{status}");
+    let number = status["session_id"].as_u64().expect("a shell");
+    wait(&mut window, "its session file", |_| {
+        std::fs::read_dir(config(WORK).join("sessions")).is_ok_and(|mut dir| dir.next().is_some())
+    });
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let read = rpc(&mut window, &socket, "tab.read", json!({"session_id": TAB})).unwrap();
+        if read["text"].as_str().unwrap().contains("got:one") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{read}");
+    }
+    // A number stays in the selected profile.
+    assert!(rpc(
+        &mut window,
+        &socket,
+        "tab.read",
+        json!({"session_id": number})
+    )
+    .is_err());
+    let current = rpc(&mut window, &socket, "profile.current", json!({})).unwrap();
+    assert_eq!(current["profile_id"], "default", "the window stays");
+    rpc(
+        &mut window,
+        &socket,
+        "tab.focus",
+        json!({"session_id": TAB}),
+    )
+    .unwrap();
+    let current = rpc(&mut window, &socket, "profile.current", json!({})).unwrap();
+    assert_eq!(current["profile_id"], WORK, "focus shows the tab");
+    drop(window);
+    server.state().shutdown();
+}

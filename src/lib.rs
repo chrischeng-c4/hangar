@@ -5300,6 +5300,21 @@ fn handle_control_request(
     let _ = envelope.reply.send(response);
 }
 
+/// The profile of the tab that `params` name by its stable id.
+fn named_profile(hangar: &Hangar, params: &serde_json::Value) -> Option<usize> {
+    ["session_id", "target", "to"].iter().find_map(|key| {
+        let TabRef::Id(id) = TabRef::parse(params.get(key)?.as_str()?.trim())? else {
+            return None;
+        };
+        hangar.profiles.iter().position(|profile| {
+            profile
+                .workspaces
+                .iter()
+                .any(|w| w.sessions.iter().any(|tab| tab.tab_id == id))
+        })
+    })
+}
+
 /// Even an agent in a hidden PTY must resolve local workspace names, tab
 /// indices, messages and the undo stack in the caller's profile. The UI
 /// thread serializes requests. Batch the temporary lookup context so that
@@ -5313,7 +5328,9 @@ fn scoped_control(
     let (current, target) = shared.0.with(|h| {
         let current = h.profile_index;
         let Some(caller) = params.get("_caller") else {
-            return Ok((current, current));
+            // A tab id names one tab of any profile. Numbers, names and
+            // workspaces are those of the selected profile.
+            return Ok((current, named_profile(h, params).unwrap_or(current)));
         };
         let id = caller["session_id"].as_u64().ok_or("Invalid caller")?;
         let p = h.owner(id).ok_or("Unknown originating session")?;
@@ -5330,6 +5347,16 @@ fn scoped_control(
         Ok((current, p))
     })?;
     if current == target {
+        return dispatch_control(shared, sessions, method, params);
+    }
+    // Focusing a tab shows it, so the window goes to its profile.
+    if method == "tab.focus" && params.get("_caller").is_none() {
+        if shared.0.with(Hangar::has_modal_open) {
+            return Err("Close the current dialog before switching profiles".to_owned());
+        }
+        show(shared.1, &Some(sessions.clone()), |h| {
+            h.select_profile(target)
+        });
         return dispatch_control(shared, sessions, method, params);
     }
     weave_reactive::batch(|| {
