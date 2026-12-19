@@ -121,7 +121,7 @@ fn command(options: &SpawnOptions) -> Command {
     {
         command.env_remove("CLAUDE_CONFIG_DIR");
         if mode != "native" {
-            for k in crate::auth::CONFLICTS {
+            for k in crate::auth::inherited_conflicts() {
                 command.env_remove(k);
             }
         }
@@ -436,6 +436,38 @@ mod env_tests {
         assert!(command
             .get_envs()
             .any(|(key, value)| key == "HOME" && value.is_none()));
+    }
+
+    #[test]
+    fn a_profile_tab_does_not_inherit_any_anthropic_variable() {
+        const NAME: &str = "ANTHROPIC_CUSTOM_HEADERS";
+        if std::env::var_os(NAME).is_none() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .env(NAME, "fixture")
+                .args([
+                    "--exact",
+                    "terminal::pty::env_tests::a_profile_tab_does_not_inherit_any_anthropic_variable",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        }
+        for (mode, dropped) in [("native", false), ("oauth", true), ("api_key", true)] {
+            let options = SpawnOptions::new("/bin/sh", "/").env("HANGAR_AUTH_SOURCE", mode);
+
+            let command = command(&options);
+
+            assert_eq!(
+                command.get_envs().any(|(k, v)| k == NAME && v.is_none()),
+                dropped,
+                "{mode}"
+            );
+        }
     }
 
     #[test]

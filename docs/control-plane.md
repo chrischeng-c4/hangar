@@ -34,6 +34,15 @@ The CLI and MCP server derive the caller from the managed terminal environment. 
 
 Custom profiles use `CLAUDE_CONFIG_DIR=~/.hangar/profiles/<id>/claude`, with the home path expanded. Server replies carry a non-secret binding. A tab retains its source after the new-tab default changes. Reuse requires a matching path and source. Profile setup and credential changes are available in the GUI.
 
+Profile tabs start with a clean Anthropic environment. A tab with a custom profile drops every inherited `ANTHROPIC_*` variable (the model choice too) and the variables that select another provider or sign-in (`CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*` and similar). The `claude` launcher of the profile drops them again as its last step, so a shell startup file such as `.zshrc` cannot set them back. Default keeps the environment as it is.
+
+Limits:
+
+- Another `claude` program, called by its full path or through an alias, does not pass through the launcher.
+- Claude Code applies the `env` of its own settings files (user, project, managed). Hangar does not change those. With an API key, `ANTHROPIC_BASE_URL` is set on the command line, which was seen to win over user, project and local settings with Claude Code 2.1.353. Managed settings and proxy or certificate variables were not tested.
+
+A profile folder is private to the user (`0700`); Hangar sets this again when it uses the folder, and refuses a symlink or a folder of another user. The key helper gives no key for a profile that `workspaces.json` no longer lists, or when it cannot read the list.
+
 The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline requests. The GUI leaves an incompatible daemon running and offers to close the window or to stop it and reopen; see [upgrading](upgrading-to-profiles.md). `hangar daemon status` and `hangar daemon stop` work with both protocol versions.
 
 ### Agent instructions

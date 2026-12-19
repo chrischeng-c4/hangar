@@ -8,11 +8,11 @@ use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     io::{IsTerminal, Write},
     os::unix::{
-        fs::{symlink, DirBuilderExt},
+        fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -32,9 +32,48 @@ pub(crate) const CONFLICTS: &[&str] = &[
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES",
+    "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+    "CLAUDE_CODE_HOST_GATEWAY_LINEAGE",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
     "CLAUDE_CODE_PROJECT_DIR_NAME",
     "CLAUDE_CONFIG_DIR",
 ];
+
+/// Whether a profile tab must not inherit the variable `name`: all of
+/// `ANTHROPIC_*` (the model choice too) and the other names in [`CONFLICTS`].
+pub(crate) fn conflicts(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"ANTHROPIC_") || CONFLICTS.iter().any(|v| name == *v)
+}
+
+/// The inherited variables that a profile tab drops.
+pub(crate) fn inherited_conflicts() -> impl Iterator<Item = OsString> {
+    std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| conflicts(name))
+        .chain(CONFLICTS.iter().map(OsString::from))
+}
+
+/// Whether the saved workspaces still list the profile `id`. A file that is
+/// not there or cannot be read lists nothing.
+fn profile_listed(home: &Path, id: &str) -> bool {
+    let data = home
+        .join("Library/Application Support")
+        .join(crate::instance_name());
+    ["workspaces.json", "hive-preview-workspaces.json"]
+        .iter()
+        .filter_map(|name| fs::read(data.join(name)).ok())
+        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .any(|saved| {
+            std::iter::once(&saved)
+                .chain(saved["inactive"].as_array().into_iter().flatten())
+                .any(|desk| desk["profile"]["id"] == id)
+        })
+}
 
 fn binary() -> Result<PathBuf, String> {
     let path = crate::hive::config::Provider::Claude.installed_path();
@@ -45,6 +84,11 @@ fn binary() -> Result<PathBuf, String> {
     }
 }
 fn private_dir(dir: &Path) -> Result<(), String> {
+    // SAFETY: geteuid has no preconditions.
+    private_dir_of(dir, unsafe { libc::geteuid() })
+}
+/// Creates `dir` for the user `uid` only, or makes it so again.
+fn private_dir_of(dir: &Path, uid: u32) -> Result<(), String> {
     if dir.is_symlink() {
         return Err("Refusing symlink in profile path".into());
     }
@@ -52,7 +96,18 @@ fn private_dir(dir: &Path) -> Result<(), String> {
         .recursive(true)
         .mode(0o700)
         .create(dir)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let found = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if found.uid() != uid {
+        return Err(format!(
+            "Refusing a profile folder of another user: {}",
+            dir.display()
+        ));
+    }
+    if found.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 trait Keychain {
     fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, String>;
@@ -161,7 +216,7 @@ impl Binding {
             k != "HANGAR_PROFILE_ID"
                 && k != "HANGAR_AUTH_SOURCE"
                 && k != "CLAUDE_CONFIG_DIR"
-                && (self.auth_source == AuthSource::Native || !CONFLICTS.iter().any(|v| k == v))
+                && (self.auth_source == AuthSource::Native || !conflicts(k))
         });
         opts.env
             .push(("HANGAR_PROFILE_ID".into(), self.profile_id.clone().into()));
@@ -253,7 +308,14 @@ impl Binding {
         if self.auth_source == AuthSource::Native {
             return Ok(());
         }
-        for key in CONFLICTS {
+        // This is the last step before `claude`, so it also drops what a shell
+        // startup file set again.
+        let set: Vec<_> = cmd
+            .get_envs()
+            .map(|(name, _)| name.to_owned())
+            .filter(|name| conflicts(name))
+            .collect();
+        for key in inherited_conflicts().chain(set) {
             cmd.env_remove(key);
         }
         cmd.env("CLAUDE_CONFIG_DIR", self.ensure_config()?);
@@ -554,6 +616,8 @@ pub fn entry() -> Option<ExitCode> {
                 != std::env::var_os("CLAUDE_CONFIG_DIR")
                     .as_deref()
                     .map(Path::new)
+            || !std::env::var_os("HOME")
+                .is_some_and(|home| profile_listed(Path::new(&home), &b.profile_id))
             || !helper_parent()
             || std::io::stdout().is_terminal()
             || args.next().is_some()
@@ -580,7 +644,7 @@ pub fn entry() -> Option<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, os::unix::fs::PermissionsExt};
+    use std::cell::RefCell;
     #[derive(Default)]
     struct TestChain(RefCell<Option<(String, Vec<u8>)>>);
     impl Keychain for TestChain {
