@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::claude_session::{self, ClaudeSessionInfo};
+use crate::claude_session::{self, ClaudeSessionInfo, Detection};
 use crate::live::SessionId;
 use crate::wake;
 
@@ -74,7 +74,60 @@ impl Scanner {
 
     /// One pass. Returns the tabs whose value changed.
     pub(crate) fn scan(&self) -> Vec<SessionId> {
-        Vec::new()
+        let tabs: Vec<(SessionId, Slot)> = {
+            let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+            // Only the scanner holds the slot of a tab whose window view is gone.
+            targets.retain(|t| Arc::strong_count(&t.slot) > 1);
+            targets
+                .iter()
+                .map(|t| (t.session, Arc::clone(&t.slot)))
+                .collect()
+        };
+        if tabs.is_empty() {
+            return Vec::new();
+        }
+        // Asked first, also without files: a daemon that cannot be asked ends
+        // its shells, and then nothing is known.
+        let Some(shells) = (self.shells)() else {
+            self.unreachable.store(true, Ordering::SeqCst);
+            return Vec::new();
+        };
+        self.unreachable.store(false, Ordering::SeqCst);
+        let Some(dir) = self
+            .dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Vec::new();
+        };
+        let pids: Vec<u32> = tabs
+            .iter()
+            .map(|(session, _)| shells.get(session).copied().unwrap_or(0))
+            .collect();
+        let (walks, table) = (&self.walks, &self.table);
+        let found = claude_session::detect_trees_with(&pids, &dir, || {
+            walks.fetch_add(1, Ordering::SeqCst);
+            table()
+        });
+        let Some(found) = found else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        for ((session, slot), detection) in tabs.into_iter().zip(found) {
+            let next = match detection {
+                Detection::Found(info) => Some(info),
+                Detection::Gone => None,
+                // A file that cannot be read now may be read in the next pass.
+                Detection::Unknown => continue,
+            };
+            let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if *value != next {
+                *value = next;
+                changed.push(session);
+            }
+        }
+        changed
     }
 
     /// Whether the last pass could not ask the daemon.
@@ -190,9 +243,9 @@ mod tests {
         })
     }
 
-    fn scanner_for(dir: &PathBuf, shells: Shells) -> Scanner {
+    fn scanner_for(dir: &std::path::Path, shells: Shells) -> Scanner {
         let scanner = Scanner::new(shells, three_trees());
-        scanner.set_dir(dir.clone());
+        scanner.set_dir(dir.to_path_buf());
         scanner
     }
 
@@ -233,12 +286,18 @@ mod tests {
             })
         };
         let scanner = scanner_for(&dir, shells);
-        for id in 1..=3 {
-            scanner.register(id, slot(None));
-        }
+        // The window holds these slots, as it holds the tabs.
+        let held: Vec<Slot> = (1..=3)
+            .map(|id| {
+                let s = slot(None);
+                scanner.register(id, Arc::clone(&s));
+                s
+            })
+            .collect();
 
         scanner.scan();
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+        drop(held);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -345,9 +404,11 @@ mod tests {
 
     #[test]
     fn a_burst_of_requests_is_one_pass_and_a_later_change_is_caught() {
+        // This process is the shell: the real process table has it as a root.
+        let me = std::process::id();
         let dir = scratch("burst");
         let (tx, rx) = std::sync::mpsc::channel::<SessionId>();
-        let lp = ScanLoop::start(daemon(&[(1, 100)]), move |id| {
+        let lp = ScanLoop::start(daemon(&[(1, me)]), move |id| {
             let _ = tx.send(id);
         })
         .unwrap();
@@ -358,7 +419,7 @@ mod tests {
             lp.request();
         }
         // The change comes after the requests, with no request of its own.
-        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        fs::write(dir.join(format!("{me}.json")), br#"{"sessionId":"sess-a"}"#).unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(3)),
             Ok(1),

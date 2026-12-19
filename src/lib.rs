@@ -2042,18 +2042,25 @@ impl Hangar {
         detected_claude: Option<&ClaudeSessionInfo>,
         keep_claude: bool,
     ) {
-        let _ = keep_claude;
         if let Some((ws_idx, tab_idx)) = find_session_location(self, id) {
             let prev_status = self.workspaces[ws_idx].sessions[tab_idx].status;
             let prev_name = self.workspaces[ws_idx].sessions[tab_idx]
                 .session_name
                 .clone();
-            let next = resolved_session_update(
+            let mut next = resolved_session_update(
                 &self.workspaces[ws_idx].sessions[tab_idx],
                 exit,
                 report,
                 detected_claude,
             );
+            if keep_claude {
+                // The shell ends with a stop or a lost daemon, and that is not
+                // Claude ending: the Claude values stay as they are.
+                let kept = &self.workspaces[ws_idx].sessions[tab_idx];
+                next.claude_session_id.clone_from(&kept.claude_session_id);
+                next.session_name.clone_from(&kept.session_name);
+                next.resume_pending = kept.resume_pending;
+            }
             let status_changed = prev_status != next.status;
             let name_changed = prev_name != next.session_name;
             let seq = status_changed.then(|| self.next_activity_seq());

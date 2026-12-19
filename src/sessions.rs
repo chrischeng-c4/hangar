@@ -193,6 +193,26 @@ pub(crate) struct Sessions {
     auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>>,
     /// Finds the Claude session of the daemon-backed tabs.
     claude_scan: Option<ScanLoop>,
+    /// Set while the last question to `hangard` failed because it is gone.
+    daemon_lost: Cell<bool>,
+}
+
+/// Whether an error means that `hangard` is gone, and not one answer of it.
+fn daemon_gone(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected, NotFound,
+        UnexpectedEof,
+    };
+    matches!(
+        error.kind(),
+        BrokenPipe
+            | ConnectionAborted
+            | ConnectionRefused
+            | ConnectionReset
+            | NotConnected
+            | NotFound
+            | UnexpectedEof
+    )
 }
 
 impl Sessions {
@@ -353,6 +373,7 @@ impl Sessions {
             daemon,
             auto_nudge_notices,
             claude_scan,
+            daemon_lost: Cell::new(false),
         }
     }
 
@@ -468,8 +489,12 @@ impl Sessions {
         let Some(live) = self.live(id) else {
             return;
         };
-        if let Ok(reply) = daemon.client.program_status(id) {
-            live.update_location(reply.folder, reply.branch);
+        match daemon.client.program_status(id) {
+            Ok(reply) => {
+                self.daemon_lost.set(false);
+                live.update_location(reply.folder, reply.branch);
+            }
+            Err(error) => self.daemon_lost.set(daemon_gone(&error)),
         }
         // Output and status of the tab are the moments its Claude session changes.
         if let Some(scan) = &self.claude_scan {
@@ -787,7 +812,11 @@ impl Sessions {
     /// Whether the daemon could not be asked lately. While it is so, the
     /// window keeps the Claude ids of its tabs: the shells end with the daemon.
     pub fn daemon_unreachable(&self) -> bool {
-        false
+        self.daemon_lost.get()
+            || self
+                .claude_scan
+                .as_ref()
+                .is_some_and(|scan| scan.scanner().unreachable())
     }
 
     pub fn set_telemetry_open(&self, open: bool) {

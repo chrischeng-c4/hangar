@@ -41,14 +41,26 @@ pub fn is_valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Default Claude Code sessions metadata directory (`$HOME/.claude/sessions`).
+#[cfg(test)]
+thread_local! {
+    static TEST_SESSIONS_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Test seam: replaces the default Claude sessions folder for this thread.
 #[cfg(test)]
 pub(crate) fn set_test_sessions_dir(dir: Option<PathBuf>) {
-    let _ = dir;
+    TEST_SESSIONS_DIR.with(|d| *d.borrow_mut() = dir);
 }
 
+/// Default Claude Code sessions metadata directory (`$HOME/.claude/sessions`).
 pub fn default_sessions_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_SESSIONS_DIR.with(|d| d.borrow().clone()) {
+            return Some(dir);
+        }
+    }
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".claude/sessions"))
 }
