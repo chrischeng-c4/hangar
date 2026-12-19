@@ -546,6 +546,36 @@ mod tests {
     }
 
     #[test]
+    fn a_version_1_file_keeps_every_tab_field_in_version_2() {
+        let folder = scratch("v1-fields");
+        let file = folder.join("workspaces.json");
+        let v1 = serde_json::json!({
+            "version": 1,
+            "selected": 0,
+            "inspector_open": true,
+            "workspaces": [{
+                "name": "home", "folder": "/tmp", "selected": 0, "pinned": true,
+                "tabs": [{
+                    "tab_id": "11111111-1111-4111-8111-111111111111",
+                    "folder": "/tmp", "pinned": true, "claude_session_id": "abc-1",
+                    "session_name": "home:console", "former_name": "home:old"
+                }]
+            }]
+        });
+        fs::write(&file, v1.to_string()).unwrap();
+        let Loaded::Legacy(saved) = load(&file) else {
+            panic!("a version 1 file");
+        };
+        write(&file, &saved).unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(v2["version"], 2);
+        assert_eq!(v2["inspector_open"], true);
+        assert_eq!(v2["workspaces"][0]["pinned"], true);
+        assert_eq!(v2["workspaces"][0]["tabs"], v1["workspaces"][0]["tabs"]);
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn validate_default_position_identity_and_tab_binding_before_restore() {
         use crate::profiles::AuthSource;
         let mut s = saved(0);
