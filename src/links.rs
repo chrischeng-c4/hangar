@@ -1034,6 +1034,69 @@ fn looks_like_shell_continuation(block: &[&str], next: &str) -> bool {
             .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 
+/// Punctuation that always ends an address (issue #129), as (first, last) of each range.
+#[cfg(test)]
+const PUNCTUATION_RANGES: &[(char, char)] = &[
+    ('\u{3001}', '\u{3004}'),
+    ('\u{3008}', '\u{3020}'),
+    ('\u{30FB}', '\u{30FB}'),
+    ('\u{3030}', '\u{3030}'),
+    ('\u{303D}', '\u{303F}'),
+    ('\u{2014}', '\u{2014}'),
+    ('\u{2018}', '\u{201F}'),
+    ('\u{2026}', '\u{2026}'),
+    ('\u{FF01}', '\u{FF0F}'),
+    ('\u{FF1A}', '\u{FF20}'),
+    ('\u{FF3B}', '\u{FF40}'),
+    ('\u{FF5B}', '\u{FF65}'),
+];
+
+/// CJK letters, which end an address only after an ASCII letter or digit in the path.
+#[cfg(test)]
+const CJK_LETTER_RANGES: &[(char, char)] = &[
+    ('\u{3005}', '\u{3007}'),
+    ('\u{3021}', '\u{3029}'),
+    ('\u{3031}', '\u{3035}'),
+    ('\u{3038}', '\u{303C}'),
+    ('\u{3041}', '\u{3096}'),
+    ('\u{309D}', '\u{309F}'),
+    ('\u{30A1}', '\u{30FA}'),
+    ('\u{30FC}', '\u{30FF}'),
+    ('\u{3105}', '\u{312F}'),
+    ('\u{3131}', '\u{318E}'),
+    ('\u{31A0}', '\u{31BF}'),
+    ('\u{3400}', '\u{4DBF}'),
+    ('\u{4E00}', '\u{9FFF}'),
+    ('\u{AC00}', '\u{D7A3}'),
+    ('\u{F900}', '\u{FAFF}'),
+    ('\u{FF66}', '\u{FF9F}'),
+    ('\u{20000}', '\u{2FA1F}'),
+];
+
+/// Full-width letters and digits: they count as CJK letters in a path, and no host has one.
+#[cfg(test)]
+const FULLWIDTH_ALNUM_RANGES: &[(char, char)] = &[
+    ('\u{FF10}', '\u{FF19}'),
+    ('\u{FF21}', '\u{FF3A}'),
+    ('\u{FF41}', '\u{FF5A}'),
+];
+
+/// Stubs until the rule is implemented: these answer no.
+#[cfg(test)]
+fn is_wide_punctuation(_c: char) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn is_cjk_letter(_c: char) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn is_fullwidth_alnum(_c: char) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,6 +1179,229 @@ mod tests {
         // Clicking outside the URL returns None.
         assert_eq!(detect_in_line(line, 0, cwd), None);
         assert_eq!(detect_in_line(line, line.len() - 1, cwd), None);
+    }
+
+    /// The URL that a click on `needle` in `line` opens, if any.
+    fn opened(line: &str, needle: &str) -> Option<String> {
+        let char_index = line[..line.find(needle).unwrap()].chars().count();
+        match detect_in_line(line, char_index, Path::new("/")) {
+            Some(LinkTarget::Url(url)) => Some(url),
+            _ => None,
+        }
+    }
+
+    /// One test for each row of the table in `docs/terminal-input-and-rendering.md`
+    /// (issue #129).
+    macro_rules! address_row {
+        ($name:ident, $line:expr, $needle:expr, $expected:expr) => {
+            #[test]
+            fn $name() {
+                assert_eq!(opened($line, $needle).as_deref(), $expected, "{:?}", $line);
+            }
+        };
+    }
+
+    address_row!(
+        row_01_space_then_cjk_full_stop,
+        "請看 https://example.com/x。",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_02_no_space_then_cjk_full_stop,
+        "請看https://example.com/x。",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_03_cjk_letters_after_ascii_letter,
+        "https://example.com/x請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_04_cjk_letters_after_complete_host,
+        "https://example.com請看",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_05_full_width_comma_then_cjk,
+        "https://example.com/x，請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_06_full_width_brackets,
+        "（https://example.com/x）",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_07_trailing_star,
+        "https://example.com/x*",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_08_lone_trailing_percent,
+        "https://example.com/x%",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_09_percent_encoded_stays_whole,
+        "https://example.com/%E4%B8%AD",
+        "example",
+        Some("https://example.com/%E4%B8%AD")
+    );
+    address_row!(
+        row_10_unencoded_cjk_path_stays_whole,
+        "https://zh.wikipedia.org/wiki/中文",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/中文")
+    );
+    address_row!(
+        row_11_cjk_after_underscore_stays_whole,
+        "https://zh.wikipedia.org/wiki/Python_語言",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/Python_語言")
+    );
+    address_row!(
+        row_12_cjk_query_value_stays_whole,
+        "https://example.com/?q=中文",
+        "example",
+        Some("https://example.com/?q=中文")
+    );
+    address_row!(
+        row_13_cjk_after_escape_ends,
+        "https://example.com/%E4%B8%AD文",
+        "example",
+        Some("https://example.com/%E4%B8%AD")
+    );
+    address_row!(
+        row_14_full_stop_inside_path_ends,
+        "https://example.com/a.b。",
+        "example",
+        Some("https://example.com/a.b")
+    );
+    address_row!(
+        row_15_full_stop_then_cjk,
+        "https://example.com/x。請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_16_unspaced_sentence_in_cjk_path_is_whole,
+        "https://zh.wikipedia.org/wiki/中文請看",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/中文請看")
+    );
+    address_row!(
+        row_17_bracket_after_slash_opens_the_site,
+        "https://example.com/「x」",
+        "example",
+        Some("https://example.com/")
+    );
+    address_row!(
+        row_18_cjk_in_host_without_dot_opens_nothing,
+        "https://x中.example/",
+        "example",
+        None
+    );
+    address_row!(
+        row_19_cjk_before_host_without_dot_opens_nothing,
+        "請看https://x中.example/",
+        "example",
+        None
+    );
+    address_row!(
+        row_23_localhost_with_port_is_complete,
+        "https://localhost:3000請看",
+        "localhost",
+        Some("https://localhost:3000")
+    );
+    address_row!(
+        row_24_longer_host_opens_nothing,
+        "https://example.com請看.tw",
+        "example",
+        None
+    );
+    address_row!(
+        row_25_userinfo_after_cut_opens_nothing,
+        "https://example.com請看@evil.example",
+        "example",
+        None
+    );
+    address_row!(
+        row_26_cut_inside_host_without_dot_opens_nothing,
+        "https://good。evil.com",
+        "good",
+        None
+    );
+    address_row!(
+        row_27_cjk_letter_after_ascii_letter_in_path,
+        "https://zh.wikipedia.org/wiki/C語言",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/C")
+    );
+    address_row!(
+        row_28_full_stop_right_after_complete_host,
+        "https://example.com。",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_29_lone_percent_after_partial_escape,
+        "https://example.com/x%2",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_30_full_width_letter_in_host_opens_nothing,
+        "https://ｅxample.com/",
+        "xample",
+        None
+    );
+    address_row!(
+        row_31_full_width_letter_in_path_belongs,
+        "https://example.com/ｘ",
+        "example",
+        Some("https://example.com/ｘ")
+    );
+
+    #[test]
+    fn a_click_on_cjk_text_after_a_url_opens_nothing() {
+        let line = "https://example.com/x。請看";
+        let at = line.chars().position(|c| c == '請').unwrap();
+        assert_eq!(detect_in_line(line, at, Path::new("/")), None);
+    }
+
+    #[test]
+    fn the_ranges_of_the_rule_hold_their_first_and_last_character() {
+        for (first, last) in PUNCTUATION_RANGES.iter().copied() {
+            assert!(is_wide_punctuation(first), "{first:?}");
+            assert!(is_wide_punctuation(last), "{last:?}");
+        }
+        for (first, last) in CJK_LETTER_RANGES.iter().copied() {
+            assert!(is_cjk_letter(first), "{first:?}");
+            assert!(is_cjk_letter(last), "{last:?}");
+        }
+        for (first, last) in FULLWIDTH_ALNUM_RANGES.iter().copied() {
+            assert!(is_fullwidth_alnum(first), "{first:?}");
+            assert!(is_fullwidth_alnum(last), "{last:?}");
+        }
+    }
+
+    #[test]
+    fn kana_middle_dot_is_punctuation_and_long_vowel_mark_is_a_letter() {
+        assert!(is_wide_punctuation('・'));
+        assert!(!is_cjk_letter('・'));
+        assert!(is_cjk_letter('ー'));
+        assert!(!is_wide_punctuation('ー'));
+        for letter in ['々', '〆', '〇'] {
+            assert!(is_cjk_letter(letter), "{letter}");
+        }
     }
 
     #[test]
@@ -1648,6 +1934,41 @@ mod tests {
         let snap = crate::terminal::snapshot_from_vt(40, 3, vt.as_bytes());
         assert_eq!(snap.links.len(), 1);
         assert_eq!(linked_url(&snap, 0), None);
+    }
+
+    #[test]
+    fn a_plain_address_before_a_cjk_full_stop_opens_without_a_space() {
+        let tab = still(60, 4, "請看https://example.com/x。");
+        assert_eq!(click(&tab, 0, 14), url("https://example.com/x"));
+    }
+
+    #[test]
+    fn a_cut_on_a_wrapped_row_opens_the_address_up_to_it() {
+        // The 20 columns end with the address; the cut falls on the next row.
+        let tab = still(20, 4, "https://example.com/請看");
+        assert_eq!(click(&tab, 0, 5), url("https://example.com/"));
+        assert_eq!(click(&tab, 1, 0), None);
+    }
+
+    #[test]
+    fn a_cjk_letter_after_an_osc_link_does_not_stop_it() {
+        let u = "https://example.com/x";
+        let tab = still(60, 4, &format!("{}請看", osc(u, u)));
+        assert_eq!(click(&tab, 0, 3), url(u));
+    }
+
+    #[test]
+    fn a_cjk_full_stop_after_an_osc_link_is_not_part_of_it() {
+        let u = "https://example.com/x";
+        let tab = still(60, 4, &format!("請看{}。", osc(u, u)));
+        assert_eq!(click(&tab, 0, 6), url(u));
+    }
+
+    #[test]
+    fn an_osc_link_whose_destination_ends_in_a_cjk_full_stop_is_not_opened() {
+        let u = "https://example.com/x。";
+        let tab = still(60, 4, &osc(u, u));
+        assert_eq!(click(&tab, 0, 3), None);
     }
 
     #[test]
