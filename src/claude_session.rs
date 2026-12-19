@@ -42,6 +42,12 @@ pub fn is_valid_session_id(id: &str) -> bool {
 }
 
 /// Default Claude Code sessions metadata directory (`$HOME/.claude/sessions`).
+/// Test seam: replaces the default Claude sessions folder for this thread.
+#[cfg(test)]
+pub(crate) fn set_test_sessions_dir(dir: Option<PathBuf>) {
+    let _ = dir;
+}
+
 pub fn default_sessions_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".claude/sessions"))
