@@ -138,6 +138,15 @@ fn refuses(path: PathBuf) {
     }
     assert!(shown.contains("Hangar cannot reach hangard"), "{shown}");
     assert!(shown.contains("Not connected: "), "{shown}");
+    assert!(
+        shown.contains(
+            "Something else uses the address of the service that runs your tabs (hangard), \
+             so Hangar did not connect."
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains("Nothing was started or stopped."), "{shown}");
+    assert!(!shown.contains("does not answer"), "{shown}");
     assert_eq!(
         launched.load(Ordering::SeqCst),
         0,
