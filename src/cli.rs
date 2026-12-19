@@ -238,7 +238,10 @@ fn execute_parsed<W: Write, E: Write>(
                 let _ = writeln!(stdout, "{info}");
             } else {
                 let _ = writeln!(stdout, "hangar {HANGAR}");
-                if let (Some(tag), Some(sha)) = (option_env!("HANGAR_RUSH_TAG"), option_env!("HANGAR_RUSH_SHA")) {
+                if let (Some(tag), Some(sha)) = (
+                    option_env!("HANGAR_RUSH_TAG"),
+                    option_env!("HANGAR_RUSH_SHA"),
+                ) {
                     let _ = writeln!(stdout, "Rush pair {tag}@{sha}");
                 }
                 for (name, version) in versions {

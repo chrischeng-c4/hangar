@@ -62,7 +62,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
         dir.display(),
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).expect("utf-8").trim().to_string()
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .trim()
+        .to_string()
 }
 
 /// A Rush repository with commits and tags, a Hangar checkout that names a
@@ -91,7 +94,10 @@ impl Env {
 
         // The Rush remote: two commits, and tags on both kinds.
         git(&rush, &["init", "-q"]);
-        git(&rush, &["config", "uploadpack.allowReachableSHA1InWant", "true"]);
+        git(
+            &rush,
+            &["config", "uploadpack.allowReachableSHA1InWant", "true"],
+        );
         let mut commits = Vec::new();
         for (i, version) in ["0.3.3", "0.3.2"].iter().enumerate() {
             fs::write(
@@ -221,12 +227,7 @@ exit 0
             .env("HANGAR_TARGET_DIR", self.scratch.0.join("target-hangar"))
             .env("RUSH_TARGET_DIR", self.scratch.0.join("target-rush"))
             .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test");
-        for key in [
-            "RUSH_DIR",
-            "RUSH_SHA",
-            "HANGAR_RUSH_SHA",
-            "HANGAR_RUSH_TAG",
-        ] {
+        for key in ["RUSH_DIR", "RUSH_SHA", "HANGAR_RUSH_SHA", "HANGAR_RUSH_TAG"] {
             cmd.env_remove(key);
         }
         for (key, value) in extra {
@@ -289,10 +290,7 @@ fn read_pair(path: &Path) -> (String, String) {
             other => panic!("unknown key in rush.pair: {other}"),
         }
     }
-    (
-        tag.expect("tag line"),
-        commit.expect("commit line"),
-    )
+    (tag.expect("tag line"), commit.expect("commit line"))
 }
 
 fn parse_version(text: &str) -> (u32, u32, u32) {
@@ -310,7 +308,9 @@ fn the_pair_file_names_a_tag_and_a_full_commit() {
     assert!(tag.starts_with('v'), "tag {tag} has no v");
     parse_version(&tag[1..]);
     assert_eq!(commit.len(), 40, "commit {commit} is not a full id");
-    assert!(commit.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert!(commit
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
 }
 
 /// From Hangar 0.7.0 on the rush tag is v plus the Hangar version. This test
@@ -326,7 +326,11 @@ fn from_0_7_0_the_pair_tag_is_the_hangar_version() {
         .expect("Hangar version");
     let (tag, _) = read_pair(&repo_root().join("rush.pair"));
     if parse_version(version) >= (0, 7, 0) {
-        assert_eq!(tag, format!("v{version}"), "rush.pair must match the Hangar version");
+        assert_eq!(
+            tag,
+            format!("v{version}"),
+            "rush.pair must match the Hangar version"
+        );
     }
 }
 
@@ -343,7 +347,10 @@ fn the_paired_commit_is_fetched_into_a_folder_of_its_own() {
     assert_eq!(folder, env.copy_of(&env.commits[0]));
     assert_eq!(git(&folder, &["rev-parse", "HEAD"]), env.commits[0]);
     assert_eq!(git(&folder, &["status", "--porcelain"]), "");
-    assert!(!env.home.join("faberline").exists(), "a checkout was touched");
+    assert!(
+        !env.home.join("faberline").exists(),
+        "a checkout was touched"
+    );
 }
 
 #[test]
@@ -362,7 +369,11 @@ fn a_commit_that_the_remote_does_not_have_is_refused() {
     env.write_pair("v0.3.3", absent);
     let output = env.prepare(&[]);
     assert!(!output.status.success());
-    assert!(text(&output.stderr).contains("cannot fetch"), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("cannot fetch"),
+        "{}",
+        text(&output.stderr)
+    );
     assert!(!env.copy_of(absent).exists(), "a copy was kept");
 }
 
@@ -386,7 +397,11 @@ fn a_copy_with_changed_files_is_refused() {
     fs::write(folder.join("main.rs"), "// edited\n").expect("edit");
     let output = env.prepare(&[]);
     assert!(!output.status.success());
-    assert!(text(&output.stderr).contains("changed files"), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("changed files"),
+        "{}",
+        text(&output.stderr)
+    );
 }
 
 #[test]
@@ -408,7 +423,11 @@ fn without_the_network_and_without_a_copy_the_install_stops() {
     let unreachable = env.scratch.0.join("no-such-remote");
     let output = env.prepare(&[("RUSH_REMOTE", unreachable.to_str().unwrap())]);
     assert!(!output.status.success());
-    assert!(text(&output.stderr).contains("cannot fetch"), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("cannot fetch"),
+        "{}",
+        text(&output.stderr)
+    );
     assert!(!env.copy_of(&env.commits[0]).exists());
 }
 
@@ -442,7 +461,11 @@ fn rush_dir_is_used_and_the_pair_is_said_to_be_overridden() {
     let output = env.prepare(&[("RUSH_DIR", env.rush.to_str().unwrap())]);
     assert_ok(&output);
     assert_eq!(printed_folder(&output), env.rush);
-    assert!(text(&output.stderr).contains("overridden"), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("overridden"),
+        "{}",
+        text(&output.stderr)
+    );
     assert!(!env.cache.exists(), "the cache was used");
 }
 
@@ -453,7 +476,11 @@ fn rush_sha_fetches_that_commit_and_says_the_pair_is_overridden() {
     let output = env.prepare(&[("RUSH_SHA", &env.commits[1])]);
     assert_ok(&output);
     assert_eq!(printed_folder(&output), env.copy_of(&env.commits[1]));
-    assert!(text(&output.stderr).contains("overridden"), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("overridden"),
+        "{}",
+        text(&output.stderr)
+    );
 }
 
 // ---- The build that is installed ------------------------------------------
@@ -465,11 +492,7 @@ fn build_with_rush(env: &Env, version: &str, sha: &str, dirty: &str) -> Output {
     fs::create_dir_all(env.scratch.0.join("target-hangar")).unwrap();
     fs::create_dir_all(env.scratch.0.join("target-rush")).unwrap();
     for dir in ["target-hangar", "target-rush"] {
-        fs::set_permissions(
-            env.scratch.0.join(dir),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        fs::set_permissions(env.scratch.0.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
     }
     env.run(
         &[],
@@ -510,7 +533,11 @@ fn a_rush_build_of_another_commit_is_refused() {
     env.write_pair("v0.3.3", &env.commits[0]);
     let output = build_with_rush(&env, "0.3.3", &env.commits[1], "false");
     assert!(!output.status.success());
-    assert!(text(&output.stderr).contains("Rush revision mismatch"), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("Rush revision mismatch"),
+        "{}",
+        text(&output.stderr)
+    );
     assert!(!env.home.join(".local/bin/rush").exists());
 }
 
@@ -520,6 +547,10 @@ fn a_dirty_rush_build_is_refused() {
     env.write_pair("v0.3.3", &env.commits[0]);
     let output = build_with_rush(&env, "0.3.3", &env.commits[0], "true");
     assert!(!output.status.success());
-    assert!(text(&output.stderr).contains("Rush build is dirty"), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("Rush build is dirty"),
+        "{}",
+        text(&output.stderr)
+    );
     assert!(!env.home.join(".local/bin/rush").exists());
 }
