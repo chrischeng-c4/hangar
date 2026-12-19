@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::input;
-use crate::terminal::{Color, Position, Snapshot};
+use crate::terminal::{Color, LogicalLine, Position, Snapshot};
 use crate::transport::SessionTransport;
 
 /// Maximum logical lines to scan above or below the clicked row when extracting
@@ -39,10 +39,60 @@ pub fn detect_at(
         .position(|&(start, end)| start <= pos && pos <= end)
     {
         if let Some(target) = detect_in_line(&logical.text, char_index, cwd) {
-            return Some(target);
+            match &target {
+                LinkTarget::Url(url) if cut_by_program(transport, &logical, url, char_index) => {}
+                _ => return Some(target),
+            }
         }
     }
     detect_bang_block(transport, &logical).map(LinkTarget::BangCommand)
+}
+
+/// How far from the right edge an address can end when the program broke it:
+/// a program leaves a margin of its own.
+const BREAK_MARGIN: u16 = 4;
+
+/// Whether the clicked `url` is only the first part of an address that the
+/// program broke itself, as Claude Code does. The terminal does not join such
+/// rows. The sign is an address that ends its row near the right edge, above
+/// an indented row that goes on like an address.
+fn cut_by_program(
+    transport: &dyn SessionTransport,
+    logical: &LogicalLine,
+    url: &str,
+    char_index: usize,
+) -> bool {
+    let Some(before) = logical.text.trim_end().strip_suffix(url) else {
+        return false;
+    };
+    if char_index < before.chars().count() {
+        return false;
+    }
+    let snapshot = transport.snapshot();
+    let columns = snapshot.size.columns;
+    let next = logical.end_line + 1;
+    let last_column = logical.cells[before.chars().count() + url.chars().count() - 1]
+        .1
+        .column;
+    if next >= snapshot.history + usize::from(snapshot.size.rows)
+        || last_column.saturating_add(BREAK_MARGIN) + 1 < columns
+    {
+        return false;
+    }
+    let row = transport.text_between(
+        Position {
+            line: next,
+            column: 0,
+        },
+        Position {
+            line: next,
+            column: columns - 1,
+        },
+    );
+    row.starts_with(' ')
+        && row.split_whitespace().next().is_some_and(|word| {
+            !word.starts_with("http") && word.contains(['/', '?', '&', '=', '%', '#'])
+        })
 }
 
 /// Detects a URL or existing file path at `char_index` within a logical line.
