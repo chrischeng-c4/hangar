@@ -152,3 +152,22 @@ The notices are one line in the content column, between the tab strip and the te
 - An old build does not print `hangard_protocol`, and it does not know the variable. Its version and sha are still read, so the install checks still run. Its protocol is **unknown**, and an unknown protocol is never taken as the same as the running one.
 - Unknown protocol shows the "all tabs must stop" notice (`#artboard-Restart-notice-stop-all`), with the text *Hangar X needs a newer hangard. All N tabs must stop before it can update.* Nothing stops until the user confirms in the existing *Stop all and update…* dialog. This is the same flow as a known protocol change.
 - Tests: `version_query_tests` in `build_info.rs` (JSON field, skipped rush not started, stuck rush not waited for when skipped); `restart_probe_tests` (variable passed by the probe, probe returns within 2 s with a stuck rush, old build gives version and sha with protocol unknown).
+
+## Flows as implemented (src/restart.rs, not yet wired into the window)
+
+The old window calls `request_restart` with injected dependencies: `confirm` (the question, only when `needs_confirm`), `stop` (hangard, only when `stops_hangard`), and `open(token)` (in production `open -n <bundle> --args --restart <token>`; in tests a stub). Order: already waiting? → confirm → stop → write `requested` → open → wait for `started`.
+
+| Failure | Result | Old window | Tabs |
+|---|---|---|---|
+| Another restart waits | `AlreadyWaiting` | stays, says so | unchanged, question not asked |
+| User cancels | `Cancelled` | stays | unchanged, no marker |
+| hangard stop fails | `StopFailed` | stays, shows the error | unchanged, no marker, no open |
+| open fails | `OpenFailed` | stays, shows why | unchanged; marker `not_started` |
+| new window never says `started` (15 s) | `NotStarted` | stays, shows *the new window did not start* | unchanged; marker `not_started` |
+
+The new window calls `new_window_starts` (only a `requested` marker with its own token), then `wait_for_old_window` (the old pid is gone, or its start time differs; after the timeout the marker is `failed`), then `attach_and_check` with the saved tab ids. A different id set, or an attach error, is `failed`; the window shows the reason. Success is `attached` with the tab count, and the CLI exits 0.
+
+The old window's `Saver` stays alive until `started` (see section 1). A `failed` or `not_started` marker never blocks the next restart.
+
+Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.restart`), the ⌘Q third row and the App settings button in `dialog.rs`. They wait for the security fixes to merge.
+
