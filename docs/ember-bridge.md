@@ -557,4 +557,4 @@ One agent, one directly assigned task, Claude Code only.
 | 8 | Stop for a person after the last attempt? | Yes | A third run would repeat side effects. |
 | 9 | Wait time limit for handed-off work | 24 hours, set for each binding | Handed-off work can take hours; a forgotten task must still come back to a person. |
 | 10 | Own daily limit for the whole Mac, over all hubs | 60 deliveries | Stops the cost from growing with each hub that is added. |
-| 11 | Several hubs in the same workspace in the first version? | No | One binding for each workspace keeps the screens clear. The data model and the one-task-for-each-tab rule are built first all the same. |
+| 11 | Several hubs in the same workspace in the first version? **Decided (2026-12-19): not in the first version.** | Several hubs can be connected; each workspace has one binding | One binding for each workspace keeps the screens clear. The data model and the one-task-for-each-tab rule are built first all the same. |
