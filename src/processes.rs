@@ -1394,6 +1394,33 @@ mod tests {
                 owned(&["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.Zq7Kx2mV9pLr"]),
                 SECRET,
             ),
+            (
+                owned(&["sh -c 'curl -H \"X-Api-Key: Zq7Kx2mV9pLr\" x'"]),
+                SECRET,
+            ),
+            (
+                owned(&["sh -c 'curl -H \"PRIVATE-TOKEN: Zq7Kx2mV9pLr\" x'"]),
+                SECRET,
+            ),
+            (
+                owned(&["sh -c \"ssh host 'cmd --token Zq7Kx2mV9pLr'\""]),
+                SECRET,
+            ),
+            (
+                owned(&["sh -c \"echo don't; cmd --token Zq7Kx2mV9pLr\""]),
+                SECRET,
+            ),
+            (
+                owned(&["sh -c 'echo \"ghp_Zq7Kx2mV9pLr and more\"'"]),
+                SECRET,
+            ),
+            (
+                owned(&["sh -c \"cmd --password 'a Zq7Kx2mV9pLr'\""]),
+                SECRET,
+            ),
+            (owned(&["X=ghp_Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["--x=sk-Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["curl", "-uuser:Zq7Kx2mV9pLr"]), SECRET),
         ];
         for (args, secret) in cases {
             let separate = command_text(
@@ -1410,6 +1437,122 @@ mod tests {
             let inside = command_text(&[b"sh".to_vec(), b"-c".to_vec(), line.as_bytes().to_vec()]);
             assert!(!inside.contains(secret), "shell form {line:?} -> {inside}");
         }
+    }
+
+    // Review A: a new shell in the same tab, with another pid, is accepted. The
+    // same pid with another start time is still refused.
+    #[test]
+    fn new_shell_in_same_tab_is_accepted() {
+        let mut tracker = Tracker::new();
+        let mut probe = Fake::default();
+        let first = [root("tab-a", 100)];
+        tick(
+            &mut tracker,
+            &first,
+            &[proc(100, 1, 10), proc(101, 100, 11)],
+            false,
+            &mut probe,
+        );
+        tick(&mut tracker, &first, &[], false, &mut probe);
+        let second = [root("tab-a", 200)];
+        let out = tick(
+            &mut tracker,
+            &second,
+            &[proc(200, 1, 30), proc(201, 200, 31)],
+            false,
+            &mut probe,
+        );
+        assert_eq!(pids(rows_of(&out, "tab-a")), vec![200, 201]);
+        let out = tick(
+            &mut tracker,
+            &second,
+            &[proc(200, 1, 33), proc(205, 200, 34)],
+            false,
+            &mut probe,
+        );
+        assert!(
+            rows_of(&out, "tab-a").is_empty(),
+            "{:?}",
+            rows_of(&out, "tab-a")
+        );
+    }
+
+    // Review B: a pid of a process that ended, used again by an unrelated process
+    // in the next tick, brings no tree into the tab (detached pid).
+    #[test]
+    fn reused_pid_of_a_detached_process_brings_no_tree() {
+        let roots = [root("tab-a", 100)];
+        let mut tracker = Tracker::new();
+        let mut probe = Fake::default();
+        tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 100, 11)],
+            false,
+            &mut probe,
+        );
+        tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 1, 11)],
+            false,
+            &mut probe,
+        );
+        let out = tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 1, 99), proc(102, 101, 100)],
+            false,
+            &mut probe,
+        );
+        let rows = rows_of(&out, "tab-a");
+        assert!(!rows.iter().any(|r| r.pid == 102), "{rows:?}");
+        assert!(
+            !rows.iter().any(|r| r.pid == 101 && r.started_us == 99),
+            "{rows:?}"
+        );
+    }
+
+    // Review B: the same, for the shell pid, with no empty tick between the two.
+    #[test]
+    fn reused_shell_pid_in_next_tick_brings_no_tree() {
+        let roots = [root("tab-a", 100)];
+        let mut tracker = Tracker::new();
+        let mut probe = Fake::default();
+        tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 100, 11)],
+            false,
+            &mut probe,
+        );
+        let out = tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 99), proc(105, 100, 100)],
+            false,
+            &mut probe,
+        );
+        assert!(
+            !rows_of(&out, "tab-a").iter().any(|r| r.pid == 105),
+            "{:?}",
+            rows_of(&out, "tab-a")
+        );
+    }
+
+    // Review C: a quoted word is masked by its own words, to a depth limit.
+    #[test]
+    fn deeply_nested_quotes_hide_the_whole_word() {
+        let mut inner = format!("x {SECRET}");
+        for depth in 0..8 {
+            inner = if depth % 2 == 0 {
+                format!("'{inner}'")
+            } else {
+                format!("\"{inner}\"")
+            };
+        }
+        let out = command_text(&[inner.as_bytes().to_vec()]);
+        assert!(!out.contains(SECRET), "{out}");
     }
 
     // Item 8: an empty argv[0] must not shift the arguments into the environment.
