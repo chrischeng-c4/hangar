@@ -1293,6 +1293,23 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_can_hardly_be_read_is_not_opened() {
+        let vt = "\x1b[38;2;30;35;40m\x1b]8;;https://a.example/\x1b\\https://a.example/\
+                  \x1b]8;;\x1b\\\x1b[0m\r\n";
+        let snap = crate::terminal::snapshot_from_vt(40, 3, vt.as_bytes());
+        assert_eq!(snap.links.len(), 1);
+        assert_eq!(linked_url(&snap, 0), None);
+    }
+
+    #[test]
+    fn a_link_that_wraps_before_a_wide_character_is_opened() {
+        let url = "https://x中";
+        let vt = format!("\x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\\r\n");
+        let snap = crate::terminal::snapshot_from_vt(10, 4, vt.as_bytes());
+        assert_eq!(linked_url(&snap, 0).as_deref(), Some(url));
+    }
+
+    #[test]
     fn visible_bang_blocks_finds_single_line_command() {
         let snap = crate::terminal::snapshot_from_vt(
             80,

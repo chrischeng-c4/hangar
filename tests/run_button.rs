@@ -486,3 +486,50 @@ fn cmd_click_sends_nothing_when_the_screen_is_not_the_one_drawn() {
         let _ = std::fs::remove_file(file);
     }
 }
+
+#[test]
+fn cmd_click_sends_nothing_when_the_drawn_command_was_longer() {
+    let base = std::env::temp_dir().join(format!("hg-shorter-{}", std::process::id()));
+    let (go, gone) = (base.with_extension("go"), base.with_extension("gone"));
+    for file in [&go, &gone] {
+        let _ = std::fs::remove_file(file);
+    }
+    let script = format!(
+        "stty -echo; printf '  ! echo a &&\\n    echo b\\n\\nREADY\\n'; \
+         while [ ! -f '{}' ]; do sleep 0.05; done; \
+         printf '\\033[H\\033[K  ! echo a &&\\n\\033[K'; touch '{}'; \
+         IFS= read -r cmd; printf '\\n\\n\\ninput=<%s>\\n' \"$cmd\"; read end",
+        go.display(),
+        gone.display()
+    );
+    let mut window = Window::tabs_with_undo_grace(&[&script], Duration::ZERO);
+    window.see("READY");
+    let (x, y) = window.origin_of(0);
+    std::fs::write(&go, "").unwrap();
+    while !gone.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // The window has not drawn the new screen: the user clicks the old one.
+    for (phase, click_count) in [(PointerPhase::Down, 1), (PointerPhase::Up, 0)] {
+        window
+            .runtime_mut()
+            .dispatch_pointer_input(PointerInput {
+                phase,
+                button: Some(PointerButton::Primary),
+                position: (x + 49., y + 1.),
+                bounds: surface::Rect::default(),
+                modifiers: Modifiers {
+                    meta: true,
+                    ..Modifiers::default()
+                },
+                click_count,
+            })
+            .unwrap();
+    }
+    let text = received_after_marker(&mut window);
+    assert!(text.contains("input=<marker>"), "{text}");
+    for file in [go, gone] {
+        let _ = std::fs::remove_file(file);
+    }
+}
