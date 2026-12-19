@@ -91,8 +91,16 @@ const EDITORS: &[&str] = &[
     "org.vim.MacVim",
 ];
 
+/// What macOS says about `path` now.
+pub(crate) fn facts(path: &Path) -> Facts {
+    Facts {
+        app: default_app(path),
+        ..Facts::default()
+    }
+}
+
 /// The application `/usr/bin/open` would use for `path`.
-pub(crate) fn default_app(path: &Path) -> Option<String> {
+fn default_app(path: &Path) -> Option<String> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?));
     let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url)?;
     Some(
@@ -128,11 +136,21 @@ fn runs_by_content(head: &[u8]) -> bool {
     STARTS.iter().any(|start| head.starts_with(start))
 }
 
-/// The bundle identifier of the application that opens a file, when known.
-pub(crate) type DefaultApp<'a> = &'a dyn Fn(&Path) -> Option<String>;
+/// What macOS says about a file or a folder.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Facts {
+    /// The bundle identifier of the application that opens it.
+    pub(crate) app: Option<String>,
+    /// Its type, and the types that one conforms to.
+    pub(crate) kinds: Vec<String>,
+    /// A folder that Finder shows as one file.
+    pub(crate) package: bool,
+}
+
+pub(crate) type System<'a> = &'a dyn Fn(&Path) -> Facts;
 
 /// Whether opening `path` shows its content and runs nothing.
-pub(crate) fn only_shows(path: &Path, default_app: DefaultApp) -> bool {
+pub(crate) fn only_shows(path: &Path, system: System) -> bool {
     let Ok(real) = std::fs::canonicalize(path) else {
         return false;
     };
@@ -155,7 +173,7 @@ pub(crate) fn only_shows(path: &Path, default_app: DefaultApp) -> bool {
     if read.is_err() || runs_by_content(&head) {
         return false;
     }
-    let Some(app) = default_app(&real) else {
+    let Some(app) = system(&real).app else {
         return false;
     };
     if metadata.permissions().mode() & 0o111 != 0 || head.starts_with(b"#!") {
@@ -203,15 +221,51 @@ mod tests {
         }
     }
 
-    fn opened_by(path: &Path, app: Option<&str>) -> bool {
-        only_shows(path, &|_| app.map(str::to_owned))
+    const FINDER: &str = "com.apple.finder";
+
+    fn says(path: &Path, app: Option<&str>, kinds: &[&str], package: bool) -> bool {
+        only_shows(path, &|_| Facts {
+            app: app.map(str::to_owned),
+            kinds: kinds.iter().map(|&kind| kind.to_owned()).collect(),
+            package,
+        })
     }
 
+    /// A file of a type that macOS does not know, or a folder that is no
+    /// package.
+    fn opened_by(path: &Path, app: Option<&str>) -> bool {
+        says(path, app, &[], false)
+    }
+
+    /// These only read what macOS knows about files of the test.
     #[test]
-    fn macos_names_the_application_of_a_text_file() {
+    fn macos_tells_about_files_and_folders() {
         let scratch = Scratch::new("real");
-        let file = scratch.file("notes.txt", b"a", 0o644);
-        assert!(default_app(&file).is_some_and(|app| app.contains('.')));
+        let file = facts(&scratch.file("notes.txt", b"a", 0o644));
+        assert!(file.app.is_some_and(|app| app.contains('.')));
+        assert!(
+            file.kinds.iter().any(|kind| kind == "public.plain-text"),
+            "{:?}",
+            file.kinds
+        );
+        let script = facts(&scratch.file("a.sh", b"#!/bin/sh\n", 0o755));
+        assert!(
+            script.kinds.iter().any(|kind| kind == "public.script"),
+            "{:?}",
+            script.kinds
+        );
+        let image = facts(&scratch.file("a.png", b"\x89PNG\r\n", 0o644));
+        assert!(
+            image.kinds.iter().any(|kind| kind == "public.image"),
+            "{:?}",
+            image.kinds
+        );
+        let folder = facts(&scratch.folder("src"));
+        assert_eq!(
+            (folder.app.as_deref(), folder.package),
+            (Some(FINDER), false)
+        );
+        assert!(facts(&scratch.folder("A.app")).package);
     }
 
     #[test]
@@ -223,7 +277,7 @@ mod tests {
         }
         let image = scratch.file("a.png", b"\x89PNG\r\n", 0o644);
         assert!(opened_by(&image, Some("com.apple.Preview")));
-        assert!(opened_by(&scratch.folder("src"), None));
+        assert!(opened_by(&scratch.folder("src"), Some(FINDER)));
     }
 
     #[test]
@@ -320,6 +374,175 @@ mod tests {
             Some("com.apple.JarLauncher"),
         ] {
             assert!(!opened_by(&file, app), "{app:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_opens_only_in_finder_and_when_it_is_no_package() {
+        let scratch = Scratch::new("folders");
+        let plain = scratch.folder("plain");
+        assert!(says(&plain, Some(FINDER), &["public.folder"], false));
+        assert!(
+            !says(&plain, Some(FINDER), &["public.folder"], true),
+            "package"
+        );
+        for app in [None, Some("com.apple.DiskImageMounter"), Some(EDITOR)] {
+            assert!(!says(&plain, app, &["public.folder"], false), "{app:?}");
+        }
+        let image = scratch.folder("d.sparsebundle");
+        assert!(!says(&image, Some(FINDER), &["public.folder"], false));
+    }
+
+    #[test]
+    fn documents_open() {
+        let scratch = Scratch::new("documents");
+        let binary = scratch.file("a.bin", b"\0\x01\x02", 0o644);
+        for kind in [
+            "public.plain-text",
+            "public.source-code",
+            "public.json",
+            "public.comma-separated-values-text",
+            "public.html",
+            "public.svg-image",
+            "public.image",
+            "com.adobe.pdf",
+            "public.audiovisual-content",
+            "org.openxmlformats.wordprocessingml.document",
+            "com.apple.iwork.pages.sffpages",
+        ] {
+            assert!(
+                says(&binary, Some("com.apple.Preview"), &[kind], false),
+                "{kind}"
+            );
+        }
+        let zip = ["public.zip-archive", "public.archive"];
+        assert!(says(&binary, Some("com.apple.archiveutility"), &zip, false));
+        assert!(!says(&binary, Some("com.example.other"), &zip, false));
+        let image = ["public.disk-image", "public.archive"];
+        assert!(!says(
+            &binary,
+            Some("com.apple.archiveutility"),
+            &image,
+            false
+        ));
+    }
+
+    #[test]
+    fn what_is_not_known_as_a_document_is_only_shown() {
+        let scratch = Scratch::new("unknown");
+        let binary = scratch.file("a.bin", b"\0\x01\x02", 0o644);
+        for kinds in [
+            &[][..],
+            &["public.data"],
+            &["dyn.ah62d4rv4ge80k2u"],
+            &["com.microsoft.word.doc"],
+            &["com.example.document"],
+        ] {
+            assert!(!says(&binary, Some(EDITOR), kinds, false), "{kinds:?}");
+        }
+        // Text of a type that declares something else.
+        let text = scratch.file("a.ics", b"BEGIN:VCALENDAR\n", 0o644);
+        assert!(!says(
+            &text,
+            Some("com.apple.iCal"),
+            &["com.apple.ical.ics"],
+            false
+        ));
+    }
+
+    #[test]
+    fn text_of_a_type_that_is_not_known_opens() {
+        let scratch = Scratch::new("plain");
+        for (name, content) in [
+            ("Makefile", "all:\n\tcc\n"),
+            ("log", "中文\x1b[0m\n"),
+            ("e", ""),
+        ] {
+            let file = scratch.file(name, content.as_bytes(), 0o644);
+            for kinds in [&[][..], &["public.data"], &["dyn.ah62d4rv4ge80k2u"]] {
+                assert!(opened_by_kinds(&file, EDITOR, kinds), "{name} {kinds:?}");
+            }
+        }
+        let binary = scratch.file("core", b"abc\0def", 0o644);
+        assert!(!opened_by_kinds(&binary, EDITOR, &["public.data"]));
+    }
+
+    fn opened_by_kinds(path: &Path, app: &str, kinds: &[&str]) -> bool {
+        says(path, Some(app), kinds, false)
+    }
+
+    #[test]
+    fn a_picture_or_a_pdf_with_the_execute_bit_opens() {
+        // As every file of an exFAT or SMB volume has it.
+        let scratch = Scratch::new("bits");
+        for (name, kind) in [("a.pdf", "com.adobe.pdf"), ("a.png", "public.image")] {
+            let file = scratch.file(name, b"\x89data", 0o755);
+            assert!(
+                opened_by_kinds(&file, "com.apple.Preview", &[kind]),
+                "{name}"
+            );
+        }
+        let script = scratch.file("x.js", b"x\n", 0o644);
+        assert!(!opened_by_kinds(
+            &script,
+            "com.apple.Safari",
+            &["public.script"]
+        ));
+        assert!(opened_by_kinds(
+            &script,
+            "com.google.antigravity",
+            &["public.script"]
+        ));
+    }
+
+    #[test]
+    fn more_kinds_and_programs_that_run_are_only_shown() {
+        let scratch = Scratch::new("more");
+        for name in [
+            "a.sparseimage",
+            "a.cdr",
+            "a.class",
+            "a.jnlp",
+            "a.configprofile",
+            "a.rdp",
+            "a.ovpn",
+            "a.vsix",
+            "a.docm",
+            "a.xlsm",
+            "a.pptm",
+            "a.webarchive",
+        ] {
+            let file = scratch.file(name, b"a", 0o644);
+            assert!(
+                !opened_by_kinds(&file, EDITOR, &["public.plain-text"]),
+                "{name}"
+            );
+        }
+        let file = scratch.file("a.txt", b"a", 0o644);
+        for app in [
+            "com.apple.JavaLauncher",
+            "com.apple.mcx.ProfileHelper",
+            "com.apple.AutomatorInstaller",
+        ] {
+            assert!(
+                !opened_by_kinds(&file, app, &["public.plain-text"]),
+                "{app}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_of_links_is_judged_by_its_end() {
+        let scratch = Scratch::new("chain");
+        let program = scratch.file("real", b"\xcf\xfa\xed\xfe0000", 0o755);
+        symlink(&program, scratch.0.join("middle")).unwrap();
+        symlink(scratch.0.join("middle"), scratch.0.join("notes.txt")).unwrap();
+        for name in ["middle", "notes.txt"] {
+            let link = scratch.0.join(name);
+            assert!(
+                !opened_by_kinds(&link, EDITOR, &["public.plain-text"]),
+                "{name}"
+            );
         }
     }
 }

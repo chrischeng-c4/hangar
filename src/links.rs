@@ -523,9 +523,8 @@ pub(crate) fn open_with(
         .name("hangar-open".to_owned())
         .spawn(move || {
             // Looked at here: it reads the file and asks macOS.
-            let reveal = file.is_some_and(|path| {
-                !crate::opening::only_shows(&path, &crate::opening::default_app)
-            });
+            let reveal =
+                file.is_some_and(|path| !crate::opening::only_shows(&path, &crate::opening::facts));
             if reveal {
                 command.arg("-R");
             }
@@ -1687,6 +1686,40 @@ mod tests {
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "nothing was run");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ordinary_file_is_opened_and_not_only_shown() {
+        let dir = scratch_dir("opened");
+        let (program, record, file) = (dir.join("open"), dir.join("args"), dir.join("n.txt"));
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$@\" > '{}'\n", record.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(&file, "text\n").unwrap();
+        let target = LinkTarget::File {
+            path: file.clone(),
+            line: None,
+            column: None,
+        };
+        open_with(&program, &target, || {});
+        let expected = format!("{}\n", file.display());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::fs::read_to_string(&record).unwrap_or_default() != expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "got {:?}",
+                std::fs::read_to_string(&record)
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let _ = std::fs::remove_dir_all(&dir);
