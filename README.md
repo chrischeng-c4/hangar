@@ -7,6 +7,7 @@
 - [Control Plane, CLI & MCP Server](docs/control-plane.md)（`hangar` CLI、`/tmp/hangar-ctl-<uid>.sock` JSON-RPC、`hangar mcp`）
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
+- [Tab Inspector](docs/inspector.md)（分頁右側 Inspector 的技術文件與設計：狀態、資料來源、後台資料契約、`Start Claude` 命名規則、還原與測試對照）
 
 ## 查看版本
 
