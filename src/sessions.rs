@@ -180,6 +180,8 @@ pub(crate) struct Sessions {
     telemetry: Sender<TelemetrySnapshot>,
     /// Native macOS host + per-session process-tree metrics sampler.
     sys_metrics: Option<SysMetricsSampler>,
+    /// The `HANGAR_TAB_ID` of each session, for the process rows of its tab.
+    tab_ids: RefCell<BTreeMap<SessionId, String>>,
     /// Terminal font size applied to newly opened and live sessions.
     font_size: Cell<f32>,
     /// Local Unix-domain-socket control plane server, when active.
@@ -324,6 +326,7 @@ impl Sessions {
             rush: RefCell::new(None),
             telemetry,
             sys_metrics,
+            tab_ids: RefCell::new(BTreeMap::new()),
             font_size: Cell::new(look::FONT_SIZE),
             control_server: None,
             daemon,
@@ -407,6 +410,9 @@ impl Sessions {
             fallback: info.fallback.clone(),
         };
         self.tabs.borrow_mut().insert(info.id, tab);
+        if let Some(id) = &info.tab_id {
+            self.tab_ids.borrow_mut().insert(info.id, id.clone());
+        }
         self.sync_sys_roots();
 
         let shown = self.shown_folder(&info.folder);
@@ -582,6 +588,7 @@ impl Sessions {
             .as_deref()
             .map_or_else(|| "~".to_owned(), |path| self.shown_folder(path));
         self.tabs.borrow_mut().insert(id, tab);
+        self.tab_ids.borrow_mut().insert(id, tab_id.to_owned());
         self.sync_sys_roots();
         let mut session = Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
         session.tab_id = tab_id.to_owned();
@@ -615,6 +622,7 @@ impl Sessions {
                 let mut session = self.attach_existing(&info);
                 // Also with an older daemon, which does not send the id back.
                 session.tab_id = tab_id.to_owned();
+                self.tab_ids.borrow_mut().insert(info.id, tab_id.to_owned());
                 session
             }
             Err(error) => {
@@ -748,16 +756,49 @@ impl Sessions {
         let Some(sampler) = &self.sys_metrics else {
             return;
         };
-        let roots: Vec<(SessionId, u32)> = self
-            .tabs
-            .borrow()
+        let tabs = self.tabs.borrow();
+        let tab_ids = self.tab_ids.borrow();
+        let roots: Vec<(SessionId, u32)> = tabs
             .iter()
             .filter_map(|(&id, tab)| match tab {
                 Tab::Running { live, .. } => live.pid().map(|pid| (id, pid)),
                 Tab::Failed(_) => None,
             })
             .collect();
+        let process_roots: Vec<crate::processes::TabRoot> = tabs
+            .iter()
+            .filter_map(|(id, tab)| match tab {
+                Tab::Running { live, .. } => Some((id, live.pid()?)),
+                Tab::Failed(_) => None,
+            })
+            .filter_map(|(id, pid)| {
+                Some(crate::processes::TabRoot {
+                    tab_id: tab_ids.get(id)?.clone(),
+                    pid,
+                })
+            })
+            .collect();
         sampler.set_roots(roots);
+        sampler.set_process_roots(process_roots);
+    }
+
+    /// Whether the Processes page is open: command text and ports are read
+    /// only then. Nothing calls this until the window part of #64 lands.
+    #[allow(dead_code)]
+    pub fn set_process_detail(&self, tab: Option<String>) {
+        if let Some(sampler) = &self.sys_metrics {
+            sampler.set_process_detail(tab);
+        }
+    }
+
+    /// The process rows of each tab at the last sampler tick. The window reads
+    /// it in part #64 of the Inspector work.
+    #[allow(dead_code)]
+    pub fn processes(&self) -> Vec<crate::processes::TabProcesses> {
+        self.sys_metrics
+            .as_ref()
+            .map(SysMetricsSampler::processes)
+            .unwrap_or_default()
     }
 
     pub fn set_gate(&self, limit: usize) {
@@ -972,6 +1013,7 @@ impl Sessions {
     /// the soft-close pool.
     pub fn hard_close(&self, id: SessionId) {
         self.tty_jobs.borrow_mut().remove(&id);
+        self.tab_ids.borrow_mut().remove(&id);
         let active = self.tabs.borrow_mut().remove(&id);
         let parked = self.parked.borrow_mut().remove(&id).map(|(tab, _)| tab);
         self.sync_sys_roots();
@@ -1113,6 +1155,53 @@ mod tests {
         assert_eq!(parse_picked_path("///\n"), Some(PathBuf::from("/")));
         assert_eq!(parse_picked_path("\n"), None);
         assert_eq!(parse_picked_path(""), None);
+    }
+
+    /// Item 13: closing a tab forgets its tab id, so the map does not grow.
+    #[test]
+    fn closing_a_tab_forgets_its_tab_id() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in = Arc::clone(&ran);
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel::<()>();
+        let _app = weave_desktop::WeaveApp::new(
+            move || {
+                let _ = wake_tx.send(());
+            },
+            move |cx| {
+                let (woken_tx, _woken_rx) = cx.channel::<SessionId>();
+                let (answered_tx, _answered_rx) = cx.channel::<Answer>();
+                let (telem_tx, _telem_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let before_read: BeforeRead = Arc::new(|_, _| {});
+                let sessions = Sessions::new(
+                    || {
+                        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                            .env("PATH", "/usr/bin:/bin");
+                        opts.inherit_env = false;
+                        Ok(Launch {
+                            options: opts,
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    before_read,
+                );
+                let session = sessions.open(Some(Path::new("/tmp")), Some("ws"));
+                let id = session.live.expect("live id");
+                assert!(sessions.tab_ids.borrow().contains_key(&id));
+                sessions.close(id);
+                assert!(!sessions.tab_ids.borrow().contains_key(&id));
+                ran_in.store(true, Ordering::SeqCst);
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+        assert!(ran.load(Ordering::SeqCst), "the window closure did not run");
     }
 
     #[test]

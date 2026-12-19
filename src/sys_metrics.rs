@@ -15,6 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::live::SessionId;
+use crate::processes::{self, MacProbe, ProcessRequest, TabProcesses, Tracker};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -183,6 +184,50 @@ pub struct ProcSample {
     pub rss_bytes: u64,
     /// Cumulative user + system CPU time in nanoseconds.
     pub cpu_time_ns: u64,
+    /// Kernel start time in Unix microseconds. With `pid`, it identifies the process.
+    pub started_us: u64,
+}
+
+/// The process tree of one tick: each pid, and its children.
+pub(crate) struct ProcTree<'a> {
+    by_pid: HashMap<u32, &'a ProcSample>,
+    children: HashMap<u32, Vec<u32>>,
+}
+
+impl<'a> ProcTree<'a> {
+    pub(crate) fn new(procs: &'a [ProcSample]) -> Self {
+        let mut by_pid: HashMap<u32, &ProcSample> = HashMap::with_capacity(procs.len());
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for p in procs {
+            by_pid.insert(p.pid, p);
+            if p.ppid != p.pid {
+                children.entry(p.ppid).or_default().push(p.pid);
+            }
+        }
+        Self { by_pid, children }
+    }
+
+    /// The sample of `pid`, when it is in this tick.
+    pub(crate) fn get(&self, pid: u32) -> Option<&'a ProcSample> {
+        self.by_pid.get(&pid).copied()
+    }
+
+    /// `root` and every process below it, each once.
+    pub(crate) fn descendants(&self, root: u32) -> Vec<u32> {
+        let mut stack = vec![root];
+        let mut visited = HashSet::new();
+        let mut out = Vec::new();
+        while let Some(pid) = stack.pop() {
+            if !visited.insert(pid) {
+                continue;
+            }
+            out.push(pid);
+            if let Some(kids) = self.children.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        out
+    }
 }
 
 /// Pure function that walks `procs` parent->children edges rooted at each
@@ -197,39 +242,23 @@ pub fn aggregate_session_trees(
     if roots.is_empty() || procs.is_empty() {
         return Vec::new();
     }
-    let mut by_pid: HashMap<u32, &ProcSample> = HashMap::with_capacity(procs.len());
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for p in procs {
-        by_pid.insert(p.pid, p);
-        if p.ppid != p.pid {
-            children.entry(p.ppid).or_default().push(p.pid);
-        }
-    }
-
+    let tree = ProcTree::new(procs);
     let mut out = Vec::with_capacity(roots.len());
     for &(session_id, root_pid) in roots {
-        if !by_pid.contains_key(&root_pid) {
+        if tree.get(root_pid).is_none() {
             continue;
         }
-        let mut stack = vec![root_pid];
-        let mut visited = HashSet::new();
         let mut count = 0usize;
         let mut rss_bytes = 0u64;
         let mut delta_cpu_ns = 0u64;
-        while let Some(pid) = stack.pop() {
-            if !visited.insert(pid) {
-                continue;
-            }
-            if let Some(sample) = by_pid.get(&pid) {
+        for pid in tree.descendants(root_pid) {
+            if let Some(sample) = tree.get(pid) {
                 count += 1;
                 rss_bytes = rss_bytes.saturating_add(sample.rss_bytes);
                 if let Some(&prev) = prev_cpu_ns.get(&pid) {
                     delta_cpu_ns =
                         delta_cpu_ns.saturating_add(sample.cpu_time_ns.saturating_sub(prev));
                 }
-            }
-            if let Some(kids) = children.get(&pid) {
-                stack.extend(kids.iter().copied());
             }
         }
         let cpu_pct = if elapsed_ns > 0 {
@@ -676,19 +705,27 @@ fn list_proc_samples(numer: u64, denom: u64) -> Vec<ProcSample> {
             } else {
                 (0, 0)
             };
+            let started_us = bsd
+                .pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(bsd.pbi_start_tvusec);
             out.push(ProcSample {
                 pid: pid as u32,
                 ppid: bsd.pbi_ppid,
                 rss_bytes,
                 cpu_time_ns,
+                started_us,
             });
         }
         out
     }
 }
 
-struct SamplerState {
+pub(crate) struct SamplerState {
     iokit: CachedIoKit,
+    tracker: Tracker,
+    /// The rows of each tab at the last tick.
+    tabs: Vec<TabProcesses>,
     timebase: (u64, u64),
     prev_cpu: Option<CpuTicks>,
     prev_disk_bytes: Option<(u64, u64)>,
@@ -697,7 +734,7 @@ struct SamplerState {
 }
 
 impl SamplerState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             iokit: CachedIoKit::open(),
             timebase: mach_timebase_ratio(),
@@ -705,10 +742,21 @@ impl SamplerState {
             prev_disk_bytes: None,
             prev_proc_cpu: HashMap::new(),
             prev_at: None,
+            tracker: Tracker::new(),
+            tabs: Vec::new(),
         }
     }
 
-    fn sample(&mut self, roots: &[(SessionId, u32)]) -> SystemMetrics {
+    /// The rows of each tab at the last tick.
+    pub(crate) fn processes(&self) -> &[TabProcesses] {
+        &self.tabs
+    }
+
+    pub(crate) fn sample(
+        &mut self,
+        roots: &[(SessionId, u32)],
+        process: &ProcessRequest,
+    ) -> SystemMetrics {
         let now = Instant::now();
         let elapsed = self.prev_at.map(|prev| now.saturating_duration_since(prev));
         let elapsed_secs = elapsed.map_or(0.0, |d| d.as_secs_f64());
@@ -752,11 +800,23 @@ impl SamplerState {
         };
         self.prev_disk_bytes = Some(disk_now);
 
-        let sessions = if roots.is_empty() {
+        let sessions = if roots.is_empty() && process.roots.is_empty() {
             self.prev_proc_cpu.clear();
+            self.tabs.clear();
             Vec::new()
         } else {
             let procs = list_proc_samples(self.timebase.0, self.timebase.1);
+            self.tabs = self.tracker.update(
+                processes::Input {
+                    roots: &process.roots,
+                    procs: &procs,
+                    prev_cpu: &self.prev_proc_cpu,
+                    elapsed_ns,
+                    detail_tab: process.detail_tab.as_deref(),
+                    marks: &process.marks,
+                },
+                &mut MacProbe,
+            );
             let agg = aggregate_session_trees(roots, &procs, &self.prev_proc_cpu, elapsed_ns);
             self.prev_proc_cpu.clear();
             self.prev_proc_cpu.reserve(procs.len());
@@ -797,6 +857,8 @@ pub(crate) struct SysMetricsSampler {
     panel_open: Arc<AtomicBool>,
     shown_session: Arc<AtomicU64>,
     signal: Arc<(Mutex<SamplerSignal>, Condvar)>,
+    process_request: Arc<Mutex<ProcessRequest>>,
+    latest_processes: Arc<Mutex<Vec<TabProcesses>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -805,6 +867,8 @@ impl SysMetricsSampler {
         on_update: impl Fn(SystemMetrics) + Send + 'static,
     ) -> std::io::Result<Self> {
         let roots = Arc::new(Mutex::new(Vec::<(SessionId, u32)>::new()));
+        let process_request = Arc::new(Mutex::new(ProcessRequest::default()));
+        let latest_processes = Arc::new(Mutex::new(Vec::<TabProcesses>::new()));
         let panel_open = Arc::new(AtomicBool::new(false));
         let shown_session = Arc::new(AtomicU64::new(NO_SESSION));
         let signal = Arc::new((
@@ -819,6 +883,8 @@ impl SysMetricsSampler {
         let t_open = Arc::clone(&panel_open);
         let t_shown = Arc::clone(&shown_session);
         let t_sig = Arc::clone(&signal);
+        let t_request = Arc::clone(&process_request);
+        let t_latest = Arc::clone(&latest_processes);
         let thread = thread::Builder::new()
             .name("hangar-sys-metrics".to_owned())
             .spawn(move || {
@@ -830,7 +896,14 @@ impl SysMetricsSampler {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
-                    let next = state.sample(&snapshot_roots);
+                    let snapshot_processes = t_request
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    let detail_on = snapshot_processes.detail_tab.is_some();
+                    let next = state.sample(&snapshot_roots, &snapshot_processes);
+                    *t_latest.lock().unwrap_or_else(PoisonError::into_inner) =
+                        state.processes().to_vec();
                     let open = t_open.load(Ordering::SeqCst);
                     let shown = match t_shown.load(Ordering::SeqCst) {
                         NO_SESSION => None,
@@ -838,7 +911,7 @@ impl SysMetricsSampler {
                     };
                     let should_send = match &last_sent {
                         None => true,
-                        Some(_) if open => true,
+                        Some(_) if open || detail_on => true,
                         Some(prev) => should_wake_closed(prev, &next, shown),
                     };
                     if should_send {
@@ -871,6 +944,8 @@ impl SysMetricsSampler {
             panel_open,
             shown_session,
             signal,
+            process_request,
+            latest_processes,
             thread: Some(thread),
         })
     }
@@ -882,6 +957,42 @@ impl SysMetricsSampler {
     pub(crate) fn set_shown(&self, shown: Option<SessionId>) {
         self.shown_session
             .store(shown.unwrap_or(NO_SESSION), Ordering::SeqCst);
+    }
+
+    /// The tabs whose process trees are walked, with their shell pids.
+    pub(crate) fn set_process_roots(&self, roots: Vec<processes::TabRoot>) {
+        self.process_request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .roots = roots;
+    }
+
+    /// Whether command text and ports are read. The Processes page sets it.
+    pub(crate) fn set_process_detail(&self, tab: Option<String>) {
+        let changed = {
+            let mut request = self
+                .process_request
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = request.detail_tab != tab;
+            request.detail_tab = tab;
+            changed
+        };
+        if changed {
+            // Wake the sampler now, as set_panel_open does, so the page fills at once.
+            let (lock, cv) = &*self.signal;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.poke = guard.poke.wrapping_add(1);
+            cv.notify_all();
+        }
+    }
+
+    /// The rows of each tab at the last tick.
+    pub(crate) fn processes(&self) -> Vec<TabProcesses> {
+        self.latest_processes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn set_panel_open(&self, open: bool) {
@@ -944,18 +1055,21 @@ mod tests {
                 ppid: 1,
                 rss_bytes: 100 * 1024 * 1024,
                 cpu_time_ns: 1_000_000_000,
+                started_us: 0,
             },
             ProcSample {
                 pid: 101,
                 ppid: 100,
                 rss_bytes: 200 * 1024 * 1024,
                 cpu_time_ns: 2_000_000_000,
+                started_us: 0,
             },
             ProcSample {
                 pid: 102,
                 ppid: 101,
                 rss_bytes: 300 * 1024 * 1024,
                 cpu_time_ns: 3_000_000_000,
+                started_us: 0,
             },
             // Session 1 tree: 200 only
             ProcSample {
@@ -963,6 +1077,7 @@ mod tests {
                 ppid: 1,
                 rss_bytes: 50 * 1024 * 1024,
                 cpu_time_ns: 500_000_000,
+                started_us: 0,
             },
             // Unrelated PID
             ProcSample {
@@ -970,6 +1085,7 @@ mod tests {
                 ppid: 1,
                 rss_bytes: 900 * 1024 * 1024,
                 cpu_time_ns: 9_000_000_000,
+                started_us: 0,
             },
         ];
         let mut prev = HashMap::new();
@@ -1087,7 +1203,7 @@ mod tests {
     #[test]
     fn live_native_sampler_collects_host_and_self_metrics_without_spawning() {
         let mut sampler = SamplerState::new();
-        let snap = sampler.sample(&[(0, std::process::id())]);
+        let snap = sampler.sample(&[(0, std::process::id())], &ProcessRequest::default());
         assert!(snap.mem_total_bytes > 0, "hw.memsize must be nonzero");
         assert!(snap.disk_total_bytes > 0, "statvfs('/') must be nonzero");
         assert!(
