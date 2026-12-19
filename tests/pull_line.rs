@@ -102,12 +102,6 @@ exit "$(cat "$d/$p"code 2>/dev/null || echo 0)"
         fs::write(self.dir.join("code"), code.to_string()).unwrap();
     }
 
-    fn respond_auth(&self, out: &str, err: &str, code: i32) {
-        fs::write(self.dir.join("auth_out"), out).unwrap();
-        fs::write(self.dir.join("auth_err"), err).unwrap();
-        fs::write(self.dir.join("auth_code"), code.to_string()).unwrap();
-    }
-
     fn hold(&self) {
         fs::write(self.dir.join("hold"), "").unwrap();
     }

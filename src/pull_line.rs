@@ -335,7 +335,7 @@ fn found(pr: &PullRequest, host: &str) -> Option<V> {
     let name = format!("Pull request #{}", pr.number);
     Some(match safe_link(pr.link.as_deref(), host) {
         Some(url) => V::new(
-            Node::new(Role::Button, &format!("{name}, open in the browser"))
+            Node::new(Role::Button, format!("{name}, open in the browser"))
                 .id("inspector-pr-line")
                 .styled(style),
         )
