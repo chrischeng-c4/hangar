@@ -226,14 +226,19 @@ fn address_at(snapshot: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<
     }
     match &target {
         LinkTarget::Url(url) => {
-            if url.chars().any(|c| c.is_control() || is_invisible(c))
+            if !host_in_view(line, url, index)
+                || url.chars().any(|c| c.is_control() || is_invisible(c))
                 || cut_by_program(snapshot, line, lines.get(at + 1), url, index)
             {
                 return None;
             }
         }
         _ => {
-            if has_unseen_character(&characters[start..end].iter().collect::<String>()) {
+            if line.glyphs[start..end]
+                .iter()
+                .any(|glyph| glyph.row.is_none())
+                || has_unseen_character(&characters[start..end].iter().collect::<String>())
+            {
                 return None;
             }
         }
@@ -275,7 +280,24 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
         to += 1;
     }
     let (top, bottom) = (runs[from].row, runs[to].row);
-    let broken = drawn_lines(snapshot).iter().any(|line| {
+    let lines = drawn_lines(snapshot);
+    let starts_outside = lines.iter().any(|line| {
+        let Some(at) = line.glyphs.iter().position(|glyph| {
+            glyph.row == Some(runs[from].row) && glyph.column == runs[from].start
+        }) else {
+            return false;
+        };
+        let characters: Vec<char> = line.text.chars().collect();
+        let word = characters[..at]
+            .iter()
+            .rposition(|&c| ends_address(c))
+            .map_or(0, |i| i + 1);
+        line.glyphs[word].row.is_none() || (word == 0 && line.cut_start)
+    });
+    if starts_outside {
+        return None;
+    }
+    let broken = lines.iter().any(|line| {
         line.broken
             && line
                 .rows
@@ -365,10 +387,19 @@ fn stands_alone(snapshot: &Snapshot, first: &LinkRun, last: &LinkRun, uri: &str)
     }
 
     let below = last.row + 1;
+    // Under the bottom row is the row the frame holds from below the view.
+    let next = if below < snapshot.size.rows {
+        snapshot.row_text(below)
+    } else {
+        let cells = snapshot.below.iter().take(columns);
+        cells
+            .filter(|cell| cell.character != '\0')
+            .map(|cell| cell.character)
+            .collect()
+    };
     if !wraps(usize::from(last.row))
-        && below < snapshot.size.rows
         && near_the_edge(last.end, snapshot.size.columns)
-        && reads_as_more_of_an_address(&snapshot.row_text(below))
+        && reads_as_more_of_an_address(next.trim_end())
     {
         return false;
     }
@@ -415,6 +446,30 @@ fn cut_by_program(
     let last = &line.glyphs[before.chars().count() + url.chars().count() - 1];
     near_the_edge(last.column + u16::from(last.wide), snapshot.size.columns)
         && next.is_some_and(|next| reads_as_more_of_an_address(next.text.trim_end()))
+}
+
+/// Whether the view shows `url` from its scheme to the character that ends its
+/// host: `/`, `?`, `#` or whatever follows the address. A path further on may
+/// be outside the view.
+fn host_in_view(line: &DrawnLine, url: &str, index: usize) -> bool {
+    let characters: Vec<char> = line.text.chars().collect();
+    let wanted: Vec<char> = url.chars().collect();
+    let Some(start) = (0..=index)
+        .rev()
+        .find(|&start| start + wanted.len() > index && characters[start..].starts_with(&wanted))
+    else {
+        return false;
+    };
+    let authority = url.find("://").map_or(0, |at| at + 3);
+    let host_end = url[authority..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |at| authority + at);
+    let end = start + url[..host_end].chars().count();
+    // At the end of the line, what ends the host is the end itself.
+    let ends = end < characters.len() || !line.cut_end;
+    ends && line.glyphs[start..characters.len().min(end + 1)]
+        .iter()
+        .all(|glyph| glyph.row.is_some())
 }
 
 /// Detects a URL or existing file path at `char_index` within a logical line.
@@ -1403,6 +1458,26 @@ mod tests {
         assert!(!blocks[0].runnable);
         assert_eq!(tab.at(0, 6), None);
         assert_eq!(tab.at(2, 3), None);
+    }
+
+    #[test]
+    fn a_tab_of_hangard_opens_no_address_whose_host_goes_on_below_the_view() {
+        let tab = DaemonTab::start(
+            "host",
+            40,
+            6,
+            "printf '1\\n2\\n3\\n4\\n5\\n%20shttps://good.example.evil.example/\\n\\n\\n\\n\\n\\nREADY' ''; \
+             exec sleep 30",
+        );
+        tab.wait("READY");
+        tab.transport.scroll(i32::MAX);
+        let view = tab.transport.snapshot();
+        assert!(
+            view.row_text(5).ends_with("https://good.example"),
+            "{}",
+            view.text()
+        );
+        assert_eq!(tab.at(5, 25), None);
     }
 
     #[test]
