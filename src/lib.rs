@@ -31,6 +31,7 @@ pub mod mcp;
 mod new_workspace;
 pub mod notify;
 mod picker;
+pub mod pull_request;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
