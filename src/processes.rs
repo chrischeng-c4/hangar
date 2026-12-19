@@ -193,6 +193,12 @@ impl Tracker {
                                     if origin == RowOrigin::InTree {
                                         origin = RowOrigin::RushRun;
                                     }
+                                    let mut rest = rest;
+                                    if is_rush_script(&words) {
+                                        if let Some(script) = rest.first_mut() {
+                                            *script = file_name(script).to_owned();
+                                        }
+                                    }
                                     command = masked_command(&rest);
                                 }
                                 None => command = command_text(&argv),
@@ -252,9 +258,29 @@ fn masked_command<S: AsRef<str>>(args: &[S]) -> String {
     }
 }
 
-/// The text of a command from its raw arguments. See [`masked_command`].
+/// The text of a command from its raw arguments, with the program shown by its
+/// file name. See [`masked_command`].
 pub(crate) fn command_text(argv: &[Vec<u8>]) -> String {
-    masked_command(&lossy_words(argv))
+    let mut words = lossy_words(argv);
+    if let Some(program) = words.first_mut() {
+        *program = file_name(program).to_owned();
+    }
+    masked_command(&words)
+}
+
+/// The file name of `program` when it is a path to a program, otherwise all of
+/// it. A process can write a title over its own name (`nginx: master …`), so a
+/// relative path with spaces or `=` and a text with `://` stay as they are.
+fn file_name(program: &str) -> &str {
+    let path = program.starts_with(['/', '.'])
+        || !program.contains(|c: char| c.is_whitespace() || c == '=');
+    if !path || program.contains("://") {
+        return program;
+    }
+    match program.rsplit_once('/') {
+        Some((_, name)) if !matches!(name, "" | "." | "..") => name,
+        _ => program,
+    }
 }
 
 /// Hides secrets in one command line, best effort (`docs/inspector.md`, 3.1.3).
@@ -628,6 +654,13 @@ pub(crate) fn rush_arguments(argv: &[String]) -> Option<Vec<String>> {
         },
         _ => None,
     }
+}
+
+/// Whether rush runs a script file, so that its first argument after the name
+/// is a path and not a shell line.
+fn is_rush_script(argv: &[String]) -> bool {
+    let name = argv.first().map(|first| file_name(first));
+    name == Some("rush") && argv.get(1).is_some_and(|arg| !arg.starts_with('-'))
 }
 
 /// Most arguments that a process may have. More than this is not a real command.

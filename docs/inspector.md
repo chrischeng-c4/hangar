@@ -148,7 +148,7 @@ The mask is `••••••`. The method is best effort, and when unsure it 
 **3.1.5 Commands run by rush.** Rush reports no command text. Its own process arguments show the command, so the sampler reads them, and this is the rule now (hangar:console, 2026-12-19; rush measured it):
 - `rush-agent '<command>'` shows `<command>`. A `-c` or `--agent-prefix` after the name is dropped.
 - `rush -c '<command>'` and `rush --agent-prefix '<command>'` show `<command>`.
-- `rush <script>` shows only the script path. A script from stdin shows only `rush`, and the part that runs now is not known.
+- `rush <script>` shows the script by its file name, with the arguments after it. A script from stdin shows only `rush`, and the part that runs now is not known.
 - An interactive rush (`rush`, `rush -l`, any flag) is not a rush command and is not marked.
 - A command that rush starts as an external program, for example `/bin/sleep 8`, is an ordinary row with its own arguments.
 
@@ -160,6 +160,7 @@ A row for a rush command has origin `RushRun`. A rush command that left the tree
 - An agent tab (Claude Code, Codex, agy) has a page row, Overview and Processes (ids `inspector-tab-overview`, `inspector-tab-processes`), below the status line. A shell tab has none. The open page is one choice for the window. It is not saved, and a shell tab does not change it.
 - The Processes page shows a summary of the listed rows (count, CPU, memory), the group "In this tab", the group "Left this tab (still running)" for detached processes, and a note that command text and ports are read while the page is open. A group without rows has no heading.
 - Every process of the tab is a row, the shell and the agent included: the data does not say which one is the agent.
+- The program (`argv[0]`, and the script of `rush <script>`) is shown by its file name, so that the arguments can be seen. A login shell (`-zsh`), a title that a process wrote over its name, and a whole shell line stay as they are.
 - A row shows the command (one line, cut by width), a tag (listening ports, "run by rush", "detached"), and running time, CPU and memory. The running time is `mm:ss` below one hour, then `h min`, then `d h`. It is computed when the window draws, and each sampler tick draws it while the page is open; there is no timer of its own.
 - Order: oldest process first, then pid. A new process is added at the end of its group, so a row moves only when a row above it ends or leaves the tab.
 - Until the first read after the page opens, the rows that are known are shown with "Reading…" as their command. A process whose arguments cannot be read says "Command not available".

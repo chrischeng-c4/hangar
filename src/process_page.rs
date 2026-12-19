@@ -263,13 +263,13 @@ fn open_page((_, set_state): Shared, ui: &Ui, page: InspectorPage) -> Action {
     })
 }
 
-fn page_tab(id: &str, name: &str, page: InspectorPage, open: bool, press: Action) -> V {
+fn page_tab(id: &str, name: &str, open: bool, press: Action) -> V {
     let (color, line) = if open {
         (ON_SURFACE, PRIMARY)
     } else {
         (ON_SURFACE_VARIANT, Color(0, 0, 0, 0))
     };
-    let words = if page == InspectorPage::Processes && open {
+    let words = if open {
         medium(name, 13., color)
     } else {
         text(name, 13., color)
@@ -306,7 +306,7 @@ fn page_row(open: InspectorPage, state: Shared, ui: &Ui) -> V {
             InspectorPage::Processes,
         ),
     ]
-    .map(|(id, name, page)| page_tab(id, name, page, open == page, open_page(state, ui, page)));
+    .map(|(id, name, page)| page_tab(id, name, open == page, open_page(state, ui, page)));
     View::new(Node::new(Role::TabList, "Inspector pages").styled(
         Style::row().gap(16.).border_edges(
             Edges {
