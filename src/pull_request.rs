@@ -67,6 +67,10 @@ pub struct Settings {
     pub min_interval: Duration,
     /// The clock used for the cache, the rate limit and the timeout.
     pub clock: Arc<dyn Clock>,
+    /// Folders searched, in order, for a program given by name (`gh`, `glab`).
+    /// A program given with a `/` is used as it is. The started programs get
+    /// these folders in their `PATH`, followed by the system folders.
+    pub search_path: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -78,8 +82,23 @@ impl Default for Settings {
             ttl: Duration::from_secs(60),
             min_interval: Duration::from_secs(2),
             clock: Arc::new(SystemClock),
+            search_path: default_search_path(),
         }
     }
+}
+
+/// The `PATH` of the tool, then the folders where Homebrew and user tools live.
+/// A macOS app started from Finder has only the system folders in `PATH`.
+fn default_search_path() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    dirs
 }
 
 /// The hosting service of a remote.

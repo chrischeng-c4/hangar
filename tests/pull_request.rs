@@ -103,7 +103,9 @@ printf '%s\n' "$@" >> "$d/args"
 echo '--' >> "$d/args"
 case "$1" in auth) p=auth_ ;; *) p= ;; esac
 echo $$ > "$d/pid"
+printenv PATH > "$d/envpath"
 if [ -f "$d/spawn" ]; then sleep 30 & echo $! > "$d/child"; fi
+if [ -f "$d/session" ]; then perl -MPOSIX -e 'POSIX::setsid(); exec "sleep", "30"' & echo $! > "$d/child"; fi
 i=0
 while [ -f "$d/hold" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
 cat "$d/$p"out 2>/dev/null
@@ -139,6 +141,11 @@ exit "$(cat "$d/$p"code 2>/dev/null || echo 0)"
 
     fn spawn_child(&self) {
         fs::write(self.dir.join("spawn"), "").unwrap();
+    }
+
+    /// The stub starts a child in a new session that keeps the output open.
+    fn spawn_session(&self) {
+        fs::write(self.dir.join("session"), "").unwrap();
     }
 
     fn calls(&self) -> usize {
@@ -186,6 +193,7 @@ fn settings(gh: &Stub, glab: &Stub, clock: &Arc<FakeClock>) -> Settings {
         ttl: Duration::from_secs(60),
         min_interval: Duration::from_secs(2),
         clock: clock.clone(),
+        search_path: Vec::new(),
     }
 }
 
@@ -1018,4 +1026,247 @@ fn finish_callback_runs_once_per_request_and_a_request_inside_it_is_ready() {
     );
     lookups.settle();
     assert_eq!(finished.load(Ordering::SeqCst), 1);
+}
+
+// ---- Round 2: waiting requests, search path, forks, sessions ----------------
+
+fn counting_on_ready() -> (Arc<dyn Fn() + Send + Sync>, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    (
+        Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }),
+        count,
+    )
+}
+
+#[test]
+fn a_waiting_request_starts_by_itself_when_the_interval_has_passed() {
+    let scratch = Scratch::new("defer-start");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let (on_ready, finished) = counting_on_ready();
+    let lookups = Lookups::new(settings(&gh, &glab, &clock), on_ready);
+    let folder = repo_folder(&scratch, "repo", "branch-one", "git@github.com:owner/repo.git");
+    gh.respond("[]", "", 0);
+
+    assert_eq!(lookups.request(&folder), Status::Pending);
+    lookups.settle();
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+
+    fs::write(folder.join(".git").join("HEAD"), "ref: refs/heads/branch-two\n").unwrap();
+    assert_eq!(lookups.request(&folder), Status::Pending);
+    assert_eq!(gh.calls(), 1, "rate limited: not started yet");
+
+    // No further request from the caller: the lookup starts it by itself.
+    clock.advance(Duration::from_secs(2));
+    lookups.settle();
+    assert_eq!(gh.calls(), 2, "the waiting request started by itself");
+    assert!(gh.args().contains("--head=branch-two"), "{}", gh.args());
+    assert_eq!(finished.load(Ordering::SeqCst), 2, "on_ready for the finished request");
+    assert_eq!(lookups.request(&folder), Status::Ready(Lookup::None));
+}
+
+#[test]
+fn a_fast_walk_keeps_only_the_last_waiting_folder() {
+    let scratch = Scratch::new("defer-walk");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let lookups = Lookups::new(settings(&gh, &glab, &clock), noop());
+    let folders: Vec<PathBuf> = (0..4)
+        .map(|i| {
+            repo_folder(
+                &scratch,
+                &format!("tab{i}"),
+                &format!("b{i}"),
+                "git@github.com:owner/repo.git",
+            )
+        })
+        .collect();
+    gh.respond("[]", "", 0);
+
+    assert_eq!(lookups.request(&folders[0]), Status::Pending);
+    for folder in &folders[1..] {
+        assert_eq!(lookups.request(folder), Status::Pending);
+    }
+    lookups.settle();
+    assert_eq!(gh.calls(), 1, "only the first folder was started");
+
+    clock.advance(Duration::from_secs(2));
+    lookups.settle();
+    assert_eq!(gh.calls(), 2, "one request for the waiting walk, not one per tab");
+    let args = gh.args();
+    assert!(args.contains("--head=b3"), "{args}");
+    assert!(!args.contains("--head=b1") && !args.contains("--head=b2"), "{args}");
+}
+
+#[test]
+fn dropping_lookups_joins_its_workers_and_drops_the_waiting_request() {
+    let scratch = Scratch::new("defer-drop");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let folder_one = repo_folder(&scratch, "one", "b1", "git@github.com:owner/repo.git");
+    let folder_two = repo_folder(&scratch, "two", "b2", "git@github.com:owner/repo.git");
+    gh.respond("[]", "", 0);
+    gh.hold();
+
+    let lookups = Lookups::new(settings(&gh, &glab, &clock), noop());
+    assert_eq!(lookups.request(&folder_one), Status::Pending);
+    assert_eq!(lookups.request(&folder_two), Status::Pending);
+    gh.release();
+    drop(lookups);
+    assert_eq!(gh.calls(), 1, "the waiting request never started");
+}
+
+#[test]
+fn a_program_given_by_name_is_found_in_the_search_path_and_the_child_gets_that_path() {
+    let scratch = Scratch::new("search-found");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let mut settings = settings(&gh, &glab, &clock);
+    settings.gh = PathBuf::from("gh");
+    settings.search_path = vec![gh.dir.clone()];
+    gh.respond(GH_FOUND, "", 0);
+
+    assert_eq!(
+        lookup(&github("x"), &settings),
+        found(65, ReviewState::Approved, ChecksState::Passing)
+    );
+    let envpath = fs::read_to_string(gh.dir.join("envpath")).unwrap();
+    assert!(
+        envpath.trim_end().split(':').any(|d| Path::new(d) == gh.dir),
+        "{envpath}"
+    );
+}
+
+#[test]
+fn a_program_not_in_the_search_path_is_a_quiet_tool_missing() {
+    let scratch = Scratch::new("search-missing");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let empty = scratch.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let mut settings = settings(&gh, &glab, &clock);
+    settings.gh = PathBuf::from("gh");
+    settings.search_path = vec![empty];
+    assert_eq!(lookup(&github("x"), &settings), Lookup::Quiet(Quiet::ToolMissing));
+    assert_eq!(gh.calls(), 0);
+}
+
+#[test]
+fn pull_requests_from_forks_are_skipped_on_github() {
+    let scratch = Scratch::new("gh-forks");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let settings = settings(&gh, &glab, &clock);
+    gh.respond(
+        r#"[{"number":1,"title":"fork","url":"https://github.com/owner/repo/pull/1","reviewDecision":"","statusCheckRollup":[],"isCrossRepository":true},{"number":2,"title":"Inspector: show the pull request","url":"https://github.com/owner/repo/pull/2","reviewDecision":"","statusCheckRollup":[],"isCrossRepository":false}]"#,
+        "",
+        0,
+    );
+    assert_eq!(
+        lookup(&github("main"), &settings),
+        found(2, ReviewState::None, ChecksState::None)
+    );
+    let args = gh.args();
+    assert!(args.contains("--limit=20"), "{args}");
+    assert!(args.contains("isCrossRepository"), "{args}");
+}
+
+#[test]
+fn a_github_result_that_is_only_a_fork_is_none() {
+    let scratch = Scratch::new("gh-only-fork");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let settings = settings(&gh, &glab, &clock);
+    gh.respond(
+        r#"[{"number":1,"title":"fork","url":"https://github.com/owner/repo/pull/1","reviewDecision":"","statusCheckRollup":[],"isCrossRepository":true}]"#,
+        "",
+        0,
+    );
+    assert_eq!(lookup(&github("main"), &settings), Lookup::None);
+}
+
+#[test]
+fn gitlab_merge_requests_from_other_projects_are_skipped() {
+    let scratch = Scratch::new("glab-forks");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let settings = settings(&gh, &glab, &clock);
+    glab.respond(
+        r#"[{"iid":3,"title":"fork","web_url":"https://gitlab.example.com/team/app/-/merge_requests/3","head_pipeline":null,"source_project_id":42,"target_project_id":7},{"iid":4,"title":"Inspector: show the pull request","web_url":"https://gitlab.example.com/team/app/-/merge_requests/4","head_pipeline":null,"source_project_id":7,"target_project_id":7}]"#,
+        "",
+        0,
+    );
+    assert_eq!(
+        lookup(&gitlab("gitlab.example.com", "team/app", "x"), &settings),
+        Lookup::Found(PullRequest {
+            number: 4,
+            title: "Inspector: show the pull request".to_owned(),
+            review: ReviewState::Unknown,
+            checks: ChecksState::None,
+            link: Some("https://gitlab.example.com/team/app/-/merge_requests/4".to_owned()),
+        })
+    );
+    assert!(glab.args().contains("per_page=20"), "{}", glab.args());
+}
+
+#[test]
+fn a_child_in_its_own_session_that_keeps_the_output_open_does_not_hold_the_result() {
+    let scratch = Scratch::new("session-child");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let settings = settings(&gh, &glab, &clock);
+    gh.respond("[]", "", 0);
+    gh.spawn_session();
+
+    assert_eq!(lookup(&github("x"), &settings), Lookup::None);
+    let child = gh.child_pid().expect("the stub started a child");
+    // The child is still running: the result did not wait for it to end.
+    assert!(alive(child), "the child ended first, so the lookup waited for it");
+    let _ = Command::new("kill").arg("-9").arg(child.to_string()).status();
+}
+
+#[test]
+fn programs_started_by_the_tool_end_when_it_exits_normally() {
+    let scratch = Scratch::new("normal-exit-kill");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let settings = settings(&gh, &glab, &clock);
+    gh.respond("[]", "", 0);
+    gh.spawn_child();
+
+    assert_eq!(lookup(&github("x"), &settings), Lookup::None);
+    let child = gh.child_pid().expect("the stub started a child");
+    let mut waited = 0;
+    while alive(child) && waited < 100 {
+        std::thread::sleep(Duration::from_millis(20));
+        waited += 1;
+    }
+    assert!(!alive(child), "the child outlived the tool's program");
+}
+
+#[test]
+fn glab_unauthenticated_output_is_signed_out() {
+    let scratch = Scratch::new("glab-unauth");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let settings = settings(&gh, &glab, &clock);
+    glab.respond("Unauthenticated.\n", "", 1);
+    assert_eq!(
+        lookup(&gitlab("gitlab.com", "team/app", "x"), &settings),
+        Lookup::Quiet(Quiet::SignedOut)
+    );
 }
