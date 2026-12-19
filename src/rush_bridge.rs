@@ -255,6 +255,11 @@ impl RushDirs {
         dirs
     }
 
+    /// The folders of the channel `name` (`hangar` or `hangar-preview`).
+    pub(crate) fn for_channel(home: &Path, _name: &str) -> Self {
+        Self::for_home(home)
+    }
+
     pub(crate) fn shims(&self) -> PathBuf {
         self.root.join("shims")
     }
@@ -1360,6 +1365,18 @@ mod repair_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_channel_has_its_own_rush_daemon() {
+        for home in ["/Users/someone", "/Users/a-rather-long-account-name-for-a-socket-path"] {
+            let stable = RushDirs::for_channel(Path::new(home), "hangar");
+            let preview = RushDirs::for_channel(Path::new(home), "hangar-preview");
+            assert_ne!(stable.daemon, preview.daemon, "{home}");
+            assert_ne!(stable.shims(), preview.shims(), "{home}");
+            // The stable folders stay where they were.
+            assert_eq!(stable, RushDirs::for_home(Path::new(home)));
+        }
+    }
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
 
