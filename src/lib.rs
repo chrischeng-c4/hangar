@@ -256,6 +256,27 @@ fn kept_workspace<'a>(kept: Option<&'a Saved>, name: &str) -> Option<&'a SavedWo
     kept?.workspaces.iter().find(|w| w.name == name)
 }
 
+/// Sets the recency of the workspaces and of their tabs from their place in
+/// the list, the first being the most recent, so that a Recent sort keeps the
+/// list as it is. Then every workspace is pinned and sorted, and the list is
+/// the one the window shows. Returns the clock that the next use continues
+/// from. Both start paths call this once the list is complete.
+fn order_as_listed(workspaces: &mut [Workspace]) -> u64 {
+    let ws_len = workspaces.len() as u64;
+    let mut clock = ws_len;
+    for (i, ws) in workspaces.iter_mut().enumerate() {
+        let tab_len = ws.sessions.len() as u64;
+        for (j, session) in ws.sessions.iter_mut().enumerate() {
+            session.last_active_seq = tab_len - j as u64;
+        }
+        ws.last_active_seq = ws_len - i as u64;
+        clock = clock.max(tab_len);
+        ws.normalize_pinned();
+        ws.apply_tab_sort();
+    }
+    clock
+}
+
 /// The settings of a tab that the file keeps: its pin, its name and its
 /// Auto-Ask override. Both start paths apply them, so a setting added to
 /// `SavedTab` is added here once.
@@ -1652,8 +1673,6 @@ impl Hangar {
                     }
                     ws.folder.clone_from(&ws_layout.folder);
                     ws.selected = ws_layout.selected.min(ws.sessions.len().saturating_sub(1));
-                    ws.normalize_pinned();
-                    ws.apply_tab_sort();
                     workspaces.push(ws);
                 }
             }
@@ -1680,13 +1699,11 @@ impl Hangar {
                 workspaces.push(ws);
             }
         }
-        // Sessions added after the layout sit at the end and unpinned; set each order again.
-        for ws in &mut workspaces {
-            ws.normalize_pinned();
-            ws.apply_tab_sort();
-        }
-
+        // Sessions added after the layout are last in their workspace, so they
+        // are also the least recent; the order is set once the list is complete.
+        let clock = order_as_listed(&mut workspaces);
         let mut hangar = Self::new(workspaces);
+        hangar.activity_clock = clock;
         hangar.selected = selected.min(hangar.workspaces.len().saturating_sub(1));
         if let Some(saved) = kept {
             apply_saved_app_settings(&mut hangar, saved);
@@ -1754,26 +1771,15 @@ impl Hangar {
                 };
                 sessions.push(tab(&default_tab));
             }
-            let tab_len = sessions.len() as u64;
-            for (i, session) in sessions.iter_mut().enumerate() {
-                session.last_active_seq = tab_len - i as u64;
-            }
             let mut workspace = Workspace::new(&saved.name, sessions);
             workspace.selected = saved.selected.min(workspace.sessions.len() - 1);
             apply_saved_workspace_settings(&mut workspace, saved);
-            workspace.normalize_pinned();
-            workspace.apply_tab_sort();
             workspace
         };
         let mut workspaces: Vec<Workspace> = saved.workspaces.iter().map(workspace).collect();
-        let ws_len = workspaces.len() as u64;
-        let mut max_seq = ws_len;
-        for (i, ws) in workspaces.iter_mut().enumerate() {
-            ws.last_active_seq = ws_len - i as u64;
-            max_seq = max_seq.max(ws.sessions.len() as u64);
-        }
+        let clock = order_as_listed(&mut workspaces);
         let mut hangar = Self::new(workspaces);
-        hangar.activity_clock = max_seq;
+        hangar.activity_clock = clock;
         hangar.selected = saved
             .selected
             .min(hangar.workspaces.len().saturating_sub(1));

@@ -974,8 +974,12 @@ fn gui_reattach_keeps_recent_order_as_saved_and_a_later_use_moves_to_the_front()
     let script = "echo recent-scrollback; echo \"pid:$$.\"; read hold";
 
     let pid = {
-        let (sock1, file1, control1, script1) =
-            (sock.clone(), file.clone(), control.clone(), script.to_owned());
+        let (sock1, file1, control1, script1) = (
+            sock.clone(),
+            file.clone(),
+            control.clone(),
+            script.to_owned(),
+        );
         let mut h1 = Harness::open(1100., 680., move |wake| {
             hangar::live_app_with_daemon_and_control(
                 move || wake.wake(),
@@ -1034,15 +1038,22 @@ fn gui_reattach_keeps_recent_order_as_saved_and_a_later_use_moves_to_the_front()
     assert_eq!(after["workspaces"][0]["name"], "zulu");
     assert_eq!(after["workspaces"][1]["name"], "alpha");
     assert_eq!(after["workspaces"][2]["name"], "mike");
-    assert_eq!(after["workspaces"][0]["tabs"][0]["folder"], saved["workspaces"][0]["tabs"][0]["folder"]);
+    assert_eq!(
+        after["workspaces"][0]["tabs"][0]["folder"],
+        saved["workspaces"][0]["tabs"][0]["folder"]
+    );
 
     // A use after the re-attach moves the tab to the front of its workspace...
-    h2.runtime_mut().activate("session-2").expect("press charlie");
+    h2.runtime_mut()
+        .activate("session-2")
+        .expect("press charlie");
     h2.draw();
     h2.draw();
     assert_eq!(names_of(&h2, "session-", 3), ["charlie", "zed", "bravo"]);
     // ...and a use of a workspace moves that workspace to the front.
-    h2.runtime_mut().activate("workspace-2").expect("press mike");
+    h2.runtime_mut()
+        .activate("workspace-2")
+        .expect("press mike");
     h2.draw();
     h2.draw();
     assert_eq!(names_of(&h2, "workspace-", 3), ["mike", "zulu", "alpha"]);
