@@ -734,6 +734,114 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
     }
 
     #[test]
+    fn profile_tabs_start_with_a_clean_anthropic_environment() {
+        const NAMES: [&str; 4] = [
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "ANTHROPIC_UNIX_SOCKET",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "CLAUDE_CODE_USE_GATEWAY",
+        ];
+        if std::env::var_os("HANGAR_CLEAN_ENV_CHILD").is_none() {
+            let dir = std::env::temp_dir().join(format!("hangar-clean-env-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.env_clear()
+                .env("HOME", &dir)
+                .env("HANGAR_CLEAN_ENV_CHILD", "yes")
+                .env("PATH", "/usr/bin:/bin")
+                .envs(NAMES.map(|name| (name, "fixture")));
+            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+                cmd.env("LLVM_PROFILE_FILE", profile);
+            }
+            let out = cmd
+                .args([
+                    "--exact",
+                    "auth::tests::profile_tabs_start_with_a_clean_anthropic_environment",
+                ])
+                .output()
+                .unwrap();
+            fs::remove_dir_all(dir).unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        }
+        let removed =
+            |cmd: &Command, name: &str| cmd.get_envs().any(|(k, v)| k == name && v.is_none());
+        for source in [AuthSource::OAuth, AuthSource::ApiKey] {
+            let binding = sample(source);
+            let mut cmd = Command::new("claude");
+            // Set again on the command itself, as a shell startup file does.
+            cmd.env("ANTHROPIC_MODEL", "fixture");
+            binding.configure(&mut cmd).unwrap();
+            for name in NAMES.iter().chain(&["ANTHROPIC_MODEL"]) {
+                assert!(removed(&cmd, name), "{name}");
+            }
+            let mut opts = SpawnOptions::new("/bin/sh", "/")
+                .env("ANTHROPIC_MODEL", "fixture")
+                .env("CLAUDE_CODE_USE_ANTHROPIC_AWS", "1");
+            binding.prepare_shell(&mut opts).unwrap();
+            assert!(!opts.env.iter().any(|(_, v)| v == "fixture" || v == "1"));
+        }
+        let mut cmd = Command::new("claude");
+        Binding::default().configure(&mut cmd).unwrap();
+        assert!(!NAMES.iter().any(|name| removed(&cmd, name)));
+        let mut opts = SpawnOptions::new("/bin/sh", "/").env("ANTHROPIC_MODEL", "fixture");
+        Binding::default().prepare_shell(&mut opts).unwrap();
+        assert!(opts.env.iter().any(|(_, v)| v == "fixture"));
+    }
+
+    #[test]
+    fn a_profile_folder_is_private_again_and_belongs_to_the_user() {
+        let root = std::env::temp_dir().join(format!("hangar-private-{}", std::process::id()));
+        let dir = root.join("profile");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&dir).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // SAFETY: geteuid has no preconditions.
+        let other = unsafe { libc::geteuid() } + 1;
+        assert!(private_dir_of(&dir, other)
+            .unwrap_err()
+            .contains("another user"));
+        let link = root.join("link");
+        symlink(&dir, &link).unwrap();
+        assert!(private_dir(&link).unwrap_err().contains("symlink"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_key_is_given_only_for_a_profile_that_is_still_listed() {
+        let home = std::env::temp_dir().join(format!("hangar-listed-{}", std::process::id()));
+        let id = sample(AuthSource::ApiKey).profile_id;
+        assert!(!profile_listed(&home, &id), "no list");
+        let data = home
+            .join("Library/Application Support")
+            .join(crate::instance_name());
+        fs::create_dir_all(&data).unwrap();
+        let file = data.join("workspaces.json");
+        let entry = serde_json::json!({ "profile": { "id": id } });
+        fs::write(&file, entry.to_string()).unwrap();
+        assert!(profile_listed(&home, &id), "selected");
+        fs::write(
+            &file,
+            serde_json::json!({ "inactive": [entry] }).to_string(),
+        )
+        .unwrap();
+        assert!(profile_listed(&home, &id), "not selected");
+        fs::write(&file, serde_json::json!({ "inactive": [] }).to_string()).unwrap();
+        assert!(!profile_listed(&home, &id), "removed");
+        fs::write(&file, "not json").unwrap();
+        assert!(!profile_listed(&home, &id), "unreadable");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn isolated_environment_and_login_commands() {
         // Never mutate process-wide HOME in a parallel test or read a real Keychain item.
         if std::env::var_os("HANGAR_AUTH_TEST_CHILD").is_none() {

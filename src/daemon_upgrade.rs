@@ -283,7 +283,7 @@ fn view(
             ),
         ),
         None => (
-            "Hangar could not count your tabs. Closing this window does not stop them.".to_owned(),
+            "Hangar could not count your tabs. They are still running, and closing this window does not stop them.".to_owned(),
             "Updating stops all of them. Running commands and agent turns end.".to_owned(),
         ),
     };
