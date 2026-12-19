@@ -5,9 +5,10 @@ use crate::auth::Job;
 use crate::hive_view::{button, short};
 use crate::look::*;
 use crate::view::{group, inline, medium, mono, pad, spacer, text, V};
+use std::sync::OnceLock;
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
-use surface_app::{ModalDismissal, View};
-use surface_material::{MaterialSymbol, OutlinedTextFieldOptions};
+use surface_app::{CursorStyle, ModalDismissal, View};
+use surface_material::{MaterialSymbol, OutlinedTextFieldOptions, VectorIcon};
 use weave_desktop::Sender;
 use weave_surface::desktop::{
     context_menu, menu_separator, DesktopMenuItem, MenuAtOptions, SegmentedChoice, SegmentedControl,
@@ -36,7 +37,8 @@ pub(crate) struct Panel {
     selected: Vec<usize>,
     note: String,
     error: bool,
-    busy: Option<String>,
+    /// The profile and the sign-in that a running check is about.
+    busy: Option<(String, AuthSource)>,
     pub tx: Option<Sender<Reply>>,
     pub login: Option<SessionId>,
 }
@@ -141,18 +143,20 @@ pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
                     .radius(16.)
                     .grow(1.)
                     .align(Align::Center)
-                    .background(SECONDARY_CONTAINER)
+                    .background(SURFACE_HIGH)
                     .state_layer(ON_SURFACE),
                 [
                     pad(12.),
-                    medium(&label, 13., ON_SECONDARY_CONTAINER),
+                    view::icon("profile-icon", briefcase(), ON_SURFACE_VARIANT),
+                    pad(10.),
+                    medium(&label, 13., ON_SURFACE),
                     spacer(),
                     view::symbol(
                         "profile-arrow",
-                        MaterialSymbol::ArrowDropDown,
-                        ON_SECONDARY_CONTAINER,
+                        MaterialSymbol::ExpandMore,
+                        ON_SURFACE_VARIANT,
                     ),
-                    pad(8.),
+                    pad(10.),
                 ],
             )
             .on_press(open(state, Page::Menu)),
@@ -270,6 +274,104 @@ pub(crate) fn empty(app: &Hangar, state: Shared, ui: &Ui) -> V {
 fn fail(h: &mut Hangar, message: impl Into<String>) {
     h.panel.note = message.into();
     h.panel.error = true;
+}
+/// The words and the colour of the dot of one sign-in. `verified` is the last
+/// check of this window. A profile that was never set up is not signed in.
+fn sign_in_status(
+    method: AuthSource,
+    verified: Option<bool>,
+    setup: bool,
+    checking: bool,
+) -> (&'static str, Color) {
+    if method == AuthSource::ApiKey {
+        return match (checking, verified) {
+            (true, _) => ("API key · Checking…", PRIMARY),
+            (_, Some(true)) => ("API key · Verified", DONE),
+            _ => ("API key", ON_SURFACE_VARIANT),
+        };
+    }
+    match (checking, verified.or((!setup).then_some(false))) {
+        (true, _) => ("OAuth · Checking…", PRIMARY),
+        (_, Some(true)) => ("OAuth · Signed in", DONE),
+        (_, Some(false)) => ("OAuth · Not signed in", WAITING),
+        _ => ("OAuth", ON_SURFACE_VARIANT),
+    }
+}
+fn dot(color: Color) -> V {
+    group(
+        "",
+        Style::default()
+            .width(Length::Px(8.))
+            .height(Length::Px(8.))
+            .radius(4.)
+            .background(color),
+        [],
+    )
+}
+fn pill(id: &str, label: &str, style: Style, ink: Color) -> V {
+    View::new(
+        Node::new(Role::Button, label).id(id).styled(
+            style
+                .height(Length::Px(30.))
+                .radius(15.)
+                .align(Align::Center)
+                .foreground(ink),
+        ),
+    )
+    .children([pad(11.), medium(label, 12., ink), pad(11.)])
+}
+/// A button that does nothing now.
+fn disabled(id: &str, label: &str) -> V {
+    pill(
+        id,
+        label,
+        Style::row().border(1., OUTLINE),
+        ON_SURFACE_VARIANT,
+    )
+}
+/// The button of a step that removes something.
+fn red(id: &str, label: &str, press: Action) -> V {
+    let style = Style::row().background(ERROR).state_layer(SURFACE_LOWEST);
+    pill(id, label, style, SURFACE_LOWEST)
+        .cursor(CursorStyle::Pointer)
+        .on_press(press)
+}
+/// A circle of 32 points around the middle of the 24 by 24 space.
+fn circle(radius: f32) -> impl Iterator<Item = [f32; 2]> {
+    (0..32).map(move |i| {
+        let angle = i as f32 * std::f32::consts::TAU / 32.;
+        [12. + radius * angle.cos(), 12. + radius * angle.sin()]
+    })
+}
+/// The mark of a row that is not chosen.
+fn ring() -> &'static VectorIcon {
+    static ICON: OnceLock<VectorIcon> = OnceLock::new();
+    ICON.get_or_init(|| VectorIcon::from_contours([circle(10.), circle(8.)]).expect("two circles"))
+}
+/// Material's "work" symbol, which Surface does not have.
+fn briefcase() -> &'static VectorIcon {
+    static ICON: OnceLock<VectorIcon> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let rect = |l: f32, t: f32, r: f32, b: f32| [[l, t], [r, t], [r, b], [l, b]].to_vec();
+        VectorIcon::from_contours([
+            [
+                [2., 6.],
+                [8., 6.],
+                [8., 4.],
+                [10., 2.],
+                [14., 2.],
+                [16., 4.],
+                [16., 6.],
+                [22., 6.],
+                [22., 21.],
+                [2., 21.],
+            ]
+            .to_vec(),
+            rect(4., 8., 20., 19.),
+            rect(10., 4., 14., 6.),
+        ])
+        .expect("a briefcase")
+    })
 }
 fn submit_name(state: Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
@@ -398,26 +500,45 @@ fn copy_form(app: &Hangar, state: Shared) -> Vec<V> {
     ));
     for i in matching {
         let ws = &source.workspaces[i];
+        let name = short(&ws.name, 50);
         let mark = if app.panel.selected.contains(&i) {
-            "✓"
+            view::symbol(
+                &format!("copy-check-{i}"),
+                MaterialSymbol::CheckCircle,
+                PRIMARY,
+            )
         } else {
-            "○"
+            view::icon(&format!("copy-ring-{i}"), ring(), ON_SURFACE_VARIANT)
         };
-        let label = format!("{mark}  {}", short(&ws.name, 50));
-        rows.push(button(
+        let toggle = action(move || {
+            state.1.update(|h| {
+                if h.panel.selected.contains(&i) {
+                    h.panel.selected.retain(|x| *x != i)
+                } else {
+                    h.panel.selected.push(i)
+                }
+            })
+        });
+        let row = view::control(
             &format!("copy-item-{i}"),
-            &label,
-            ON_SURFACE,
-            action(move || {
-                state.1.update(|h| {
-                    if h.panel.selected.contains(&i) {
-                        h.panel.selected.retain(|x| *x != i)
-                    } else {
-                        h.panel.selected.push(i)
-                    }
-                })
-            }),
-        ));
+            &name,
+            Style::row()
+                .height(Length::Px(32.))
+                .radius(16.)
+                .align(Align::Center)
+                .background(SECONDARY_CONTAINER)
+                .state_layer(ON_SURFACE),
+            [
+                pad(12.),
+                mark,
+                pad(8.),
+                medium(&name, 12., ON_SURFACE),
+                pad(14.),
+            ],
+        )
+        .on_press(toggle);
+        // In a row, so that the pill is as wide as its name.
+        rows.push(inline(0., [row]));
     }
     rows
 }
@@ -455,7 +576,7 @@ fn auth_job(h: &mut Hangar, method: AuthSource, job: Job) {
         binding.auth_source = method
     }
     let removed = matches!(job, Job::Logout | Job::Remove);
-    h.panel.busy = Some(binding.profile_id.clone());
+    h.panel.busy = Some((binding.profile_id.clone(), method));
     h.panel.note = "Checking Claude Code…".into();
     h.panel.error = false;
     std::thread::spawn(move || {
@@ -612,71 +733,79 @@ fn settings(h: &Hangar, s: Shared, ui: &Ui) -> Vec<V> {
             ON_SURFACE_VARIANT,
         ));
     }
-    if h.panel.busy.is_none() {
+    // While a check runs the rows stay, and their buttons do nothing.
+    let running = h
+        .panel
+        .busy
+        .as_ref()
+        .filter(|(id, _)| *id == h.profile.id)
+        .map(|(_, method)| *method);
+    let idle = h.panel.busy.is_none();
+    let setup = h.profile.configured || h.profile.native();
+    let status = |method, verified| {
+        let (words, color) = sign_in_status(method, verified, setup, running == Some(method));
+        inline(10., [dot(color), medium(words, 13., ON_SURFACE)])
+    };
+    let act = |id: &str, label: &str, tint, on: bool, press: Action| {
+        if on {
+            button(id, label, tint, press)
+        } else {
+            disabled(id, label)
+        }
+    };
+    let signed_out = h.oauth_verified == Some(false) || (h.oauth_verified.is_none() && !setup);
+    rows.push(inline(
+        6.,
+        [
+            status(AuthSource::OAuth, h.oauth_verified),
+            spacer(),
+            act("profile-login", "Sign in", PRIMARY, idle, login(s, ui)),
+            act(
+                "profile-check",
+                "Check login",
+                ON_SURFACE,
+                idle,
+                action(move || s.1.update(|h| auth_job(h, AuthSource::OAuth, Job::Check))),
+            ),
+            act(
+                "profile-logout",
+                "Sign out",
+                ON_SURFACE,
+                idle && !signed_out,
+                open(s, Page::SignOut),
+            ),
+        ],
+    ));
+    if !h.profile.native() {
+        let no_key = h.key_verified == Some(false) || (h.key_verified.is_none() && !setup);
         rows.push(inline(
             6.,
             [
-                medium(
-                    match h.oauth_verified {
-                        Some(true) => "OAuth · Signed in",
-                        Some(false) => "OAuth · Check login",
-                        None => "OAuth",
-                    },
-                    13.,
-                    ON_SURFACE,
-                ),
+                status(AuthSource::ApiKey, h.key_verified),
                 spacer(),
-                button("profile-login", "Sign in", PRIMARY, login(s, ui)),
-                button(
-                    "profile-check",
-                    "Check login",
+                act(
+                    "profile-key",
+                    "Add or replace…",
                     ON_SURFACE,
-                    action(move || s.1.update(|h| auth_job(h, AuthSource::OAuth, Job::Check))),
+                    idle,
+                    action(move || {
+                        if s.0.with(|h| h.panel.tx.is_some()) {
+                            if let Some(key) = crate::auth::prompt_key() {
+                                let job = Job::Save(key);
+                                s.1.update(move |h| auth_job(h, AuthSource::ApiKey, job))
+                            }
+                        }
+                    }),
                 ),
-                button(
-                    "profile-logout",
-                    "Sign out",
+                act(
+                    "profile-key-remove",
+                    "Remove key",
                     ON_SURFACE,
-                    open(s, Page::SignOut),
+                    idle && !no_key,
+                    open(s, Page::RemoveKey),
                 ),
             ],
         ));
-        if !h.profile.native() {
-            rows.push(inline(
-                6.,
-                [
-                    medium(
-                        match h.key_verified {
-                            Some(true) => "API key · Verified",
-                            Some(false) => "API key · Removed",
-                            None => "API key",
-                        },
-                        13.,
-                        ON_SURFACE,
-                    ),
-                    spacer(),
-                    button(
-                        "profile-key",
-                        "Add or replace…",
-                        ON_SURFACE,
-                        action(move || {
-                            if s.0.with(|h| h.panel.tx.is_some()) {
-                                if let Some(key) = crate::auth::prompt_key() {
-                                    let job = Job::Save(key);
-                                    s.1.update(move |h| auth_job(h, AuthSource::ApiKey, job))
-                                }
-                            }
-                        }),
-                    ),
-                    button(
-                        "profile-key-remove",
-                        "Remove key",
-                        ON_SURFACE,
-                        open(s, Page::RemoveKey),
-                    ),
-                ],
-            ));
-        }
     }
     if !h.profile.native() {
         let pick = |method| {
@@ -689,14 +818,13 @@ fn settings(h: &Hangar, s: Shared, ui: &Ui) -> Vec<V> {
                 })
             })
         };
-        let label = if !h.profile.configured {
-            "New tabs · set up login"
-        } else if (h.profile.source == AuthSource::OAuth && h.oauth_verified == Some(false))
+        let (label, color) = if !h.profile.configured
+            || (h.profile.source == AuthSource::OAuth && h.oauth_verified == Some(false))
             || (h.profile.source == AuthSource::ApiKey && h.key_verified == Some(false))
         {
-            "New tabs · needs setup"
+            ("New tabs · needs setup", WAITING)
         } else {
-            "New tabs"
+            ("New tabs", ON_SURFACE)
         };
         if let Some(segments) =
             SegmentedControl::new("profile-source", "Default Claude authentication")
@@ -715,10 +843,7 @@ fn settings(h: &Hangar, s: Shared, ui: &Ui) -> Vec<V> {
                     },
                 )
         {
-            rows.push(inline(
-                8.,
-                [medium(label, 12., ON_SURFACE), spacer(), segments],
-            ));
+            rows.push(inline(8., [medium(label, 12., color), spacer(), segments]));
         }
         if h.current().is_some() {
             rows.push(inline(
@@ -843,7 +968,7 @@ pub(crate) fn dialog_view(h: &Hangar, s: Shared, ui: &Ui) -> Option<V> {
                     text(warning, 13., ON_SURFACE),
                     mono(&path, 11., ON_SURFACE_VARIANT),
                 ],
-                Some(confirm("Remove", remove_profile(s, ui))),
+                Some(red("profile-confirm", "Remove", remove_profile(s, ui))),
             )
         }
         Page::SignOut | Page::RemoveKey => {
@@ -992,6 +1117,8 @@ pub(crate) fn login_view(app: &Hangar, s: Shared, ui: &Ui) -> Option<V> {
                 .styled(Style::column().padding(12.).gap(12.).background(SURFACE)),
         )
         .children([
+            // Room for the traffic lights of the window.
+            group("", Style::default().height(Length::Px(16.)), []),
             inline(
                 10.,
                 [

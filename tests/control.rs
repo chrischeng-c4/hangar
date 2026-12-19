@@ -1759,8 +1759,17 @@ esac
         win.harness.draw();
     }
     fn wait_button(win: &mut ControlWindow, id: &str) {
+        // The rows stay while a check runs, so also wait for its end.
         win.harness.wait(id, Duration::from_secs(6), |w| {
-            w.runtime().dom().by_id(id).is_some()
+            let dom = w.runtime().dom();
+            let mut stack = vec![dom.by_id("window").expect("window node")];
+            while let Some(node) = stack.pop() {
+                if dom.get(node).unwrap().name() == "Checking Claude Code…" {
+                    return false;
+                }
+                stack.extend(dom.children(node));
+            }
+            dom.by_id(id).is_some()
         });
         win.harness.draw();
     }

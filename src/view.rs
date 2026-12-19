@@ -25,7 +25,7 @@ use crate::live::Live;
 use crate::look::{
     DONE, ERROR, FONT_FAMILY, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE,
     PRIMARY, RUNNING, SECONDARY_CONTAINER, SURFACE, SURFACE_HIGH, SURFACE_LOWEST, UI_FONT_FAMILY,
-    WAITING,
+    WAITING, WARNING_CONTAINER,
 };
 use crate::sessions::Tab;
 use crate::sort::SortOrder;
@@ -1854,11 +1854,14 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
         .branch
         .as_deref()
         .map(|branch| (branch, inspector::one_line(branch, (columns / 3).min(30))));
+    // A tab keeps its sign-in when the default of new tabs changes.
+    let other = app.profile.configured && session.auth_source != app.profile.source;
     let profile = (!app.profile.native()).then(|| {
         format!(
-            "{} · {}",
+            "{} · {}{}",
             crate::hive_view::short(&app.profile.name, 14),
-            session.auth_source.label()
+            session.auth_source.label(),
+            if other { " · not default" } else { "" }
         )
     });
     let taken = branch.as_ref().map_or(0, |(_, shown)| shown.width() + 1)
@@ -1895,10 +1898,22 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
                     .height(Length::Px(24.))
                     .radius(8.)
                     .align(Align::Center)
-                    .background(SECONDARY_CONTAINER),
+                    .background(if other {
+                        WARNING_CONTAINER
+                    } else {
+                        SECONDARY_CONTAINER
+                    }),
                 [
                     pad(8.),
-                    medium(&label, 11., ON_SECONDARY_CONTAINER),
+                    medium(
+                        &label,
+                        11.,
+                        if other {
+                            WAITING
+                        } else {
+                            ON_SECONDARY_CONTAINER
+                        },
+                    ),
                     pad(8.),
                 ],
             )

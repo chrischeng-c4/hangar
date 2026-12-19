@@ -278,6 +278,10 @@ fn management_switcher_and_destructive_confirmation_return_to_default() {
     let third = h.add_profile("A longer third profile").unwrap();
     h.select_profile(third);
     assert_eq!(h.copy_workspaces(third, &[0]), 0);
+    // It was set up before, so **Remove key** is not disabled.
+    h.select_profile(work);
+    h.profile.configured = true;
+    h.select_profile(third);
     let mut w = open(h, 480.);
     click(&mut w, "profile-menu-button");
     click(&mut w, &format!("profile-pick-{work}"));
@@ -366,7 +370,9 @@ fn a_new_profile_shows_that_it_needs_setup() {
         assert!(said(&w, words), "{words}");
     }
     for id in ["profile-logout", "profile-key-remove"] {
-        assert!(w.runtime_mut().activate(id).is_err(), "{id} is disabled");
+        click(&mut w, id);
+        let dom = w.runtime().dom();
+        assert!(dom.by_id("profile-confirm").is_none(), "{id} is disabled");
     }
 }
 
@@ -388,5 +394,5 @@ fn the_switcher_and_the_copy_list_show_icons() {
     assert!(w.runtime().dom().by_id("copy-ring-0").is_some());
     click(&mut w, "copy-all");
     assert!(w.runtime().dom().by_id("copy-check-0").is_some());
-    assert_eq!(name_of(&w, "copy-item-0"), "project-0");
+    assert_eq!(name_of(&w, "copy-item-0"), "devops:project-0");
 }

@@ -65,6 +65,18 @@ pub(crate) fn theme() -> &'static Theme {
     desktop_theme().theme()
 }
 
+/// Where a new worktree of the repository in `folder` goes, from the folder
+/// that holds the main checkout. `None` where there is no repository.
+pub(crate) fn worktree_preview(
+    folder: &std::path::Path,
+    layout: crate::discover::WorktreeLayout,
+) -> Option<String> {
+    let (repo, path) = crate::discover::worktree_target(folder, "name", layout).ok()?;
+    let above = repo.parent()?.parent()?;
+    let shown = path.strip_prefix(above).ok()?.parent()?;
+    Some(format!("{}/<name>", shown.display()))
+}
+
 /// The "New workspace" or "Workspace settings" dialog, to be mounted beside the
 /// window. `None` only for a window that has no size.
 pub(crate) fn workspace_dialog(
@@ -232,6 +244,17 @@ pub(crate) fn workspace_dialog(
         ],
     ));
     if let Some(ws_idx) = form.editing {
+        let preview = state.0.with(|hangar| {
+            let folder = hangar.workspaces.get(ws_idx)?.folder.as_deref()?;
+            worktree_preview(folder, form.layout)
+        });
+        if let Some(preview) = preview {
+            extra.push(mono(
+                &format!("New worktree: {preview}"),
+                11.,
+                ON_SURFACE_VARIANT,
+            ));
+        }
         let (ws_flag, subtitle) = state.0.with(|hangar| {
             let ws_flag = hangar
                 .workspaces
