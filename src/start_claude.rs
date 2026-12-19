@@ -404,11 +404,7 @@ pub(crate) fn start_worker(
                     {
                         read
                     }
-                    _ => FolderFacts::read(
-                        folder,
-                        watch.folder.clone(),
-                        watch.open.clone(),
-                    ),
+                    _ => FolderFacts::read(folder, watch.folder.clone(), watch.open.clone()),
                 };
                 let current = read.insert(current);
                 let facts = Facts {

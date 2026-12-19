@@ -241,23 +241,28 @@ impl RushDirs {
 
     /// The folders of the user with this home folder.
     ///
-    /// Both are `~/Library/Application Support/hangar/rush`. `rush` takes one
+    /// Both are `~/Library/Application Support/<channel>/rush`. `rush` takes one
     /// `--dir` for the daemon, so when the socket path there is too long, the
     /// daemon folder alone moves to `~/.hangar/rush`. When that is too long as
     /// well, it stays, and `rush` uses its `rpc.fifo`.
     pub(crate) fn for_home(home: &Path) -> Self {
-        let mut dirs = Self::under(home.join("Library/Application Support/hangar/rush"));
+        Self::for_channel(home, crate::instance_name())
+    }
+
+    /// The folders of the channel `name` (`hangar` or `hangar-preview`), so
+    /// that the two never share a Rush daemon.
+    pub(crate) fn for_channel(home: &Path, name: &str) -> Self {
+        let mut dirs = Self::under(
+            home.join("Library/Application Support")
+                .join(name)
+                .join("rush"),
+        );
         let fits = |dir: &Path| dir.join("rpc.sock").as_os_str().len() <= SOCKET_PATH_MAX;
-        let short = home.join(".hangar/rush");
+        let short = home.join(format!(".{name}/rush"));
         if !fits(&dirs.daemon) && fits(&short) {
             dirs.daemon = short;
         }
         dirs
-    }
-
-    /// The folders of the channel `name` (`hangar` or `hangar-preview`).
-    pub(crate) fn for_channel(home: &Path, _name: &str) -> Self {
-        Self::for_home(home)
     }
 
     pub(crate) fn shims(&self) -> PathBuf {
@@ -1368,7 +1373,10 @@ mod tests {
 
     #[test]
     fn each_channel_has_its_own_rush_daemon() {
-        for home in ["/Users/someone", "/Users/a-rather-long-account-name-for-a-socket-path"] {
+        for home in [
+            "/Users/someone",
+            "/Users/a-rather-long-account-name-for-a-socket-path",
+        ] {
             let stable = RushDirs::for_channel(Path::new(home), "hangar");
             let preview = RushDirs::for_channel(Path::new(home), "hangar-preview");
             assert_ne!(stable.daemon, preview.daemon, "{home}");

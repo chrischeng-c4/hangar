@@ -37,10 +37,7 @@ fn config(profile: &str) -> PathBuf {
     if profile == "default" {
         home().join(".claude")
     } else {
-        home()
-            .join(".hangar/profiles")
-            .join(profile)
-            .join("claude")
+        home().join(".hangar/profiles").join(profile).join("claude")
     }
 }
 
