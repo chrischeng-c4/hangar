@@ -101,3 +101,7 @@ When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
 - `screen::snapshot_cell` reads `cell.zerowidth()` and stores non-empty sequences in `Cell.extra: Option<Arc<str>>` (skipping `WIDE_CHAR_SPACER`, `HIDDEN`, and `\t`).
 - `line_span` also appends `cell.zerowidth()` codepoints with the owning cell's `(start, end)` span so logical line reconstruction, text copying, and link detection preserve emoji and combining marks accurately.
 - `cells::convert` forwards `cell.extra` via `surface::Cell::with_extra(Arc::clone(extra))` so `surface-wgpu` shapes the full `VS16`/ZWJ/flag emoji cluster (e.g. `⚠️`, `⏸️`, `👨‍💻`, `🇹🇼`) as a single color emoji run.
+
+## 執行按鈕的設計稿
+
+命令列上的執行按鈕（執行、在新分頁開啟、複製）的四種情況在 Claude Design 畫布 [Hangar Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) 的 [執行按鈕](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Run-buttons) 畫面中。
