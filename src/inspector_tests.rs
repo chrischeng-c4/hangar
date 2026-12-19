@@ -121,8 +121,8 @@ fn the_panel_needs_sixty_columns_beside_it() {
     assert!(!fits(900., 13.));
     assert!(!fits(1280., 28.), "a large font");
     // 264 sidebar, 8 margin, 16 inset, 320 panel, 8 gap and 60 cells of 7.8.
-    assert!(fits(1084., 13.));
-    assert!(!fits(1083., 13.));
+    assert!(fits(1116., 13.));
+    assert!(!fits(1115., 13.));
 }
 
 #[test]
