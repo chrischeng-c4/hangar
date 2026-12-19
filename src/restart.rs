@@ -29,7 +29,10 @@ pub(crate) enum State {
     Requested,
     Started,
     Attached,
+    /// The new window failed after it started.
     Failed,
+    /// The new window never said it had started; nothing was restarted.
+    NotStarted,
 }
 
 /// The old window's process, identified by its pid and start time together,
@@ -259,27 +262,55 @@ pub(crate) fn begin(
     token: &str,
     now_secs: u64,
 ) -> io::Result<Marker> {
-    let _ = (dir, old, build, token, now_secs);
-    todo!("begin")
+    if blocks_new_restart(read_marker(dir).as_ref(), now_secs) {
+        return Err(io::Error::other("a restart is already waiting"));
+    }
+    let marker = Marker {
+        token: token.to_owned(),
+        old,
+        build: build.to_owned(),
+        state: State::Requested,
+        reason: None,
+        tabs: 0,
+        created: now_secs,
+    };
+    write_marker(dir, &marker)?;
+    Ok(marker)
 }
 
 /// The new window says it has started. Only the marker with `token` changes.
 pub(crate) fn mark(dir: &Path, token: &str, state: State, reason: Option<&str>, tabs: usize) -> io::Result<()> {
-    let _ = (dir, token, state, reason, tabs);
-    todo!("mark")
+    let mut marker = read_marker(dir)
+        .filter(|m| m.token == token)
+        .ok_or_else(|| io::Error::other("no restart with this token"))?;
+    marker.state = state;
+    marker.reason = reason.map(str::to_owned);
+    marker.tabs = tabs;
+    write_marker(dir, &marker)
 }
 
 /// Waits until the marker with `token` is in one of `wanted`, or until
 /// `timeout`. Returns the marker it saw, or `None` at the timeout.
 pub(crate) fn await_state(dir: &Path, token: &str, wanted: &[State], timeout: Duration) -> Option<Marker> {
-    let _ = (dir, token, wanted, timeout);
-    todo!("await_state")
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(m) = read_marker(dir).filter(|m| m.token == token && wanted.contains(&m.state)) {
+            return Some(m);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The answer that the CLI or the old window gives for a finished marker.
 pub(crate) fn outcome(marker: &Marker) -> Outcome {
-    let _ = marker;
-    todo!("outcome")
+    match marker.state {
+        State::Attached => Outcome::Attached,
+        State::Requested | State::Started | State::NotStarted => Outcome::NotStarted,
+        State::Failed => Outcome::Failed,
+    }
 }
 
 #[cfg(test)]
@@ -548,7 +579,7 @@ mod tests {
         let now = 1_700_000_100;
         begin(&dir, old, "0.6.3+abc1234", "tok-1", now).unwrap();
         assert!(await_state(&dir, "tok-1", &[State::Started], Duration::from_millis(100)).is_none());
-        mark(&dir, "tok-1", State::Failed, Some("the new window did not start"), 0).unwrap();
+        mark(&dir, "tok-1", State::NotStarted, Some("the new window did not start"), 0).unwrap();
         let failed = read_marker(&dir).unwrap();
         assert_eq!(outcome(&failed), Outcome::NotStarted);
         assert!(!blocks_new_restart(Some(&failed), now + 1));
