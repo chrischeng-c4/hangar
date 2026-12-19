@@ -107,26 +107,48 @@ pub(crate) fn detect_in_line(line: &str, char_index: usize, cwd: &Path) -> Optio
     find_file_at(line, target_byte, cwd)
 }
 
-/// Opens `target` via macOS `/usr/bin/open` without blocking the UI thread.
-/// `BangCommand` targets are injected directly into the terminal by [`crate::live::Live`].
+/// Opens `target` without blocking the UI thread, and says nothing when that
+/// fails. `BangCommand` targets are injected directly into the terminal by
+/// [`crate::live::Live`].
 pub fn open_target(target: &LinkTarget) {
+    open_with(&open_program(), target, || {});
+}
+
+/// The program that opens addresses and files: `/usr/bin/open`, or
+/// `HANGAR_OPEN_PROGRAM` when it is set, as the tests do.
+pub(crate) fn open_program() -> PathBuf {
+    std::env::var_os("HANGAR_OPEN_PROGRAM")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| PathBuf::from("/usr/bin/open"), PathBuf::from)
+}
+
+/// Runs `program` on `target` on a thread of its own, which also reaps it.
+/// `failed` runs on that thread when the program does not start or ends with
+/// a code other than 0.
+pub(crate) fn open_with(
+    program: &Path,
+    target: &LinkTarget,
+    failed: impl FnOnce() + Send + 'static,
+) {
     let arg = match target {
         LinkTarget::Url(url) => url.as_str().into(),
         LinkTarget::File { path, .. } => path.as_os_str().to_os_string(),
         LinkTarget::BangCommand(_) => return,
     };
-    if let Ok(mut child) = Command::new("/usr/bin/open")
+    let mut command = Command::new(program);
+    command
         .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        // Reap off the UI thread so `/usr/bin/open` neither blocks nor leaves a zombie.
-        std::thread::spawn(move || {
-            let _ = child.wait();
+        .stderr(Stdio::null());
+    // Without a thread nothing is opened; there is no one left to tell.
+    let _ = std::thread::Builder::new()
+        .name("hangar-open".to_owned())
+        .spawn(move || {
+            if !command.status().is_ok_and(|status| status.success()) {
+                failed();
+            }
         });
-    }
 }
 
 fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
@@ -1534,5 +1556,30 @@ mod tests {
         pointer(&live, surface_app::PointerPhase::Up, true, 0);
         tab.wait("echo first");
         assert!(tab.transport.snapshot().text().contains("echo second"));
+    }
+
+    /// Whether opening `url` with `program` is reported as failed.
+    fn reports_failure(program: &str) -> bool {
+        let (failed, told) = std::sync::mpsc::channel();
+        open_with(
+            Path::new(program),
+            &LinkTarget::Url("https://example.com/".to_owned()),
+            move || {
+                let _ = failed.send(());
+            },
+        );
+        match told.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(()) => true,
+            // The sender is dropped without a word when it went well.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn a_program_that_fails_or_does_not_start_is_reported() {
+        assert!(reports_failure("/usr/bin/false"));
+        assert!(reports_failure("/nonexistent/open"));
+        assert!(!reports_failure("/usr/bin/true"));
     }
 }
