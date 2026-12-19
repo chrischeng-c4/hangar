@@ -564,6 +564,11 @@ fn cmd_click_while_the_screen_switches_sends_only_what_was_drawn() {
     let received = std::fs::read_to_string(&got).unwrap_or_default();
     let _ = std::fs::remove_file(&got);
     assert_eq!(received.lines().count(), drawn.len(), "{received}");
+    // A click that sends nothing is allowed, but not every one of them.
+    assert!(
+        received.lines().any(|line| !line.is_empty()),
+        "nothing was sent"
+    );
     for (line, row) in received.lines().zip(&drawn) {
         assert!(
             line.is_empty() || row.trim() == format!("! {line}"),

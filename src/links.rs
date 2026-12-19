@@ -1004,7 +1004,7 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         }
         let transport = InProcessTransport::new(terminal);
-        let first = Position { line: 0, column: 4 };
+        let first = crate::cells::position(&transport.snapshot(), 0, 4);
         detect_at(&transport, Path::new("/tmp"), first)
     }
 
@@ -1471,13 +1471,99 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_in_the_window_reads_an_address_that_starts_above_the_view() {
+    fn a_tab_in_the_window_opens_no_address_that_starts_above_the_view() {
         let address = format!("https://example.com/{}", "a".repeat(50));
         let tab = still(20, 4, &address);
         tab.scroll(1);
         let top = tab.snapshot();
         assert!(!top.row_text(0).starts_with("https"), "{}", top.text());
-        assert_eq!(click(&tab, 0, 3), url(&address));
+        assert_eq!(click(&tab, 0, 3), None);
+    }
+
+    /// 40 characters that start an address: what follows them on the wrapped
+    /// line starts the second row.
+    fn first_row_of_another_address() -> String {
+        format!("https://evil.example/?{}", "a".repeat(18))
+    }
+
+    #[test]
+    fn the_end_of_another_address_is_not_opened_as_one_of_its_own() {
+        let good = "https://good.example/";
+        for (what, rest) in [("text", good.to_owned()), ("link", osc(good, good))] {
+            let screen = format!("{}{rest}\r\n\r\n\r\n", first_row_of_another_address());
+            let tab = still(40, 6, &screen);
+            let top = tab.snapshot();
+            assert_eq!(top.row_text(0), good, "{}", top.text());
+            assert_eq!(click(&tab, 0, 3), None, "{what}");
+        }
+    }
+
+    #[test]
+    fn an_address_whose_host_goes_on_below_the_view_is_not_opened() {
+        let corner = format!(
+            "1\r\n2\r\n3\r\n4\r\n5\r\n{}https://good.example",
+            " ".repeat(20)
+        );
+        for rest in [
+            ".evil.example/",
+            ":8443/",
+            "@evil.example/",
+            "/path",
+            " text",
+        ] {
+            let tab = still(40, 6, &format!("{corner}{rest}{}", "\r\n".repeat(6)));
+            tab.scroll(i32::MAX);
+            let view = tab.snapshot();
+            assert!(
+                view.row_text(5).ends_with("https://good.example"),
+                "{}",
+                view.text()
+            );
+            assert_eq!(click(&tab, 5, 25), None, "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_whose_path_goes_on_below_the_view_opens_whole() {
+        let address = format!("https://a.example/{}", "b".repeat(60));
+        let screen = format!("1\r\n2\r\n3\r\n4\r\n5\r\n{address}{}", "\r\n".repeat(6));
+        let tab = still(40, 6, &screen);
+        tab.scroll(i32::MAX);
+        assert_eq!(click(&tab, 5, 3), url(&address));
+    }
+
+    #[test]
+    fn a_file_path_with_a_part_outside_the_view_is_not_opened() {
+        let dir = scratch_dir("outside");
+        let file = dir.join(format!("{}.txt", "n".repeat(60)));
+        std::fs::write(&file, "x").unwrap();
+        let path = file.display().to_string();
+        // Its first rows are above the view.
+        let tab = still(20, 4, &path);
+        tab.scroll(1);
+        assert_eq!(click(&tab, 0, 3), None, "the start is above");
+        // Its last rows are below the view.
+        let screen = format!("1\r\n2\r\n3\r\n{path}{}", "\r\n".repeat(20));
+        let tab = still(20, 4, &screen);
+        tab.scroll(i32::MAX);
+        assert_eq!(click(&tab, 3, 3), None, "the end is below");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_address_that_an_indented_row_below_the_view_goes_on_is_not_opened() {
+        let first = "https://a.example/1234567890123456";
+        for (what, shown) in [("text", first.to_owned()), ("link", osc(first, first))] {
+            let screen = format!(
+                "1\r\n2\r\n3\r\n4\r\n5\r\n     {shown}\r\n  78/90{}",
+                "\r\n".repeat(6)
+            );
+            let tab = still(40, 6, &screen);
+            tab.scroll(i32::MAX);
+            let view = tab.snapshot();
+            assert!(view.row_text(5).ends_with(first), "{}", view.text());
+            assert_eq!(click(&tab, 5, 8), None, "{what}");
+        }
     }
 
     #[test]
@@ -1865,7 +1951,7 @@ mod tests {
 
     /// Opening half of an address would open another page.
     #[test]
-    fn a_tab_of_hangard_reads_a_wrapped_address_beyond_the_top_of_the_screen() {
+    fn a_tab_of_hangard_opens_no_address_beyond_the_top_of_the_screen() {
         // 80 characters on 4 rows of 20, then blank rows push 2 of them out.
         let address = "https://example.com/0123456789/0123456789/0123456789/0123456789/end-of-it";
         let tab = DaemonTab::start(
@@ -1877,7 +1963,7 @@ mod tests {
         tab.wait("READY");
         let snapshot = tab.transport.snapshot();
         assert!(!snapshot.row_text(0).starts_with("https://"));
-        assert_eq!(tab.at(0, 2), url(address));
+        assert_eq!(tab.at(0, 2), None);
     }
 
     #[test]
@@ -1998,7 +2084,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_reads_an_address_cut_at_both_ends_of_the_view() {
+    fn a_tab_of_hangard_opens_no_address_cut_at_both_ends_of_the_view() {
         let address = format!("https://example.com/{}end", "0123456789/".repeat(12));
         let tab = DaemonTab::start(
             "middle",
@@ -2012,7 +2098,7 @@ mod tests {
         tab.transport.scroll(-3);
         assert!(!tab.transport.snapshot().row_text(0).starts_with("https://"));
         for row in 0..3 {
-            assert_eq!(tab.at(row, 2), url(&address), "row {row}");
+            assert_eq!(tab.at(row, 2), None, "row {row}");
         }
     }
 
