@@ -21,8 +21,6 @@ pub mod control;
 pub mod daemon;
 pub mod daemon_client;
 mod daemon_upgrade;
-#[cfg_attr(not(test), allow(dead_code))]
-mod restart;
 mod dialog;
 pub mod discover;
 mod folder;
@@ -42,6 +40,8 @@ pub mod notify;
 mod picker;
 mod profile_view;
 pub mod profiles;
+#[cfg_attr(not(test), allow(dead_code))]
+mod restart;
 use profiles::{AuthSource, Binding, ProfileState};
 mod process_page;
 #[cfg(test)]

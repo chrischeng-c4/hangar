@@ -162,10 +162,8 @@ mod restart_probe_tests {
     const SHA: &str = "abc1234def5678abc1234def5678abc1234def56";
 
     fn stub(name: &str, body: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hangar-probe-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hangar-probe-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hangar");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -204,9 +202,17 @@ mod restart_probe_tests {
 
     #[test]
     fn an_error_exit_or_a_missing_protocol_is_none() {
-        let failing = stub("fails", &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'; exit 1"#));
+        let failing = stub(
+            "fails",
+            &format!(
+                r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'; exit 1"#
+            ),
+        );
         assert!(probe_installed(&failing).is_none());
-        let old = stub("old", &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}"}}'"#));
+        let old = stub(
+            "old",
+            &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}"}}'"#),
+        );
         assert!(probe_installed(&old).is_none());
     }
 
@@ -215,4 +221,3 @@ mod restart_probe_tests {
         assert!(probe_installed(std::path::Path::new("/nonexistent/hangar-probe")).is_none());
     }
 }
-

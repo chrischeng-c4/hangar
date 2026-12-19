@@ -252,7 +252,6 @@ pub(crate) fn exit_code(outcome: Outcome) -> i32 {
     }
 }
 
-
 /// Starts a restart for the old window: writes `requested`. Refused while a
 /// restart is already waiting.
 pub(crate) fn begin(
@@ -279,7 +278,13 @@ pub(crate) fn begin(
 }
 
 /// The new window says it has started. Only the marker with `token` changes.
-pub(crate) fn mark(dir: &Path, token: &str, state: State, reason: Option<&str>, tabs: usize) -> io::Result<()> {
+pub(crate) fn mark(
+    dir: &Path,
+    token: &str,
+    state: State,
+    reason: Option<&str>,
+    tabs: usize,
+) -> io::Result<()> {
     let mut marker = read_marker(dir)
         .filter(|m| m.token == token)
         .ok_or_else(|| io::Error::other("no restart with this token"))?;
@@ -291,10 +296,16 @@ pub(crate) fn mark(dir: &Path, token: &str, state: State, reason: Option<&str>, 
 
 /// Waits until the marker with `token` is in one of `wanted`, or until
 /// `timeout`. Returns the marker it saw, or `None` at the timeout.
-pub(crate) fn await_state(dir: &Path, token: &str, wanted: &[State], timeout: Duration) -> Option<Marker> {
+pub(crate) fn await_state(
+    dir: &Path,
+    token: &str,
+    wanted: &[State],
+    timeout: Duration,
+) -> Option<Marker> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if let Some(m) = read_marker(dir).filter(|m| m.token == token && wanted.contains(&m.state)) {
+        if let Some(m) = read_marker(dir).filter(|m| m.token == token && wanted.contains(&m.state))
+        {
             return Some(m);
         }
         if std::time::Instant::now() >= deadline {
@@ -465,15 +476,12 @@ mod tests {
 
     #[test]
     fn version_json_is_parsed_and_checked() {
-        let good = format!(
-            r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}","hangard_protocol":2}}"#
-        );
+        let good = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}","hangard_protocol":2}}"#);
         assert_eq!(parse_version(&good), Some(installed(FULL_SHA, 2)));
         let bad_sha = r#"{"version":"0.6.3","git_sha":"nothex","hangard_protocol":2}"#;
         assert_eq!(parse_version(bad_sha), None);
-        let bad_version = format!(
-            r#"{{"version":"x\u001b[31m","git_sha":"{FULL_SHA}","hangard_protocol":2}}"#
-        );
+        let bad_version =
+            format!(r#"{{"version":"x\u001b[31m","git_sha":"{FULL_SHA}","hangard_protocol":2}}"#);
         assert_eq!(parse_version(&bad_version), None);
         let no_protocol = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}"}}"#);
         assert_eq!(parse_version(&no_protocol), None);
@@ -492,7 +500,10 @@ mod tests {
     fn the_bundle_is_probed_only_when_its_build_differs() {
         assert!(!needs_probe("0.6.3+abc1234", "0.6.3+abc1234"));
         assert!(needs_probe("0.6.3+abc1234", "0.6.2+f00ba11"));
-        assert!(needs_probe("0.6.3+def5678", "0.6.3+abc1234"), "same version");
+        assert!(
+            needs_probe("0.6.3+def5678", "0.6.3+abc1234"),
+            "same version"
+        );
     }
 
     #[test]
@@ -500,10 +511,7 @@ mod tests {
         let same = installed(FULL_SHA, 2);
         assert_eq!(notice_for(&same, "0.6.3+abc1234", 2, None), Notice::None);
         let newer = installed("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 2);
-        assert_eq!(
-            notice_for(&newer, "0.6.3+abc1234", 2, None),
-            Notice::Normal
-        );
+        assert_eq!(notice_for(&newer, "0.6.3+abc1234", 2, None), Notice::Normal);
         assert_eq!(
             notice_for(&newer, "0.6.3+abc1234", 2, Some("0.6.3+1111111")),
             Notice::None,
@@ -557,11 +565,13 @@ mod tests {
         assert!(!s.poll(true));
     }
 
-
     #[test]
     fn begin_writes_requested_and_refuses_a_second_restart_while_it_waits() {
         let dir = scratch("begin");
-        let old = OldProcess { pid: 4120, started: 1_700_000_000 };
+        let old = OldProcess {
+            pid: 4120,
+            started: 1_700_000_000,
+        };
         let first = begin(&dir, old.clone(), "0.6.3+abc1234", "tok-1", 1_700_000_100).unwrap();
         assert_eq!(first.state, State::Requested);
         assert_eq!(read_marker(&dir), Some(first));
@@ -575,7 +585,10 @@ mod tests {
     #[test]
     fn mark_changes_only_the_marker_with_the_same_token() {
         let dir = scratch("mark");
-        let old = OldProcess { pid: 4120, started: 1_700_000_000 };
+        let old = OldProcess {
+            pid: 4120,
+            started: 1_700_000_000,
+        };
         begin(&dir, old, "0.6.3+abc1234", "tok-1", 1_700_000_100).unwrap();
         assert!(mark(&dir, "someone-else", State::Started, None, 0).is_err());
         assert_eq!(read_marker(&dir).unwrap().state, State::Requested);
@@ -590,28 +603,54 @@ mod tests {
     #[test]
     fn await_state_sees_the_new_window_within_the_timeout() {
         let dir = scratch("await");
-        let old = OldProcess { pid: 4120, started: 1_700_000_000 };
+        let old = OldProcess {
+            pid: 4120,
+            started: 1_700_000_000,
+        };
         begin(&dir, old, "0.6.3+abc1234", "tok-1", 1_700_000_100).unwrap();
         let writer_dir = dir.clone();
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             mark(&writer_dir, "tok-1", State::Started, None, 0).unwrap();
         });
-        let seen = await_state(&dir, "tok-1", &[State::Started, State::Failed], Duration::from_secs(5));
+        let seen = await_state(
+            &dir,
+            "tok-1",
+            &[State::Started, State::Failed],
+            Duration::from_secs(5),
+        );
         writer.join().unwrap();
         assert_eq!(seen.map(|m| m.state), Some(State::Started));
-        assert!(await_state(&dir, "tok-1", &[State::Attached], Duration::from_millis(150)).is_none());
+        assert!(await_state(
+            &dir,
+            "tok-1",
+            &[State::Attached],
+            Duration::from_millis(150)
+        )
+        .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_start_that_never_comes_is_recorded_as_failed_and_stops_blocking() {
         let dir = scratch("timeout");
-        let old = OldProcess { pid: 4120, started: 1_700_000_000 };
+        let old = OldProcess {
+            pid: 4120,
+            started: 1_700_000_000,
+        };
         let now = 1_700_000_100;
         begin(&dir, old, "0.6.3+abc1234", "tok-1", now).unwrap();
-        assert!(await_state(&dir, "tok-1", &[State::Started], Duration::from_millis(100)).is_none());
-        mark(&dir, "tok-1", State::NotStarted, Some("the new window did not start"), 0).unwrap();
+        assert!(
+            await_state(&dir, "tok-1", &[State::Started], Duration::from_millis(100)).is_none()
+        );
+        mark(
+            &dir,
+            "tok-1",
+            State::NotStarted,
+            Some("the new window did not start"),
+            0,
+        )
+        .unwrap();
         let failed = read_marker(&dir).unwrap();
         assert_eq!(outcome(&failed), Outcome::NotStarted);
         assert!(!blocks_new_restart(Some(&failed), now + 1));
@@ -656,7 +695,14 @@ mod tests {
     fn a_finished_install_gathers_facts_that_pass() {
         let bundle = bundle_with("facts-ok", "hangar", Duration::from_secs(60));
         let built = installed(FULL_SHA, 2);
-        let facts = gather_install_facts(&bundle, "hangar", "0.6.3+abc1234", Some(&built), true, SystemTime::now());
+        let facts = gather_install_facts(
+            &bundle,
+            "hangar",
+            "0.6.3+abc1234",
+            Some(&built),
+            true,
+            SystemTime::now(),
+        );
         assert!(install_complete(&facts));
         let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
     }
@@ -666,28 +712,66 @@ mod tests {
         let built = installed(FULL_SHA, 2);
         let staged = bundle_with("facts-staged", "hangar", Duration::from_secs(60));
         std::fs::write(staged.join("Contents/MacOS/.hangar.tmp.123"), b"x").unwrap();
-        let facts = gather_install_facts(&staged, "hangar", "0.6.3+abc1234", Some(&built), true, SystemTime::now());
+        let facts = gather_install_facts(
+            &staged,
+            "hangar",
+            "0.6.3+abc1234",
+            Some(&built),
+            true,
+            SystemTime::now(),
+        );
         assert!(facts.staging_file_present);
         assert!(!install_complete(&facts));
         let _ = std::fs::remove_dir_all(staged.parent().unwrap());
 
         let fresh = bundle_with("facts-fresh", "hangar", Duration::from_secs(2));
-        let facts = gather_install_facts(&fresh, "hangar", "0.6.3+abc1234", Some(&built), true, SystemTime::now());
-        assert!(!install_complete(&facts), "binary younger than the quiet period");
+        let facts = gather_install_facts(
+            &fresh,
+            "hangar",
+            "0.6.3+abc1234",
+            Some(&built),
+            true,
+            SystemTime::now(),
+        );
+        assert!(
+            !install_complete(&facts),
+            "binary younger than the quiet period"
+        );
         let _ = std::fs::remove_dir_all(fresh.parent().unwrap());
 
         let mismatch = bundle_with("facts-mismatch", "hangar", Duration::from_secs(60));
-        let facts = gather_install_facts(&mismatch, "hangar", "0.6.2+fff0000", Some(&built), true, SystemTime::now());
+        let facts = gather_install_facts(
+            &mismatch,
+            "hangar",
+            "0.6.2+fff0000",
+            Some(&built),
+            true,
+            SystemTime::now(),
+        );
         assert!(!install_complete(&facts));
         let _ = std::fs::remove_dir_all(mismatch.parent().unwrap());
 
         let unsigned = bundle_with("facts-unsigned", "hangar", Duration::from_secs(60));
-        let facts = gather_install_facts(&unsigned, "hangar", "0.6.3+abc1234", Some(&built), false, SystemTime::now());
+        let facts = gather_install_facts(
+            &unsigned,
+            "hangar",
+            "0.6.3+abc1234",
+            Some(&built),
+            false,
+            SystemTime::now(),
+        );
         assert!(!install_complete(&facts));
         let _ = std::fs::remove_dir_all(unsigned.parent().unwrap());
 
         let no_probe = bundle_with("facts-noprobe", "hangar", Duration::from_secs(60));
-        let facts = gather_install_facts(&no_probe, "hangar", "0.6.3+abc1234", None, true, SystemTime::now());
+        let facts = gather_install_facts(
+            &no_probe,
+            "hangar",
+            "0.6.3+abc1234",
+            None,
+            true,
+            SystemTime::now(),
+        );
         assert!(!install_complete(&facts), "the binary reports nothing");
         let _ = std::fs::remove_dir_all(no_probe.parent().unwrap());
     }
