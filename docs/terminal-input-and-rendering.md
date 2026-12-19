@@ -120,7 +120,7 @@ The path comes from the text on the screen, so a click must not run anything. On
 Opened:
 
 - a folder that is no package and that Finder opens;
-- text: plain text, source code, JSON, CSV, XML, YAML, RTF and HTML, and a file of a type macOS does not know that reads as text;
+- text: plain text, source code, JSON, CSV, XML, YAML, TOML, RTF and HTML, and a file of a type macOS does not know that reads as text;
 - pictures (SVG included), PDF, audio and video;
 - Office documents without macros (`.docx`, `.xlsx`, `.pptx`) and iWork documents;
 - archives that Archive Utility unpacks.

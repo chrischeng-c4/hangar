@@ -133,6 +133,7 @@ const TEXT: &[&str] = &[
     "public.json",
     "public.xml",
     "public.yaml",
+    "public.toml",
     "public.delimited-values-text",
     "public.comma-separated-values-text",
     "public.rtf",
