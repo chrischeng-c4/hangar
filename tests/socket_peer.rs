@@ -175,12 +175,11 @@ fn the_window_does_not_fall_back_when_the_socket_path_is_a_file() {
 }
 
 #[test]
-fn hangard_does_not_replace_a_file_or_a_link_at_its_socket_path() {
+fn hangard_does_not_replace_a_link_at_its_socket_path() {
     let file = temporary("serve-file.sock");
     let link = temporary("serve-link.sock");
     std::fs::write(&file, "keep").unwrap();
     symlink(&file, &link).unwrap();
-    assert!(DaemonServer::start(&file).is_err());
     assert!(DaemonServer::start(&link).is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
     assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());

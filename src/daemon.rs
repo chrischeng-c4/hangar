@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1122,17 +1122,29 @@ impl DaemonServer {
                 fs::create_dir_all(parent)?;
             }
         }
-        // Only a socket of this user that nothing answers is replaced.
-        let left = crate::peer::check_path(&socket_path, crate::peer::own_uid());
-        if !matches!(&left, Err(err) if err.kind() == io::ErrorKind::NotFound) {
-            left?;
-            if UnixStream::connect(&socket_path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!("hangard is already running at {}", socket_path.display()),
-                ));
+        // What is left there is replaced when nothing answers, but only a file
+        // of this user. A link or a file of another account stays.
+        match fs::symlink_metadata(&socket_path) {
+            Ok(found)
+                if found.uid() != crate::peer::own_uid() || found.file_type().is_symlink() =>
+            {
+                return Err(
+                    crate::peer::check_path(&socket_path, crate::peer::own_uid())
+                        .err()
+                        .unwrap_or_else(|| io::ErrorKind::PermissionDenied.into()),
+                );
             }
-            let _ = fs::remove_file(&socket_path);
+            Ok(_) => {
+                if UnixStream::connect(&socket_path).is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("hangard is already running at {}", socket_path.display()),
+                    ));
+                }
+                let _ = fs::remove_file(&socket_path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
 
         let listener = UnixListener::bind(&socket_path)?;
