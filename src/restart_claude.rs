@@ -26,14 +26,40 @@ pub(crate) fn missing_claude(
     saved: &BTreeMap<String, SavedClaude>,
     found: &[Detection],
 ) -> Vec<String> {
-    let _ = (tabs, saved, found);
-    todo!("missing_claude")
+    tabs.iter()
+        .zip(found)
+        .filter_map(|(tab, found)| {
+            let kept = tab.tab_id.as_deref().and_then(|id| saved.get(id));
+            let kept_id = kept.and_then(|k| k.id.as_deref());
+            let name = match found {
+                Detection::Gone => return None,
+                Detection::Found(info) if kept_id == Some(info.id.as_str()) => return None,
+                Detection::Found(info) => info.name.clone(),
+                Detection::Unknown if kept_id.is_some() => return None,
+                Detection::Unknown => None,
+            };
+            Some(
+                name.or_else(|| kept.and_then(|k| k.name.clone()))
+                    .unwrap_or_else(|| tab.workspace.clone()),
+            )
+        })
+        .collect()
 }
 
 /// The warning line of the stop confirmation, when some id is missing.
 pub(crate) fn missing_line(names: &[String]) -> Option<String> {
-    let _ = names;
-    todo!("missing_line")
+    const NAMED: usize = 3;
+    let count = names.len();
+    let head = match count {
+        0 => return None,
+        1 => "1 Claude conversation has no saved id and".to_owned(),
+        n => format!("{n} Claude conversations have no saved id and"),
+    };
+    let mut list = names[..count.min(NAMED)].join(", ");
+    if count > NAMED {
+        list.push_str(&format!(" and {} more", count - NAMED));
+    }
+    Some(format!("{head} cannot be resumed automatically: {list}."))
 }
 
 /// The tabs that end when the window closes.
@@ -54,8 +80,14 @@ impl WouldEnd {
 /// `live` is every running session, `private` those of them that are private
 /// terminals.
 pub(crate) fn would_end(daemon: bool, live: usize, private: usize) -> WouldEnd {
-    let _ = (daemon, live, private);
-    todo!("would_end")
+    WouldEnd {
+        private,
+        in_window: if daemon {
+            0
+        } else {
+            live.saturating_sub(private)
+        },
+    }
 }
 
 #[cfg(test)]
