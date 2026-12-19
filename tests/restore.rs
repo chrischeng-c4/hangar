@@ -200,7 +200,7 @@ fn a_file_with_view_state_from_an_older_version_still_loads_the_same_windows_and
     }
     put(&file, &older);
 
-    let mut kept = open(&file);
+    let kept = open(&file);
     assert_eq!(kept.window.name("workspace-0"), "home");
     assert_eq!(kept.window.name("workspace-1"), "退款 流程 🚀");
     assert_eq!(kept.window.name("session-0"), "api");
