@@ -368,6 +368,8 @@ macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、�
 
 執行 `./scripts/bundle-app.sh --print-target-dirs` 可查看目前 checkout 的兩個目錄。
 
+腳本會安裝建置目錄裡的程式，所以建置前會檢查這兩個目錄：目錄本身必須屬於目前的使用者，路徑上的每一層都不能讓其他帳號改寫或替換（`/tmp` 這類有 sticky bit 的目錄除外）。不符合時腳本會停止並指出是哪一層。
+
 > **Apple Silicon 安裝注意事項**：原地覆寫既有執行檔會讓 macOS vnode / AMFI 快取到舊簽章而造成啟動失敗（`SIGKILL`）。因此更新 `~/.local/bin/rush` 與 `Hangar.app/Contents/MacOS/hangar` 時，必須先複製到同目錄的暫存檔以取得**全新的 inode**、再 `mv -f` 原子替換，最後簽章（找到簽章身分時為 `codesign --force --sign "<身分>"`，對 `Hangar.app` 則加上 `--deep`；找不到時為 ad-hoc `--sign -`，見上方「簽章身分」）。`scripts/bundle-app.sh` 已自動處理這個流程，順序是先產生全新 inode、再簽章。
 
 ### 開發模式直接執行
