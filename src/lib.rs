@@ -37,6 +37,7 @@ mod look;
 pub mod mcp;
 mod new_workspace;
 pub mod notify;
+mod opening;
 pub mod peer;
 mod picker;
 mod profile_view;

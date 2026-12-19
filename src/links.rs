@@ -1642,6 +1642,46 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_runs_is_shown_in_finder() {
+        let dir = std::env::temp_dir().join(format!("hg-reveal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, record, file) = (dir.join("open"), dir.join("args"), dir.join("x.command"));
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(&file, "echo\n").unwrap();
+        let target = LinkTarget::File {
+            path: file.clone(),
+            line: None,
+            column: None,
+        };
+        open_with(&program, &target, || {});
+        let last = format!("{}\n", file.display());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let got = std::fs::read_to_string(&record).unwrap_or_default();
+            if got.ends_with(&last) {
+                assert_eq!(got, format!("-R\n{last}"));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing was run");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_link_that_can_hardly_be_read_is_not_opened() {
         let vt = "\x1b[38;2;30;35;40m\x1b]8;;https://a.example/\x1b\\https://a.example/\
                   \x1b]8;;\x1b\\\x1b[0m\r\n";
