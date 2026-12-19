@@ -17,7 +17,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, PoisonError,
+    },
 };
 use zeroize::Zeroizing;
 
@@ -143,11 +146,15 @@ fn link_cli(bin: &Path, name: &str) -> Result<PathBuf, String> {
 
 /// Makes `link` point to `target`. Never replaces anything but a symlink.
 ///
-/// Shells of one profile can start at the same time, so the link is made under
-/// a name of this call alone and renamed into place: it is there at all times,
-/// and a second writer replaces it with the same one.
+/// Shells of one profile can start at the same time, also in two processes, so
+/// the link is made under a name of this call alone and renamed into place: it
+/// is there at all times.
 fn put_link(target: &Path, link: &Path) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    // One writer at a time in this process, so that a link that is right stays:
+    // on macOS, reading one while it is replaced can answer with `EINVAL`.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     if fs::read_link(link).ok().as_deref() == Some(target) {
         return Ok(());
     }
