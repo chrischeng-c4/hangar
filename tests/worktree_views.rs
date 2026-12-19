@@ -75,6 +75,10 @@ fn lock_free_diff_works_on_worktree_and_never_creates_or_contends_on_index_lock(
         .diff_lines
         .iter()
         .any(|l| l.text.contains("fn c()")));
+    // Counts: lib.rs has one new line against HEAD and new.rs has one line.
+    assert_eq!(head_diff.files.len(), 2);
+    assert_eq!(head_diff.total_additions, 2);
+    assert_eq!(head_diff.total_deletions, 0);
 
     // Even while another agent holds .git/index.lock, lock-free inspect succeeds.
     std::fs::write(&index_lock, "held by agent").unwrap();
@@ -87,6 +91,9 @@ fn lock_free_diff_works_on_worktree_and_never_creates_or_contends_on_index_lock(
         .diff_lines
         .iter()
         .any(|l| l.text.contains("fn c()")));
+    // Against main: lib.rs has the commit `fn b()` and the edit `fn c()`, new.rs one line.
+    assert_eq!(merge_diff.total_additions, 3);
+    assert_eq!(merge_diff.total_deletions, 0);
     let _ = std::fs::remove_file(&index_lock);
 }
 
@@ -166,14 +173,16 @@ fn review_runner_adapters_parse_findings_and_archive_rounds() {
 }
 
 #[test]
-fn view_switcher_is_hidden_for_non_git_and_shown_for_git_worktree() {
-    // Non-git folder ("/"): Diff and Review buttons are hidden.
+fn a_git_checkout_tab_has_no_view_switcher_and_always_shows_the_terminal() {
+    // A folder that is not a checkout ("/") has none of the controls either.
     let window = Window::sh("read x");
-    assert!(!window.has("view-diff"));
-    assert!(!window.has("view-review"));
+    for id in ["view-chat", "view-diff", "view-review"] {
+        assert!(!window.has(id), "{id} must not exist outside a checkout");
+    }
 
-    // Git folder: Chat | Diff | Review switcher is shown and Diff displays changes.
-    let scratch = Scratch::new("ui-diff");
+    // A Git checkout with changes: no Chat | Diff | Review control, and the
+    // terminal is the only body of the tab.
+    let scratch = Scratch::new("ui-no-views");
     let repo = scratch.folder("git-tab");
     git(&repo, &["init", "-b", "main"]);
     std::fs::write(repo.join("hello.txt"), "one\n").unwrap();
@@ -185,17 +194,11 @@ fn view_switcher_is_hidden_for_non_git_and_shown_for_git_worktree() {
     opts.cwd = repo;
     let mut window = Window::open(Ok(opts));
     window.see("ready");
-    assert!(window.has("view-chat"));
-    assert!(window.has("view-diff"));
-    assert!(window.has("view-review"));
-
-    window.press("view-diff");
-    assert!(window.has("worktree-diff-pane"));
-    assert!(window.texts().contains("hello.txt"));
-
-    window.press("view-review");
-    assert!(window.has("worktree-review-pane"));
-
-    window.press("view-chat");
+    for id in ["view-chat", "view-diff", "view-review"] {
+        assert!(!window.has(id), "{id} must not exist in a checkout");
+    }
+    assert!(!window.has("worktree-diff-pane"));
+    assert!(!window.has("worktree-review-pane"));
     assert!(window.has("terminal-grid-0"));
+    assert!(window.texts().contains("ready"));
 }

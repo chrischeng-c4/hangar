@@ -184,6 +184,39 @@ fn a_restart_brings_back_workspaces_tabs_folders_and_selections() {
 }
 
 #[test]
+fn a_file_with_view_state_from_an_older_version_still_loads_the_same_windows_and_tabs() {
+    // Older versions could keep the Chat, Diff and Review view of a tab in the
+    // file. Such a file must still load, with the same workspaces and tabs.
+    let (_scratch, root) = scratch("older-views");
+    let file = root.join("workspaces.json");
+    let mut older = two(&root);
+    older["workspaces"][1]["view"] = json!("review");
+    for workspace in older["workspaces"].as_array_mut().unwrap() {
+        for tab in workspace["tabs"].as_array_mut().unwrap() {
+            tab["view"] = json!("diff");
+            tab["diff_base"] = json!("merge-base");
+            tab["review_agent"] = json!("codex");
+        }
+    }
+    put(&file, &older);
+
+    let mut kept = open(&file);
+    assert_eq!(kept.window.name("workspace-0"), "home");
+    assert_eq!(kept.window.name("workspace-1"), "退款 流程 🚀");
+    assert_eq!(kept.window.name("session-0"), "api");
+    assert_eq!(kept.window.name("session-2"), "web");
+    assert!(kept.window.has("session-2") && !kept.window.has("session-3"));
+    // The tabs show their terminal, not a view that was saved.
+    assert!(!kept.window.has("worktree-diff-pane"));
+    assert!(!kept.window.has("worktree-review-pane"));
+    drop(kept);
+    let after = read(&file).unwrap();
+    assert_eq!(after["workspaces"][0]["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(after["workspaces"][1]["tabs"].as_array().unwrap().len(), 3);
+    assert_eq!(after["workspaces"][1]["name"], "退款 流程 🚀");
+}
+
+#[test]
 fn a_shell_starts_when_its_tab_is_first_shown_and_only_then() {
     let (_scratch, root) = scratch("first-shown");
     let file = root.join("workspaces.json");
