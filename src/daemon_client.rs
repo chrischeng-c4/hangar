@@ -104,16 +104,40 @@ impl DaemonClient {
             socket_path,
             conn: Mutex::new(conn),
         };
-        let _ = client.hello(DAEMON_PROTOCOL_VERSION)?;
+        let hello = client.hello(DAEMON_PROTOCOL_VERSION)?;
+        if hello.protocol_version != DAEMON_PROTOCOL_VERSION {
+            return Err(io::Error::other(format!(
+                "protocol version mismatch: client={DAEMON_PROTOCOL_VERSION}, daemon={}",
+                hello.protocol_version
+            )));
+        }
         Ok(client)
+    }
+
+    /// Connects without the version handshake. Only for `daemon status` and
+    /// `daemon stop`, whose messages are the same in every protocol, so that
+    /// an upgraded CLI can still manage the previous daemon.
+    pub fn connect_any_version(socket_path: impl AsRef<Path>) -> io::Result<Self> {
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let conn = Mutex::new(RpcConn::connect(&socket_path)?);
+        Ok(Self { socket_path, conn })
     }
 
     /// Connects to `hangard` at `socket_path`, spawning a detached background
     /// `hangar daemon serve --socket <socket_path>` process if none is running.
     pub fn connect_or_spawn(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref();
-        if let Ok(client) = Self::connect(socket_path) {
-            return Ok(client);
+        match Self::connect(socket_path) {
+            Ok(client) => return Ok(client),
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(e)
+            }
+            Err(_) => {}
         }
 
         let exe = std::env::current_exe()?;
@@ -160,11 +184,16 @@ impl DaemonClient {
         match conn.call(&req) {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
-                // Retry once on transient broken-pipe / reconnect except for Shutdown,
-                // and a line for the shell: the first may have arrived.
+                // Retry once on transient broken-pipe / reconnect, except for what
+                // may have arrived the first time: Shutdown, a line for the shell
+                // and a pipeline action. A greeting is not repeated either:
+                // the window tries the whole connection again itself.
                 if matches!(
                     req,
-                    DaemonRequest::Shutdown | DaemonRequest::TypeAtPrompt { .. }
+                    DaemonRequest::Hello { .. }
+                        | DaemonRequest::Shutdown
+                        | DaemonRequest::TypeAtPrompt { .. }
+                        | DaemonRequest::Pipeline { .. }
                 ) {
                     return Err(first_err);
                 }
@@ -186,6 +215,47 @@ impl DaemonClient {
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected hello response: {other:?}"),
+            )),
+        }
+    }
+
+    pub(crate) fn pipeline(&self, request: crate::hive::Request) -> io::Result<serde_json::Value> {
+        // A tab's identity means nothing to another instance's daemon.
+        let owned = crate::is_tab_owner(&self.socket_path, "HANGAR_TAB_PTY_SOCKET");
+        let origin = if owned && std::env::var_os("HANGAR_PROFILE_ID").is_some() {
+            Some(crate::profiles::Binding::from_env().map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        let caller = if origin.is_some() {
+            Some(
+                std::env::var("HANGAR_SESSION_ID")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| io::Error::other("Missing pipeline caller"))?,
+            )
+        } else {
+            None
+        };
+        self.pipeline_for(request, origin, caller)
+    }
+
+    pub(crate) fn pipeline_for(
+        &self,
+        request: crate::hive::Request,
+        binding: Option<crate::profiles::Binding>,
+        caller: Option<SessionId>,
+    ) -> io::Result<serde_json::Value> {
+        match self.request(DaemonRequest::Pipeline {
+            caller,binding,
+            request: Box::new(request),
+        })? {
+            DaemonResponse::Pipeline { value } => Ok(value),
+            DaemonResponse::Error { message } if message.contains("unknown variant") && message.contains("pipeline") =>
+                Err(io::Error::other("This hangard predates Hive. Save active sessions before restarting it, or use a separate HANGAR_PTY_SOCKET.")),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other(
+                "Unexpected Hive response. Update hangard.",
             )),
         }
     }
@@ -927,5 +997,76 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A daemon that answers the handshake, takes one request and closes.
+    fn lossy(tag: &str) -> (PathBuf, Arc<AtomicUsize>) {
+        let socket = PathBuf::from(format!("/tmp/hg-replay-{}-{tag}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let count = Arc::clone(&count);
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stream.try_clone().unwrap());
+                    for line in reader.lines().map_while(Result::ok) {
+                        if line.contains("\"hello\"") {
+                            let hello = serde_json::json!({"kind":"hello",
+                                "protocol_version":DAEMON_PROTOCOL_VERSION,"daemon_pid":1,
+                                "uptime_secs":1,"session_count":0});
+                            writeln!(stream, "{hello}").unwrap();
+                        } else {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (socket, requests)
+    }
+
+    #[test]
+    fn a_silent_daemon_costs_one_timeout_for_each_connect() {
+        let path = PathBuf::from(format!("/tmp/hg-mute-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().flatten().collect();
+            drop(held);
+        });
+        let start = std::time::Instant::now();
+        assert!(DaemonClient::connect(&path).is_err());
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_lost_answer_does_not_repeat_a_shutdown_or_a_pipeline_action() {
+        let (socket, requests) = lossy("shutdown");
+        let client = DaemonClient::connect(&socket).unwrap();
+        assert!(client.shutdown().is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        std::fs::remove_file(socket).unwrap();
+
+        let (socket, requests) = lossy("pipeline");
+        let client = DaemonClient::connect(&socket).unwrap();
+        let request = crate::hive::Request::Cancel { id: "one".into() };
+        assert!(client.pipeline_for(request, None, None).is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        std::fs::remove_file(socket).unwrap();
     }
 }

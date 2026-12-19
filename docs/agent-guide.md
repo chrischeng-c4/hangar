@@ -55,3 +55,9 @@ Messages include a sender label and submit immediately. Check deliveries for fai
 Recheck status at reasonable intervals with a deadline. Confirm the actual result before reporting success. In this version `tab wait` returns a snapshot and `--when-idle` does not queue messages.
 
 Use `hangar tab focus 12` or `hangar ws select platform` only to bring the requested target forward. Closing a tab can end work. See `hangar help tab` and `hangar help ws` for management commands.
+
+## Profiles and new tabs
+
+Use `hangar profile current --json` for the current profile and its new-tab default. Use `hangar tab status "$HANGAR_SESSION_ID" --json` for the actual tab binding. Calls from a managed terminal follow its original profile even when the GUI switches. External clients can list profiles and use `hangar profile select Work`. Changing profile changes the visible GUI.
+
+With an explicit user choice, pass `--auth-source oauth` or `--auth-source api_key` to `hangar tab open` in a custom profile. Keep keys out of commands, prompts and session messages. The user can add credentials in Profile settings. New worktrees follow the workspace's `worktree_layout`. Use `hangar ws update --worktree-layout alongside` to put the next checkout beside the main checkout.

@@ -1,0 +1,1322 @@
+//! Profile switcher and local credential setup. This view never receives
+//! an API key string. A login PTY is never inserted into a workspace.
+use super::*;
+use crate::auth::Job;
+use crate::hive_view::{button, short};
+use crate::look::*;
+use crate::view::{group, inline, medium, mono, pad, spacer, text, V};
+use std::sync::OnceLock;
+use surface::{Align, Color, Insets, Length, Node, Role, Style};
+use surface_app::{CursorStyle, ModalDismissal, Roving, View};
+use surface_material::{MaterialSymbol, OutlinedTextFieldOptions, VectorIcon};
+use weave_desktop::Sender;
+use weave_surface::desktop::{
+    context_menu_custom, MenuAtOptions, SegmentedChoice, SegmentedControl,
+};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    #[default]
+    Closed,
+    Menu,
+    New,
+    Settings,
+    Rename,
+    Copy,
+    Delete,
+    Tab,
+    SignOut,
+    RemoveKey,
+}
+#[derive(Default)]
+pub(crate) struct Panel {
+    pub page: Page,
+    name: String,
+    filter: String,
+    from: usize,
+    selected: Vec<usize>,
+    note: String,
+    error: bool,
+    /// The profile and the sign-in that a running check is about.
+    busy: Option<(String, AuthSource)>,
+    pub tx: Option<Sender<Reply>>,
+    pub login: Option<SessionId>,
+}
+pub(crate) struct Reply(String, AuthSource, bool, Result<&'static str, String>);
+
+fn go(h: &mut Hangar, page: Page) {
+    let p = &mut h.panel;
+    p.page = page;
+    p.note.clear();
+    p.error = false;
+    match page {
+        Page::New => p.name.clear(),
+        Page::Rename => p.name = h.profiles[h.profile_index].profile.name.clone(),
+        Page::Copy => {
+            p.from = usize::from(h.profile_index == 0);
+            p.selected.clear();
+            p.filter.clear();
+        }
+        _ => {}
+    }
+}
+pub(crate) fn open(state: Shared, page: Page) -> Action {
+    action(move || state.1.update(|h| go(h, page)))
+}
+fn close(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        state.1.update(|h| go(h, Page::Closed));
+        if let Some(s) = &ui {
+            s.focus(state.0.with(Hangar::shown_live))
+        }
+    })
+}
+fn switch(state: Shared, ui: &Ui, index: usize) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        show(state.1, &ui, |h| {
+            h.select_profile(index);
+            go(h, Page::Closed)
+        })
+    })
+}
+
+/// The text of the switcher button. `hidden` counts the tabs of the other
+/// profiles that wait.
+fn button_label(name: &str, hidden: usize) -> String {
+    if hidden > 0 {
+        format!("{} · others: {hidden} waiting", short(name, 8))
+    } else {
+        short(name, 25)
+    }
+}
+
+/// The Claude folder of a custom profile, short enough for one line.
+fn shown_path(id: &str) -> String {
+    let count = id.chars().count();
+    let id = if count > 12 {
+        let head: String = id.chars().take(4).collect();
+        let tail: String = id.chars().skip(count - 4).collect();
+        format!("{head}…{tail}")
+    } else {
+        id.to_owned()
+    };
+    format!("~/.hangar/profiles/{id}/claude")
+}
+
+pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
+    let mut items = Vec::new();
+    let hidden: usize = app
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != app.profile_index)
+        .map(|(_, p)| p.waiting())
+        .sum();
+    let label = button_label(&app.profile.name, hidden);
+    if app.profiles.len() == 2
+        && app
+            .profiles
+            .iter()
+            .all(|p| unicode_width::UnicodeWidthStr::width(p.profile.name.as_str()) <= 8)
+    {
+        let names: Vec<_> = app
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if i != app.profile_index && hidden > 0 {
+                    format!("{} · {hidden}", p.profile.name)
+                } else {
+                    p.profile.name.clone()
+                }
+            })
+            .collect();
+        // Drawn here: Surface's segmented control labels are in the terminal
+        // font, which cuts "Default".
+        let segment = |index: usize| {
+            let selected = app.profile_index == index;
+            let mut style = Style::row()
+                .height(Length::Px(32.))
+                .width(Length::Px(97.))
+                .radius(16.)
+                .align(Align::Center)
+                .justify(Align::Center)
+                .foreground(ON_SURFACE)
+                .state_layer(ON_SURFACE);
+            if selected {
+                style = style.background(SECONDARY_CONTAINER);
+            }
+            let ink = if selected {
+                ON_SECONDARY_CONTAINER
+            } else {
+                ON_SURFACE
+            };
+            View::new(
+                Node::new(Role::Radio, &names[index])
+                    .id(format!("profile-{index}"))
+                    .checked(selected)
+                    .styled(style),
+            )
+            .children([medium(&names[index], 13., ink)])
+            .cursor(CursorStyle::Pointer)
+            .on_press(switch(state, ui, index))
+        };
+        items.push(
+            View::new(
+                Node::new(Role::RadioGroup, "Profiles")
+                    .id("profile-switch")
+                    .styled(
+                        Style::row()
+                            .width(Length::Px(196.))
+                            .radius(16.)
+                            .border(1., OUTLINE),
+                    ),
+            )
+            .children([segment(0), segment(1)])
+            // Left and Right move; Enter selects.
+            .roving_first(Roving::horizontal(false)),
+        );
+    }
+    if items.is_empty() {
+        items.push(
+            view::control(
+                "profile-menu-button",
+                "Profiles",
+                Style::row()
+                    .height(Length::Px(32.))
+                    .radius(16.)
+                    .grow(1.)
+                    .align(Align::Center)
+                    .background(SURFACE_HIGH)
+                    .state_layer(ON_SURFACE),
+                [
+                    pad(12.),
+                    view::icon("profile-icon", briefcase(), ON_SURFACE_VARIANT),
+                    pad(10.),
+                    medium(&label, 13., ON_SURFACE),
+                    spacer(),
+                    view::symbol(
+                        "profile-arrow",
+                        MaterialSymbol::ExpandMore,
+                        ON_SURFACE_VARIANT,
+                    ),
+                    pad(10.),
+                ],
+            )
+            .on_press(open(state, Page::Menu)),
+        );
+    } else {
+        items.push(
+            view::icon_button(
+                "profile-menu-button",
+                "Profiles",
+                32.,
+                MaterialSymbol::MoreVert,
+            )
+            .on_press(open(state, Page::Menu)),
+        );
+    }
+    group(
+        "",
+        Style::row()
+            .height(Length::Px(36.))
+            .align(Align::Center)
+            .gap(8.),
+        items,
+    )
+}
+
+/// A row of the switcher menu, in the UI font.
+fn menu_row(id: &str, label: &str, art: Option<MaterialSymbol>, checked: bool, press: Action) -> V {
+    let lead = art.map(|art| {
+        inline(
+            12.,
+            [view::symbol(
+                &format!("{id}-symbol"),
+                art,
+                ON_SURFACE_VARIANT,
+            )],
+        )
+    });
+    let mut children = vec![pad(12.)];
+    if let Some(lead) = lead {
+        children.extend([lead, pad(12.)]);
+    }
+    children.extend([medium(label, 13., ON_SURFACE), spacer()]);
+    if checked {
+        children.extend([
+            view::symbol(
+                &format!("{id}-check"),
+                MaterialSymbol::Check,
+                ON_SURFACE_VARIANT,
+            ),
+            pad(12.),
+        ]);
+    }
+    view::control(
+        id,
+        label,
+        Style::row()
+            .height(Length::Px(36.))
+            .radius(8.)
+            .align(Align::Center)
+            // The colour of the focus outline, as on the other buttons.
+            .foreground(ON_SURFACE)
+            .state_layer(ON_SURFACE),
+        children,
+    )
+    .on_press(press)
+}
+
+fn menu(app: &Hangar, state: Shared, ui: &Ui) -> V {
+    let mut rows: Vec<V> = app
+        .profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut label = short(&p.profile.name, 21);
+            if p.waiting() != 0 {
+                label.push_str(&format!(" · {}", p.waiting()))
+            }
+            menu_row(
+                &format!("profile-pick-{i}"),
+                &label,
+                None,
+                i == app.profile_index,
+                switch(state, ui, i),
+            )
+        })
+        .collect();
+    rows.push(group(
+        "",
+        Style::default().height(Length::Px(1.)).background(OUTLINE),
+        [],
+    ));
+    rows.push(menu_row(
+        "profile-add",
+        "Add profile…",
+        Some(MaterialSymbol::Add),
+        false,
+        open(state, Page::New),
+    ));
+    rows.push(menu_row(
+        "profile-manage",
+        "Manage profiles…",
+        Some(MaterialSymbol::Settings),
+        false,
+        open(state, Page::Settings),
+    ));
+    let opts = MenuAtOptions::new("profile-menu", "Profiles", (12., 88.))
+        .with_viewport(app.window.0, app.window.1)
+        .with_preferred_width(240.);
+    context_menu_custom(dialog::theme(), opts, rows, close(state, ui))
+        .modal_initial_focus(format!("profile-pick-{}", app.profile_index))
+}
+
+pub(crate) fn empty(app: &Hangar, state: Shared, ui: &Ui) -> V {
+    let mut buttons = vec![
+        button(
+            "empty-connect",
+            "Claude Code settings",
+            ON_SURFACE,
+            open(state, Page::Settings),
+        ),
+        button("profile-workspace", "New workspace", PRIMARY, {
+            let ui = ui.clone();
+            action(move || {
+                if let Some(s) = &ui {
+                    crate::open_workspace_dialog(state, s)
+                }
+            })
+        }),
+    ];
+    if app.profiles.len() > 1 {
+        buttons.push(button(
+            "empty-copy",
+            "Copy workspaces…",
+            ON_SURFACE,
+            open(state, Page::Copy),
+        ))
+    }
+    group(
+        "",
+        Style::column()
+            .grow(1.)
+            .align(Align::Center)
+            .justify(Align::Center)
+            .gap(12.),
+        [
+            medium(
+                &format!("Welcome to {}", short(&app.profile.name, 32)),
+                20.,
+                ON_SURFACE,
+            ),
+            text(
+                "Connect Claude Code, then add or copy workspaces.",
+                13.,
+                ON_SURFACE_VARIANT,
+            ),
+            inline(8., buttons),
+        ],
+    )
+}
+fn fail(h: &mut Hangar, message: impl Into<String>) {
+    h.panel.note = message.into();
+    h.panel.error = true;
+}
+/// The words and the colour of the dot of one sign-in. `verified` is the last
+/// check of this window. A profile that was never set up is not signed in.
+fn sign_in_status(
+    method: AuthSource,
+    verified: Option<bool>,
+    setup: bool,
+    checking: bool,
+) -> (&'static str, Color) {
+    if method == AuthSource::ApiKey {
+        return match (checking, verified) {
+            (true, _) => ("API key · Checking…", PRIMARY),
+            (_, Some(true)) => ("API key · Verified", DONE),
+            _ => ("API key", ON_SURFACE_VARIANT),
+        };
+    }
+    match (checking, verified.or((!setup).then_some(false))) {
+        (true, _) => ("OAuth · Checking…", PRIMARY),
+        (_, Some(true)) => ("OAuth · Signed in", DONE),
+        (_, Some(false)) => ("OAuth · Not signed in", WAITING),
+        _ => ("OAuth", ON_SURFACE_VARIANT),
+    }
+}
+fn dot(color: Color) -> V {
+    group(
+        "",
+        Style::default()
+            .width(Length::Px(8.))
+            .height(Length::Px(8.))
+            .radius(4.)
+            .background(color),
+        [],
+    )
+}
+fn pill(id: &str, label: &str, style: Style, ink: Color) -> V {
+    View::new(
+        Node::new(Role::Button, label).id(id).styled(
+            style
+                .height(Length::Px(30.))
+                .radius(15.)
+                .align(Align::Center)
+                .foreground(ink),
+        ),
+    )
+    .children([pad(11.), medium(label, 12., ink), pad(11.)])
+}
+/// A button that does nothing now.
+fn disabled(id: &str, label: &str) -> V {
+    pill(
+        id,
+        label,
+        Style::row().border(1., OUTLINE),
+        ON_SURFACE_VARIANT,
+    )
+}
+/// The button of a step that removes something.
+fn red(id: &str, label: &str, press: Action) -> V {
+    let style = Style::row().background(ERROR).state_layer(SURFACE_LOWEST);
+    pill(id, label, style, SURFACE_LOWEST)
+        .cursor(CursorStyle::Pointer)
+        .on_press(press)
+}
+/// A circle of 32 points around the middle of the 24 by 24 space.
+fn circle(radius: f32) -> impl Iterator<Item = [f32; 2]> {
+    (0..32).map(move |i| {
+        let angle = i as f32 * std::f32::consts::TAU / 32.;
+        [12. + radius * angle.cos(), 12. + radius * angle.sin()]
+    })
+}
+/// The mark of a row that is not chosen.
+fn ring() -> &'static VectorIcon {
+    static ICON: OnceLock<VectorIcon> = OnceLock::new();
+    ICON.get_or_init(|| VectorIcon::from_contours([circle(10.), circle(8.)]).expect("two circles"))
+}
+/// Material's "work" symbol, which Surface does not have.
+fn briefcase() -> &'static VectorIcon {
+    static ICON: OnceLock<VectorIcon> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let rect = |l: f32, t: f32, r: f32, b: f32| [[l, t], [r, t], [r, b], [l, b]].to_vec();
+        VectorIcon::from_contours([
+            [
+                [2., 6.],
+                [8., 6.],
+                [8., 4.],
+                [10., 2.],
+                [14., 2.],
+                [16., 4.],
+                [16., 6.],
+                [22., 6.],
+                [22., 21.],
+                [2., 21.],
+            ]
+            .to_vec(),
+            rect(4., 8., 20., 19.),
+            rect(10., 4., 14., 6.),
+        ])
+        .expect("a briefcase")
+    })
+}
+fn submit_name(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut changed = false;
+        state.1.update(|h| {
+            let name = h.panel.name.clone();
+            let creating = h.panel.page == Page::New;
+            let result = if creating {
+                h.add_profile(&name)
+            } else {
+                h.validate_name(&name, Some(h.profile_index)).map(|name| {
+                    if !h.profile.native() {
+                        h.profile.name = name;
+                    }
+                    h.profile_index
+                })
+            };
+            match result {
+                Err(e) => fail(h, e),
+                Ok(i) => {
+                    h.select_profile(i);
+                    go(h, Page::Settings);
+                    changed = creating;
+                }
+            }
+        });
+        if changed {
+            if let Some(s) = &ui {
+                s.show(None)
+            }
+        }
+    })
+}
+fn name_form(app: &Hangar, state: Shared, ui: &Ui) -> Vec<V> {
+    let ui = ui.clone();
+    let field = dialog::theme().outlined_text_field_with_submit(
+        OutlinedTextFieldOptions::new("profile-name", "Profile name", &app.panel.name),
+        move |v| action(move || state.1.update(|h| h.panel.name.clone_from(&v))),
+        move || Some(submit_name(state, &ui)),
+    );
+    let mut rows: Vec<_> = field.into_iter().collect();
+    rows.push(text(
+        if app.panel.page == Page::New {
+            "Start with an empty workspace list and a separate Claude Code login."
+        } else {
+            "Renaming keeps your settings, sign-in and history."
+        },
+        12.,
+        ON_SURFACE_VARIANT,
+    ));
+    rows
+}
+fn copy_form(app: &Hangar, state: Shared) -> Vec<V> {
+    let from = app.panel.from;
+    let Some(source) = app.profiles.get(from) else {
+        return vec![];
+    };
+    let matching: Vec<_> = source
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter(|(_, ws)| {
+            ws.name
+                .to_lowercase()
+                .contains(&app.panel.filter.to_lowercase())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut rows = vec![inline(
+        8.,
+        [
+            medium(
+                &format!("From {}", short(&source.profile.name, 18)),
+                13.,
+                ON_SURFACE,
+            ),
+            spacer(),
+            button(
+                "copy-next",
+                "Change source",
+                ON_SURFACE,
+                action(move || {
+                    state.1.update(|h| {
+                        let n = h.profiles.len();
+                        if n > 1 {
+                            let next = (h.panel.from + 1) % n;
+                            h.panel.from = if next == h.profile_index {
+                                (next + 1) % n
+                            } else {
+                                next
+                            };
+                            h.panel.selected.clear();
+                        }
+                    })
+                }),
+            ),
+            button(
+                "copy-all",
+                "Select all",
+                ON_SURFACE,
+                action({
+                    let matching = matching.clone();
+                    move || state.1.update(|h| h.panel.selected.clone_from(&matching))
+                }),
+            ),
+            button(
+                "copy-none",
+                "Clear",
+                ON_SURFACE,
+                action(move || state.1.update(|h| h.panel.selected.clear())),
+            ),
+        ],
+    )];
+    if let Some(field) = dialog::theme().outlined_text_field_with_submit(
+        OutlinedTextFieldOptions::new("copy-filter", "Filter workspaces", &app.panel.filter),
+        move |v| action(move || state.1.update(|h| h.panel.filter.clone_from(&v))),
+        || None,
+    ) {
+        rows.push(field)
+    }
+    rows.push(text(
+        "Copy settings only. Sessions and Claude history stay in the original profile.",
+        12.,
+        ON_SURFACE_VARIANT,
+    ));
+    for i in matching {
+        let ws = &source.workspaces[i];
+        let name = short(&ws.name, 50);
+        let mark = if app.panel.selected.contains(&i) {
+            view::symbol(
+                &format!("copy-check-{i}"),
+                MaterialSymbol::CheckCircle,
+                PRIMARY,
+            )
+        } else {
+            view::icon(&format!("copy-ring-{i}"), ring(), ON_SURFACE_VARIANT)
+        };
+        let toggle = action(move || {
+            state.1.update(|h| {
+                if h.panel.selected.contains(&i) {
+                    h.panel.selected.retain(|x| *x != i)
+                } else {
+                    h.panel.selected.push(i)
+                }
+            })
+        });
+        let row = view::control(
+            &format!("copy-item-{i}"),
+            &name,
+            Style::row()
+                .height(Length::Px(32.))
+                .radius(16.)
+                .align(Align::Center)
+                .background(SECONDARY_CONTAINER)
+                .state_layer(ON_SURFACE),
+            [
+                pad(12.),
+                mark,
+                pad(8.),
+                medium(&name, 12., ON_SURFACE),
+                pad(14.),
+            ],
+        )
+        .on_press(toggle);
+        // In a row, so that the pill is as wide as its name.
+        rows.push(inline(0., [row]));
+    }
+    rows
+}
+fn copy_selected(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut first = false;
+        state.1.update(|h| {
+            let ids = std::mem::take(&mut h.panel.selected);
+            first = h.workspaces.is_empty();
+            let n = h.copy_workspaces(h.panel.from, &ids);
+            go(h, Page::Settings);
+            h.panel.note = format!(
+                "Copied {n} workspaces · {} duplicates skipped",
+                ids.len() - n
+            );
+        });
+        if first {
+            if let Some(s) = &ui {
+                state.1.update(|h| h.start_shown(s))
+            }
+        }
+    })
+}
+fn auth_job(h: &mut Hangar, method: AuthSource, job: Job) {
+    let Some(tx) = h.panel.tx.clone() else {
+        fail(h, "Unavailable in sample mode.");
+        return;
+    };
+    if h.panel.busy.is_some() {
+        return;
+    }
+    let mut binding = h.profile.binding();
+    if !h.profile.native() {
+        binding.auth_source = method
+    }
+    let removed = matches!(job, Job::Logout | Job::Remove);
+    h.panel.busy = Some((binding.profile_id.clone(), method));
+    h.panel.note = "Checking Claude Code…".into();
+    h.panel.error = false;
+    std::thread::spawn(move || {
+        let result = job.execute(&binding);
+        tx.send(Reply(binding.profile_id, method, removed, result));
+    });
+}
+pub(crate) fn receive(h: &mut Hangar, reply: Reply) {
+    let Reply(id, method, removed, result) = reply;
+    h.panel.busy = None;
+    let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == id) else {
+        return;
+    };
+    if result.is_ok() {
+        match method {
+            AuthSource::OAuth => p.oauth_verified = Some(!removed),
+            AuthSource::ApiKey => p.key_verified = Some(!removed),
+            AuthSource::Native => {}
+        }
+    } else if !removed && method == AuthSource::OAuth {
+        p.oauth_verified = Some(false);
+    }
+    if result.is_ok() && !p.profile.native() && !removed && !p.profile.configured {
+        p.profile.source = method;
+        p.profile.configured = true;
+    }
+    if h.profile.id == id {
+        match result {
+            Err(e) => fail(h, e),
+            Ok(note) => {
+                h.panel.note = note.to_owned();
+                h.panel.error = false;
+            }
+        }
+    }
+}
+fn login(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let Some(s) = &ui else { return };
+        let b = state.0.with(|h| h.profile.binding());
+        match b
+            .login_options()
+            .and_then(|o| s.open_tty(o, SessionId::MAX))
+        {
+            Ok(t) => {
+                state.1.update(|h| {
+                    go(h, Page::Closed);
+                    h.panel.login = t.live;
+                });
+                s.show(t.live);
+                s.focus(t.live);
+            }
+            Err(e) => state.1.update(|h| fail(h, e)),
+        }
+    })
+}
+pub(crate) fn finish_login(state: Shared, s: &Sessions, success: bool) {
+    let id = state.0.with(|h| h.panel.login);
+    if let Some(id) = id {
+        s.hard_close(id);
+    }
+    state.1.update(|h| {
+        h.panel.login = None;
+        go(h, Page::Settings);
+        if success {
+            auth_job(h, AuthSource::OAuth, Job::Check)
+        } else {
+            fail(
+                h,
+                "Sign-in cancelled or failed. Your other profiles are unchanged.",
+            )
+        }
+    });
+    s.show(state.0.with(Hangar::shown_live))
+}
+pub(crate) fn cancel_login(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        if let Some(s) = &ui {
+            finish_login(state, s, false)
+        }
+    })
+}
+
+fn settings(h: &Hangar, s: Shared, ui: &Ui) -> Vec<V> {
+    let mut rows = vec![inline(
+        8.,
+        [
+            medium(&short(&h.profile.name, 22), 16., PRIMARY),
+            spacer(),
+            button(
+                "profile-new",
+                "Add profile…",
+                ON_SURFACE,
+                open(s, Page::New),
+            ),
+            button(
+                "profile-dense",
+                if h.profile.compact {
+                    "✓ Compact"
+                } else {
+                    "Compact"
+                },
+                ON_SURFACE,
+                action(move || s.1.update(|h| h.profile.compact = !h.profile.compact)),
+            ),
+        ],
+    )];
+    if !h.profile.native() {
+        rows.push(inline(
+            6.,
+            [
+                button(
+                    "profile-rename",
+                    "Rename",
+                    ON_SURFACE,
+                    open(s, Page::Rename),
+                ),
+                button(
+                    "profile-copy",
+                    "Copy workspaces…",
+                    ON_SURFACE,
+                    open(s, Page::Copy),
+                ),
+                button(
+                    "profile-remove",
+                    "Remove profile",
+                    ERROR,
+                    open(s, Page::Delete),
+                ),
+            ],
+        ));
+    } else if h.profiles.len() > 1 {
+        rows.push(button(
+            "profile-copy",
+            "Copy workspaces…",
+            ON_SURFACE,
+            open(s, Page::Copy),
+        ));
+    }
+    rows.push(mono("CLAUDE CODE", 11., ON_SURFACE_VARIANT));
+    if h.profile.native() {
+        rows.push(text(
+            "Default uses your existing ~/.claude settings and login.",
+            12.,
+            ON_SURFACE_VARIANT,
+        ));
+    }
+    if !h.profile.native() {
+        rows.push(text(
+            "For enterprise sign-in, choose OAuth and follow Claude Code in your browser.",
+            12.,
+            ON_SURFACE_VARIANT,
+        ));
+    }
+    // While a check runs the rows stay, and their buttons do nothing.
+    let running = h
+        .panel
+        .busy
+        .as_ref()
+        .filter(|(id, _)| *id == h.profile.id)
+        .map(|(_, method)| *method);
+    let idle = h.panel.busy.is_none();
+    let setup = h.profile.configured || h.profile.native();
+    let status = |method, verified| {
+        let (words, color) = sign_in_status(method, verified, setup, running == Some(method));
+        inline(10., [dot(color), medium(words, 13., ON_SURFACE)])
+    };
+    let act = |id: &str, label: &str, tint, on: bool, press: Action| {
+        if on {
+            button(id, label, tint, press)
+        } else {
+            disabled(id, label)
+        }
+    };
+    let signed_out = h.oauth_verified == Some(false) || (h.oauth_verified.is_none() && !setup);
+    rows.push(inline(
+        6.,
+        [
+            status(AuthSource::OAuth, h.oauth_verified),
+            spacer(),
+            act("profile-login", "Sign in", PRIMARY, idle, login(s, ui)),
+            act(
+                "profile-check",
+                "Check login",
+                ON_SURFACE,
+                idle,
+                action(move || s.1.update(|h| auth_job(h, AuthSource::OAuth, Job::Check))),
+            ),
+            act(
+                "profile-logout",
+                "Sign out",
+                ON_SURFACE,
+                idle && !signed_out,
+                open(s, Page::SignOut),
+            ),
+        ],
+    ));
+    if !h.profile.native() {
+        let no_key = h.key_verified == Some(false) || (h.key_verified.is_none() && !setup);
+        rows.push(inline(
+            6.,
+            [
+                status(AuthSource::ApiKey, h.key_verified),
+                spacer(),
+                act(
+                    "profile-key",
+                    "Add or replace…",
+                    ON_SURFACE,
+                    idle,
+                    action(move || {
+                        if s.0.with(|h| h.panel.tx.is_some()) {
+                            if let Some(key) = crate::auth::prompt_key() {
+                                let job = Job::Save(key);
+                                s.1.update(move |h| auth_job(h, AuthSource::ApiKey, job))
+                            }
+                        }
+                    }),
+                ),
+                act(
+                    "profile-key-remove",
+                    "Remove key",
+                    ON_SURFACE,
+                    idle && !no_key,
+                    open(s, Page::RemoveKey),
+                ),
+            ],
+        ));
+    }
+    if !h.profile.native() {
+        let pick = |method| {
+            action(move || {
+                s.1.update(|h| {
+                    h.profile.source = method;
+                    h.profile.configured = true;
+                    h.panel.note = "Applies to new tabs only.".into();
+                    h.panel.error = false;
+                })
+            })
+        };
+        let (label, color) = if !h.profile.configured
+            || (h.profile.source == AuthSource::OAuth && h.oauth_verified == Some(false))
+            || (h.profile.source == AuthSource::ApiKey && h.key_verified == Some(false))
+        {
+            ("New tabs · needs setup", WAITING)
+        } else {
+            ("New tabs", ON_SURFACE)
+        };
+        if let Some(segments) =
+            SegmentedControl::new("profile-source", "Default Claude authentication")
+                .width(206.)
+                .single_line_labels(true)
+                .choices([
+                    SegmentedChoice::new("use-oauth", "OAuth", pick(AuthSource::OAuth)),
+                    SegmentedChoice::new("use-key", "API Key", pick(AuthSource::ApiKey)),
+                ])
+                .single(
+                    dialog::theme(),
+                    if h.profile.source == AuthSource::ApiKey {
+                        "use-key"
+                    } else {
+                        "use-oauth"
+                    },
+                )
+        {
+            rows.push(inline(8., [medium(label, 12., color), spacer(), segments]));
+        }
+        if h.current().is_some() {
+            rows.push(inline(
+                6.,
+                [
+                    text(
+                        "Both methods share Claude history.",
+                        12.,
+                        ON_SURFACE_VARIANT,
+                    ),
+                    spacer(),
+                    button("profile-tab", "New tab with…", PRIMARY, open(s, Page::Tab)),
+                ],
+            ));
+        } else {
+            rows.push(text(
+                "Both methods share Claude history within this profile.",
+                12.,
+                ON_SURFACE_VARIANT,
+            ));
+        }
+    }
+    rows.push(mono("FEATURE FLAGS", 11., ON_SURFACE_VARIANT));
+    rows.push(dialog::feature_flag_row_3(
+        "profile-auto-nudge",
+        "Auto-Ask Nudge",
+        if h.features.auto_nudge {
+            "Inherits App Settings (On)"
+        } else {
+            "Inherits App Settings (Off)"
+        },
+        h.profile.features.auto_nudge,
+        move |flag| action(move || s.1.update(|h| h.profile.features.auto_nudge = flag)),
+    ));
+    rows
+}
+fn remove_profile(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let busy = state.0.with(|h| {
+            h.profile.native()
+                || h.panel.busy.is_some()
+                || h.workspaces
+                    .iter()
+                    .flat_map(|w| &w.sessions)
+                    .any(|t| t.live.is_some() && t.exit.is_none())
+                || h.closed_tabs
+                    .iter()
+                    .filter_map(|t| t.session.live)
+                    .any(|id| ui.as_ref().is_some_and(|s| s.is_parked(id)))
+        });
+        if busy {
+            state.1.update(|h| {
+                fail(
+                    h,
+                    "Close active workspaces and wait for parked sessions to finish first.",
+                )
+            });
+            return;
+        }
+        if let Some(s) = &ui {
+            let id = state.0.with(|h| h.profile.id.clone());
+            if let Err(e) = s.check_profile_idle(&id) {
+                state.1.update(|h| fail(h, e));
+                return;
+            }
+        }
+        show(state.1, &ui, |h| {
+            let index = h.profile_index;
+            if index == 0 {
+                return;
+            }
+            if let Some(s) = &ui {
+                for id in h
+                    .workspaces
+                    .iter()
+                    .flat_map(|w| &w.sessions)
+                    .filter_map(|t| t.live)
+                {
+                    s.hard_close(id);
+                }
+            }
+            h.select_profile(0);
+            h.profiles.remove(index);
+            go(h, Page::Closed)
+        })
+    })
+}
+pub(crate) fn dialog_view(h: &Hangar, s: Shared, ui: &Ui) -> Option<V> {
+    let page = h.panel.page;
+    let dismiss = || close(s, ui);
+    let back = || open(s, Page::Settings);
+    let confirm = |name: &str, press| button("profile-confirm", name, PRIMARY, press);
+    let (title, rows, primary) = match page {
+        Page::Closed => return None,
+        Page::Menu => return Some(menu(h, s, ui)),
+        Page::New => (
+            "New profile",
+            name_form(h, s, ui),
+            Some(confirm("Create profile", submit_name(s, ui))),
+        ),
+        Page::Rename => (
+            "Rename profile",
+            name_form(h, s, ui),
+            Some(confirm("Save", submit_name(s, ui))),
+        ),
+        Page::Settings => ("Profile settings", settings(h, s, ui), None),
+        Page::Copy => (
+            "Copy workspaces",
+            copy_form(h, s),
+            Some(confirm(
+                &format!("Copy ({})", h.panel.selected.len()),
+                copy_selected(s, ui),
+            )),
+        ),
+        Page::Delete => {
+            let path = shown_path(&h.profile.id);
+            let warning = "Removes this workspace list. Claude files, history and Keychain credentials are retained.";
+            (
+                "Remove profile?",
+                vec![
+                    text(warning, 13., ON_SURFACE),
+                    mono(&path, 11., ON_SURFACE_VARIANT),
+                ],
+                Some(red("profile-confirm", "Remove", remove_profile(s, ui))),
+            )
+        }
+        Page::SignOut | Page::RemoveKey => {
+            let oauth = page == Page::SignOut;
+            let warning = if oauth {
+                "Sign out of Claude Code for this profile? This also affects terminals using the same Claude directory."
+            } else {
+                "Remove this API key from Keychain? Cached sessions may stay active. Anthropic will not revoke the key."
+            };
+            let disconnect = action(move || {
+                s.1.update(|h| {
+                    go(h, Page::Settings);
+                    if oauth {
+                        auth_job(h, AuthSource::OAuth, Job::Logout)
+                    } else {
+                        auth_job(h, AuthSource::ApiKey, Job::Remove)
+                    }
+                })
+            });
+            (
+                "Disconnect credentials?",
+                vec![text(warning, 13., ON_SURFACE)],
+                Some(confirm(
+                    if oauth { "Sign out" } else { "Remove key" },
+                    disconnect,
+                )),
+            )
+        }
+        Page::Tab => {
+            let choose = |source| {
+                let launch = crate::open_tab_as(s, ui, Some(source));
+                action(move || {
+                    s.1.update(|h| go(h, Page::Closed));
+                    launch();
+                })
+            };
+            let choices = inline(
+                8.,
+                [
+                    button("tab-oauth", "OAuth", ON_SURFACE, choose(AuthSource::OAuth)),
+                    button("tab-key", "API Key", ON_SURFACE, choose(AuthSource::ApiKey)),
+                ],
+            );
+            (
+                "New tab",
+                vec![
+                    text(
+                        "Choose how Claude Code authenticates in this tab.",
+                        13.,
+                        ON_SURFACE_VARIANT,
+                    ),
+                    choices,
+                ],
+                None,
+            )
+        }
+    };
+    let width = (h.window.0 - 24.).clamp(280., 528.);
+    let height = (h.window.1 - 28.).clamp(
+        196.,
+        match page {
+            Page::Settings => 530.,
+            Page::Copy => 490.,
+            _ => 258.,
+        },
+    );
+    let close_action = || {
+        if matches!(
+            page,
+            Page::Rename | Page::Delete | Page::Copy | Page::SignOut | Page::RemoveKey
+        ) {
+            back()
+        } else {
+            dismiss()
+        }
+    };
+    let mut actions = vec![
+        spacer(),
+        button(
+            "profile-close",
+            if primary.is_some() { "Cancel" } else { "Close" },
+            ON_SURFACE,
+            close_action(),
+        ),
+    ];
+    actions.extend(primary);
+    let content = View::new(
+        Node::new(Role::Group, "Profile options")
+            .id("profile-content")
+            .styled(Style::column().height(Length::Px(0.)).grow(1.).clip(true))
+            .shrink_to_fit_height(),
+    )
+    .children([group("", Style::column().gap(10.).padding(4.), rows)])
+    .vertical_touch_scroll()
+    .accessibility_scroll_pages();
+    let panel = View::new(
+        Node::new(Role::Dialog, title).id("profile-dialog").styled(
+            Style::column()
+                .padding(18.)
+                .gap(9.)
+                .width(Length::Px(width))
+                .height(Length::Px(height))
+                .radius(22.)
+                .background(DIALOG)
+                .absolute(Insets {
+                    left: Length::Px((h.window.0 - width) / 2.),
+                    top: Length::Px((h.window.1 - height) / 2.),
+                    right: Length::Auto,
+                    bottom: Length::Auto,
+                }),
+        ),
+    )
+    .children([
+        medium(title, 19., ON_SURFACE),
+        content,
+        text(
+            &h.panel.note,
+            12.,
+            if h.panel.error { ERROR } else { PRIMARY },
+        ),
+        inline(8., actions),
+    ]);
+    let bg = Node::new(Role::Group, "").id("profile-backdrop").styled(
+        Style::default()
+            .background(Color(0, 0, 0, 152))
+            .absolute(Insets::all(0.)),
+    );
+    Some(
+        panel
+            .modal_with_backdrop(bg, close_action())
+            .modal_dismissal(ModalDismissal::Escape)
+            .modal_initial_focus(if matches!(page, Page::New | Page::Rename) {
+                "profile-name"
+            } else {
+                "profile-close"
+            }),
+    )
+}
+pub(crate) fn login_view(app: &Hangar, s: Shared, ui: &Ui) -> Option<V> {
+    let live = ui.as_ref()?.live(app.panel.login?)?;
+    let title = format!("Claude Code sign-in · {}", app.profile.name);
+    Some(
+        View::new(
+            Node::new(Role::Window, &title)
+                .id("window")
+                .styled(Style::column().padding(12.).gap(12.).background(SURFACE)),
+        )
+        .children([
+            // Room for the traffic lights of the window.
+            group("", Style::default().height(Length::Px(16.)), []),
+            inline(
+                10.,
+                [
+                    pad(4.),
+                    medium(&title, 16., ON_SURFACE),
+                    spacer(),
+                    button("login-cancel", "Cancel", ON_SURFACE, cancel_login(s, ui)),
+                ],
+            ),
+            crate::live::Live::view(&live, false, || {}),
+        ]),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_profile_id_is_shortened_in_the_path() {
+        assert_eq!(
+            super::shown_path("3f9a1111222233334444555566c21e99"),
+            "~/.hangar/profiles/3f9a…1e99/claude"
+        );
+        assert_eq!(super::shown_path("work"), "~/.hangar/profiles/work/claude");
+    }
+
+    #[test]
+    fn the_count_on_the_switcher_says_whose_it_is() {
+        assert_eq!(super::button_label("Work", 0), "Work");
+        assert_eq!(super::button_label("Work", 1), "Work · others: 1 waiting");
+    }
+
+    #[test]
+    fn the_status_of_each_sign_in() {
+        use AuthSource::{ApiKey, OAuth};
+        let say =
+            |verified, setup, checking, method| sign_in_status(method, verified, setup, checking).0;
+        assert_eq!(say(Some(true), true, false, OAuth), "OAuth · Signed in");
+        assert_eq!(
+            say(Some(false), true, false, OAuth),
+            "OAuth · Not signed in"
+        );
+        assert_eq!(say(None, false, false, OAuth), "OAuth · Not signed in");
+        assert_eq!(say(None, true, false, OAuth), "OAuth");
+        assert_eq!(say(Some(true), true, true, OAuth), "OAuth · Checking…");
+        assert_eq!(say(Some(true), true, false, ApiKey), "API key · Verified");
+        assert_eq!(say(Some(false), true, false, ApiKey), "API key");
+        assert_eq!(say(None, true, true, ApiKey), "API key · Checking…");
+    }
+
+    #[test]
+    fn the_preview_names_where_a_worktree_goes() {
+        use crate::discover::WorktreeLayout::{Alongside, Grouped};
+        let root = std::env::temp_dir().join(format!("hg-preview-{}", std::process::id()));
+        let repo = root.join("checkout-platform/main");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(
+            crate::dialog::worktree_preview(&repo, Grouped).as_deref(),
+            Some("checkout-platform/main-wt/<name>")
+        );
+        assert_eq!(
+            crate::dialog::worktree_preview(&repo, Alongside).as_deref(),
+            Some("checkout-platform/<name>")
+        );
+        assert_eq!(crate::dialog::worktree_preview(&root, Grouped), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn credential_replies_stay_with_their_profile_and_never_change_existing_billing() {
+        let mut h = Hangar::default();
+        let work = h.add_profile("Work").unwrap();
+        let id = h.profiles[work].profile.id.clone();
+        let verified = |source| Reply(id.clone(), source, false, Ok("verified"));
+        receive(&mut h, verified(AuthSource::ApiKey));
+        assert!(h.profile.native());
+        assert!(h.panel.note.is_empty());
+        h.select_profile(work);
+        assert_eq!(h.profile.source, AuthSource::ApiKey);
+        assert_eq!(h.key_verified, Some(true));
+        receive(&mut h, verified(AuthSource::OAuth));
+        assert_eq!(h.oauth_verified, Some(true));
+        assert_eq!(h.profile.source, AuthSource::ApiKey);
+        receive(
+            &mut h,
+            Reply(id.clone(), AuthSource::ApiKey, true, Ok("removed")),
+        );
+        assert_eq!(h.key_verified, Some(false));
+        receive(&mut h, verified(AuthSource::OAuth));
+        assert_eq!(h.profile.source, AuthSource::ApiKey);
+        receive(
+            &mut h,
+            Reply(
+                id.clone(),
+                AuthSource::OAuth,
+                false,
+                Err("unavailable".into()),
+            ),
+        );
+        assert!(h.panel.error);
+        assert_eq!(h.oauth_verified, Some(false));
+        receive(
+            &mut h,
+            Reply("unknown".into(), AuthSource::OAuth, false, Ok("wrong")),
+        );
+        assert_eq!(h.panel.note, "unavailable");
+    }
+}

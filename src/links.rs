@@ -1178,6 +1178,17 @@ mod tests {
 
     impl DaemonTab {
         fn start(name: &str, columns: u16, rows: u16, script: &str) -> Self {
+            Self::bound(name, columns, rows, script, Default::default())
+        }
+
+        /// A tab with the sign-in of a profile.
+        fn bound(
+            name: &str,
+            columns: u16,
+            rows: u16,
+            script: &str,
+            binding: crate::profiles::Binding,
+        ) -> Self {
             let socket = PathBuf::from(format!("/tmp/hg-ln-{}-{name}.sock", std::process::id()));
             let server = crate::daemon::DaemonServer::start(&socket).unwrap();
             let client =
@@ -1187,8 +1198,9 @@ mod tests {
                 .env("PATH", "/usr/bin:/bin")
                 .size(columns, rows);
             options.inherit_env = false;
-            let request =
+            let mut request =
                 crate::daemon::SpawnSessionRequest::from_options("links".into(), options, false);
+            request.binding = binding;
             let id = client.spawn_session(request).unwrap().id;
             let transport = std::sync::Arc::new(crate::daemon_client::DaemonSessionTransport::new(
                 client, id,
@@ -1228,6 +1240,22 @@ mod tests {
 
     fn url(text: &str) -> Option<LinkTarget> {
         Some(LinkTarget::Url(text.to_owned()))
+    }
+
+    #[test]
+    fn a_tab_of_a_profile_finds_an_address() {
+        let tab = DaemonTab::bound(
+            "profile",
+            80,
+            6,
+            "echo 'see https://example.com/page now'; echo READY; exec sleep 30",
+            crate::profiles::Binding {
+                profile_id: "0123456789abcdef0123456789abcdef".into(),
+                auth_source: crate::profiles::AuthSource::OAuth,
+            },
+        );
+        tab.wait("READY");
+        assert_eq!(tab.at(0, 6), url("https://example.com/page"));
     }
 
     #[test]

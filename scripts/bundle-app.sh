@@ -5,6 +5,9 @@ set -euo pipefail
 #
 # Usage:
 #   bundle-app.sh                    Build & install ~/.local/bin/rush, ~/Applications/Hangar.app, and ~/.local/bin/hangar
+#   bundle-app.sh --app-only         Install Hangar and its CLI without changing Rush
+#   bundle-app.sh --preview          Install Hangar Preview.app and hangar-preview only
+#   bundle-app.sh --stage-dir <dir>  Build a signed bundle without installing or registering it
 #   bundle-app.sh --icon-only <path> Generate AppIcon.icns only at <path> (for testing/preview)
 #   bundle-app.sh --skip-build       Package & install using pre-built release binaries
 #   bundle-app.sh --print-target-dirs Print HANGAR_TARGET_DIR and RUSH_TARGET_DIR for this checkout, then exit (no build)
@@ -80,12 +83,33 @@ RUSH_SIGN_IDENTIFIER="com.faberline.rush"
 
 ICON_ONLY_OUT=""
 SKIP_BUILD=0
+APP_ONLY=0
+STAGE_DIR=""
+APP_NAME="Hangar"
+APP_ID="com.faberline.hangar"
+EXECUTABLE="hangar"
 PRINT_TARGET_DIRS=0
 PRINT_SIGN_IDENTITY=0
 SIGN_ONLY_PATH=""
 SIGN_ONLY_IDENTIFIER=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --preview)
+            APP_ONLY=1
+            APP_NAME="Hangar Preview"
+            APP_ID="com.faberline.hangar.preview"
+            EXECUTABLE="hangar-preview"
+            shift
+            ;;
+        --app-only)
+            APP_ONLY=1
+            shift
+            ;;
+        --stage-dir)
+            STAGE_DIR="${2:?--stage-dir requires a directory}"
+            APP_ONLY=1
+            shift 2
+            ;;
         --icon-only)
             if [[ $# -lt 2 ]]; then
                 echo "error: --icon-only requires an output .icns path" >&2
@@ -516,26 +540,37 @@ fi
 # Decide the signing identity once, before the long build, so a missing identity warns early.
 resolve_sign_identity
 
-# 1. Build (unless --skip-build) and atomically install Rush to ~/.local/bin/rush
-if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    if [[ ! -f "$RUSH_DIR/Cargo.toml" ]]; then
-        echo "error: Rush Cargo.toml not found at $RUSH_DIR/Cargo.toml" >&2
+# 1. Build Rush (unless --skip-build or an app-only channel)
+if [[ "$APP_ONLY" -eq 0 ]]; then
+    if [[ "$SKIP_BUILD" -eq 0 ]]; then
+        if [[ ! -f "$RUSH_DIR/Cargo.toml" ]]; then
+            echo "error: Rush Cargo.toml not found at $RUSH_DIR/Cargo.toml" >&2
+            exit 1
+        fi
+        echo "==> Building rush (release, target-dir: $RUSH_TARGET_DIR)..."
+        (cd "$RUSH_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSH_TARGET_DIR")
+    fi
+
+    RUSH_BIN="$RUSH_TARGET_DIR/release/rush"
+    if [[ ! -x "$RUSH_BIN" ]]; then
+        echo "error: built rush binary missing at $RUSH_BIN" >&2
         exit 1
     fi
-    echo "==> Building rush (release, target-dir: $RUSH_TARGET_DIR)..."
-    (cd "$RUSH_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSH_TARGET_DIR")
 fi
 
-RUSH_BIN="$RUSH_TARGET_DIR/release/rush"
-if [[ ! -x "$RUSH_BIN" ]]; then
-    echo "error: built rush binary missing at $RUSH_BIN" >&2
-    exit 1
-fi
-
-export HANGAR_RUSH_SHA="${RUSH_SHA:-$(git -C "$RUSH_DIR" rev-parse HEAD)}"
-if [[ -d "$RUSH_DIR" && -n "$(git -C "$RUSH_DIR" status --porcelain)" ]]; then
-    echo "error: commit or isolate Rush changes before release" >&2
-    exit 1
+# Validate Rush, but install it only after the app has been built and signed. The channels that
+# leave Rush alone use the revision that is already installed.
+if [[ "$APP_ONLY" -eq 0 ]]; then
+    export HANGAR_RUSH_SHA="${RUSH_SHA:-$(git -C "$RUSH_DIR" rev-parse HEAD)}"
+    if [[ -d "$RUSH_DIR" && -n "$(git -C "$RUSH_DIR" status --porcelain)" ]]; then
+        echo "error: commit or isolate Rush changes before release" >&2
+        exit 1
+    fi
+elif [[ -n "${RUSH_SHA:-}" ]]; then
+    export HANGAR_RUSH_SHA="$RUSH_SHA"
+elif [[ -s "$HOME/.local/bin/rush.sha" ]]; then
+    HANGAR_RUSH_SHA="$(<"$HOME/.local/bin/rush.sha")"
+    export HANGAR_RUSH_SHA
 fi
 validate_rush() {
     "$1" --version --json | python3 -c 'import json,os,sys
@@ -543,7 +578,9 @@ b=json.load(sys.stdin)
 if b.get("git_sha")!=os.environ["HANGAR_RUSH_SHA"] or b.get("dirty") is not False or b.get("protocol_version")!=2:
     sys.exit("Rush build mismatch or dirty tree")'
 }
-validate_rush "$RUSH_BIN"
+if [[ "$APP_ONLY" -eq 0 ]]; then
+    validate_rush "$RUSH_BIN"
+fi
 
 # 2. Build (unless --skip-build) and assemble ~/Applications/Hangar.app
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
@@ -562,13 +599,14 @@ if [[ ! -x "$HANGAR_BIN" ]]; then
 fi
 
 "$HANGAR_BIN" --version --json | python3 -c 'import json,os,sys
-if json.load(sys.stdin).get("expected_rush_sha")!=os.environ["HANGAR_RUSH_SHA"]:
+want=os.environ.get("HANGAR_RUSH_SHA")
+if want and json.load(sys.stdin).get("expected_rush_sha")!=want:
     sys.exit("Hangar does not match the requested Rush build")'
 
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"
 
-APP_DIR="$HOME/Applications/Hangar.app"
+APP_DIR="${STAGE_DIR:-$HOME/Applications}/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -585,11 +623,11 @@ cat > "$CONTENTS_DIR/Info.plist" << PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Hangar</string>
+    <string>$APP_NAME</string>
     <key>CFBundleDisplayName</key>
-    <string>Hangar</string>
+    <string>$APP_NAME</string>
     <key>CFBundleIdentifier</key>
-    <string>com.faberline.hangar</string>
+    <string>$APP_ID</string>
     <key>CFBundleVersion</key>
     <string>${APP_VERSION}+${APP_SHA}</string>
     <key>CFBundleShortVersionString</key>
@@ -597,7 +635,7 @@ cat > "$CONTENTS_DIR/Info.plist" << PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
-    <string>hangar</string>
+    <string>$EXECUTABLE</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
@@ -614,7 +652,7 @@ PLIST
 HANGAR_BIN_STAGE="$MACOS_DIR/.hangar.tmp.$$"
 cp "$HANGAR_BIN" "$HANGAR_BIN_STAGE"
 chmod 755 "$HANGAR_BIN_STAGE"
-mv -f "$HANGAR_BIN_STAGE" "$MACOS_DIR/hangar"
+mv -f "$HANGAR_BIN_STAGE" "$MACOS_DIR/$EXECUTABLE"
 
 # Copy AppIcon.icns via temp file
 ICNS_DEST_STAGE="$RESOURCES_DIR/.AppIcon.icns.tmp.$$"
@@ -623,26 +661,33 @@ mv -f "$ICNS_DEST_STAGE" "$RESOURCES_DIR/AppIcon.icns"
 
 # Deep-sign bundle and register with LaunchServices
 sign_path "$APP_DIR"
+/usr/bin/codesign --verify --deep --strict "$APP_DIR"
+if [[ -n "$STAGE_DIR" ]]; then
+    echo "==> Staged $APP_DIR"
+    exit 0
+fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
 
-mkdir -p "$HOME/.local/bin"
-RUSH_STAGE="$HOME/.local/bin/.rush.tmp.$$"
-cp "$RUSH_BIN" "$RUSH_STAGE"
-chmod 755 "$RUSH_STAGE"
-sign_path "$RUSH_STAGE" "$RUSH_SIGN_IDENTIFIER"
-validate_rush "$RUSH_STAGE"
-if [[ -x "$HOME/.local/bin/rush" ]]; then
-    cp "$HOME/.local/bin/rush" "$RUSH_STAGE.previous"
-    mv -f "$RUSH_STAGE.previous" "$HOME/.local/bin/rush.previous"
-fi
-mv -f "$RUSH_STAGE" "$HOME/.local/bin/rush"
-echo "==> Installed $HOME/.local/bin/rush (fresh inode)"
+if [[ "$APP_ONLY" -eq 0 ]]; then
+    mkdir -p "$HOME/.local/bin"
+    RUSH_STAGE="$HOME/.local/bin/.rush.tmp.$$"
+    cp "$RUSH_BIN" "$RUSH_STAGE"
+    chmod 755 "$RUSH_STAGE"
+    sign_path "$RUSH_STAGE" "$RUSH_SIGN_IDENTIFIER"
+    validate_rush "$RUSH_STAGE"
+    if [[ -x "$HOME/.local/bin/rush" ]]; then
+        cp "$HOME/.local/bin/rush" "$RUSH_STAGE.previous"
+        mv -f "$RUSH_STAGE.previous" "$HOME/.local/bin/rush.previous"
+    fi
+    mv -f "$RUSH_STAGE" "$HOME/.local/bin/rush"
+    echo "==> Installed $HOME/.local/bin/rush (fresh inode)"
 
-printf '%s\n' "$HANGAR_RUSH_SHA" > "$RUSH_STAGE.sha"
-mv -f "$RUSH_STAGE.sha" "$HOME/.local/bin/rush.sha"
+    printf '%s\n' "$HANGAR_RUSH_SHA" > "$RUSH_STAGE.sha"
+    mv -f "$RUSH_STAGE.sha" "$HOME/.local/bin/rush.sha"
+fi
 echo "==> Installed and registered $APP_DIR"
 
-# Install CLI symlink ~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar
+# Each channel owns one fixed application path and one CLI link.
 mkdir -p "$HOME/.local/bin"
-ln -sfn "$APP_DIR/Contents/MacOS/hangar" "$HOME/.local/bin/hangar"
-echo "==> Linked $HOME/.local/bin/hangar -> $APP_DIR/Contents/MacOS/hangar"
+ln -sfn "$MACOS_DIR/$EXECUTABLE" "$HOME/.local/bin/$EXECUTABLE"
+echo "==> Linked $HOME/.local/bin/$EXECUTABLE -> $MACOS_DIR/$EXECUTABLE"

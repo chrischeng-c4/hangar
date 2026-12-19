@@ -19,6 +19,9 @@ extern "C" fn handle_daemon_signal(_sig: libc::c_int) {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = hangar::auth::entry() {
+        return code;
+    }
     let args: Vec<String> = std::env::args_os()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
@@ -99,7 +102,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
             server.join();
             ExitCode::SUCCESS
         }
-        "status" => match DaemonClient::connect(&socket).and_then(|c| c.status()) {
+        "status" => match DaemonClient::connect_any_version(&socket).and_then(|c| c.status()) {
             Ok(status) => {
                 println!(
                     "hangard running (pid={}, protocol={}, uptime={}s, sessions={}, socket={})",
@@ -116,7 +119,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        "stop" => match DaemonClient::connect(&socket).and_then(|c| c.shutdown()) {
+        "stop" => match DaemonClient::connect_any_version(&socket).and_then(|c| c.shutdown()) {
             Ok(()) => {
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 while socket.exists() && std::time::Instant::now() < deadline {
@@ -198,7 +201,12 @@ fn kept_file(args: &[String], home: Option<OsString>) -> Option<PathBuf> {
         return None;
     }
     let home = home.filter(|home| !home.is_empty())?;
-    Some(PathBuf::from(home).join("Library/Application Support/hangar/workspaces.json"))
+    Some(
+        PathBuf::from(home)
+            .join("Library/Application Support")
+            .join(hangar::instance_name())
+            .join("workspaces.json"),
+    )
 }
 
 #[cfg(test)]

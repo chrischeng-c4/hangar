@@ -2,14 +2,15 @@
 
 Hangar can automatically nudge a Claude Code session when it finishes a turn (`Working -> Done`, non-`BlockKind::Question`) with a plain-text choice or decision question that should have been presented through Claude Code's structured `AskUserQuestion` tool.
 
-## 1. Three-Tier Extensible Feature Flag Model (App → Workspace → Tab)
+## 1. Four-Tier Feature Flags (App → Profile → Workspace → Tab)
 
-Hangar organizes toggleable behaviors under an extensible **Feature Flags** architecture (`GlobalFeatureFlags` at App level, `FeatureOverrides` at Workspace and Tab levels) so future features plug into the same UI list, persistence, and inheritance chain while keeping out-of-the-box defaults clean. `auto_nudge` is the first flag in this list:
+Hangar organizes toggleable behaviors under an extensible **Feature Flags** architecture (`GlobalFeatureFlags` at App level, `FeatureOverrides` at Profile, Workspace and Tab levels) so future features plug into the same UI list, persistence, and inheritance chain while keeping out-of-the-box defaults clean. `auto_nudge` is the first flag in this list:
 
 | Level | UI Surface | Type | Allowed Values | Default | Semantics |
 |---|---|---|---|---|---|
 | **App (Global)** | App Settings (`⌘,` / sidebar `Settings`) → `Feature flags` list | `GlobalFeatureFlags` (`bool` per flag) | `Off` (`false`) / `On` (`true`) | `Off` (`false`) | Out-of-the-box app default (no `Inherit` state at Global). |
-| **Workspace** | Workspace Settings → `Feature flags` list | `FeatureOverrides` (`FeatureFlag` per flag) | `Inherit` / `On` / `Off` | `Inherit` | `Inherit` delegates to App Settings; `On`/`Off` overrides for this workspace. |
+| **Profile** | Profile settings → Feature flags | `FeatureOverrides` | `Inherit` / `On` / `Off` | `Inherit` | Falls back to App Settings. |
+| **Workspace** | Workspace Settings → `Feature flags` list | `FeatureOverrides` (`FeatureFlag` per flag) | `Inherit` / `On` / `Off` | `Inherit` | `Inherit` delegates to the Profile; `On`/`Off` overrides for this workspace. |
 | **Tab** | Tab Settings (Session title header → `Feature flags` list) | `FeatureOverrides` (`FeatureFlag` per flag) | `Inherit` / `On` / `Off` | `Inherit` | `Inherit` delegates to Workspace; `On`/`Off` overrides for this tab. |
 
 ### Effective Resolution
@@ -37,17 +38,19 @@ pub struct FeatureOverrides {
 }
 ```
 
-Resolution order (`18` total combinations of `App (2) × Workspace (3) × Tab (3)`):
+All 54 combinations of App (2) × Profile (3) × Workspace (3) × Tab (3) follow the same rule. Resolve the first explicit value in this order.
 
-1. If `tab.features.auto_nudge != Inherit`: effective value comes from `Tab` (`AutoNudgeSource::Tab`).
-2. Else if `workspace.features.auto_nudge != Inherit`: effective value comes from `Workspace` (`AutoNudgeSource::Workspace`).
-3. Else: effective value comes from `App` (`AutoNudgeSource::Global`).
+1. Tab overrides its workspace.
+2. Workspace overrides its profile.
+3. Profile overrides App Settings.
+4. App Settings provides the final boolean, initially off.
 
-## 2. Persistence (`workspaces.json`, `VERSION = 1`)
+## 2. Persistence (`workspaces.json`, `VERSION = 2`)
 
-All fields are backward- and forward-compatible with existing `VERSION = 1` state files (omitted when all flags are at default):
+Legacy v1 workspaces migrate to Default with profile overrides set to Inherit. Hangar keeps a v1 backup.
 
-- `Saved.features: GlobalFeatureFlags` (`#[serde(default, skip_serializing_if = "GlobalFeatureFlags::is_default")]`)
+- `Saved.features: GlobalFeatureFlags`
+- `SavedDesk.profile.features: FeatureOverrides`
 - `SavedWorkspace.features: FeatureOverrides` (`#[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]`)
 - `SavedTab.features: FeatureOverrides` (`#[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]`)
 
@@ -60,8 +63,8 @@ All fields are backward- and forward-compatible with existing `VERSION = 1` stat
 
 `AutoNudgeEngine` runs inside the background `hangard` PTY daemon (`hangar-auto-nudge` worker thread, `Condvar`-driven, completely off the UI thread).
 
-- **Source of truth**: The 3-tier flags live in GUI state (`Hangar` + `store.rs`). `hangard` maintains `global_enabled: bool` and `session_enabled: HashMap<u64, bool>`.
-- **Sync triggers**: Whenever Global, Workspace, or Tab `auto_nudge` changes, when a new tab attaches, when a tab is reopened, or when GUI re-attaches to an existing `hangard`, GUI sends `SetAutoNudge { global: Option<bool>, sessions: Vec<(u64, bool)> }`.
+- **Source of truth**: The 4-tier flags live in GUI state (`Hangar` + `store.rs`). `hangard` maintains `global_enabled: bool` and `session_enabled: HashMap<u64, bool>`.
+- **Sync triggers**: Whenever Global, Profile, Workspace, or Tab `auto_nudge` changes, when a new tab attaches, when a tab is reopened, or when GUI re-attaches to an existing `hangard`, GUI sends `SetAutoNudge { global: Option<bool>, sessions: Vec<(u64, bool)> }`.
 - **Immediate cancellation on disable**: If a session's effective value transitions `true -> false` while a 1.5s debounce is pending, `AutoNudgeEngine` clears `pending = None` immediately so no stale nudge can fire.
 - **Detached background execution**: When the user quits GUI via the Quit Choice Dialog with **Detach (Keep running in background)**, `hangard` retains each session's last synced effective flag.
 - **Notice feedback loop**: When `hangard` actually sends a nudge, it emits `DaemonEvent::AutoNudgeFired { id, reason, debounce_ms }` so the GUI displays the 40px inline notice strip on that tab.
@@ -96,8 +99,9 @@ Design canvas: **Hangar Design** (Claude Design): https://claude.ai/artifact/1hW
 The screens were ported from the Stitch project `projects/1243902359836146073`. That project is a reference only and is not updated any more.
 
 - **App Settings Dialog (`⌘,` / sidebar `Settings`)**: `Feature flags` section + scalable flag list; each flag has a 2-segment (`Off | On`) control with sensible out-of-the-box defaults.
-- **Workspace Settings Dialog**: Workspace metadata (`Folder`, `Name`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited App Settings value.
-- **Tab Settings Dialog (Context Row tune/settings button or status pill)**: Session title header (`hangar · main · Claude`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited Workspace/App value.
+- **Profile settings** shows the inherited App value and provides Inherit, On and Off.
+- **Workspace Settings Dialog**: Workspace metadata (`Folder`, `Name`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited Profile value.
+- **Tab Settings Dialog (Context Row tune/settings button or status pill)**: Session title header (`hangar · main · Claude`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited Workspace/Profile/App value.
 - **Inline Notice Strip (40px, above terminal pane)**: Shown when `AutoNudgeFired` is received (`Auto-nudged → AskUserQuestion (1.5s)` + `anti-loop 1/1` chip + dismiss `×`).
 - **Quit Choice Dialog**: Lets the user choose **Detach (keep `hangard` sessions alive)** vs **Quit all** vs **Cancel**.
 - **Floating `! <cmd>` Run/Copy Overlay Pill**: Height scaled to `cell_height.clamp(22.0, 28.0)` and vertically centered on `start_row..=end_row` so its midline aligns with the command row.

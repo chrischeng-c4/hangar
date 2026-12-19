@@ -23,22 +23,19 @@ pub(crate) const AGENT_BRIEF: &str = include_str!("../docs/agent-context.md");
 /// Default Unix domain socket path for the current user:
 /// `/tmp/hangar-ctl-<euid>.sock`.
 pub fn default_socket_path() -> PathBuf {
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/hangar-ctl-{uid}.sock"))
+    crate::control::default_socket_path()
 }
 
 /// Resolves the Hangar control socket path from `HANGAR_SOCKET` (when set and
 /// non-empty) or falls back to [`default_socket_path`].
 pub fn socket_path() -> PathBuf {
-    std::env::var_os("HANGAR_SOCKET")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_socket_path)
+    crate::control::client_socket_path()
 }
 
 fn env_default_workspace() -> Option<String> {
     std::env::var("HANGAR_WORKSPACE")
         .ok()
+        .filter(|_| crate::is_tab_owner(&socket_path(), "HANGAR_TAB_SOCKET"))
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
@@ -68,6 +65,24 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
         .set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|err| format!("Failed to configure socket write timeout: {err}"))?;
 
+    let mut params = params;
+    if let Some(obj) = params.as_object_mut() {
+        // Session scope comes from the client process, not MCP arguments.
+        obj.remove("_caller");
+        // Another instance must treat this tab as an external client.
+        let owned = crate::is_tab_owner(socket, "HANGAR_TAB_SOCKET");
+        if let (true, Ok(profile), Ok(id)) = (
+            owned,
+            std::env::var("HANGAR_PROFILE_ID"),
+            std::env::var("HANGAR_SESSION_ID"),
+        ) {
+            let id = id.parse::<u64>().map_err(|_| "Invalid calling session")?;
+            obj.insert(
+                "_caller".into(),
+                json!({"session_id":id,"profile_id":profile}),
+            );
+        }
+    }
     let payload = json!({
         "id": 1,
         "method": method,
@@ -114,6 +129,7 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelpTopic {
     Main,
+    Pipeline,
     Agent,
     Tty,
     Workspace,
@@ -133,6 +149,7 @@ pub struct RpcCall {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Help(HelpTopic),
+    Pipeline(Vec<String>),
     Tty(Vec<String>),
     Version { json: bool },
     Mcp,
@@ -182,6 +199,18 @@ fn execute_parsed<W: Write, E: Write>(
     match parsed {
         Ok(Command::Help(topic)) => {
             let _ = write!(stdout, "{}", help_text(topic));
+            if crate::hive::enabled() {
+                let _ = match topic {
+                    HelpTopic::Main => write!(
+                        stdout,
+                        "\nHIVE PREVIEW:\n  hangar pipeline <subcommand>    Submit and monitor local Hive workflows\n"
+                    ),
+                    HelpTopic::Agent => {
+                        write!(stdout, "\n{}", include_str!("../docs/agent-pipeline.md"))
+                    }
+                    _ => Ok(()),
+                };
+            }
             0
         }
         Ok(Command::Version { json }) => {
@@ -197,6 +226,9 @@ fn execute_parsed<W: Write, E: Write>(
                 });
                 for (name, version) in versions {
                     info[name.to_ascii_lowercase()] = json!(version);
+                }
+                if crate::instance_name() != "hangar" {
+                    info["instance"] = json!(crate::instance_name());
                 }
                 if let Some(sha) = versions[0].1.git_sha {
                     info["rush"]["git_sha"] = json!(sha.trim_end_matches("-dirty"));
@@ -219,6 +251,20 @@ fn execute_parsed<W: Write, E: Write>(
             Err(err) => {
                 let _ = writeln!(stderr, "hangar tty: {err}");
                 125
+            }
+        },
+        Ok(Command::Pipeline(_)) if !crate::hive::enabled() => {
+            let _ = writeln!(stderr, "hangar pipeline: {}", crate::hive::DISABLED);
+            1
+        }
+        Ok(Command::Pipeline(args)) => match crate::hive::cli::execute(&args) {
+            Ok(output) => {
+                let _ = writeln!(stdout, "{output}");
+                0
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "hangar pipeline: {err}");
+                1
             }
         },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
@@ -244,6 +290,10 @@ pub fn parse_command(
     match sub {
         "help" | "--help" | "-h" => Some(parse_help(rest)),
         "version" | "--version" | "-V" => Some(parse_version(rest)),
+        "pipeline" => Some(Ok(match rest.first().map(String::as_str) {
+            None | Some("help" | "-h" | "--help") => Command::Help(HelpTopic::Pipeline),
+            _ => Command::Pipeline(rest.to_vec()),
+        })),
         "tty" => Some(match rest {
             [help] if matches!(help.as_str(), "--help" | "-h") => Ok(Command::Help(HelpTopic::Tty)),
             [sep, program, ..] if sep == "--" && !program.is_empty() => {
@@ -252,12 +302,36 @@ pub fn parse_command(
             _ => Err(help_text(HelpTopic::Tty).to_owned()),
         }),
         "mcp" => Some(parse_mcp(rest)),
+        "profile" => Some(parse_profile(rest)),
         "config" => Some(parse_config(rest)),
         "msg" => Some(parse_msg(rest, default_ws)),
         "ws" | "workspace" => Some(parse_ws(rest, default_ws)),
         "tab" => Some(parse_tab(rest, default_ws)),
         _ => None,
     }
+}
+
+fn parse_profile(args: &[String]) -> Result<Command, String> {
+    let words: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|v| *v != "--json")
+        .collect();
+    let (method, params) = match words.as_slice() {
+        ["list"] => ("profile.list", json!({})),
+        ["current"] => ("profile.current", json!({})),
+        ["select", id] => ("profile.select", json!({"profile":id})),
+        _ => {
+            return Err(
+                "Usage: hangar profile list | current | select <name-or-id> [--json]".into(),
+            )
+        }
+    };
+    Ok(Command::Rpc(RpcCall {
+        method,
+        params,
+        json: args.iter().any(|v| v == "--json"),
+    }))
 }
 
 fn parse_version(args: &[String]) -> Result<Command, String> {
@@ -279,6 +353,7 @@ fn parse_help(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         None => Ok(Command::Help(HelpTopic::Main)),
         Some("agent") if args.len() == 1 => Ok(Command::Help(HelpTopic::Agent)),
+        Some("pipeline") if args.len() == 1 => Ok(Command::Help(HelpTopic::Pipeline)),
         Some("tty") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tty)),
         Some("ws" | "workspace") if args.len() == 1 => Ok(Command::Help(HelpTopic::Workspace)),
         Some("tab") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tab)),
@@ -383,6 +458,7 @@ fn parse_ws_create(args: &[String]) -> Result<Command, String> {
     let mut folder: Option<String> = None;
     let mut name: Option<String> = None;
     let mut bg = false;
+    let mut layout = None;
     let mut json_out = false;
     let mut end_of_flags = false;
     let mut i = 0;
@@ -394,6 +470,15 @@ fn parse_ws_create(args: &[String]) -> Result<Command, String> {
                 "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
                 "--" => {
                     end_of_flags = true;
+                    i += 1;
+                    continue;
+                }
+                "--worktree-layout" => {
+                    layout = Some(take_value(args, &mut i, arg)?);
+                    continue;
+                }
+                _ if arg.starts_with("--worktree-layout=") => {
+                    layout = Some(arg["--worktree-layout=".len()..].to_owned());
                     i += 1;
                     continue;
                 }
@@ -418,7 +503,7 @@ fn parse_ws_create(args: &[String]) -> Result<Command, String> {
                 }
                 _ if arg.starts_with('-') => {
                     return Err(format!(
-                        "unknown flag '{arg}' for 'hangar ws create'. Usage: hangar ws create <folder> [--name <name>] [--bg] [--json]"
+                        "unknown flag '{arg}' for 'hangar ws create'. Usage: hangar ws create <folder> [--name <name>] [--worktree-layout grouped|alongside] [--bg] [--json]"
                     ));
                 }
                 _ => {}
@@ -429,20 +514,24 @@ fn parse_ws_create(args: &[String]) -> Result<Command, String> {
             folder = Some(arg.to_owned());
         } else {
             return Err(format!(
-                "unexpected positional argument '{arg}' for 'hangar ws create'. Usage: hangar ws create <folder> [--name <name>] [--bg] [--json]"
+                "unexpected positional argument '{arg}' for 'hangar ws create'. Usage: hangar ws create <folder> [--name <name>] [--worktree-layout grouped|alongside] [--bg] [--json]"
             ));
         }
         i += 1;
     }
 
     let folder = folder.ok_or_else(|| {
-        "missing required argument <folder>. Usage: hangar ws create <folder> [--name <name>] [--bg] [--json]".to_owned()
+        "missing required argument <folder>. Usage: hangar ws create <folder> [--name <name>] [--worktree-layout grouped|alongside] [--bg] [--json]".to_owned()
     })?;
     if folder.trim().is_empty() {
         return Err("<folder> cannot be empty.".to_owned());
     }
 
     let mut params = Map::new();
+    if let Some(mode) = layout {
+        crate::discover::WorktreeLayout::parse(&mode)?;
+        params.insert("worktree_layout".into(), Value::String(mode));
+    }
     params.insert("folder".to_owned(), Value::String(folder));
     if let Some(name) = name {
         params.insert("name".to_owned(), Value::String(name));
@@ -463,6 +552,7 @@ fn parse_ws_update(args: &[String], default_ws: Option<&str>) -> Result<Command,
     let mut name: Option<String> = None;
     let mut folder: Option<String> = None;
     let mut auto_nudge: Option<String> = None;
+    let mut layout = None;
     let mut json_out = false;
     let mut end_of_flags = false;
     let mut i = 0;
@@ -474,6 +564,15 @@ fn parse_ws_update(args: &[String], default_ws: Option<&str>) -> Result<Command,
                 "--help" | "-h" => return Ok(Command::Help(HelpTopic::Workspace)),
                 "--" => {
                     end_of_flags = true;
+                    i += 1;
+                    continue;
+                }
+                "--worktree-layout" => {
+                    layout = Some(take_value(args, &mut i, arg)?);
+                    continue;
+                }
+                _ if arg.starts_with("--worktree-layout=") => {
+                    layout = Some(arg["--worktree-layout=".len()..].to_owned());
                     i += 1;
                     continue;
                 }
@@ -529,7 +628,7 @@ fn parse_ws_update(args: &[String], default_ws: Option<&str>) -> Result<Command,
                 }
                 _ if arg.starts_with('-') => {
                     return Err(format!(
-                        "unknown flag '{arg}' for 'hangar ws update'. Usage: hangar ws update [workspace] [--name <name>] [--folder <dir>] [--auto-nudge inherit|on|off] [--json]"
+                        "unknown flag '{arg}' for 'hangar ws update'. Usage: hangar ws update [workspace] [--name <name>] [--worktree-layout grouped|alongside] [--folder <dir>] [--auto-nudge inherit|on|off] [--json]"
                     ));
                 }
                 _ => {}
@@ -539,9 +638,9 @@ fn parse_ws_update(args: &[String], default_ws: Option<&str>) -> Result<Command,
         i += 1;
     }
 
-    if name.is_none() && folder.is_none() && auto_nudge.is_none() {
+    if layout.is_none() && name.is_none() && folder.is_none() && auto_nudge.is_none() {
         return Err(
-            "missing update flag: specify at least one of --name <name>, --folder <dir>, or --auto-nudge <inherit|on|off>."
+            "missing update flag: specify at least one of --name <name>, --folder <dir>, --worktree-layout grouped|alongside, or --auto-nudge <inherit|on|off>."
                 .to_owned(),
         );
     }
@@ -553,6 +652,10 @@ fn parse_ws_update(args: &[String], default_ws: Option<&str>) -> Result<Command,
 
     let resolved = workspace.or_else(|| default_ws.map(str::to_owned));
     let mut params = Map::new();
+    if let Some(mode) = layout {
+        crate::discover::WorktreeLayout::parse(&mode)?;
+        params.insert("worktree_layout".into(), Value::String(mode));
+    }
     if let Some(ws) = resolved {
         params.insert("workspace".to_owned(), workspace_param(&ws));
     }
@@ -958,6 +1061,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     let mut workspace: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut worktree: Option<String> = None;
+    let mut auth_source = None;
     let mut branch: Option<String> = None;
     let mut base: Option<String> = None;
     let mut cmd: Option<String> = None;
@@ -991,6 +1095,13 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             }
             "--cwd" => {
                 cwd = Some(take_value(args, &mut i, "--cwd")?);
+            }
+            "--auth-source" => {
+                auth_source = Some(take_value(args, &mut i, arg)?);
+            }
+            _ if arg.starts_with("--auth-source=") => {
+                auth_source = Some(arg["--auth-source=".len()..].into());
+                i += 1;
             }
             "--worktree" => {
                 worktree = Some(take_value(args, &mut i, "--worktree")?);
@@ -1042,7 +1153,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             }
             other => {
                 return Err(format!(
-                    "unexpected argument '{other}' for 'hangar tab open'. Usage: hangar tab open [--ws <ws>] [--cwd <dir>] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--reuse] [--bg] [--json]"
+                    "unexpected argument '{other}' for 'hangar tab open'. Usage: hangar tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--reuse] [--bg] [--json]"
                 ));
             }
         }
@@ -1055,6 +1166,12 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     }
     if let Some(cwd) = cwd {
         params.insert("cwd".to_owned(), Value::String(cwd));
+    }
+    if let Some(source) = auth_source {
+        if !matches!(source.as_str(), "native" | "oauth" | "api_key") {
+            return Err("Use native, oauth or api_key".into());
+        }
+        params.insert("auth_source".into(), Value::String(source));
     }
     if let Some(worktree) = worktree {
         params.insert("worktree".to_owned(), Value::String(worktree));
@@ -1731,7 +1848,8 @@ fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
                 params.insert("caller_workspace".to_owned(), Value::String(ws.to_owned()));
             }
             if let Ok(sid) = std::env::var("HANGAR_SESSION_ID") {
-                if let Ok(id) = sid.parse::<u64>() {
+                let owned = crate::is_tab_owner(&socket_path(), "HANGAR_TAB_SOCKET");
+                if let (true, Ok(id)) = (owned, sid.parse::<u64>()) {
                     params.insert("from_session_id".to_owned(), Value::from(id));
                 }
             }
@@ -1829,6 +1947,16 @@ fn execute_rpc<W: Write, E: Write>(
 
 fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
     match method {
+        "profile.current" | "profile.select" => format_profile(result, true, out),
+        "profile.list" => {
+            if let Some(profiles) = result["profiles"].as_array() {
+                for profile in profiles {
+                    format_profile(profile, profile["profile_id"] == result["selected"], out);
+                }
+            } else {
+                write_pretty_fallback(result, out);
+            }
+        }
         "workspace.list" => format_workspace_list(result, out),
         "workspace.create" => format_workspace_create(result, out),
         "workspace.update" => format_workspace_update(result, out),
@@ -1851,6 +1979,19 @@ fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
         "tab.send" => format_tab_action("Sent input to", result, out),
         _ => write_pretty_fallback(result, out),
     }
+}
+
+fn format_profile<W: Write>(profile: &Value, selected: bool, out: &mut W) {
+    let marker = if selected { "*" } else { " " };
+    let name = profile["name"].as_str().unwrap_or("?");
+    let id = profile["profile_id"].as_str().unwrap_or("?");
+    let source = profile["auth_source"].as_str().unwrap_or("?");
+    let count = profile["workspace_count"].as_u64().unwrap_or(0);
+    let waiting = profile["waiting"].as_u64().unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "{marker} {name} ({id})  {source}  workspaces={count}  waiting={waiting}"
+    );
 }
 
 fn format_workspace_list<W: Write>(result: &Value, out: &mut W) {
@@ -2243,6 +2384,8 @@ fn format_tab_status<W: Write>(result: &Value, out: &mut W) {
     };
     let fields = [
         "session_id",
+        "profile_id",
+        "auth_source",
         "tab_id",
         "workspace",
         "index",
@@ -2309,6 +2452,10 @@ fn write_pretty_fallback<W: Write>(result: &Value, out: &mut W) {
 /// Returns usage text for the given [`HelpTopic`].
 pub fn help_text(topic: HelpTopic) -> &'static str {
     match topic {
+        HelpTopic::Pipeline if !crate::hive::enabled() => {
+            "Hive pipelines are off in this Hangar. Use scripts/hive-preview to try them.\n"
+        }
+        HelpTopic::Pipeline => crate::hive::cli::HELP,
         HelpTopic::Main => concat!(
             "hangar — terminal for running many AI coding agents side by side\n\n",
             "USAGE:\n",
@@ -2320,10 +2467,11 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  hangar mcp                      Run MCP JSON-RPC 2.0 server over stdio\n",
             "  hangar help agent               Coordinate workspaces, tabs, and agents\n",
             "  hangar help [ws|tab|mcp]        Show help\n\n",
+            "  hangar profile list | current | select <name-or-id> [--json]\n",
             "WORKSPACE COMMANDS:\n",
             "  hangar ws list [--json]\n",
-            "  hangar ws create <folder> [--name <name>] [--bg] [--json]\n",
-            "  hangar ws update [workspace] [--name <name>] [--folder <dir>] [--json]\n",
+            "  hangar ws create <folder> [--name <name>] [--worktree-layout grouped|alongside] [--bg] [--json]\n",
+            "  hangar ws update [workspace] [--name <name>] [--worktree-layout grouped|alongside] [--folder <dir>] [--json]\n",
             "  hangar ws select <workspace> [--json]\n",
             "  hangar ws pin <workspace> [--unpin | --toggle] [--json]\n",
             "  hangar ws unpin <workspace> [--json]\n",
@@ -2332,7 +2480,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  hangar ws discover [workspace] [--json]\n\n",
             "TAB COMMANDS:\n",
             "  hangar tab list [--ws <ws>] [--json]\n",
-            "  hangar tab open [--ws <ws>] [--cwd <dir>] [--worktree <name>]\n",
+            "  hangar tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>]\n",
             "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
             "                  [--reuse] [--bg] [--json]\n",
             "  hangar tab focus <id> [--json]\n",
@@ -2369,8 +2517,8 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Workspace => concat!(
             "USAGE:\n",
             "  hangar ws list [--json]\n",
-            "  hangar ws create <folder> [--name <name>] [--bg] [--json]\n",
-            "  hangar ws update [workspace] [--name <name>] [--folder <dir>] [--json]\n",
+            "  hangar ws create <folder> [--name <name>] [--worktree-layout grouped|alongside] [--bg] [--json]\n",
+            "  hangar ws update [workspace] [--name <name>] [--worktree-layout grouped|alongside] [--folder <dir>] [--json]\n",
             "  hangar ws select <workspace> [--json]\n",
             "  hangar ws pin <workspace> [--unpin | --toggle] [--json]\n",
             "  hangar ws unpin <workspace> [--json]\n",
@@ -2381,7 +2529,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Tab => concat!(
             "USAGE:\n",
             "  hangar tab list [--ws <ws>] [--json]\n",
-            "  hangar tab open [--ws <ws>] [--cwd <dir>] [--worktree <name>]\n",
+            "  hangar tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>]\n",
             "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
             "                  [--reuse] [--bg] [--json]\n",
             "  hangar tab focus <id> [--json]\n",
@@ -2400,7 +2548,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "USAGE:\n",
             "  hangar mcp\n\n",
             "Runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdin/stdout,\n",
-            "forwarding tool calls to the running Hangar instance via HANGAR_SOCKET\n",
+            "using the control socket in HANGAR_SOCKET\n",
             "(default: /tmp/hangar-ctl-<uid>.sock).\n",
         ),
     }

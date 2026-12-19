@@ -149,6 +149,7 @@ pub(crate) enum Tab {
 }
 
 pub(crate) struct Sessions {
+    pub(crate) background_request: Cell<bool>,
     tabs: RefCell<BTreeMap<SessionId, Tab>>,
     pub(crate) tty_jobs: RefCell<BTreeMap<SessionId, crate::tty::Job>>,
     next_tty: Cell<SessionId>,
@@ -344,6 +345,7 @@ impl Sessions {
             .ok()
         });
         Self {
+            background_request: Cell::new(false),
             tabs: RefCell::default(),
             parked: RefCell::default(),
             undo_grace: Cell::new(DEFAULT_UNDO_GRACE),
@@ -398,6 +400,22 @@ impl Sessions {
         self.daemon.as_ref().map(|d| d.daemon_pid)
     }
 
+    pub fn check_profile_idle(&self, id: &str) -> Result<(), String> {
+        if let Some(d) = &self.daemon {
+            d.client
+                // The window may have been started from a tab of another
+                // instance. Never use that inherited identity here.
+                .pipeline_for(
+                    crate::hive::Request::CheckIdle {
+                        profile_id: id.to_owned(),
+                    },
+                    Some(Default::default()),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
     pub fn daemon_status(&self) -> Option<DaemonStatus> {
         self.daemon.as_ref()?.client.status().ok()
     }
@@ -444,7 +462,7 @@ impl Sessions {
             transport,
             self.clipboard.clone(),
         );
-        self.watch_claude(info.id, &live);
+        self.watch_claude(info.id, &live, &info.binding);
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
@@ -469,6 +487,7 @@ impl Sessions {
         session.live = Some(info.id);
         session.path = Some(info.folder.clone());
         session.exit = info.exit;
+        session.auth_source = info.binding.auth_source;
         session.block_kind = info.status.as_ref().and_then(|r| r.kind);
         session.task_title = info.status.as_ref().and_then(|r| r.title.clone());
         session.task_message = info.status.as_ref().and_then(|r| r.message.clone());
@@ -581,6 +600,7 @@ impl Sessions {
         session.features.auto_nudge = crate::FeatureFlag::Off;
         session.session_name = Some("Interactive TTY".into());
         let mut options = options.env("HANGAR_SESSION_ID", id.to_string());
+        crate::record_tab_owner(&mut options.env);
         tab_id::set_in(&mut options.env, &session.tab_id);
         let live = self.start_local(id, options, true)?;
         self.tabs.borrow_mut().insert(
@@ -596,18 +616,15 @@ impl Sessions {
     /// Starts a shell, in `folder` if one is given, and returns the tab that
     /// shows it. Injects `HANGAR_SESSION_ID`, `HANGAR_WORKSPACE` (when known),
     /// and `HANGAR_SOCKET` (when the control server is active).
+    #[cfg(test)]
     pub fn open(&self, folder: Option<&Path>, workspace_name: Option<&str>) -> Session {
-        self.open_as(&tab_id::new(), folder, workspace_name)
-    }
-
-    /// [`Sessions::open`] for a tab that has an id already.
-    pub(crate) fn open_as(
-        &self,
-        tab: &str,
-        folder: Option<&Path>,
-        workspace_name: Option<&str>,
-    ) -> Session {
-        self.start_in(tab, folder, workspace_name, true)
+        self.start_in(
+            &tab_id::new(),
+            folder,
+            workspace_name,
+            true,
+            &Default::default(),
+        )
     }
 
     /// Starts a shell in `folder` with explicit initial visibility (`visible =
@@ -618,13 +635,17 @@ impl Sessions {
         folder: Option<&Path>,
         workspace_name: Option<&str>,
         visible: bool,
+        binding: &crate::profiles::Binding,
     ) -> Session {
         if self.daemon.is_some() {
-            return self.open_in_daemon(tab_id, folder, workspace_name.unwrap_or(""));
+            let mut session =
+                self.open_in_daemon(tab_id, folder, workspace_name.unwrap_or(""), binding);
+            session.auth_source = binding.auth_source;
+            return session;
         }
         let id = self.next.get();
         self.next.set(id + 1);
-        let tab = match self.start(id, tab_id, folder, workspace_name, visible) {
+        let tab = match self.start(id, tab_id, folder, workspace_name, visible, binding) {
             Ok(tab) => tab,
             Err(error) => Tab::Failed(error.into()),
         };
@@ -646,10 +667,17 @@ impl Sessions {
         session.tab_id = tab_id.to_owned();
         session.live = Some(id);
         session.path = path;
+        session.auth_source = binding.auth_source;
         session
     }
 
-    fn open_in_daemon(&self, tab_id: &str, folder: Option<&Path>, workspace: &str) -> Session {
+    fn open_in_daemon(
+        &self,
+        tab_id: &str,
+        folder: Option<&Path>,
+        workspace: &str,
+        binding: &crate::profiles::Binding,
+    ) -> Session {
         let Some(daemon) = &self.daemon else {
             unreachable!("checked by caller");
         };
@@ -659,11 +687,12 @@ impl Sessions {
             }
             crate::ensure_rush_login_arg(&mut launch);
             tab_id::set_in(&mut launch.options.env, tab_id);
-            let req = SpawnSessionRequest::from_options(
+            let mut req = SpawnSessionRequest::from_options(
                 workspace.to_owned(),
                 launch.options,
                 launch.fallback,
             );
+            req.binding = binding.clone();
             daemon
                 .client
                 .spawn_session(req)
@@ -708,6 +737,7 @@ impl Sessions {
         folder: Option<&Path>,
         workspace_name: Option<&str>,
         visible: bool,
+        binding: &crate::profiles::Binding,
     ) -> Result<Tab, String> {
         let mut launch = (self.launch)()?;
         if let Some(folder) = folder {
@@ -728,6 +758,7 @@ impl Sessions {
                 transport::default_control_socket_path().into_os_string(),
             ));
         }
+        crate::record_tab_owner(&mut launch.options.env);
         launch
             .options
             .env
@@ -749,6 +780,7 @@ impl Sessions {
                 }
             }
         }
+        binding.prepare_shell(&mut launch.options)?;
         let fallback = launch.fallback.then(|| launch.options.program.clone());
         let live = self.start_local(id, launch.options, visible)?;
         Ok(Tab::Running { live, fallback })
@@ -802,9 +834,14 @@ impl Sessions {
     }
 
     /// Puts a daemon-backed tab under the Claude scanner, and asks for a pass.
-    fn watch_claude(&self, id: SessionId, live: &Live) {
+    fn watch_claude(&self, id: SessionId, live: &Live, binding: &crate::profiles::Binding) {
         if let Some(scan) = &self.claude_scan {
-            scan.scanner().register(id, live.claude_slot());
+            // `Default` uses the scanner's own folder, which tests can replace.
+            let dir = (binding.profile_id != crate::profiles::DEFAULT)
+                .then(|| binding.directory())
+                .flatten()
+                .map(|dir| dir.join("sessions"));
+            scan.scanner().register_in(id, live.claude_slot(), dir);
             scan.request();
         }
     }
@@ -1047,6 +1084,9 @@ impl Sessions {
 
     /// Gives the keyboard to the terminal of `id`, if it has one.
     pub fn focus(&self, id: Option<SessionId>) {
+        if self.background_request.get() {
+            return;
+        }
         if let Some(live) = id.and_then(|id| self.live(id)) {
             live.focus();
         }
@@ -1054,6 +1094,9 @@ impl Sessions {
 
     /// Says which session the window shows.
     pub fn show(&self, visible: Option<SessionId>) {
+        if self.background_request.get() {
+            return;
+        }
         if let Some(sampler) = &self.sys_metrics {
             sampler.set_shown(visible);
         }

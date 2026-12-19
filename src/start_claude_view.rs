@@ -1,6 +1,7 @@
 //! The shell content of the Inspector that types into the shell (#75): Start
 //! Claude with a session name, and Resume of a recent session.
 
+use std::path::Path;
 use std::time::SystemTime;
 
 use std::cell::RefCell;
@@ -214,7 +215,8 @@ fn start(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
     );
     let edited = app.shell_panel.names.get(&session.tab_id);
     let name = edited.unwrap_or(&proposal.name);
-    let line = start_line(name);
+    let auth = session.auth_source;
+    let line = start_line(name).map(|line| auth.claude_line(&line));
     let off = match facts {
         Some(facts) => reason(facts.prompt),
         None => reason(Prompt::Unsure),
@@ -356,8 +358,12 @@ fn recent(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> Option<V> 
         )
         .children([medium("Resume", 12., color)]);
         let (tab, id) = (session.tab_id.clone(), id.clone());
+        let auth = session.auth_source;
         // Another tab may have opened the session since the list was made.
-        let line = move || state.0.with(|hangar| resume_now(hangar, &tab, &id));
+        let line = move || {
+            let line = state.0.with(|hangar| resume_now(hangar, &tab, &id));
+            line.map(|line| auth.claude_line(&line))
+        };
         let button = typing(button, off.is_some(), line, session, app, ui);
         let label = group(
             "",
@@ -401,6 +407,7 @@ pub(crate) fn watch(
 ) {
     let (found, facts) = cx.channel::<(String, Facts)>();
     let projects = sessions.home().map(|home| home.join(".claude/projects"));
+    let home = sessions.home().map(Path::to_path_buf);
     let ask = start_worker(projects, move |tab, facts| {
         found.send((tab, facts));
     });
@@ -413,15 +420,24 @@ pub(crate) fn watch(
                 .inspected()
                 .filter(|s| s.program == Program::Shell && s.exit.is_none())?;
             let open = open_elsewhere(hangar, &session.tab_id);
+            // `Default` uses the worker's folder.
+            let binding = crate::profiles::Binding {
+                profile_id: hangar.profile.id.clone(),
+                auth_source: session.auth_source,
+            };
             Some((
                 session.tab_id.clone(),
                 session.path.clone(),
                 session.live?,
                 open,
+                (!hangar.profile.native()).then_some(binding),
             ))
         });
-        let next = shown.and_then(|(tab_id, folder, live, open)| {
+        let next = shown.and_then(|(tab_id, folder, live, open, binding)| {
             Some(Watch {
+                projects: binding
+                    .zip(home.as_deref())
+                    .map(|(binding, home)| binding.config(home).join("projects")),
                 tab_id,
                 folder,
                 open,

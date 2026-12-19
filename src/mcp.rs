@@ -132,8 +132,13 @@ fn handle_initialize(params: Option<&Value>) -> Value {
         "instructions": format!(
             "{}\nUse `hangar_list_workspaces` and `hangar_discover_workspace` to locate repositories. \
              Check `hangar_list_tabs` and `hangar_tab_status` before opening a new tab with `hangar_open_tab` (focus=false for background). \
-             Both `hangar_send_message` and `hangar_send_input` submit live input by default.",
+             Both `hangar_send_message` and `hangar_send_input` submit live input by default.{}",
             crate::cli::AGENT_BRIEF,
+            if crate::hive::enabled() {
+                concat!("\n", include_str!("../docs/agent-pipeline.md"))
+            } else {
+                ""
+            },
         ),
         "capabilities": {
             "tools": {}
@@ -162,7 +167,10 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         );
     };
 
-    let Some(rpc_method) = tool_to_rpc_method(tool_name) else {
+    let pipeline = tool_name
+        .strip_prefix("hangar_pipeline_")
+        .filter(|_| crate::hive::enabled());
+    let Some(rpc_method) = tool_to_rpc_method(tool_name).or(pipeline) else {
         return jsonrpc_error(
             id,
             ERR_INVALID_PARAMS,
@@ -185,7 +193,11 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         return jsonrpc_result(id, tool_error_result(&validation_err));
     }
 
-    match send_request(socket, rpc_method, Value::Object(args_obj)) {
+    let result = match pipeline {
+        Some(action) => crate::hive::cli::mcp(action, Value::Object(args_obj)),
+        None => send_request(socket, rpc_method, Value::Object(args_obj)),
+    };
+    match result {
         Ok(result) => {
             let text = format_tool_output(tool_name, &result);
             jsonrpc_result(
@@ -232,6 +244,9 @@ fn format_tool_output(tool_name: &str, result: &Value) -> String {
 
 fn tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
     match tool_name {
+        "hangar_list_profiles" => Some("profile.list"),
+        "hangar_current_profile" => Some("profile.current"),
+        "hangar_select_profile" => Some("profile.select"),
         "hangar_config_auto_nudge" => Some("config.auto_nudge"),
         "hangar_list_workspaces" => Some("workspace.list"),
         "hangar_create_workspace" => Some("workspace.create"),
@@ -262,6 +277,7 @@ fn tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
 
 fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), String> {
     match tool_name {
+        "hangar_select_profile" => require_string(args, "profile", tool_name)?,
         "hangar_create_workspace" => {
             require_string(args, "folder", tool_name)?;
         }
@@ -288,9 +304,10 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
                 Some(Value::String(_)) => true,
                 Some(_) => return Err(format!("'auto_nudge' for {tool_name} must be a string.")),
             };
-            if !has_name && !has_folder && !has_auto_nudge {
+            if !has_name && !has_folder && !has_auto_nudge && !args.contains_key("worktree_layout")
+            {
                 return Err(format!(
-                    "{tool_name} requires at least one of 'name', 'folder', or 'auto_nudge'."
+                    "{tool_name} requires at least one of 'name', 'folder', 'auto_nudge' or 'worktree_layout'."
                 ));
             }
         }
@@ -460,9 +477,12 @@ fn workspace_selector_schema(description: &str) -> Value {
     })
 }
 
-/// Returns the JSON Schema definitions for all 24 Hangar MCP tools.
+/// Returns the JSON Schema definitions for Hangar MCP tools.
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
+        {"name":"hangar_list_profiles","description":"List Hangar profiles visible to the caller.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"hangar_current_profile","description":"Show the calling Hangar profile and its default authentication source.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"hangar_select_profile","description":"Select a profile by name or ID from outside a tab.","inputSchema":{"type":"object","properties":{"profile":{"type":"string"}},"required":["profile"],"additionalProperties":false}},
         {
             "name": "hangar_list_workspaces",
             "description": "List all Hangar workspaces with their index, name, folder, selection, pinned state, tab sort mode, tab counts, repository kind, and overall workspace sort mode.",
@@ -478,6 +498,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "worktree_layout": {"type":"string","enum":["grouped","alongside"]},
                     "folder": {
                         "type": "string",
                         "description": "Path to the workspace root folder (supports '~' expansion)."
@@ -501,6 +522,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "worktree_layout": {"type":"string","enum":["grouped","alongside"]},
                     "workspace": workspace_selector_schema("Optional workspace name or 0-based index to update; defaults to the currently selected workspace."),
                     "name": {
                         "type": "string",
@@ -586,6 +608,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "auth_source":{"type":"string","enum":["native","oauth","api_key"]},
                     "workspace": workspace_selector_schema("Target workspace name or 0-based index; defaults to the currently selected workspace."),
                     "cwd": {
                         "type": "string",
@@ -593,7 +616,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "worktree": {
                         "type": "string",
-                        "description": "Sibling git worktree name to create or reuse under '../<repo>-wt/<worktree>'."
+                        "description": "Git worktree name to create or reuse using the workspace worktree_layout."
                     },
                     "branch": {
                         "type": "string",
@@ -873,5 +896,12 @@ pub fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         }
-    ])
+    ]);
+    if crate::hive::enabled() {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .extend(crate::hive::cli::tools());
+    }
+    tools
 }

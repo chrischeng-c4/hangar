@@ -1,0 +1,527 @@
+//! The window of a new Hangar while the hangard of the previous version runs
+//! the tabs. It reads only what every protocol has (`status` and `shutdown`)
+//! and the saved file, and it changes neither until the user confirms.
+
+use std::cell::{Cell, RefCell};
+use std::io::ErrorKind;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use surface::{Align, Color, Insets, Length, Node, Role, Style};
+use surface_app::{CursorStyle, ModalDismissal, Queue, View};
+use surface_material::MaterialSymbol;
+use weave_desktop::{action, Action, WeaveApp};
+use weave_reactive::{signal, ReadSignal, WriteSignal};
+
+use crate::daemon_client::DaemonClient;
+use crate::look::*;
+use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
+
+const WIDTH: f32 = 600.;
+
+/// How long the old hangard may take to stop all its tabs.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What can be known about the tabs. `None` is a number that nothing gave.
+#[derive(Clone, Copy)]
+struct Counts {
+    running: Option<usize>,
+    saved: Option<Saved>,
+}
+
+/// The saved tabs of every profile.
+#[derive(Clone, Copy)]
+struct Saved {
+    resumable: usize,
+    others: usize,
+}
+
+#[derive(Clone, Default)]
+struct Upgrade {
+    confirm: bool,
+    stopping: bool,
+    error: Option<String>,
+}
+
+type Shared = (ReadSignal<Upgrade>, WriteSignal<Upgrade>);
+type Close = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+
+fn running_tabs(socket: &Path) -> Option<usize> {
+    let status = DaemonClient::connect_any_version(socket)
+        .and_then(|client| client.status())
+        .ok()?;
+    Some(status.sessions.len())
+}
+
+fn saved_tabs(file: &Path) -> Option<Saved> {
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let desks = std::iter::once(&saved).chain(saved["inactive"].as_array().into_iter().flatten());
+    let (resumable, others): (Vec<_>, Vec<_>) = desks
+        .flat_map(|desk| desk["workspaces"].as_array().into_iter().flatten())
+        .flat_map(|workspace| workspace["tabs"].as_array().into_iter().flatten())
+        .partition(|tab| tab["claude_session_id"].is_string());
+    Some(Saved {
+        resumable: resumable.len(),
+        others: others.len(),
+    })
+}
+
+/// Nothing listens at `socket`: it is gone, or a dead daemon left it.
+fn gone(socket: &Path) -> bool {
+    !socket.exists()
+        || UnixStream::connect(socket).is_err_and(|err| err.kind() == ErrorKind::ConnectionRefused)
+}
+
+/// Stops the old daemon and waits until its socket is gone.
+fn stop(socket: &Path) -> Result<(), String> {
+    if gone(socket) {
+        return Ok(());
+    }
+    let failed = |err: std::io::Error| format!("Could not stop hangard: {err}");
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    let sent = DaemonClient::connect_any_version(socket).and_then(|client| client.shutdown());
+    // A refusal is final. A lost or late answer is not: a daemon that is busy
+    // stopping its tabs may give none.
+    match sent {
+        Err(err) if err.kind() == ErrorKind::Other => return Err(failed(err)),
+        _ => {}
+    }
+    while socket.exists() {
+        if Instant::now() >= deadline {
+            return Err("Could not stop hangard: it is still running. Try again.".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+/// Opens this version of Hangar again, which starts its own hangard.
+pub(crate) fn relaunch() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    // `open -n` keeps the identity of the app bundle.
+    let bundle = exe
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|e| e == "app"));
+    let started = match bundle {
+        Some(bundle) => Command::new("/usr/bin/open").arg("-n").arg(bundle).spawn(),
+        None => Command::new(&exe).args(std::env::args_os().skip(1)).spawn(),
+    };
+    if let Err(err) = started {
+        eprintln!("hangar: could not reopen: {err}");
+    }
+}
+
+pub(crate) fn app(
+    wake: impl Fn() + Send + Sync + 'static,
+    socket: PathBuf,
+    file: Option<PathBuf>,
+    relaunch: impl Fn() + 'static,
+) -> WeaveApp {
+    let counts = Counts {
+        running: running_tabs(&socket),
+        saved: file.as_deref().and_then(saved_tabs),
+    };
+    WeaveApp::new(wake, move |cx| {
+        cx.title("Hangar · Daemon update required");
+        let close: Close = Rc::default();
+        let attached = Rc::clone(&close);
+        cx.attach_queue(move |queue: Queue<Action>| {
+            *attached.borrow_mut() = Some(Box::new(move || queue.close()));
+        });
+        let state: Shared = signal(Upgrade::default());
+        let window = Rc::new(Cell::new((1280., 800.)));
+        let sized = Rc::clone(&window);
+        cx.viewport_changed(move |width, height| sized.replace((width, height)) != (width, height));
+        let (done, results) = cx.channel::<Result<(), String>>();
+        let closing = Rc::clone(&close);
+        cx.receive(results, move |result| match result {
+            Ok(()) => {
+                relaunch();
+                if let Some(close) = &*closing.borrow() {
+                    close();
+                }
+            }
+            Err(err) => state.1.update(|s| {
+                s.stopping = false;
+                s.error = Some(err);
+            }),
+        });
+        let update = action(move || {
+            state.1.update(|s| {
+                s.confirm = false;
+                s.stopping = true;
+                s.error = None;
+            });
+            let (socket, done) = (socket.clone(), done.clone());
+            std::thread::spawn(move || {
+                let _ = done.send(stop(&socket));
+            });
+        });
+        let close_window = action(move || {
+            if let Some(close) = &*close.borrow() {
+                close();
+            }
+        });
+        move || view(counts, state, window.get(), &close_window, &update)
+    })
+}
+
+fn tabs(count: usize) -> String {
+    if count == 1 {
+        "1 tab".to_owned()
+    } else {
+        format!("{count} tabs")
+    }
+}
+
+fn line(dot: Color, words: &str) -> V {
+    inline(
+        10.,
+        [
+            group(
+                "",
+                Style::default()
+                    .width(Length::Px(8.))
+                    .height(Length::Px(8.))
+                    .radius(4.)
+                    .background(dot),
+                [],
+            ),
+            text(words, 13., ON_SURFACE),
+        ],
+    )
+}
+
+fn pill(id: &str, label: &str, fill: Color, ink: Color, press: Action) -> V {
+    View::new(
+        Node::new(Role::Button, label).id(id).styled(
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(fill)
+                .foreground(ink)
+                .state_layer(ink),
+        ),
+    )
+    .children([pad(18.), medium(label, 12., ink), pad(18.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(press)
+}
+
+fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V {
+    let (heading, confirm, first) = match counts.running {
+        Some(n) => (
+            format!("Stop all {} and update?", tabs(n)),
+            format!("Stop {} and update", tabs(n)),
+            format!("All {} stop now.", tabs(n)),
+        ),
+        None => (
+            "Stop all tabs and update?".to_owned(),
+            "Stop all and update".to_owned(),
+            "All terminal tabs stop now.".to_owned(),
+        ),
+    };
+    let message =
+        format!("{first} Unsaved work in running programs is lost. This cannot be undone.");
+    let mut lines = vec![medium(&heading, 19., ON_SURFACE)];
+    lines.push(text(&message, 13., ON_SURFACE_VARIANT));
+    match counts.saved {
+        Some(saved) => {
+            lines.push(text(
+                &match saved.resumable {
+                    1 => "1 tab has a saved Claude session ID and resumes its conversation."
+                        .to_owned(),
+                    n => format!(
+                        "{n} tabs have a saved Claude session ID and resume their conversation."
+                    ),
+                },
+                13.,
+                ON_SURFACE_VARIANT,
+            ));
+            match saved.others {
+                0 => {}
+                1 => lines.push(text(
+                    "1 tab has none and reopens as a plain shell.",
+                    13.,
+                    ON_SURFACE_VARIANT,
+                )),
+                n => lines.push(text(
+                    &format!("{n} tabs have none and reopen as plain shells."),
+                    13.,
+                    ON_SURFACE_VARIANT,
+                )),
+            }
+        }
+        None => lines.push(text(
+            "Hangar could not read the saved tabs, so it cannot tell which ones resume.",
+            13.,
+            ON_SURFACE_VARIANT,
+        )),
+    }
+    let cancel = || action(move || state.1.update(|s| s.confirm = false));
+    lines.push(inline(
+        8.,
+        [
+            spacer(),
+            pill(
+                "upgrade-dialog-cancel",
+                "Cancel",
+                SECONDARY_CONTAINER,
+                ON_SECONDARY_CONTAINER,
+                cancel(),
+            ),
+            pill(
+                "upgrade-dialog-confirm",
+                &confirm,
+                ERROR,
+                SURFACE_LOWEST,
+                update.clone(),
+            ),
+        ],
+    ));
+    let width = (size.0 - 24.).clamp(280., 480.);
+    let panel = View::new(
+        Node::new(Role::Dialog, "Stop and update")
+            .id("upgrade-dialog")
+            .styled(
+                Style::column()
+                    .padding(24.)
+                    .gap(14.)
+                    .width(Length::Px(width))
+                    .radius(22.)
+                    .background(DIALOG)
+                    .absolute(Insets {
+                        left: Length::Px((size.0 - width) / 2.),
+                        top: Length::Px((size.1 - 260.).max(0.) / 2.),
+                        right: Length::Auto,
+                        bottom: Length::Auto,
+                    }),
+            ),
+    )
+    .children(lines);
+    let backdrop = Node::new(Role::Group, "").id("upgrade-backdrop").styled(
+        Style::default()
+            .background(Color(0, 0, 0, 152))
+            .absolute(Insets::all(0.)),
+    );
+    panel
+        .modal_with_backdrop(backdrop, cancel())
+        .modal_dismissal(ModalDismissal::Escape)
+        .modal_initial_focus("upgrade-dialog-cancel")
+}
+
+fn view(
+    counts: Counts,
+    state: Shared,
+    size: (f32, f32),
+    close_window: &Action,
+    update: &Action,
+) -> V {
+    let now = state.0.get();
+    let (running, stopping) = match counts.running {
+        Some(n) => (
+            format!(
+                "{} {} still running. Closing this window does not stop {}.",
+                tabs(n),
+                if n == 1 { "is" } else { "are" },
+                if n == 1 { "it" } else { "them" }
+            ),
+            format!(
+                "Updating stops all {}. Running commands and agent turns end.",
+                tabs(n)
+            ),
+        ),
+        None => (
+            "Hangar could not count your tabs. They are still running, and closing this window does not stop them.".to_owned(),
+            "Updating stops all of them. Running commands and agent turns end.".to_owned(),
+        ),
+    };
+    let mut body = vec![
+        group(
+            "",
+            Style::row().height(Length::Px(56.)),
+            [group(
+                "",
+                Style::row()
+                    .width(Length::Px(56.))
+                    .height(Length::Px(56.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .justify(Align::Center)
+                    .background(SECONDARY_CONTAINER),
+                [symbol(
+                    "upgrade-icon",
+                    MaterialSymbol::Download,
+                    ON_SECONDARY_CONTAINER,
+                )],
+            )],
+        ),
+        medium("Hangar needs a matching version of hangard", 22., ON_SURFACE),
+        text(
+            "Hangar was updated, but the service that runs your tabs (hangard) is still the previous version.",
+            14.,
+            ON_SURFACE_VARIANT,
+        ),
+        text(
+            "This window cannot show your tabs until the service is updated.",
+            14.,
+            ON_SURFACE_VARIANT,
+        ),
+        group(
+            "",
+            Style::column()
+                .gap(10.)
+                .padding(16.)
+                .radius(16.)
+                .background(SURFACE_LOWEST),
+            [line(DONE, &running), line(WAITING, &stopping)],
+        ),
+        if now.stopping {
+            inline(10., [])
+        } else {
+            inline(
+                10.,
+                [
+                    pill(
+                        "upgrade-close",
+                        "Close window",
+                        SECONDARY_CONTAINER,
+                        ON_SECONDARY_CONTAINER,
+                        close_window.clone(),
+                    ),
+                    pill(
+                        "upgrade-stop",
+                        "Stop all and update…",
+                        PRIMARY,
+                        SURFACE_LOWEST,
+                        action(move || state.1.update(|s| s.confirm = true)),
+                    ),
+                ],
+            )
+        },
+        text(
+            "Afterwards Hangar reopens your tabs. A tab with a saved Claude session ID runs claude --resume.",
+            12.,
+            ON_SURFACE_VARIANT,
+        ),
+        text(
+            "All other tabs reopen as plain shells in the same folder.",
+            12.,
+            ON_SURFACE_VARIANT,
+        ),
+    ];
+    if now.stopping {
+        body.push(text(
+            "Stopping hangard… This can take up to 30 seconds.",
+            13.,
+            PRIMARY,
+        ));
+    }
+    if let Some(error) = &now.error {
+        body.push(text(error, 13., ERROR));
+    }
+    let mut children = vec![group(
+        "",
+        Style::column().width(Length::Px(WIDTH)).gap(14.),
+        body,
+    )];
+    if now.confirm {
+        children.push(dialog(counts, state, size, update));
+    }
+    View::new(
+        Node::new(Role::Window, "Hangar update")
+            .id("window")
+            .styled(
+                Style::column()
+                    .background(SURFACE)
+                    .align(Align::Center)
+                    .justify(Align::Center),
+            ),
+    )
+    .children(children)
+}
+
+/// The window when a hangard listens but does not answer. It starts no shell:
+/// the tabs may still run there.
+pub(crate) fn unreachable(
+    wake: impl Fn() + Send + Sync + 'static,
+    error: String,
+    relaunch: impl Fn() + 'static,
+) -> WeaveApp {
+    WeaveApp::new(wake, move |cx| {
+        cx.title("Hangar · hangard does not answer");
+        let close: Close = Rc::default();
+        let attached = Rc::clone(&close);
+        cx.attach_queue(move |queue: Queue<Action>| {
+            *attached.borrow_mut() = Some(Box::new(move || queue.close()));
+        });
+        let close_window = {
+            let close = Rc::clone(&close);
+            action(move || {
+                if let Some(close) = &*close.borrow() {
+                    close();
+                }
+            })
+        };
+        let again = action(move || {
+            relaunch();
+            if let Some(close) = &*close.borrow() {
+                close();
+            }
+        });
+        move || {
+            let body = [
+                medium("Hangar cannot reach hangard", 22., ON_SURFACE),
+                text(
+                    "The service that runs your tabs (hangard) is there but does not answer.",
+                    14.,
+                    ON_SURFACE_VARIANT,
+                ),
+                text(
+                    "Nothing was started or stopped. Your tabs may still be running.",
+                    14.,
+                    ON_SURFACE_VARIANT,
+                ),
+                text(&error, 13., ERROR),
+                inline(
+                    10.,
+                    [
+                        pill(
+                            "unreachable-close",
+                            "Close window",
+                            SECONDARY_CONTAINER,
+                            ON_SECONDARY_CONTAINER,
+                            close_window.clone(),
+                        ),
+                        pill(
+                            "unreachable-again",
+                            "Try again",
+                            PRIMARY,
+                            SURFACE_LOWEST,
+                            again.clone(),
+                        ),
+                    ],
+                ),
+            ];
+            View::new(
+                Node::new(Role::Window, "Hangar").id("window").styled(
+                    Style::column()
+                        .background(SURFACE)
+                        .align(Align::Center)
+                        .justify(Align::Center),
+                ),
+            )
+            .children([group(
+                "",
+                Style::column().width(Length::Px(WIDTH)).gap(14.),
+                body,
+            )])
+        }
+    })
+}

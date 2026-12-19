@@ -4,6 +4,7 @@
 （`weave-desktop`，仍是實驗性質），元件庫是 [Surface](https://github.com/chrischeng-c4/surface)。
 
 延伸閱讀：
+- [Hive 本機工作流](docs/hive.md)（試用功能，預設關閉。Agent Profiles、平行派工、交叉審查和本機驗收）
 - [Control Plane, CLI & MCP Server](docs/control-plane.md)（`hangar` CLI、`/tmp/hangar-ctl-<uid>.sock` JSON-RPC、`hangar mcp`）
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
@@ -19,26 +20,41 @@ Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本�
 
 ## 模型
 
+- **Profile** 在 Workspace 上一層。每個 Profile 各自保留 Workspace 清單、排序與篩選、選取位置、分頁和 Claude Code 登入設定。
 - **Workspace**：使用者自己命名的一組 session。hangar 不假設它是 project 或 repo。
 - **Session**：一個分頁，等於一個工作資料夾加上在裡面執行的程式（`claude`、`codex`、`agy` 或 shell）。
   分頁標題是資料夾名稱；資料夾是 git checkout 時會顯示 branch。
 
+## 個人和公司 Claude Code 帳號
+
+1. 保留內建的 **Default**。它沿用原本的 `~/.claude/` 和 Claude Code 原生登入。名稱固定，無法刪除。
+2. 在側欄頂端按 **Default → Add profile…**，輸入例如 `Work`，再按 **Create profile**。若有兩個短名稱，可直接點分段按鈕切換，更多選項在旁邊的 `⋮`。
+3. 在 **Profile settings** 按 **Sign in**，在獨立終端完成 `claude auth login` 的企業 OAuth 流程。也可以在 **API key → Add or replace…** 手動輸入 Anthropic API key。Hangar 會向官方 Models API 驗證，成功後才寫入 macOS 鑰匙圈。
+4. 兩種方式可以並存，共用這個 Profile 的 Claude 設定與歷史。第一次成功設定會成為新分頁的預設方式。用 **New tabs** 切換預設值。只想為這次選擇時，按 **New tab with…**，或右鍵點分頁列的 `+`。分頁上方會顯示 Profile 和登入方式。切換預設值不會更改已開啟或復原的分頁。
+5. 按 **Copy workspaces…** 批次複製其他 Profile 的工作區設定，或用 **New workspace** 從頭建立。複製後仍指向原本的本機資料夾，兩邊都能看到檔案修改。執行中的程序、分頁和 Claude 對話不會複製。
+
+自訂 Profile 的設定目錄是 `~/.hangar/profiles/<id>/claude/`。重新命名不會改變 ID。要移除 Profile，請先結束工作區、暫存的分頁與進行中的 Pipeline。移除會保留 Claude 檔案、登入與鑰匙圈項目。若希望一併登出或移除本機金鑰，請先按 **Sign out** 或 **Remove key**。移除本機金鑰不會在 Anthropic 撤銷它。
+
+Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不符會停止啟動。若 Shell 自訂 alias 或 PATH，請用 `"$HANGAR_CLAUDE"` 明確呼叫啟動器。直接執行另一份 Claude 二進位檔會繞過這項檢查。Profile 共用同一個 macOS 使用者權限。詳見[操作與介面規格](design/profiles.md)。
+
 ## 結構
 
+- `src/profiles.rs`、`src/profile_view.rs`、`src/auth.rs` 處理 Profile 狀態、切換介面與 Claude Code 憑證。
 - `src/lib.rs`：模型與狀態操作（不依賴 signal，可單獨測試）、`app()`（範例資料）、`live_app()`（真的 shell）、快捷鍵。
 - `src/strip.rs`：分頁列目前捲到哪裡、文字用 app 的字型量起來多寬。
 - `src/view.rs`：畫主視窗（圖示是 Surface 的 Material Symbols）。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
-- `src/claude_session.rs`：零子行程走訪分頁 shell 程序樹（`libproc`），讀取 `~/.claude/sessions/<pid>.json` 偵測並驗證進行中的 Claude Code `sessionId`。
+- `src/claude_session.rs`：零子行程走訪分頁 shell 程序樹（`libproc`），讀取各 Profile 的 `<claude-dir>/sessions/<pid>.json` 偵測並驗證進行中的 Claude Code `sessionId`。
 - `src/claude_scan.rs`：由 `hangard` 執行的分頁，其 Claude Code `sessionId` 偵測：背景執行緒上一次走訪程序表即服務所有此類分頁（不在 UI 執行緒），只有結果改變時才通知視窗。
 - `src/sort.rs`：共用排序模式（`Manual` / `Status` / `Name` / `Recent`）、狀態緊急度排名與零依賴自然數排序 `natural_cmp`。
 - `src/store.rs`：重新啟動後要保留的內容，寫進檔案與讀回。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、軟關閉（60 秒活體寬限期與背景到期收割）、立即復原、強制關閉、哪一個在畫面上。
 - `src/dialog.rs`：「New workspace」、「Workspace settings」、關閉確認與 `⌘⌥T` Quick Tab Picker 對話框。
 - `src/new_workspace.rs`：對話框狀態與非同步資料夾列舉／驗證（在獨立 thread 執行）。
-- `src/discover.rs`：零子行程 workspace 結構探索（`repo` / `group` / `folder`）與 sibling git worktree（`../<repo>-wt/<name>`）建立。
+- `src/discover.rs`：零子行程 workspace 結構探索（`repo` / `group` / `folder`）與 sibling git worktree（Grouped 或 Alongside）建立。
 - `src/control.rs`：`0600` 本地 Unix domain socket 控制面（`/tmp/hangar-ctl-<uid>.sock`）。
-- `src/cli.rs`、`src/mcp.rs`：零額外依賴的 `hangar` CLI（`ws`、`tab`）與 MCP stdio server（`hangar mcp`，19 個工具）。
+- `src/cli.rs`、`src/mcp.rs`：`hangar` CLI（`profile`、`ws`、`tab`、`pipeline`）與 MCP stdio server（`hangar mcp`，27 個工具，啟用 Hive 時另有 7 個）。
+- `src/hive/`、`src/hive_view.rs`：由 `hangard` 持有的 SQLite 工作流、Claude Code／Codex／agy 背景任務，以及側欄 Pipelines 和 Settings → Agent profiles。需以 `HANGAR_HIVE=1` 啟動，預設關閉。
 - `src/links.rs`：`⌘+Click` 偵測（`http(s)://` URL、`path:line:col`、`! <cmd>` 區塊）、可視 `! <cmd>` 浮動按鈕掃描與非阻塞 `/usr/bin/open`。
 - `src/notify.rs`：背景 macOS Notification Center 通知與 Dock 提醒（純 Obj-C runtime FFI）。
 - `src/wake.rs`：以單一共用背景計時器（`SharedWaker`）限制終端機喚醒視窗的頻率，避免每個分頁各自開啟睡眠執行緒。
@@ -112,15 +128,16 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 
 ## 重新啟動之後
 
-workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與全域 workspace 排序模式）、它們的分頁（順序、目前所在資料夾、釘選狀態、最後狀態 `last_status` 與任務摘要 `task_summary`，以及進行中的 Claude Code `claude_session_id`），以及選取的 workspace 與分頁，關掉 hangar 再開仍在。輸出、捲動紀錄、篩選文字與視窗大小不保存。
+workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Profile 內的 workspace 排序模式與篩選文字）、它們的分頁（順序、目前所在資料夾、釘選狀態、最後狀態 `last_status` 與任務摘要 `task_summary`，以及進行中的 Claude Code `claude_session_id`），以及選取的 workspace 與分頁，關掉 hangar 再開仍在。輸出、捲動紀錄與視窗大小不保存。
 
 - **一般分頁**：在原本的資料夾開一個新的 shell，到第一次顯示時才啟動；在那之前分頁會先顯示上次儲存的資料夾名稱與狀態（待重啟後的即時回報更新）。資料夾不見了的分頁會顯示「shell 沒有啟動」的畫面，可以重試。
-- **Claude Code 分頁背景自動恢復**：hangar 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `~/.claude/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，所有含有有效 `claude_session_id` 的分頁（包含背景分頁）都會在背景啟動 shell 並直接送出 `claude --resume <id>` 自動續接對話；背景分頁維持靜默不觸發非必要重繪，並先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
+- **Claude Code 分頁背景自動恢復**：hangar 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，所有含有有效 `claude_session_id` 的分頁（包含背景分頁）都會在背景啟動 shell 並直接送出 `claude --resume <id>` 自動續接對話；背景分頁維持靜默不觸發非必要重繪，並先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
 
 檔案是 `~/Library/Application Support/hangar/workspaces.json`，只有使用者能讀，內含版本號。
 變更後不到一秒就在背景寫入：先寫同一資料夾的暫存檔、同步到磁碟，再改名覆蓋。`--sample` 與 `--smoke`
 不讀也不寫它。
 
+- 第一次讀取 v1 會把原本的 Workspace 放入 Default，保留同目錄下的 `workspaces.json.v1.bak` 並寫入 v2。新版使用 `hangard` 協定 2。升級前先在舊版存好工作並停止舊版 daemon。若要降版，先結束新版及其 daemon，另存 v2，再從 v1 備份還原。舊版無法讀取後來新增的 Profile。完整步驟見[升級到含 Profile 的版本](docs/upgrading-to-profiles.md)。
 - 重新開啟視窗時，若 `hangard` 仍有執行中的分頁，視窗會連回這些 session，不會開新的 shell。此時分頁的釘選、名稱與 Auto-Ask 覆寫、workspace 的釘選、分頁排序與 workspace 排序、字型大小與全域 Auto-Ask 設定，都從檔案讀回並在視窗建立前套用，檔案內容不會被預設值覆寫。分頁依 `tab_id` 比對；沒有 `tab_id` 的舊版 `hangard` 則依 workspace 名稱、位置與資料夾比對。檔案裡找不到對應的執行中 session（例如用 CLI 開的）仍會顯示，但不釘選。
 - 檔案損壞時開啟預設視窗，原檔改名為 `workspaces.json.damaged-<時間>` 保留。
 - 較新版本的 hangar 寫的檔案、或讀不了的檔案：開啟預設視窗，不覆蓋，這次的變更不保存（訊息印在 stderr）。
@@ -136,6 +153,15 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與�
 分頁寬度由 Surface 直接以 app 的字型排版量測，捲動位置由 Surface 擁有，切掉的一側使用 Surface 原生 `EdgeFade` 淡出。比整個分頁列還寬的分頁（分支名稱很長時）顯示它的結尾和關閉按鈕。清單固定 240px 寬。
 
 ## Workspace 管理與通知
+
+側欄只有工作區清單會上下捲動。Profile、搜尋、排序與底部工具列保持可見。需要更多列時，到 **Manage profiles… → Compact** 切換為單行。隱藏 Profile 的通知僅顯示 Profile 與狀態。
+
+在 **Workspace settings** 選 **Alongside** 後，從 `spec-platform/main` 建立 `wt-probe` 會放在 `spec-platform/wt-probe`。原本的 **Grouped** 仍為預設，路徑是 `spec-platform/main-wt/wt-probe`。既有 worktree 保持原位。快速開啟、CLI 與 MCP 共用這項設定。
+
+```sh
+hangar ws update --worktree-layout alongside
+hangar tab open --worktree wt-probe --branch feat/probe --base main
+```
 
 側欄篩選欄旁的 `+` 開啟「New workspace」對話框；頂部列右側提供編輯（鉛筆）、上移／下移排序與關閉（`×`）按鈕。
 
@@ -221,7 +247,8 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | `⌘1`–`⌘9` | 側欄順序的第 1 到第 9 個 workspace；篩選中也按全部 workspace 計算，沒有那個編號就不動作 |
 | `⌘↑` `⌘↓` | 上一個、下一個 workspace |
 | `⌘⇧↑` `⌘⇧↓` | 將目前 workspace 在側欄上移／下移排序 |
-| `⌘J` | 跳到下一個等待中（`Waiting`）的 session |
+| `⌘J` | 在目前 Profile 跳到下一個等待中（`Waiting`）的 session |
+| `⌘⇧J` | 依序跨 Profile 尋找下一個等待中的 session |
 | `⌘I` | 開啟／關閉分頁右側的 Inspector |
 | `⌘⇧M` | 開啟／關閉系統資源與 Rush 遙測面板（開啟時按 `Esc` 關閉） |
 | `⌘F`、`⌘G`、`⌘⇧G` | 開啟終端機搜尋列、跳到下一個／上一個符合項目（搜尋列內可用 `Enter` / `Shift+Enter` / `Esc`） |
@@ -269,6 +296,20 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
   ```
 
 ## Daily-Driver 安裝與執行
+
+### 正式版、測試版與本機 DMG
+
+| 用途 | 固定安裝路徑 | 指令 | macOS 識別碼 |
+| --- | --- | --- | --- |
+| 正式版 | `~/Applications/Hangar.app` | `hangar` | `com.faberline.hangar` |
+| 測試版 | `~/Applications/Hangar Preview.app` | `hangar-preview` | `com.faberline.hangar.preview` |
+
+- 執行 `./scripts/bundle-app.sh --app-only` 更新正式版，保留本機 Rush。需要測試版本時，執行 `./scripts/bundle-app.sh --preview`。重複建置同一版本會更新相同位置。
+- 兩個版本各自使用 `~/Library/Application Support/` 下的 `hangar/` 和 `hangar-preview/`，以及各自的控制 socket、PTY 服務和 Rush 執行目錄。兩邊的 Default 都沿用本機的 `~/.claude/`。
+- 執行 `./scripts/package-dmg.sh` 封裝已安裝的正式版，或加上 `--preview` 封裝測試版。DMG 會放在 `target/release/`，只包含 App 和 Applications 捷徑。安裝到其他 Mac 時，需要另備 CLI。
+- 只想打包、不想安裝時，可用 `./scripts/bundle-app.sh --stage-dir <暫存目錄>`，再將 App 路徑傳給 `./scripts/package-dmg.sh`。測試版兩步都加上 `--preview`。備份建議保存為 ZIP，避免 macOS 把每份備份當成可啟動的 App。
+
+建立 DMG 和本機簽章（固定身分或 ad hoc）不需要加入 Apple Developer Program。透過網路下載時，macOS 可能阻擋未經公證的程式。若要對外發行並通過 Gatekeeper 的標準檢查，需用 Developer ID Application 憑證簽署並完成 Apple 公證。
 
 ### 打包並安裝 `Hangar.app`、`rush` 與 `hangar` CLI
 
