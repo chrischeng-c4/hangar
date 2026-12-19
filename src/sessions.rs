@@ -783,17 +783,14 @@ impl Sessions {
     }
 
     /// Whether the Processes page is open: command text and ports are read
-    /// only then. Nothing calls this until the window part of #64 lands.
-    #[allow(dead_code)]
+    /// only then.
     pub fn set_process_detail(&self, tab: Option<String>) {
         if let Some(sampler) = &self.sys_metrics {
             sampler.set_process_detail(tab);
         }
     }
 
-    /// The process rows of each tab at the last sampler tick. The window reads
-    /// it in part #64 of the Inspector work.
-    #[allow(dead_code)]
+    /// The process rows of each tab at the last sampler tick.
     pub fn processes(&self) -> Vec<crate::processes::TabProcesses> {
         self.sys_metrics
             .as_ref()

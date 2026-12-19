@@ -158,12 +158,11 @@ fn the_context_row_keeps_path_branch_and_button_and_the_rest_is_in_the_panel() {
     assert!(window.texts().contains("Fix rounding drift\n"));
     assert!(window.texts().contains("72%"));
     assert!(window.texts().contains("1 running"));
-    // The pages of #64, the pull request of #65 and the start of #75.
-    for absent in [
-        "inspector-tab-overview",
-        "inspector-pr-line",
-        "inspector-start-claude",
-    ] {
+    // The pages of #64.
+    assert!(inside(&window, "inspector-pane", "inspector-tab-overview"));
+    assert!(inside(&window, "inspector-pane", "inspector-tab-processes"));
+    // The pull request of #65 and the start of #75.
+    for absent in ["inspector-pr-line", "inspector-start-claude"] {
         assert!(!window.has(absent), "{absent}");
     }
 }

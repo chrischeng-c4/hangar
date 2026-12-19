@@ -51,6 +51,8 @@ pub(crate) struct ProcessRow {
 pub(crate) struct TabProcesses {
     /// `HANGAR_TAB_ID`, not the session number.
     pub tab_id: String,
+    /// Whether command text and ports were read in this refresh.
+    pub detailed: bool,
     pub rows: Vec<ProcessRow>,
 }
 
@@ -177,6 +179,7 @@ impl Tracker {
                         .marks
                         .iter()
                         .any(|m| m.pid == pid && m.started_us == started)
+                        && origin == RowOrigin::InTree
                     {
                         origin = RowOrigin::RushRun;
                     }
@@ -186,7 +189,16 @@ impl Tracker {
                             let words = lossy_words(&argv);
                             match rush_arguments(&words) {
                                 Some(rest) => {
-                                    origin = RowOrigin::RushRun;
+                                    // One that left the tree stays detached.
+                                    if origin == RowOrigin::InTree {
+                                        origin = RowOrigin::RushRun;
+                                    }
+                                    let mut rest = rest;
+                                    if is_rush_script(&words) {
+                                        if let Some(script) = rest.first_mut() {
+                                            *script = file_name(script).to_owned();
+                                        }
+                                    }
                                     command = masked_command(&rest);
                                 }
                                 None => command = command_text(&argv),
@@ -216,6 +228,7 @@ impl Tracker {
             rows.sort_by_key(|row| row.pid);
             out.push(TabProcesses {
                 tab_id: root.tab_id.clone(),
+                detailed: input.detail_tab == Some(root.tab_id.as_str()),
                 rows,
             });
         }
@@ -245,9 +258,29 @@ fn masked_command<S: AsRef<str>>(args: &[S]) -> String {
     }
 }
 
-/// The text of a command from its raw arguments. See [`masked_command`].
+/// The text of a command from its raw arguments, with the program shown by its
+/// file name. See [`masked_command`].
 pub(crate) fn command_text(argv: &[Vec<u8>]) -> String {
-    masked_command(&lossy_words(argv))
+    let mut words = lossy_words(argv);
+    if let Some(program) = words.first_mut() {
+        *program = file_name(program).to_owned();
+    }
+    masked_command(&words)
+}
+
+/// The file name of `program` when it is a path to a program, otherwise all of
+/// it. A process can write a title over its own name (`nginx: master …`), so a
+/// relative path with spaces or `=` and a text with `://` stay as they are.
+fn file_name(program: &str) -> &str {
+    let path = program.starts_with(['/', '.'])
+        || !program.contains(|c: char| c.is_whitespace() || c == '=');
+    if !path || program.contains("://") {
+        return program;
+    }
+    match program.rsplit_once('/') {
+        Some((_, name)) if !matches!(name, "" | "." | "..") => name,
+        _ => program,
+    }
 }
 
 /// Hides secrets in one command line, best effort (`docs/inspector.md`, 3.1.3).
@@ -621,6 +654,13 @@ pub(crate) fn rush_arguments(argv: &[String]) -> Option<Vec<String>> {
         },
         _ => None,
     }
+}
+
+/// Whether rush runs a script file, so that its first argument after the name
+/// is a path and not a shell line.
+fn is_rush_script(argv: &[String]) -> bool {
+    let name = argv.first().map(|first| file_name(first));
+    name == Some("rush") && argv.get(1).is_some_and(|arg| !arg.starts_with('-'))
 }
 
 /// Most arguments that a process may have. More than this is not a real command.
@@ -1082,7 +1122,7 @@ mod tests {
         assert_eq!(by(101).command, "echo a; sleep 8");
         assert_eq!(by(100).origin, RowOrigin::InTree);
         assert_eq!(by(102).origin, RowOrigin::InTree);
-        assert_eq!(by(102).command, "/bin/sleep 8");
+        assert_eq!(by(102).command, "sleep 8");
     }
 
     #[test]
@@ -1856,5 +1896,107 @@ mod tests {
         assert_eq!(probe.arguments(1), None);
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    // A rush command that left the tree stays in the background group, and the
+    // snapshot says whether the text was read.
+    #[test]
+    fn a_detached_rush_command_stays_detached_and_detail_is_marked() {
+        let roots = [root("tab-a", 100)];
+        let mut tracker = Tracker::new();
+        let mut probe = Fake::default();
+        probe.args.insert(101, argv(&["rush", "-c", "sleep 8"]));
+        let out = tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 100, 11)],
+            false,
+            &mut probe,
+        );
+        assert!(!out[0].detailed);
+        let out = tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 1, 11)],
+            true,
+            &mut probe,
+        );
+        assert!(out[0].detailed);
+        let row = rows_of(&out, "tab-a")
+            .iter()
+            .find(|r| r.pid == 101)
+            .expect("101");
+        assert_eq!(row.origin, RowOrigin::Detached);
+        assert_eq!(row.command, "sleep 8");
+    }
+
+    // A program with a path is shown by its file name, so that the arguments
+    // can be seen. Arguments after it stay, and masking works as before.
+    #[test]
+    fn a_program_is_shown_by_its_file_name() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["/usr/bin/python3", "-m", "http.server"],
+                "python3 -m http.server",
+            ),
+            (
+                &["/Applications/My App.app/Contents/MacOS/My App", "/a/b"],
+                "My App /a/b",
+            ),
+            (
+                &["node_modules/.bin/vite", "--port", "5173"],
+                "vite --port 5173",
+            ),
+            (&["./run", "x"], "run x"),
+            (
+                &["/usr/bin/env", "--token", "Zq7Kx2mV9pLr"],
+                "env --token ••••••",
+            ),
+            (&["/opt/bin/ghp_Zq7Kx2mV9pLr"], "••••••"),
+            // No path, or nothing that a file name can be taken from.
+            (&["-zsh"], "-zsh"),
+            (&["cargo", "test"], "cargo test"),
+            (&["/usr/local/", "x"], "/usr/local/ x"),
+            (&["", "30"], " 30"),
+            (&["/a/.."], "/a/.."),
+            // A title that a program wrote over its own name.
+            (
+                &["nginx: master process /usr/sbin/nginx"],
+                "nginx: master process /usr/sbin/nginx",
+            ),
+            (
+                &["/usr/local/bin/puma 5.0 (tcp://0.0.0.0:3000)"],
+                "/usr/local/bin/puma 5.0 (tcp://0.0.0.0:3000)",
+            ),
+            // A whole shell line is not a path.
+            (&["sh -c '/bin/x y'"], "sh -c '/bin/x y'"),
+        ];
+        for (args, want) in cases {
+            assert_eq!(command_text(&argv(args)), *want, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_rush_script_is_shown_by_its_file_name_and_a_line_stays() {
+        let roots = [root("tab-a", 100)];
+        let procs = [proc(100, 1, 10), proc(101, 100, 11)];
+        for (args, want) in [
+            (
+                &["/usr/local/bin/rush", "/a b/deploy.sh", "/x"][..],
+                "deploy.sh /x",
+            ),
+            (&["rush", "-c", "/bin/sleep 8"][..], "/bin/sleep 8"),
+            (
+                &["rush", "--agent-prefix", "/bin/ls /tmp"][..],
+                "/bin/ls /tmp",
+            ),
+            (&["rush-agent", "/bin/sleep 8"][..], "/bin/sleep 8"),
+        ] {
+            let mut probe = Fake::default();
+            probe.args.insert(101, argv(args));
+            let out = tick(&mut Tracker::new(), &roots, &procs, true, &mut probe);
+            let row = rows_of(&out, "tab-a").iter().find(|r| r.pid == 101);
+            assert_eq!(row.expect("101").command, want, "{args:?}");
+        }
     }
 }

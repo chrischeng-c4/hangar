@@ -21,7 +21,7 @@ The panel part of #63 is in the code (`src/inspector.rs`). Where the sections be
 - **Auto-Ask** is in the panel of shell tabs too, because it is the way to the tab settings.
 - **Not done**: the polite live region of the status line (6.4). Surface has no API for it.
 - **Changes line**: git runs on a thread of its own, only for the shown folder, at most once in 10 seconds, with a time limit of 10 seconds and without external helpers. It counts against `HEAD`. A folder without changes or without a repository has no line.
-- **Not in #63**: the Processes page (#64), the pull request line (#65). "Start Claude" and "Resume recent session" are done in #75 (section 4).
+- **Not in #63**, done later: "Start Claude" and "Resume recent session" (#75, section 4), the Processes page (#64, section 3.1.6) and the pull request line (#65, section 3.2).
 
 ## 1. What the Inspector shows
 
@@ -40,7 +40,7 @@ Every panel has one status line at the top, in the same place for every state, w
 | Overview: resources | Processes, CPU, memory of the tab | `SessionMetrics` (`src/sys_metrics.rs:54`) | Totals **today** (`telemetry_view.rs` shows them). Inspector line **planned** |
 | Status line | The state of the agent, one line at the top. Every state is shown in `Main-status-line` | `Session.status` | see 1.3 |
 | Overview: pull request | PR or MR of the branch: number, title, review and checks, in words. Placed last in the Overview, below Resources. Its heading shows only when a line exists | `src/pull_line.rs` (`section`), lookup in `src/pull_request.rs` | **Today** for agent tabs (#65, section 3.2). Not for shell tabs |
-| Processes page | Commands, time, CPU, memory, ports | none | **Planned** (#64, section 3.1) |
+| Processes page | Commands, time, CPU, memory, ports | `src/process_page.rs`, rows from `Sessions::processes` | **Today** (#64, section 3.1) |
 
 ### 1.2 Shell tab
 
@@ -95,7 +95,7 @@ The window only reads snapshots. The background parts run on their own threads a
 
 ### 3.1 Process list (#64): data contract
 
-The data part is in `src/processes.rs` (types, the tracker, the macOS reads). The window part (the page) is not written yet. The walk of the tree is the sampler's walk (`ProcTree` in `src/sys_metrics.rs`). Nothing runs a second walk.
+The data part is in `src/processes.rs` (types, the tracker, the macOS reads). The window part is in `src/process_page.rs` (section 3.1.6). The walk of the tree is the sampler's walk (`ProcTree` in `src/sys_metrics.rs`). Nothing runs a second walk.
 
 ```rust
 // src/processes.rs
@@ -112,6 +112,7 @@ pub(crate) struct ProcessRow {
 
 pub(crate) struct TabProcesses {
     pub tab_id: String,       // HANGAR_TAB_ID, not HANGAR_SESSION_ID
+    pub detailed: bool,       // whether command text and ports were read this tick
     pub rows: Vec<ProcessRow>,
 }
 ```
@@ -147,13 +148,26 @@ The mask is `••••••`. The method is best effort, and when unsure it 
 **3.1.5 Commands run by rush.** Rush reports no command text. Its own process arguments show the command, so the sampler reads them, and this is the rule now (hangar:console, 2026-12-19; rush measured it):
 - `rush-agent '<command>'` shows `<command>`. A `-c` or `--agent-prefix` after the name is dropped.
 - `rush -c '<command>'` and `rush --agent-prefix '<command>'` show `<command>`.
-- `rush <script>` shows only the script path. A script from stdin shows only `rush`, and the part that runs now is not known.
+- `rush <script>` shows the script by its file name, with the arguments after it. A script from stdin shows only `rush`, and the part that runs now is not known.
 - An interactive rush (`rush`, `rush -l`, any flag) is not a rush command and is not marked.
 - A command that rush starts as an external program, for example `/bin/sleep 8`, is an ordinary row with its own arguments.
 
-A row for a rush command has origin `RushRun`. The place for a later report from rush (rush issue 93: pid, tab, start time) is `RushMark` (`pid` and `started_us`) in `ProcessRequest::marks`. Nothing fills it yet, and the wire format is not defined here.
+A row for a rush command has origin `RushRun`. A rush command that left the tree keeps the origin `Detached`, so it stays in the background group. The place for a later report from rush (rush issue 93: pid, tab, start time) is `RushMark` (`pid` and `started_us`) in `ProcessRequest::marks`. Nothing fills it yet, and the wire format is not defined here.
 
 **Arguments on macOS.** The arguments start at `4 + round_up(exec_end - 4, 8)`, where `exec_end` is the offset after the exec path's NUL. Only NUL bytes may lie between the exec path and the arguments; otherwise the buffer is refused (`None`). This was measured for four exec path lengths and for an empty argv[0] (test `real_child_with_empty_argv0_never_shows_environment`). The environment is never returned.
+
+**3.1.6 The page.** (`src/process_page.rs`)
+- An agent tab (Claude Code, Codex, agy) has a page row, Overview and Processes (ids `inspector-tab-overview`, `inspector-tab-processes`), below the status line. A shell tab has none. The open page is one choice for the window. It is not saved, and a shell tab does not change it.
+- The Processes page shows a summary of the listed rows (count, CPU, memory), the group "In this tab", the group "Left this tab (still running)" for detached processes, and a note that command text and ports are read while the page is open. A group without rows has no heading.
+- Every process of the tab is a row, the shell and the agent included: the data does not say which one is the agent.
+- The program (`argv[0]`, and the script of `rush <script>`) is shown by its file name, so that the arguments can be seen. A login shell (`-zsh`), a title that a process wrote over its name, and a whole shell line stay as they are.
+- A row shows the command (one line, cut by width), a tag (listening ports, "run by rush", "detached"), and running time, CPU and memory. The running time is `mm:ss` below one hour, then `h min`, then `d h`. It is computed when the window draws, and each sampler tick draws it while the page is open; there is no timer of its own.
+- Order: oldest process first, then pid. A new process is added at the end of its group, so a row moves only when a row above it ends or leaves the tab.
+- Until the first read after the page opens, the rows that are known are shown with "Reading…" as their command. A process whose arguments cannot be read says "Command not available".
+- The list is part of the scrolling parts of the panel, so the header stays. All rows are built; there is no virtual list.
+- The window asks for command text and ports (`Sessions::set_process_detail`) only while this page of the selected agent tab is shown: Inspector open, window wide enough, page selected, and the window not closing. In every other case it asks for nothing.
+- No action on a process: there is no button to stop one.
+- Cost with 200 rows (release build, 2026-12-19): the words of the rows take 0.3 ms, the view 0.6 ms, and rebuilding and laying out the window when the page opens 3.6 ms. The rows are built again at each draw while the page is shown.
 
 **Cost.** A release build, one tick with the detail on for a tab with 30 processes (31 rows with the shell), took 2.19 ms on average and 2.40 ms at worst over 50 ticks (test `measure_detail_tick_with_30_processes`, ignored, run with `--release -- --ignored`). This includes the host metrics of the same tick.
 
@@ -205,7 +219,7 @@ pub enum Status { Ready(Lookup), Pending }
 - A change of folder or branch of the selected tab asks for the new key (criterion 2). The answer is kept with its folder and branch, and shown only for that key (`line_for`), so an answer that arrives after another tab was selected does not appear there.
 - Selecting a tab asks the lookup, which answers from its cache (criterion 5). Many quick selections start one request, for the last tab (the other tabs share the minimum interval).
 - A refresh of the same folder and branch keeps the shown line while it is pending, and replaces it when the new answer arrives (`replace_line`). So the section does not flicker every 60 seconds. A change of folder or branch shows nothing until its own answer is in.
-- Lookups run only while the Inspector is open and the tab is selected. When the Inspector closes, no new requests start.
+- Lookups run only while the Inspector is open, the tab is selected and its Overview page is open. When the Inspector closes or the Processes page is chosen, no new requests start, and the section is not shown.
 
 **Auth.** Hangar stores no token. It calls the user's own `gh` or `glab`, which use their own sign-in. Hangar asks `glab` whether it knows a host, and does not read the `glab` config file. The field `Settings.glab_config` goes away in that branch (#65).
 
@@ -345,13 +359,13 @@ Design ids from the canvas, and the ids used in code today:
 | Element | Design id (canvas) | Code today | Planned |
 |---|---|---|---|
 | Panel | `inspector-pane` | none | `inspector-pane` |
-| Overview tab | `tab-overview` | none | `inspector-tab-overview` |
-| Processes tab | none | none | `inspector-tab-processes` |
-| Start button | `inspector-start-claude` | `inspector-start-claude` | done |
-| Resume button | none | `inspector-resume-0` to `-2` | done |
-| Session name field | `inspector-session-name` | `inspector-session-name` | done |
+| Overview tab | `tab-overview` | `inspector-tab-overview` | keep |
+| Processes tab | none | `inspector-tab-processes` | keep |
+| Start button | `inspector-start-claude` | `inspector-start-claude` | keep |
+| Resume button | none | `inspector-resume-0` to `-2` | keep |
+| Session name field | `inspector-session-name` | `inspector-session-name` | keep |
 | Pull request line | none | none | `inspector-pr-line` |
-| Processes list | none | none | `inspector-processes` |
+| Processes list | none | `inspector-processes` | keep |
 | Branch chip | none (the approved design has no id) | `info-branch` (`src/view.rs`, `context_row`) | keep |
 | Agent label | none | `info-agent` | keep |
 | OSC 7501 state | none | `osc7501-kind`, `osc7501-progress`, `osc7501-subtasks` (`src/view.rs:1863`, `1895`, `1917`) | keep |
