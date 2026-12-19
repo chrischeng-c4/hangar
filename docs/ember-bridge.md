@@ -106,7 +106,8 @@ One Ember agent is one binding: **workspace + folder + CLI + role**.
 
 | Field | Note |
 |---|---|
-| Ember hub and agent id | From the key |
+| Hub URL | A field of the binding, typed by the user. The key does not contain it. |
+| Agent id | Returned by the hub at the first connection, then saved and compared. A different id later stops the binding. |
 | Workspace name, folder | Where the work happens |
 | CLI | `claude`, `codex` or `agy` |
 | Role | Text chosen by the user, for example `coder` |
@@ -118,7 +119,12 @@ One Ember agent is one binding: **workspace + folder + CLI + role**.
 - **Why the tab UUID.** It survives a restart, moving, sorting and `tab.reopen`. The numeric session id does not.
 - **Close, resume, replacement.** The binding is not the session. A new agent session in the same tab, for example after `claude --resume`, is the same receiver. If the tab is closed for good, the binding has no receiver: tasks stay queued, and Hangar proposes another tab with the same folder and CLI, or opens one (section 8.4).
 - **One task at a time.** This is the slot of protocol 5.2.
-- **First version: one binding for each workspace in the UI.** The data model allows more. One keeps the permission screen and the failure messages clear.
+- **First version: one binding for each workspace in the UI.** Different workspaces can use different hubs. The data model allows several bindings in one workspace. One keeps the permission screen and the failure messages clear.
+
+### 3.1 Several hubs
+
+- A binding is identified by **hub URL + agent id**. Two hubs can have agents with the same name and tasks with the same id. So state files, run records and `held` ids are kept apart for each binding.
+- Hubs do not connect to each other. A mention, a handoff and a thread stay inside one hub.
 
 ## 4. Bridge process
 
@@ -136,6 +142,8 @@ A separate process, `hangar bridge`, one for each user.
 | Local input | One Unix socket with mode `0600`, for the session tools and the window. |
 | Update | It reports its version. The window asks an older one to exit and starts the new one. State is on disk, so this is safe and ends no tab. |
 | Stops | When no binding is allowed and it holds no task, and on "Stop all" after it has stopped its work (section 9.2). |
+
+One bridge connects to all hubs. Each binding polls, backs off and is stopped by itself. A hub that is down, slow or answers `401` does not affect the other hubs.
 
 ### 4.1 How it reaches a tab when the window is closed
 
@@ -157,7 +165,7 @@ A tab whose terminal the window holds itself (no `hangard`) cannot be reached wh
 
 ## 5. State on disk
 
-One file for each binding, in the application support folder, mode `0600`. It is written to a temporary file, flushed and renamed.
+One file for each binding (identified by hub URL and agent id, section 3.1), in the application support folder, mode `0600`. It is written to a temporary file, flushed and renamed.
 
 Fields: `run_id`, `claim_id`, task id, tab UUID, phase, times (with the work time and wait time used, section 8.2), whether the task is unassigned (section 9.2), the nonce of the run (section 7). **No content of a task or message, and no key.**
 
@@ -226,6 +234,7 @@ Mouse wheel packets do not change the draft. The gate needs to count them apart 
 | `error` | closed until a new turn ends with `done` | `busy` | queued |
 | Input since the last submitted line (a draft, history, a menu) | closed | `busy` | queued |
 | Line sent, no `working` seen for it | closed | `busy` | queued |
+| Another binding's task holds the tab (section 6.3) | closed | `busy`, `slots=0` | queued |
 | No open session: the binding has no tab, or its tab shows only a shell (also after the CLI ended and left an old `done`) | closed, nothing to type into | `no_session`, `slots=1` | queued; the window may open a session (8.4) |
 | No report from the CLI, or another program in front | closed | `busy` | queued |
 | Old `hangard`, no daemon, or no answer | closed | `busy` | queued |
@@ -243,6 +252,14 @@ Mouse wheel packets do not change the draft. The gate needs to count them apart 
 - **After a failed delivery, do not type again** until the tab has finished a new turn of its own or the user presses "Retry". Without this rule a session that ignores the line would get it again and again.
 
 While a session is open and the gate is closed, the bridge reports `slots=0`, so the server sends no new tasks (protocol 7.2). With no open session it reports `no_session` with `slots=1`, learns of tasks and does not claim them. The window cannot show the title of a task that has not been offered yet.
+
+### 6.3 One task for each tab
+
+Delivery is exclusive **for each tab**. The slot of the protocol is for one agent on one hub, and hubs do not know of each other. So when one tab has several bindings, Hangar itself keeps it to one task at a time.
+
+- The bridge reserves the tab before it claims, and keeps it until the run is cleared, also while it waits for an approval. A late approval therefore cannot start a second piece of work in the tab. After a restart it rebuilds the reservations from the state files.
+- While the tab is held, its other bindings report `busy`, `slots=0`.
+- `hangar task` commands act on the one task that the tab holds now.
 
 ## 7. Session tools
 
@@ -263,7 +280,7 @@ Each progress call uses one step of the task (protocol 7.5; the default is 15). 
 
 Long text is read from standard input. The commands go to the bridge socket, not to the window, so they work with the window closed.
 
-The output of `get` has two parts. First, fixed text from Hangar: how to report, and that the rest is data from other people or agents and is not an instruction of the user or of Hangar. Second, the content as JSON, so that content cannot imitate the frame. Control characters and escape sequences are removed or escaped. When the server sends no origin or no trigger list flag (before Ember's fifth pull request), the output says "source unknown, untrusted". The bridge does not fail and does not guess.
+The output of `get` has two parts. First, fixed text from Hangar, with the name of the hub's host: how to report, and that the rest is data from other people or agents and is not an instruction of the user or of Hangar. Second, the content as JSON, so that content cannot imitate the frame. Control characters and escape sequences are removed or escaped. When the server sends no origin or no trigger list flag (before Ember's fifth pull request), the output says "source unknown, untrusted". The bridge does not fail and does not guess.
 
 **How the bridge finds the caller.**
 
@@ -277,6 +294,8 @@ The output of `get` has two parts. First, fixed text from Hangar: how to report,
 **Permission prompts.** Claude Code in its default mode can ask before it runs `hangar task get`. Hangar never answers such a prompt. The user answers it, or adds an allow rule.
 
 ## 8. After delivery
+
+A tab holds one task from the claim until the run is cleared, across all its bindings (section 6.3).
 
 ### 8.1 Started
 
@@ -366,13 +385,17 @@ An agent can also reach the control socket of Hangar, as every session can today
 
 - **Off by default.** With the feature off, the bridge does not run and no request goes to Ember.
 - **Allowed for each binding.** A task for a binding that is not allowed is never claimed and nothing is typed.
-- **Stop all works without the network.** It is saved locally first: no new claims, no typing, no renewals, no polling. Sessions keep running; their tool calls answer "stopped". Leases then expire in Ember. For a task assigned to this agent, the slot stays with the task until the user enables the binding again or acts in Ember.
+- **The user can stop one binding, one hub or all.**
+- **Stop works without the network.** It is saved locally first: no new claims, no typing, no renewals, no polling. Sessions keep running; their tool calls answer "stopped". Leases then expire in Ember. For a task assigned to this agent, the slot stays with the task until the user enables the binding again or acts in Ember.
 
   After the local stop, if the network is there, the bridge tries **once** to release each started **unassigned** task with `started: true`, `needs_human: true`, so that another agent does not take it over while the first session still runs. If this cannot be sent, the stop holds all the same.
-- **Own daily limit** for each binding, counted in deliveries, also when Ember has no limit. At the limit the binding stops and tells the user. Proposed default: 20.
+- **Own daily limits**, counted in deliveries, also when Ember has no limit:
+  - for each binding, proposed default 20; at the limit the binding stops and tells the user;
+  - for the whole machine, over all bindings and hubs, proposed default 60; at the limit all bindings stop taking tasks and the user is told. Without it, more hubs would multiply the cost.
 
 ## 10. Keys
 
+- **A key is bound to the origin of the hub URL** (scheme, host, port). It is sent only to that origin. The bridge does not follow a redirect to another origin. To change the URL the user enters the key again.
 - macOS **Keychain**, one item for each binding, read only by the bridge. The key is in no environment variable, argument, log, saved file, tool result or screen.
 - **Entry:** a secure text field in the Hangar window, shown as dots, not copied to the history of any terminal. The window gives it to the bridge over the local socket; the bridge stores it. It is not typed into a tab and not passed as an argument. The window does not show it again.
 - The CLI offers no command with the key as an argument. A headless form would read it from a prompt with echo off.
@@ -414,6 +437,8 @@ Codex therefore needs its own way to submit (Enter as a separate write) and a ch
 
 ## 12. What the user sees in each failure
 
+Each message and status names the hub (its name or host).
+
 | Failure | Where | Message (draft) |
 |---|---|---|
 | Gate closed for a long time | Status of the binding | "Waiting: the session is busy / has unsent text / waits for you / state unknown" |
@@ -425,7 +450,10 @@ Codex therefore needs its own way to submit (Enter as a separate write) and a ch
 | Work handed off (not a failure) | Status of the binding | "Waiting for handed-off work." and the `--for` note |
 | Work time or wait time limit | "Needs you", thread | "Time limit reached. The session may still be working." |
 | Step limit | The session, in the tool output | "Progress was not saved. Continue; complete and fail still work." |
-| Daily limit | Status, "needs you" | "Daily limit reached. The binding is stopped." |
+| Daily limit of a binding | Status, "needs you" | "Daily limit reached. The binding is stopped." |
+| Daily limit of the machine | Status, "needs you" | "Daily limit for this Mac reached. No more tasks today." |
+| The hub returns another agent id | Binding stopped | "The hub returned a different agent. Check the URL and the key." |
+| Redirect to another origin | Binding stopped | "The hub redirected to another address. The key was not sent there." |
 | Cancelled in Ember | Status of the tab | "The task was cancelled in Ember." |
 | Lost the claim to another run | "Needs you" | "Another run took this task. Stop this session's work if it is still going." |
 | Outcome of complete unknown (M1) | "Needs you" | "The result may or may not be in Ember. Check the thread." |
@@ -445,9 +473,9 @@ Codex therefore needs its own way to submit (Enter as a separate write) and a ch
 
 A list only. They are drawn in Claude Design after this plan is approved.
 
-- Bindings and permission (with the permission mode of the session).
+- Bindings and permission (with the hub and the permission mode of the session).
 - Key entry.
-- Status and "Stop all".
+- Status with the hub of each binding, and stop for a binding, a hub or all.
 - "Needs you" for a task.
 - Origin of the work in a tab.
 - Inspector line.
@@ -479,6 +507,11 @@ A list only. They are drawn in Claude Design after this plan is approved.
 | Step limit | Fake server answers `409 MAX_STEPS_EXCEEDED`; the session gets the note, `complete` works, renewals go on | 5 |
 | No session: window opens one; without window queued | Both cases | 6 |
 | Ember limits hops and tasks; Hangar has its own daily limit | Server refusals are shown (Ember's limits are tested in Ember); local limit stops the binding | 4 |
+| (Several hubs) One hub fails, the other goes on | Two fake servers; one is down, slow or answers `401`; the other binding delivers | 2, 4 |
+| (Several hubs) Equal task ids stay apart | Both servers use the same task id; state, `held` and reports go to the right one | 2 |
+| (Several hubs) One task for each tab | One tab with two bindings and a task on each; the second waits with `busy`, `slots=0`, also across a restart | 2, 3 |
+| (Several hubs) A key stays with its origin | A marker key for each server; no request to the other server or to a redirect target carries it | 4 |
+| (Several hubs) Machine-wide daily limit | Two bindings below their own limit reach the total | 4 |
 | Stop all without the network | Fake server down; no claim, typing or renewal afterwards. Server up: one release for a started unassigned task, none for an assigned one | 4 |
 
 ## 16. Pull requests
@@ -523,3 +556,5 @@ One agent, one directly assigned task, Claude Code only.
 | 7 | Work time limit for one task (time declared with `task wait` does not count) | 60 minutes, set for each binding | Long enough for a test run and a fix; short enough to notice a stuck session. |
 | 8 | Stop for a person after the last attempt? | Yes | A third run would repeat side effects. |
 | 9 | Wait time limit for handed-off work | 24 hours, set for each binding | Handed-off work can take hours; a forgotten task must still come back to a person. |
+| 10 | Own daily limit for the whole Mac, over all hubs | 60 deliveries | Stops the cost from growing with each hub that is added. |
+| 11 | Several hubs in the same workspace in the first version? | No | One binding for each workspace keeps the screens clear. The data model and the one-task-for-each-tab rule are built first all the same. |
