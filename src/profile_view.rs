@@ -1011,6 +1011,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_status_of_each_sign_in() {
+        use AuthSource::{ApiKey, OAuth};
+        let say =
+            |verified, setup, checking, method| sign_in_status(method, verified, setup, checking).0;
+        assert_eq!(say(Some(true), true, false, OAuth), "OAuth · Signed in");
+        assert_eq!(
+            say(Some(false), true, false, OAuth),
+            "OAuth · Not signed in"
+        );
+        assert_eq!(say(None, false, false, OAuth), "OAuth · Not signed in");
+        assert_eq!(say(None, true, false, OAuth), "OAuth");
+        assert_eq!(say(Some(true), true, true, OAuth), "OAuth · Checking…");
+        assert_eq!(say(Some(true), true, false, ApiKey), "API key · Verified");
+        assert_eq!(say(Some(false), true, false, ApiKey), "API key");
+        assert_eq!(say(None, true, true, ApiKey), "API key · Checking…");
+    }
+
+    #[test]
+    fn the_preview_names_where_a_worktree_goes() {
+        use crate::discover::WorktreeLayout::{Alongside, Grouped};
+        let root = std::env::temp_dir().join(format!("hg-preview-{}", std::process::id()));
+        let repo = root.join("checkout-platform/main");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(
+            crate::dialog::worktree_preview(&repo, Grouped).as_deref(),
+            Some("checkout-platform/main-wt/<name>")
+        );
+        assert_eq!(
+            crate::dialog::worktree_preview(&repo, Alongside).as_deref(),
+            Some("checkout-platform/<name>")
+        );
+        assert_eq!(crate::dialog::worktree_preview(&root, Grouped), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn credential_replies_stay_with_their_profile_and_never_change_existing_billing() {
         let mut h = Hangar::default();
         let work = h.add_profile("Work").unwrap();

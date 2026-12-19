@@ -316,3 +316,77 @@ fn settings_offer_no_agent_profiles_while_hive_is_off() {
     assert!(dom.by_id("app-settings-dialog").is_some());
     assert!(dom.by_id("app-agent-profiles").is_none());
 }
+
+fn name_of(w: &Harness, id: &str) -> String {
+    let dom = w.runtime().dom();
+    let node = dom.by_id(id).unwrap_or_else(|| panic!("missing {id}"));
+    dom.get(node).unwrap().name().to_owned()
+}
+fn said(w: &Harness, words: &str) -> bool {
+    let dom = w.runtime().dom();
+    let mut stack = vec![dom.by_id("window").unwrap()];
+    while let Some(node) = stack.pop() {
+        if dom.get(node).unwrap().name() == words {
+            return true;
+        }
+        stack.extend(dom.children(node));
+    }
+    false
+}
+/// A window with the selected profile `Work`, whose tab has `source` while the
+/// profile's new tabs use OAuth.
+fn work(source: AuthSource) -> Hangar {
+    let mut h = model(1);
+    let index = h.add_profile("Work").unwrap();
+    h.select_profile(index);
+    h.profile.source = AuthSource::OAuth;
+    h.profile.configured = true;
+    let mut tab = Session::new("/tmp/work", None, Program::Claude, Status::Idle);
+    tab.auth_source = source;
+    h.workspaces = vec![Workspace::new("work", vec![tab])];
+    h
+}
+
+#[test]
+fn the_chip_says_when_a_tab_does_not_use_the_default_sign_in() {
+    let w = open(work(AuthSource::OAuth), 720.);
+    assert_eq!(name_of(&w, "info-profile"), "Work · OAuth");
+    let w = open(work(AuthSource::ApiKey), 720.);
+    assert_eq!(name_of(&w, "info-profile"), "Work · API Key · not default");
+}
+
+#[test]
+fn a_new_profile_shows_that_it_needs_setup() {
+    let mut h = work(AuthSource::OAuth);
+    h.profile.configured = false;
+    let mut w = open(h, 720.);
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-manage");
+    for words in ["OAuth · Not signed in", "API key", "New tabs · needs setup"] {
+        assert!(said(&w, words), "{words}");
+    }
+    for id in ["profile-logout", "profile-key-remove"] {
+        assert!(w.runtime_mut().activate(id).is_err(), "{id} is disabled");
+    }
+}
+
+#[test]
+fn the_default_profile_does_not_claim_to_be_signed_out() {
+    let mut w = open(model(1), 720.);
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-manage");
+    assert!(said(&w, "OAuth"));
+    assert!(!said(&w, "OAuth · Not signed in"));
+}
+
+#[test]
+fn the_switcher_and_the_copy_list_show_icons() {
+    let mut w = open(work(AuthSource::OAuth), 720.);
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-manage");
+    click(&mut w, "profile-copy");
+    assert!(w.runtime().dom().by_id("copy-ring-0").is_some());
+    click(&mut w, "copy-all");
+    assert!(w.runtime().dom().by_id("copy-check-0").is_some());
+    assert_eq!(name_of(&w, "copy-item-0"), "project-0");
+}
