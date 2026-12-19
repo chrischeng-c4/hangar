@@ -1138,6 +1138,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_profile_id_is_shortened_in_the_path() {
+        assert_eq!(
+            super::shown_path("3f9a1111222233334444555566c21e99"),
+            "~/.hangar/profiles/3f9a…1e99/claude"
+        );
+        assert_eq!(super::shown_path("work"), "~/.hangar/profiles/work/claude");
+    }
+
+    #[test]
+    fn the_count_on_the_switcher_says_whose_it_is() {
+        assert_eq!(super::button_label("Work", 0, 3), "Work");
+        assert_eq!(
+            super::button_label("Work", 1, 3),
+            "Work · others: 1 waiting"
+        );
+    }
+
+    #[test]
     fn the_status_of_each_sign_in() {
         use AuthSource::{ApiKey, OAuth};
         let say =

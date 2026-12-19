@@ -5,6 +5,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use weave_desktop::testing::Harness;
@@ -119,7 +120,10 @@ fn it_counts_the_tabs_and_stops_them_only_after_a_confirmation() {
         shown.contains("2 tabs have a saved Claude session ID"),
         "{shown}"
     );
-    assert!(shown.contains("cannot tell"), "{shown}");
+    assert!(
+        shown.contains("1 tab has none and reopens as a plain shell."),
+        "{shown}"
+    );
     assert_eq!(stopped.load(Ordering::SeqCst), 0);
 
     click(&mut window, "upgrade-dialog-cancel");
@@ -128,8 +132,8 @@ fn it_counts_the_tabs_and_stops_them_only_after_a_confirmation() {
 
     click(&mut window, "upgrade-stop");
     click(&mut window, "upgrade-dialog-confirm");
+    wait_for(&mut window, || relaunched.load(Ordering::SeqCst) == 1);
     assert_eq!(stopped.load(Ordering::SeqCst), 1);
-    assert_eq!(relaunched.load(Ordering::SeqCst), 1);
     assert_eq!(
         std::fs::read(&file).unwrap(),
         before,
@@ -153,10 +157,102 @@ fn close_window_stops_nothing() {
     std::fs::remove_file(file).unwrap();
 }
 
+/// Draws until `done`; the stop runs beside the window.
+#[track_caller]
+fn wait_for(window: &mut Harness, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < until, "timed out: {}", texts(window));
+        window.take_wake(Duration::from_millis(20));
+        window.draw();
+    }
+}
+
+/// A daemon that answers every request with `answer` and, after `linger`,
+/// removes its socket when it was told to shut down.
+fn daemon(tag: &str, linger: Option<Duration>) -> PathBuf {
+    let socket = PathBuf::from(format!("/tmp/hg-up-{}-{tag}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let path = socket.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stream.try_clone().unwrap());
+                for line in reader.lines().map_while(Result::ok) {
+                    let shutdown = line.contains("\"shutdown\"");
+                    let answer = match linger {
+                        Some(_) if shutdown => json!({"kind":"shutdown_ack"}),
+                        _ => json!({"kind":"error","message":"busy"}),
+                    };
+                    let _ = writeln!(stream, "{answer}");
+                    if let (true, Some(linger)) = (shutdown, linger) {
+                        std::thread::sleep(linger);
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            });
+        }
+    });
+    socket
+}
+
+#[test]
+fn it_waits_for_a_daemon_that_is_slow_to_stop_and_says_so() {
+    let socket = daemon("slow", Some(Duration::from_secs(7)));
+    let relaunched = Arc::new(AtomicUsize::new(0));
+    let mut window = open(socket, saved("slow"), &relaunched);
+    click(&mut window, "upgrade-stop");
+    click(&mut window, "upgrade-dialog-confirm");
+    let shown = texts(&window);
+    assert!(shown.contains("Stopping hangard"), "{shown}");
+    assert_eq!(relaunched.load(Ordering::SeqCst), 0);
+    wait_for(&mut window, || relaunched.load(Ordering::SeqCst) == 1);
+}
+
+#[test]
+fn a_daemon_that_already_stopped_is_not_an_error() {
+    let (socket, _) = old_daemon("gone", 2);
+    let relaunched = Arc::new(AtomicUsize::new(0));
+    let mut window = open(socket.clone(), saved("gone"), &relaunched);
+    std::fs::remove_file(socket).unwrap();
+    click(&mut window, "upgrade-stop");
+    click(&mut window, "upgrade-dialog-confirm");
+    wait_for(&mut window, || relaunched.load(Ordering::SeqCst) == 1);
+    assert!(!texts(&window).contains("Could not stop"));
+}
+
+#[test]
+fn a_hangard_that_does_not_answer_the_greeting_is_never_replaced_by_local_shells() {
+    let socket = daemon("mute", None);
+    let file = saved("mute");
+    let started = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&started);
+    let mut window = Harness::open(1280., 800., move |wake| {
+        let count = Arc::clone(&count);
+        hangar::live_app_auto_daemon(
+            move || wake.wake(),
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                Err("no shell in this test".to_owned())
+            },
+            surface_platform::Clipboard::system(),
+            Some(file.clone()),
+            Arc::new(hangar::notify::MacOsNotifier),
+            socket.clone(),
+        )
+    });
+    window.draw();
+    let shown = texts(&window);
+    assert!(shown.contains("Hangar cannot reach hangard"), "{shown}");
+    assert_eq!(started.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn it_invents_no_number_that_the_old_daemon_did_not_give() {
-    // Nothing answers at this socket.
-    let socket = PathBuf::from(format!("/tmp/hg-up-{}-none.sock", std::process::id()));
+    // It answers every request with an error.
+    let socket = daemon("none", None);
     let relaunched = Arc::new(AtomicUsize::new(0));
     let mut window = open(
         socket,
@@ -171,6 +267,11 @@ fn it_invents_no_number_that_the_old_daemon_did_not_give() {
     assert!(shown.contains("could not read the saved tabs"), "{shown}");
     // The stop fails: it says so and does not reopen.
     click(&mut window, "upgrade-dialog-confirm");
-    assert!(texts(&window).contains("Could not stop hangard"));
+    let until = Instant::now() + Duration::from_secs(20);
+    while !texts(&window).contains("Could not stop hangard") {
+        assert!(Instant::now() < until, "{}", texts(&window));
+        window.take_wake(Duration::from_millis(20));
+        window.draw();
+    }
     assert_eq!(relaunched.load(Ordering::SeqCst), 0);
 }

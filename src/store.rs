@@ -546,6 +546,23 @@ mod tests {
     }
 
     #[test]
+    fn a_second_migration_keeps_both_backups() {
+        let dir = std::env::temp_dir().join(format!("hg-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("workspaces.json");
+        std::fs::write(dir.join("workspaces.json.v1.bak"), b"first").unwrap();
+        let newer = br#"{"version":1,"selected":0,"workspaces":[]}"#;
+        std::fs::write(&file, newer).unwrap();
+        let legacy: super::Saved = serde_json::from_slice(newer).unwrap();
+        drop(super::Saver::migrate(file, &legacy).unwrap());
+        let kept = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(kept("workspaces.json.v1.bak"), b"first");
+        assert_eq!(kept("workspaces.json.v1.bak.2"), newer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_version_1_file_keeps_every_tab_field_in_version_2() {
         let folder = scratch("v1-fields");
         let file = folder.join("workspaces.json");

@@ -492,6 +492,9 @@ fn assert_migrated(file: &Path, legacy: &Value) {
         ws["worktree_layout"] = json!("grouped");
     }
     assert_eq!(v2["workspaces"], expected);
+    for key in ["font_size", "features", "inspector_open", "workspace_sort"] {
+        assert_eq!(v2[key], legacy[key], "{key}");
+    }
     assert_eq!(
         read(&file.with_extension("json.v1.bak")).as_ref(),
         Some(legacy)

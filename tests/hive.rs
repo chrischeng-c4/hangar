@@ -807,6 +807,47 @@ fn workers_cannot_reenter_the_pipeline_client_and_unsafe_sockets_are_left_alone(
 }
 
 #[test]
+fn a_tab_gets_no_daemon_socket_variables_while_hive_is_off() {
+    let mut f = Fixture::new();
+    f.stop();
+    let mut child = f
+        .command()
+        .env_remove("HANGAR_HIVE")
+        .args(["daemon", "serve"])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while hangar::daemon_client::DaemonClient::connect(f.root.join("socket")).is_err() {
+        assert!(child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 5);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    f.server = Some(child);
+    let client = hangar::daemon_client::DaemonClient::connect(f.root.join("socket")).unwrap();
+    let mut options = hangar::terminal::SpawnOptions::new("/bin/sh", &f.repo).args([
+        "-c",
+        "echo \"${HANGAR_PTY_SOCKET-unset} ${HANGAR_TAB_PTY_SOCKET-unset}\" > names",
+    ]);
+    options.inherit_env = false;
+    client
+        .spawn_session(hangar::daemon::SpawnSessionRequest::from_options(
+            "local".into(),
+            options,
+            true,
+        ))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = fs::read_to_string(f.repo.join("names")).unwrap_or_default();
+        if !got.is_empty() {
+            assert_eq!(got.trim(), "unset unset");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the tab did not run");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
 fn claude_profile_owns_the_launch_and_the_pipeline_across_retries() {
     use hangar::{
         daemon::SpawnSessionRequest,

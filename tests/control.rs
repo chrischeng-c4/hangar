@@ -1526,7 +1526,26 @@ fn tty_exits_cancels_and_restores_only_its_own_focus() {
     let other = win.rpc_ok("tab.open", json!({}))["session_id"]
         .as_u64()
         .unwrap();
-    win.rpc_ok("tab.close", json!({"session_id":tty_id}));
+    for method in ["tab.close", "tab.focus", "tab.move", "tab.pin", "tab.wait"] {
+        let error = win
+            .rpc(method, json!({"session_id":tty_id,"delta":-1}))
+            .unwrap_err();
+        assert!(error.contains("private"), "{method}: {error}");
+    }
+    // The person at the window still closes it.
+    let tabs = win.rpc_ok("tab.list", json!({}))["tabs"].clone();
+    let index = tabs
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|t| t["session_id"] == tty_id)
+        .unwrap();
+    win.harness.draw();
+    win.harness
+        .runtime_mut()
+        .activate(&format!("close-{index}"))
+        .unwrap();
+    win.harness.draw();
     let result = tty_result(&mut win, child, 130);
     assert!(result.contains("cancel"), "{result}");
     assert_eq!(

@@ -7173,6 +7173,13 @@ mod tests {
     }
 
     #[test]
+    fn the_hive_preview_launcher_has_its_own_data_folder() {
+        assert_eq!(super::channel("hangar", false), "hangar");
+        assert_eq!(super::channel("hangar", true), "hangar-hive");
+        assert_eq!(super::channel("hangar-preview", false), "hangar-preview");
+    }
+
+    #[test]
     fn session_name_is_the_last_folder_part() {
         let at = |folder: &str| Session::new(folder, None, Program::Shell, Status::Idle);
         assert_eq!(at("~/dev/checkout/api-gateway").name(), "api-gateway");
