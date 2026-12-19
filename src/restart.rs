@@ -331,6 +331,74 @@ pub(crate) fn outcome(marker: &Marker) -> Outcome {
     }
 }
 
+/// What the old window needs to start a restart.
+pub(crate) struct OldWindow<'a> {
+    pub dir: &'a Path,
+    pub old: OldProcess,
+    pub build: &'a str,
+    pub token: &'a str,
+    pub now_secs: u64,
+    /// True when some tab would end: the user is asked first.
+    pub needs_confirm: bool,
+    /// True when the protocol differs: hangard is stopped before the restart.
+    pub stops_hangard: bool,
+    pub start_timeout: Duration,
+}
+
+/// Why a restart did not happen, or did not finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    AlreadyWaiting,
+    Cancelled,
+    StopFailed(String),
+    OpenFailed(String),
+    NotStarted,
+}
+
+/// The old window's side: asks, stops hangard when the protocol differs,
+/// writes `requested`, opens the new window and waits for `started`. Nothing
+/// is stopped before the user confirms, and a failure leaves the old window
+/// and its tabs as they were.
+pub(crate) fn request_restart(
+    window: OldWindow,
+    confirm: impl FnOnce() -> bool,
+    stop: impl FnOnce() -> Result<(), String>,
+    open: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<Marker, Refusal> {
+    let _ = (window, confirm, stop, open);
+    todo!("request_restart")
+}
+
+/// The new window says it has started, if a restart with `token` waits.
+pub(crate) fn new_window_starts(dir: &Path, token: &str) -> Result<Marker, String> {
+    let _ = (dir, token);
+    todo!("new_window_starts")
+}
+
+/// The new window waits until the old process is gone. On timeout it records
+/// `failed` and returns the reason.
+pub(crate) fn wait_for_old_window(
+    dir: &Path,
+    token: &str,
+    start_time_of: impl Fn(u32) -> Option<u64>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let _ = (dir, token, start_time_of, timeout);
+    todo!("wait_for_old_window")
+}
+
+/// The new window attaches and checks that the same tab ids are back. Any
+/// difference or error is recorded as `failed`.
+pub(crate) fn attach_and_check(
+    dir: &Path,
+    token: &str,
+    saved: &BTreeSet<String>,
+    attach: impl FnOnce() -> Result<BTreeSet<String>, String>,
+) -> Result<usize, String> {
+    let _ = (dir, token, saved, attach);
+    todo!("attach_and_check")
+}
+
 /// Collects the install facts of the bundle at `bundle`: a staging file of an
 /// install in progress, the age of the binary `exe`, and the probed build.
 /// `codesign_ok` is the result of `codesign --verify`, run by the caller.
@@ -800,6 +868,184 @@ mod tests {
         );
         assert!(!install_complete(&facts), "the binary reports nothing");
         let _ = std::fs::remove_dir_all(no_probe.parent().unwrap());
+    }
+
+    fn window<'a>(dir: &'a Path, token: &'a str, now: u64) -> OldWindow<'a> {
+        OldWindow {
+            dir,
+            old: OldProcess { pid: 4120, started: 1_700_000_000 },
+            build: "0.6.3+abc1234",
+            token,
+            now_secs: now,
+            needs_confirm: false,
+            stops_hangard: false,
+            start_timeout: Duration::from_millis(150),
+        }
+    }
+
+    fn tabs(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_restart_that_the_new_window_starts_is_requested_then_started() {
+        let dir = scratch("flow-happy");
+        let writer = dir.clone();
+        let new_side = std::thread::spawn(move || {
+            while new_window_starts(&writer, "tok").is_err() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut w = window(&dir, "tok", 1_700_000_100);
+        w.start_timeout = Duration::from_secs(5);
+        let marker = request_restart(w, || true, || Ok(()), |_| Ok(())).unwrap();
+        new_side.join().unwrap();
+        assert_eq!(marker.state, State::Requested);
+        assert_eq!(read_marker(&dir).unwrap().state, State::Started);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_the_question_changes_nothing() {
+        let dir = scratch("flow-cancel");
+        let mut w = window(&dir, "tok", 1_700_000_100);
+        w.needs_confirm = true;
+        w.stops_hangard = true;
+        let mut stopped = false;
+        let mut opened = false;
+        let result = request_restart(w, || false, || { stopped = true; Ok(()) }, |_| { opened = true; Ok(()) });
+        assert_eq!(result.unwrap_err(), Refusal::Cancelled);
+        assert!(!stopped && !opened);
+        assert_eq!(read_marker(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_stop_of_hangard_restarts_nothing() {
+        let dir = scratch("flow-stop");
+        let mut w = window(&dir, "tok", 1_700_000_100);
+        w.stops_hangard = true;
+        let mut opened = false;
+        let result = request_restart(w, || true, || Err("hangard did not answer".into()), |_| { opened = true; Ok(()) });
+        assert_eq!(result.unwrap_err(), Refusal::StopFailed("hangard did not answer".into()));
+        assert!(!opened);
+        assert_eq!(read_marker(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_restart_while_one_waits_is_refused_without_asking() {
+        let dir = scratch("flow-second");
+        begin(&dir, OldProcess { pid: 4120, started: 1_700_000_000 }, "0.6.3+abc1234", "first", 1_700_000_100).unwrap();
+        let mut asked = false;
+        let result = request_restart(window(&dir, "second", 1_700_000_110), || { asked = true; true }, || Ok(()), |_| Ok(()));
+        assert_eq!(result.unwrap_err(), Refusal::AlreadyWaiting);
+        assert!(!asked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_window_that_cannot_be_opened_leaves_the_old_one_open_and_says_why() {
+        let dir = scratch("flow-open");
+        let result = request_restart(window(&dir, "tok", 1_700_000_100), || true, || Ok(()), |_| Err("open failed: no bundle".into()));
+        assert_eq!(result.unwrap_err(), Refusal::OpenFailed("open failed: no bundle".into()));
+        let failed = read_marker(&dir).unwrap();
+        assert_eq!(failed.state, State::NotStarted);
+        assert!(!blocks_new_restart(Some(&failed), 1_700_000_101), "does not block the next try");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_window_that_never_says_started_is_not_started_after_the_timeout() {
+        let dir = scratch("flow-never");
+        let result = request_restart(window(&dir, "tok", 1_700_000_100), || true, || Ok(()), |_| Ok(()));
+        assert_eq!(result.unwrap_err(), Refusal::NotStarted);
+        assert_eq!(read_marker(&dir).unwrap().state, State::NotStarted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_new_window_only_starts_a_restart_with_its_own_token() {
+        let dir = scratch("flow-token");
+        begin(&dir, OldProcess { pid: 4120, started: 1_700_000_000 }, "0.6.3+abc1234", "tok", 1_700_000_100).unwrap();
+        assert!(new_window_starts(&dir, "someone-else").is_err());
+        assert_eq!(read_marker(&dir).unwrap().state, State::Requested);
+        assert!(new_window_starts(&dir, "tok").is_ok());
+        assert!(new_window_starts(&dir, "tok").is_err(), "already started");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_new_window_waits_for_the_old_one_and_gives_up_when_it_stays() {
+        let dir = scratch("flow-wait");
+        begin(&dir, OldProcess { pid: 4120, started: 1_700_000_000 }, "0.6.3+abc1234", "tok", 1_700_000_100).unwrap();
+        new_window_starts(&dir, "tok").unwrap();
+        let alive = wait_for_old_window(&dir, "tok", |_| Some(1_700_000_000), Duration::from_millis(100));
+        assert!(alive.is_err());
+        assert_eq!(read_marker(&dir).unwrap().state, State::Failed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_new_window_goes_on_once_the_old_pid_is_gone() {
+        let dir = scratch("flow-gone");
+        begin(&dir, OldProcess { pid: 4120, started: 1_700_000_000 }, "0.6.3+abc1234", "tok", 1_700_000_100).unwrap();
+        new_window_starts(&dir, "tok").unwrap();
+        assert!(wait_for_old_window(&dir, "tok", |_| None, Duration::from_millis(100)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attaching_with_the_same_tab_ids_is_attached() {
+        let dir = scratch("flow-attached");
+        begin(&dir, OldProcess { pid: 4120, started: 1_700_000_000 }, "0.6.3+abc1234", "tok", 1_700_000_100).unwrap();
+        new_window_starts(&dir, "tok").unwrap();
+        let saved = tabs(&["7", "8", "9"]);
+        assert_eq!(attach_and_check(&dir, "tok", &saved, || Ok(saved.clone())), Ok(3));
+        let done = read_marker(&dir).unwrap();
+        assert_eq!((done.state, done.tabs), (State::Attached, 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attaching_with_other_tab_ids_or_an_error_is_failed() {
+        let dir = scratch("flow-differ");
+        begin(&dir, OldProcess { pid: 4120, started: 1_700_000_000 }, "0.6.3+abc1234", "tok", 1_700_000_100).unwrap();
+        new_window_starts(&dir, "tok").unwrap();
+        let saved = tabs(&["7", "8", "9"]);
+        let differ = attach_and_check(&dir, "tok", &saved, || Ok(tabs(&["7", "8", "10"])));
+        assert_eq!(differ, Err("the tabs differ from the ones before the restart".into()));
+        assert_eq!(read_marker(&dir).unwrap().state, State::Failed);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = scratch("flow-attach-error");
+        begin(&dir, OldProcess { pid: 4120, started: 1_700_000_000 }, "0.6.3+abc1234", "tok", 1_700_000_100).unwrap();
+        new_window_starts(&dir, "tok").unwrap();
+        let error = attach_and_check(&dir, "tok", &saved, || Err("hangard did not answer".into()));
+        assert_eq!(error, Err("hangard did not answer".into()));
+        assert_eq!(read_marker(&dir).unwrap().state, State::Failed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_whole_restart_from_request_to_attached() {
+        let dir = scratch("flow-whole");
+        let saved = tabs(&["7", "8"]);
+        let new_dir = dir.clone();
+        let new_saved = saved.clone();
+        let new_side = std::thread::spawn(move || {
+            while new_window_starts(&new_dir, "tok").is_err() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            wait_for_old_window(&new_dir, "tok", |_| None, Duration::from_secs(5)).unwrap();
+            attach_and_check(&new_dir, "tok", &new_saved, || Ok(new_saved.clone())).unwrap()
+        });
+        let mut w = window(&dir, "tok", 1_700_000_100);
+        w.start_timeout = Duration::from_secs(5);
+        request_restart(w, || true, || Ok(()), |_| Ok(())).unwrap();
+        assert_eq!(new_side.join().unwrap(), 2);
+        assert_eq!(read_marker(&dir).unwrap().state, State::Attached);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
