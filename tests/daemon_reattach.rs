@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hangar::daemon::{
-    resolve_pty_socket_path, DaemonEvent, DaemonLayout, DaemonServer, DaemonState,
-    DaemonTabLayout, DaemonWorkspaceLayout, SpawnSessionRequest, DAEMON_PROTOCOL_VERSION,
+    resolve_pty_socket_path, DaemonEvent, DaemonLayout, DaemonServer, DaemonState, DaemonTabLayout,
+    DaemonWorkspaceLayout, SpawnSessionRequest, DAEMON_PROTOCOL_VERSION,
 };
 use hangar::daemon_client::{DaemonClient, DaemonSessionTransport};
 use hangar::terminal::{ExitStatus, SpawnOptions, State};
@@ -705,8 +705,12 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
 
     // GUI 1 restores the file, shows the pinned live tab, and detaches.
     let pid = {
-        let (sock1, file1, control1, script1) =
-            (sock.clone(), file.clone(), control.clone(), script.to_owned());
+        let (sock1, file1, control1, script1) = (
+            sock.clone(),
+            file.clone(),
+            control.clone(),
+            script.to_owned(),
+        );
         let mut h1 = Harness::open(1100., 680., move |wake| {
             hangar::live_app_with_daemon_and_control(
                 move || wake.wake(),
@@ -756,7 +760,11 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
         )
     });
     wait_harness_sees(&mut h2, 0, "settings-scrollback");
-    assert_eq!(pid_of(&h2, 0), pid, "the re-attached session is the same process");
+    assert_eq!(
+        pid_of(&h2, 0),
+        pid,
+        "the re-attached session is the same process"
+    );
 
     // The window: the pinned tab is at the left and pinned, the other is not.
     assert_eq!(dom_name(&h2, "workspace-0"), "ops");
@@ -790,14 +798,23 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
     assert_eq!(ws[1]["tab_sort"], "name");
     assert_eq!(ws[1]["features"]["auto_nudge"], "off");
     let tabs = ws[1]["tabs"].as_array().unwrap();
-    let build = tabs.iter().find(|t| t["tab_id"] == "00000000-0000-4000-8000-00000000000b").unwrap();
+    let build = tabs
+        .iter()
+        .find(|t| t["tab_id"] == "00000000-0000-4000-8000-00000000000b")
+        .unwrap();
     assert_eq!(build["pinned"], true);
     assert_eq!(build["session_name"], "Build room");
     assert_eq!(build["features"]["auto_nudge"], "on");
-    let zeta = tabs.iter().find(|t| t["tab_id"] == "00000000-0000-4000-8000-00000000000a").unwrap();
+    let zeta = tabs
+        .iter()
+        .find(|t| t["tab_id"] == "00000000-0000-4000-8000-00000000000a")
+        .unwrap();
     assert!(zeta.get("pinned").is_none());
     assert!(zeta.get("session_name").is_none());
-    assert_eq!(ws[0]["tabs"][0]["tab_id"], "00000000-0000-4000-8000-00000000000c");
+    assert_eq!(
+        ws[0]["tabs"][0]["tab_id"],
+        "00000000-0000-4000-8000-00000000000c"
+    );
     wait_until_gone(&pid);
 }
 
@@ -837,7 +854,7 @@ fn reattach_to_a_daemon_without_tab_ids_matches_by_position_and_keeps_a_new_sess
         .spawn_session(sh_spawn_req("alpha-proj", script))
         .expect("spawn a layout session");
     // The second one is not in the layout, as a session opened by the CLI.
-    let extra = client
+    client
         .spawn_session(sh_spawn_req("alpha-proj", script))
         .expect("spawn a plain session");
     client

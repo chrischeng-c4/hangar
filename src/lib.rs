@@ -225,15 +225,99 @@ fn parse_saved_status(raw: Option<&str>) -> Status {
     }
 }
 
-/// The id the file has for the tab at `index` of the workspace `name`, when
-/// that tab is in `folder`.
-fn kept_tab_id(kept: &Saved, name: &str, index: usize, folder: Option<&Path>) -> Option<String> {
+/// The kept tab with this id, in any workspace.
+fn kept_tab_by_id<'a>(kept: &'a Saved, id: &str) -> Option<&'a SavedTab> {
+    kept.workspaces
+        .iter()
+        .flat_map(|workspace| workspace.tabs.iter())
+        .find(|tab| {
+            tab.tab_id
+                .as_deref()
+                .and_then(tab_id::normalized)
+                .as_deref()
+                == Some(id)
+        })
+}
+
+/// The kept tab at `index` of the workspace `name`, when that tab is in
+/// `folder`. Only for a daemon that keeps no tab ids.
+fn kept_tab_at<'a>(
+    kept: &'a Saved,
+    name: &str,
+    index: usize,
+    folder: Option<&Path>,
+) -> Option<&'a SavedTab> {
     let workspace = kept.workspaces.iter().find(|w| w.name == name)?;
     let tab = workspace.tabs.get(index)?;
-    tab.tab_id
+    (tab.folder.as_deref() == folder).then_some(tab)
+}
+
+fn kept_workspace<'a>(kept: Option<&'a Saved>, name: &str) -> Option<&'a SavedWorkspace> {
+    kept?.workspaces.iter().find(|w| w.name == name)
+}
+
+/// The settings of a tab that the file keeps: its pin, its name and its
+/// Auto-Ask override. Both start paths apply them, so a setting added to
+/// `SavedTab` is added here once.
+fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
+    session.pinned = saved.pinned;
+    session.session_name = saved
+        .session_name
         .as_deref()
-        .filter(|_| tab.folder.as_deref() == folder)
-        .and_then(tab_id::normalized)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    session.features = saved.features;
+}
+
+/// The settings of a workspace that the file keeps: its folder for new tabs,
+/// its pin, its tab sort and its Auto-Ask override.
+fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorkspace) {
+    workspace.folder.clone_from(&saved.folder);
+    workspace.pinned = saved.pinned;
+    workspace.tab_sort = saved.tab_sort;
+    workspace.features = saved.features;
+}
+
+/// The settings of the app that the file keeps: the global Auto-Ask setting,
+/// the workspace sort and the font size. The order of the workspaces is set
+/// again here, so `hangar.selected` must be right before the call.
+fn apply_saved_app_settings(hangar: &mut Hangar, saved: &Saved) {
+    hangar.features = saved.features;
+    hangar.workspace_sort = saved.workspace_sort;
+    hangar.normalize_pinned_workspaces();
+    hangar.apply_workspace_sort();
+    if let Some(font_size) = saved.font_size {
+        hangar.set_font_size(font_size);
+    }
+}
+
+/// A tab of the file that has no live session yet, with its settings and the
+/// state it had. The window shows it, and starts its shell when it is shown.
+fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
+    let claude_session_id = saved
+        .claude_session_id
+        .as_deref()
+        .filter(|id| claude_session::is_valid_session_id(id))
+        .map(str::to_owned);
+    let program = if claude_session_id.is_some() {
+        Program::Claude
+    } else {
+        Program::Shell
+    };
+    let status = parse_saved_status(saved.last_status.as_deref());
+    let mut session = Session::new(&folder, None, program, status);
+    if let Some(id) = saved.tab_id.as_deref().and_then(tab_id::normalized) {
+        session.tab_id = id;
+    }
+    session.path.clone_from(&saved.folder);
+    apply_saved_tab_settings(&mut session, saved);
+    session.task_summary.clone_from(&saved.task_summary);
+    session.claude_session_id = claude_session_id;
+    session.restored_status_pending = session.status != Status::Idle
+        || session.task_summary.is_some()
+        || session.claude_session_id.is_some();
+    session
 }
 
 fn apply_started_session(slot: &mut Session, started: Session) {
@@ -1505,7 +1589,8 @@ impl Hangar {
     }
 
     /// Reconstructs workspaces and seamlessly re-attaches all live sessions
-    /// currently owned by `hangard`.
+    /// currently owned by `hangard`. The settings of the file are applied
+    /// before the window exists, so nothing is saved without them.
     fn reattach_from_daemon(
         status: &DaemonStatus,
         sessions: &Sessions,
@@ -1520,15 +1605,26 @@ impl Hangar {
             for ws_layout in &layout.workspaces {
                 let mut ws_sessions = Vec::new();
                 for (tab_idx, tab) in ws_layout.tabs.iter().enumerate() {
-                    // An older daemon has no tab ids: the file has them.
-                    let tab_id = tab.tab_id.clone().or_else(|| {
-                        kept_tab_id(kept?, &ws_layout.name, tab_idx, tab.folder.as_deref())
+                    // A tab is matched by its id. A daemon that keeps no ids is
+                    // matched by the place of the tab and its folder.
+                    let layout_id = tab.tab_id.as_deref().and_then(tab_id::normalized);
+                    let saved_tab = kept.and_then(|kept| match &layout_id {
+                        Some(id) => kept_tab_by_id(kept, id),
+                        None => kept_tab_at(kept, &ws_layout.name, tab_idx, tab.folder.as_deref()),
+                    });
+                    let tab_id = layout_id.or_else(|| {
+                        saved_tab
+                            .and_then(|saved| saved.tab_id.as_deref().and_then(tab_id::normalized))
                     });
                     if let Some(id) = tab.live {
                         if let Some(info) = by_id.remove(&id) {
                             let mut session = sessions.attach_existing(info);
                             if let (None, Some(tab_id)) = (&info.tab_id, tab_id) {
                                 session.tab_id = tab_id;
+                            }
+                            // The live session has the newer state; only the settings come from the file.
+                            if let Some(saved) = saved_tab {
+                                apply_saved_tab_settings(&mut session, saved);
                             }
                             ws_sessions.push(session);
                             continue;
@@ -1538,7 +1634,11 @@ impl Hangar {
                         .folder
                         .as_deref()
                         .map_or_else(|| "~".to_owned(), |p| sessions.shown_folder(p));
-                    let mut placeholder = Session::new(&shown, None, Program::Shell, Status::Idle);
+                    let mut placeholder = match saved_tab {
+                        Some(saved) => saved_tab_session(saved, shown),
+                        None => Session::new(&shown, None, Program::Shell, Status::Idle),
+                    };
+                    // The folder of the daemon's layout is the newer one.
                     placeholder.path.clone_from(&tab.folder);
                     if let Some(tab_id) = tab_id {
                         placeholder.tab_id = tab_id;
@@ -1547,8 +1647,13 @@ impl Hangar {
                 }
                 if !ws_sessions.is_empty() {
                     let mut ws = Workspace::new(&ws_layout.name, ws_sessions);
+                    if let Some(saved) = kept_workspace(kept, &ws_layout.name) {
+                        apply_saved_workspace_settings(&mut ws, saved);
+                    }
                     ws.folder.clone_from(&ws_layout.folder);
                     ws.selected = ws_layout.selected.min(ws.sessions.len().saturating_sub(1));
+                    ws.normalize_pinned();
+                    ws.apply_tab_sort();
                     workspaces.push(ws);
                 }
             }
@@ -1556,6 +1661,7 @@ impl Hangar {
         }
 
         // Attach any live sessions not present in the saved layout (e.g. spawned via CLI).
+        // They are not in the file's tab list, so they get no tab setting.
         for info in by_id.into_values() {
             let attached = sessions.attach_existing(info);
             if let Some(ws) = workspaces.iter_mut().find(|w| w.name == info.workspace) {
@@ -1568,12 +1674,23 @@ impl Hangar {
                 };
                 let mut ws = Workspace::new(&name, vec![attached]);
                 ws.folder = Some(info.folder.clone());
+                if let Some(saved) = kept_workspace(kept, &name) {
+                    apply_saved_workspace_settings(&mut ws, saved);
+                }
                 workspaces.push(ws);
             }
+        }
+        // Sessions added after the layout sit at the end and unpinned; set each order again.
+        for ws in &mut workspaces {
+            ws.normalize_pinned();
+            ws.apply_tab_sort();
         }
 
         let mut hangar = Self::new(workspaces);
         hangar.selected = selected.min(hangar.workspaces.len().saturating_sub(1));
+        if let Some(saved) = kept {
+            apply_saved_app_settings(&mut hangar, saved);
+        }
         hangar.daemon_connected = true;
         hangar.daemon_pid = Some(status.daemon_pid);
         hangar
@@ -1620,37 +1737,7 @@ impl Hangar {
                 .folder
                 .as_deref()
                 .map_or_else(|| "~".to_owned(), &shown);
-            let claude_session_id = saved
-                .claude_session_id
-                .as_deref()
-                .filter(|id| claude_session::is_valid_session_id(id))
-                .map(str::to_owned);
-            let session_name = saved
-                .session_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let program = if claude_session_id.is_some() {
-                Program::Claude
-            } else {
-                Program::Shell
-            };
-            let status = parse_saved_status(saved.last_status.as_deref());
-            let mut session = Session::new(&folder, None, program, status);
-            if let Some(id) = saved.tab_id.as_deref().and_then(tab_id::normalized) {
-                session.tab_id = id;
-            }
-            session.path.clone_from(&saved.folder);
-            session.pinned = saved.pinned;
-            session.task_summary.clone_from(&saved.task_summary);
-            session.claude_session_id = claude_session_id;
-            session.session_name = session_name;
-            session.features = saved.features;
-            session.restored_status_pending = session.status != Status::Idle
-                || session.task_summary.is_some()
-                || session.claude_session_id.is_some();
-            session
+            saved_tab_session(saved, folder)
         };
         let workspace = |saved: &SavedWorkspace| {
             let mut sessions: Vec<Session> = saved.tabs.iter().map(tab).collect();
@@ -1672,11 +1759,8 @@ impl Hangar {
                 session.last_active_seq = tab_len - i as u64;
             }
             let mut workspace = Workspace::new(&saved.name, sessions);
-            workspace.folder.clone_from(&saved.folder);
             workspace.selected = saved.selected.min(workspace.sessions.len() - 1);
-            workspace.pinned = saved.pinned;
-            workspace.tab_sort = saved.tab_sort;
-            workspace.features = saved.features;
+            apply_saved_workspace_settings(&mut workspace, saved);
             workspace.normalize_pinned();
             workspace.apply_tab_sort();
             workspace
@@ -1689,17 +1773,11 @@ impl Hangar {
             max_seq = max_seq.max(ws.sessions.len() as u64);
         }
         let mut hangar = Self::new(workspaces);
-        hangar.features = saved.features;
         hangar.activity_clock = max_seq;
         hangar.selected = saved
             .selected
             .min(hangar.workspaces.len().saturating_sub(1));
-        hangar.workspace_sort = saved.workspace_sort;
-        hangar.normalize_pinned_workspaces();
-        hangar.apply_workspace_sort();
-        if let Some(font_size) = saved.font_size {
-            hangar.set_font_size(font_size);
-        }
+        apply_saved_app_settings(&mut hangar, saved);
         hangar
     }
 
