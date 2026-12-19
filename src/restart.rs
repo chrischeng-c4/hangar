@@ -63,7 +63,9 @@ pub(crate) struct Marker {
 pub(crate) struct InstalledBuild {
     pub version: String,
     pub git_sha: String,
-    pub protocol: u32,
+    /// `None` for an old build that does not report its protocol: unknown, never
+    /// taken as the same protocol.
+    pub protocol: Option<u32>,
 }
 
 /// What the update notice shows.
@@ -147,17 +149,22 @@ fn valid_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
-/// Reads the output of `hangar --version --json`. Only a valid version, a
-/// 40-character hex sha and a protocol number are accepted.
+/// Reads the output of `hangar --version --json`. A valid version and a
+/// 40-character hex sha are required; the protocol is optional (old builds).
 pub(crate) fn parse_version(json: &str) -> Option<InstalledBuild> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let version = value["version"].as_str()?;
     let git_sha = value["git_sha"].as_str()?;
-    let protocol = u32::try_from(value["hangard_protocol"].as_u64()?).ok()?;
+    let protocol = match value.get("hangard_protocol") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match u32::try_from(v.as_u64()?).ok() {
+            Some(0) | None => return None,
+            known => known,
+        },
+    };
     if !valid_version(version)
         || git_sha.len() != 40
         || !git_sha.bytes().all(|b| b.is_ascii_hexdigit())
-        || protocol == 0
     {
         return None;
     }
@@ -202,7 +209,7 @@ pub(crate) fn notice_for(
     if build == running_build || dismissed == Some(build.as_str()) {
         return Notice::None;
     }
-    if installed.protocol != running_protocol {
+    if installed.protocol != Some(running_protocol) {
         Notice::StopAll
     } else {
         Notice::Normal
@@ -393,7 +400,7 @@ mod tests {
         InstalledBuild {
             version: "0.6.3".to_owned(),
             git_sha: sha.to_owned(),
-            protocol,
+            protocol: Some(protocol),
         }
     }
 
@@ -484,7 +491,17 @@ mod tests {
             format!(r#"{{"version":"x\u001b[31m","git_sha":"{FULL_SHA}","hangard_protocol":2}}"#);
         assert_eq!(parse_version(&bad_version), None);
         let no_protocol = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}"}}"#);
-        assert_eq!(parse_version(&no_protocol), None);
+        assert_eq!(
+            parse_version(&no_protocol),
+            Some(InstalledBuild {
+                version: "0.6.3".to_owned(),
+                git_sha: FULL_SHA.to_owned(),
+                protocol: None,
+            }),
+            "an old build is known, its protocol is not"
+        );
+        let zero = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}","hangard_protocol":0}}"#);
+        assert_eq!(parse_version(&zero), None);
         assert_eq!(parse_version("0.6.3"), None);
     }
 
@@ -521,6 +538,15 @@ mod tests {
             notice_for(&newer, "0.6.3+abc1234", 2, Some("0.6.2+0000000")),
             Notice::Normal,
             "another build dismissed"
+        );
+        let unknown = InstalledBuild {
+            protocol: None,
+            ..installed("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 2)
+        };
+        assert_eq!(
+            notice_for(&unknown, "0.6.3+abc1234", 2, None),
+            Notice::StopAll,
+            "an unknown protocol is never taken as the same"
         );
         let other_protocol = installed("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 3);
         assert_eq!(

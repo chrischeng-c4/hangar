@@ -146,6 +146,24 @@ fn validate(version: &str) -> Option<String> {
     Some(version.to_owned())
 }
 
+/// Environment variable that tells `hangar --version --json` not to start the
+/// rush probe. The probe of an installed bundle sets it: the install checks
+/// do not need rush's version, and a stuck rush must not hold them up.
+pub(crate) const SKIP_RUSH_ENV: &str = "HANGAR_VERSION_SKIP_RUSH";
+
+/// The rush version for `--version`, or `None` when the query asks to skip it.
+/// `probe` runs only when it is not skipped.
+pub(crate) fn rush_for_query_with(skip: bool, probe: impl FnOnce() -> Option<String>) -> Option<String> {
+    let _ = (skip, probe);
+    todo!("rush_for_query_with")
+}
+
+/// The JSON of `hangar --version --json`: the build and the hangard protocol.
+pub(crate) fn version_json(rush: Option<&str>, hangard_protocol: u32) -> serde_json::Value {
+    let _ = (rush, hangard_protocol);
+    todo!("version_json")
+}
+
 /// Reads what an installed Hangar reports with `--version --json`, without
 /// starting its window: the build and the hangard protocol. A program that
 /// does not answer in time, exits with an error or reports no protocol is
@@ -189,7 +207,7 @@ mod restart_probe_tests {
             .expect("a build");
         assert_eq!(built.version, "0.6.3");
         assert_eq!(built.git_sha, SHA);
-        assert_eq!(built.protocol, 2);
+        assert_eq!(built.protocol, Some(2));
     }
 
     #[test]
@@ -201,7 +219,7 @@ mod restart_probe_tests {
     }
 
     #[test]
-    fn an_error_exit_or_a_missing_protocol_is_none() {
+    fn an_error_exit_is_none() {
         let failing = stub(
             "fails",
             &format!(
@@ -209,15 +227,71 @@ mod restart_probe_tests {
             ),
         );
         assert!(probe_installed(&failing).is_none());
-        let old = stub(
-            "old",
-            &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}"}}'"#),
+    }
+
+    #[test]
+    fn the_probe_asks_the_installed_program_not_to_start_rush() {
+        let path = stub(
+            "no-rush",
+            &format!(
+                r#"if [ -z "$HANGAR_VERSION_SKIP_RUSH" ]; then sleep 5; fi; echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'"#
+            ),
         );
-        assert!(probe_installed(&old).is_none());
+        let started = std::time::Instant::now();
+        let built = probe_installed(&path).expect("a build within the time limit");
+        assert_eq!(built.protocol, Some(2));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_old_build_without_a_protocol_is_known_but_its_protocol_is_unknown() {
+        let old = stub("old-proto", &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}"}}'"#));
+        let built = probe_installed(&old).expect("version and sha are still reported");
+        assert_eq!(built.protocol, None);
     }
 
     #[test]
     fn a_missing_program_is_none() {
         assert!(probe_installed(std::path::Path::new("/nonexistent/hangar-probe")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod version_query_tests {
+    use super::*;
+
+    #[test]
+    fn the_version_json_names_the_hangard_protocol() {
+        let json = version_json(None, 2);
+        assert_eq!(json["hangard_protocol"], 2);
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        assert!(json.get("git_sha").is_some());
+    }
+
+    #[test]
+    fn a_skipped_rush_probe_is_not_started() {
+        let mut ran = false;
+        let rush = rush_for_query_with(true, || {
+            ran = true;
+            Some("0.1.0".to_owned())
+        });
+        assert_eq!(rush, None);
+        assert!(!ran);
+    }
+
+    #[test]
+    fn a_stuck_rush_is_not_waited_for_when_skipped() {
+        let started = std::time::Instant::now();
+        let rush = rush_for_query_with(true, || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            Some("0.1.0".to_owned())
+        });
+        assert_eq!(rush, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn rush_is_asked_when_not_skipped() {
+        assert_eq!(rush_for_query_with(false, || Some("0.1.0".to_owned())), Some("0.1.0".to_owned()));
     }
 }
