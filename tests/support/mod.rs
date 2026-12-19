@@ -168,6 +168,11 @@ impl Window {
         self.harness.runtime_mut()
     }
 
+    /// Changes the size of the window for good: later wakes draw at it too.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        self.harness.resize(width, height);
+    }
+
     pub fn has(&self, id: &str) -> bool {
         self.runtime().dom().by_id(id).is_some()
     }

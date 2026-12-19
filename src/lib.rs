@@ -24,6 +24,8 @@ pub mod discover;
 mod folder;
 mod git_head;
 mod input;
+#[cfg(test)]
+mod inspector_tests;
 pub(crate) mod links;
 mod live;
 mod look;
@@ -7361,6 +7363,7 @@ mod tests {
             "selected": 0,
             "font_size": 15.0,
             "workspace_sort": "name",
+            "inspector_open": true,
             "features": { "auto_nudge": true },
             "workspaces": [
                 {
