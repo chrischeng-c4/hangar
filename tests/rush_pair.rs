@@ -183,7 +183,7 @@ impl Env {
             r##"#!/bin/bash
 case "$1" in
   metadata) echo '{}'; exit 0 ;;
-  build) ;;
+  build) echo "$PWD $*" >> "$HOME/cargo.log" ;;
   *) exit 0 ;;
 esac
 target=""
@@ -241,9 +241,31 @@ exit 0
         self.run(&["--prepare-rush"], extra)
     }
 
-    /// The folder that `--prepare-rush` uses for `commit`.
-    fn copy_of(&self, commit: &str) -> PathBuf {
-        self.cache.join(commit)
+    /// The folder that `--prepare-rush` prints: a fresh checkout made from the cache.
+    fn work_folder(&self) -> PathBuf {
+        self.cache.join("work/rush")
+    }
+
+    /// The bare repository of the cache, which holds the fetched objects only.
+    fn bare(&self) -> PathBuf {
+        self.cache.join("rush.git")
+    }
+
+    /// Whether the cache holds commit `commit` as checked against the remote.
+    fn kept(&self, commit: &str) -> bool {
+        Command::new("git")
+            .arg("--git-dir")
+            .arg(self.bare())
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/hangar/{commit}"),
+            ])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
 }
 
@@ -344,7 +366,7 @@ fn the_paired_commit_is_fetched_into_a_folder_of_its_own() {
     assert_ok(&output);
 
     let folder = printed_folder(&output);
-    assert_eq!(folder, env.copy_of(&env.commits[0]));
+    assert_eq!(folder, env.work_folder());
     assert_eq!(git(&folder, &["rev-parse", "HEAD"]), env.commits[0]);
     assert_eq!(git(&folder, &["status", "--porcelain"]), "");
     assert!(
@@ -374,7 +396,7 @@ fn a_commit_that_the_remote_does_not_have_is_refused() {
         "{}",
         text(&output.stderr)
     );
-    assert!(!env.copy_of(absent).exists(), "a copy was kept");
+    assert!(!env.kept(absent), "a commit was kept");
 }
 
 #[test]
@@ -386,22 +408,22 @@ fn a_moved_tag_is_refused_and_nothing_is_kept() {
     assert!(!output.status.success());
     let err = text(&output.stderr);
     assert!(err.contains("v0.3.2") && err.contains("points to"), "{err}");
-    assert!(!env.copy_of(&env.commits[0]).exists(), "a copy was kept");
+    assert!(!env.kept(&env.commits[0]), "a commit was kept");
 }
 
 #[test]
-fn a_copy_with_changed_files_is_refused() {
+fn a_changed_build_folder_is_replaced_by_a_fresh_one() {
     let env = Env::new("changed");
     env.write_pair("v0.3.3", &env.commits[0]);
     let folder = printed_folder(&env.prepare(&[]));
     fs::write(folder.join("main.rs"), "// edited\n").expect("edit");
     let output = env.prepare(&[]);
-    assert!(!output.status.success());
-    assert!(
-        text(&output.stderr).contains("changed files"),
-        "{}",
-        text(&output.stderr)
+    assert_ok(&output);
+    assert_eq!(
+        fs::read_to_string(folder.join("main.rs")).unwrap(),
+        "// commit 0\n"
     );
+    assert_eq!(git(&folder, &["status", "--porcelain"]), "");
 }
 
 #[test]
@@ -413,7 +435,7 @@ fn a_checked_copy_works_without_the_network() {
     let unreachable = env.scratch.0.join("no-such-remote");
     let output = env.prepare(&[("RUSH_REMOTE", unreachable.to_str().unwrap())]);
     assert_ok(&output);
-    assert_eq!(printed_folder(&output), env.copy_of(&env.commits[0]));
+    assert_eq!(printed_folder(&output), env.work_folder());
 }
 
 #[test]
@@ -428,7 +450,7 @@ fn without_the_network_and_without_a_copy_the_install_stops() {
         "{}",
         text(&output.stderr)
     );
-    assert!(!env.copy_of(&env.commits[0]).exists());
+    assert!(!env.kept(&env.commits[0]));
 }
 
 #[test]
@@ -440,7 +462,7 @@ fn from_0_7_0_a_pair_with_another_tag_is_refused() {
     assert!(!output.status.success());
     let err = text(&output.stderr);
     assert!(err.contains("v0.7.0"), "{err}");
-    assert!(!env.copy_of(&env.commits[0]).exists());
+    assert!(!env.kept(&env.commits[0]));
 }
 
 #[test]
@@ -475,7 +497,7 @@ fn rush_sha_fetches_that_commit_and_says_the_pair_is_overridden() {
     env.write_pair("v0.3.3", &env.commits[0]);
     let output = env.prepare(&[("RUSH_SHA", &env.commits[1])]);
     assert_ok(&output);
-    assert_eq!(printed_folder(&output), env.copy_of(&env.commits[1]));
+    assert_eq!(printed_folder(&output), env.work_folder());
     assert!(
         text(&output.stderr).contains("overridden"),
         "{}",
@@ -553,4 +575,179 @@ fn a_dirty_rush_build_is_refused() {
         text(&output.stderr)
     );
     assert!(!env.home.join(".local/bin/rush").exists());
+}
+
+// ---- Cases from the review: the build folder must be the recorded commit ---
+
+/// A first install, after which the test changes the folder and runs again.
+fn installed_then(env: &Env, change: impl FnOnce(&Path)) -> Output {
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let folder = printed_folder(&env.prepare(&[]));
+    change(&folder);
+    env.prepare(&[])
+}
+
+#[test]
+fn a_work_folder_that_hangar_did_not_make_is_refused() {
+    let env = Env::new("foreign");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    fs::create_dir_all(env.work_folder()).unwrap();
+    let output = env.prepare(&[]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("not made by hangar"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+#[test]
+fn a_corrupt_index_is_not_taken_for_a_clean_copy() {
+    let env = Env::new("index");
+    let garbage = b"garbage index";
+    let output = installed_then(&env, |folder| {
+        fs::write(folder.join(".git/index"), garbage).unwrap();
+    });
+    assert_ok(&output);
+    let folder = printed_folder(&output);
+    assert_ne!(fs::read(folder.join(".git/index")).unwrap(), garbage);
+    assert_eq!(git(&folder, &["rev-parse", "HEAD"]), env.commits[0]);
+    assert_eq!(git(&folder, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn an_assume_unchanged_edit_does_not_reach_the_build() {
+    let env = Env::new("assume");
+    let output = installed_then(&env, |folder| {
+        git(folder, &["update-index", "--assume-unchanged", "main.rs"]);
+        fs::write(folder.join("main.rs"), "// edited\n").unwrap();
+    });
+    assert_ok(&output);
+    assert_eq!(
+        fs::read_to_string(printed_folder(&output).join("main.rs")).unwrap(),
+        "// commit 0\n"
+    );
+}
+
+#[test]
+fn an_ignored_file_does_not_reach_the_build() {
+    let env = Env::new("ignored");
+    let output = installed_then(&env, |folder| {
+        fs::write(folder.join(".git/info/exclude"), ".cargo/\n").unwrap();
+        fs::create_dir_all(folder.join(".cargo")).unwrap();
+        fs::write(folder.join(".cargo/config.toml"), "[build]\n").unwrap();
+    });
+    assert_ok(&output);
+    assert!(!printed_folder(&output).join(".cargo/config.toml").exists());
+}
+
+#[test]
+fn no_hook_or_fsmonitor_of_a_previous_folder_runs() {
+    let env = Env::new("fsmonitor");
+    let marker = env.scratch.0.join("ran");
+    let script = env.scratch.0.join("monitor.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = installed_then(&env, |folder| {
+        let mut config = fs::read_to_string(folder.join(".git/config")).unwrap();
+        config.push_str(&format!("[core]\n\tfsmonitor = {}\n", script.display()));
+        fs::write(folder.join(".git/config"), config).unwrap();
+    });
+    assert_ok(&output);
+    assert!(!marker.exists(), "a program from the folder's config ran");
+}
+
+#[test]
+fn the_cache_config_runs_no_program() {
+    let env = Env::new("cache-config");
+    assert_ok(&installed_then(&env, |_| {}));
+    let marker = env.scratch.0.join("ran");
+    let script = env.scratch.0.join("monitor.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = fs::read_to_string(env.bare().join("config")).unwrap();
+    config.push_str(&format!("[core]\n\tfsmonitor = {}\n", script.display()));
+    fs::write(env.bare().join("config"), config).unwrap();
+    assert_ok(&env.prepare(&[]));
+    assert!(!marker.exists(), "a program from the cache config ran");
+}
+
+#[test]
+fn a_cargo_config_above_the_build_folder_is_refused() {
+    let env = Env::new("cargo-config");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    fs::create_dir_all(env.cache.join(".cargo")).unwrap();
+    fs::write(
+        env.cache.join(".cargo/config.toml"),
+        "[build]\nrustflags = []\n",
+    )
+    .unwrap();
+    let output = env.prepare(&[]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains(".cargo"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+#[test]
+fn a_rush_dir_with_a_broken_index_is_refused() {
+    let env = Env::new("broken-rush-dir");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    fs::write(env.rush.join(".git/index"), b"garbage").unwrap();
+    let output = env.prepare(&[("RUSH_DIR", env.rush.to_str().unwrap())]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("git status failed"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+#[test]
+fn a_second_install_says_that_another_one_is_running() {
+    let env = Env::new("lock");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    fs::create_dir_all(env.cache.join(".lock")).unwrap();
+    // The lock names this test process, which is alive.
+    fs::write(env.cache.join(".lock/pid"), std::process::id().to_string()).unwrap();
+    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("another install"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!env.kept(&env.commits[0]));
+}
+
+#[test]
+fn a_stale_lock_is_taken_over() {
+    let env = Env::new("stale-lock");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    fs::create_dir_all(env.cache.join(".lock")).unwrap();
+    fs::write(env.cache.join(".lock/pid"), "999999").unwrap();
+    assert_ok(&env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]));
+}
+
+#[test]
+fn rush_is_built_with_locked() {
+    let env = Env::new("locked");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let _ = build_with_rush(&env, "0.3.3", &env.commits[0], "false");
+    let log = fs::read_to_string(env.home.join("cargo.log")).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("work/rush") && line.contains("--locked")),
+        "{log}"
+    );
 }
