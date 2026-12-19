@@ -103,6 +103,7 @@ printf '%s\n' "$@" >> "$d/args"
 echo '--' >> "$d/args"
 case "$1" in auth) p=auth_ ;; *) p= ;; esac
 echo $$ > "$d/pid"
+stat -f %Lp /dev/fd/1 > "$d/stdout_mode" 2>/dev/null
 printenv PATH > "$d/envpath"
 if [ -f "$d/spawn" ]; then sleep 30 & echo $! > "$d/child"; fi
 if [ -f "$d/session" ]; then perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); close $f; exec "sleep", "30"' "$d/ready" & echo $! > "$d/child"; j=0; while [ ! -f "$d/ready" ] && [ $j -lt 100 ]; do sleep 0.02; j=$((j + 1)); done; fi
@@ -1301,4 +1302,115 @@ fn glab_unauthenticated_output_is_signed_out() {
         lookup(&gitlab("gitlab.com", "team/app", "x"), &settings),
         Lookup::Quiet(Quiet::SignedOut)
     );
+}
+
+// ---- Round 3: cancel on drop, search folders, private output files ---------
+
+/// Waits, in real time, until `path` exists. Used only to know that a stub
+/// has started; the clock of the lookup is not involved.
+fn wait_for_file(path: &Path) {
+    for _ in 0..500 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{} never appeared", path.display());
+}
+
+#[test]
+fn drop_cancels_a_running_program_and_returns_at_once() {
+    let scratch = Scratch::new("drop-cancel");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let (on_ready, finished) = counting_on_ready();
+    let folder = repo_folder(&scratch, "repo", "feat/x", "git@github.com:owner/repo.git");
+    gh.respond(GH_FOUND, "", 0);
+    gh.hold();
+
+    let lookups = Lookups::new(settings(&gh, &glab, &clock), on_ready);
+    assert_eq!(lookups.request(&folder), Status::Pending);
+    wait_for_file(&gh.dir.join("pid"));
+
+    // The fake clock never moves, so only a cancelled run can end here. The
+    // stub holds for 20 seconds; drop must not wait for that.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(lookups);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("drop waited for the running program");
+
+    let pid = gh.pid().expect("the stub started");
+    let mut waited = 0;
+    while alive(pid) && waited < 100 {
+        std::thread::sleep(Duration::from_millis(20));
+        waited += 1;
+    }
+    assert!(!alive(pid), "the program is still running after the drop");
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        0,
+        "no result after the drop began"
+    );
+}
+
+#[test]
+fn empty_and_relative_search_folders_are_ignored_for_the_search_and_the_child_path() {
+    let scratch = Scratch::new("search-clean");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let mut settings = settings(&gh, &glab, &clock);
+    settings.gh = PathBuf::from("gh");
+    settings.search_path = vec![
+        PathBuf::from(""),
+        PathBuf::from("relative-bin"),
+        gh.dir.clone(),
+    ];
+    gh.respond(GH_FOUND, "", 0);
+
+    assert_eq!(
+        lookup(&github("x"), &settings),
+        found(65, ReviewState::Approved, ChecksState::Passing)
+    );
+    let envpath = fs::read_to_string(gh.dir.join("envpath")).unwrap();
+    for entry in envpath.trim_end().split(':') {
+        assert!(
+            Path::new(entry).is_absolute(),
+            "not an absolute folder in PATH: {entry:?}"
+        );
+    }
+}
+
+#[test]
+fn a_program_only_in_an_empty_or_relative_folder_is_not_started() {
+    let scratch = Scratch::new("search-only-relative");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let mut settings = settings(&gh, &glab, &clock);
+    settings.gh = PathBuf::from("gh");
+    settings.search_path = vec![PathBuf::from(""), PathBuf::from("relative-bin")];
+    assert_eq!(
+        lookup(&github("x"), &settings),
+        Lookup::Quiet(Quiet::ToolMissing)
+    );
+    assert_eq!(gh.calls(), 0);
+}
+
+#[test]
+fn output_files_are_readable_only_by_the_user() {
+    let scratch = Scratch::new("output-mode");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let settings = settings(&gh, &glab, &clock);
+    gh.respond("[]", "", 0);
+    assert_eq!(lookup(&github("x"), &settings), Lookup::None);
+    let mode = fs::read_to_string(gh.dir.join("stdout_mode")).unwrap();
+    assert_eq!(mode.trim(), "600");
 }
