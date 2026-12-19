@@ -151,8 +151,7 @@ fn validate(version: &str) -> Option<String> {
 /// does not answer in time, exits with an error or reports no protocol is
 /// `None`.
 pub(crate) fn probe_installed(path: &std::path::Path) -> Option<crate::restart::InstalledBuild> {
-    let _ = path;
-    todo!("probe_installed")
+    crate::restart::parse_version(&read_version(path, true)?)
 }
 
 #[cfg(test)]
