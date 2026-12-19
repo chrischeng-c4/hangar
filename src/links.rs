@@ -1535,4 +1535,139 @@ mod tests {
         tab.wait("echo first");
         assert!(tab.transport.snapshot().text().contains("echo second"));
     }
+
+    /// The `printf` text of an OSC 8 link.
+    fn link(uri: &str, text: &str) -> String {
+        format!("\\033]8;;{uri}\\033\\\\{text}\\033]8;;\\033\\\\")
+    }
+
+    /// A tab of `hangard` that printed `shown`, 40 columns wide.
+    fn linked_tab(name: &str, shown: &str) -> DaemonTab {
+        let script = format!("printf '{shown}\\r\\nDONE'; exec sleep 30");
+        let tab = DaemonTab::start(name, 40, 12, &script);
+        tab.wait("DONE");
+        tab
+    }
+
+    #[test]
+    fn a_link_that_the_program_broke_over_two_rows_opens_whole() {
+        let whole = "https://example.com/team/project/pull/112/files?diff=unified";
+        let (first, second) = whole.split_at(38);
+        let tab = linked_tab(
+            "osc-broken",
+            &format!("{}\\r\\n  {}", link(whole, first), link(whole, second)),
+        );
+        assert_eq!(tab.at(0, 5), url(whole));
+        assert_eq!(tab.at(1, 4), url(whole));
+        assert_eq!(tab.at(1, 0), None, "the indent is not the link");
+    }
+
+    #[test]
+    fn a_link_with_other_text_never_opens_the_address_in_the_text() {
+        let tab = linked_tab(
+            "osc-other",
+            &format!(
+                "{}\\r\\n{}\\r\\n{}",
+                link("https://other.example/", "https://example.com/shown"),
+                link("https://other.example/", "the pull request"),
+                link("ftp://example.com/x", "https://example.com/ftp"),
+            ),
+        );
+        for row in 0..3 {
+            assert_eq!(tab.at(row, 3), None, "row {row}");
+        }
+    }
+
+    #[test]
+    fn a_link_with_hidden_characters_is_not_opened() {
+        // U+202E changes the direction, U+200B has no width.
+        let turned = "https://example.com/\\342\\200\\256gpj";
+        let empty = "https://example.com/a\\342\\200\\213b";
+        let tab = linked_tab(
+            "osc-hidden",
+            &format!("{}\\r\\n{}", link(turned, turned), link(empty, empty)),
+        );
+        assert_eq!(tab.at(0, 3), None);
+        assert_eq!(tab.at(1, 3), None);
+    }
+
+    #[test]
+    fn the_same_link_on_two_rows_opens_but_a_longer_text_does_not() {
+        let same = "https://example.com/same";
+        let tab = linked_tab(
+            "osc-twice",
+            &format!(
+                "{}\\r\\n{}\\r\\nnext\\r\\n{}\\r\\n{}",
+                link(same, same),
+                link(same, same),
+                link(same, same),
+                link(same, ".other.example"),
+            ),
+        );
+        for row in [0, 1] {
+            assert_eq!(tab.at(row, 3), url(same), "row {row}");
+        }
+        for row in [3, 4] {
+            assert_eq!(tab.at(row, 3), None, "row {row}");
+        }
+    }
+
+    #[test]
+    fn links_over_a_limit_are_not_opened() {
+        let long = format!("https://example.com/{}", "a".repeat(2100));
+        let tab = linked_tab("osc-long", &link(&long, "https://example.com/short"));
+        assert_eq!(tab.at(0, 3), None);
+
+        // 300 links of one column each: only 256 keep their address.
+        let many: String = (0..300)
+            .map(|_| link("https://example.com/", "x"))
+            .collect();
+        let bytes = many
+            .replace("\\033", "\x1b")
+            .replace("\\\\", "\\")
+            .replace("\\r\\n", "\r\n");
+        let spaced = bytes.replace("x\x1b]8;;\x1b\\", "x\x1b]8;;\x1b\\ ");
+        let snapshot = crate::terminal::snapshot_from_vt(40, 20, spaced.as_bytes());
+        assert_eq!(snapshot.links.len(), 300);
+        assert_eq!(
+            snapshot
+                .links
+                .iter()
+                .filter(|run| !run.uri.is_empty())
+                .count(),
+            256
+        );
+    }
+
+    /// A daemon or a client of before the field must still be understood.
+    #[test]
+    fn snapshots_with_and_without_links_are_read() {
+        let bytes = b"\x1b]8;;https://example.com/\x1b\\ab\x1b]8;;\x1b\\";
+        let linked = crate::terminal::snapshot_from_vt(10, 2, bytes);
+        let run = crate::terminal::LinkRun {
+            row: 0,
+            start: 0,
+            end: 1,
+            uri: "https://example.com/".to_owned(),
+        };
+        assert_eq!(linked.links, [run]);
+        let mut value = serde_json::to_value(&linked).unwrap();
+        let back: Snapshot = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back, linked);
+
+        // What an old client does with a field it does not know.
+        #[derive(serde::Deserialize)]
+        struct Before {
+            history: usize,
+            scroll_offset: usize,
+        }
+        let old: Before = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!((old.history, old.scroll_offset), (0, 0));
+
+        value.as_object_mut().unwrap().remove("links");
+        let from_old: Snapshot = serde_json::from_value(value).unwrap();
+        assert!(from_old.links.is_empty());
+        let plain = crate::terminal::snapshot_from_vt(10, 2, b"ab");
+        assert!(serde_json::to_value(&plain).unwrap().get("links").is_none());
+    }
 }

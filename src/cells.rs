@@ -316,6 +316,7 @@ mod tests {
             history: 10,
             scroll_offset: 3,
             exit: None,
+            links: Vec::new(),
         }
     }
 

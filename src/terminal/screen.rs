@@ -726,6 +726,7 @@ impl Screen {
             history: grid.history_size(),
             scroll_offset: offset,
             exit: self.exit,
+            links: Vec::new(),
         }
     }
 
