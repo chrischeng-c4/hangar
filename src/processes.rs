@@ -75,7 +75,8 @@ pub(crate) struct RushMark {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProcessRequest {
     pub roots: Vec<TabRoot>,
-    pub detail: bool,
+    /// The tab on the Processes page: only its command text and ports are read.
+    pub detail_tab: Option<String>,
     pub marks: Vec<RushMark>,
 }
 
@@ -96,8 +97,8 @@ pub(crate) struct Input<'a> {
     /// Cumulative CPU time of each pid at the previous tick, in nanoseconds.
     pub prev_cpu: &'a HashMap<u32, u64>,
     pub elapsed_ns: u64,
-    /// Whether command text and ports are read this tick.
-    pub detail: bool,
+    /// The tab whose command text and ports are read this tick, if any.
+    pub detail_tab: Option<&'a str>,
     pub marks: &'a [RushMark],
 }
 
@@ -150,7 +151,7 @@ impl Tracker {
                         origin = RowOrigin::RushRun;
                     }
                     let (mut command, mut ports) = (String::new(), Vec::new());
-                    if input.detail {
+                    if input.detail_tab.is_some() {
                         if let Some(argv) = probe.arguments(pid) {
                             let words = lossy_words(&argv);
                             match rush_command(&words) {
@@ -570,11 +571,13 @@ mod tests {
         ports: HashMap<u32, Vec<u16>>,
         arg_calls: usize,
         port_calls: usize,
+        seen: Vec<u32>,
     }
 
     impl Probe for Fake {
         fn arguments(&mut self, pid: u32) -> Option<Vec<Vec<u8>>> {
             self.arg_calls += 1;
+            self.seen.push(pid);
             if self.unreadable.contains(&pid) {
                 return None;
             }
@@ -583,6 +586,7 @@ mod tests {
 
         fn listen_ports(&mut self, pid: u32) -> Vec<u16> {
             self.port_calls += 1;
+            self.seen.push(pid);
             self.ports.get(&pid).cloned().unwrap_or_default()
         }
     }
@@ -618,7 +622,7 @@ mod tests {
                 procs,
                 prev_cpu: &prev,
                 elapsed_ns: 0,
-                detail,
+                detail_tab: if detail { Some("tab-a") } else { None },
                 marks: &[],
             },
             probe,
@@ -845,7 +849,7 @@ mod tests {
                 procs: &procs,
                 prev_cpu: &prev,
                 elapsed_ns: 0,
-                detail: true,
+                detail_tab: Some("tab-a"),
                 marks: &marks,
             },
             &mut probe,
@@ -951,7 +955,7 @@ mod tests {
                 procs: &procs,
                 prev_cpu: &prev,
                 elapsed_ns: 2_000_000_000,
-                detail: false,
+                detail_tab: None,
                 marks: &[],
             },
             &mut Fake::default(),
@@ -1041,7 +1045,7 @@ mod tests {
         }];
         let closed = ProcessRequest {
             roots: roots.clone(),
-            detail: false,
+            detail_tab: None,
             marks: Vec::new(),
         };
         state.sample(&[], &closed);
@@ -1055,7 +1059,7 @@ mod tests {
 
         let open = ProcessRequest {
             roots,
-            detail: true,
+            detail_tab: Some("tab-live".to_owned()),
             marks: Vec::new(),
         };
         state.sample(&[], &open);
@@ -1066,6 +1070,356 @@ mod tests {
             .expect("self")
             .clone();
         assert!(!me.command.is_empty(), "the test binary has arguments");
+    }
+
+    /// An invented secret value, never a real credential.
+    const SECRET: &str = "Zq7Kx2mV9pLr";
+
+    fn join_secret(args: &[String]) -> String {
+        args.join(" ")
+    }
+
+    fn owned(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    // Item 1: a line break separates words; it does not join them.
+    #[test]
+    fn control_characters_become_spaces_before_masking() {
+        assert_eq!(command_text(&argv(&["echo", "a\nls"])), "echo a ls");
+        assert_eq!(
+            command_text(&argv(&["sh", "-c", "--token\nabc"])),
+            "sh -c --token ••••••"
+        );
+    }
+
+    // Item 2: a secret option hides the whole next argument; quotes keep a
+    // value with spaces together.
+    #[test]
+    fn value_argument_is_hidden_whole_including_spaces() {
+        assert_eq!(
+            command_text(&argv(&["--password", "my secret pass"])),
+            "--password ••••••"
+        );
+        assert_eq!(
+            mask_secrets(r#"PASSWORD="my secret pass" cmd"#),
+            "PASSWORD=•••••• cmd"
+        );
+        assert_eq!(mask_secrets("--password 'a b'"), "--password ••••••");
+    }
+
+    // Item 3: after Authorization, the value is hidden, whatever its scheme.
+    #[test]
+    fn authorization_hides_the_value_with_its_scheme() {
+        let plain = command_text(&argv(&["Authorization: token abc"]));
+        assert!(
+            !plain.contains("abc") && !plain.contains("token"),
+            "{plain}"
+        );
+        let quoted = mask_secrets(r#"curl -H "Authorization: token abc" x"#);
+        assert!(
+            !quoted.contains("abc") && !quoted.contains("token"),
+            "{quoted}"
+        );
+    }
+
+    // Item 4: other secret headers and JSON keys.
+    #[test]
+    fn other_headers_and_json_values_hidden() {
+        for raw in [
+            "X-Api-Key: abc",
+            "PRIVATE-TOKEN: abc",
+            "Cookie: sid=abc",
+            r#"{"password":"abc"}"#,
+        ] {
+            assert!(!mask_secrets(raw).contains("abc"), "{raw}");
+        }
+    }
+
+    // Item 5: every '=' is checked, not only the first.
+    #[test]
+    fn every_assignment_is_checked_not_only_the_first() {
+        for raw in [
+            "--env=TOKEN=abc",
+            "A=1;TOKEN=abc",
+            "https://x/?a=1&token=abc",
+        ] {
+            let out = mask_secrets(raw);
+            assert!(!out.contains("abc"), "{raw} -> {out}");
+        }
+        assert!(mask_secrets("A=1;TOKEN=abc").starts_with("A=1;"));
+    }
+
+    // Item 6: a URL user part with no colon is a token in many cases.
+    #[test]
+    fn url_user_part_without_colon_is_hidden() {
+        assert_eq!(mask_secrets("https://abc@host/"), "https://••••••@host/");
+    }
+
+    // Items 7 and 4: key-like values, secret names and curl -u, in every place.
+    // Each case must hide the value both as separate arguments and inside sh -c.
+    #[test]
+    fn secret_forms_hidden_as_arguments_and_in_shell_lines() {
+        let cases: Vec<(Vec<String>, &str)> = vec![
+            (owned(&["--token", SECRET]), SECRET),
+            (owned(&["--password=Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["--env=TOKEN=Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["A=1;TOKEN=Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["https://x/?a=1&token=Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["https://Zq7Kx2mV9pLr@host/"]), SECRET),
+            (owned(&["https://user:Zq7Kx2mV9pLr@host/"]), SECRET),
+            (owned(&["X-Api-Key: Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["PRIVATE-TOKEN: Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["Cookie: sid=Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&[r#"{"password":"Zq7Kx2mV9pLr"}"#]), SECRET),
+            (owned(&["OPENAI_KEY=Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["DB_PWD=Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["GITHUB_PAT=Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["curl", "-u", "user:Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["curl", "--user", "user:Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["ghp_Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["gho_Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["ghs_Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["github_pat_Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["glpat-Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["sk-Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["xoxb-Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["xoxp-Zq7Kx2mV9pLr"]), SECRET),
+            (owned(&["AKIAZQ7KX2MV9PLRTW8A"]), "ZQ7KX2MV9PLRTW8A"),
+            (
+                owned(&["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.Zq7Kx2mV9pLr"]),
+                SECRET,
+            ),
+        ];
+        for (args, secret) in cases {
+            let separate = command_text(
+                &args
+                    .iter()
+                    .map(|a| a.as_bytes().to_vec())
+                    .collect::<Vec<_>>(),
+            );
+            assert!(
+                !separate.contains(secret),
+                "argument form {args:?} -> {separate}"
+            );
+            let line = join_secret(&args);
+            let inside = command_text(&[b"sh".to_vec(), b"-c".to_vec(), line.as_bytes().to_vec()]);
+            assert!(!inside.contains(secret), "shell form {line:?} -> {inside}");
+        }
+    }
+
+    // Item 8: an empty argv[0] must not shift the arguments into the environment.
+    #[test]
+    fn parse_procargs_empty_argv0_does_not_shift_arguments() {
+        let mut buf = 2i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/bin/sleep\0"); // exec path ends at offset 15
+        buf.extend_from_slice(&[0u8; 5]); // padding up to offset 20
+        buf.extend_from_slice(b"\0"); // argv[0] is empty, at offset 20
+        buf.extend_from_slice(b"30\0");
+        buf.extend_from_slice(b"HANGAR_MARK=envmarker\0");
+        assert_eq!(parse_procargs(&buf), Some(argv(&["", "30"])));
+    }
+
+    // Item 8 with a real child: the marker in its environment never appears.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_child_with_empty_argv0_never_shows_environment() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let mut child = Command::new("/bin/sleep")
+            .arg0("")
+            .arg("30")
+            .env("HANGAR_TEST_MARK", "envmarker123")
+            .spawn()
+            .expect("sleep");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let args = MacProbe.arguments(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(args) = &args {
+            assert_eq!(args, &argv(&["", "30"]));
+        }
+        assert!(!format!("{args:?}").contains("envmarker"));
+    }
+
+    // Item 9: a process that a detached process starts later is found.
+    #[test]
+    fn process_started_by_a_detached_process_is_found() {
+        let roots = [root("tab-a", 100)];
+        let mut tracker = Tracker::new();
+        let mut probe = Fake::default();
+        tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 100, 11)],
+            false,
+            &mut probe,
+        );
+        let out = tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 1, 11), proc(102, 101, 13)],
+            false,
+            &mut probe,
+        );
+        let rows = rows_of(&out, "tab-a");
+        let found = rows.iter().find(|r| r.pid == 102).expect("102 found");
+        assert_eq!(found.origin, RowOrigin::Detached);
+    }
+
+    // Item 10: a shell pid that is used again does not bring its new tree in.
+    #[test]
+    fn reused_shell_pid_brings_no_tree() {
+        let roots = [root("tab-a", 100)];
+        let mut tracker = Tracker::new();
+        let mut probe = Fake::default();
+        tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 100, 11)],
+            false,
+            &mut probe,
+        );
+        tick(&mut tracker, &roots, &[], false, &mut probe);
+        let out = tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 99), proc(105, 100, 100)],
+            false,
+            &mut probe,
+        );
+        assert!(
+            rows_of(&out, "tab-a").is_empty(),
+            "{:?}",
+            rows_of(&out, "tab-a")
+        );
+    }
+
+    // Item 11: only the tab on the page is read; the other tabs cause no probe call.
+    #[test]
+    fn detail_read_only_for_the_tab_on_the_page() {
+        let roots = [root("tab-a", 100), root("tab-b", 200)];
+        let procs = [
+            proc(100, 1, 10),
+            proc(101, 100, 11),
+            proc(200, 1, 20),
+            proc(201, 200, 21),
+        ];
+        let mut probe = Fake::default();
+        let prev = HashMap::new();
+        Tracker::new().update(
+            Input {
+                roots: &roots,
+                procs: &procs,
+                prev_cpu: &prev,
+                elapsed_ns: 0,
+                detail_tab: Some("tab-a"),
+                marks: &[],
+            },
+            &mut probe,
+        );
+        assert!(!probe.seen.is_empty());
+        assert!(
+            probe.seen.iter().all(|pid| [100, 101].contains(pid)),
+            "{:?}",
+            probe.seen
+        );
+    }
+
+    // Item 12: turning the detail on wakes the sampler, and each tick notifies the window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detail_on_wakes_the_sampler_and_notifies_each_tick() {
+        use crate::sys_metrics::SysMetricsSampler;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        let sampler = SysMetricsSampler::start(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("sampler");
+        sampler.set_process_roots(vec![TabRoot {
+            tab_id: "tab-live".to_owned(),
+            pid: std::process::id(),
+        }]);
+        std::thread::sleep(Duration::from_millis(300));
+        let before = count.load(Ordering::SeqCst);
+        sampler.set_process_detail(Some("tab-live".to_owned()));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(count.load(Ordering::SeqCst) > before, "no wake on detail");
+        let me = sampler
+            .processes()
+            .into_iter()
+            .flat_map(|t| t.rows)
+            .find(|r| r.pid == std::process::id())
+            .expect("self");
+        assert!(!me.command.is_empty());
+    }
+
+    /// Item D: the cost of one tick with the detail on, for a tab with 30 processes.
+    /// Run: cargo test --release --lib -- --ignored --nocapture measure_detail_tick
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "measurement, run in a release build"]
+    fn measure_detail_tick_with_30_processes() {
+        use crate::sys_metrics::SamplerState;
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut shell = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "for i in $(seq 30); do sleep 120 & echo $!; done; wait",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        let mut children = Vec::new();
+        for line in BufReader::new(shell.stdout.take().unwrap())
+            .lines()
+            .take(30)
+        {
+            children.push(line.unwrap().trim().parse::<u32>().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let request = ProcessRequest {
+            roots: vec![TabRoot {
+                tab_id: "tab-measure".to_owned(),
+                pid: shell.id(),
+            }],
+            detail_tab: Some("tab-measure".to_owned()),
+            marks: Vec::new(),
+        };
+        let mut state = SamplerState::new();
+        for _ in 0..3 {
+            state.sample(&[], &request);
+        }
+        let ticks = 50;
+        let (mut total, mut worst) = (Duration::ZERO, Duration::ZERO);
+        for _ in 0..ticks {
+            let at = Instant::now();
+            state.sample(&[], &request);
+            let took = at.elapsed();
+            total += took;
+            worst = worst.max(took);
+        }
+        let rows = state.processes()[0].rows.len();
+        println!(
+            "MEASURE detail tick: rows={rows} ticks={ticks} avg={:?} worst={:?}",
+            total / ticks,
+            worst
+        );
+        assert!(rows >= 31, "shell and 30 sleeps: {rows}");
+        let _ = shell.kill();
+        let _ = shell.wait();
+        for pid in children {
+            let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
+        }
     }
 
     /// A real child process on this Mac: its arguments and its listening port.

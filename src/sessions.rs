@@ -782,9 +782,9 @@ impl Sessions {
     /// Whether the Processes page is open: command text and ports are read
     /// only then. Nothing calls this until the window part of #64 lands.
     #[allow(dead_code)]
-    pub fn set_process_detail(&self, on: bool) {
+    pub fn set_process_detail(&self, tab: Option<String>) {
         if let Some(sampler) = &self.sys_metrics {
-            sampler.set_process_detail(on);
+            sampler.set_process_detail(tab);
         }
     }
 

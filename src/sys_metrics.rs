@@ -812,7 +812,7 @@ impl SamplerState {
                     procs: &procs,
                     prev_cpu: &self.prev_proc_cpu,
                     elapsed_ns,
-                    detail: process.detail,
+                    detail_tab: process.detail_tab.as_deref(),
                     marks: &process.marks,
                 },
                 &mut MacProbe,
@@ -967,11 +967,11 @@ impl SysMetricsSampler {
     }
 
     /// Whether command text and ports are read. The Processes page sets it.
-    pub(crate) fn set_process_detail(&self, on: bool) {
+    pub(crate) fn set_process_detail(&self, tab: Option<String>) {
         self.process_request
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .detail = on;
+            .detail_tab = tab;
     }
 
     /// The rows of each tab at the last tick.
