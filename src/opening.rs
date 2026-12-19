@@ -1,13 +1,168 @@
 //! Whether ⌘+Click opens a file or only shows it in Finder.
+//!
+//! The path comes from the text of a terminal, so it is not the user's choice
+//! of a program. Whatever could run one, or lead to another place, is only
+//! shown; so is a file this cannot tell about.
 
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSBundle, NSString, NSURL};
+
+/// Extensions of files and packages that macOS runs, installs, mounts or
+/// follows to another place when it opens them.
+const RUNS_OR_LEADS: &[&str] = &[
+    "action",
+    "afploc",
+    "app",
+    "appex",
+    "bundle",
+    "command",
+    "dmg",
+    "exe",
+    "fileloc",
+    "ftploc",
+    "inetloc",
+    "iso",
+    "jar",
+    "kext",
+    "mailloc",
+    "mdimporter",
+    "mobileconfig",
+    "mpkg",
+    "msi",
+    "osax",
+    "pkg",
+    "plugin",
+    "prefpane",
+    "provisionprofile",
+    "qlgenerator",
+    "safariextz",
+    "saver",
+    "scpt",
+    "scptd",
+    "service",
+    "shortcut",
+    "terminal",
+    "tool",
+    "url",
+    "vncloc",
+    "wdgt",
+    "webloc",
+    "workflow",
+    "xip",
+];
+
+/// Programs that run what they are given.
+const RUNNERS: &[&str] = &[
+    "com.apple.Terminal",
+    "com.apple.installer",
+    "com.apple.JarLauncher",
+    "com.apple.DiskImageMounter",
+    "com.googlecode.iterm2",
+    "org.python.PythonLauncher",
+    "com.github.wez.wezterm",
+    "com.mitchellh.ghostty",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+    "dev.warp.Warp-Stable",
+];
+
+/// Editors: the only programs a file that can run is opened in.
+const EDITORS: &[&str] = &[
+    "com.apple.TextEdit",
+    "com.apple.dt.Xcode",
+    "com.apple.ScriptEditor2",
+    "com.microsoft.VSCode",
+    "com.microsoft.VSCodeInsiders",
+    "com.todesktop.230313mzl4w4u92",
+    "com.exafunction.windsurf",
+    "com.google.android.studio",
+    "com.sublimetext.3",
+    "com.sublimetext.4",
+    "com.macromates.TextMate",
+    "com.barebones.bbedit",
+    "com.coteditor.CotEditor",
+    "com.panic.Nova",
+    "dev.zed.Zed",
+    "dev.zed.Zed-Preview",
+    "org.vim.MacVim",
+];
+
+/// The application `/usr/bin/open` would use for `path`.
+pub(crate) fn default_app(path: &Path) -> Option<String> {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?));
+    let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url)?;
+    Some(
+        NSBundle::bundleWithURL(&app)?
+            .bundleIdentifier()?
+            .to_string(),
+    )
+}
+
+fn runs_by_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            RUNS_OR_LEADS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+}
+
+/// Whether `head` starts a program, an installer package or a Finder alias.
+fn runs_by_content(head: &[u8]) -> bool {
+    const STARTS: &[&[u8]] = &[
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"\xca\xfe\xba\xbf",
+        b"\xbe\xba\xfe\xca",
+        b"xar!",
+        b"book\0\0\0\0mark",
+    ];
+    STARTS.iter().any(|start| head.starts_with(start))
+}
 
 /// The bundle identifier of the application that opens a file, when known.
 pub(crate) type DefaultApp<'a> = &'a dyn Fn(&Path) -> Option<String>;
 
 /// Whether opening `path` shows its content and runs nothing.
-pub(crate) fn only_shows(_path: &Path, _default_app: DefaultApp) -> bool {
-    true
+pub(crate) fn only_shows(path: &Path, default_app: DefaultApp) -> bool {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(metadata) = std::fs::metadata(&real) else {
+        return false;
+    };
+    if runs_by_name(path) || runs_by_name(&real) {
+        return false;
+    }
+    if metadata.is_dir() {
+        // A bundle without an extension of its own.
+        return !real.join("Contents/Info.plist").exists();
+    }
+    // Reading a pipe or a device could wait for ever.
+    if !metadata.is_file() {
+        return false;
+    }
+    let mut head = Vec::new();
+    let read = std::fs::File::open(&real).and_then(|file| file.take(16).read_to_end(&mut head));
+    if read.is_err() || runs_by_content(&head) {
+        return false;
+    }
+    let Some(app) = default_app(&real) else {
+        return false;
+    };
+    if metadata.permissions().mode() & 0o111 != 0 || head.starts_with(b"#!") {
+        EDITORS.contains(&app.as_str()) || app.starts_with("com.jetbrains.")
+    } else {
+        !RUNNERS.contains(&app.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -50,6 +205,13 @@ mod tests {
 
     fn opened_by(path: &Path, app: Option<&str>) -> bool {
         only_shows(path, &|_| app.map(str::to_owned))
+    }
+
+    #[test]
+    fn macos_names_the_application_of_a_text_file() {
+        let scratch = Scratch::new("real");
+        let file = scratch.file("notes.txt", b"a", 0o644);
+        assert!(default_app(&file).is_some_and(|app| app.contains('.')));
     }
 
     #[test]

@@ -112,3 +112,11 @@ When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
 - `screen::snapshot_cell` reads `cell.zerowidth()` and stores non-empty sequences in `Cell.extra: Option<Arc<str>>` (skipping `WIDE_CHAR_SPACER`, `HIDDEN`, and `\t`).
 - `line_span` also appends `cell.zerowidth()` codepoints with the owning cell's `(start, end)` span so logical line reconstruction, text copying, and link detection preserve emoji and combining marks accurately.
 - `cells::convert` forwards `cell.extra` via `surface::Cell::with_extra(Arc::clone(extra))` so `surface-wgpu` shapes the full `VS16`/ZWJ/flag emoji cluster (e.g. `⚠️`, `⏸️`, `👨‍💻`, `🇹🇼`) as a single color emoji run.
+
+## ⌘+Click on a file
+
+The path comes from the text on the screen, so a click must not run anything. `opening::only_shows` decides; a file it does not pass is revealed in Finder (`open -R`).
+
+Revealed: apps, commands, installers, disk images, location files (`.webloc`, `.fileloc` and the like) and other extensions that macOS runs or follows; bundles; Mach-O programs, packages and Finder aliases by their content; a link that leads to any of these; a file no application is known for, or whose application runs it (Terminal, Installer, Python Launcher and the like). A file with an execute permission or a `#!` line is opened only when its application is a known editor.
+
+Limits: a program that is not on the list and runs the documents it owns is not recognized. The file can change between the look and the opening.

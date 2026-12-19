@@ -499,7 +499,8 @@ pub(crate) fn open_program() -> PathBuf {
         .map_or_else(|| PathBuf::from("/usr/bin/open"), PathBuf::from)
 }
 
-/// Runs `program` on `target` on a thread of its own, which also reaps it.
+/// Runs `program` on `target` on a thread of its own, which also reaps it. A
+/// file that opening could run is revealed in Finder (`-R`) instead.
 /// `failed` runs on that thread when the program does not start or ends with
 /// a code other than 0.
 pub(crate) fn open_with(
@@ -507,14 +508,13 @@ pub(crate) fn open_with(
     target: &LinkTarget,
     failed: impl FnOnce() + Send + 'static,
 ) {
-    let arg = match target {
-        LinkTarget::Url(url) => url.as_str().into(),
-        LinkTarget::File { path, .. } => path.as_os_str().to_os_string(),
+    let (arg, file) = match target {
+        LinkTarget::Url(url) => (url.as_str().into(), None),
+        LinkTarget::File { path, .. } => (path.as_os_str().to_os_string(), Some(path.clone())),
         LinkTarget::BangCommand(_) => return,
     };
     let mut command = Command::new(program);
     command
-        .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -522,7 +522,18 @@ pub(crate) fn open_with(
     let _ = std::thread::Builder::new()
         .name("hangar-open".to_owned())
         .spawn(move || {
-            if !command.status().is_ok_and(|status| status.success()) {
+            // Looked at here: it reads the file and asks macOS.
+            let reveal = file.is_some_and(|path| {
+                !crate::opening::only_shows(&path, &crate::opening::default_app)
+            });
+            if reveal {
+                command.arg("-R");
+            }
+            if !command
+                .arg(arg)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
                 failed();
             }
         });
