@@ -410,3 +410,20 @@ fn escape_stays_with_the_program() {
         support::Routed::Shortcut
     );
 }
+
+#[test]
+fn a_narrow_window_shows_the_shortcuts_of_the_narrow_artboard() {
+    let mut window = Window::sh("read a");
+    window.resize(1000., 800.);
+    for hint in ["⌘T", "⌘← →", "⌘P", "⌘1-9", "⌘J", "⌘F", "⌘I"] {
+        assert!(window.texts().lines().any(|line| line == hint), "{hint}");
+    }
+    window.resize(900., 800.);
+    let texts = window.texts();
+    for hint in ["⌘T", "⌘P", "⌘J", "⌘I", "Inspector"] {
+        assert!(texts.lines().any(|line| line == hint), "{hint}: {texts}");
+    }
+    for hint in ["⌘← →", "⌘1-9", "⌘F"] {
+        assert!(!texts.lines().any(|line| line == hint), "{hint}: {texts}");
+    }
+}
