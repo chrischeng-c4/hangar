@@ -34,6 +34,9 @@ pub mod mcp;
 mod new_workspace;
 pub mod notify;
 mod picker;
+mod process_page;
+#[cfg(test)]
+mod process_page_tests;
 mod processes;
 pub mod pull_request;
 pub mod rush_bridge;
@@ -1002,6 +1005,8 @@ pub struct Hangar {
     /// Whether the user has the Tab Inspector open. A narrow window hides it
     /// and keeps this.
     pub inspector_open: bool,
+    /// The page of the Inspector for agent tabs.
+    inspector_page: process_page::InspectorPage,
     /// The changed files of the folders that the Inspector showed.
     changes: std::collections::HashMap<PathBuf, inspector::Changes>,
     /// What the time is, for the status line.
@@ -1072,6 +1077,7 @@ impl Hangar {
             history: serde_json::Value::Null,
             telemetry_open: false,
             inspector_open: false,
+            inspector_page: Default::default(),
             changes: Default::default(),
             clock: Rc::new(Instant::now),
             filter_focused: Cell::new(false),

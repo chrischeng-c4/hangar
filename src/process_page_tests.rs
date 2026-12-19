@@ -1,0 +1,328 @@
+//! The Processes page: the words of the rows, their order, and when command
+//! text is asked for.
+
+use std::time::{Duration, Instant};
+
+use surface_app::{Key, KeyPress, Modifiers};
+use weave_desktop::testing::Harness;
+
+use crate::process_page::sent::SENT;
+use crate::process_page::{model, InspectorPage};
+use crate::processes::{ProcessRow, RowOrigin, TabProcesses};
+use crate::{Hangar, Program, Session, Status, Workspace};
+
+const NOW: u64 = 1_000_000_000_000;
+
+fn row(pid: u32, age_s: u64, command: &str) -> ProcessRow {
+    ProcessRow {
+        pid,
+        ppid: 1,
+        command: command.to_owned(),
+        started_us: NOW - age_s * 1_000_000,
+        cpu_pct: 0.,
+        rss_bytes: 2 * 1024 * 1024,
+        ports: Vec::new(),
+        origin: RowOrigin::InTree,
+    }
+}
+
+fn tab(detailed: bool, rows: Vec<ProcessRow>) -> TabProcesses {
+    TabProcesses {
+        tab_id: "tab-a".to_owned(),
+        detailed,
+        rows,
+    }
+}
+
+fn pids(rows: &[crate::process_page::RowView]) -> Vec<u32> {
+    rows.iter().map(|row| row.pid).collect()
+}
+
+#[test]
+fn the_oldest_process_is_first_and_a_new_one_is_added_at_the_end() {
+    let before = tab(true, vec![row(900, 100, "a"), row(5, 10, "b")]);
+    assert_eq!(pids(&model(Some(&before), NOW).in_tab), [900, 5]);
+    let after = tab(
+        true,
+        vec![row(2, 1, "new"), row(900, 100, "a"), row(5, 10, "b")],
+    );
+    assert_eq!(pids(&model(Some(&after), NOW).in_tab), [900, 5, 2]);
+}
+
+#[test]
+fn a_detached_process_is_in_the_other_group_and_the_summary_counts_both() {
+    let mut gone = row(2, 1080, "vite --port 5173");
+    gone.origin = RowOrigin::Detached;
+    gone.cpu_pct = 0.2;
+    gone.ports = vec![5173];
+    gone.rss_bytes = 120 * 1024 * 1024;
+    let mut busy = row(1, 42, "cargo test");
+    busy.cpu_pct = 88.4;
+    busy.rss_bytes = 904 * 1024 * 1024;
+    let shown = model(Some(&tab(true, vec![busy, gone])), NOW);
+    assert_eq!(pids(&shown.in_tab), [1]);
+    assert_eq!(pids(&shown.left), [2]);
+    assert_eq!(
+        shown.summary.as_deref(),
+        Some("2 processes · 89% CPU · 1.0 GB")
+    );
+    assert_eq!(shown.in_tab[0].line, "00:42 · 88% CPU · 904 MB");
+    assert_eq!(shown.left[0].line, "18:00 · 0.2% CPU · 120 MB");
+    assert_eq!(shown.left[0].tag.as_deref(), Some(":5173 · detached"));
+}
+
+#[test]
+fn the_tag_says_ports_rush_or_detached() {
+    let mut served = row(1, 1, "pnpm dev");
+    served.ports = vec![3000];
+    let mut many = row(2, 2, "many");
+    many.ports = vec![1, 2, 3, 4];
+    let mut rush = row(3, 3, "sleep 600");
+    rush.origin = RowOrigin::RushRun;
+    let mut gone = row(4, 4, "x");
+    gone.origin = RowOrigin::Detached;
+    let shown = model(Some(&tab(true, vec![served, many, rush, gone])), NOW);
+    let tag = |pid: u32| {
+        shown
+            .in_tab
+            .iter()
+            .chain(&shown.left)
+            .find(|r| r.pid == pid)
+            .and_then(|r| r.tag.clone())
+    };
+    assert_eq!(tag(1).as_deref(), Some(":3000 listening"));
+    assert_eq!(tag(2).as_deref(), Some(":1 +3 listening"));
+    assert_eq!(tag(3).as_deref(), Some("run by rush"));
+    assert_eq!(tag(4).as_deref(), Some("detached"));
+}
+
+#[test]
+fn a_row_not_yet_read_and_a_row_that_cannot_be_read_say_so() {
+    let pending = model(Some(&tab(false, vec![row(1, 1, "")])), NOW);
+    assert_eq!(pending.in_tab[0].command, "Reading…");
+    let unreadable = model(Some(&tab(true, vec![row(1, 1, "")])), NOW);
+    assert_eq!(unreadable.in_tab[0].command, "Command not available");
+}
+
+#[test]
+fn text_from_outside_is_one_line_without_control_characters() {
+    let shown = model(
+        Some(&tab(true, vec![row(1, 1, "a\nb\u{1b}[31m\u{202e}c")])),
+        NOW,
+    );
+    assert_eq!(shown.in_tab[0].command, "a b [31mc");
+}
+
+#[test]
+fn running_time_is_minutes_and_seconds_then_hours_then_days() {
+    for (age, words) in [
+        (0, "00:00"),
+        (190, "03:10"),
+        (3599, "59:59"),
+        (4320, "1 h 12 min"),
+        (90_000, "1 d 1 h"),
+    ] {
+        let shown = model(Some(&tab(true, vec![row(1, age, "a")])), NOW);
+        assert!(
+            shown.in_tab[0].line.starts_with(&format!("{words} · ")),
+            "{age}: {}",
+            shown.in_tab[0].line
+        );
+    }
+}
+
+#[test]
+fn no_snapshot_and_no_process_give_no_rows() {
+    assert_eq!(model(None, NOW).summary.as_deref(), Some("Reading…"));
+    assert_eq!(
+        model(Some(&tab(true, Vec::new())), NOW).summary.as_deref(),
+        Some("No processes")
+    );
+}
+
+#[test]
+fn the_page_is_wanted_only_when_it_is_really_shown() {
+    let mut session = Session::new("~/a", None, Program::Claude, Status::Running);
+    let id = session.tab_id.clone();
+    session.live = Some(0);
+    let mut hangar = Hangar::new(vec![Workspace::new("w", vec![session])]);
+    hangar.window = (1280., 800.);
+    hangar.inspector_open = true;
+    assert_eq!(hangar.process_detail(), None, "Overview");
+    hangar.inspector_page = InspectorPage::Processes;
+    assert_eq!(hangar.process_detail(), Some(id));
+    for change in [
+        |h: &mut Hangar| h.inspector_open = false,
+        |h: &mut Hangar| h.window = (900., 800.),
+        |h: &mut Hangar| h.workspaces[0].sessions[0].program = Program::Shell,
+        |h: &mut Hangar| h.quit_confirmed = true,
+        |h: &mut Hangar| h.workspaces.clear(),
+    ] {
+        let mut left = Hangar::new(Vec::new());
+        left.workspaces = hangar.workspaces.clone();
+        left.window = hangar.window;
+        left.inspector_open = true;
+        left.inspector_page = InspectorPage::Processes;
+        change(&mut left);
+        assert_eq!(left.process_detail(), None);
+    }
+}
+
+#[test]
+fn the_page_is_not_saved() {
+    let mut hangar = Hangar::new(vec![Workspace::new("w", Vec::new())]);
+    let before = serde_json::to_string(&hangar.saved()).unwrap();
+    hangar.inspector_page = InspectorPage::Processes;
+    assert_eq!(serde_json::to_string(&hangar.saved()).unwrap(), before);
+}
+
+/// Building the words of 200 rows. Run: cargo test --release --lib
+/// measure_the_view -- --ignored --nocapture
+#[test]
+#[ignore = "measurement, run in a release build"]
+fn measure_the_view_with_200_rows() {
+    let rows = (0..200)
+        .map(|i| row(1000 + i, u64::from(i), "cargo test --workspace --locked"))
+        .collect();
+    let mut session = Session::new("~/a", None, Program::Claude, Status::Running);
+    session.live = Some(0);
+    let tab = tab(true, rows);
+    let start = Instant::now();
+    for _ in 0..100 {
+        std::hint::black_box(model(Some(&tab), NOW));
+    }
+    println!("MEASURE model of 200 rows: {:?}", start.elapsed() / 100);
+    let start = Instant::now();
+    for _ in 0..100 {
+        std::hint::black_box(crate::process_page::list(Some(&tab), NOW));
+    }
+    println!("MEASURE view of 200 rows: {:?}", start.elapsed() / 100);
+}
+
+/// The window with a real shell and the real wiring, to see what is asked of
+/// the sampler when the page is left in each way.
+struct Live(Harness);
+
+impl Live {
+    fn open(script: &'static str) -> Self {
+        SENT.with(|sent| sent.borrow_mut().clear());
+        let mut harness = Harness::open(1280., 800., move |wake| {
+            crate::live_app(
+                move || wake.wake(),
+                move || {
+                    Ok(crate::Launch {
+                        options: crate::terminal::SpawnOptions::new("/bin/sh", "/")
+                            .args(["-c", script]),
+                        fallback: false,
+                    })
+                },
+                surface_platform::Clipboard::memory(),
+            )
+        });
+        harness.draw();
+        Self(harness)
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.0.runtime().dom().by_id(id).is_some()
+    }
+
+    fn wait(&mut self, id: &str, present: bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.has(id) != present {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(self.0.take_wake(left), "{id} present: {present}");
+        }
+    }
+
+    fn press(&mut self, id: &str) {
+        self.0.runtime_mut().activate(id).unwrap();
+        self.0.draw();
+        self.0.draw();
+    }
+
+    fn key(&mut self, key: Key, meta: bool) {
+        let press = KeyPress::new(
+            key,
+            Modifiers {
+                meta,
+                ..Modifiers::default()
+            },
+        );
+        if !self.0.runtime_mut().key(&press).unwrap() {
+            self.0.runtime_mut().shortcut(&press).unwrap();
+        }
+        self.0.draw();
+        self.0.draw();
+    }
+
+    fn chord(&mut self, letter: &str) {
+        self.key(Key::Character(letter.into()), true);
+    }
+
+    fn sent(&self) -> Option<String> {
+        SENT.with(|sent| sent.borrow().last().cloned().flatten())
+    }
+
+    /// An agent tab with the Processes page open.
+    fn on_the_page() -> Self {
+        let script = "stty -echo; \
+            printf '\\033]7501;state=working:app=claude-code\\033\\\\'; read a; \
+            printf '\\033]7501;state=clear\\033\\\\'; read b";
+        let mut live = Self::open(script);
+        live.press("inspector-toggle-btn");
+        live.wait("inspector-tab-processes", true);
+        assert_eq!(live.sent(), None, "Overview");
+        live.press("inspector-tab-processes");
+        assert!(live.has("inspector-processes"));
+        assert!(live.sent().is_some(), "asked while the page is shown");
+        live
+    }
+}
+
+#[test]
+fn another_page_and_a_closed_or_narrow_inspector_ask_for_nothing() {
+    let mut live = Live::on_the_page();
+    let asked = live.sent();
+    live.press("inspector-tab-overview");
+    assert_eq!(live.sent(), None, "other page");
+    live.press("inspector-tab-processes");
+    assert_eq!(live.sent(), asked);
+    live.press("inspector-close-btn");
+    assert_eq!(live.sent(), None, "closed");
+    live.press("inspector-toggle-btn");
+    assert_eq!(live.sent(), asked);
+    live.0.resize(900., 800.);
+    live.0.draw();
+    assert_eq!(live.sent(), None, "narrow");
+    live.0.resize(1280., 800.);
+    live.0.draw();
+    assert_eq!(live.sent(), asked);
+}
+
+#[test]
+fn another_tab_or_workspace_and_a_closed_tab_follow_the_shown_tab() {
+    let mut live = Live::on_the_page();
+    let first = live.sent();
+    live.chord("t");
+    live.wait("inspector-tab-processes", true);
+    let second = live.sent();
+    assert!(second.is_some() && second != first, "{first:?} {second:?}");
+    live.press("session-0");
+    assert_eq!(live.sent(), first, "back");
+    live.press("session-1");
+    live.chord("w");
+    if live.has("dialog-confirm-btn") {
+        live.press("dialog-confirm-btn");
+    }
+    assert_eq!(live.sent(), first, "the closed tab is left");
+}
+
+#[test]
+fn an_agent_that_ends_makes_the_tab_a_shell_and_keeps_the_choice() {
+    let mut live = Live::on_the_page();
+    live.key(Key::Enter, false);
+    live.wait("inspector-tab-processes", false);
+    assert!(!live.has("inspector-processes"));
+    assert_eq!(live.sent(), None);
+}

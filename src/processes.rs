@@ -51,6 +51,8 @@ pub(crate) struct ProcessRow {
 pub(crate) struct TabProcesses {
     /// `HANGAR_TAB_ID`, not the session number.
     pub tab_id: String,
+    /// Whether command text and ports were read in this refresh.
+    pub detailed: bool,
     pub rows: Vec<ProcessRow>,
 }
 
@@ -216,6 +218,7 @@ impl Tracker {
             rows.sort_by_key(|row| row.pid);
             out.push(TabProcesses {
                 tab_id: root.tab_id.clone(),
+                detailed: false,
                 rows,
             });
         }
@@ -1856,5 +1859,37 @@ mod tests {
         assert_eq!(probe.arguments(1), None);
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    // A rush command that left the tree stays in the background group, and the
+    // snapshot says whether the text was read.
+    #[test]
+    fn a_detached_rush_command_stays_detached_and_detail_is_marked() {
+        let roots = [root("tab-a", 100)];
+        let mut tracker = Tracker::new();
+        let mut probe = Fake::default();
+        probe.args.insert(101, argv(&["rush", "-c", "sleep 8"]));
+        let out = tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 100, 11)],
+            false,
+            &mut probe,
+        );
+        assert!(!out[0].detailed);
+        let out = tick(
+            &mut tracker,
+            &roots,
+            &[proc(100, 1, 10), proc(101, 1, 11)],
+            true,
+            &mut probe,
+        );
+        assert!(out[0].detailed);
+        let row = rows_of(&out, "tab-a")
+            .iter()
+            .find(|r| r.pid == 101)
+            .expect("101");
+        assert_eq!(row.origin, RowOrigin::Detached);
+        assert_eq!(row.command, "sleep 8");
     }
 }
