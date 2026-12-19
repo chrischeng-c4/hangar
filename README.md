@@ -137,7 +137,7 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Pr
 變更後不到一秒就在背景寫入：先寫同一資料夾的暫存檔、同步到磁碟，再改名覆蓋。`--sample` 與 `--smoke`
 不讀也不寫它。
 
-- 第一次讀取 v1 會把原本的 Workspace 放入 Default，保留同目錄下的 `workspaces.json.v1.bak` 並寫入 v2。新版使用 `hangard` 協定 2。升級前先在舊版存好工作並停止舊版 daemon。若要降版，先結束新版及其 daemon，另存 v2，再從 v1 備份還原。舊版無法讀取後來新增的 Profile。
+- 第一次讀取 v1 會把原本的 Workspace 放入 Default，保留同目錄下的 `workspaces.json.v1.bak` 並寫入 v2。新版使用 `hangard` 協定 2。升級前先在舊版存好工作並停止舊版 daemon。若要降版，先結束新版及其 daemon，另存 v2，再從 v1 備份還原。舊版無法讀取後來新增的 Profile。完整步驟見[升級到含 Profile 的版本](docs/upgrading-to-profiles.md)。
 - 重新開啟視窗時，若 `hangard` 仍有執行中的分頁，視窗會連回這些 session，不會開新的 shell。此時分頁的釘選、名稱與 Auto-Ask 覆寫、workspace 的釘選、分頁排序與 workspace 排序、字型大小與全域 Auto-Ask 設定，都從檔案讀回並在視窗建立前套用，檔案內容不會被預設值覆寫。分頁依 `tab_id` 比對；沒有 `tab_id` 的舊版 `hangard` 則依 workspace 名稱、位置與資料夾比對。檔案裡找不到對應的執行中 session（例如用 CLI 開的）仍會顯示，但不釘選。
 - 檔案損壞時開啟預設視窗，原檔改名為 `workspaces.json.damaged-<時間>` 保留。
 - 較新版本的 hangar 寫的檔案、或讀不了的檔案：開啟預設視窗，不覆蓋，這次的變更不保存（訊息印在 stderr）。

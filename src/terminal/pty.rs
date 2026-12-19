@@ -437,4 +437,17 @@ mod env_tests {
             .get_envs()
             .any(|(key, value)| key == "HOME" && value.is_none()));
     }
+
+    #[test]
+    fn a_tab_of_any_sign_in_does_not_inherit_the_claude_folder() {
+        for mode in ["native", "oauth", "api_key"] {
+            let options = SpawnOptions::new("/bin/sh", "/").env("HANGAR_AUTH_SOURCE", mode);
+
+            let command = command(&options);
+
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == "CLAUDE_CONFIG_DIR" && value.is_none()));
+        }
+    }
 }

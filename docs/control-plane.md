@@ -34,7 +34,7 @@ The CLI and MCP server derive the caller from the managed terminal environment. 
 
 Custom profiles use `CLAUDE_CONFIG_DIR=~/.hangar/profiles/<id>/claude`, with the home path expanded. Server replies carry a non-secret binding. A tab retains its source after the new-tab default changes. Reuse requires a matching path and source. Profile setup and credential changes are available in the GUI.
 
-The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline requests. The GUI will leave an incompatible daemon running. Finish existing work and stop the old daemon before starting the upgraded GUI. `hangar daemon status` and `hangar daemon stop` work with both protocol versions.
+The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline requests. The GUI leaves an incompatible daemon running and offers to close the window or to stop it and reopen; see [upgrading](upgrading-to-profiles.md). `hangar daemon status` and `hangar daemon stop` work with both protocol versions.
 
 ### Agent instructions
 
