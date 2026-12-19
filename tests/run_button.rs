@@ -107,18 +107,18 @@ fn the_buttons_do_not_cover_the_command_they_run() {
     if !window.has("bang-run-0-0") {
         return;
     }
-    let width = window.grid().columns();
-    // The command ends one column before the right edge.
-    let (left, _) = window.origin_of(0);
+    let grid = window.grid();
+    let (width, row_height) = (grid.columns(), grid.row_height());
+    // The command is on the first row and ends one column before the edge.
+    let (left, top) = window.origin_of(0);
     let runtime = window.runtime();
     let dom = runtime.dom();
     let layout = runtime.computed().unwrap();
     let overlay = layout.nodes[dom.by_id("bang-overlay-0-0").unwrap().index()].bounds;
     let text_end = left + (width - 1) as f32 * 8.;
     assert!(
-        overlay.x >= text_end,
-        "the buttons start at {}, the command ends at {text_end}",
-        overlay.x
+        overlay.x >= text_end || overlay.y >= top + row_height,
+        "the buttons {overlay:?} lie on the command, which ends at {text_end}"
     );
 }
 
