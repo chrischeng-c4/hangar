@@ -20,6 +20,7 @@ pub mod cli;
 pub mod control;
 pub mod daemon;
 pub mod daemon_client;
+mod daemon_upgrade;
 mod dialog;
 pub mod discover;
 mod folder;
@@ -2740,11 +2741,8 @@ pub fn live_app_auto_daemon(
     let client = match DaemonClient::connect_or_spawn(&socket_path) {
         Ok(client) => Some(Arc::new(client)),
         Err(err) if err.to_string().contains("protocol version mismatch") => {
-            eprintln!("hangar: {err}. Save your running tasks and stop the old hangard before reopening Hangar.");
-            return WeaveApp::new(wake, |cx| {
-                cx.title("Hangar · Daemon update required");
-                view::daemon_upgrade
-            });
+            eprintln!("hangar: {err}. The old hangard keeps its tabs until you stop it.");
+            return daemon_upgrade::app(wake, socket_path, file, daemon_upgrade::relaunch);
         }
         Err(err) => {
             eprintln!(
@@ -2773,6 +2771,17 @@ pub fn live_app_auto_daemon(
         DEFAULT_UNDO_GRACE,
         client,
     )
+}
+
+/// The window that [`live_app_auto_daemon`] shows for a hangard of another
+/// protocol, with the step that reopens Hangar given by the caller.
+pub fn daemon_upgrade_app(
+    wake: impl Fn() + Send + Sync + 'static,
+    socket_path: PathBuf,
+    file: Option<PathBuf>,
+    relaunch: impl Fn() + 'static,
+) -> WeaveApp {
+    daemon_upgrade::app(wake, socket_path, file, relaunch)
 }
 
 /// [`live_app`] that calls `before_read` with the typed text, on the thread

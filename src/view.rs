@@ -1973,41 +1973,6 @@ fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
     bar("Shortcuts", "status-bar", 32., 12., parts)
 }
 
-/// A mismatched daemon may own live shells. Leave both it and the layout alone.
-pub(crate) fn daemon_upgrade() -> V {
-    View::new(
-        Node::new(Role::Window, "Hangar update")
-            .id("window")
-            .styled(Style::column().background(SURFACE).padding(36.).gap(12.)),
-    )
-    .children([
-        medium(
-            "Hangar needs a matching version of hangard",
-            22.,
-            ON_SURFACE,
-        ),
-        text("Your existing sessions are still running.", 14., ON_SURFACE),
-        text(
-            "Save your work in the previous Hangar, stop its sessions and quit.",
-            14.,
-            ON_SURFACE_VARIANT,
-        ),
-        text(
-            &format!(
-                "If that version is gone, run `{} daemon stop` in Terminal. This ends its sessions.",
-                crate::instance_name()
-            ),
-            14.,
-            ON_SURFACE_VARIANT,
-        ),
-        text(
-            "Then reopen this version of Hangar.",
-            14.,
-            ON_SURFACE_VARIANT,
-        ),
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::title;
