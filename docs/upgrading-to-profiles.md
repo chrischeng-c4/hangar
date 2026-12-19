@@ -28,3 +28,4 @@ Default 一律使用 `~/.claude`。Hangar 開的每個分頁都先移除啟動 H
 
 - **Stop all and update…** 最多等 30 秒，期間顯示進行中。逾時可以再按一次；daemon 已經停了就直接繼續。
 - `hangard` 有在監聽但不回應時，視窗顯示 **Hangar cannot reach hangard**，不在本機另開 shell，避免同一個 Claude 對話被續接兩次。
+- 限制：最壞情況下（兩次嘗試，各等 10 秒逾時）視窗約 20 秒才出現。

@@ -6,7 +6,7 @@
 
 | 區域 | 內容 | 行為 |
 | --- | --- | --- |
-| 固定頂部 | Profile、篩選、排序、新增 Workspace | 一個或至少三個 Profile 時顯示選單。兩個短名稱用單選分段按鈕，旁邊的 `⋮` 開啟管理選單。名稱過長改用選單。選單按鈕上其他 Profile 的等待數寫成 `Work · others: 1 waiting`，避免誤認為目前 Profile 的。 |
+| 固定頂部 | Profile、篩選、排序、新增 Workspace | 一個或至少三個 Profile 時顯示選單。兩個短名稱用單選分段按鈕，旁邊的 `⋮` 開啟管理選單。名稱過長改用選單。選單按鈕上其他 Profile 的等待數寫成 `Work · others: 1 waiting`，避免誤認為目前 Profile 的。鍵盤：選單用上下鍵移動（頭尾循環）、Enter 選取；兩段按鈕用左右鍵移動、Enter 選取。 |
 | 可捲動中段 | 釘選與一般 Workspace | 預設每列 50 px，Compact 每列 32 px。捲輪和觸控板只移動清單。鍵盤選取會帶入目前列。 |
 | 固定底部 | Pipelines、Settings 等工具 | 列數增加時仍可直接操作。 |
 | 分頁資訊 | 自訂 Profile 與登入方式 | 顯示例如 `Work · OAuth`。分頁的登入方式不是 Profile 的預設值時，顯示琥珀色的 `Work · API Key · not default`。按一下進入 Profile settings。 |
