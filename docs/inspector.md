@@ -405,7 +405,7 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 4. **Pull request types** (3.2). If the types of `src/pull_request.rs` change, section 3.2 changes too.
 5. **macOS calls for arguments and listening ports** (3.1). Verified on 2026-12-19 with a real child process (3.1, last paragraph).
 6. **Panel hiding width** (1.3). Settled in #63: 1116 px at the default 13 px font.
-7. **Pull request line: visual check** (3.2). The approved artboard `Main-pr-line` is the reference for the words, colors and place. The test harness has no picture output, so the layout at 1280x800, 1120x400 and 900x800 is not checked on an image yet. The DOM test `tests/inspector_pull_request.rs` checks the line and its words in the window.
+7. **Pull request line: visual check** (3.2). Checked on 2026-12-19 with images of the real window, rendered offscreen with invented data and a stub `gh`: checks passing, failing, running, no checks, and the longest quiet line at 1280x800, and passing scrolled to the end at 1120x400. They match the cards 1 to 5 of `Main-pr-line` in words and colors. Differences: the Auto-Ask pill stays under the section (the artboard has none, and the pill stays last); the quiet line wraps to two lines at 264 px, where the artboard has one; the Inspector is hidden at 900 px (1.3), so the section is not visible there; the sync and remove icons are the stand-ins of 3.2. The header and the status line of the window differ from the artboard, because the window was rendered with other data; they are not part of the section.
 
 ## 10. Design artboards
 
