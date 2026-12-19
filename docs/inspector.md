@@ -160,12 +160,13 @@ A row for a rush command has origin `RushRun`. A rush command that left the tree
 - An agent tab (Claude Code, Codex, agy) has a page row, Overview and Processes (ids `inspector-tab-overview`, `inspector-tab-processes`), below the status line. A shell tab has none. The open page is one choice for the window. It is not saved, and a shell tab does not change it.
 - The Processes page shows a summary of the listed rows (count, CPU, memory), the group "In this tab", the group "Left this tab (still running)" for detached processes, and a note that command text and ports are read while the page is open. A group without rows has no heading.
 - Every process of the tab is a row, the shell and the agent included: the data does not say which one is the agent.
-- A row shows the command (one line, cut by width), a tag (listening ports, "run by rush", "detached"), and running time, CPU and memory. The running time is `mm:ss` below one hour, then `h min`, then `d h`. It advances when the sampler's tick redraws the window; there is no timer of its own.
+- A row shows the command (one line, cut by width), a tag (listening ports, "run by rush", "detached"), and running time, CPU and memory. The running time is `mm:ss` below one hour, then `h min`, then `d h`. It is computed when the window draws, and each sampler tick draws it while the page is open; there is no timer of its own.
 - Order: oldest process first, then pid. A new process is added at the end of its group, so a row moves only when a row above it ends or leaves the tab.
 - Until the first read after the page opens, the rows that are known are shown with "Reading…" as their command. A process whose arguments cannot be read says "Command not available".
 - The list is part of the scrolling parts of the panel, so the header stays. All rows are built; there is no virtual list.
 - The window asks for command text and ports (`Sessions::set_process_detail`) only while this page of the selected agent tab is shown: Inspector open, window wide enough, page selected, and the window not closing. In every other case it asks for nothing.
 - No action on a process: there is no button to stop one.
+- Cost with 200 rows (release build, 2026-12-19): the words of the rows take 0.3 ms, the view 0.6 ms, and rebuilding and laying out the window when the page opens 3.6 ms. The rows are built again at each draw while the page is shown.
 
 **Cost.** A release build, one tick with the detail on for a tab with 30 processes (31 rows with the shell), took 2.19 ms on average and 2.40 ms at worst over 50 ticks (test `measure_detail_tick_with_30_processes`, ignored, run with `--release -- --ignored`). This includes the host metrics of the same tick.
 

@@ -205,19 +205,26 @@ struct Live(Harness);
 
 impl Live {
     fn open(script: &'static str) -> Self {
+        Self::open_kept(script, None)
+    }
+
+    /// With `file`, the window has the workspaces that are saved in it.
+    fn open_kept(script: &'static str, file: Option<std::path::PathBuf>) -> Self {
         SENT.with(|sent| sent.borrow_mut().clear());
         let mut harness = Harness::open(1280., 800., move |wake| {
-            crate::live_app(
-                move || wake.wake(),
-                move || {
-                    Ok(crate::Launch {
-                        options: crate::terminal::SpawnOptions::new("/bin/sh", "/")
-                            .args(["-c", script]),
-                        fallback: false,
-                    })
-                },
-                surface_platform::Clipboard::memory(),
-            )
+            let launch = move || {
+                Ok(crate::Launch {
+                    options: crate::terminal::SpawnOptions::new("/bin/sh", "/")
+                        .args(["-c", script]),
+                    fallback: false,
+                })
+            };
+            let clipboard = surface_platform::Clipboard::memory();
+            let wake = move || wake.wake();
+            match file {
+                Some(file) => crate::live_app_at(wake, launch, clipboard, file),
+                None => crate::live_app(wake, launch, clipboard),
+            }
         });
         harness.draw();
         Self(harness)
@@ -311,11 +318,46 @@ fn another_tab_or_workspace_and_a_closed_tab_follow_the_shown_tab() {
     live.press("session-0");
     assert_eq!(live.sent(), first, "back");
     live.press("session-1");
+    assert_eq!(live.sent(), second);
     live.chord("w");
     if live.has("dialog-confirm-btn") {
         live.press("dialog-confirm-btn");
     }
+    assert!(!live.has("session-1"), "the tab is closed");
     assert_eq!(live.sent(), first, "the closed tab is left");
+}
+
+#[test]
+fn another_workspace_asks_for_its_own_tab_and_a_shell_there_for_nothing() {
+    let folder = std::env::temp_dir().join(format!("hangar-pages-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("workspaces.json");
+    let tab = serde_json::json!({ "folder": "/" });
+    let workspace = |name: &str| serde_json::json!({ "name": name, "folder": null, "selected": 0, "tabs": [tab] });
+    let saved = serde_json::json!({
+        "version": 1,
+        "selected": 0,
+        "workspaces": [workspace("one"), workspace("two")],
+    });
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    // The first tab that starts is an agent, the second stays a shell.
+    let script = "stty -echo; if mkdir \"$MARK\" 2>/dev/null; then \
+        printf '\\033]7501;state=working:app=claude-code\\033\\\\'; fi; read a";
+    let script = script.replace("$MARK", folder.join("first").to_str().unwrap());
+    let mut live = Live::open_kept(script.leak(), Some(file));
+    live.press("inspector-toggle-btn");
+    live.wait("inspector-tab-processes", true);
+    live.press("inspector-tab-processes");
+    let first = live.sent();
+    assert!(first.is_some());
+    live.key(Key::ArrowDown, true);
+    live.wait("inspector-tab-processes", false);
+    assert_eq!(live.sent(), None, "a shell in the other workspace");
+    live.key(Key::ArrowUp, true);
+    live.wait("inspector-tab-processes", true);
+    assert_eq!(live.sent(), first, "the choice is kept");
+    drop(live);
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 #[test]

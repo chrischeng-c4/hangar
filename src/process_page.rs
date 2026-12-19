@@ -236,15 +236,6 @@ pub(crate) fn list(tab: Option<&TabProcesses>, now_us: u64) -> V {
     )
 }
 
-/// The values that were asked of the sampler, for the tests of the wiring.
-#[cfg(test)]
-pub(crate) mod sent {
-    use std::cell::RefCell;
-    thread_local! {
-        pub(crate) static SENT: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
-    }
-}
-
 impl Hangar {
     /// The tab whose command text and ports are wanted now: the one whose
     /// Processes page is on the screen.
@@ -374,4 +365,13 @@ pub(crate) fn watch(state: ReadSignal<Hangar>, sessions: Rc<Sessions>) {
             sessions.set_process_detail(next);
         }
     });
+}
+
+/// The values that were asked of the sampler, for the tests of the wiring.
+#[cfg(test)]
+pub(crate) mod sent {
+    use std::cell::RefCell;
+    thread_local! {
+        pub(crate) static SENT: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
+    }
 }
