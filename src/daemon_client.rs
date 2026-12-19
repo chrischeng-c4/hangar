@@ -1035,6 +1035,22 @@ mod replay_tests {
     }
 
     #[test]
+    fn a_silent_daemon_costs_one_timeout_for_each_connect() {
+        let path = PathBuf::from(format!("/tmp/hg-mute-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().flatten().collect();
+            drop(held);
+        });
+        let start = std::time::Instant::now();
+        assert!(DaemonClient::connect(&path).is_err());
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_lost_answer_does_not_repeat_a_shutdown_or_a_pipeline_action() {
         let (socket, requests) = lossy("shutdown");
         let client = DaemonClient::connect(&socket).unwrap();

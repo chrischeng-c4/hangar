@@ -396,3 +396,79 @@ fn the_switcher_and_the_copy_list_show_icons() {
     assert!(w.runtime().dom().by_id("copy-check-0").is_some());
     assert_eq!(name_of(&w, "copy-item-0"), "devops:project-0");
 }
+
+fn key(w: &mut Harness, key: surface_app::Key) {
+    use surface_app::{KeyStroke, Modifiers};
+    w.runtime_mut()
+        .key_stroke(&KeyStroke::new(Some(key), Modifiers::default()), || None)
+        .unwrap();
+    w.draw();
+    w.draw();
+}
+
+#[track_caller]
+fn focus(w: &Harness, id: &str) {
+    assert_eq!(w.runtime().focused(), Some(id));
+}
+
+fn with(names: &[&str]) -> Hangar {
+    let mut h = model(1);
+    for name in names {
+        h.add_profile(name).unwrap();
+    }
+    h.select_profile(0);
+    h
+}
+
+#[test]
+fn the_profile_menu_moves_with_the_arrows_and_selects_with_enter() {
+    use surface_app::Key;
+    let mut w = open(with(&["Work", "Personal"]), 700.);
+    click(&mut w, "profile-menu-button");
+    focus(&w, "profile-pick-0");
+    for id in [
+        "profile-pick-1",
+        "profile-pick-2",
+        "profile-add",
+        "profile-manage",
+        "profile-pick-0",
+    ] {
+        key(&mut w, Key::ArrowDown);
+        focus(&w, id);
+    }
+    key(&mut w, Key::ArrowUp);
+    focus(&w, "profile-manage");
+    for _ in 0..3 {
+        key(&mut w, Key::ArrowUp);
+    }
+    focus(&w, "profile-pick-1");
+    key(&mut w, Key::Enter);
+    assert!(w.runtime().dom().by_id("profile-pick-1").is_none(), "open");
+    assert!(name_of(&w, "profile-menu-button") == "Profiles");
+    click(&mut w, "profile-menu-button");
+    focus(&w, "profile-pick-1");
+}
+
+#[test]
+fn the_two_profile_buttons_move_with_left_and_right() {
+    use surface_app::Key;
+    let mut w = open(with(&["Work"]), 700.);
+    for _ in 0..40 {
+        if w.runtime().focused() == Some("profile-0") {
+            break;
+        }
+        w.runtime_mut()
+            .dispatch(Event::FocusNext { reverse: false })
+            .unwrap();
+        w.draw();
+    }
+    focus(&w, "profile-0");
+    key(&mut w, Key::ArrowRight);
+    focus(&w, "profile-1");
+    key(&mut w, Key::ArrowLeft);
+    focus(&w, "profile-0");
+    key(&mut w, Key::ArrowRight);
+    key(&mut w, Key::Enter);
+    click(&mut w, "profile-menu-button");
+    focus(&w, "profile-pick-1");
+}

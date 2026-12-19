@@ -427,6 +427,15 @@ mod env_tests {
     use super::*;
 
     #[test]
+    fn a_tab_of_the_hive_preview_does_not_pass_its_data_folder_on() {
+        let command = command(&SpawnOptions::new("/bin/sh", "/"));
+
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "HANGAR_HIVE_PREVIEW" && value.is_none()));
+    }
+
+    #[test]
     fn variables_to_remove_are_not_inherited() {
         let mut options = SpawnOptions::new("/bin/sh", "/");
         options.env_remove.push("HOME".into());
