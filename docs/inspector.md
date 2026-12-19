@@ -219,7 +219,7 @@ pub enum Status { Ready(Lookup), Pending }
 - A change of folder or branch of the selected tab asks for the new key (criterion 2). The answer is kept with its folder and branch, and shown only for that key (`line_for`), so an answer that arrives after another tab was selected does not appear there.
 - Selecting a tab asks the lookup, which answers from its cache (criterion 5). Many quick selections start one request, for the last tab (the other tabs share the minimum interval).
 - A refresh of the same folder and branch keeps the shown line while it is pending, and replaces it when the new answer arrives (`replace_line`). So the section does not flicker every 60 seconds. A change of folder or branch shows nothing until its own answer is in.
-- Lookups run only while the Inspector is open and the tab is selected. When the Inspector closes, no new requests start.
+- Lookups run only while the Inspector is open, the tab is selected and its Overview page is open. When the Inspector closes or the Processes page is chosen, no new requests start, and the section is not shown.
 
 **Auth.** Hangar stores no token. It calls the user's own `gh` or `glab`, which use their own sign-in. Hangar asks `glab` whether it knows a host, and does not read the `glab` config file. The field `Settings.glab_config` goes away in that branch (#65).
 
