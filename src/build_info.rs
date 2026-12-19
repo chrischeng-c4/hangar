@@ -145,3 +145,66 @@ fn validate(version: &str) -> Option<String> {
     }
     Some(version.to_owned())
 }
+
+/// Reads what an installed Hangar reports with `--version --json`, without
+/// starting its window: the build and the hangard protocol. A program that
+/// does not answer in time, exits with an error or reports no protocol is
+/// `None`.
+pub(crate) fn probe_installed(path: &std::path::Path) -> Option<crate::restart::InstalledBuild> {
+    let _ = path;
+    todo!("probe_installed")
+}
+
+#[cfg(test)]
+mod restart_probe_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SHA: &str = "abc1234def5678abc1234def5678abc1234def56";
+
+    fn stub(name: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hangar-probe-test-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hangar");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_probe_reads_the_build_and_the_protocol_of_a_stub() {
+        let path = stub(
+            "reads",
+            &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'"#),
+        );
+        let built = probe_installed(&path).expect("a build");
+        assert_eq!(built.version, "0.6.3");
+        assert_eq!(built.git_sha, SHA);
+        assert_eq!(built.protocol, 2);
+    }
+
+    #[test]
+    fn a_program_that_hangs_is_not_waited_for() {
+        let path = stub("hangs", "sleep 5");
+        let started = std::time::Instant::now();
+        assert!(probe_installed(&path).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_error_exit_or_a_missing_protocol_is_none() {
+        let failing = stub("fails", &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'; exit 1"#));
+        assert!(probe_installed(&failing).is_none());
+        let old = stub("old", &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}"}}'"#));
+        assert!(probe_installed(&old).is_none());
+    }
+
+    #[test]
+    fn a_missing_program_is_none() {
+        assert!(probe_installed(std::path::Path::new("/nonexistent/hangar-probe")).is_none());
+    }
+}
+
