@@ -178,7 +178,7 @@ fn recent_sessions_are_newest_first_titled_and_of_this_folder() {
     transcript(&dir, "empty", 5, "");
     fs::write(dir.join("notes.txt"), "x").unwrap();
 
-    let got = recent_sessions(&projects, cwd);
+    let got = recent_sessions(&projects, cwd, &[]);
     let ids: Vec<&str> = got.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, ["dddddddd-4", "cccccccc-3", "bbbbbbbb-2"]);
     assert_eq!(got.len(), RECENT_LIMIT);
@@ -186,8 +186,8 @@ fn recent_sessions_are_newest_first_titled_and_of_this_folder() {
     assert_eq!(got[2].title, "named by hand");
     fs::remove_file(dir.join("dddddddd-4.jsonl")).unwrap();
     fs::remove_file(dir.join("cccccccc-3.jsonl")).unwrap();
-    assert_eq!(recent_sessions(&projects, cwd)[1].title, "fix/cart");
-    assert!(recent_sessions(&projects, Path::new("/w/none")).is_empty());
+    assert_eq!(recent_sessions(&projects, cwd, &[])[1].title, "fix/cart");
+    assert!(recent_sessions(&projects, Path::new("/w/none"), &[]).is_empty());
     let _ = fs::remove_dir_all(projects);
 }
 
@@ -208,10 +208,10 @@ fn a_long_transcript_is_read_at_its_ends_only() {
         text.push_str(filler);
     }
     transcript(&dir, "big", 1, &text);
-    assert_eq!(recent_sessions(&projects, cwd)[0].title, "big");
+    assert_eq!(recent_sessions(&projects, cwd, &[])[0].title, "big");
     text.push_str("{\"type\":\"agent-name\",\"agentName\":\"at the end\"}\n");
     transcript(&dir, "big", 1, &text);
-    assert_eq!(recent_sessions(&projects, cwd)[0].title, "at the end");
+    assert_eq!(recent_sessions(&projects, cwd, &[])[0].title, "at the end");
     let _ = fs::remove_dir_all(projects);
 }
 
@@ -226,4 +226,59 @@ fn the_last_name_of_a_tab_is_saved_only_when_the_name_is_gone() {
     saved.session_name = Some("now".to_owned());
     crate::apply_saved_tab_settings(&mut session, &saved);
     assert_eq!(session.former_name.as_deref(), Some("now"));
+}
+
+#[test]
+fn a_session_that_another_tab_holds_is_not_listed_and_the_next_moves_up() {
+    let projects = std::env::temp_dir().join(format!("hangar-start-open-{}", std::process::id()));
+    let cwd = std::path::Path::new("/w/open");
+    let folder = projects.join(crate::claude_session::encode_project_dir(cwd));
+    std::fs::create_dir_all(&folder).unwrap();
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+    // `s5` is the newest.
+    for number in 1..=5 {
+        let path = folder.join(format!("s{number}.jsonl"));
+        std::fs::write(&path, "{\"type\":\"user\",\"cwd\":\"/w/open\"}\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(start + std::time::Duration::from_secs(number))
+            .unwrap();
+    }
+    let ids = |open: &[&str]| {
+        let open: Vec<String> = open.iter().map(|id| (*id).to_owned()).collect();
+        recent_sessions(&projects, cwd, &open)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&[]), ["s5", "s4", "s3"]);
+    assert_eq!(ids(&["s5"]), ["s4", "s3", "s2"]);
+    assert_eq!(ids(&["s5", "s3"]), ["s4", "s2", "s1"]);
+    std::fs::remove_dir_all(projects).unwrap();
+}
+
+#[test]
+fn a_click_types_nothing_for_a_session_that_is_open_in_another_tab() {
+    let saved: crate::store::Saved = serde_json::from_str(
+        r#"{"version":1,"selected":0,"workspaces":[
+            {"name":"a","folder":null,"selected":0,"tabs":[
+                {"tab_id":"00000000-0000-4000-8000-000000000001","folder":"/"}]},
+            {"name":"b","folder":null,"selected":0,"tabs":[
+                {"tab_id":"00000000-0000-4000-8000-000000000002","folder":"/",
+                 "claude_session_id":"abc-1"}]}]}"#,
+    )
+    .expect("a saved state");
+    let mut hangar = crate::Hangar::restored(&saved, |_| "~".to_owned());
+    let shell = "00000000-0000-4000-8000-000000000001";
+    let holder = "00000000-0000-4000-8000-000000000002";
+    assert_eq!(open_elsewhere(&hangar, shell), ["abc-1"]);
+    assert_eq!(resume_now(&hangar, shell, "abc-1"), None);
+    assert!(resume_now(&hangar, shell, "abc-2").is_some());
+    // The tab that holds it is not another tab for itself.
+    assert!(open_elsewhere(&hangar, holder).is_empty());
+    hangar.workspaces[1].sessions[0].claude_session_id = None;
+    assert!(open_elsewhere(&hangar, shell).is_empty());
+    assert_eq!(
+        resume_now(&hangar, shell, "abc-1").as_deref(),
+        Some("claude --resume abc-1")
+    );
 }

@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hangar::Launch;
 use support::{Routed, Window, PATIENCE};
 use surface_app::{EditKey, Event, Key, Modifiers};
 
@@ -31,6 +32,8 @@ fn home() -> &'static PathBuf {
         );
         std::fs::write(project.join("abc-123.jsonl"), lines).unwrap();
         std::env::set_var("HOME", &home);
+        // Never the control socket of a running Hangar.
+        std::env::set_var("HANGAR_SOCKET", home.join("ctl.sock"));
         home
     })
 }
@@ -213,4 +216,67 @@ fn a_recent_session_is_listed_and_resumed() {
     );
     shell.window.press("inspector-resume-0");
     assert_eq!(shell.line(), hex("claude --resume abc-123\r"));
+}
+
+#[test]
+fn a_session_of_another_tab_is_listed_only_after_that_tab_lets_it_go() {
+    let flag = home().join("held.exit");
+    let log = home().join("held.log");
+    let layout = home().join("held.json");
+    let _ = std::fs::remove_file(&flag);
+    let tab = |number: u8, folder: &str, more: &str| {
+        format!(
+            "{{\"tab_id\":\"00000000-0000-4000-8000-00000000000{number}\",\"folder\":\"{folder}\"{more}}}"
+        )
+    };
+    let saved = format!(
+        "{{\"version\":1,\"selected\":0,\"inspector_open\":true,\"workspaces\":[{{\"name\":\"w\",\"folder\":null,\"selected\":0,\"tabs\":[{},{}]}}]}}",
+        tab(1, "/", ""),
+        tab(2, "/tmp", ",\"claude_session_id\":\"abc-123\""),
+    );
+    std::fs::write(&layout, saved).unwrap();
+    // The shell tab is in `/`. The other one ends when the flag is there.
+    let script = format!(
+        r#"if [ "$PWD" != / ]; then while [ ! -e '{flag}' ]; do sleep 0.1; done; exit 0; fi
+stty raw -echo
+printf '\r\n$ \033]133;B\007\033[?2004h'
+exec cat >>'{log}'"#,
+        flag = flag.display(),
+        log = log.display()
+    );
+    let launch = move || {
+        Ok(Launch {
+            options: support::sh(&script),
+            fallback: false,
+        })
+    };
+    let mut window = Window::keeping(launch, layout);
+    window.resize(1280., 800.);
+    window.wait("an enabled button", |w| {
+        w.has(BUTTON) && w.name(BUTTON) == "Start Claude"
+    });
+    // The list is read with the first facts.
+    thread::sleep(Duration::from_millis(600));
+    window.draw();
+    assert!(!window.has("inspector-resume-0"), "{}", window.texts());
+    std::fs::write(&flag, "").unwrap();
+    window.wait("the session again", |w| w.has("inspector-resume-0"));
+}
+
+#[test]
+fn a_shell_tab_has_no_page_row() {
+    let mut shell = open("norow", true);
+    shell.ready();
+    assert!(!shell.window.has("inspector-tab-overview"));
+}
+
+#[test]
+fn an_agent_tab_has_the_page_row_and_nothing_of_the_shell() {
+    let script = "printf '\\033]7501;state=working:app=claude-code\\033\\\\'; sleep 30";
+    home();
+    let mut window = Window::sh(script);
+    window.inspect();
+    window.wait("the page row", |w| w.has("inspector-tab-overview"));
+    assert!(!window.has(BUTTON));
+    assert!(!window.has("inspector-resume-0"));
 }

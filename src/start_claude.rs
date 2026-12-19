@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::claude_session::{encode_project_dir, is_valid_session_id};
 use crate::terminal::Prompt;
 use crate::transport::SessionTransport;
+use crate::Hangar;
 
 /// The most bytes of a session name.
 pub const NAME_LIMIT: usize = 128;
@@ -70,6 +71,17 @@ pub fn start_line(name: &str) -> Option<String> {
 pub(crate) fn resume_line(id: &str) -> Option<String> {
     // An id that starts with `-` would be read as an option.
     (is_valid_session_id(id) && !id.starts_with('-')).then(|| format!("claude --resume {id}"))
+}
+
+/// The ids of the Claude Code sessions that other tabs than `tab_id` hold, in
+/// all workspaces.
+pub(crate) fn open_elsewhere(_hangar: &Hangar, _tab_id: &str) -> Vec<String> {
+    Vec::new()
+}
+
+/// The line that Resume types in the tab `tab_id`, as the tabs are now.
+pub(crate) fn resume_now(_hangar: &Hangar, _tab_id: &str, id: &str) -> Option<String> {
+    resume_line(id)
 }
 
 /// The proposed name.
@@ -227,7 +239,7 @@ fn title(path: &Path, id: &str, cwd: &str) -> Option<String> {
 
 /// The recent sessions of `cwd` under `projects` (`~/.claude/projects`),
 /// newest first.
-pub(crate) fn recent_sessions(projects: &Path, cwd: &Path) -> Vec<Recent> {
+pub(crate) fn recent_sessions(projects: &Path, cwd: &Path, _open: &[String]) -> Vec<Recent> {
     let Ok(entries) = fs::read_dir(projects.join(encode_project_dir(cwd))) else {
         return Vec::new();
     };
@@ -297,7 +309,7 @@ impl FolderFacts {
     fn read(projects: Option<&Path>, folder: Option<PathBuf>) -> Self {
         let cwd = folder.as_deref();
         let recent = match (projects, cwd) {
-            (Some(projects), Some(cwd)) => recent_sessions(projects, cwd),
+            (Some(projects), Some(cwd)) => recent_sessions(projects, cwd, &[]),
             _ => Vec::new(),
         };
         Self {
