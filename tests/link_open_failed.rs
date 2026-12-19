@@ -148,6 +148,19 @@ fn a_link_that_cannot_be_opened_is_said_in_a_bar() {
             .any(|line| line.starts_with("https://example.com/") && line.contains('…')),
         "{texts}"
     );
+    // One line each, in the font of the window and not of the terminal.
+    for id in ["link-failed-title-0", "link-failed-detail-0"] {
+        let dom = window.runtime().dom();
+        let node = dom.by_id(id).expect("a line of the bar");
+        let height = window.runtime().computed().expect("a layout").nodes[node.index()]
+            .bounds
+            .height;
+        assert!(height <= 18., "{id} is {height} high");
+        assert_eq!(
+            dom.get(node).unwrap().style().font_family,
+            surface::FontFamily::Named("Roboto Flex".to_owned())
+        );
+    }
     window.press("link-failed-copy-0");
     assert_eq!(
         window.clipboard.get_text().unwrap().as_deref(),
