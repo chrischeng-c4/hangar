@@ -109,15 +109,264 @@ pub(crate) fn tab_ids(saved: &crate::store::Saved) -> BTreeSet<String> {
         .collect()
 }
 
+/// The arrival of this process as the new window: the folder and token of the
+/// restart that started it. It is set before the window opens.
+static ARRIVAL: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+
+/// The control request that waits for the answer of a restart.
+pub(crate) type Pending = (
+    std::sync::mpsc::SyncSender<crate::control::ControlResponse>,
+    serde_json::Value,
+);
+
+/// The result of a restart that runs on a worker thread.
+pub(crate) struct Done {
+    pub result: Result<String, String>,
+    pending: Option<Pending>,
+}
+
+/// What the window keeps for a restart: the way back from the worker thread.
+struct Handle {
+    done: weave_desktop::Sender<Done>,
+}
+
+thread_local! {
+    static HANDLE: std::cell::RefCell<Option<Handle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called once by the window setup, on the UI thread.
+pub(crate) fn install(done: weave_desktop::Sender<Done>) {
+    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done }));
+}
+
+/// Called by `main` before the window opens. A new window waits here, before
+/// it reads any file, until the old process is gone.
+pub(crate) fn prepare(token: Option<&str>, dir: Option<PathBuf>) -> Result<(), String> {
+    let Some(token) = token else {
+        return Ok(());
+    };
+    let dir = dir.ok_or("Hangar cannot find its folder.")?;
+    arrive(&dir, token)?;
+    let _ = ARRIVAL.set((dir, token.to_owned()));
+    Ok(())
+}
+
+/// The arrival of this process, if a restart started it.
+pub(crate) fn arrival() -> Option<(PathBuf, String)> {
+    ARRIVAL.get().cloned()
+}
+
+/// Checks the attach of a new window: the tabs it shows must be the saved ones.
+pub(crate) fn attach_on_arrival(saved: &BTreeSet<String>, running: BTreeSet<String>) {
+    let Some((dir, token)) = arrival() else {
+        return;
+    };
+    match restart::attach_and_check(&dir, &token, saved, || Ok(running)) {
+        Ok(count) => eprintln!("hangar: restarted, {count} tabs attached"),
+        Err(reason) => eprintln!("hangar: restart did not attach: {reason}"),
+    }
+}
+
+fn describe(refusal: restart::Refusal) -> String {
+    use restart::Refusal;
+    match refusal {
+        Refusal::AlreadyWaiting => "Hangar is already restarting.".to_owned(),
+        Refusal::Cancelled => "The restart was cancelled.".to_owned(),
+        Refusal::StopFailed(reason) | Refusal::OpenFailed(reason) => reason,
+        Refusal::NotStarted => {
+            "The new Hangar window did not start. This window stays open.".to_owned()
+        }
+    }
+}
+
+/// Starts the restart on a worker thread and returns at once. A failure before
+/// the worker starts is answered at once, to `reply` if there is one.
+pub(crate) fn start(reply: Option<Pending>) {
+    let fail = |reply: Option<Pending>, reason: String| {
+        if let Some((tx, id)) = reply {
+            let _ = tx.send(crate::control::ControlResponse::err(id, reason));
+        }
+    };
+    let Some(bundle) = current_bundle() else {
+        return fail(reply, "Restart needs the installed Hangar app.".to_owned());
+    };
+    let Some(dir) = channel_dir(std::env::var_os("HOME").as_deref()) else {
+        return fail(reply, "Hangar cannot find its folder.".to_owned());
+    };
+    let Some(done) = HANDLE.with(|h| h.borrow().as_ref().map(|h| h.done.clone())) else {
+        return fail(reply, "Hangar is not ready to restart.".to_owned());
+    };
+    let token = new_token();
+    let build = current_build();
+    std::thread::spawn(move || {
+        let window = restart::OldWindow {
+            dir: &dir,
+            old: this_process(),
+            build: &build,
+            token: &token,
+            now_secs: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            needs_confirm: false,
+            stops_hangard: false,
+            start_timeout: restart::START_TIMEOUT,
+        };
+        let result =
+            restart::request_restart(window, || true, || Ok(()), |t| open_bundle(&bundle, t))
+                .map(|marker| marker.token)
+                .map_err(describe);
+        done.send(Done {
+            result,
+            pending: reply,
+        });
+    });
+}
+
+/// The restart button. The quit dialog closes; the answer comes in [`finish`].
+pub(crate) fn press((_, set_state): crate::Shared) {
+    set_state.update(|h| h.quit_dialog = None);
+    before_close(&NoScan);
+    start(None);
+}
+
+/// The restart finished, on the UI thread. On success the caller is answered
+/// and this window closes; its saver writes the last state first. On failure
+/// the window stays open.
+pub(crate) fn finish(
+    done: Done,
+    shared: crate::Shared,
+    sessions: &std::rc::Rc<crate::sessions::Sessions>,
+) {
+    match done.result {
+        Ok(token) => {
+            if let Some((tx, id)) = done.pending {
+                let body = serde_json::json!({ "state": "restarting", "token": token });
+                let _ = tx.send(crate::control::ControlResponse::ok(id, body));
+            }
+            crate::quit_detach(shared, sessions);
+        }
+        Err(reason) => {
+            if let Some((tx, id)) = done.pending {
+                let _ = tx.send(crate::control::ControlResponse::err(id, reason.clone()));
+            }
+            eprintln!("hangar: restart did not start: {reason}");
+        }
+    }
+}
+
+/// Looks, off the UI thread, for an installed build that is newer than the
+/// running one. The answer goes back as the build to offer, or nothing.
+pub(crate) fn check_update(tx: weave_desktop::Sender<Option<String>>) {
+    std::thread::spawn(move || {
+        let offered = installed_offer();
+        tx.send(offered);
+    });
+}
+
+fn installed_offer() -> Option<String> {
+    let bundle = current_bundle()?;
+    let plist = bundle.join("Contents/Info.plist");
+    let out = Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleVersion", "raw", "-o", "-"])
+        .arg(&plist)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let plist_build = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let running = current_build();
+    if !restart::needs_probe(&plist_build, &running) {
+        return None;
+    }
+    let exe = "hangar";
+    let probed = crate::build_info::probe_installed(&bundle.join("Contents/MacOS").join(exe));
+    let codesign_ok = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&bundle)
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let facts = restart::gather_install_facts(
+        &bundle,
+        exe,
+        &plist_build,
+        probed.as_ref(),
+        codesign_ok,
+        SystemTime::now(),
+    );
+    if !restart::install_complete(&facts) {
+        return None;
+    }
+    let installed = probed?;
+    let dismissed = channel_dir(std::env::var_os("HOME").as_deref())
+        .and_then(|dir| std::fs::read_to_string(dir.join(restart::DISMISSED_FILE)).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|v| v["build"].as_str().map(str::to_owned));
+    let protocol = crate::daemon::DAEMON_PROTOCOL_VERSION;
+    match restart::notice_for(&installed, &running, protocol, dismissed.as_deref()) {
+        // A build that needs every tab stopped is not offered here yet.
+        restart::Notice::Normal => Some(restart::key(&installed)),
+        restart::Notice::None | restart::Notice::StopAll => None,
+    }
+}
+
+/// "Later": the build is not offered again, and the file says which.
+pub(crate) fn dismiss_update(build: &str) {
+    let Some(dir) = channel_dir(std::env::var_os("HOME").as_deref()) else {
+        return;
+    };
+    let body = serde_json::json!({ "build": build }).to_string();
+    let _ = std::fs::write(dir.join(restart::DISMISSED_FILE), body);
+}
+
+/// Asks, before a window closes or stops tabs, whether every Claude tab already
+/// has its conversation id. The real scan is `claude_scan` (hangar:flaky-tests);
+/// until it lands, the window uses [`NoScan`].
+pub(crate) trait ClaudeIds {
+    /// Scans now, waits at most `max`, and gives the names of the Claude tabs
+    /// that still have no id.
+    fn missing_after_scan(&self, max: Duration) -> Vec<String>;
+}
+
+/// Placeholder until the real scan exists: it reports nothing missing.
+pub(crate) struct NoScan;
+
+impl ClaudeIds for NoScan {
+    fn missing_after_scan(&self, _max: Duration) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// How long a close waits for the scan.
+pub(crate) const CLAUDE_ID_WAIT: Duration = Duration::from_secs(5);
+
+/// Before a window closes (restart or ⌘Q). A timeout does not stop the close:
+/// the tabs keep running, and the next window scans again.
+pub(crate) fn before_close(scan: &dyn ClaudeIds) -> Vec<String> {
+    let missing = scan.missing_after_scan(CLAUDE_ID_WAIT);
+    if !missing.is_empty() {
+        eprintln!(
+            "hangar: {} Claude tabs still have no id; closing anyway",
+            missing.len()
+        );
+    }
+    missing
+}
+
+/// Before "Stop all and update": stopping is refused until the user confirms
+/// when some Claude tab has no id, because those conversations cannot be
+/// resumed automatically.
+pub(crate) fn stop_all_needs_confirm(missing: &[String]) -> bool {
+    !missing.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hangar-rw-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hangar-rw-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -126,7 +375,10 @@ mod tests {
     #[test]
     fn the_channel_folder_is_under_application_support_of_this_channel() {
         let dir = channel_dir(Some(OsStr::new("/Users/someone"))).unwrap();
-        assert!(dir.ends_with(format!("Library/Application Support/{}", crate::instance_name())));
+        assert!(dir.ends_with(format!(
+            "Library/Application Support/{}",
+            crate::instance_name()
+        )));
         assert_eq!(channel_dir(Some(OsStr::new(""))), None);
         assert_eq!(channel_dir(None), None);
     }
@@ -147,7 +399,10 @@ mod tests {
     #[test]
     fn this_process_has_a_start_stamp_and_a_missing_pid_has_none() {
         assert_ne!(this_process().started, 0);
-        assert_eq!(start_time_of(this_process().pid), Some(this_process().started));
+        assert_eq!(
+            start_time_of(this_process().pid),
+            Some(this_process().started)
+        );
         assert_eq!(start_time_of(4_000_000_000), None);
     }
 
@@ -171,12 +426,41 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let args = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(args.trim(), "-n /Applications/Test.app --args --restart tok-9");
+        assert_eq!(
+            args.trim(),
+            "-n /Applications/Test.app --args --restart tok-9"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_program_that_is_missing_is_an_error_not_a_panic() {
         assert!(open_with(Path::new("/nonexistent/open"), Path::new("/x.app"), "t").is_err());
+    }
+
+    struct Fake(Vec<String>);
+
+    impl ClaudeIds for Fake {
+        fn missing_after_scan(&self, max: Duration) -> Vec<String> {
+            assert_eq!(max, CLAUDE_ID_WAIT);
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn a_close_with_missing_ids_still_returns_so_the_close_goes_on() {
+        let missing = before_close(&Fake(vec!["claude · restart".to_owned()]));
+        assert_eq!(missing, vec!["claude · restart".to_owned()]);
+    }
+
+    #[test]
+    fn stop_all_asks_first_when_a_claude_tab_has_no_id() {
+        assert!(stop_all_needs_confirm(&["claude · x".to_owned()]));
+        assert!(!stop_all_needs_confirm(&[]));
+    }
+
+    #[test]
+    fn the_placeholder_reports_nothing_missing() {
+        assert!(before_close(&NoScan).is_empty());
     }
 }

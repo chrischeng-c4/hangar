@@ -293,6 +293,7 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
             .chain(crate::profile_view::dialog_view(app, state, ui))
             .chain(crate::dialog::tab_settings_dialog(app, state, ui))
             .chain(crate::dialog::quit_dialog(app, state, ui))
+            .chain(crate::dialog::update_notice(app, state, ui))
             .chain(tab_list(app, state, ui))
             .chain(tab_context_menu(app, state, ui))
             .chain(workspace_sort_menu(app, state, ui))

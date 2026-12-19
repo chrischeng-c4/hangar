@@ -1069,6 +1069,8 @@ pub struct Hangar {
     pub tab_settings_open: bool,
     /// The Material 3 Quit Choice Dialog, while it is open.
     pub(crate) quit_dialog: Option<QuitDialog>,
+    /// The installed build the update notice offers, while it is open.
+    pub(crate) update_build: Option<String>,
     /// True once the user confirmed quitting via the Quit Choice Dialog.
     quit_confirmed: bool,
     /// Whether this window is connected to a live `hangard` background daemon.
@@ -1166,6 +1168,7 @@ impl Hangar {
             rush_results: None,
             tab_settings_open: false,
             quit_dialog: None,
+            update_build: None,
             quit_confirmed: false,
             daemon_connected: false,
             daemon_pid: None,
@@ -2517,6 +2520,15 @@ fn focus_node(focus: &FocusQueue, id: &str) {
 
 /// The application with sample data: no tab runs a program. `wake` must ask
 /// the event loop of the window host to call `Application::wake`.
+/// Called by `main` before the window opens. A window that a restart started
+/// waits here, before it reads any file, until the old one is gone.
+pub fn prepare_restart(
+    token: Option<&str>,
+    home: Option<std::ffi::OsString>,
+) -> Result<(), String> {
+    restart_window::prepare(token, restart_window::channel_dir(home.as_deref()))
+}
+
 pub fn app(wake: impl Fn() + Send + Sync + 'static, hangar: Hangar) -> WeaveApp {
     WeaveApp::new(wake, |cx| view_of(cx, signal(hangar), None, None))
 }
@@ -2915,6 +2927,10 @@ fn window(
         let (answered, answers) = cx.channel::<Answer>();
         let (telemetry_tx, telemetry_rx) = cx.channel::<TelemetrySnapshot>();
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
+        let (restart_tx, restart_rx) = cx.channel::<restart_window::Done>();
+        let (update_tx, update_rx) = cx.channel::<Option<String>>();
+        restart_window::install(restart_tx);
+        restart_window::check_update(update_tx);
         let (profile_tx, profile_rx) = cx.channel::<profile_view::Reply>();
         let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
         let hive_link = daemon_client.as_ref().map(|client| hive_view::Link {
@@ -2955,6 +2971,10 @@ fn window(
             Some(file) => keeper(file),
             None => (None, None),
         };
+        let kept_tabs = kept
+            .as_ref()
+            .map(restart_window::tab_ids)
+            .unwrap_or_default();
         let kept_for_dedupe = kept.clone();
         let daemon_status = sessions.daemon_status();
         let mut hangar = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
@@ -2982,7 +3002,15 @@ fn window(
         }
         let (rush_results, versions) = cx.channel();
         hangar.rush_results = Some(rush_results);
+        restart_window::attach_on_arrival(&kept_tabs, restart_window::tab_ids(&hangar.saved()));
         let (state, set_state) = signal(hangar);
+        let restart_sessions = Rc::clone(&sessions);
+        cx.receive(restart_rx, move |done| {
+            restart_window::finish(done, (state, set_state), &restart_sessions)
+        });
+        cx.receive(update_rx, move |build| {
+            set_state.update(|h| h.update_build = build)
+        });
         let (history_tx, history_rx) = cx.channel();
         let (select, requests) = std::sync::mpsc::channel();
         let history_dir = sessions.rush_runtime_dir();
@@ -3408,6 +3436,7 @@ pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>)
 }
 
 pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
+    restart_window::before_close(&restart_window::NoScan);
     set_state.update(|hangar| {
         hangar.quit_dialog = None;
         hangar.quit_confirmed = true;
@@ -5312,6 +5341,10 @@ fn handle_control_request(
         .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
     {
         tty::handle(shared, sessions, envelope);
+        return;
+    }
+    if envelope.request.method == "app.restart" {
+        restart_window::start(Some((envelope.reply.clone(), envelope.request.id.clone())));
         return;
     }
     if shared.0.with(|h| h.panel.login.is_some()) {

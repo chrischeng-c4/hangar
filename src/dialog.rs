@@ -846,12 +846,48 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
             bottom: Length::Auto,
         });
 
+    let restart_action = action(move || crate::restart_window::press(state));
+    let restart_hint = text(
+        "重新啟動會關閉視窗並重新開啟 Hangar。所有分頁留在 hangar 中，不會停止，也不會重新啟動。",
+        12.,
+        ON_SURFACE_VARIANT,
+    );
+    let restart_btn = View::new(
+        Node::new(Role::Button, "重新啟動 Hangar")
+            .id("quit-restart")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .background(PRIMARY_CONTAINER)
+                    .foreground(ON_SECONDARY_CONTAINER)
+                    .state_layer(ON_SECONDARY_CONTAINER),
+            ),
+    )
+    .children([
+        pad(16.),
+        medium("重新啟動 Hangar", 13., ON_SECONDARY_CONTAINER),
+        pad(16.),
+    ])
+    .cursor(CursorStyle::Pointer)
+    .on_press(restart_action);
+
     let panel = View::new(
         Node::new(Role::Dialog, "離開 Hangar？")
             .id("quit-dialog")
             .styled(panel_style),
     )
-    .children([headline, supporting, status_chip, gap(4.), actions]);
+    .children([
+        headline,
+        supporting,
+        status_chip,
+        gap(4.),
+        actions,
+        gap(6.),
+        restart_hint,
+        restart_btn,
+    ]);
 
     let backdrop = Node::new(Role::Group, "")
         .id("quit-dialog-backdrop")
@@ -1093,7 +1129,22 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     .children([pad(14.), medium("Agent profiles", 13., PRIMARY), pad(14.)])
     .cursor(CursorStyle::Pointer)
     .on_press(crate::hive_view::open(state, true));
-    let mut footer = vec![spacer(), close_btn];
+    let restart_settings = View::new(
+        Node::new(Role::Button, "Restart Hangar")
+            .id("app-restart")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .background(SURFACE_HIGH)
+                    .state_layer(ON_SURFACE),
+            ),
+    )
+    .children([pad(14.), medium("Restart Hangar", 13., PRIMARY), pad(14.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(action(move || crate::restart_window::press(state)));
+    let mut footer = vec![restart_settings, spacer(), close_btn];
     if crate::hive::enabled() {
         footer.insert(0, profiles);
     }
@@ -1293,4 +1344,82 @@ pub(crate) fn tab_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
             .modal_dismissal(ModalDismissal::Escape)
             .modal_initial_focus("tab-settings-close"),
     )
+}
+
+/// The update notice: one line under the tab strip, above the terminal. It is
+/// shown when a newer build is installed and was not dismissed with "Later".
+pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    let build = app.update_build.clone()?;
+    let version = build.split('+').next().unwrap_or_default().to_owned();
+    let tabs = ui
+        .as_ref()
+        .map_or(0, |sessions| sessions.live_session_count());
+    let (_, set_state) = state;
+    let later_build = build.clone();
+    let later = action(move || {
+        crate::restart_window::dismiss_update(&later_build);
+        set_state.update(|h| h.update_build = None);
+    });
+    let later_btn = View::new(
+        Node::new(Role::Button, "Later").id("update-later").styled(
+            Style::row()
+                .height(Length::Px(30.))
+                .radius(15.)
+                .align(Align::Center)
+                .state_layer(ON_SURFACE),
+        ),
+    )
+    .children([pad(12.), medium("Later", 13., ON_SURFACE), pad(12.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(later);
+    let restart_btn = View::new(
+        Node::new(Role::Button, "Restart Hangar")
+            .id("update-restart")
+            .styled(
+                Style::row()
+                    .height(Length::Px(30.))
+                    .radius(15.)
+                    .align(Align::Center)
+                    .background(PRIMARY)
+                    .state_layer(SURFACE_LOWEST),
+            ),
+    )
+    .children([
+        pad(12.),
+        medium("Restart Hangar", 13., SURFACE_LOWEST),
+        pad(12.),
+    ])
+    .cursor(CursorStyle::Pointer)
+    .on_press(action(move || crate::restart_window::press(state)));
+    let message = inline(
+        6.,
+        [
+            medium(&format!("Hangar {version} is installed."), 13., ON_SURFACE),
+            text(
+                &format!("Restart to use it. Your {tabs} tabs keep running."),
+                13.,
+                ON_SURFACE_VARIANT,
+            ),
+        ],
+    );
+    let bar = View::new(
+        Node::new(Role::Group, "Update notice")
+            .id("update-notice")
+            .styled(
+                Style::row()
+                    .height(Length::Px(40.))
+                    .align(Align::Center)
+                    .padding(12.)
+                    .background(SECONDARY_CONTAINER)
+                    .foreground(ON_SECONDARY_CONTAINER)
+                    .absolute(Insets {
+                        left: Length::Px(220.),
+                        top: Length::Px(46.),
+                        right: Length::Px(0.),
+                        bottom: Length::Auto,
+                    }),
+            ),
+    )
+    .children([message, spacer(), later_btn, restart_btn]);
+    Some(bar)
 }

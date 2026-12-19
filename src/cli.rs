@@ -152,6 +152,7 @@ pub enum Command {
     Pipeline(Vec<String>),
     Tty(Vec<String>),
     Version { json: bool },
+    Restart,
     Mcp,
     Rpc(RpcCall),
 }
@@ -227,6 +228,7 @@ fn execute_parsed<W: Write, E: Write>(
             }
             0
         }
+        Ok(Command::Restart) => restart_from_cli(socket, stdout, stderr),
         Ok(Command::Tty(argv)) => match crate::tty::run(socket, argv) {
             Ok((status, code)) => {
                 let _ = writeln!(stdout, "hangar tty {status} (exit {code})");
@@ -274,6 +276,7 @@ pub fn parse_command(
     match sub {
         "help" | "--help" | "-h" => Some(parse_help(rest)),
         "version" | "--version" | "-V" => Some(parse_version(rest)),
+        "restart" => Some(Ok(Command::Restart)),
         "pipeline" => Some(Ok(match rest.first().map(String::as_str) {
             None | Some("help" | "-h" | "--help") => Command::Help(HelpTopic::Pipeline),
             _ => Command::Pipeline(rest.to_vec()),
@@ -2535,5 +2538,54 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "using the control socket in HANGAR_SOCKET\n",
             "(default: /tmp/hangar-ctl-<uid>.sock).\n",
         ),
+    }
+}
+
+/// `hangar restart`: asks the running window to restart, then waits for the
+/// answer of the new window in `restart.json`.
+fn restart_from_cli(socket: &Path, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    use crate::restart::{exit_code, outcome, read_marker, State};
+    let reply = match crate::control::send_request(socket, "app.restart", serde_json::json!({})) {
+        Ok(reply) => reply,
+        Err(err) => {
+            let _ = writeln!(stderr, "hangar restart: {err}");
+            return 2;
+        }
+    };
+    let Some(token) = reply["token"].as_str().map(str::to_owned) else {
+        let _ = writeln!(
+            stderr,
+            "hangar restart: the window did not give a restart token"
+        );
+        return 3;
+    };
+    let Some(dir) = crate::restart_window::channel_dir(std::env::var_os("HOME").as_deref()) else {
+        let _ = writeln!(stderr, "hangar restart: cannot find the Hangar folder");
+        return 3;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Some(marker) = read_marker(&dir).filter(|m| m.token == token) {
+            if matches!(
+                marker.state,
+                State::Attached | State::Failed | State::NotStarted
+            ) {
+                let code = exit_code(outcome(&marker));
+                let _ = match code {
+                    0 => writeln!(stdout, "hangar restart: attached"),
+                    _ => writeln!(
+                        stderr,
+                        "hangar restart: {}",
+                        marker.reason.as_deref().unwrap_or("failed")
+                    ),
+                };
+                return code;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = writeln!(stderr, "hangar restart: no answer after 60 s");
+            return 3;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
