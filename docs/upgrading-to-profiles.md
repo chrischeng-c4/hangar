@@ -35,4 +35,3 @@ Default 一律使用 `~/.claude`。Hangar 開的每個分頁都先移除啟動 H
 視窗「Hangar cannot reach hangard」的畫面在 Claude Design 畫布 [Hangar Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) 中：
 
 - [無法連線（逾時）](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Daemon-cannot-reach)
-- [無法連線（其他使用者的 socket）](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Daemon-cannot-reach-other-user)

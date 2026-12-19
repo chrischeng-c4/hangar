@@ -15,6 +15,7 @@ Hangar renders a transparent `terminal-screen` overlay (`Role::Group`, `tab_inde
   - Claude Code `! <cmd>` blocks (scanning up to 30 logical lines above/below for a `! <cmd>` header and shell continuation lines), unwrapping and pasting them directly into the active terminal.
   - An address that the program broke over two rows itself (not a `WRAPLINE` wrap) is not opened, because the first row is only a part of it. The sign: the address ends its row within 4 columns of the right edge, and the next row is indented and goes on with one of `/ ? & = % #`. A broken address without these signs cannot be told apart from a whole one.
   - OSC 8 hyperlinks are not read; only the text on the screen is.
+  - **Opening failed**: when the program that opens does not start, or ends with a code other than 0, a bar at the bottom of the terminal says "Could not open the link" (or "the file") with the address or path, offers to copy it, and closes after 8 s or on dismiss. It does not take the keyboard. The program is `/usr/bin/open`; `HANGAR_OPEN_PROGRAM` replaces it, which the tests use. It runs on a thread of its own, so the window never waits for it. Design: artboard "Terminal-links" in "Hangar Design".
 - **Logical lines in a tab of `hangard`**: `DaemonSessionTransport::logical_line` rebuilds the line from the shown snapshot, so a running `hangard` needs no new request. Rows of a wrapped line above or below the view are read with `text_between`, up to 512 rows; if the line cannot be read whole, nothing is opened. A line that starts outside the view is not available, so a `! <cmd>` block is found only as far as it is in view. Double and triple click use the same lines.
 - **`ClickOrSelect` (Claude Code & `?1000h` Click Mode)**:
   - When `OSC 7501` reports `app == "claude-code"` OR the terminal is in DEC `?1000h` (`MouseMode::Click`), single primary `Down` enters `PointerGesture::ClickOrSelect` instead of immediately sending a press to the PTY.
@@ -101,7 +102,3 @@ When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
 - `screen::snapshot_cell` reads `cell.zerowidth()` and stores non-empty sequences in `Cell.extra: Option<Arc<str>>` (skipping `WIDE_CHAR_SPACER`, `HIDDEN`, and `\t`).
 - `line_span` also appends `cell.zerowidth()` codepoints with the owning cell's `(start, end)` span so logical line reconstruction, text copying, and link detection preserve emoji and combining marks accurately.
 - `cells::convert` forwards `cell.extra` via `surface::Cell::with_extra(Arc::clone(extra))` so `surface-wgpu` shapes the full `VS16`/ZWJ/flag emoji cluster (e.g. `⚠️`, `⏸️`, `👨‍💻`, `🇹🇼`) as a single color emoji run.
-
-## 執行按鈕的設計稿
-
-命令列上的執行按鈕（執行、在新分頁開啟、複製）的四種情況在 Claude Design 畫布 [Hangar Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) 的 [執行按鈕](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Run-buttons) 畫面中。
