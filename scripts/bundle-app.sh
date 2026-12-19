@@ -227,19 +227,31 @@ require_own_dir() {
         # Fails when another process was first. The owner check below decides.
         [[ -e "$path" || -L "$path" ]] || mkdir -m 755 "$path" 2>/dev/null || true
         read -r owner mode < <(/usr/bin/stat -f '%u %p' "$path") || unsafe_dir "$1" "$path cannot be read"
-        [[ "$owner" == "$me" || "$owner" == 0 ]] || unsafe_dir "$1" "$path belongs to another user"
         if [[ -L "$path" ]]; then
             path="$(cd "$path" && pwd -P)" || unsafe_dir "$1" "$path leads nowhere"
+            # The folders above the end of the link count as well.
+            local above="${path%/*}"
+            while [[ -n "$above" ]]; do
+                read -r owner mode < <(/usr/bin/stat -f '%u %p' "$above")
+                require_closed "$1" "$above" "$owner" "$mode" "$me"
+                above="${above%/*}"
+            done
             read -r owner mode < <(/usr/bin/stat -f '%u %p' "$path")
-            [[ "$owner" == "$me" || "$owner" == 0 ]] || unsafe_dir "$1" "$path belongs to another user"
         fi
-        # In a sticky folder such as /tmp, others cannot rename or remove what is not theirs.
-        if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then
-            unsafe_dir "$1" "others can write $path"
-        fi
+        require_closed "$1" "$path" "$owner" "$mode" "$me"
     done
     [[ "$owner" == "$me" ]] || unsafe_dir "$1" "$path belongs to another user"
     (( (8#$mode & 8#022) == 0 )) || unsafe_dir "$1" "others can write $path"
+}
+
+# Refuses the folder $2 on the way to $1 when another account owns it or can replace what is in it.
+# $3 and $4 are its owner and mode, $5 is this user.
+require_closed() {
+    [[ "$3" == "$5" || "$3" == 0 ]] || unsafe_dir "$1" "$2 belongs to another user"
+    # In a sticky folder such as /tmp, others cannot rename or remove what is not theirs.
+    if (( (8#$4 & 8#022) != 0 && (8#$4 & 8#1000) == 0 )); then
+        unsafe_dir "$1" "others can write $2"
+    fi
 }
 
 unsafe_dir() {
