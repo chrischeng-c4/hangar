@@ -32,6 +32,7 @@ mod new_workspace;
 pub mod notify;
 mod picker;
 mod processes;
+pub mod pull_request;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
