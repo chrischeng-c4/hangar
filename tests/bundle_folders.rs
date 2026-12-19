@@ -91,6 +91,16 @@ fn a_folder_below_one_that_others_can_write_is_refused() {
 }
 
 #[test]
+fn a_link_into_a_folder_that_others_can_write_is_refused() {
+    let scratch = Scratch::new("into");
+    scratch.folder("open", 0o777);
+    let link = scratch.0.join("link");
+    symlink(scratch.folder("open/target", 0o755), &link).unwrap();
+    let error = staged(&scratch, &link);
+    assert!(error.contains("others can write"), "{error}");
+}
+
+#[test]
 fn a_folder_of_another_user_is_refused() {
     let scratch = Scratch::new("owner");
     let error = staged(&scratch, Path::new("/usr/share"));
