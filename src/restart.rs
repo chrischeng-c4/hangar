@@ -1,0 +1,403 @@
+//! Restarting the window (#125): the handoff between the old and the new
+//! window, the installed build and the checks that say it is complete, and the
+//! answer that `hangar restart` gets. Pure decisions live here, so the window
+//! and the CLI share them and the tests need no window, socket or `open`.
+//!
+//! Nothing in this module starts a process, opens a socket or reads the real
+//! Application Support folder: every path comes from the caller.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+/// The handoff file, next to `workspaces.json` in the channel folder.
+pub(crate) const MARKER_FILE: &str = "restart.json";
+/// The build the user chose to dismiss with "Later".
+pub(crate) const DISMISSED_FILE: &str = "dismissed-build.json";
+/// A marker older than this is ignored: it is left over from a crash.
+pub(crate) const MARKER_MAX_AGE: Duration = Duration::from_secs(300);
+/// How long the old window waits for the new one to say it has started.
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// An install is not complete while its binary is younger than this.
+pub(crate) const INSTALL_QUIET: Duration = Duration::from_secs(10);
+
+/// The state of one restart, as the new window and the CLI read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum State {
+    Requested,
+    Started,
+    Attached,
+    Failed,
+}
+
+/// The old window's process, identified by its pid and start time together,
+/// because a pid can be reused.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OldProcess {
+    pub pid: u32,
+    pub started: u64,
+}
+
+/// The content of `restart.json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Marker {
+    pub token: String,
+    pub old: OldProcess,
+    pub build: String,
+    pub state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub tabs: usize,
+    /// Unix seconds when the old window wrote `requested`.
+    pub created: u64,
+}
+
+/// The build and protocol that an installed bundle reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InstalledBuild {
+    pub version: String,
+    pub git_sha: String,
+    pub protocol: u32,
+}
+
+/// What the update notice shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Notice {
+    None,
+    Normal,
+    StopAll,
+}
+
+/// The answer that `hangar restart` gives, and its exit code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Attached,
+    Cancelled,
+    NotStarted,
+    Failed,
+}
+
+/// Reads `restart.json` in `dir`. A missing or damaged file is `None`.
+pub(crate) fn read_marker(dir: &Path) -> Option<Marker> {
+    todo!("read_marker: {}", dir.display())
+}
+
+/// Replaces `restart.json` in `dir` in one step (temporary file, then rename).
+pub(crate) fn write_marker(dir: &Path, marker: &Marker) -> io::Result<()> {
+    let _ = (dir, marker);
+    todo!("write_marker")
+}
+
+/// True when a restart is already waiting: `requested` or `started`, and not
+/// older than [`MARKER_MAX_AGE`]. A second restart is refused then.
+pub(crate) fn blocks_new_restart(existing: Option<&Marker>, now_secs: u64) -> bool {
+    let _ = (existing, now_secs);
+    todo!("blocks_new_restart")
+}
+
+/// True when the old process has gone: no such pid, or a pid with another
+/// start time (the pid was reused).
+pub(crate) fn old_is_gone(start_time_of: impl Fn(u32) -> Option<u64>, old: &OldProcess) -> bool {
+    let _ = (start_time_of, old);
+    todo!("old_is_gone")
+}
+
+/// Exact equality of the tab ids before and after the restart. A count that
+/// happens to match is not enough.
+pub(crate) fn tabs_attached(saved: &BTreeSet<String>, running: &BTreeSet<String>) -> bool {
+    let _ = (saved, running);
+    todo!("tabs_attached")
+}
+
+/// Reads the output of `hangar --version --json`. Only a valid version, a
+/// 40-character hex sha and a protocol number are accepted.
+pub(crate) fn parse_version(json: &str) -> Option<InstalledBuild> {
+    let _ = json;
+    todo!("parse_version")
+}
+
+/// True when the plist build (`<version>+<short sha>`) is the build the binary
+/// reports. The plist has a short sha, the binary a full one.
+pub(crate) fn plist_matches(plist_build: &str, installed: &InstalledBuild) -> bool {
+    let _ = (plist_build, installed);
+    todo!("plist_matches")
+}
+
+/// Whether the bundle needs a probe at all: only when its plist build differs
+/// from the build of the running window.
+pub(crate) fn needs_probe(plist_build: &str, running_build: &str) -> bool {
+    let _ = (plist_build, running_build);
+    todo!("needs_probe")
+}
+
+/// What the update notice shows for `installed`, given the running window and
+/// hangard and the build the user dismissed with "Later".
+pub(crate) fn notice_for(
+    installed: &InstalledBuild,
+    running_build: &str,
+    running_protocol: u32,
+    dismissed: Option<&str>,
+) -> Notice {
+    let _ = (installed, running_build, running_protocol, dismissed);
+    todo!("notice_for")
+}
+
+/// The facts that say an install is finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InstallFacts {
+    pub staging_file_present: bool,
+    pub codesign_ok: bool,
+    pub plist_matches_binary: bool,
+    pub binary_age: Duration,
+}
+
+/// True when every check of the install holds.
+pub(crate) fn install_complete(facts: &InstallFacts) -> bool {
+    let _ = facts;
+    todo!("install_complete")
+}
+
+/// The notice appears only after two polls in a row say the same build is
+/// installed and complete.
+#[derive(Debug, Default)]
+pub(crate) struct Stability {
+    last: Option<bool>,
+}
+
+impl Stability {
+    /// Records one poll and returns true when the answer has held twice.
+    pub(crate) fn poll(&mut self, answer: bool) -> bool {
+        let _ = answer;
+        todo!("Stability::poll")
+    }
+}
+
+/// The exit code of `hangar restart`.
+pub(crate) fn exit_code(outcome: Outcome) -> i32 {
+    let _ = outcome;
+    todo!("exit_code")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hangar-restart-test-{}-{name}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn marker(state: State, created: u64) -> Marker {
+        Marker {
+            token: "t0k3n".to_owned(),
+            old: OldProcess {
+                pid: 4120,
+                started: 1_700_000_000,
+            },
+            build: "0.6.3+abc1234".to_owned(),
+            state,
+            reason: None,
+            tabs: 3,
+            created,
+        }
+    }
+
+    fn installed(sha: &str, protocol: u32) -> InstalledBuild {
+        InstalledBuild {
+            version: "0.6.3".to_owned(),
+            git_sha: sha.to_owned(),
+            protocol,
+        }
+    }
+
+    const FULL_SHA: &str = "abc1234def5678abc1234def5678abc1234def56";
+
+    #[test]
+    fn marker_round_trips_and_a_missing_file_is_none() {
+        let dir = scratch("roundtrip");
+        assert_eq!(read_marker(&dir), None);
+        let written = marker(State::Requested, 1_700_000_100);
+        write_marker(&dir, &written).unwrap();
+        assert_eq!(read_marker(&dir), Some(written));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temporary file is left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_marker_is_none() {
+        let dir = scratch("damaged");
+        std::fs::write(dir.join(MARKER_FILE), b"{ not json").unwrap();
+        assert_eq!(read_marker(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_requested_or_started_marker_blocks_a_second_restart() {
+        let now = 1_700_000_200;
+        assert!(blocks_new_restart(
+            Some(&marker(State::Requested, now - 10)),
+            now
+        ));
+        assert!(blocks_new_restart(
+            Some(&marker(State::Started, now - 10)),
+            now
+        ));
+    }
+
+    #[test]
+    fn a_finished_or_stale_marker_does_not_block() {
+        let now = 1_700_000_200;
+        assert!(!blocks_new_restart(None, now));
+        assert!(!blocks_new_restart(
+            Some(&marker(State::Attached, now - 10)),
+            now
+        ));
+        assert!(!blocks_new_restart(
+            Some(&marker(State::Failed, now - 10)),
+            now
+        ));
+        assert!(!blocks_new_restart(
+            Some(&marker(State::Requested, now - 301)),
+            now
+        ));
+    }
+
+    #[test]
+    fn the_old_process_is_gone_when_no_pid_or_another_start_time_answers() {
+        let old = OldProcess {
+            pid: 4120,
+            started: 1_700_000_000,
+        };
+        assert!(old_is_gone(|_| None, &old));
+        assert!(old_is_gone(|_| Some(1_700_000_999), &old), "pid reused");
+        assert!(!old_is_gone(|_| Some(1_700_000_000), &old));
+    }
+
+    #[test]
+    fn tabs_are_attached_only_when_the_ids_are_the_same_set() {
+        let saved: BTreeSet<String> = ["7", "8", "9"].iter().map(|s| s.to_string()).collect();
+        assert!(tabs_attached(&saved, &saved.clone()));
+        let other: BTreeSet<String> = ["7", "8", "10"].iter().map(|s| s.to_string()).collect();
+        assert!(!tabs_attached(&saved, &other), "same count, other id");
+        let fewer: BTreeSet<String> = ["7", "8"].iter().map(|s| s.to_string()).collect();
+        assert!(!tabs_attached(&saved, &fewer));
+    }
+
+    #[test]
+    fn version_json_is_parsed_and_checked() {
+        let good = format!(
+            r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}","hangard_protocol":2}}"#
+        );
+        assert_eq!(parse_version(&good), Some(installed(FULL_SHA, 2)));
+        let bad_sha = r#"{"version":"0.6.3","git_sha":"nothex","hangard_protocol":2}"#;
+        assert_eq!(parse_version(bad_sha), None);
+        let bad_version = format!(
+            r#"{{"version":"x\u001b[31m","git_sha":"{FULL_SHA}","hangard_protocol":2}}"#
+        );
+        assert_eq!(parse_version(&bad_version), None);
+        let no_protocol = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}"}}"#);
+        assert_eq!(parse_version(&no_protocol), None);
+        assert_eq!(parse_version("0.6.3"), None);
+    }
+
+    #[test]
+    fn the_plist_build_must_match_the_binary_by_short_sha() {
+        assert!(plist_matches("0.6.3+abc1234", &installed(FULL_SHA, 2)));
+        assert!(!plist_matches("0.6.3+fff0000", &installed(FULL_SHA, 2)));
+        assert!(!plist_matches("0.6.3+unknown", &installed(FULL_SHA, 2)));
+        assert!(!plist_matches("0.6.2+abc1234", &installed(FULL_SHA, 2)));
+    }
+
+    #[test]
+    fn the_bundle_is_probed_only_when_its_build_differs() {
+        assert!(!needs_probe("0.6.3+abc1234", "0.6.3+abc1234"));
+        assert!(needs_probe("0.6.3+abc1234", "0.6.2+f00ba11"));
+        assert!(needs_probe("0.6.3+def5678", "0.6.3+abc1234"), "same version");
+    }
+
+    #[test]
+    fn the_notice_follows_the_build_the_protocol_and_the_dismissal() {
+        let same = installed(FULL_SHA, 2);
+        assert_eq!(notice_for(&same, "0.6.3+abc1234", 2, None), Notice::None);
+        let newer = installed("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 2);
+        assert_eq!(
+            notice_for(&newer, "0.6.3+abc1234", 2, None),
+            Notice::Normal
+        );
+        assert_eq!(
+            notice_for(&newer, "0.6.3+abc1234", 2, Some("0.6.3+1111111")),
+            Notice::None,
+            "dismissed for that build"
+        );
+        assert_eq!(
+            notice_for(&newer, "0.6.3+abc1234", 2, Some("0.6.2+0000000")),
+            Notice::Normal,
+            "another build dismissed"
+        );
+        let other_protocol = installed("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 3);
+        assert_eq!(
+            notice_for(&other_protocol, "0.6.3+abc1234", 2, None),
+            Notice::StopAll
+        );
+    }
+
+    #[test]
+    fn an_install_is_complete_only_when_every_check_holds() {
+        let ok = InstallFacts {
+            staging_file_present: false,
+            codesign_ok: true,
+            plist_matches_binary: true,
+            binary_age: Duration::from_secs(60),
+        };
+        assert!(install_complete(&ok));
+        assert!(!install_complete(&InstallFacts {
+            staging_file_present: true,
+            ..ok
+        }));
+        assert!(!install_complete(&InstallFacts {
+            codesign_ok: false,
+            ..ok
+        }));
+        assert!(!install_complete(&InstallFacts {
+            plist_matches_binary: false,
+            ..ok
+        }));
+        assert!(!install_complete(&InstallFacts {
+            binary_age: Duration::from_secs(3),
+            ..ok
+        }));
+    }
+
+    #[test]
+    fn the_notice_needs_two_polls_in_a_row() {
+        let mut s = Stability::default();
+        assert!(!s.poll(true), "one poll is not enough");
+        assert!(s.poll(true), "the second one holds");
+        assert!(!s.poll(false), "a change starts over");
+        assert!(!s.poll(true));
+    }
+
+    #[test]
+    fn exit_codes_are_0_to_3() {
+        assert_eq!(exit_code(Outcome::Attached), 0);
+        assert_eq!(exit_code(Outcome::Cancelled), 1);
+        assert_eq!(exit_code(Outcome::NotStarted), 2);
+        assert_eq!(exit_code(Outcome::Failed), 3);
+    }
+}
