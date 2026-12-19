@@ -20,7 +20,7 @@ pub(crate) const DISMISSED_FILE: &str = "dismissed-build.json";
 /// A marker older than this is ignored: it is left over from a crash.
 pub(crate) const MARKER_MAX_AGE: Duration = Duration::from_secs(300);
 /// How long the old window waits for the new one to say it has started.
-pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(12);
 /// An install is not complete while its binary is younger than this.
 pub(crate) const INSTALL_QUIET: Duration = Duration::from_secs(10);
 
@@ -34,6 +34,7 @@ pub(crate) enum State {
     /// The new window failed after it started.
     Failed,
     /// The new window never said it had started; nothing was restarted.
+    #[serde(rename = "not_started")]
     NotStarted,
 }
 
@@ -397,7 +398,7 @@ pub(crate) fn request_restart(
     match await_state(
         window.dir,
         window.token,
-        &[State::Started],
+        &[State::Started, State::Attached],
         window.start_timeout,
     ) {
         Some(started) => Ok(started),

@@ -26,12 +26,12 @@ Issue: #125. Epic: #35 (background hangard). This document is the design. It is 
 
 Sequence:
 
-1. **Old window** (on `restart` or the menu item, after confirmation if needed): it does not stop anything in hangard. It writes its current state through its `Saver` and keeps the `Saver` running; it does **not** drop it before `started`. It writes `restart.json` with `state: requested` and starts `open -n <bundle> --args --restart <token>`. It waits up to 15 s for `state: started`. Changes made during this wait are queued in the same `Saver`, so they are written too.
+1. **Old window** (on `restart` or the menu item, after confirmation if needed): it does not stop anything in hangard. It writes its current state through its `Saver` and keeps the `Saver` running; it does **not** drop it before `started`. It writes `restart.json` with `state: requested` and starts `open -n <bundle> --args --restart <token>`. It waits up to 12 s for `state: started` (the control connection gives up after 15 s, so the wait stays below it). Changes made during this wait are queued in the same `Saver`, so they are written too.
 2. **New window** starts with `--restart <token>`. It writes `state: started` and its own pid. It shows *Waiting for the previous window to close*. It does not read the workspace file and does not create a saver yet.
 3. **Old window** sees `started`. It answers the control call (see 5), drops its `Saver` (the drop joins the writer thread, so the last state is on disk), closes its control server (so the socket path is free) and closes the window. It exits.
 4. **New window** polls the old pid. It is gone when the pid does not exist or the start time differs (pid reuse). Only then does it read the workspace file, create the saver, attach to hangard by the same ids, and write `state: attached` with the tab count. On any error it writes `state: failed` with the reason and keeps its window open with the error.
 
-If step 2 does not happen within 15 s, the old window stays open and says why (*Hangar could not start the new window: …*). Nothing is stopped. If `open` itself fails, the same happens.
+If step 2 does not happen within 12 s, the old window stays open and says why (*Hangar could not start the new window: …*). Nothing is stopped. If `open` itself fails, the same happens.
 
 **Failed start after a dropped Saver.** If the old window has already dropped its `Saver` (for example after `started`, and the new window then fails before it attaches) the tabs stay in hangard and the old window is gone. If the handoff is abandoned in any other way after a `Saver` was dropped, the old window recreates it with `store::Saver::new(file, known)`, where `known` is the state last written, and saves the current state again. Changes made after the recreation are written as usual. Test: a failed start leaves every change made during the wait in the file, and a later change is still written.
 
@@ -163,7 +163,7 @@ The old window calls `request_restart` with injected dependencies: `confirm` (th
 | User cancels | `Cancelled` | stays | unchanged, no marker |
 | hangard stop fails | `StopFailed` | stays, shows the error | unchanged, no marker, no open |
 | open fails | `OpenFailed` | stays, shows why | unchanged; marker `not_started` |
-| new window never says `started` (15 s) | `NotStarted` | stays, shows *the new window did not start* | unchanged; marker `not_started` |
+| new window never says `started` (12 s) | `NotStarted` | stays, shows *the new window did not start* | unchanged; marker `not_started` |
 
 The new window calls `new_window_starts` (only a `requested` marker with its own token), then `wait_for_old_window` (the old pid is gone, or its start time differs; after the timeout the marker is `failed`), then `attach_and_check` with the saved tab ids. A different id set, or an attach error, is `failed`; the window shows the reason. Success is `attached` with the tab count, and the CLI exits 0.
 
@@ -173,7 +173,7 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
 
 ## Wiring order (after the security fixes merge; no build until then)
 
-1. **Off the UI thread.** `request_restart` blocks for up to 15 s, so the window starts it on a worker thread. The worker reports back through a channel, and the UI thread applies the result. The UI thread never waits for `started`.
+1. **Off the UI thread.** `request_restart` blocks for up to 12 s, so the window starts it on a worker thread. The worker reports back through a channel, and the UI thread applies the result. The UI thread never waits for `started`.
 2. **Old window order.** `request_restart` returns `Ok` → the window writes its last state through the `Saver` and drops it (joins the writer thread) → it answers `hangar restart` over the control socket with *restarting* → it closes its control server → only then it closes the window. A refusal or failure answers the control call with the error and the window stays open.
 3. **New window.** At startup, if `restart.json` holds a `requested` marker with the token from `--restart <token>`: call `new_window_starts`, then `wait_for_old_window` on the window's own loop (no UI blocking). Only after that: read `workspaces.json`, create the `Saver`, attach to hangard, create the control socket, then `attach_and_check`. Before the old pid is gone, the new window does not read the workspace file and does not create the control socket.
 4. **CLI.** `hangar restart` sends `app.restart`, gets *restarting*, then polls `restart.json` (250 ms, up to 60 s) and exits with `outcome(marker)`.

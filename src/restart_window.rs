@@ -179,6 +179,61 @@ fn describe(refusal: restart::Refusal) -> String {
     }
 }
 
+/// The folder the window writes `restart.json` and `dismissed-build.json` in.
+/// A test never gets the folder of the user: it gets the one it sets, or none.
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_DIR.with(|dir| dir.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        channel_dir(std::env::var_os("HOME").as_deref())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the folder of this test thread.
+#[cfg(test)]
+pub(crate) fn set_test_dir(dir: Option<PathBuf>) {
+    TEST_DIR.with(|d| *d.borrow_mut() = dir);
+}
+
+/// One restart as the worker thread runs it. `open` starts the new window.
+pub(crate) fn run_restart(
+    dir: &Path,
+    token: &str,
+    start_timeout: Duration,
+    open: impl FnOnce(&str) -> Result<(), String>,
+    reply: Option<Pending>,
+) -> Done {
+    let build = current_build();
+    let window = restart::OldWindow {
+        dir,
+        old: this_process(),
+        build: &build,
+        token,
+        now_secs: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        needs_confirm: false,
+        stops_hangard: false,
+        start_timeout,
+    };
+    let result = restart::request_restart(window, || true, || Ok(()), open)
+        .map(|marker| marker.token)
+        .map_err(describe);
+    Done {
+        result,
+        pending: reply,
+    }
+}
+
 /// Starts the restart on a worker thread and returns at once. A failure before
 /// the worker starts is answered at once, to `reply` if there is one.
 pub(crate) fn start(reply: Option<Pending>) {
@@ -190,36 +245,21 @@ pub(crate) fn start(reply: Option<Pending>) {
     let Some(bundle) = current_bundle() else {
         return fail(reply, "Restart needs the installed Hangar app.".to_owned());
     };
-    let Some(dir) = channel_dir(std::env::var_os("HOME").as_deref()) else {
+    let Some(dir) = data_dir() else {
         return fail(reply, "Hangar cannot find its folder.".to_owned());
     };
     let Some(done) = HANDLE.with(|h| h.borrow().as_ref().map(|h| h.done.clone())) else {
         return fail(reply, "Hangar is not ready to restart.".to_owned());
     };
     let token = new_token();
-    let build = current_build();
     std::thread::spawn(move || {
-        let window = restart::OldWindow {
-            dir: &dir,
-            old: this_process(),
-            build: &build,
-            token: &token,
-            now_secs: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            needs_confirm: false,
-            stops_hangard: false,
-            start_timeout: restart::START_TIMEOUT,
-        };
-        let result =
-            restart::request_restart(window, || true, || Ok(()), |t| open_bundle(&bundle, t))
-                .map(|marker| marker.token)
-                .map_err(describe);
-        done.send(Done {
-            result,
-            pending: reply,
-        });
+        done.send(run_restart(
+            &dir,
+            &token,
+            restart::START_TIMEOUT,
+            |t| open_bundle(&bundle, t),
+            reply,
+        ));
     });
 }
 
@@ -238,19 +278,27 @@ pub(crate) fn finish(
     shared: crate::Shared,
     sessions: &std::rc::Rc<crate::sessions::Sessions>,
 ) {
+    if answer(done) {
+        crate::quit_detach(shared, sessions);
+    }
+}
+
+/// Answers the waiting caller. True when the window has to close.
+pub(crate) fn answer(done: Done) -> bool {
     match done.result {
         Ok(token) => {
             if let Some((tx, id)) = done.pending {
                 let body = serde_json::json!({ "state": "restarting", "token": token });
                 let _ = tx.send(crate::control::ControlResponse::ok(id, body));
             }
-            crate::quit_detach(shared, sessions);
+            true
         }
         Err(reason) => {
             if let Some((tx, id)) = done.pending {
                 let _ = tx.send(crate::control::ControlResponse::err(id, reason.clone()));
             }
             eprintln!("hangar: restart did not start: {reason}");
+            false
         }
     }
 }
@@ -298,7 +346,7 @@ fn installed_offer() -> Option<String> {
         return None;
     }
     let installed = probed?;
-    let dismissed = channel_dir(std::env::var_os("HOME").as_deref())
+    let dismissed = data_dir()
         .and_then(|dir| std::fs::read_to_string(dir.join(restart::DISMISSED_FILE)).ok())
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|v| v["build"].as_str().map(str::to_owned));
@@ -312,7 +360,7 @@ fn installed_offer() -> Option<String> {
 
 /// "Later": the build is not offered again, and the file says which.
 pub(crate) fn dismiss_update(build: &str) {
-    let Some(dir) = channel_dir(std::env::var_os("HOME").as_deref()) else {
+    let Some(dir) = data_dir() else {
         return;
     };
     let body = serde_json::json!({ "build": build }).to_string();
@@ -462,5 +510,78 @@ mod tests {
     #[test]
     fn the_placeholder_reports_nothing_missing() {
         assert!(before_close(&NoScan).is_empty());
+    }
+
+    fn channel() -> (
+        Pending,
+        std::sync::mpsc::Receiver<crate::control::ControlResponse>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        ((tx, serde_json::json!(7)), rx)
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_opened_answers_the_error_and_stays() {
+        let dir = scratch("open-fails");
+        let (reply, answers) = channel();
+        let done = run_restart(
+            &dir,
+            "tok",
+            Duration::from_millis(100),
+            |_| Err("no open".to_owned()),
+            Some(reply),
+        );
+        assert!(!answer(done), "the window stays open");
+        let response = answers.try_recv().unwrap();
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("no open"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_started_new_window_answers_the_token_and_closes_this_one() {
+        let dir = scratch("started");
+        let (reply, answers) = channel();
+        let writer = dir.clone();
+        let done = run_restart(
+            &dir,
+            "tok",
+            Duration::from_secs(2),
+            |token| restart::new_window_starts(&writer, token).map(drop),
+            Some(reply),
+        );
+        assert!(answer(done), "the window closes");
+        let response = answers.try_recv().unwrap();
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["token"], "tok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outside_an_app_bundle_a_restart_is_refused_at_once() {
+        let (reply, answers) = channel();
+        start(Some(reply));
+        let response = answers.try_recv().expect("answered before a thread starts");
+        assert!(response.error.unwrap().contains("installed Hangar app"));
+    }
+
+    #[test]
+    fn a_window_without_a_token_does_not_arrive() {
+        assert_eq!(prepare(None, None), Ok(()));
+        assert!(arrival().is_none());
+        assert!(prepare(Some("tok"), None).is_err());
+    }
+
+    #[test]
+    fn a_test_has_no_folder_unless_it_sets_one() {
+        set_test_dir(None);
+        assert_eq!(data_dir(), None);
+        let dir = scratch("dismiss");
+        set_test_dir(Some(dir.clone()));
+        dismiss_update("9.9.9+abc1234");
+        set_test_dir(None);
+        let text = std::fs::read_to_string(dir.join(restart::DISMISSED_FILE)).unwrap();
+        assert!(text.contains("9.9.9+abc1234"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

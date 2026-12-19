@@ -51,6 +51,8 @@ mod process_page_tests;
 mod processes;
 pub mod pull_line;
 pub mod pull_request;
+#[cfg(test)]
+mod restart_ui_tests;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
