@@ -11,7 +11,7 @@
 mod support;
 
 use hangar::auto_nudge::AutoNudgeNotice;
-use hangar::{Hangar, Launch, Program, Session, SessionView, Status, Workspace};
+use hangar::{Hangar, Launch, Program, Session, Status, Workspace};
 use surface::{Color, Rect, Role};
 use surface_app::{EditKey, Event, Key, KeyPress, Modifiers, Runtime};
 use surface_wgpu::TextSystem;
@@ -290,10 +290,8 @@ fn context_menus_flip_within_viewport_near_right_and_bottom_edges_and_support_ty
 }
 
 #[test]
-fn md3_banners_render_auto_nudge_and_review_error_and_dismiss_cleanly() {
+fn md3_banners_render_auto_nudge_and_dismiss_cleanly() {
     let mut session = Session::new("~/dev/hangar", Some("main"), Program::Claude, Status::Done);
-    session.view = SessionView::Review;
-    session.review.error = Some("git worktree review failed".into());
     session.auto_nudge_notice = Some(AutoNudgeNotice {
         reason: "explicit_choice_prompt".into(),
         debounce_ms: 1500,

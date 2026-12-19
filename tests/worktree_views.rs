@@ -1,12 +1,11 @@
-//! Tests for issue #23: lock-free Git worktree diff, agent-agnostic read-only
-//! code review runner, view switcher visibility, and bracketed paste to Chat.
+//! Tests for the lock-free Git change counts that the Inspector uses, and for
+//! the tab view: a Git checkout tab shows the terminal and no view switcher.
 
 mod support;
 
 use std::path::Path;
 use std::process::Command;
 
-use hangar::review::{format_paste_prompt, parse_findings, ReviewAgent, ReviewState, Severity};
 use hangar::worktree_diff::{inspect, DiffBase, FileStatus};
 use support::*;
 
@@ -61,7 +60,7 @@ fn lock_free_diff_works_on_worktree_and_never_creates_or_contends_on_index_lock(
     let index_lock = gitdir.join("index.lock");
     assert!(!index_lock.exists());
 
-    let head_diff = inspect(&wt, DiffBase::Head, None).expect("HEAD diff");
+    let head_diff = inspect(&wt, DiffBase::Head).expect("HEAD diff");
     assert!(!index_lock.exists(), "inspect must never create index.lock");
     assert!(head_diff
         .files
@@ -71,109 +70,31 @@ fn lock_free_diff_works_on_worktree_and_never_creates_or_contends_on_index_lock(
         .files
         .iter()
         .any(|f| f.path == "new.rs" && f.status == FileStatus::Untracked));
-    assert!(head_diff
-        .diff_lines
-        .iter()
-        .any(|l| l.text.contains("fn c()")));
+    // Counts: lib.rs has one new line against HEAD and new.rs has one line.
+    assert_eq!(head_diff.files.len(), 2);
+    assert_eq!(head_diff.total_additions, 2);
+    assert_eq!(head_diff.total_deletions, 0);
 
     // Even while another agent holds .git/index.lock, lock-free inspect succeeds.
     std::fs::write(&index_lock, "held by agent").unwrap();
-    let merge_diff = inspect(&wt, DiffBase::MergeBase, Some("lib.rs")).expect("merge-base diff");
-    assert!(merge_diff
-        .diff_lines
-        .iter()
-        .any(|l| l.text.contains("fn b()")));
-    assert!(merge_diff
-        .diff_lines
-        .iter()
-        .any(|l| l.text.contains("fn c()")));
+    let merge_diff = inspect(&wt, DiffBase::MergeBase).expect("merge-base diff");
+    // Against main: lib.rs has the commit `fn b()` and the edit `fn c()`, new.rs one line.
+    assert_eq!(merge_diff.total_additions, 3);
+    assert_eq!(merge_diff.total_deletions, 0);
     let _ = std::fs::remove_file(&index_lock);
 }
 
 #[test]
-fn review_runner_adapters_parse_findings_and_archive_rounds() {
-    let (cmd, args) = ReviewAgent::Claude.command_spec("review this");
-    assert_eq!(cmd, "claude");
-    assert_eq!(args, ["-p", "review this"]);
-
-    let (cmd, args) = ReviewAgent::Codex.command_spec("review this");
-    assert_eq!(cmd, "codex");
-    assert_eq!(
-        args,
-        [
-            "exec",
-            "--ephemeral",
-            "--sandbox",
-            "read-only",
-            "review this"
-        ]
-    );
-
-    let (cmd, args) = ReviewAgent::Agy.command_spec("review this");
-    assert_eq!(cmd, "agy");
-    assert_eq!(args, ["-p", "review this"]);
-
-    let raw_json = r#"```json
-[
-  {
-    "severity": "high",
-    "file": "src/auth.rs",
-    "line": 42,
-    "title": "Unchecked token expiry",
-    "rationale": "Expired tokens are accepted when exp is missing.",
-    "prompt": "Reject tokens without an exp claim in src/auth.rs:42."
-  },
-  {
-    "severity": "low",
-    "file": "src/lib.rs",
-    "title": "Redundant clone",
-    "rationale": "Pass by slice instead of cloning.",
-    "prompt": "Avoid cloning in src/lib.rs."
-  }
-]
-```"#;
-    let mut next_id = 1;
-    let findings = parse_findings(raw_json, &mut next_id);
-    assert_eq!(findings.len(), 2);
-    assert_eq!(findings[0].severity, Severity::High);
-    assert_eq!(findings[0].file, "src/auth.rs");
-    assert_eq!(findings[0].line, Some(42));
-    assert_eq!(findings[1].severity, Severity::Low);
-
-    let paste = format_paste_prompt(&findings[0]);
-    assert!(paste.contains("src/auth.rs:42"));
-    assert!(paste.contains("Unchecked token expiry"));
-    assert!(paste.contains("Reject tokens without an exp claim"));
-
-    let mut state = ReviewState::default();
-    state.replace_round(findings);
-    assert_eq!(state.active_findings().len(), 2);
-    assert_eq!(state.archived_count(), 0);
-    state.archive(1);
-    assert_eq!(state.active_findings().len(), 1);
-    assert_eq!(state.archived_count(), 1);
-
-    // Markdown fallback parser.
-    let md = "- [Medium] src/view.rs:10 - Missing aria label: Add accessible name.";
-    let md_findings = parse_findings(md, &mut next_id);
-    assert_eq!(md_findings.len(), 1);
-    assert_eq!(md_findings[0].severity, Severity::Medium);
-    assert_eq!(md_findings[0].file, "src/view.rs");
-    assert_eq!(md_findings[0].line, Some(10));
-    state.replace_round(md_findings);
-    assert_eq!(state.active_findings().len(), 1);
-    assert_eq!(state.archived_count(), 2);
-}
-
-#[test]
-fn view_switcher_is_hidden_for_non_git_and_shown_for_git_worktree() {
-    // Non-git folder ("/"): Diff and Review buttons are hidden.
+fn a_git_checkout_tab_has_no_view_switcher_and_always_shows_the_terminal() {
+    // A folder that is not a checkout ("/") has none of the controls either.
     let window = Window::sh("read x");
-    assert!(!window.has("view-diff"));
-    assert!(!window.has("view-review"));
+    for id in ["view-chat", "view-diff", "view-review"] {
+        assert!(!window.has(id), "{id} must not exist outside a checkout");
+    }
 
-    // Git folder: Chat | Diff | Review switcher is shown and Diff displays changes.
-    let scratch = Scratch::new("ui-diff");
+    // A Git checkout with changes: no Chat | Diff | Review control, and the
+    // terminal is the only body of the tab.
+    let scratch = Scratch::new("ui-no-views");
     let repo = scratch.folder("git-tab");
     git(&repo, &["init", "-b", "main"]);
     std::fs::write(repo.join("hello.txt"), "one\n").unwrap();
@@ -185,17 +106,11 @@ fn view_switcher_is_hidden_for_non_git_and_shown_for_git_worktree() {
     opts.cwd = repo;
     let mut window = Window::open(Ok(opts));
     window.see("ready");
-    assert!(window.has("view-chat"));
-    assert!(window.has("view-diff"));
-    assert!(window.has("view-review"));
-
-    window.press("view-diff");
-    assert!(window.has("worktree-diff-pane"));
-    assert!(window.texts().contains("hello.txt"));
-
-    window.press("view-review");
-    assert!(window.has("worktree-review-pane"));
-
-    window.press("view-chat");
+    for id in ["view-chat", "view-diff", "view-review"] {
+        assert!(!window.has(id), "{id} must not exist in a checkout");
+    }
+    assert!(!window.has("worktree-diff-pane"));
+    assert!(!window.has("worktree-review-pane"));
     assert!(window.has("terminal-grid-0"));
+    assert!(window.texts().contains("ready"));
 }

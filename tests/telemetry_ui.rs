@@ -167,6 +167,25 @@ fn top_capsule_toggles_telemetry_panel_and_context_row_shows_metadata() {
 }
 
 #[test]
+fn escape_closes_the_open_telemetry_panel() {
+    let mut harness = open_sample(Hangar::default());
+    harness.runtime_mut().activate("rush-capsule").unwrap();
+    harness.draw();
+    harness.draw();
+    assert!(harness.runtime().dom().by_id("telemetry-panel").is_some());
+
+    // Escape is an application shortcut while the panel is open and no modal is.
+    let escape = KeyPress::new(Key::Escape, Modifiers::default());
+    assert!(harness.runtime_mut().shortcut(&escape).unwrap());
+    harness.draw();
+    harness.draw();
+    assert!(
+        harness.runtime().dom().by_id("telemetry-panel").is_none(),
+        "Escape must close the telemetry panel"
+    );
+}
+
+#[test]
 fn telemetry_panel_maintains_constant_dom_topology_across_row_counts_and_scrolling() {
     let mut counts = Vec::new();
     for (forms, fallbacks) in [(0, 0), (5, 2), (10, 5), (100, 12)] {

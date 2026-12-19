@@ -31,7 +31,6 @@ pub mod mcp;
 mod new_workspace;
 pub mod notify;
 mod picker;
-pub mod review;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
@@ -378,15 +377,6 @@ fn resolved_session_update(
     }
 }
 
-/// Active sub-view inside a git-backed session tab.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SessionView {
-    #[default]
-    Chat,
-    Diff,
-    Review,
-}
-
 /// One tab: a working folder and the program that runs in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -398,14 +388,6 @@ pub struct Session {
     pub branch: Option<String>,
     pub program: Program,
     pub status: Status,
-    /// Active view mode (`Chat`, `Diff`, or `Review`) for git-backed tabs.
-    pub view: SessionView,
-    /// Base ref for lock-free diff inspection (`HEAD` or `main` merge-base).
-    pub diff_base: worktree_diff::DiffBase,
-    /// Latest lock-free diff snapshot for this session's worktree.
-    pub diff: Option<worktree_diff::WorktreeDiff>,
-    /// Agent-agnostic code review findings and runner selection.
-    pub review: review::ReviewState,
     /// Current OSC 7501 block kind (`permission`, `question`, `auth`), when reported.
     pub block_kind: Option<BlockKind>,
     /// Current OSC 7501 task title, when reported.
@@ -460,10 +442,6 @@ impl Session {
             branch: branch.map(str::to_owned),
             program,
             status,
-            view: SessionView::Chat,
-            diff_base: worktree_diff::DiffBase::Head,
-            diff: None,
-            review: review::ReviewState::default(),
             block_kind: None,
             task_title: None,
             task_message: None,
@@ -3960,172 +3938,6 @@ fn close_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
     })
 }
 
-fn active_folder(hangar: &Hangar, ui: &Ui) -> Option<PathBuf> {
-    let session = hangar.current()?.current()?;
-    if let (Some(sessions), Some(id)) = (ui, session.live) {
-        if let Some(live) = sessions.live(id) {
-            return Some(live.folder());
-        }
-    }
-    session.path.clone()
-}
-
-pub(crate) fn set_session_view((state, set_state): Shared, ui: &Ui, view: SessionView) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let refresh = if view == SessionView::Diff {
-            state.with(|hangar| {
-                let folder = active_folder(hangar, &ui)?;
-                let session = hangar.current()?.current()?;
-                let selected = session.diff.as_ref().and_then(|d| d.selected_file.clone());
-                Some((folder, session.diff_base, selected))
-            })
-        } else {
-            None
-        };
-        let next_diff = refresh.and_then(|(folder, base, selected)| {
-            worktree_diff::inspect(&folder, base, selected.as_deref()).ok()
-        });
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.view = view;
-                if let Some(diff) = next_diff {
-                    session.diff = Some(diff);
-                }
-            }
-        });
-        if view == SessionView::Chat {
-            if let Some(sessions) = &ui {
-                sessions.focus(state.with(Hangar::shown_live));
-            }
-        }
-    })
-}
-
-pub(crate) fn set_diff_base(
-    (state, set_state): Shared,
-    ui: &Ui,
-    base: worktree_diff::DiffBase,
-) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let folder = state.with(|hangar| active_folder(hangar, &ui));
-        let next_diff = folder.and_then(|dir| worktree_diff::inspect(&dir, base, None).ok());
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.diff_base = base;
-                session.diff = next_diff;
-            }
-        });
-    })
-}
-
-pub(crate) fn select_diff_file((state, set_state): Shared, ui: &Ui, path: String) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let info = state.with(|hangar| {
-            let folder = active_folder(hangar, &ui)?;
-            let base = hangar.current()?.current()?.diff_base;
-            Some((folder, base))
-        });
-        let next_diff =
-            info.and_then(|(folder, base)| worktree_diff::inspect(&folder, base, Some(&path)).ok());
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                if let Some(diff) = next_diff {
-                    session.diff = Some(diff);
-                }
-            }
-        });
-    })
-}
-
-pub(crate) fn set_review_agent((_, set_state): Shared, agent: review::ReviewAgent) -> Action {
-    action(move || {
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.review.agent = agent;
-            }
-        });
-    })
-}
-
-pub(crate) fn run_session_review((state, set_state): Shared, ui: &Ui) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let info = state.with(|hangar| {
-            let folder = active_folder(hangar, &ui)?;
-            let session = hangar.current()?.current()?;
-            Some((folder, session.review.agent, session.diff_base))
-        });
-        let Some((folder, agent, base)) = info else {
-            return;
-        };
-        let summary = worktree_diff::inspect(&folder, base, None)
-            .map(|d| {
-                d.diff_lines
-                    .iter()
-                    .map(|l| l.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        let outcome = review::run_review(agent, &folder, &summary);
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                match outcome {
-                    Ok(raw) => {
-                        let mut next_id = session.review.next_id.max(1);
-                        let findings = review::parse_findings(&raw, &mut next_id);
-                        session.review.next_id = next_id;
-                        session.review.replace_round(findings);
-                        session.review.error = None;
-                    }
-                    Err(err) => {
-                        session.review.error = Some(err);
-                    }
-                }
-            }
-        });
-    })
-}
-
-pub(crate) fn archive_finding((_, set_state): Shared, id: u64) -> Action {
-    action(move || {
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.review.archive(id);
-            }
-        });
-    })
-}
-
-pub(crate) fn paste_finding(
-    (state, set_state): Shared,
-    ui: &Ui,
-    finding: review::Finding,
-) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let prompt = review::format_paste_prompt(&finding);
-        if let Some(sessions) = &ui {
-            if let Some(id) = state.with(Hangar::shown_live) {
-                if let Some(live) = sessions.live(id) {
-                    live.paste_text(&prompt);
-                }
-            }
-        }
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.view = SessionView::Chat;
-            }
-        });
-        if let Some(sessions) = &ui {
-            sessions.focus(state.with(Hangar::shown_live));
-        }
-    })
-}
-
 /// Adjusts the Heavy Build Gate concurrency limit by `delta` (`-1` or `+1`).
 fn adjust_gate((_, set_state): Shared, ui: &Ui, delta: i32) -> Action {
     let ui = ui.clone();
@@ -7397,157 +7209,6 @@ mod tests {
         assert_eq!(app.pinned_workspace_count(), 0);
         app.close_workspace(0);
         assert_eq!(names(&app), ["qa-1", "qa-2", "qa-10"]);
-    }
-
-    #[test]
-    fn review_and_diff_panes_render_findings_archive_paste_and_escape_closes_telemetry() {
-        let mut s = Session::new(
-            "~/dev/repo",
-            Some("feature/cov"),
-            Program::Claude,
-            Status::Waiting,
-        );
-        s.live = Some(0);
-        s.view = SessionView::Review;
-        s.review = review::ReviewState {
-            agent: review::ReviewAgent::Claude,
-            findings: vec![
-                review::Finding {
-                    id: 1,
-                    severity: review::Severity::High,
-                    file: "src/a.rs".into(),
-                    line: Some(12),
-                    title: "Race condition".into(),
-                    rationale: "Unlocked state".into(),
-                    prompt: "Lock it".into(),
-                    archived: false,
-                },
-                review::Finding {
-                    id: 2,
-                    severity: review::Severity::Medium,
-                    file: "src/b.rs".into(),
-                    line: None,
-                    title: "Minor style".into(),
-                    rationale: String::new(),
-                    prompt: "Clean up".into(),
-                    archived: false,
-                },
-                review::Finding {
-                    id: 3,
-                    severity: review::Severity::Low,
-                    file: "src/c.rs".into(),
-                    line: Some(4),
-                    title: "Typo".into(),
-                    rationale: "Spelling".into(),
-                    prompt: "Fix".into(),
-                    archived: false,
-                },
-            ],
-            next_id: 4,
-            running: false,
-            error: Some("runner failed".into()),
-        };
-
-        let mut app_state = Hangar::new(vec![Workspace::new("dev", vec![s])]);
-        app_state.telemetry_open = true;
-
-        let temp_dir = PathBuf::from(format!("/tmp/hg-review-cov-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        // Initialize a real git repo with an uncommitted change so `view-diff` and
-        // `run_session_review` inspect real diff lines before we remove the dir.
-        let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .arg("-C")
-                .arg(&temp_dir)
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success());
-        };
-        run_git(&["init", "-b", "main"]);
-        std::fs::write(temp_dir.join("a.txt"), "one\n").unwrap();
-        run_git(&["add", "a.txt"]);
-        run_git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "init",
-        ]);
-        std::fs::write(temp_dir.join("a.txt"), "one\ntwo\n").unwrap();
-        let spawn_dir = temp_dir.clone();
-
-        let weave_app = WeaveApp::new(
-            || {},
-            move |cx| {
-                let (woken, _) = cx.channel();
-                let (answered, _) = cx.channel();
-                let (telemetry_tx, _) = cx.channel();
-                let (sys_tx, _) = cx.channel();
-                let sessions = Rc::new(Sessions::new(
-                    move || {
-                        let mut opts = SpawnOptions::new("/bin/sh", &spawn_dir)
-                            .args(["-c", "echo ok; read x"])
-                            .env("PATH", "/usr/bin:/bin");
-                        opts.inherit_env = false;
-                        Ok(Launch {
-                            options: opts,
-                            fallback: false,
-                        })
-                    },
-                    Clipboard::memory(),
-                    woken,
-                    answered,
-                    telemetry_tx,
-                    sys_tx,
-                    Arc::new(|_, _| {}),
-                ));
-                let opened = sessions.open(None, Some("dev"));
-                let mut h = app_state;
-                h.workspaces[0].sessions[0].live = opened.live;
-                h.workspaces[0].sessions[0].path = Some(temp_dir.clone());
-                h.workspaces[0].sessions[0].auto_nudge_notice = Some(auto_nudge::AutoNudgeNotice {
-                    reason: "explicit_choice_prompt".into(),
-                    debounce_ms: 1500,
-                });
-                let (st, set_st) = signal(h);
-                view_of(cx, (st, set_st), Some(sessions), opened.live)
-            },
-        );
-
-        let mut rt = Runtime::new(weave_app).unwrap();
-        // Escape closes open telemetry panel.
-        let esc = KeyPress::new(Key::Escape, Modifiers::default());
-        assert!(rt.shortcut(&esc).unwrap());
-        assert!(rt.dom().by_id("telemetry-panel").is_none());
-
-        // Review pane renders findings (High, Medium, Low), error banner, archive & paste buttons.
-        assert!(rt.dom().by_id("worktree-review-pane").is_some());
-        assert!(rt.dom().by_id("finding-1").is_some());
-        assert!(rt.dom().by_id("finding-2").is_some());
-        assert!(rt.dom().by_id("finding-3").is_some());
-        rt.activate("finding-archive-1").unwrap();
-        assert!(rt.dom().by_id("finding-1").is_none());
-        rt.activate("finding-paste-2").unwrap();
-        // Paste switches back to Chat view.
-        assert!(rt.dom().by_id("worktree-review-pane").is_none());
-
-        // Switch to Diff on clean / non-git dir exercises empty diff pane state.
-        rt.activate("view-diff").unwrap();
-        assert!(rt.dom().by_id("worktree-diff-pane").is_some());
-        rt.activate("view-review").unwrap();
-        // Remove the temp working dir before clicking review-run so spawning the
-        // review agent fails deterministically and instantly even when `agy` is installed.
-        let _ = std::fs::remove_dir_all(PathBuf::from(format!(
-            "/tmp/hg-review-cov-{}",
-            std::process::id()
-        )));
-        rt.activate("review-agent-agy").unwrap();
-        rt.activate("review-run").unwrap();
     }
 
     #[test]
