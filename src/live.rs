@@ -2288,6 +2288,41 @@ mod tests {
         assert_eq!(shown, Some(("https://example.com/".to_owned(), false)));
     }
 
+    /// The link is the one on the screen as it is drawn, also when the
+    /// program has written another one since.
+    #[test]
+    fn a_click_reads_the_link_that_is_shown() {
+        let link = |uri: &str| format!("\\033]8;;{uri}\\033\\\\{uri}\\033]8;;\\033\\\\");
+        let script = format!(
+            "printf '{}'; read x; printf '\\033[H{}'; exec sleep 30",
+            link("https://a.com/old"),
+            link("https://a.com/new")
+        );
+        let (live, wakes) = start_live(&script, 40, 8);
+        wait_text(&live, &wakes, "a.com/old");
+        live.transport.write_user(b"\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !live.transport.snapshot().text().contains("a.com/new") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        live.pointer_input(PointerInput {
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            position: (look::FONT_SIZE * 0.6 * 1.5, 1.),
+            bounds: surface::Rect::default(),
+            modifiers: Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+            click_count: 1,
+        });
+        assert_eq!(
+            live.shown.borrow().pressed_link,
+            Some(links::LinkTarget::Url("https://a.com/old".to_owned()))
+        );
+    }
+
     #[test]
     fn sgr_mouse_click_drag_wheel_and_option_bypass_in_pty() {
         let script = "stty -echo -icanon; printf '\\033[?1002h\\033[?1006hREADY\\n'; exec cat -v";

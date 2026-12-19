@@ -1699,9 +1699,8 @@ mod tests {
         for row in [0, 1] {
             assert_eq!(tab.at(row, 3), url(same), "row {row}");
         }
-        for row in [3, 4] {
-            assert_eq!(tab.at(row, 3), None, "row {row}");
-        }
+        assert_eq!(tab.at(3, 3), url(same), "a row of its own");
+        assert_eq!(tab.at(4, 3), None);
     }
 
     #[test]
@@ -1786,5 +1785,119 @@ mod tests {
         assert!(reports_failure("/usr/bin/false"));
         assert!(reports_failure("/nonexistent/open"));
         assert!(!reports_failure("/usr/bin/true"));
+    }
+
+    #[test]
+    fn a_link_with_text_right_against_it_is_not_opened() {
+        let uri = "https://a.com/x";
+        let own = link(uri, uri);
+        // 39 columns of blanks and text, so that the link ends at the edge.
+        let at_edge = format!("{}{own}yz", " ".repeat(25));
+        let tab = linked_tab(
+            "osc-against",
+            &format!("{own}yz\\r\\nxyz{own}\\r\\n({own}).\\r\\n{at_edge}"),
+        );
+        assert_eq!(tab.at(0, 3), None, "text after");
+        assert_eq!(tab.at(1, 6), None, "text before");
+        assert_eq!(tab.at(2, 3), url(uri), "punctuation around");
+        assert_eq!(tab.at(3, 30), None, "text after a wrap");
+    }
+
+    #[test]
+    fn a_link_that_an_indented_row_goes_on_is_not_opened() {
+        let uri = "https://a.com/a/long/address/here";
+        let tab = linked_tab(
+            "osc-goes-on",
+            &format!("123456 {}\\r\\n  /and/more", link(uri, uri)),
+        );
+        assert_eq!(tab.at(0, 9), None);
+    }
+
+    #[test]
+    fn parts_are_joined_only_across_a_broken_line() {
+        let uri = "https://a.com/x";
+        let near = "https://a.com/a/long/address/up/to/x";
+        let tab = linked_tab(
+            "osc-apart",
+            &format!(
+                "{}      {}\\r\\n{}\\r\\n  {}",
+                link(uri, "https://a.com"),
+                link(uri, "/x"),
+                link(near, near),
+                link(near, ".other.example"),
+            ),
+        );
+        for (row, column) in [(0, 3), (0, 20), (1, 3), (2, 4)] {
+            assert_eq!(tab.at(row, column), None, "{row},{column}");
+        }
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_seen_is_not_opened() {
+        let uri = "https://a.com/x";
+        let own = link(uri, uri);
+        let tab = linked_tab(
+            "osc-unseen",
+            &format!(
+                "\\033[30;40m{own}\\033[0m\\r\\n\
+                 \\033[38;2;9;9;9;48;2;9;9;9m{own}\\033[0m\\r\\n{own}"
+            ),
+        );
+        assert_eq!(tab.at(0, 3), None);
+        assert_eq!(tab.at(1, 3), None);
+        assert_eq!(tab.at(2, 3), url(uri));
+    }
+
+    #[test]
+    fn the_link_after_the_limit_is_not_opened() {
+        let uri = "http://a";
+        let row = vec![link(uri, uri); 4].join(" ");
+        // 65 rows of four links; the 257th is the first of the last row.
+        let script = format!(
+            "printf '{}DONE'; exec sleep 30",
+            format!("{row}\\r\\n").repeat(65)
+        );
+        let tab = DaemonTab::start("osc-many", 40, 70, &script);
+        tab.wait("DONE");
+        assert_eq!(tab.at(63, 30), url(uri), "the 256th");
+        assert_eq!(tab.at(64, 3), None, "the 257th");
+    }
+
+    #[test]
+    fn a_link_half_scrolled_away_opens_only_when_all_of_it_is_in_view() {
+        let uri = "https://example.com/a/long/address/that/wraps/once";
+        let script = format!(
+            "printf '{}\\r\\n1\\r\\n2\\r\\n3\\r\\n4\\r\\nDONE'; exec sleep 30",
+            link(uri, uri)
+        );
+        let tab = DaemonTab::start("osc-scrolled", 40, 6, &script);
+        tab.wait("DONE");
+        assert_eq!(tab.at(0, 3), None, "its second row alone");
+        tab.transport.scroll(1);
+        assert_eq!(tab.transport.snapshot().scroll_offset, 1);
+        assert_eq!(tab.at(0, 3), url(uri));
+        assert_eq!(tab.at(1, 3), url(uri));
+    }
+
+    #[test]
+    fn a_link_keeps_its_destination_when_the_window_gets_narrower() {
+        let uri = "https://example.com/a/long/address/that/wraps/once";
+        let tab = linked_tab("osc-narrow", &link(uri, uri));
+        tab.transport.resize(30, 12, 8, 16).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while tab.transport.snapshot().size.columns != 30 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(tab.at(0, 3), url(uri));
+        assert_eq!(tab.at(1, 3), url(uri));
+    }
+
+    /// A combining mark is part of the address when the text has it too.
+    #[test]
+    fn a_link_with_a_combining_mark_opens_when_its_text_is_the_same() {
+        let shown = "https://example.com/e\\314\\201";
+        let tab = linked_tab("osc-mark", &link(shown, shown));
+        assert_eq!(tab.at(0, 3), url("https://example.com/e\u{301}"));
     }
 }
