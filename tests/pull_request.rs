@@ -105,7 +105,7 @@ case "$1" in auth) p=auth_ ;; *) p= ;; esac
 echo $$ > "$d/pid"
 printenv PATH > "$d/envpath"
 if [ -f "$d/spawn" ]; then sleep 30 & echo $! > "$d/child"; fi
-if [ -f "$d/session" ]; then perl -MPOSIX -e 'POSIX::setsid(); exec "sleep", "30"' & echo $! > "$d/child"; fi
+if [ -f "$d/session" ]; then perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); close $f; exec "sleep", "30"' "$d/ready" & echo $! > "$d/child"; j=0; while [ ! -f "$d/ready" ] && [ $j -lt 100 ]; do sleep 0.02; j=$((j + 1)); done; fi
 i=0
 while [ -f "$d/hold" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
 cat "$d/$p"out 2>/dev/null
@@ -1049,14 +1049,23 @@ fn a_waiting_request_starts_by_itself_when_the_interval_has_passed() {
     let clock = FakeClock::new();
     let (on_ready, finished) = counting_on_ready();
     let lookups = Lookups::new(settings(&gh, &glab, &clock), on_ready);
-    let folder = repo_folder(&scratch, "repo", "branch-one", "git@github.com:owner/repo.git");
+    let folder = repo_folder(
+        &scratch,
+        "repo",
+        "branch-one",
+        "git@github.com:owner/repo.git",
+    );
     gh.respond("[]", "", 0);
 
     assert_eq!(lookups.request(&folder), Status::Pending);
     lookups.settle();
     assert_eq!(finished.load(Ordering::SeqCst), 1);
 
-    fs::write(folder.join(".git").join("HEAD"), "ref: refs/heads/branch-two\n").unwrap();
+    fs::write(
+        folder.join(".git").join("HEAD"),
+        "ref: refs/heads/branch-two\n",
+    )
+    .unwrap();
     assert_eq!(lookups.request(&folder), Status::Pending);
     assert_eq!(gh.calls(), 1, "rate limited: not started yet");
 
@@ -1065,7 +1074,11 @@ fn a_waiting_request_starts_by_itself_when_the_interval_has_passed() {
     lookups.settle();
     assert_eq!(gh.calls(), 2, "the waiting request started by itself");
     assert!(gh.args().contains("--head=branch-two"), "{}", gh.args());
-    assert_eq!(finished.load(Ordering::SeqCst), 2, "on_ready for the finished request");
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        2,
+        "on_ready for the finished request"
+    );
     assert_eq!(lookups.request(&folder), Status::Ready(Lookup::None));
 }
 
@@ -1097,10 +1110,17 @@ fn a_fast_walk_keeps_only_the_last_waiting_folder() {
 
     clock.advance(Duration::from_secs(2));
     lookups.settle();
-    assert_eq!(gh.calls(), 2, "one request for the waiting walk, not one per tab");
+    assert_eq!(
+        gh.calls(),
+        2,
+        "one request for the waiting walk, not one per tab"
+    );
     let args = gh.args();
     assert!(args.contains("--head=b3"), "{args}");
-    assert!(!args.contains("--head=b1") && !args.contains("--head=b2"), "{args}");
+    assert!(
+        !args.contains("--head=b1") && !args.contains("--head=b2"),
+        "{args}"
+    );
 }
 
 #[test]
@@ -1139,7 +1159,10 @@ fn a_program_given_by_name_is_found_in_the_search_path_and_the_child_gets_that_p
     );
     let envpath = fs::read_to_string(gh.dir.join("envpath")).unwrap();
     assert!(
-        envpath.trim_end().split(':').any(|d| Path::new(d) == gh.dir),
+        envpath
+            .trim_end()
+            .split(':')
+            .any(|d| Path::new(d) == gh.dir),
         "{envpath}"
     );
 }
@@ -1155,7 +1178,10 @@ fn a_program_not_in_the_search_path_is_a_quiet_tool_missing() {
     let mut settings = settings(&gh, &glab, &clock);
     settings.gh = PathBuf::from("gh");
     settings.search_path = vec![empty];
-    assert_eq!(lookup(&github("x"), &settings), Lookup::Quiet(Quiet::ToolMissing));
+    assert_eq!(
+        lookup(&github("x"), &settings),
+        Lookup::Quiet(Quiet::ToolMissing)
+    );
     assert_eq!(gh.calls(), 0);
 }
 
@@ -1233,8 +1259,14 @@ fn a_child_in_its_own_session_that_keeps_the_output_open_does_not_hold_the_resul
     assert_eq!(lookup(&github("x"), &settings), Lookup::None);
     let child = gh.child_pid().expect("the stub started a child");
     // The child is still running: the result did not wait for it to end.
-    assert!(alive(child), "the child ended first, so the lookup waited for it");
-    let _ = Command::new("kill").arg("-9").arg(child.to_string()).status();
+    assert!(
+        alive(child),
+        "the child ended first, so the lookup waited for it"
+    );
+    let _ = Command::new("kill")
+        .arg("-9")
+        .arg(child.to_string())
+        .status();
 }
 
 #[test]

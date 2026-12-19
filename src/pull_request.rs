@@ -7,11 +7,14 @@
 //! a limit on the request rate and a timeout.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -427,32 +430,131 @@ struct Output {
     stderr: String,
 }
 
-fn read_all<R: Read + Send + 'static>(mut pipe: R) -> JoinHandle<String> {
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = pipe.by_ref().take(OUTPUT_LIMIT).read_to_end(&mut buffer);
-        String::from_utf8_lossy(&buffer).into_owned()
-    })
+/// The system folders, always in the `PATH` of a started program.
+const SYSTEM_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+static RUN_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Removes the output files of a run, when the run ends.
+struct Cleanup(Vec<PathBuf>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
-/// Kills the process group of `child`: the program and every program it started.
-fn kill_group(child: &Child) {
-    // SAFETY: the group is the one this process created with `process_group(0)`
-    // for `child`; a stale id only makes `killpg` return an error.
+/// The program writes its output to files, not to pipes. A process that the
+/// program started, and that keeps the output open, then cannot hold the result.
+fn create_output_file(name: &str) -> Option<(PathBuf, File)> {
+    let n = RUN_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!("hangar-pr-{}-{n}-{name}", std::process::id()));
+    let file = OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    Some((path, file))
+}
+
+fn read_capped(path: &Path) -> String {
+    let mut buffer = Vec::new();
+    if let Ok(file) = File::open(path) {
+        let _ = file.take(OUTPUT_LIMIT).read_to_end(&mut buffer);
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+/// Whether a file is a program that can be started.
+fn is_program(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// The file a program name stands for: the first executable of `search`. A
+/// path with a `/` is used as it is. No login shell is started.
+fn resolve_program(program: &Path, search: &[PathBuf]) -> Option<PathBuf> {
+    if program.components().count() > 1 {
+        return Some(program.to_path_buf());
+    }
+    search
+        .iter()
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_program(candidate))
+}
+
+/// The `PATH` of a started program: the search folders, then the system folders.
+fn child_path(settings: &Settings) -> OsString {
+    let dirs = settings
+        .search_path
+        .iter()
+        .cloned()
+        .chain(SYSTEM_DIRS.iter().map(PathBuf::from));
+    std::env::join_paths(dirs).unwrap_or_else(|_| OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"))
+}
+
+/// What `waitid` reports about a child, without reaping it.
+enum Waited {
+    Running,
+    Exited,
+    Failed,
+}
+
+fn exit_state(pid: u32) -> Waited {
+    // SAFETY: `info` is a writable siginfo_t. WNOWAIT leaves the child unreaped,
+    // so `pid` still names this child while it is checked.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        Waited::Failed
+    } else if info.si_pid != 0 {
+        Waited::Exited
+    } else {
+        Waited::Running
+    }
+}
+
+/// Kills the process group `pid`: the program and every program it started
+/// in that group. Only call this while `pid` is not reaped.
+fn kill_group(pid: u32) {
+    // SAFETY: the group id is the pid of a child started with `process_group(0)`;
+    // the caller keeps it unreaped, so the id is not reused.
     unsafe {
-        libc::killpg(child.id() as i32, libc::SIGKILL);
+        libc::killpg(pid as i32, libc::SIGKILL);
     }
 }
 
 /// Starts `program` with `args` (never through a shell), waits up to the
-/// timeout of `settings`, and returns its output. A timed-out program and its
-/// group are killed. Neither the program nor a prompt can wait for input.
+/// timeout of `settings` for it to exit, and returns its output. The timeout
+/// covers the whole run. When the program exits, its group is ended before it
+/// is reaped; a timed-out program and its group are killed.
 fn run(program: &Path, args: &[String], settings: &Settings) -> Result<Output, Quiet> {
     use std::os::unix::process::CommandExt;
 
-    let mut command = Command::new(program);
+    let Some(program) = resolve_program(program, &settings.search_path) else {
+        return Err(Quiet::ToolMissing);
+    };
+    let mut files = Cleanup(Vec::new());
+    let (out_path, out_file) = create_output_file("out").ok_or(Quiet::Unavailable)?;
+    files.0.push(out_path.clone());
+    let (err_path, err_file) = create_output_file("err").ok_or(Quiet::Unavailable)?;
+    files.0.push(err_path.clone());
+
+    let mut command = Command::new(&program);
     command
         .args(args)
+        .env("PATH", child_path(settings))
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GH_PROMPT_DISABLED", "1")
@@ -460,8 +562,8 @@ fn run(program: &Path, args: &[String], settings: &Settings) -> Result<Output, Q
         .env("PAGER", "cat")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file))
         .process_group(0);
     let mut child = command.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -470,40 +572,35 @@ fn run(program: &Path, args: &[String], settings: &Settings) -> Result<Output, Q
             Quiet::Unavailable
         }
     })?;
-    let stdout_reader = child.stdout.take().map(read_all);
-    let stderr_reader = child.stderr.take().map(read_all);
+    let pid = child.id();
 
     let start = settings.clock.now();
-    let status: ExitStatus = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(_) => {
-                kill_group(&child);
+    loop {
+        match exit_state(pid) {
+            Waited::Exited => break,
+            Waited::Failed => {
+                kill_group(pid);
                 let _ = child.wait();
                 return Err(Quiet::Unavailable);
             }
+            Waited::Running => {}
         }
         if settings.clock.now().saturating_sub(start) >= settings.timeout {
-            kill_group(&child);
+            kill_group(pid);
             let _ = child.wait();
             return Err(Quiet::Timeout);
         }
         thread::sleep(POLL);
-    };
-    // Programs the tool started must not outlive it, or the readers never end.
-    kill_group(&child);
-    let stdout = stdout_reader
-        .map(|h| h.join().unwrap_or_default())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .map(|h| h.join().unwrap_or_default())
-        .unwrap_or_default();
+    }
+    // The child has exited but is not reaped, so `pid` still names it: end its
+    // group first, then reap it.
+    kill_group(pid);
+    let status = child.wait().map_err(|_| Quiet::Unavailable)?;
     Ok(Output {
         success: status.success(),
         code: status.code(),
-        stdout,
-        stderr,
+        stdout: read_capped(&out_path),
+        stderr: read_capped(&err_path),
     })
 }
 
@@ -615,7 +712,11 @@ fn parse_github(stdout: &str, host: &str) -> Lookup {
     let Some(items) = value.as_array() else {
         return Lookup::Quiet(Quiet::Unavailable);
     };
-    let Some(first) = items.first() else {
+    // A pull request from a fork can have the same branch name: skip it.
+    let found = items
+        .iter()
+        .find(|item| item.get("isCrossRepository").and_then(Value::as_bool) != Some(true));
+    let Some(first) = found else {
         return Lookup::None;
     };
     let Some(number) = first.get("number").and_then(Value::as_u64) else {
@@ -651,7 +752,14 @@ fn parse_gitlab(stdout: &str, host: &str) -> Lookup {
     let Some(items) = value.as_array() else {
         return Lookup::Quiet(Quiet::Unavailable);
     };
-    let Some(first) = items.first() else {
+    // A merge request from another project can have the same branch name: skip it.
+    let found = items.iter().find(|item| {
+        match (item.get("source_project_id"), item.get("target_project_id")) {
+            (Some(source), Some(target)) => source == target,
+            _ => true,
+        }
+    });
+    let Some(first) = found else {
         return Lookup::None;
     };
     let Some(number) = first.get("iid").and_then(Value::as_u64) else {
@@ -690,11 +798,12 @@ fn parse_gitlab(stdout: &str, host: &str) -> Lookup {
 }
 
 fn classify(output: &Output) -> Quiet {
-    let text = output.stderr.to_ascii_lowercase();
+    let text = format!("{}{}", output.stdout, output.stderr).to_ascii_lowercase();
     if output.code == Some(4)
         || [
             "auth login",
             "not logged in",
+            "unauthenticated",
             "authentication required",
             "401 unauthorized",
         ]
@@ -737,8 +846,9 @@ fn query(checkout: &Checkout, settings: &Settings) -> Lookup {
                 format!("--repo={}/{}", checkout.host, checkout.project),
                 "--state=open".to_owned(),
                 format!("--head={}", checkout.branch),
-                "--limit=5".to_owned(),
-                "--json=number,title,url,reviewDecision,statusCheckRollup".to_owned(),
+                "--limit=20".to_owned(),
+                "--json=number,title,url,reviewDecision,statusCheckRollup,isCrossRepository"
+                    .to_owned(),
             ],
         ),
         Provider::GitLab => (
@@ -747,7 +857,7 @@ fn query(checkout: &Checkout, settings: &Settings) -> Lookup {
                 "api".to_owned(),
                 format!("--hostname={}", checkout.host),
                 format!(
-                    "projects/{}/merge_requests?state=opened&source_branch={}&per_page=5",
+                    "projects/{}/merge_requests?state=opened&source_branch={}&per_page=20",
                     encode(&checkout.project),
                     encode(&checkout.branch)
                 ),
@@ -807,21 +917,67 @@ fn key_of(checkout: &Checkout) -> Key {
     )
 }
 
+/// How often the scheduler checks the clock while a request waits.
+const WAIT_POLL: Duration = Duration::from_millis(5);
+/// How long the scheduler sleeps when no request waits. A new request wakes it.
+const IDLE_POLL: Duration = Duration::from_millis(200);
+
 #[derive(Default)]
 struct State {
     cache: HashMap<Key, (Duration, Lookup)>,
     hosts: HashMap<String, (Duration, bool)>,
     inflight: HashSet<Key>,
     last_start: Option<Duration>,
+    /// The last request that waits for the interval. Only one waits.
+    waiting: Option<Checkout>,
+    /// Workers that may still run. Finished ones are dropped when a new one starts.
     workers: Vec<JoinHandle<()>>,
+    shutdown: bool,
 }
 
-fn lock(shared: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
+/// The state that the caller, the scheduler and the workers share.
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+fn lock(shared: &Shared) -> MutexGuard<'_, State> {
+    shared.state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn rate_allows(state: &State, now: Duration, min_interval: Duration) -> bool {
+    match state.last_start {
+        None => true,
+        Some(last) => now.saturating_sub(last) >= min_interval,
+    }
+}
+
+/// The answer that is already known for `checkout`: a fresh cache entry, or a
+/// host that `glab` does not know.
+fn known_answer(
+    state: &State,
+    checkout: &Checkout,
+    now: Duration,
+    ttl: Duration,
+) -> Option<Lookup> {
+    if let Some((at, result)) = state.cache.get(&key_of(checkout)) {
+        if now.saturating_sub(*at) < ttl {
+            return Some(result.clone());
+        }
+    }
+    if checkout.provider.is_none() {
+        if let Some((at, false)) = state.hosts.get(&checkout.host) {
+            if now.saturating_sub(*at) < ttl {
+                return Some(Lookup::None);
+            }
+        }
+    }
+    None
 }
 
 /// The answer for a host, from the cache or from `glab`.
-fn cached_host(shared: &Mutex<State>, host: &str, settings: &Settings) -> Result<bool, Quiet> {
+fn cached_host(shared: &Shared, host: &str, settings: &Settings) -> Result<bool, Quiet> {
     let now = settings.clock.now();
     if let Some((at, known)) = lock(shared).hosts.get(host) {
         if now.saturating_sub(*at) < settings.ttl {
@@ -839,23 +995,104 @@ fn cached_host(shared: &Mutex<State>, host: &str, settings: &Settings) -> Result
     Ok(known)
 }
 
+/// Starts the request for `checkout` on a worker thread. The caller holds the lock.
+fn start(
+    shared: &Arc<Shared>,
+    state: &mut State,
+    settings: &Settings,
+    on_ready: &Arc<dyn Fn() + Send + Sync>,
+    checkout: Checkout,
+    now: Duration,
+) {
+    let key = key_of(&checkout);
+    state.inflight.insert(key.clone());
+    state.last_start = Some(now);
+    state.workers.retain(|worker| !worker.is_finished());
+    let (shared_w, settings_w, on_ready_w) = (shared.clone(), settings.clone(), on_ready.clone());
+    let worker = thread::spawn(move || {
+        let result = match checkout.provider {
+            Some(_) => query(&checkout, &settings_w),
+            None => match cached_host(&shared_w, &checkout.host, &settings_w) {
+                Ok(true) => {
+                    let mut resolved = checkout.clone();
+                    resolved.provider = Some(Provider::GitLab);
+                    query(&resolved, &settings_w)
+                }
+                Ok(false) => Lookup::None,
+                Err(quiet) => Lookup::Quiet(quiet),
+            },
+        };
+        {
+            let mut state = lock(&shared_w);
+            state.inflight.remove(&key);
+            let at = settings_w.clock.now();
+            if state.cache.len() >= CACHE_LIMIT {
+                let ttl = settings_w.ttl;
+                state.cache.retain(|_, (t, _)| at.saturating_sub(*t) < ttl);
+            }
+            state.cache.insert(key, (at, result));
+        }
+        shared_w.wake.notify_all();
+        on_ready_w();
+    });
+    state.workers.push(worker);
+}
+
+/// The scheduler: starts the waiting request once the interval has passed.
+/// It runs on its own thread, so no caller has to ask again.
+fn schedule(shared: Arc<Shared>, settings: Settings, on_ready: Arc<dyn Fn() + Send + Sync>) {
+    let mut state = lock(&shared);
+    loop {
+        if state.shutdown {
+            return;
+        }
+        let now = settings.clock.now();
+        let waiting = state.waiting.is_some();
+        if waiting && rate_allows(&state, now, settings.min_interval) {
+            if let Some(checkout) = state.waiting.take() {
+                let key = key_of(&checkout);
+                let known = known_answer(&state, &checkout, now, settings.ttl).is_some();
+                if !known && !state.inflight.contains(&key) {
+                    start(&shared, &mut state, &settings, &on_ready, checkout, now);
+                }
+            }
+            shared.wake.notify_all();
+            continue;
+        }
+        let pause = if waiting { WAIT_POLL } else { IDLE_POLL };
+        state = shared
+            .wake
+            .wait_timeout(state, pause)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+}
+
 /// The lookups of all folders, with the cache, the request limit and the
 /// worker threads.
 pub struct Lookups {
     settings: Settings,
     on_ready: Arc<dyn Fn() + Send + Sync>,
-    shared: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
+    scheduler: Option<JoinHandle<()>>,
 }
 
 impl Lookups {
     /// `on_ready` is called on the worker thread once for each finished request,
     /// after its result is in the cache and no lock is held. It may call
-    /// [`Lookups::request`].
+    /// [`Lookups::request`]. A request that waits for the interval is started by
+    /// the lookup itself when the interval has passed.
     pub fn new(settings: Settings, on_ready: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let shared = Arc::new(Shared::default());
+        let scheduler = {
+            let (shared, settings, on_ready) = (shared.clone(), settings.clone(), on_ready.clone());
+            thread::spawn(move || schedule(shared, settings, on_ready))
+        };
         Self {
             settings,
             on_ready,
-            shared: Arc::new(Mutex::new(State::default())),
+            shared,
+            scheduler: Some(scheduler),
         }
     }
 
@@ -865,70 +1102,75 @@ impl Lookups {
         let Some(checkout) = checkout_for(folder) else {
             return Status::Ready(Lookup::None);
         };
-        let key = key_of(&checkout);
         let now = self.settings.clock.now();
         let mut state = lock(&self.shared);
-
-        if let Some((at, result)) = state.cache.get(&key) {
-            if now.saturating_sub(*at) < self.settings.ttl {
-                return Status::Ready(result.clone());
-            }
+        if let Some(result) = known_answer(&state, &checkout, now, self.settings.ttl) {
+            return Status::Ready(result);
         }
-        if checkout.provider.is_none() {
-            if let Some((at, false)) = state.hosts.get(&checkout.host) {
-                if now.saturating_sub(*at) < self.settings.ttl {
-                    return Status::Ready(Lookup::None);
-                }
-            }
-        }
-        if state.inflight.contains(&key) {
+        if state.shutdown || state.inflight.contains(&key_of(&checkout)) {
             return Status::Pending;
         }
-        if let Some(last) = state.last_start {
-            if now.saturating_sub(last) < self.settings.min_interval {
-                return Status::Pending;
-            }
+        if rate_allows(&state, now, self.settings.min_interval) {
+            start(
+                &self.shared,
+                &mut state,
+                &self.settings,
+                &self.on_ready,
+                checkout,
+                now,
+            );
+        } else {
+            // Only the last folder waits: a walk over many tabs starts one request.
+            state.waiting = Some(checkout);
+            self.shared.wake.notify_all();
         }
-
-        state.inflight.insert(key.clone());
-        state.last_start = Some(now);
-        let settings = self.settings.clone();
-        let shared = self.shared.clone();
-        let on_ready = self.on_ready.clone();
-        let handle = thread::spawn(move || {
-            let result = match checkout.provider {
-                Some(_) => query(&checkout, &settings),
-                None => match cached_host(&shared, &checkout.host, &settings) {
-                    Ok(true) => {
-                        let mut resolved = checkout.clone();
-                        resolved.provider = Some(Provider::GitLab);
-                        query(&resolved, &settings)
-                    }
-                    Ok(false) => Lookup::None,
-                    Err(quiet) => Lookup::Quiet(quiet),
-                },
-            };
-            {
-                let mut state = lock(&shared);
-                state.inflight.remove(&key);
-                let at = settings.clock.now();
-                if state.cache.len() >= CACHE_LIMIT {
-                    let ttl = settings.ttl;
-                    state.cache.retain(|_, (t, _)| at.saturating_sub(*t) < ttl);
-                }
-                state.cache.insert(key, (at, result));
-            }
-            on_ready();
-        });
-        state.workers.push(handle);
         Status::Pending
     }
 
-    /// Waits until the started background requests have finished.
+    /// Waits until the started requests have finished, and the waiting request,
+    /// if any, has been started and has finished.
     pub fn settle(&self) {
-        let handles = std::mem::take(&mut lock(&self.shared).workers);
-        for handle in handles {
-            let _ = handle.join();
+        let mut state = lock(&self.shared);
+        loop {
+            let due = state.waiting.is_some()
+                && rate_allows(
+                    &state,
+                    self.settings.clock.now(),
+                    self.settings.min_interval,
+                );
+            if state.inflight.is_empty() && !due {
+                break;
+            }
+            state = self
+                .shared
+                .wake
+                .wait_timeout(state, WAIT_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let workers = std::mem::take(&mut state.workers);
+        drop(state);
+        for worker in workers {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Lookups {
+    /// Ends the scheduler and joins the workers, so that no thread outlives the lookups.
+    fn drop(&mut self) {
+        let workers = {
+            let mut state = lock(&self.shared);
+            state.shutdown = true;
+            state.waiting = None;
+            std::mem::take(&mut state.workers)
+        };
+        self.shared.wake.notify_all();
+        if let Some(scheduler) = self.scheduler.take() {
+            let _ = scheduler.join();
+        }
+        for worker in workers {
+            let _ = worker.join();
         }
     }
 }

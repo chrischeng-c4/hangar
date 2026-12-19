@@ -20,6 +20,17 @@ Inspector can use it.
 - The Git configuration file is not the glab configuration file. The module
   never opens the `glab` configuration file, because it holds tokens.
 
+## Programs
+
+`gh` and `glab` are found by name in `Settings.search_path`: the `PATH` of the
+tool, then `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. The first
+executable file wins. A macOS app started from Finder has only the system folders
+in its `PATH`, so these folders are needed. No login shell is started. A program
+given with a `/` is used as it is.
+
+A started program gets the search folders and the system folders
+(`/usr/bin:/bin:/usr/sbin:/sbin`) in its `PATH`, because `gh` may start `git`.
+
 ## Hosts
 
 | Form | Result |
@@ -42,6 +53,9 @@ request:
 
 - The answer "has not been authenticated" means the host is unknown. The result
   is `None`: no line and no error. A missing `glab` is also `None` for such a host.
+  Checked with the real `glab` for a host under `.invalid`: the text is
+  "X <host> has not been authenticated with glab; run `glab auth login ...`", and
+  the exit code is 1. No token is printed, and the configuration is not changed.
 - Any other answer means the host is known. A host that `glab` knows but cannot
   reach is then reported as `Offline` by the pull request request.
 
@@ -57,9 +71,14 @@ never reads `gh` or `glab` credential files, and never returns the output of
 
 ## Requests
 
-- GitHub: `gh pr list --repo=HOST/OWNER/REPO --state=open --head=BRANCH --limit=5 --json=number,title,url,reviewDecision,statusCheckRollup`.
+- GitHub: `gh pr list --repo=HOST/OWNER/REPO --state=open --head=BRANCH --limit=20 --json=number,title,url,reviewDecision,statusCheckRollup,isCrossRepository`.
 - GitLab: `glab api --hostname=HOST` with the endpoint
-  `projects/<project path, encoded>/merge_requests?state=opened&source_branch=<branch, encoded>&per_page=5`.
+  `projects/<project path, encoded>/merge_requests?state=opened&source_branch=<branch, encoded>&per_page=20`.
+
+Forks: a pull request from a fork can have the same branch name. On GitHub,
+entries with `isCrossRepository` set are skipped. On GitLab, merge requests whose
+`source_project_id` differs from `target_project_id` are skipped. The first entry
+that is left is the result, so the list is asked for 20 entries.
 
 Each program is started with an argument list, never through a shell. A branch
 name is always sent as part of an `--flag=value` argument or a URL-encoded
@@ -68,9 +87,13 @@ become an option or a command.
 
 Each program runs:
 
-- in its own process group. When the timeout ends it, the whole group is killed,
-  including the programs that it started. The group is also killed after a normal
-  exit, so that nothing it started keeps the output open.
+- with its output in temporary files, not in pipes. A process that the program
+  started, and that keeps an output open, cannot hold the result.
+- in its own process group. The whole timeout covers the run. When the program
+  exits, its group is killed before the program is reaped, so the group id still
+  names it; then the output is read. A timed-out program and its group are killed.
+  A child that moved into a new session is not in the group and is not killed,
+  but it does not hold the result either.
 - with stdin closed, so that a prompt cannot wait for input;
 - with `GH_PROMPT_DISABLED=1`, `GH_PAGER=cat`, `PAGER=cat`, `NO_COLOR=1`,
   `GIT_TERMINAL_PROMPT=0` and `GIT_OPTIONAL_LOCKS=0`. Whether `glab` has an
@@ -97,27 +120,33 @@ Each program runs:
   - `Offline`: the host cannot be reached.
   - `Timeout`: the program did not finish in time. It and its group are killed.
   - `Unavailable`: any other failure, or output that cannot be read.
+  - `SignedOut` also covers `glab`'s "Unauthenticated." text.
 
 ## Background work
 
-`Lookups::new(settings, on_ready)` runs the requests on worker threads:
+`Lookups::new(settings, on_ready)` runs the requests on worker threads, and one
+scheduler thread:
 
 - A cache by host, repository and branch. An entry is used until it expires (the
   time to live, 60 seconds by default). Quiet results are cached too.
 - At most one request for each key at a time. Asking again for a key that is
   running or cached starts nothing.
 - A minimum interval between two started requests (2 seconds by default). A
-  request that comes too soon is not started; the caller gets `Pending` and
-  asks again later.
+  request that comes too soon waits: the caller gets `Pending`, and the scheduler
+  starts the request by itself when the interval has passed. Only the last folder
+  waits, so a fast walk over many tabs starts one request, not one for each tab.
+  The caller does not have to ask again.
 - `request` never waits for a program. A slow request does not block the caller.
   `request` on a folder with no checkout, or on a host that `glab` does not
   know, returns `Ready(None)` at once.
 - `on_ready` is called on the worker thread once for each finished request. It
   runs after the result is in the cache and with no lock held, so it may call
   `request`. The Inspector uses it to redraw when a `Pending` result is ready.
-- The time, the timeout, the interval and the program paths can be set through
-  `Settings`, so that tests do not depend on the real time or on the real
-  `gh` and `glab`.
+- Finished workers are dropped from the list when a new one starts. Dropping the
+  `Lookups` ends the scheduler and joins the workers, so no thread is left behind.
+- The time, the timeout, the interval, the program paths and the search folders
+  can be set through `Settings`, so that tests do not depend on the real time or
+  on the real `gh` and `glab`.
 
 ## Tests
 
