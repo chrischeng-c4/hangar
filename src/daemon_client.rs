@@ -840,3 +840,58 @@ mod tests {
         let _ = srv.join();
     }
 }
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A daemon that answers the handshake, takes one request and closes.
+    fn lossy(tag: &str) -> (PathBuf, Arc<AtomicUsize>) {
+        let socket = PathBuf::from(format!("/tmp/hg-replay-{}-{tag}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let count = Arc::clone(&count);
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stream.try_clone().unwrap());
+                    for line in reader.lines().map_while(Result::ok) {
+                        if line.contains("\"hello\"") {
+                            let hello = serde_json::json!({"kind":"hello",
+                                "protocol_version":DAEMON_PROTOCOL_VERSION,"daemon_pid":1,
+                                "uptime_secs":1,"session_count":0});
+                            writeln!(stream, "{hello}").unwrap();
+                        } else {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (socket, requests)
+    }
+
+    #[test]
+    fn a_lost_answer_does_not_repeat_a_shutdown_or_a_pipeline_action() {
+        let (socket, requests) = lossy("shutdown");
+        let client = DaemonClient::connect(&socket).unwrap();
+        assert!(client.shutdown().is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        std::fs::remove_file(socket).unwrap();
+
+        let (socket, requests) = lossy("pipeline");
+        let client = DaemonClient::connect(&socket).unwrap();
+        let request = crate::hive::Request::Cancel { id: "one".into() };
+        assert!(client.pipeline_for(request, None, None).is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        std::fs::remove_file(socket).unwrap();
+    }
+}
