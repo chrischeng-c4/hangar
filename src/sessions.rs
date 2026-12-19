@@ -445,6 +445,10 @@ impl Sessions {
             self.clipboard.clone(),
         );
         self.watch_claude(info.id, &live);
+        let (woken, id) = (self.woken.clone(), info.id);
+        live.set_waker(move || {
+            woken.send(id);
+        });
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
@@ -1480,6 +1484,8 @@ mod tests {
                     .live
                     .expect("second id");
                 sessions.live(first).expect("first live").set_visible(false);
+                // Each can ask the window to draw, also with no output.
+                assert!(sessions.live(first).expect("first live").has_waker());
                 let shell = |id: SessionId| {
                     sessions
                         .live(id)

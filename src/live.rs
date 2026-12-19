@@ -2,7 +2,7 @@
 //! of it, and the keyboard, pointer and clipboard that drive it.
 
 use std::cell::{OnceCell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -139,6 +139,21 @@ impl CommandActions {
     }
 }
 
+/// How long the bar about a link that could not be opened stays.
+const OPEN_FAILED_SHOWN: Duration = Duration::from_secs(8);
+
+/// A link that could not be opened, for the bar that says so.
+#[derive(Default)]
+struct OpenFailure {
+    /// The address or path, and whether it is a file.
+    shown: Option<(String, bool)>,
+    /// Counts the failures, so that an old timer does not close a newer bar.
+    number: u64,
+}
+
+/// Draws the window again, from any thread.
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
 /// What the window shows. It changes only through [`Live`].
 struct Shown {
     snapshot: Arc<Snapshot>,
@@ -233,6 +248,8 @@ pub(crate) struct Live {
     drag: PointDragSession,
     clipboard: Clipboard,
     queue: RefCell<Option<Queue<Action>>>,
+    open_failure: Arc<Mutex<OpenFailure>>,
+    waker: RefCell<Option<Waker>>,
 }
 
 fn rgb(color: Color) -> (u8, u8, u8) {
@@ -325,6 +342,7 @@ impl Live {
             move || wake(session)
         })
         .map_err(limiter)?;
+        let told = Arc::clone(&wake);
         let wakes = wake::Limiter::new(wake::INTERVAL, move || wake(session)).map_err(limiter)?;
         let wakes = Arc::new(wakes);
         let ended = Arc::clone(&wakes);
@@ -349,6 +367,7 @@ impl Live {
         .map_err(|error| error.to_string())?;
         let transport: Arc<dyn SessionTransport> = Arc::new(InProcessTransport::new(terminal));
         let live = Self::from_transport(session, visible, folder, branch, transport, clipboard);
+        live.set_waker(move || told(session));
         *live
             .claude_session
             .lock()
@@ -381,12 +400,59 @@ impl Live {
             drag: PointDragSession::new(),
             clipboard,
             queue: RefCell::new(None),
+            open_failure: Arc::default(),
+            waker: RefCell::new(None),
         })
     }
 
     #[allow(dead_code)]
     pub fn transport(&self) -> &Arc<dyn SessionTransport> {
         &self.transport
+    }
+
+    /// Sets what draws the window again when something changes off the UI
+    /// thread, other than the screen.
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *self.waker.borrow_mut() = Some(Arc::new(wake));
+    }
+
+    /// Opens an address or a file. A failure shows a bar that closes itself.
+    fn open(&self, target: &links::LinkTarget) {
+        self.open_with(&links::open_program(), target);
+    }
+
+    fn open_with(&self, program: &Path, target: &links::LinkTarget) {
+        let shown = match target {
+            links::LinkTarget::Url(url) => (url.clone(), false),
+            links::LinkTarget::File { path, .. } => (path.display().to_string(), true),
+            links::LinkTarget::BangCommand(_) => return,
+        };
+        let failure = Arc::clone(&self.open_failure);
+        let waker = self.waker.borrow().clone();
+        links::open_with(program, target, move || {
+            let wake = || waker.iter().for_each(|wake| wake());
+            let lock = || failure.lock().unwrap_or_else(PoisonError::into_inner);
+            let number = {
+                let mut failure = lock();
+                failure.number += 1;
+                failure.shown = Some(shown);
+                failure.number
+            };
+            wake();
+            std::thread::sleep(OPEN_FAILED_SHOWN);
+            let closed = {
+                let mut failure = lock();
+                failure.number == number && failure.shown.take().is_some()
+            };
+            if closed {
+                wake();
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_waker(&self) -> bool {
+        self.waker.borrow().is_some()
     }
 
     pub fn attach(&self, queue: Queue<Action>) {
@@ -1300,7 +1366,7 @@ impl Live {
                         let bytes = input::encode_bang_command(&cmd, bracketed, claude_code);
                         self.send(&bytes);
                     }
-                    Some(other) => links::open_target(&other),
+                    Some(other) => self.open(&other),
                     None => {}
                 }
                 self.focus();
@@ -1625,6 +1691,15 @@ impl Live {
                 children.push(self.bang_overlay_view(idx, block, &shown));
             }
         }
+        let failed = self
+            .open_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shown
+            .clone();
+        if let Some((what, is_file)) = failed {
+            children.push(self.open_failed_view(what, is_file));
+        }
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
         )
@@ -1682,6 +1757,116 @@ impl Live {
             let live = Rc::clone(&text);
             action(move || live.text(&typed))
         })
+    }
+
+    /// The bar over the bottom of the terminal that says a link could not be
+    /// opened. A click on it leaves the keyboard with the terminal.
+    fn open_failed_view(self: &Rc<Self>, what: String, is_file: bool) -> V {
+        let session = self.session_id;
+        let (title, copy) = if is_file {
+            ("Could not open the file", "Copy path")
+        } else {
+            ("Could not open the link", "Copy address")
+        };
+        let line = |text: &str, size: f32, color: Color| {
+            View::new(
+                Node::new(Role::Group, text).text(text).styled(
+                    Style::default()
+                        .font_size(size)
+                        .foreground(color)
+                        .wrap(false),
+                ),
+            )
+        };
+        let button = |name: &str, id: String, act: Action| {
+            View::new(
+                Node::new(Role::Button, name).id(id).styled(
+                    Style::row()
+                        .height(Length::Px(32.))
+                        .padding_edges(Edges::new(8., 0., 8., 0.))
+                        .radius(8.)
+                        .align(Align::Center)
+                        .foreground(look::PRIMARY)
+                        .state_layer(look::PRIMARY),
+                ),
+            )
+            .cursor(CursorStyle::Pointer)
+            .on_press(act)
+        };
+
+        let live = Rc::clone(self);
+        let text = what.clone();
+        let copy_button = button(
+            copy,
+            format!("link-failed-copy-{session}"),
+            action(move || {
+                if let Err(error) = live.clipboard.set_text(&text) {
+                    eprintln!("hangar: {error}");
+                }
+                live.focus();
+            }),
+        )
+        .children([line(copy, 12., look::PRIMARY)]);
+        let live = Rc::clone(self);
+        let dismiss = button(
+            "Dismiss",
+            format!("link-failed-dismiss-{session}"),
+            action(move || {
+                live.open_failure
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .shown = None;
+                live.focus();
+            }),
+        )
+        .children([crate::view::symbol(
+            &format!("link-failed-close-symbol-{session}"),
+            MaterialSymbol::Close,
+            look::ON_SURFACE_VARIANT,
+        )]);
+
+        // Takes only the room the buttons leave: a long address is cut off.
+        let words = View::new(
+            Node::new(Role::Group, "").styled(
+                Style::column()
+                    .width(Length::Px(0.))
+                    .grow(1.)
+                    .clip(true)
+                    .gap(2.),
+            ),
+        )
+        .children([
+            line(title, 13., look::ON_SURFACE),
+            line(&what, 12., look::ON_SURFACE_VARIANT),
+        ]);
+        View::new(
+            Node::new(Role::Status, format!("{title}: {what}"))
+                .id(format!("link-failed-{session}"))
+                .styled(
+                    Style::row()
+                        .absolute(Insets {
+                            top: Length::Auto,
+                            right: Length::Px(12.),
+                            left: Length::Px(12.),
+                            bottom: Length::Px(12.),
+                        })
+                        .background(look::SURFACE_HIGH)
+                        .radius(12.)
+                        .padding_edges(Edges::new(14., 8., 8., 8.))
+                        .gap(12.)
+                        .align(Align::Center),
+                ),
+        )
+        .children([
+            crate::view::symbol(
+                &format!("link-failed-symbol-{session}"),
+                MaterialSymbol::Error,
+                look::ERROR,
+            ),
+            words,
+            copy_button,
+            dismiss,
+        ])
     }
 
     /// Floating Run, interactive terminal and Copy actions anchored to the right edge
@@ -2019,6 +2204,24 @@ mod tests {
                 "timed out waiting for {needle:?}; screen:\n{text}"
             );
         }
+    }
+
+    /// Nothing else draws the window of a quiet tab, so the failure must
+    /// ask for it itself.
+    #[test]
+    fn a_link_that_cannot_be_opened_wakes_the_window() {
+        let (live, _wakes) = start_live("exec sleep 30", 40, 8);
+        let (wake, woken) = mpsc::channel();
+        live.set_waker(move || {
+            let _ = wake.send(());
+        });
+        live.open_with(
+            Path::new("/usr/bin/false"),
+            &links::LinkTarget::Url("https://example.com/".to_owned()),
+        );
+        woken.recv_timeout(Duration::from_secs(30)).expect("a wake");
+        let shown = live.open_failure.lock().unwrap().shown.clone();
+        assert_eq!(shown, Some(("https://example.com/".to_owned(), false)));
     }
 
     #[test]
