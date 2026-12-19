@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 use hangar::pull_line::{
     found_words, line_for, quiet_words, replace_line, safe_link, title_line, PullLines, QUIET_WIDTH,
 };
-use surface::TextMeasurer as _;
-use surface_wgpu::TextSystem;
 use hangar::pull_request::{
     ChecksState, Clock, Lookup, Provider, PullRequest, Quiet, ReviewState, Settings,
 };
+use surface::TextMeasurer as _;
+use surface_wgpu::TextSystem;
 
 struct FakeClock {
     millis: AtomicU64,
@@ -610,14 +610,23 @@ fn a_refresh_keeps_the_shown_line_only_for_the_same_folder_and_branch() {
     assert_eq!(kept, shown);
 
     // Another folder, or another branch, shows nothing until its own answer is in.
-    assert_eq!(replace_line(shown.clone(), Some(&tab_b), Some("main"), pending.clone()), None);
-    assert_eq!(replace_line(shown.clone(), Some(&tab_a), Some("other"), pending.clone()), None);
+    assert_eq!(
+        replace_line(shown.clone(), Some(&tab_b), Some("main"), pending.clone()),
+        None
+    );
+    assert_eq!(
+        replace_line(shown.clone(), Some(&tab_a), Some("other"), pending.clone()),
+        None
+    );
 
     // A new answer replaces the shown line.
     pulls.settle();
     let fresh = pulls.ask(&tab_a, Some("main"));
     assert!(fresh.is_some());
-    assert_eq!(replace_line(shown, Some(&tab_a), Some("main"), fresh.clone()), fresh);
+    assert_eq!(
+        replace_line(shown, Some(&tab_a), Some("main"), fresh.clone()),
+        fresh
+    );
 }
 
 #[test]

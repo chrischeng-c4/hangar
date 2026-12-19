@@ -2586,17 +2586,17 @@ fn window(
                 let line = key.as_ref().and_then(|(folder, branch)| {
                     asking.borrow_mut().ask(folder, branch.as_deref())
                 });
-                asked_key.replace(key);
-                set_state.update(move |h| h.pull_line = line);
+                asked_key.replace(key.clone());
+                set_state.update(move |h| pull_line::show_answer(h, key, line));
             }
         });
         let answering = Rc::clone(&pulls);
         cx.receive(wakes, move |()| {
             let key = state.with(Hangar::pull_key);
-            let line = key.and_then(|(folder, branch)| {
-                answering.borrow_mut().ask(&folder, branch.as_deref())
-            });
-            set_state.update(move |h| h.pull_line = line);
+            let line = key
+                .as_ref()
+                .and_then(|(folder, branch)| answering.borrow_mut().ask(folder, branch.as_deref()));
+            set_state.update(move |h| pull_line::show_answer(h, key, line));
         });
         let asked_tick = std::cell::Cell::new(None);
         let asked_folder = RefCell::new(None::<PathBuf>);

@@ -9,7 +9,7 @@
 //! tab stays selected is asked again at its expiry time, from a timer thread
 //! that sleeps until then.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
@@ -52,10 +52,7 @@ pub struct PullLines {
     lookups: Lookups,
     ttl: Duration,
     clock: Arc<dyn Clock>,
-    /// The keys that were asked while a request was pending. Their next
-    /// answer is fresh, so its expiry is recorded.
-    waiting: HashSet<Key>,
-    /// The clock time at which each fresh answer expires.
+    /// The clock time at which each cached answer expires.
     expiries: HashMap<Key, Duration>,
     timer: Timer,
 }
@@ -71,7 +68,6 @@ impl PullLines {
             lookups: Lookups::new(settings, wake),
             ttl,
             clock,
-            waiting: HashSet::new(),
             expiries: HashMap::new(),
             timer: Timer::start(move || timer_wake()),
         }
@@ -85,13 +81,12 @@ impl PullLines {
         let now = self.clock.now();
         self.expiries.retain(|_, at| *at > now);
         let answer = match self.lookups.request(folder) {
-            Status::Pending => {
-                self.waiting.insert(key.clone());
-                None
-            }
+            Status::Pending => None,
             Status::Ready(lookup) => {
-                if self.waiting.remove(&key) {
-                    self.expiries.insert(key.clone(), now + self.ttl);
+                // The expiry counts from when the answer came in, which can be
+                // long before this ask when the answer was cached.
+                if let Some(at) = self.lookups.fetched_at(folder) {
+                    self.expiries.insert(key.clone(), at + self.ttl);
                 }
                 let checkout = checkout_for(folder);
                 Some(Line {
@@ -112,12 +107,15 @@ impl PullLines {
         self.lookups.settle();
     }
 
+    /// The clock time at which the next cached answer expires.
+    pub fn next_expiry(&self) -> Option<Duration> {
+        self.expiries.values().min().copied()
+    }
+
     /// The timer wakes the window at the earliest expiry, and no other time.
     fn rearm(&self) {
         let next = self
-            .expiries
-            .values()
-            .min()
+            .next_expiry()
             .map(|at| Instant::now() + at.saturating_sub(self.clock.now()));
         self.timer.at(next);
     }
@@ -214,6 +212,21 @@ pub fn quiet_words(kind: Quiet, provider: Provider) -> String {
     }
 }
 
+/// The width of the quiet line's text, beside its icon, in the panel.
+pub const QUIET_WIDTH: f32 = 264.;
+
+/// The line that the window shows after an ask: the new answer when it is in;
+/// otherwise the shown line, but only while it is for the same folder and
+/// branch (a refresh keeps it); otherwise nothing.
+pub fn replace_line(
+    current: Option<Line>,
+    folder: Option<&Path>,
+    branch: Option<&str>,
+    answer: Option<Line>,
+) -> Option<Line> {
+    answer.or_else(|| line_for(current.as_ref(), folder, branch).cloned())
+}
+
 /// `title` as one line that is at most `width` pixels wide at `size`.
 pub fn title_line(title: &str, width: f32, size: f32) -> String {
     fitted(title, width, size)
@@ -249,10 +262,14 @@ pub(crate) fn settings() -> Settings {
 }
 
 impl Hangar {
-    /// The folder and branch of the tab that the Inspector shows, when it is
-    /// shown. The window asks the lookup for this key only.
+    /// The folder and branch of the agent tab that the Inspector shows. The
+    /// window asks the lookup for this key only. A shell tab has none, so the
+    /// lookup starts only when an agent starts in the tab.
     pub(crate) fn pull_key(&self) -> Option<(PathBuf, Option<String>)> {
         let session = self.inspected()?;
+        if session.program == Program::Shell {
+            return None;
+        }
         Some((session.path.clone()?, session.branch.clone()))
     }
 }
@@ -354,16 +371,35 @@ fn found(pr: &PullRequest, host: &str) -> Option<V> {
 }
 
 fn quiet(words: &str) -> V {
-    group(
-        "inspector-pr-line",
-        Style::row().gap(8.).align(Align::Center),
-        [
-            symbol(
-                "inspector-pr-icon",
-                MaterialSymbol::Info,
-                ON_SURFACE_VARIANT,
-            ),
-            text(words, 11., ON_SURFACE_VARIANT),
-        ],
+    let row = Style::row().gap(8.).align(Align::Center);
+    V::new(
+        Node::new(Role::Group, words)
+            .id("inspector-pr-line")
+            .styled(row),
     )
+    .children([
+        symbol(
+            "inspector-pr-icon",
+            MaterialSymbol::Info,
+            ON_SURFACE_VARIANT,
+        ),
+        group(
+            "",
+            Style::column().width(Length::Px(QUIET_WIDTH)),
+            [text(words, 11., ON_SURFACE_VARIANT)],
+        ),
+    ])
+}
+
+/// Sets the shown line of the window after an ask for `key`.
+pub(crate) fn show_answer(
+    app: &mut Hangar,
+    key: Option<(PathBuf, Option<String>)>,
+    answer: Option<Line>,
+) {
+    let (folder, branch) = match &key {
+        Some((folder, branch)) => (Some(folder.as_path()), branch.as_deref()),
+        None => (None, None),
+    };
+    app.pull_line = replace_line(app.pull_line.take(), folder, branch, answer);
 }

@@ -90,7 +90,11 @@ fn an_agent_tab_shows_the_pull_request_from_gh() {
 
 /// The node `id` of the window: its left, top, right and bottom edges.
 fn edges(window: &Window, id: &str) -> (f32, f32, f32, f32) {
-    let node = window.runtime().dom().by_id(id).unwrap_or_else(|| panic!("no {id}"));
+    let node = window
+        .runtime()
+        .dom()
+        .by_id(id)
+        .unwrap_or_else(|| panic!("no {id}"));
     let rect = window.runtime().computed().expect("a layout").nodes[node.index()].bounds;
     (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height)
 }
@@ -104,13 +108,20 @@ fn a_shell_tab_asks_nothing_until_an_agent_starts_in_it() {
     let gh = bin.join("gh");
     std::fs::write(
         &gh,
-        format!("#!/bin/sh\necho call >> '{}'\nprintf '%s' '{GH_FOUND}'\n", calls.display()),
+        format!(
+            "#!/bin/sh\necho call >> '{}'\nprintf '%s' '{GH_FOUND}'\n",
+            calls.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var("PATH").unwrap_or_default();
     std::env::set_var("PATH", format!("{}:{path}", bin.display()));
-    let count = || std::fs::read_to_string(&calls).map(|s| s.lines().count()).unwrap_or(0);
+    let count = || {
+        std::fs::read_to_string(&calls)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
 
     let repo = root.join("repo");
     checkout(&repo);
@@ -155,7 +166,10 @@ fn a_quiet_line_stays_inside_the_panel_at_1280() {
     });
     let (left, _, right, bottom) = edges(&window, "inspector-pr-line");
     let (pane_left, _, pane_right, pane_bottom) = edges(&window, "inspector-pane");
-    assert!(left >= pane_left && right <= pane_right, "{left} {right} in {pane_left} {pane_right}");
+    assert!(
+        left >= pane_left && right <= pane_right,
+        "{left} {right} in {pane_left} {pane_right}"
+    );
     assert!(bottom <= pane_bottom, "{bottom} > {pane_bottom}");
 }
 

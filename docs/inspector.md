@@ -187,11 +187,11 @@ pub enum Status { Ready(Lookup), Pending }
 | `Ready(Found(pr))` | The line: number, title (one line, ellipsis), then the checks state and the review state in words. No counts: `ChecksState` has none. A click opens `link` |
 | `Ready(None)` | Nothing. No line, no error (#65, criterion 3) |
 | `Ready(Quiet(q))` | One quiet line, not an error color. The rest of the panel keeps working (#65, criterion 4) |
-| `Pending` | Nothing. While the first result is pending, the other lines do not move when it arrives |
+| `Pending` | The line of the same folder and branch stays while a refresh runs, and is replaced when the new answer arrives. Another folder or branch shows nothing until its own answer is in. Nothing above the section moves |
 
-**Position.** The pull request section is the last part of the Overview, below Resources. Its heading is shown only when a line exists (`Found` or `Quiet`). `Pending` and `None` draw the same empty state. So nothing above the section moves when a lookup finishes. The Auto-Ask pill of shell tabs stays after it in the panel code, but the approved artboard has no pill.
+**Position.** The pull request section is the last part of the Overview, below Resources. Its heading is shown only when a line exists (`Found` or `Quiet`). `None` draws the empty state, and `Pending` keeps what is shown for the same folder and branch. So nothing above the section moves when a lookup finishes. The Auto-Ask pill of shell tabs stays after it in the panel code, but the approved artboard has no pill.
 
-**Shown for agent tabs only.** The Overview of a shell tab has no pull request section. The section needs the program of the tab to be an agent (`Program` is not `Shell`), which an agent report sets. The artboard shows only agent tabs, so the rule of 1.2 is kept here.
+**Shown for agent tabs only.** The Overview of a shell tab has no pull request section. The section needs the program of the tab to be an agent (`Program` is not `Shell`), which an agent report sets. The artboard shows only agent tabs, so the rule of 1.2 is kept here. A shell tab asks `gh` for nothing: the lookup starts when an agent starts in the tab, and the call is counted in `tests/inspector_pull_request.rs`.
 
 **Words.** Found: the number and the title in one line (cut by width), then the checks state and the review state, separated by a dot: `Checks passing · Approved`, `Checks failing · Changes requested`, `Checks running · Review required`, `No checks · No review`, and `Checks unknown` or `Review unknown` for an unknown state, which is never shown as passed. The icon is only a help for the words: check (passing), error (failing), sync (running), a dash (no checks), help (unknown). The artboard uses a progress icon for running and a radio icon for no checks; the symbols of the installed Material set are `Sync` and `Remove`. Quiet: one plain line, not an error color, in the words of `quiet_words`: "gh is not installed. Pull request status is unavailable.", "Not signed in to gh. Pull request status is unavailable.", "No connection to the host. Pull request status is unavailable.", "Pull request status timed out. It is asked again later.", "Pull request status is unavailable." (`glab` for GitLab).
 
@@ -199,12 +199,12 @@ pub enum Status { Ready(Lookup), Pending }
 
 **Lookup key and cache.** `Lookups::request` is keyed by repository and branch. The cache holds a result for 60 s. A request times out after 10 s. Hangar sends at least 2 s between two requests (#65, criterion 5).
 
-**Wake, not polling.** `Lookups` takes a callback that wakes the window when a pending request is done. The callback only sends a message to the window, and it never drops the `Lookups` (its drop waits for the callback). The window does not poll (#65, criterion 6: a slow request never blocks the window or the terminal). One `PullLines` is made for the window (`src/pull_line.rs`). A timer thread sleeps until the earliest expiry of a fresh answer, then wakes the window, which asks again for the selected tab. Nothing runs while the Inspector is hidden: the timer's wake finds no tab to ask for and does nothing. Closing the window drops the `PullLines`: the running `gh` is killed at once, and the window does not wait for it.
+**Wake, not polling.** `Lookups` takes a callback that wakes the window when a pending request is done. The callback only sends a message to the window, and it never drops the `Lookups` (its drop waits for the callback). The window does not poll (#65, criterion 6: a slow request never blocks the window or the terminal). One `PullLines` is made for the window (`src/pull_line.rs`). A timer thread sleeps until the earliest expiry of a cached answer, then wakes the window, which asks again for the selected tab. The expiry counts from when the answer came in (`Lookups::fetched_at`), not from the ask that found it cached, so an answer is never kept longer than 60 seconds. Nothing runs while the Inspector is hidden: the timer's wake finds no tab to ask for and does nothing. Closing the window drops the `PullLines`: the running `gh` is killed at once, and the window does not wait for it.
 
 **Refresh.**
 - A change of folder or branch of the selected tab asks for the new key (criterion 2). The answer is kept with its folder and branch, and shown only for that key (`line_for`), so an answer that arrives after another tab was selected does not appear there.
 - Selecting a tab asks the lookup, which answers from its cache (criterion 5). Many quick selections start one request, for the last tab (the other tabs share the minimum interval).
-- A `Pending` answer clears the line, as the table above says. So the line disappears for the time of a refresh, once every 60 seconds while a tab stays selected. This is a known effect of the rule that `Pending` shows nothing.
+- A refresh of the same folder and branch keeps the shown line while it is pending, and replaces it when the new answer arrives (`replace_line`). So the section does not flicker every 60 seconds. A change of folder or branch shows nothing until its own answer is in.
 - Lookups run only while the Inspector is open and the tab is selected. When the Inspector closes, no new requests start.
 
 **Auth.** Hangar stores no token. It calls the user's own `gh` or `glab`, which use their own sign-in. Hangar asks `glab` whether it knows a host, and does not read the `glab` config file. The field `Settings.glab_config` goes away in that branch (#65).
@@ -406,7 +406,6 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 5. **macOS calls for arguments and listening ports** (3.1). Verified on 2026-12-19 with a real child process (3.1, last paragraph).
 6. **Panel hiding width** (1.3). Settled in #63: 1116 px at the default 13 px font.
 7. **Pull request line: visual check** (3.2). The approved artboard `Main-pr-line` is the reference for the words, colors and place. The test harness has no picture output, so the layout at 1280x800, 1120x400 and 900x800 is not checked on an image yet. The DOM test `tests/inspector_pull_request.rs` checks the line and its words in the window.
-8. **Pull request line: refresh flicker** (3.2). The line clears while a refresh runs, once every 60 seconds, because `Pending` shows nothing. Whether a cached line should stay during a refresh is for the owner to decide.
 
 ## 10. Design artboards
 
