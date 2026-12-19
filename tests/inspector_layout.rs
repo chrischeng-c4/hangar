@@ -1,0 +1,187 @@
+//! The layout of the Tab Inspector, measured with the fonts of the app.
+
+use std::time::Instant;
+
+use hangar::{Hangar, Program, Session, Status, Workspace};
+use surface::{Rect, TextMeasurer as _};
+use surface_app::{Event, Runtime};
+use surface_wgpu::TextSystem;
+use weave_desktop::WeaveApp;
+
+const TITLE: &str = "Move the session tokens to the new store";
+const NAME: &str = "session-token-migration";
+const MESSAGE: &str = "Allow running cargo test --locked?";
+
+struct Window {
+    runtime: Runtime<WeaveApp>,
+    fonts: TextSystem,
+    size: (f32, f32),
+}
+
+impl Window {
+    fn open(size: (f32, f32), program: Program, fill: impl FnOnce(&mut Session)) -> Self {
+        let mut session = Session::new("~/dev/app", Some("main"), program, Status::Waiting);
+        fill(&mut session);
+        let mut hangar = Hangar::new(vec![Workspace::new("home", vec![session])]);
+        hangar.inspector_open = true;
+        let mut fonts = TextSystem::default();
+        for font in hangar::fonts() {
+            fonts.add_font(font);
+        }
+        let runtime = Runtime::new(hangar::app(|| {}, hangar)).expect("a window");
+        let mut window = Self {
+            runtime,
+            fonts,
+            size,
+        };
+        window.draw();
+        window
+    }
+
+    fn draw(&mut self) {
+        for _ in 0..4 {
+            self.runtime
+                .render_extended(self.size.0, self.size.1, &mut self.fonts)
+                .expect("a frame");
+        }
+    }
+
+    fn bounds_of(&self, node: surface::NodeId) -> Rect {
+        self.runtime.computed().expect("a layout").nodes[node.index()].bounds
+    }
+
+    fn bounds(&self, id: &str) -> Rect {
+        let node = self.runtime.dom().by_id(id);
+        self.bounds_of(node.unwrap_or_else(|| panic!("no {id}")))
+    }
+
+    /// The texts that are drawn under the node `id`, with their place.
+    fn texts(&self, id: &str) -> Vec<(String, Rect, f32)> {
+        let dom = self.runtime.dom();
+        let mut left = vec![dom.by_id(id).unwrap_or_else(|| panic!("no {id}"))];
+        let mut found = Vec::new();
+        let mut fonts = TextSystem::default();
+        for font in hangar::fonts() {
+            fonts.add_font(font);
+        }
+        while let Some(node) = left.pop() {
+            let data = dom.get(node).unwrap();
+            if let Some(text) = data.text_value() {
+                let (natural, _) = fonts.measure_text(text, &data.style().text_style(), None);
+                found.push((text.to_owned(), self.bounds_of(node), natural));
+            }
+            let children: Vec<_> = dom.children(node).collect();
+            left.extend(children.into_iter().rev());
+        }
+        found
+    }
+}
+
+fn agent(session: &mut Session) {
+    session.reported = true;
+    session.status_since = Some(Instant::now());
+    session.task_title = Some(TITLE.to_owned());
+    session.task_message = Some(MESSAGE.to_owned());
+    session.session_name = Some(NAME.to_owned());
+    session.progress = Some(72);
+    session.subtasks = 2;
+}
+
+fn bottom(rect: Rect) -> f32 {
+    rect.y + rect.height
+}
+
+#[test]
+fn the_panel_reaches_from_the_context_row_to_the_bottom_of_the_terminal() {
+    let agent_tab = Window::open((1280., 800.), Program::Claude, agent);
+    let shell_tab = Window::open((1280., 800.), Program::Shell, |_| {});
+    for window in [agent_tab, shell_tab] {
+        let (panel, row) = (window.bounds("inspector-pane"), window.bounds("info"));
+        let terminal = window.bounds("terminal");
+        assert!((panel.y - row.y).abs() < 0.5, "{panel:?} {row:?}");
+        assert!(
+            (bottom(panel) - bottom(terminal)).abs() < 0.5,
+            "{panel:?} {terminal:?}"
+        );
+    }
+}
+
+#[test]
+fn a_title_a_name_and_a_message_that_fit_are_not_cut() {
+    let window = Window::open((1280., 800.), Program::Claude, agent);
+    for (id, whole) in [
+        ("info-task-summary", TITLE),
+        ("info-session-name", NAME),
+        ("inspector-status-detail", MESSAGE),
+    ] {
+        let texts = window.texts(id);
+        assert_eq!(texts[0].0, whole, "{id}");
+        assert!(texts[0].2 <= texts[0].1.width + 0.5, "{id}: {texts:?}");
+    }
+}
+
+#[test]
+fn wide_text_is_cut_inside_the_panel() {
+    for letter in ["W", "M", "@", "長", "😀", "m"] {
+        let long = letter.repeat(100);
+        let window = Window::open((1280., 800.), Program::Claude, |session| {
+            agent(session);
+            session.task_title = Some(long.clone());
+            session.task_message = Some(long.clone());
+            session.session_name = Some(long.clone());
+        });
+        let panel = window.bounds("inspector-pane");
+        for id in [
+            "info-task-summary",
+            "info-session-name",
+            "inspector-status-detail",
+        ] {
+            let (text, at, natural) = window.texts(id).remove(0);
+            assert!(text.ends_with('…'), "{id} {letter}: {text}");
+            assert!(
+                at.x + natural <= panel.x + panel.width - 16. + 0.5,
+                "{id} {letter}: {natural} from {at:?} in {panel:?}"
+            );
+            assert!(at.height <= 24., "{id} {letter} wraps: {at:?}");
+        }
+    }
+}
+
+#[test]
+fn the_percentage_ends_at_the_edge_of_the_content() {
+    for percent in [0, 72, 100] {
+        let window = Window::open((1280., 800.), Program::Claude, |session| {
+            agent(session);
+            session.progress = Some(percent);
+        });
+        let panel = window.bounds("inspector-pane");
+        let (text, at, natural) = window.texts("osc7501-progress").remove(0);
+        assert_eq!(text, format!("{percent}%"));
+        let edge = panel.x + panel.width - 16.;
+        assert!((at.x + at.width - edge).abs() < 0.5, "{at:?} {edge}");
+        // The words are at the right of their box.
+        assert!(at.width <= natural + 1., "{natural} {at:?}");
+    }
+}
+
+#[test]
+fn every_control_of_a_low_window_can_be_reached() {
+    let mut window = Window::open((1100., 400.), Program::Claude, agent);
+    let panel = window.bounds("inspector-pane");
+    assert!(bottom(panel) <= bottom(window.bounds("terminal")) + 0.5);
+    let close = window.bounds("inspector-close-btn");
+    assert!(bottom(window.bounds("info-auto-nudge")) > bottom(panel));
+    window
+        .runtime
+        .dispatch(Event::Scroll {
+            x: panel.x + panel.width / 2.,
+            y: panel.y + panel.height / 2.,
+            delta_x: 0.,
+            delta_y: 1000.,
+        })
+        .expect("a scroll");
+    window.draw();
+    let pill = window.bounds("info-auto-nudge");
+    assert!(bottom(pill) <= bottom(panel) + 0.5, "{pill:?} {panel:?}");
+    assert_eq!(window.bounds("inspector-close-btn"), close, "stays");
+}
