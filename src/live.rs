@@ -1073,7 +1073,7 @@ impl Live {
     }
 
     fn pointer_down(&self, input: PointerInput) {
-        let (pos, col, row, mouse_mode, sgr_mouse) = {
+        let (screen, pos, col, row, mouse_mode, sgr_mouse) = {
             let shown = self.shown.borrow();
             let (row, col) = cells::cell_at(
                 &shown.snapshot,
@@ -1083,6 +1083,7 @@ impl Live {
             );
             let pos = cells::position(&shown.snapshot, row, col);
             (
+                Arc::clone(&shown.snapshot),
                 pos,
                 col,
                 row,
@@ -1094,7 +1095,9 @@ impl Live {
         // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
         // even inside a TUI with mouse reporting enabled.
         if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
-            if let Some(target) = links::detect_at(self.transport.as_ref(), &self.folder(), pos) {
+            let found =
+                links::detect_shown_at(self.transport.as_ref(), &screen, &self.folder(), pos);
+            if let Some(target) = found {
                 let mut shown = self.shown.borrow_mut();
                 shown.gesture = Some(PointerGesture::CmdClick {
                     origin: input.position,
@@ -2286,6 +2289,41 @@ mod tests {
         woken.recv_timeout(Duration::from_secs(30)).expect("a wake");
         let shown = live.open_failure.lock().unwrap().shown.clone();
         assert_eq!(shown, Some(("https://example.com/".to_owned(), false)));
+    }
+
+    /// The link is the one on the screen as it is drawn, also when the
+    /// program has written another one since.
+    #[test]
+    fn a_click_reads_the_link_that_is_shown() {
+        let link = |uri: &str| format!("\\033]8;;{uri}\\033\\\\{uri}\\033]8;;\\033\\\\");
+        let script = format!(
+            "printf '{}'; read x; printf '\\033[H{}'; exec sleep 30",
+            link("https://a.com/old"),
+            link("https://a.com/new")
+        );
+        let (live, wakes) = start_live(&script, 40, 8);
+        wait_text(&live, &wakes, "a.com/old");
+        live.transport.write_user(b"\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !live.transport.snapshot().text().contains("a.com/new") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        live.pointer_input(PointerInput {
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            position: (look::FONT_SIZE * 0.6 * 1.5, 1.),
+            bounds: surface::Rect::default(),
+            modifiers: Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+            click_count: 1,
+        });
+        assert_eq!(
+            live.shown.borrow().pressed_link,
+            Some(links::LinkTarget::Url("https://a.com/old".to_owned()))
+        );
     }
 
     #[test]

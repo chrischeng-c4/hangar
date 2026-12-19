@@ -225,6 +225,17 @@ impl ExitStatus {
     }
 }
 
+/// One row of a link that a program set with OSC 8.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRun {
+    pub row: u16,
+    /// The first and the last column, both included.
+    pub start: u16,
+    pub end: u16,
+    /// The destination, or empty when the link is over a limit.
+    pub uri: String,
+}
+
 /// The visible screen at one moment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -261,6 +272,9 @@ pub struct Snapshot {
     pub scroll_offset: usize,
     /// `Some` once the program has ended. Its last output is in `cells`.
     pub exit: Option<ExitStatus>,
+    /// The OSC 8 links in view, in row and column order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkRun>,
 }
 
 impl Snapshot {

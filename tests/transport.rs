@@ -135,6 +135,7 @@ fn snapshot_and_program_status_roundtrip_json() {
         application_cursor: true,
         mouse_mode: hangar::terminal::MouseMode::None,
         sgr_mouse: false,
+        links: Vec::new(),
         keyboard_flags: KeyboardFlags::DISAMBIGUATE | KeyboardFlags::REPORT_EVENTS,
         history: 42,
         scroll_offset: 5,

@@ -14,7 +14,7 @@ use alacritty_terminal::vte::ansi::{
 use super::prompt::Marks;
 use super::snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
-    LineSpan, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
+    LineSpan, LinkRun, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
 };
 use super::status::{self, ProgramStatus, Records, Signal};
 
@@ -695,10 +695,17 @@ impl Screen {
         let grid = self.term.grid();
         let offset = grid.display_offset();
         let mut cells = Vec::with_capacity(self.size.screen_lines() * self.size.columns());
+        let mut links = Links::default();
         for line in 0..self.size.screen_lines() {
             let row = &grid[Line(line as i32 - offset as i32)];
             cells.extend((0..self.size.columns()).map(|column| convert(&row[Column(column)])));
+            for column in 0..self.size.columns() {
+                if let Some(link) = row[Column(column)].hyperlink() {
+                    links.add(line as u16, column as u16, link.uri());
+                }
+            }
         }
+        let links = links.runs;
         let mode = self.term.mode();
         let mouse_mode = if mode.contains(TermMode::MOUSE_MOTION) {
             MouseMode::Motion
@@ -726,6 +733,7 @@ impl Screen {
             history: grid.history_size(),
             scroll_offset: offset,
             exit: self.exit,
+            links,
         }
     }
 
@@ -751,6 +759,46 @@ impl Screen {
         let point = self.term.renderable_content().cursor.point;
         let row = usize::try_from(point.line.0 + offset as i32).ok()?;
         (row < self.size.screen_lines()).then_some((point.column.0 as u16, row as u16))
+    }
+}
+
+/// The most runs of one screen that carry an address, and the longest one.
+const MAX_LINKS: usize = 256;
+const MAX_LINK_URI: usize = 2048;
+
+/// The linked stretches of the rows in view, gathered cell by cell.
+#[derive(Default)]
+struct Links {
+    runs: Vec<LinkRun>,
+    addressed: usize,
+    /// The address of the last run, also when it was not kept, and where the
+    /// cell's copy of it is: the cells of one link share it.
+    last: String,
+    last_at: usize,
+}
+
+impl Links {
+    fn add(&mut self, row: u16, column: u16, uri: &str) {
+        if let Some(run) = self.runs.last_mut() {
+            let same = self.last_at == uri.as_ptr() as usize || self.last == uri;
+            if run.row == row && run.end + 1 == column && same {
+                self.last_at = uri.as_ptr() as usize;
+                run.end = column;
+                return;
+            }
+        }
+        uri.clone_into(&mut self.last);
+        self.last_at = uri.as_ptr() as usize;
+        // Over a limit the run stays, without an address: the cells are still
+        // a link, and must not be read as the text they show.
+        let kept = uri.len() <= MAX_LINK_URI && self.addressed < MAX_LINKS;
+        self.addressed += usize::from(kept);
+        self.runs.push(LinkRun {
+            row,
+            start: column,
+            end: column,
+            uri: if kept { uri.to_owned() } else { String::new() },
+        });
     }
 }
 

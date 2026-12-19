@@ -557,6 +557,7 @@ fn empty_snapshot() -> Snapshot {
         history: 0,
         scroll_offset: 0,
         exit: None,
+        links: Vec::new(),
     }
 }
 
