@@ -1153,6 +1153,53 @@ mod tests {
         assert_eq!(parse_picked_path(""), None);
     }
 
+    /// Item 13: closing a tab forgets its tab id, so the map does not grow.
+    #[test]
+    fn closing_a_tab_forgets_its_tab_id() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in = Arc::clone(&ran);
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel::<()>();
+        let _app = weave_desktop::WeaveApp::new(
+            move || {
+                let _ = wake_tx.send(());
+            },
+            move |cx| {
+                let (woken_tx, _woken_rx) = cx.channel::<SessionId>();
+                let (answered_tx, _answered_rx) = cx.channel::<Answer>();
+                let (telem_tx, _telem_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let before_read: BeforeRead = Arc::new(|_, _| {});
+                let sessions = Sessions::new(
+                    || {
+                        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                            .env("PATH", "/usr/bin:/bin");
+                        opts.inherit_env = false;
+                        Ok(Launch {
+                            options: opts,
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    before_read,
+                );
+                let session = sessions.open(Some(Path::new("/tmp")), Some("ws"));
+                let id = session.live.expect("live id");
+                assert!(sessions.tab_ids.borrow().contains_key(&id));
+                sessions.close(id);
+                assert!(!sessions.tab_ids.borrow().contains_key(&id));
+                ran_in.store(true, Ordering::SeqCst);
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+        assert!(ran.load(Ordering::SeqCst), "the window closure did not run");
+    }
+
     #[test]
     fn daemon_backed_sessions_handles_pushes_controls_park_and_reveal() {
         let sock = PathBuf::from(format!("/tmp/hg-sess-cov-{}.sock", std::process::id()));
