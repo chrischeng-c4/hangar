@@ -384,9 +384,19 @@ impl Saver {
     /// Queue migration even when the first view equals the v1 document.
     /// Atomic replacement leaves the original inode intact in the backup.
     pub fn migrate(file: PathBuf, legacy: &Saved) -> io::Result<Self> {
-        let backup = with_suffix(&file, "v1.bak");
-        if !backup.exists() {
-            fs::hard_link(&file, backup)?;
+        // An older backup stays: after a downgrade, the file that is about to
+        // be replaced is newer than it.
+        let mut backup = with_suffix(&file, "v1.bak");
+        let mut number = 1;
+        while let Err(error) = fs::hard_link(&file, &backup) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            if fs::read(&backup)? == fs::read(&file)? {
+                break;
+            }
+            number += 1;
+            backup = with_suffix(&file, &format!("v1.bak.{number}"));
         }
         let saver = Self::new(file, None)?;
         saver.save(legacy.clone());

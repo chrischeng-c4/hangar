@@ -11,7 +11,7 @@ use surface_app::{CursorStyle, ModalDismissal, View};
 use surface_material::{MaterialSymbol, OutlinedTextFieldOptions, VectorIcon};
 use weave_desktop::Sender;
 use weave_surface::desktop::{
-    context_menu, menu_separator, DesktopMenuItem, MenuAtOptions, SegmentedChoice, SegmentedControl,
+    context_menu_custom, MenuAtOptions, SegmentedChoice, SegmentedControl,
 };
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,29 @@ fn switch(state: Shared, ui: &Ui, index: usize) -> Action {
     })
 }
 
+/// The text of the switcher button. `hidden` counts the tabs of the other
+/// profiles that wait.
+fn button_label(name: &str, hidden: usize) -> String {
+    if hidden > 0 {
+        format!("{} · others: {hidden} waiting", short(name, 8))
+    } else {
+        short(name, 25)
+    }
+}
+
+/// The Claude folder of a custom profile, short enough for one line.
+fn shown_path(id: &str) -> String {
+    let count = id.chars().count();
+    let id = if count > 12 {
+        let head: String = id.chars().take(4).collect();
+        let tail: String = id.chars().skip(count - 4).collect();
+        format!("{head}…{tail}")
+    } else {
+        id.to_owned()
+    };
+    format!("~/.hangar/profiles/{id}/claude")
+}
+
 pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let mut items = Vec::new();
     let hidden: usize = app
@@ -91,11 +114,7 @@ pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
         .filter(|(i, _)| *i != app.profile_index)
         .map(|(_, p)| p.waiting())
         .sum();
-    let label = if hidden > 0 {
-        format!("{} · {hidden} waiting", short(&app.profile.name, 14))
-    } else {
-        short(&app.profile.name, 25)
-    };
+    let label = button_label(&app.profile.name, hidden);
     if app.profiles.len() == 2
         && app
             .profiles
@@ -117,6 +136,8 @@ pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
         if let Some(view) = SegmentedControl::new("profile-switch", "Profiles")
             .width(196.)
             .single_line_labels(true)
+            // The fill shows the selection; a check mark would cut "Default".
+            .show_selected_icon(false)
             .choices([
                 SegmentedChoice::new("profile-0", &names[0], switch(state, ui, 0)),
                 SegmentedChoice::new("profile-1", &names[1], switch(state, ui, 1)),
@@ -182,8 +203,47 @@ pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
     )
 }
 
+/// A row of the switcher menu, in the UI font.
+fn menu_row(id: &str, label: &str, art: Option<MaterialSymbol>, checked: bool, press: Action) -> V {
+    let lead = art.map(|art| {
+        inline(
+            12.,
+            [view::symbol(
+                &format!("{id}-symbol"),
+                art,
+                ON_SURFACE_VARIANT,
+            )],
+        )
+    });
+    let mut children = vec![pad(12.)];
+    if let Some(lead) = lead {
+        children.extend([lead, pad(12.)]);
+    }
+    children.extend([medium(label, 13., ON_SURFACE), spacer()]);
+    if checked {
+        children.extend([
+            view::symbol(
+                &format!("{id}-check"),
+                MaterialSymbol::Check,
+                ON_SURFACE_VARIANT,
+            ),
+            pad(12.),
+        ]);
+    }
+    view::control(
+        id,
+        label,
+        Style::row()
+            .height(Length::Px(36.))
+            .align(Align::Center)
+            .state_layer(ON_SURFACE),
+        children,
+    )
+    .on_press(press)
+}
+
 fn menu(app: &Hangar, state: Shared, ui: &Ui) -> V {
-    let rows: Vec<_> = app
+    let mut rows: Vec<V> = app
         .profiles
         .iter()
         .enumerate()
@@ -192,38 +252,42 @@ fn menu(app: &Hangar, state: Shared, ui: &Ui) -> V {
             if p.waiting() != 0 {
                 label.push_str(&format!(" · {}", p.waiting()))
             }
-            (format!("profile-pick-{i}"), label)
+            menu_row(
+                &format!("profile-pick-{i}"),
+                &label,
+                None,
+                i == app.profile_index,
+                switch(state, ui, i),
+            )
         })
         .collect();
-    let mut entries: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, (id, name))| {
-            DesktopMenuItem::new(id, name, switch(state, ui, i))
-                .checked(i == app.profile_index)
-                .into_entry()
-        })
-        .collect();
-    entries.push(menu_separator("profile-separator"));
-    entries.push(
-        DesktopMenuItem::new("profile-add", "Add profile…", open(state, Page::New))
-            .leading_symbol(MaterialSymbol::Add)
-            .into_entry(),
-    );
-    entries.push(
-        DesktopMenuItem::new(
-            "profile-manage",
-            "Manage profiles…",
-            open(state, Page::Settings),
-        )
-        .leading_symbol(MaterialSymbol::Settings)
-        .into_entry(),
-    );
+    rows.push(group(
+        "",
+        Style::default().height(Length::Px(1.)).background(OUTLINE),
+        [],
+    ));
+    rows.push(menu_row(
+        "profile-add",
+        "Add profile…",
+        Some(MaterialSymbol::Add),
+        false,
+        open(state, Page::New),
+    ));
+    rows.push(menu_row(
+        "profile-manage",
+        "Manage profiles…",
+        Some(MaterialSymbol::Settings),
+        false,
+        open(state, Page::Settings),
+    ));
     let opts = MenuAtOptions::new("profile-menu", "Profiles", (12., 88.))
         .with_viewport(app.window.0, app.window.1)
         .with_preferred_width(240.);
-    context_menu(dialog::theme(), opts, entries, close(state, ui))
+    let content = group("", Style::column().width(Length::Px(240.)), rows);
+    context_menu_custom(dialog::theme(), opts, [content], close(state, ui))
+        .modal_initial_focus(format!("profile-pick-{}", app.profile_index))
 }
+
 pub(crate) fn empty(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let mut buttons = vec![
         button(
@@ -960,7 +1024,7 @@ pub(crate) fn dialog_view(h: &Hangar, s: Shared, ui: &Ui) -> Option<V> {
             )),
         ),
         Page::Delete => {
-            let path = format!("~/.hangar/profiles/{}/claude", h.profile.id);
+            let path = shown_path(&h.profile.id);
             let warning = "Removes this workspace list. Claude files, history and Keychain credentials are retained.";
             (
                 "Remove profile?",
@@ -1148,11 +1212,8 @@ mod tests {
 
     #[test]
     fn the_count_on_the_switcher_says_whose_it_is() {
-        assert_eq!(super::button_label("Work", 0, 3), "Work");
-        assert_eq!(
-            super::button_label("Work", 1, 3),
-            "Work · others: 1 waiting"
-        );
+        assert_eq!(super::button_label("Work", 0), "Work");
+        assert_eq!(super::button_label("Work", 1), "Work · others: 1 waiting");
     }
 
     #[test]

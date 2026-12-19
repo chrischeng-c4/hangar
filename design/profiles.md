@@ -49,7 +49,7 @@ Default 沿用 `~/.claude`。每個新增的 Profile 使用 `~/.hangar/profiles/
 - **Copy workspaces…** 可切換來源、篩選並全選。依實際資料夾去重，複製名稱、路徑、釘選、分頁排序、worktree 位置與工作區層的功能設定。新分頁使用目的 Profile 的預設登入。共用路徑會共用檔案修改。
 - Auto-Ask 的優先順序為 Tab → Workspace → Profile → App。前三層都能選 Inherit、On、Off。App 只有 On、Off。詳見 [Auto-Ask](../docs/auto-nudge.md)。
 - **Rename** 保留 ID。**Remove profile** 需要再次確認。有執行中的終端、暫存程序或未完成的 Pipeline 時先阻擋。移除保留 Claude 檔案和鑰匙圈項目。Default 無法改名或移除。
-- **Workspace settings → Worktree location** 的 Grouped 預設建立 `spec-platform/main-wt/wt-probe`。選 Alongside 則建立 `spec-platform/wt-probe`。既有目錄必須是同一 repo 註冊的 linked worktree，且符合指定分支。Workspace settings 在選項下方顯示 `New worktree: …/<name>`（資料夾不是 repository 時不顯示）。建立前也可在 Quick Tab Picker 預覽。
+- **Workspace settings → Worktree location** 的 Grouped 預設建立 `spec-platform/main-wt/wt-probe`。選 Alongside 則建立 `spec-platform/wt-probe`。既有目錄必須是同一 repo 註冊的 linked worktree，且符合指定分支。Workspace settings 在選項下方顯示 `New worktree: …/<name>`（資料夾不是 repository 時不顯示）。
 
 ## 驗收
 

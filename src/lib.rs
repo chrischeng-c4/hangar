@@ -87,14 +87,21 @@ pub fn instance_name() -> &'static str {
     NAME.get_or_init(|| {
         let exe = std::env::current_exe().ok();
         let canonical = exe.as_ref().and_then(|p| p.canonicalize().ok());
-        if canonical.or(exe).as_deref().and_then(Path::file_name)
-            == Some(std::ffi::OsStr::new("hangar-preview"))
-        {
-            "hangar-preview"
-        } else {
-            "hangar"
-        }
+        let path = canonical.or(exe);
+        let file = path.as_deref().and_then(Path::file_name);
+        let preview = std::env::var_os("HANGAR_HIVE_PREVIEW").is_some_and(|value| value == "1");
+        channel(file.and_then(|name| name.to_str()).unwrap_or(""), preview)
     })
+}
+
+/// The name of the data folder for an executable named `file`. The Hive preview
+/// launcher runs a `hangar` beside the installed one, so it has its own.
+fn channel(file: &str, hive_preview: bool) -> &'static str {
+    match file {
+        "hangar-preview" => "hangar-preview",
+        _ if hive_preview => "hangar-hive",
+        _ => "hangar",
+    }
 }
 
 /// Keep an inherited socket from the other channel from redirecting the
@@ -2738,11 +2745,26 @@ pub fn live_app_auto_daemon(
             path
         }
     });
-    let client = match DaemonClient::connect_or_spawn(&socket_path) {
+    let mut connected = DaemonClient::connect_or_spawn(&socket_path);
+    // A busy hangard may answer the second time.
+    if connected
+        .as_ref()
+        .is_err_and(|err| !err.to_string().contains("protocol version mismatch"))
+    {
+        std::thread::sleep(Duration::from_millis(500));
+        connected = DaemonClient::connect_or_spawn(&socket_path);
+    }
+    let client = match connected {
         Ok(client) => Some(Arc::new(client)),
         Err(err) if err.to_string().contains("protocol version mismatch") => {
             eprintln!("hangar: {err}. The old hangard keeps its tabs until you stop it.");
             return daemon_upgrade::app(wake, socket_path, file, daemon_upgrade::relaunch);
+        }
+        // Something listens there and may hold the tabs. Local shells beside
+        // it would resume each Claude conversation a second time.
+        Err(err) if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() => {
+            eprintln!("hangar: hangard does not answer: {err}");
+            return daemon_upgrade::unreachable(wake, err.to_string(), daemon_upgrade::relaunch);
         }
         Err(err) => {
             eprintln!(
@@ -5391,6 +5413,20 @@ fn dispatch_control(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let params = &resolve_tab_refs(shared, sessions, method, params)?;
+    // A temporary TTY tab is private: apart from its status, no method that
+    // names it may touch it.
+    if method != "tab.status" {
+        for key in ["session_id", "target", "to"] {
+            let named = params.get(key).and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+            });
+            if let Some(id) = named {
+                sessions.check_control_access(id)?;
+            }
+        }
+    }
     match method {
         "profile.current" => Ok(shared.0.with(|h| describe_profile(h))),
         "profile.list" => Ok(shared.0.with(|h| {

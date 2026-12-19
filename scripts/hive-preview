@@ -14,7 +14,7 @@ export HANGAR_HIVE=1
 export HANGAR_HIVE_PREVIEW=1
 export HANGAR_PTY_SOCKET="$runtime/pty.sock"
 export HANGAR_SOCKET="$runtime/control.sock"
-export HANGAR_HIVE_HOME="$HOME/Library/Application Support/hangar/hive-preview"
+export HANGAR_HIVE_HOME="$HOME/Library/Application Support/hangar-hive/hive"
 # Keep the installed Rush bridge and shims out of this second instance.
 export HANGAR_SHELL=/bin/zsh
 export PATH="$repo/target/release:$PATH"

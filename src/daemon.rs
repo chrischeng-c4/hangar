@@ -752,7 +752,7 @@ impl DaemonState {
         // Unconditionally inject Hangar session identity & control socket env.
         // A CLI launched in a tab should submit to the daemon owning that tab,
         // even when it was started with --socket or inherit_env is false.
-        if let Some(socket) = self.hive_socket.get() {
+        if let Some(socket) = self.hive_socket.get().filter(|_| crate::hive::enabled()) {
             let path = std::path::absolute(socket).map_err(|error| error.to_string())?;
             for key in ["HANGAR_PTY_SOCKET", "HANGAR_TAB_PTY_SOCKET"] {
                 options

@@ -145,6 +145,7 @@ fn styled_text(content: &str, style: Style) -> V {
 
 pub(crate) fn type_style(size: f32, color: Color, family: &str) -> Style {
     let line = match size {
+        size if size >= 20. => 28.,
         size if size >= 14. => 20.,
         size if size >= 13. => 18.,
         _ => 16.,
