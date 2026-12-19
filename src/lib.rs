@@ -14,6 +14,7 @@ use crate::tab_id::TabRef;
 pub mod auto_nudge;
 mod build_info;
 mod cells;
+mod claude_scan;
 pub mod claude_session;
 pub mod cli;
 pub mod control;
@@ -2039,18 +2040,27 @@ impl Hangar {
         exit: Option<ExitStatus>,
         report: Option<&ProgramStatus>,
         detected_claude: Option<&ClaudeSessionInfo>,
+        keep_claude: bool,
     ) {
         if let Some((ws_idx, tab_idx)) = find_session_location(self, id) {
             let prev_status = self.workspaces[ws_idx].sessions[tab_idx].status;
             let prev_name = self.workspaces[ws_idx].sessions[tab_idx]
                 .session_name
                 .clone();
-            let next = resolved_session_update(
+            let mut next = resolved_session_update(
                 &self.workspaces[ws_idx].sessions[tab_idx],
                 exit,
                 report,
                 detected_claude,
             );
+            if keep_claude {
+                // The shell ends with a stop or a lost daemon, and that is not
+                // Claude ending: the Claude values stay as they are.
+                let kept = &self.workspaces[ws_idx].sessions[tab_idx];
+                next.claude_session_id.clone_from(&kept.claude_session_id);
+                next.session_name.clone_from(&kept.session_name);
+                next.resume_pending = kept.resume_pending;
+            }
             let status_changed = prev_status != next.status;
             let name_changed = prev_name != next.session_name;
             let seq = status_changed.then(|| self.next_activity_seq());
@@ -2723,8 +2733,16 @@ fn window(
                 })
             {
                 let mut pending = None;
+                let daemon_lost = woken_sessions.daemon_unreachable();
                 set_state.update(|hangar| {
-                    hangar.session_changed(id, exit, report.as_ref(), claude_info.as_ref());
+                    let keep_claude = daemon_lost || hangar.quit_confirmed;
+                    hangar.session_changed(
+                        id,
+                        exit,
+                        report.as_ref(),
+                        claude_info.as_ref(),
+                        keep_claude,
+                    );
                     if let Some(notice) = nudge_notice {
                         if let Some(session) = hangar.live_session(id) {
                             session.auto_nudge_notice = Some(notice);
@@ -2795,7 +2813,7 @@ fn apply_wake_for_test(hangar: &mut Hangar, id: SessionId, live: &live::Live) {
     let (exit, report) = (live.exit(), live.status());
     let claude_info = live.claude_session();
     if hangar.is_outdated(id, exit, report.as_ref(), claude_info.as_ref()) {
-        hangar.session_changed(id, exit, report.as_ref(), claude_info.as_ref());
+        hangar.session_changed(id, exit, report.as_ref(), claude_info.as_ref(), false);
     }
 }
 
@@ -7320,7 +7338,7 @@ mod tests {
 
         // 1. Early shell prompt wake before Claude boots: must NOT wipe restored state or session_name.
         assert!(!hangar.is_outdated(7, None, None, None));
-        hangar.session_changed(7, None, None, None);
+        hangar.session_changed(7, None, None, None, false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert_eq!(tab.claude_session_id.as_deref(), Some("uuid-resume-1"));
         assert_eq!(tab.session_name.as_deref(), Some("qa:console"));
@@ -7336,7 +7354,7 @@ mod tests {
             name: None,
         };
         assert!(hangar.is_outdated(7, None, None, Some(&resumed_info)));
-        hangar.session_changed(7, None, None, Some(&resumed_info));
+        hangar.session_changed(7, None, None, Some(&resumed_info), false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert!(!tab.resume_pending);
         assert_eq!(tab.claude_session_id.as_deref(), Some("uuid-resume-1"));
@@ -7349,7 +7367,7 @@ mod tests {
             name: Some("qa:billing".to_owned()),
         };
         assert!(hangar.is_outdated(7, None, None, Some(&renamed_info)));
-        hangar.session_changed(7, None, None, Some(&renamed_info));
+        hangar.session_changed(7, None, None, Some(&renamed_info), false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert_eq!(tab.session_name.as_deref(), Some("qa:billing"));
         assert_eq!(tab.display_name(), "qa:billing");
@@ -7365,7 +7383,7 @@ mod tests {
             subtasks: 0,
         };
         assert!(hangar.is_outdated(7, None, Some(&working), Some(&renamed_info)));
-        hangar.session_changed(7, None, Some(&working), Some(&renamed_info));
+        hangar.session_changed(7, None, Some(&working), Some(&renamed_info), false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert_eq!(tab.program, Program::Claude);
         assert_eq!(tab.status, Status::Running);
@@ -7376,7 +7394,7 @@ mod tests {
         // 4. User exits Claude back to shell prompt (no <pid>.json, no OSC 7501) ->
         //    clears claude_session_id and session_name so next launch will not auto-resume.
         assert!(hangar.is_outdated(7, None, None, None));
-        hangar.session_changed(7, None, None, None);
+        hangar.session_changed(7, None, None, None, false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert_eq!(tab.program, Program::Shell);
         assert_eq!(tab.status, Status::Idle);
@@ -7864,5 +7882,169 @@ mod tests {
         .unwrap();
         rt2.activate("workspace-settings-dialog-confirm").unwrap();
         assert!(rt2.dom().by_id("workspace-settings-dialog").is_some());
+    }
+
+    /// A window that loses the daemon, or stops all, must not clear the Claude
+    /// id of a tab: its shell ends with the daemon, and that is not Claude
+    /// ending. A shell that ends for another reason still clears it.
+    #[test]
+    fn a_stop_or_a_lost_daemon_keeps_the_claude_id() {
+        let mut s = Session::new("/x/keep", None, Program::Shell, Status::Idle);
+        s.live = Some(3);
+        s.claude_session_id = Some("uuid-keep-1".to_owned());
+        s.session_name = Some("keep".to_owned());
+        let mut hangar = Hangar::new(vec![Workspace::new("w", vec![s])]);
+
+        // The shell ended and nothing is known, while the window keeps going.
+        hangar.session_changed(3, None, None, None, true);
+        let tab = &hangar.workspaces[0].sessions[0];
+        assert_eq!(tab.claude_session_id.as_deref(), Some("uuid-keep-1"));
+        assert_eq!(tab.session_name.as_deref(), Some("keep"));
+
+        hangar.session_changed(3, Some(ExitStatus::Signal(1)), None, None, true);
+        assert_eq!(
+            hangar.workspaces[0].sessions[0]
+                .claude_session_id
+                .as_deref(),
+            Some("uuid-keep-1")
+        );
+
+        // Without the guard the same update clears the id.
+        hangar.session_changed(3, None, None, None, false);
+        assert_eq!(hangar.workspaces[0].sessions[0].claude_session_id, None);
+    }
+
+    /// The Claude id of a tab goes from detection to `workspaces.json`, stays
+    /// there through a stop of the daemon, and after the restart
+    /// `claude --resume <id>` is written to the tab exactly once.
+    #[test]
+    fn claude_id_is_saved_through_a_daemon_stop_and_resumed_once() {
+        use crate::claude_session;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        const ID: &str = "44444444-aaaa-4bbb-8ccc-000000000004";
+        let base = PathBuf::from(format!("/tmp/hg-e2e-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let claude_dir = base.join("sessions");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        // A fake `claude` that writes its arguments to a log.
+        let log = base.join("claude.log");
+        let fake = bin.join("claude");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = base.join("workspaces.json");
+        let sock = base.join("hangard.sock");
+        claude_session::set_test_sessions_dir(Some(claude_dir.clone()));
+
+        fn shell(bin: PathBuf) -> impl Fn() -> Result<crate::Launch, String> + 'static {
+            move || {
+                let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+                opts.inherit_env = false;
+                Ok(crate::Launch {
+                    options: opts,
+                    fallback: false,
+                })
+            }
+        }
+        let window = |file: &PathBuf, sock: &PathBuf, bin: &PathBuf| {
+            let (file, sock, launch) = (file.clone(), sock.clone(), shell(bin.clone()));
+            move |wake: weave_desktop::testing::TestWake| {
+                live_app_auto_daemon(
+                    move || wake.wake(),
+                    launch,
+                    surface_platform::Clipboard::memory(),
+                    Some(file),
+                    Arc::new(notify::NoopNotifier),
+                    sock,
+                )
+            }
+        };
+
+        // First run: the window starts its tab, and Claude starts in it.
+        let server = daemon::DaemonServer::start(&sock).expect("daemon start");
+        let poke = DaemonClient::connect(&sock).expect("daemon connect");
+        let mut first =
+            weave_desktop::testing::Harness::open(900., 600., window(&file, &sock, &bin));
+        let started = Instant::now();
+        let (tab, pid) = loop {
+            let found = poke.status().ok().and_then(|s| {
+                s.sessions
+                    .into_iter()
+                    .find_map(|i| i.pid.map(|p| (i.id, p)))
+            });
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the window started no tab"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        std::fs::write(
+            claude_dir.join(format!("{pid}.json")),
+            format!(r#"{{"sessionId":"{ID}","name":"e2e"}}"#),
+        )
+        .unwrap();
+        first.wait(
+            "the Claude id in workspaces.json",
+            std::time::Duration::from_secs(10),
+            |_| {
+                // Output makes the window look again: a new prompt is output.
+                let _ = poke.write_user(tab, b"\r");
+                std::fs::read_to_string(&file).is_ok_and(|text| text.contains(ID))
+            },
+        );
+
+        // The daemon stops, and Claude's file goes with its shell.
+        poke.shutdown().expect("daemon shutdown");
+        std::fs::remove_file(claude_dir.join(format!("{pid}.json"))).unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(3);
+        while Instant::now() < until {
+            let _ = first.take_wake(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            std::fs::read_to_string(&file).unwrap().contains(ID),
+            "stopping the daemon cleared the Claude id in workspaces.json"
+        );
+        drop(first);
+        server.join();
+        let _ = std::fs::remove_file(&sock);
+
+        // The restart: the saved tab is started, and resumed once.
+        let server = daemon::DaemonServer::start(&sock).expect("daemon restart");
+        let second = weave_desktop::testing::Harness::open(900., 600., window(&file, &sock, &bin));
+        let resume = format!("--resume {ID}");
+        let mut second = second;
+        second.wait(
+            "the resume of the saved Claude session",
+            std::time::Duration::from_secs(10),
+            |_| std::fs::read_to_string(&log).is_ok_and(|t| t.contains(&resume)),
+        );
+        let until = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < until {
+            let _ = second.take_wake(std::time::Duration::from_millis(100));
+        }
+        let lines = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            vec![resume.as_str()],
+            "claude is not resumed exactly once"
+        );
+        assert!(std::fs::read_to_string(&file).unwrap().contains(ID));
+
+        drop(second);
+        let _ = DaemonClient::connect(&sock).map(|c| c.shutdown());
+        server.join();
+        claude_session::set_test_sessions_dir(None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

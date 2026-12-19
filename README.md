@@ -30,6 +30,7 @@ Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本�
 - `src/view.rs`：畫主視窗（圖示是 Surface 的 Material Symbols）。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
 - `src/claude_session.rs`：零子行程走訪分頁 shell 程序樹（`libproc`），讀取 `~/.claude/sessions/<pid>.json` 偵測並驗證進行中的 Claude Code `sessionId`。
+- `src/claude_scan.rs`：由 `hangard` 執行的分頁，其 Claude Code `sessionId` 偵測：背景執行緒上一次走訪程序表即服務所有此類分頁（不在 UI 執行緒），只有結果改變時才通知視窗。
 - `src/sort.rs`：共用排序模式（`Manual` / `Status` / `Name` / `Recent`）、狀態緊急度排名與零依賴自然數排序 `natural_cmp`。
 - `src/store.rs`：重新啟動後要保留的內容，寫進檔案與讀回。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、軟關閉（60 秒活體寬限期與背景到期收割）、立即復原、強制關閉、哪一個在畫面上。
