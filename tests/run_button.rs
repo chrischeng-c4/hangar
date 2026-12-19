@@ -533,3 +533,41 @@ fn cmd_click_sends_nothing_when_the_drawn_command_was_longer() {
         let _ = std::fs::remove_file(file);
     }
 }
+
+#[test]
+fn cmd_click_while_the_screen_switches_sends_only_what_was_drawn() {
+    let got = std::env::temp_dir().join(format!("hg-switch-{}", std::process::id()));
+    let _ = std::fs::remove_file(&got);
+    let script = format!(
+        "stty -echo; (while :; do printf '\\033[H  ! echo AAAA\\033[K\\n\\n'; \
+         printf '\\033[H  ! echo BBBB\\033[K\\n\\n'; done) & \
+         while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done",
+        got.display()
+    );
+    let mut window = Window::tabs_with_undo_grace(&[&script], Duration::ZERO);
+    window.see("! echo");
+    let meta = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    let mut drawn = Vec::new();
+    for _ in 0..60 {
+        window.wakes_within(Duration::from_millis(5));
+        let row = window.grid().text().lines().next().unwrap_or("").to_owned();
+        for (phase, clicks) in [(PointerPhase::Down, 1), (PointerPhase::Up, 0)] {
+            window.pointer_raw(phase, Some(PointerButton::Primary), 6., 0., meta, clicks);
+        }
+        window.enter();
+        drawn.push(row);
+    }
+    window.wakes_within(Duration::from_millis(500));
+    let received = std::fs::read_to_string(&got).unwrap_or_default();
+    let _ = std::fs::remove_file(&got);
+    assert_eq!(received.lines().count(), drawn.len(), "{received}");
+    for (line, row) in received.lines().zip(&drawn) {
+        assert!(
+            line.is_empty() || row.trim() == format!("! {line}"),
+            "drawn {row:?}, sent {line:?}"
+        );
+    }
+}

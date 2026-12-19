@@ -1272,6 +1272,151 @@ mod tests {
         assert_eq!(detect_at(&transport, Path::new("/tmp"), row2), expected);
     }
 
+    /// The bytes of an OSC 8 link to `uri` around `text`.
+    fn osc(uri: &str, text: &str) -> String {
+        format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\")
+    }
+
+    /// An in-process tab that has written `bytes`, with the cursor below them.
+    fn still(columns: u16, rows: u16, bytes: &str) -> InProcessTransport {
+        let dir = scratch_dir(&format!("still-{}", bytes.len()));
+        let file = dir.join("screen");
+        std::fs::write(&file, format!("{bytes}\r\n\r\nEND")).unwrap();
+        let script = format!("cat '{}'; read x", file.display());
+        let options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+            .args(["-c", script.as_str()])
+            .size(columns, rows);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let terminal = Terminal::spawn(options, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        while !terminal.snapshot().text().contains("END") {
+            rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        InProcessTransport::new(terminal)
+    }
+
+    fn click(transport: &dyn SessionTransport, row: u16, column: u16) -> Option<LinkTarget> {
+        let position = crate::cells::position(&transport.snapshot(), row, column);
+        detect_at(transport, Path::new("/"), position)
+    }
+
+    /// The command and whether it can run, from the screen of `bytes`.
+    fn drawn_block(bytes: &str) -> (String, bool) {
+        let snap = still(40, 8, bytes).snapshot();
+        let blocks = visible_bang_blocks(&snap);
+        assert_eq!(blocks.len(), 1, "{}", snap.text());
+        (blocks[0].command.clone(), blocks[0].runnable)
+    }
+
+    #[test]
+    fn half_of_a_wide_character_leaves_no_command_to_send() {
+        for (what, bytes, seen) in [
+            (
+                "a character under a wide one",
+                "  ! echo 中;echo hid\x1b[11G\x1b[P",
+                "echo 中 echo hid",
+            ),
+            (
+                "a second half alone",
+                "  ! echo a中#;echo hid\x1b[11G\x1b[P",
+                "echo a #;echo hid",
+            ),
+        ] {
+            let (command, runnable) = drawn_block(bytes);
+            assert!(!runnable, "{what}: {command:?}");
+            assert_eq!(command, seen, "{what}");
+            assert_eq!(click(&still(40, 8, bytes), 0, 6), None, "{what}");
+        }
+    }
+
+    #[test]
+    fn half_of_a_wide_character_leaves_no_address_to_open() {
+        let uri = "https://good.example.evil.example/";
+        let text = "https://good.example中.evil.example/";
+        for bytes in [
+            format!("{}\x1b[21G\x1b[P", osc(uri, text)),
+            format!("{text}\x1b[21G\x1b[P"),
+        ] {
+            let tab = still(60, 6, &bytes);
+            for column in [2, 25] {
+                assert_eq!(click(&tab, 0, column), None, "{bytes:?} {column}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_screen_that_has_scrolled_since_sends_nothing() {
+        // Rows above the screen, so that it has a history to move in.
+        let screen = format!(
+            "{}\x1b[2J\x1b[H  ! echo AAAA\r\n\r\n  ! echo BBBB",
+            "q\r\n".repeat(12)
+        );
+        let tab = still(40, 8, &screen);
+        let now = tab.snapshot();
+        let at = |shown: &Snapshot| {
+            let position = crate::cells::position(shown, 2, 6);
+            detect_shown_at(&tab, shown, Path::new("/"), position)
+        };
+        assert_eq!(at(&now), Some(LinkTarget::BangCommand("echo BBBB".into())));
+        let mut before = (*now).clone();
+        before.history = now.history - 2;
+        assert_eq!(at(&before), None);
+    }
+
+    #[test]
+    fn a_command_comes_from_the_screen_drawn_and_never_from_a_newer_one() {
+        let drawn = still(40, 8, "  ! echo shown").snapshot();
+        let newer = still(40, 8, "  ! echo other.");
+        let position = crate::cells::position(&drawn, 0, 6);
+        assert_eq!(
+            detect_shown_at(&newer, &drawn, Path::new("/"), position),
+            None
+        );
+    }
+
+    #[test]
+    fn a_link_with_a_character_that_does_not_show_is_not_opened() {
+        for c in ['\u{2800}', '\u{fffc}', '\u{16910}'] {
+            let address = format!("https://a.example/{c}x");
+            let tab = still(40, 6, &osc(&address, &address));
+            assert_eq!(click(&tab, 0, 3), None, "{c:?} link");
+            let tab = still(40, 6, &address);
+            assert_eq!(click(&tab, 0, 3), None, "{c:?} text");
+        }
+    }
+
+    #[test]
+    fn an_address_with_a_part_that_cannot_be_read_is_not_opened() {
+        let tab = still(
+            60,
+            6,
+            "https://good.example\x1b[38;2;30;35;40m\x1b[48;2;30;35;40m.evil.example\x1b[0m",
+        );
+        assert_eq!(click(&tab, 0, 3), None);
+    }
+
+    #[test]
+    fn a_narrowed_window_still_opens_a_link_with_a_wide_character() {
+        let address = "https://a.example/中";
+        let tab = still(40, 8, &osc(address, address));
+        assert_eq!(click(&tab, 0, 3), url(address));
+        tab.resize(19, 8, 8, 16).unwrap();
+        assert_eq!(click(&tab, 0, 3), url(address));
+    }
+
+    #[test]
+    fn a_tab_in_the_window_reads_an_address_that_starts_above_the_view() {
+        let address = format!("https://example.com/{}", "a".repeat(50));
+        let tab = still(20, 4, &address);
+        tab.scroll(1);
+        let top = tab.snapshot();
+        assert!(!top.row_text(0).starts_with("https"), "{}", top.text());
+        assert_eq!(click(&tab, 0, 3), url(&address));
+    }
+
     #[test]
     fn a_link_that_can_hardly_be_read_is_not_opened() {
         let vt = "\x1b[38;2;30;35;40m\x1b]8;;https://a.example/\x1b\\https://a.example/\
