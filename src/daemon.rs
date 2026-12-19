@@ -1122,7 +1122,10 @@ impl DaemonServer {
                 fs::create_dir_all(parent)?;
             }
         }
-        if socket_path.exists() {
+        // Only a socket of this user that nothing answers is replaced.
+        let left = crate::peer::check_path(&socket_path, crate::peer::own_uid());
+        if !matches!(&left, Err(err) if err.kind() == io::ErrorKind::NotFound) {
+            left?;
             if UnixStream::connect(&socket_path).is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
@@ -1202,6 +1205,11 @@ fn accept_loop(listener: UnixListener, state: Arc<DaemonState>, socket_path: Pat
                 let _ = stream.set_nonblocking(false);
                 if state.is_shutting_down() {
                     break;
+                }
+                // Only a program of this user gets to the tabs.
+                let own = crate::peer::own_uid();
+                if crate::peer::check_peer(&stream, &socket_path, own).is_err() {
+                    continue;
                 }
                 let conn_state = Arc::clone(&state);
                 let conn_path = socket_path.clone();
