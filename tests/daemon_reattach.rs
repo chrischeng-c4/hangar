@@ -918,3 +918,142 @@ fn reattach_to_a_daemon_without_tab_ids_matches_by_position_and_keeps_a_new_sess
     drop(h);
     server.join();
 }
+
+/// The names of the first `count` nodes `prefix0`, `prefix1`, ...
+fn names_of(harness: &Harness, prefix: &str, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| dom_name(harness, &format!("{prefix}{i}")))
+        .collect()
+}
+
+#[test]
+fn gui_reattach_keeps_recent_order_as_saved_and_a_later_use_moves_to_the_front() {
+    let scratch = support::Scratch::new("reattach-recent");
+    let root = std::fs::canonicalize(&scratch.0).unwrap();
+    let file = root.join("workspaces.json");
+    // Names in the saved order that are not alphabetical.
+    let folder = |name: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let saved = serde_json::json!({
+        "version": 1,
+        "selected": 0,
+        "workspace_sort": "recent",
+        "workspaces": [
+            {
+                "name": "zulu",
+                "folder": folder("zulu"),
+                "selected": 0,
+                "tab_sort": "recent",
+                "tabs": [
+                    { "tab_id": "00000000-0000-4000-8000-0000000000e1", "folder": folder("zed") },
+                    { "tab_id": "00000000-0000-4000-8000-0000000000e2", "folder": folder("bravo") },
+                    { "tab_id": "00000000-0000-4000-8000-0000000000e3", "folder": folder("charlie") }
+                ]
+            },
+            {
+                "name": "alpha",
+                "folder": folder("alpha"),
+                "selected": 0,
+                "tabs": [{ "tab_id": "00000000-0000-4000-8000-0000000000e4", "folder": folder("alpha") }]
+            },
+            {
+                "name": "mike",
+                "folder": folder("mike"),
+                "selected": 0,
+                "tabs": [{ "tab_id": "00000000-0000-4000-8000-0000000000e5", "folder": folder("mike") }]
+            }
+        ]
+    });
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let sock = isolated_socket("recent");
+    let control = root.join("control.sock");
+    let server = DaemonServer::start(&sock).expect("start daemon");
+    let script = "echo recent-scrollback; echo \"pid:$$.\"; read hold";
+
+    let pid = {
+        let (sock1, file1, control1, script1) =
+            (sock.clone(), file.clone(), control.clone(), script.to_owned());
+        let mut h1 = Harness::open(1100., 680., move |wake| {
+            hangar::live_app_with_daemon_and_control(
+                move || wake.wake(),
+                move || {
+                    Ok(Launch {
+                        options: support_sh(&script1),
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                Some(file1.clone()),
+                Arc::new(hangar::notify::NoopNotifier),
+                sock1.clone(),
+                Some(control1.clone()),
+            )
+        });
+        wait_harness_sees(&mut h1, 0, "recent-scrollback");
+        let pid = pid_of(&h1, 0);
+        assert!(!h1.runtime_mut().request_close().expect("close 1"));
+        h1.draw();
+        h1.runtime_mut()
+            .activate("quit-detach")
+            .expect("detach button");
+        h1.draw();
+        assert!(h1.runtime_mut().take_close());
+        pid
+    };
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(alive(&pid));
+
+    let (sock2, file2, control2) = (sock.clone(), file.clone(), control.clone());
+    let mut h2 = Harness::open(1100., 680., move |wake| {
+        hangar::live_app_with_daemon_and_control(
+            move || wake.wake(),
+            move || {
+                Ok(Launch {
+                    options: support_sh("echo unexpected-new-tab; read x"),
+                    fallback: false,
+                })
+            },
+            Clipboard::memory(),
+            Some(file2.clone()),
+            Arc::new(hangar::notify::NoopNotifier),
+            sock2.clone(),
+            Some(control2.clone()),
+        )
+    });
+    wait_harness_sees(&mut h2, 0, "recent-scrollback");
+
+    // The window keeps the saved order; a sort by name would not.
+    assert_eq!(names_of(&h2, "workspace-", 3), ["zulu", "alpha", "mike"]);
+    assert_eq!(names_of(&h2, "session-", 3), ["zed", "bravo", "charlie"]);
+    // The file is not rewritten in another order.
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = read_json(&file);
+    assert_eq!(after["workspaces"][0]["name"], "zulu");
+    assert_eq!(after["workspaces"][1]["name"], "alpha");
+    assert_eq!(after["workspaces"][2]["name"], "mike");
+    assert_eq!(after["workspaces"][0]["tabs"][0]["folder"], saved["workspaces"][0]["tabs"][0]["folder"]);
+
+    // A use after the re-attach moves the tab to the front of its workspace...
+    h2.runtime_mut().activate("session-2").expect("press charlie");
+    h2.draw();
+    h2.draw();
+    assert_eq!(names_of(&h2, "session-", 3), ["charlie", "zed", "bravo"]);
+    // ...and a use of a workspace moves that workspace to the front.
+    h2.runtime_mut().activate("workspace-2").expect("press mike");
+    h2.draw();
+    h2.draw();
+    assert_eq!(names_of(&h2, "workspace-", 3), ["mike", "zulu", "alpha"]);
+
+    assert!(!h2.runtime_mut().request_close().expect("close 2"));
+    h2.draw();
+    h2.runtime_mut()
+        .activate("quit-stop-all")
+        .expect("stop-all button");
+    h2.draw();
+    assert!(h2.runtime_mut().take_close());
+    drop(h2);
+    server.join();
+}
