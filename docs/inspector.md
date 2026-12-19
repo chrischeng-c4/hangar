@@ -302,6 +302,10 @@ After the start, keyboard focus is in the terminal, and the panel shows the agen
 
 The panel lists up to 3 Claude Code sessions of the tab's folder, newest first, from `~/.claude/projects/<folder>/*.jsonl`. A background thread reads at most 2000 entries of that directory, opens at most 10 files, and reads at most 64 KiB from the start and 64 KiB from the end of each. A session whose transcript names another folder is left out. The line shows the session's title (its custom name, agent name or generated title, else its branch, else the start of its id) and its age. Without a session there is no heading.
 
+A session that another open tab holds (its `claude_session_id`, in any workspace, also a tab that waits to resume it) is not listed, so that it is not opened twice. It is left out before the limit of 3, so older sessions move up, and it is listed again when that tab no longer has it. The click checks this again and types nothing when another tab has the session by then.
+
+Limits: only the tabs of this window are known. A Claude Code session outside Hangar is not detected, nor is one in a tab that was closed and can still be brought back. A session that just started is known only when its tab reports it.
+
 **Resume** types `claude --resume <id>` under the same rules as Start Claude (4.3). The id must pass `claude_session::is_valid_session_id` and must not start with `-`.
 
 ## 5. What is saved over a restart (#63 criterion 5, #74)

@@ -75,13 +75,22 @@ pub(crate) fn resume_line(id: &str) -> Option<String> {
 
 /// The ids of the Claude Code sessions that other tabs than `tab_id` hold, in
 /// all workspaces.
-pub(crate) fn open_elsewhere(_hangar: &Hangar, _tab_id: &str) -> Vec<String> {
-    Vec::new()
+pub(crate) fn open_elsewhere(hangar: &Hangar, tab_id: &str) -> Vec<String> {
+    let mut ids: Vec<String> = hangar
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.sessions)
+        .filter(|session| session.tab_id != tab_id)
+        .filter_map(|session| session.claude_session_id.clone())
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// The line that Resume types in the tab `tab_id`, as the tabs are now.
-pub(crate) fn resume_now(_hangar: &Hangar, _tab_id: &str, id: &str) -> Option<String> {
-    resume_line(id)
+pub(crate) fn resume_now(hangar: &Hangar, tab_id: &str, id: &str) -> Option<String> {
+    let open = open_elsewhere(hangar, tab_id);
+    resume_line(id).filter(|_| !open.iter().any(|open| open == id))
 }
 
 /// The proposed name.
@@ -238,8 +247,8 @@ fn title(path: &Path, id: &str, cwd: &str) -> Option<String> {
 }
 
 /// The recent sessions of `cwd` under `projects` (`~/.claude/projects`),
-/// newest first.
-pub(crate) fn recent_sessions(projects: &Path, cwd: &Path, _open: &[String]) -> Vec<Recent> {
+/// newest first, without those in `open`.
+pub(crate) fn recent_sessions(projects: &Path, cwd: &Path, open: &[String]) -> Vec<Recent> {
     let Ok(entries) = fs::read_dir(projects.join(encode_project_dir(cwd))) else {
         return Vec::new();
     };
@@ -250,6 +259,10 @@ pub(crate) fn recent_sessions(projects: &Path, cwd: &Path, _open: &[String]) -> 
             let path = entry.path();
             let id = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
             resume_line(id)?;
+            // Left out before the limits, so that older ones move up.
+            if open.iter().any(|open| open == id) {
+                return None;
+            }
             let id = id.to_owned();
             // Not a link: it is not followed out of the folder.
             let meta = entry.metadata().ok()?;
@@ -286,6 +299,8 @@ pub(crate) struct Facts {
 pub(crate) struct Watch {
     pub tab_id: String,
     pub folder: Option<PathBuf>,
+    /// The sessions that other tabs hold ([`open_elsewhere`]).
+    pub open: Vec<String>,
     pub transport: Arc<dyn SessionTransport>,
 }
 
@@ -293,6 +308,7 @@ impl PartialEq for Watch {
     fn eq(&self, other: &Self) -> bool {
         self.tab_id == other.tab_id
             && self.folder == other.folder
+            && self.open == other.open
             && Arc::ptr_eq(&self.transport, &other.transport)
     }
 }
@@ -300,22 +316,25 @@ impl PartialEq for Watch {
 /// What was read of a folder, and when.
 struct FolderFacts {
     folder: Option<PathBuf>,
+    /// The sessions that were left out.
+    open: Vec<String>,
     at: Instant,
     worktree: Option<String>,
     recent: Vec<Recent>,
 }
 
 impl FolderFacts {
-    fn read(projects: Option<&Path>, folder: Option<PathBuf>) -> Self {
+    fn read(projects: Option<&Path>, folder: Option<PathBuf>, open: Vec<String>) -> Self {
         let cwd = folder.as_deref();
         let recent = match (projects, cwd) {
-            (Some(projects), Some(cwd)) => recent_sessions(projects, cwd, &[]),
+            (Some(projects), Some(cwd)) => recent_sessions(projects, cwd, &open),
             _ => Vec::new(),
         };
         Self {
             worktree: cwd.and_then(worktree_name),
             at: Instant::now(),
             folder,
+            open,
             recent,
         }
     }
@@ -372,11 +391,17 @@ pub(crate) fn start_worker(
                 };
                 let current = match read.take() {
                     Some(read)
-                        if read.folder == watch.folder && read.at.elapsed() < FOLDER_EVERY =>
+                        if read.folder == watch.folder
+                            && read.open == watch.open
+                            && read.at.elapsed() < FOLDER_EVERY =>
                     {
                         read
                     }
-                    _ => FolderFacts::read(projects.as_deref(), watch.folder.clone()),
+                    _ => FolderFacts::read(
+                        projects.as_deref(),
+                        watch.folder.clone(),
+                        watch.open.clone(),
+                    ),
                 };
                 let current = read.insert(current);
                 let facts = Facts {

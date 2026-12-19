@@ -18,7 +18,7 @@ use crate::look::{
 };
 use crate::sessions::{Sessions, Tab};
 use crate::start_claude::{
-    clean, propose, resume_line, start_line, start_worker, Ask, Facts, Recent, Watch,
+    clean, open_elsewhere, propose, resume_now, start_line, start_worker, Ask, Facts, Recent, Watch,
 };
 use crate::terminal::Prompt;
 use crate::view::{group, inline, medium, mono, symbol, tab_of, text, type_style, V};
@@ -52,32 +52,28 @@ fn accessible(label: &str, off: Option<&str>) -> String {
     }
 }
 
-/// Makes `button` type `line` in the tab, unless it is off.
+/// Makes `button` type a line in the tab, unless it is off. `line` is asked at
+/// the click and may answer that there is nothing to type any more.
 fn typing(
     button: V,
     off: bool,
-    line: Option<String>,
+    line: impl Fn() -> Option<String> + 'static,
     session: &Session,
     app: &Hangar,
     ui: &Ui,
 ) -> V {
-    let parts = (
-        ui.clone(),
-        session.live,
-        app.shell_panel.ask.clone(),
-        line.filter(|_| !off),
-    );
-    let (Some(sessions), Some(id), Some(ask), Some(line)) = parts else {
+    let parts = (ui.clone(), session.live, app.shell_panel.ask.clone());
+    let (false, (Some(sessions), Some(id), Some(ask))) = (off, parts) else {
         return button;
     };
     button
         .cursor(CursorStyle::Pointer)
         .on_press(action(move || {
-            let Some(live) = sessions.live(id) else {
+            let (Some(live), Some(line)) = (sessions.live(id), line()) else {
                 return;
             };
             // The holder of the terminal checks the prompt again, and writes.
-            let _ = ask.send(Ask::Type(live.transport().clone(), line.clone()));
+            let _ = ask.send(Ask::Type(live.transport().clone(), line));
             sessions.focus(Some(id));
         }))
 }
@@ -258,7 +254,15 @@ fn start(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
         symbol("inspector-start-icon", MaterialSymbol::PlayArrow, color),
         medium("Start Claude", 13., color),
     ]);
-    let button = typing(button, off.is_some(), line.clone(), session, app, ui);
+    let typed = line.clone();
+    let button = typing(
+        button,
+        off.is_some(),
+        move || typed.clone(),
+        session,
+        app,
+        ui,
+    );
     let command = line.unwrap_or_default();
     let preview = V::new(
         Node::new(Role::Group, command.clone())
@@ -299,7 +303,7 @@ fn age(modified: SystemTime, now: SystemTime) -> String {
     }
 }
 
-fn recent(app: &Hangar, session: &Session, ui: &Ui) -> Option<V> {
+fn recent(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> Option<V> {
     let facts = app.shell_panel.facts.get(&session.tab_id)?;
     if facts.recent.is_empty() {
         return None;
@@ -351,7 +355,10 @@ fn recent(app: &Hangar, session: &Session, ui: &Ui) -> Option<V> {
                 ),
         )
         .children([medium("Resume", 12., color)]);
-        let button = typing(button, off.is_some(), resume_line(id), session, app, ui);
+        let (tab, id) = (session.tab_id.clone(), id.clone());
+        // Another tab may have opened the session since the list was made.
+        let line = move || state.0.with(|hangar| resume_now(hangar, &tab, &id));
+        let button = typing(button, off.is_some(), line, session, app, ui);
         let label = group(
             "",
             Style::row().grow(1.).clip(true),
@@ -381,7 +388,7 @@ pub(crate) fn parts(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> 
         return Vec::new();
     }
     let mut parts = vec![start(app, session, state, ui)];
-    parts.extend(recent(app, session, ui));
+    parts.extend(recent(app, session, state, ui));
     parts
 }
 
@@ -405,12 +412,19 @@ pub(crate) fn watch(
             let session = hangar
                 .inspected()
                 .filter(|s| s.program == Program::Shell && s.exit.is_none())?;
-            Some((session.tab_id.clone(), session.path.clone(), session.live?))
+            let open = open_elsewhere(hangar, &session.tab_id);
+            Some((
+                session.tab_id.clone(),
+                session.path.clone(),
+                session.live?,
+                open,
+            ))
         });
-        let next = shown.and_then(|(tab_id, folder, live)| {
+        let next = shown.and_then(|(tab_id, folder, live, open)| {
             Some(Watch {
                 tab_id,
                 folder,
+                open,
                 transport: sessions.live(live)?.transport().clone(),
             })
         });
