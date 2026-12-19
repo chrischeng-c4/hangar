@@ -187,3 +187,35 @@ fn hangard_does_not_replace_a_link_at_its_socket_path() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+#[test]
+fn the_window_says_how_long_it_waited_for_a_silent_hangard() {
+    let socket = temporary("silent.sock");
+    // It takes connections, up to the backlog, and answers none.
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let path = socket.clone();
+    let harness = Harness::open(1000., 600., move |wake| {
+        hangar::live_app_auto_daemon(
+            move || wake.wake(),
+            || Err("no shell starts here".to_owned()),
+            surface_platform::Clipboard::memory(),
+            None,
+            Arc::new(hangar::notify::NoopNotifier),
+            path.clone(),
+        )
+    });
+    let dom = harness.runtime().dom();
+    let mut stack = vec![dom.by_id("window").expect("window node")];
+    let mut shown = String::new();
+    while let Some(node) = stack.pop() {
+        shown.push_str(dom.get(node).unwrap().name());
+        shown.push('\n');
+        stack.extend(dom.children(node));
+    }
+    assert!(
+        shown.contains("hangard did not answer within 10 seconds."),
+        "{shown}"
+    );
+    assert!(!shown.contains("os error"), "{shown}");
+    let _ = std::fs::remove_file(&socket);
+}
