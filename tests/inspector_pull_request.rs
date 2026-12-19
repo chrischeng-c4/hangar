@@ -173,11 +173,70 @@ fn a_quiet_line_stays_inside_the_panel_at_1280() {
     assert!(bottom <= pane_bottom, "{bottom} > {pane_bottom}");
 }
 
-/// The three cases share `PATH`, which the stubs use, so they run one after
+/// On the Processes page (#64) the section is not shown and `gh` is not asked;
+/// the Overview asks.
+fn the_processes_page_asks_nothing() {
+    let scratch = Scratch::new("pr-pages");
+    let root: PathBuf = std::fs::canonicalize(&scratch.0).unwrap();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = root.join("calls");
+    let gh = bin.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho call >> '{}'\nprintf '%s' '{GH_FOUND}'\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+    let count = || {
+        std::fs::read_to_string(&calls)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // Not a checkout yet, so nothing is asked before the page is chosen.
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let file = root.join("workspaces.json");
+    std::fs::write(&file, serde_json::to_vec(&saved(&repo)).unwrap()).unwrap();
+    let agent = report("state=working:app=claude-code");
+    let mut window = keeping(
+        &file,
+        &format!("stty -echo; {agent}; read a; echo moved; read b"),
+    );
+    window.press("inspector-toggle-btn");
+    window.wait("the pages", |w| w.has("inspector-tab-processes"));
+    window.press("inspector-tab-processes");
+
+    checkout(&repo);
+    window.enter();
+    window.wait("the branch", |w| w.has("info-branch"));
+    window.settle(std::time::Duration::from_millis(800));
+    assert_eq!(count(), 0, "the Processes page asked gh");
+    assert!(!window.has("inspector-pr-line"));
+
+    window.press("inspector-tab-overview");
+    window.wait("the pull request line", |w| w.has("inspector-pr-line"));
+    assert_eq!(count(), 1, "the Overview asked gh once");
+
+    window.press("inspector-tab-processes");
+    assert!(!window.has("inspector-pr-line"));
+    assert!(!window.texts().contains("PULL REQUEST"));
+    window.settle(std::time::Duration::from_millis(800));
+    assert_eq!(count(), 1);
+}
+
+/// The cases share `PATH`, which the stubs use, so they run one after
 /// another in one test.
 #[test]
 fn the_pull_request_line_in_the_window() {
     an_agent_tab_shows_the_pull_request_from_gh();
     a_shell_tab_asks_nothing_until_an_agent_starts_in_it();
     a_quiet_line_stays_inside_the_panel_at_1280();
+    the_processes_page_asks_nothing();
 }
