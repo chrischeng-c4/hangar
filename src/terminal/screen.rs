@@ -777,7 +777,10 @@ fn convert(cell: &TermCell) -> Cell {
     } else {
         cell.c
     };
-    let extra = if cell
+    // Concealed text reads as a blank. An empty `extra` tells it from one.
+    let extra = if cell.flags.contains(Flags::HIDDEN) && !matches!(cell.c, ' ' | '\t') {
+        Some(Arc::<str>::from(""))
+    } else if cell
         .flags
         .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
         || cell.c == '\t'

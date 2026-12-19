@@ -948,7 +948,7 @@ impl Live {
     /// keyboard focus to the terminal.
     pub fn copy_bang_command(&self, cmd: &str) {
         if !cmd.is_empty() {
-            if let Err(error) = self.clipboard.set_text(cmd) {
+            if let Err(error) = self.clipboard.set_text(&links::visible_copy(cmd)) {
                 eprintln!("hangar: {error}");
             }
         }
@@ -1718,8 +1718,11 @@ impl Live {
                 }),
         );
         if command_actions {
-            for (idx, block) in shown.bang_blocks.iter().enumerate() {
-                children.push(self.bang_overlay_view(idx, block, &shown));
+            for (idx, row) in overlay_rows(&shown).into_iter().enumerate() {
+                if let Some(row) = row {
+                    let block = &shown.bang_blocks[idx];
+                    children.push(self.bang_overlay_view(idx, block, row, &shown));
+                }
             }
         }
         let failed = self
@@ -1925,6 +1928,7 @@ impl Live {
         self: &Rc<Self>,
         idx: usize,
         block: &links::VisibleBangBlock,
+        row: Option<u16>,
         shown: &Shown,
     ) -> V {
         const BUTTON: f32 = 24.;
@@ -1938,7 +1942,14 @@ impl Live {
         // Keep the targets wide without borrowing height from another row.
         let block_height = block_rows * cell_height;
         let height = (block_height - 1.).clamp(1., 24.);
-        let offset = ((block_height - height) * 0.5).floor();
+        // The buttons sit on the command, or on the free row beside it.
+        let offset = match row {
+            None => ((block_height - height) * 0.5).floor(),
+            Some(row) => {
+                (f32::from(row) - f32::from(block.start_row)) * cell_height
+                    + ((cell_height - height) * 0.5).floor()
+            }
+        };
         let top = f32::from(block.start_row) * cell_height + offset;
         let button_style = |color: Color| {
             Style::row()
@@ -2057,8 +2068,51 @@ impl Live {
                         .align(Align::Center),
                 ),
         )
-        .children([run_button, tty_button, copy_button])
+        .children(if block.runnable {
+            vec![run_button, tty_button, copy_button]
+        } else {
+            vec![copy_button]
+        })
     }
+}
+
+/// The width of the buttons and their margin at the right edge, in pixels.
+const OVERLAY_REACH: f32 = 92.;
+
+/// Where the buttons of each block go so that they cover no text: `Some(None)`
+/// on the block, `Some(Some(row))` on a free row beside it, `None` nowhere.
+fn overlay_rows(shown: &Shown) -> Vec<Option<Option<u16>>> {
+    let size = shown.snapshot.size;
+    let reach = (OVERLAY_REACH / shown.cell.width).ceil() as u16;
+    let first = usize::from(size.columns.saturating_sub(reach));
+    let free = |row: u16| {
+        shown.snapshot.row(row)[first..]
+            .iter()
+            .all(|cell| matches!(cell.character, ' ' | '\0'))
+    };
+    let mut taken = Vec::new();
+    shown
+        .bang_blocks
+        .iter()
+        .map(|block| {
+            // The rows under the buttons when they are centered on the block.
+            let rows = block.end_row - block.start_row + 1;
+            let height = (f32::from(rows) * shown.cell.height - 1.).clamp(1., 24.);
+            let inset = (f32::from(rows) * shown.cell.height - height) * 0.5;
+            let from = block.start_row + (inset / shown.cell.height) as u16;
+            let to = block.end_row - (inset / shown.cell.height) as u16;
+            if (from..=to).all(free) {
+                return Some(None);
+            }
+            let below = Some(block.end_row + 1).filter(|&row| row < size.rows);
+            let row = [below, block.start_row.checked_sub(1)]
+                .into_iter()
+                .flatten()
+                .find(|&row| !taken.contains(&row) && free(row))?;
+            taken.push(row);
+            Some(Some(row))
+        })
+        .collect()
 }
 
 fn compact_copy_icon(id: &str, size: f32) -> V {
@@ -2834,6 +2888,7 @@ mod tests {
                 start_row: 0,
                 end_row: 0,
                 command: "echo claude_ok".into(),
+                runnable: true,
             }]
         );
 

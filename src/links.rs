@@ -45,7 +45,14 @@ pub fn detect_at(
             }
         }
     }
-    detect_bang_block(transport, &logical).map(LinkTarget::BangCommand)
+    let (first_line, last_line, command) = detect_bang_block(transport, &logical)?;
+    // ⌘+Click types the command, so all of it has to be on the screen.
+    let snapshot = transport.snapshot();
+    let top = snapshot.history.saturating_sub(snapshot.scroll_offset);
+    let start = u16::try_from(first_line.checked_sub(top)?).ok()?;
+    let end = u16::try_from(last_line.checked_sub(top)?).ok()?;
+    (end < snapshot.size.rows && shows_all_of(&snapshot, start, end, &command))
+        .then_some(LinkTarget::BangCommand(command))
 }
 
 /// How far from the right edge an address can end when the program broke it:
@@ -342,11 +349,12 @@ fn has_extension_shape(candidate: &str) -> bool {
 fn detect_bang_block(
     transport: &dyn SessionTransport,
     clicked: &crate::terminal::LogicalLine,
-) -> Option<String> {
+) -> Option<(usize, usize, String)> {
     if clicked.text.trim().is_empty() {
         return None;
     }
     let mut above: Vec<String> = Vec::new();
+    let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut cursor = clicked.start_line;
     for _ in 0..MAX_BANG_BLOCK_SCAN {
         if cursor == 0 {
@@ -360,12 +368,15 @@ fn detect_bang_block(
         }
         let is_header = is_bang_header(&prev.text);
         above.push(prev.text);
+        starts.push((prev.start_line, prev.end_line));
         cursor = prev.start_line;
         if is_header {
             break;
         }
     }
     above.reverse();
+    starts.reverse();
+    starts.push((clicked.start_line, clicked.end_line));
     let clicked_idx = above.len();
     let mut lines = above;
     lines.push(clicked.text.clone());
@@ -379,10 +390,84 @@ fn detect_bang_block(
             break;
         }
         lines.push(next.text);
+        starts.push((next.start_line, next.end_line));
         next_line = next.end_line + 1;
     }
 
-    detect_bang_block_in_lines(&lines, clicked_idx)
+    // A scan that stopped at its limit may have cut the command.
+    if lines.len() - clicked_idx > MAX_BANG_BLOCK_SCAN
+        && transport
+            .logical_line(next_line)
+            .is_some_and(|l| !l.text.trim().is_empty())
+    {
+        return None;
+    }
+    let command = detect_bang_block_in_lines(&lines, clicked_idx)?;
+    let header = (0..=clicked_idx)
+        .rev()
+        .find(|&i| is_bang_header(&lines[i]))?;
+    let (end, _) = extract_bang_block_from_header(&lines, header)?;
+    Some((starts[header].0, starts[end].1, command))
+}
+
+/// Whether the screen rows `start..=end` show all of `command`: no character
+/// without a picture, no text in the color of its background, and no part
+/// below the screen.
+fn shows_all_of(snapshot: &Snapshot, start: u16, end: u16, command: &str) -> bool {
+    let cut =
+        end + 1 >= snapshot.size.rows && (snapshot.row_wrapped(end) || snapshot.scroll_offset > 0);
+    !cut && !has_unseen_character(command)
+        && (start..=end).all(|row| {
+            snapshot.row(row).iter().all(|cell| {
+                // Concealed text is read as a blank with an empty `extra`.
+                cell.extra.as_deref() != Some("")
+                    && (matches!(cell.character, ' ' | '\0') || crate::cells::is_legible(cell))
+            })
+        })
+}
+
+/// A character that changes what a program receives and has no picture of its
+/// own on the screen.
+fn has_unseen_character(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() || (c != ' ' && c.is_whitespace()) || is_invisible(c))
+}
+
+/// `command` as Copy gives it: a character without a picture is written as its
+/// number. The joiners and selectors inside an emoji stay, and so do the
+/// spaces, which ordinary Chinese and Japanese text uses.
+pub(crate) fn visible_copy(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut characters = command.chars().peekable();
+    let mut previous = ' ';
+    while let Some(c) = characters.next() {
+        let part_of_symbol = !previous.is_ascii()
+            && match c {
+                '\u{fe00}'..='\u{fe0f}' => true,
+                '\u{200d}' => characters.peek().is_some_and(|next| !next.is_ascii()),
+                _ => false,
+            };
+        if !part_of_symbol && (c.is_control() || is_invisible(c)) {
+            out.push_str(&format!("<U+{:04X}>", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+        previous = c;
+    }
+    out
+}
+
+/// Unicode `Default_Ignorable_Code_Point`, format characters and the blank
+/// braille pattern.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+        | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1345f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// A visible `! <shell command>` block on the terminal viewport, ready for
@@ -395,6 +480,8 @@ pub struct VisibleBangBlock {
     pub end_row: u16,
     /// Clean, unwrapped shell command (without the leading `"! "`).
     pub command: String,
+    /// False when the screen does not show all of `command`.
+    pub runnable: bool,
 }
 
 /// Scans the visible terminal viewport in `snapshot` for `! <shell command>`
@@ -428,10 +515,12 @@ pub fn visible_bang_blocks(snapshot: &Snapshot) -> Vec<VisibleBangBlock> {
 
         let overlaps_cursor = cursor_row.is_some_and(|cr| start_row <= cr && cr <= end_row);
         if !overlaps_cursor && !is_interactive_prompt_bang(&texts, i, end_idx) {
+            let runnable = shows_all_of(snapshot, start_row, end_row, &command);
             blocks.push(VisibleBangBlock {
                 start_row,
                 end_row,
                 command,
+                runnable,
             });
         }
         i = end_idx + 1;
@@ -972,6 +1061,7 @@ mod tests {
                 start_row: 1,
                 end_row: 1,
                 command: "gcloud auth login".into(),
+                runnable: true,
             }]
         );
     }
@@ -1079,6 +1169,7 @@ mod tests {
                 start_row: 0,
                 end_row: 1,
                 command: "gl mr merge 3844 --project foo --sha 8882f4a1b2c3d4e5 --yes".into(),
+                runnable: true,
             }]
         );
 
@@ -1094,6 +1185,7 @@ mod tests {
                 start_row: 0,
                 end_row: 1,
                 command: "gl mr merge 3844 --sha 8882f4a1b2c3 --yes".into(),
+                runnable: true,
             }]
         );
     }
@@ -1124,11 +1216,13 @@ mod tests {
                     start_row: 1,
                     end_row: 1,
                     command: "gcloud auth login".into(),
+                    runnable: true,
                 },
                 VisibleBangBlock {
                     start_row: 4,
                     end_row: 5,
                     command: "gl mr merge 3844 --sha 8882f4 --yes".into(),
+                    runnable: true,
                 },
             ]
         );

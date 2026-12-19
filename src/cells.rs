@@ -157,10 +157,29 @@ fn convert(cell: &terminal::Cell, selected: bool, search: Option<MatchKind>) -> 
         }
     }
     let mut out = surface::Cell::new(cell.character, foreground, background).flags(flags);
-    if let Some(extra) = &cell.extra {
+    // An empty `extra` marks concealed text and draws nothing.
+    if let Some(extra) = cell.extra.as_ref().filter(|extra| !extra.is_empty()) {
         out = out.with_extra(Arc::clone(extra));
     }
     out
+}
+
+/// Whether the text of `cell` can be told from its background.
+pub(crate) fn is_legible(cell: &terminal::Cell) -> bool {
+    let drawn = convert(cell, false, None);
+    let light = |color: Color| {
+        let linear = |part: u8| {
+            let value = f32::from(part) / 255.;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.0) + 0.7152 * linear(color.1) + 0.0722 * linear(color.2) + 0.05
+    };
+    let (a, b) = (light(drawn.foreground), light(drawn.background));
+    a.max(b) / a.min(b) >= 1.5
 }
 
 /// The grid for one screen using default font size and no search highlight.
