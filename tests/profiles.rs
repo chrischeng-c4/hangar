@@ -399,9 +399,14 @@ fn the_switcher_and_the_copy_list_show_icons() {
 
 fn key(w: &mut Harness, key: surface_app::Key) {
     use surface_app::{KeyStroke, Modifiers};
-    w.runtime_mut()
+    // As the platform does: what the key leaves is dispatched.
+    let outcome = w
+        .runtime_mut()
         .key_stroke(&KeyStroke::new(Some(key), Modifiers::default()), || None)
         .unwrap();
+    if let surface_app::KeyOutcome::Dispatch(event) = outcome {
+        w.runtime_mut().dispatch(event).unwrap();
+    }
     w.draw();
     w.draw();
 }
