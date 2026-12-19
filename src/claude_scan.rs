@@ -150,6 +150,18 @@ impl Scanner {
         changed
     }
 
+    /// A pass that the timer asks for, with no event behind it.
+    #[cfg(test)]
+    pub(crate) fn periodic(&self) -> Vec<SessionId> {
+        Vec::new()
+    }
+
+    /// Whether nothing is known yet of the Claude of this tab.
+    #[cfg(test)]
+    pub(crate) fn unknown(&self, _session: SessionId) -> bool {
+        false
+    }
+
     /// Whether the last pass could not ask the daemon.
     pub(crate) fn unreachable(&self) -> bool {
         self.unreachable.load(Ordering::SeqCst)
@@ -169,6 +181,17 @@ impl Scanner {
             .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
+}
+
+/// Saves the Claude ids of these daemon sessions into the workspaces `file`.
+#[cfg(test)]
+fn save_ids(
+    _status: &crate::daemon::DaemonStatus,
+    _file: &std::path::Path,
+    _default_dir: &std::path::Path,
+    _table: Table,
+) -> Result<Vec<String>, String> {
+    Err("not there yet".into())
 }
 
 /// A scanner with its timer. A pass runs at most once in each [`SCAN_INTERVAL`],
@@ -195,6 +218,16 @@ impl ScanLoop {
             }
         })?;
         Ok(Self { scanner, limiter })
+    }
+
+    /// As [`Self::start`], with its own time between the periodic passes.
+    #[cfg(test)]
+    fn start_every(
+        _period: Duration,
+        shells: Shells,
+        on_change: impl Fn(SessionId) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        Self::start(shells, on_change)
     }
 
     pub(crate) fn scanner(&self) -> &Arc<Scanner> {
@@ -447,5 +480,210 @@ mod tests {
         );
         assert_eq!(value(&a), Some(info("sess-a", None)));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_file_that_no_output_follows_is_still_found() {
+        // A tab that is not shown wakes the window once, and then no more.
+        let me = std::process::id();
+        let dir = scratch("periodic");
+        let (tx, rx) = std::sync::mpsc::channel::<SessionId>();
+        let lp = ScanLoop::start_every(Duration::from_millis(100), daemon(&[(1, me)]), move |id| {
+            let _ = tx.send(id);
+        })
+        .unwrap();
+        lp.scanner().set_dir(dir.clone());
+        let a = slot(None);
+        lp.scanner().register(1, Arc::clone(&a));
+        // No request at all.
+        fs::write(dir.join(format!("{me}.json")), br#"{"sessionId":"sess-a"}"#).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(1));
+        assert_eq!(value(&a), Some(info("sess-a", None)));
+        // Nothing changes, so the window is not woken again.
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_periodic_pass_walks_only_when_the_session_files_or_tabs_changed() {
+        let dir = scratch("stable");
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200)]));
+        let a = slot(None);
+        scanner.register(1, Arc::clone(&a));
+        assert_eq!(scanner.periodic(), vec![1]);
+        for _ in 0..5 {
+            assert!(scanner.periodic().is_empty());
+        }
+        assert_eq!(scanner.walks(), 1, "stable tabs cost no walk");
+
+        // `/clear` in the same Claude: the file has another id.
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-after-clear"}"#).unwrap();
+        assert_eq!(scanner.periodic(), vec![1]);
+        let b = slot(None);
+        fs::write(dir.join("201.json"), br#"{"sessionId":"sess-b"}"#).unwrap();
+        scanner.register(2, Arc::clone(&b));
+        assert_eq!(scanner.periodic(), vec![2]);
+        assert_eq!(scanner.walks(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tab_is_unknown_until_a_pass_could_say_what_runs_in_it() {
+        let dir = scratch("unknown");
+        fs::write(dir.join("101.json"), b"{\"sessionId\":").unwrap();
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200)]));
+        let (a, b) = (slot(None), slot(None));
+        scanner.register(1, Arc::clone(&a));
+        scanner.register(2, Arc::clone(&b));
+        assert!(scanner.unknown(1) && scanner.unknown(2));
+        scanner.scan();
+        assert!(scanner.unknown(1), "a half written file says nothing");
+        assert!(!scanner.unknown(2));
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        scanner.scan();
+        assert!(!scanner.unknown(1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    mod save {
+        use super::*;
+        use crate::daemon::DaemonStatus;
+        use serde_json::{json, Value};
+        use std::path::Path;
+
+        /// A session as protocol 1 reports it: no tab id and no binding.
+        fn session(id: u64, pid: u32, folder: &str) -> Value {
+            json!({ "id": id, "workspace": "home", "folder": folder, "branch": null,
+                    "fallback": null, "pid": pid, "exit": null, "status": null,
+                    "user_input_seq": 0 })
+        }
+
+        fn status(sessions: Vec<Value>, layout: Option<Value>) -> DaemonStatus {
+            serde_json::from_value(json!({ "protocol_version": 1, "daemon_pid": 1,
+                "uptime_secs": 1, "sessions": sessions, "layout": layout }))
+            .unwrap()
+        }
+
+        fn layout(tabs: &[(&str, u64)]) -> Value {
+            let tabs: Vec<_> = tabs
+                .iter()
+                .map(|(folder, live)| json!({ "folder": folder, "live": live }))
+                .collect();
+            json!({ "selected": 0, "workspaces": [
+                { "name": "home", "folder": null, "selected": 0, "tabs": tabs }] })
+        }
+
+        fn write(dir: &Path, tabs: Value) -> std::path::PathBuf {
+            let file = dir.join("workspaces.json");
+            let saved = json!({ "version": 1, "selected": 0, "kept": { "as": "it was" },
+                "workspaces": [{ "name": "home", "folder": null, "selected": 0, "tabs": tabs }] });
+            fs::write(&file, saved.to_string()).unwrap();
+            file
+        }
+
+        fn tabs(file: &Path) -> Value {
+            let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            assert_eq!(saved["kept"], json!({ "as": "it was" }));
+            saved["workspaces"][0]["tabs"].clone()
+        }
+
+        fn claude(dir: &Path, pid: u32, id: &str) {
+            fs::write(
+                dir.join(format!("{pid}.json")),
+                json!({ "sessionId": id }).to_string(),
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn two_tabs_of_one_folder_get_their_own_ids_by_the_layout() {
+            let dir = scratch("save-layout");
+            claude(&dir, 101, "sess-a");
+            claude(&dir, 201, "sess-b");
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "pinned": true },
+                       { "folder": "/p", "claude_session_id": "sess-old" }]),
+            );
+            // The daemon lists them in the other order.
+            let status = status(
+                vec![session(2, 200, "/p"), session(1, 100, "/p")],
+                Some(layout(&[("/p", 1), ("/p", 2)])),
+            );
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(
+                tabs(&file),
+                json!([{ "folder": "/p", "pinned": true, "claude_session_id": "sess-a" },
+                       { "folder": "/p", "claude_session_id": "sess-b" }])
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_tab_that_cannot_be_told_apart_is_reported_and_not_guessed() {
+            let dir = scratch("save-guess");
+            claude(&dir, 101, "sess-a");
+            claude(&dir, 201, "sess-b");
+            claude(&dir, 301, "sess-c");
+            let before = json!([{ "folder": "/p" }, { "folder": "/p" }, { "folder": "/q" }]);
+            let file = write(&dir, before);
+            let status = status(
+                vec![
+                    session(1, 100, "/p"),
+                    session(2, 200, "/p"),
+                    session(3, 300, "/q"),
+                ],
+                None,
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            assert_eq!(missing, ["p", "p"]);
+            // The only tab of its folder is certain.
+            assert_eq!(
+                tabs(&file),
+                json!([{ "folder": "/p" }, { "folder": "/p" },
+                       { "folder": "/q", "claude_session_id": "sess-c" }])
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn what_cannot_be_read_keeps_the_saved_id_and_a_claude_without_one_is_named() {
+            let dir = scratch("save-unreadable");
+            fs::write(dir.join("101.json"), b"{").unwrap();
+            fs::write(dir.join("201.json"), b"{").unwrap();
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "sess-kept" },
+                       { "folder": "/q", "session_name": "fix it" },
+                       { "folder": "/r", "claude_session_id": "sess-ended" }]),
+            );
+            let mut third = session(3, 300, "/r");
+            third["status"] = Value::Null;
+            let status = status(
+                vec![session(1, 100, "/p"), session(2, 200, "/q"), third],
+                None,
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            assert_eq!(missing, ["fix it"]);
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "sess-kept");
+            // Only ids are added or changed; none is taken away.
+            assert_eq!(tabs(&file)[2]["claude_session_id"], "sess-ended");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_file_that_cannot_be_read_is_an_error_and_not_all_saved() {
+            let dir = scratch("save-no-file");
+            let status = status(vec![session(1, 100, "/p")], None);
+            assert!(
+                save_ids(&status, &dir.join("none.json"), &dir, three_trees())
+                    .is_err_and(|why| why.contains("none.json"))
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
