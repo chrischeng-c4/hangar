@@ -91,11 +91,13 @@ impl Io {
         let count = self.buffer.len();
         if count > 0 {
             let sender = || self.process.foreground_job(&self.shared.master);
-            let replies = self
-                .shared
-                .screen
-                .lock()
-                .advance(&mut self.parser, &self.buffer, sender);
+            let replies =
+                self.shared
+                    .screen
+                    .lock()
+                    .advance(&mut self.parser, &self.buffer, sender, || {
+                        self.shared.typed()
+                    });
             self.shared.queue_replies(&replies);
         }
         if at_end {

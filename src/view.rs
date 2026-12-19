@@ -143,7 +143,7 @@ fn styled_text(content: &str, style: Style) -> V {
     View::new(Node::new(Role::Text, content).text(content).styled(style))
 }
 
-fn type_style(size: f32, color: Color, family: &str) -> Style {
+pub(crate) fn type_style(size: f32, color: Color, family: &str) -> Style {
     let line = match size {
         size if size >= 14. => 20.,
         size if size >= 13. => 18.,

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::live::SessionId;
 use crate::rush_bridge::{self, RushBridge, RushDirs, TelemetrySnapshot};
 use crate::terminal::{
-    DefaultColors, ExitStatus, Position, ProgramStatus, Snapshot, SpawnOptions, Terminal,
+    DefaultColors, ExitStatus, Position, ProgramStatus, Prompt, Snapshot, SpawnOptions, Terminal,
 };
 use crate::transport::{self, InProcessTransport, SessionTransport};
 use crate::{folder, git_head, look, wake};
@@ -272,6 +272,13 @@ pub(crate) enum DaemonRequest {
     ProgramStatus {
         id: SessionId,
     },
+    PromptState {
+        id: SessionId,
+    },
+    TypeAtPrompt {
+        id: SessionId,
+        line: String,
+    },
     AcknowledgeStatus {
         id: SessionId,
     },
@@ -312,6 +319,7 @@ pub(crate) enum DaemonResponse {
     TailLines { lines: Vec<String> },
     Text { text: String },
     ProgramStatus(ProgramStatusReply),
+    Prompt { prompt: Prompt },
     Telemetry { snapshot: Option<TelemetrySnapshot> },
     ShutdownAck,
 }
@@ -1370,6 +1378,25 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             state.close_session(id);
             DaemonResponse::Ok
         }
+        DaemonRequest::PromptState { id } => match state.get_managed(id) {
+            Some(session) => DaemonResponse::Prompt {
+                prompt: session.transport.prompt(),
+            },
+            None => DaemonResponse::Error {
+                message: format!("unknown session {id}"),
+            },
+        },
+        DaemonRequest::TypeAtPrompt { id, line } => match state.get_managed(id) {
+            Some(session) => match session.transport.type_at_prompt(&line) {
+                Ok(prompt) => DaemonResponse::Prompt { prompt },
+                Err(err) => DaemonResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            None => DaemonResponse::Error {
+                message: format!("unknown session {id}"),
+            },
+        },
         DaemonRequest::TelemetrySnapshot => DaemonResponse::Telemetry {
             snapshot: state.telemetry_snapshot(),
         },

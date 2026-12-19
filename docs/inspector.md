@@ -21,7 +21,7 @@ The panel part of #63 is in the code (`src/inspector.rs`). Where the sections be
 - **Auto-Ask** is in the panel of shell tabs too, because it is the way to the tab settings.
 - **Not done**: the polite live region of the status line (6.4). Surface has no API for it.
 - **Changes line**: git runs on a thread of its own, only for the shown folder, at most once in 10 seconds, with a time limit of 10 seconds and without external helpers. It counts against `HEAD`. A folder without changes or without a repository has no line.
-- **Not in #63**: "Start Claude" and "Resume recent session" (#75). The Processes page (#64, section 3.1.6) and the pull request line (#65, section 3.2) are done.
+- **Not in #63**, done later: "Start Claude" and "Resume recent session" (#75, section 4), the Processes page (#64, section 3.1.6) and the pull request line (#65, section 3.2).
 
 ## 1. What the Inspector shows
 
@@ -46,8 +46,8 @@ Every panel has one status line at the top, in the same place for every state, w
 
 Shell tabs have no status line and no pages (#63). Their content is:
 
-- **Start agent**: a "Start Claude" button with a session name field (#75, section 4). **Planned.**
-- **Resume recent session**: one line per recent Claude Code session of the folder. The data can come from `claude_session::find_latest_assistant_turn_in` (`src/claude_session.rs:261`), which reads the project folder. **Planned.** No list function exists today.
+- **Start agent**: a "Start Claude" button with a session name field (#75, section 4). **Today** (`src/start_claude.rs`, `src/start_claude_view.rs`).
+- **Resume recent session**: one line per recent Claude Code session of the folder (#75, section 4.4). **Today.**
 - **Changes**: one line, as above. **Planned.**
 - **Resources**: total processes, CPU and memory of the tab. **Planned** as an Inspector line; the totals are **today**.
 
@@ -236,9 +236,16 @@ pub enum Status { Ready(Lookup), Pending }
 | 3 | The workspace has no `<workspace>:console` tab yet: `<workspace>:console` | workspace `weave`, no console tab gives `weave:console` | Names of all open tabs, in all workspaces |
 | 4 | Otherwise: `<workspace>:<folder name>`. If the folder name equals the workspace name, use the branch name | workspace `checkout-platform`, folder `web-checkout` gives `checkout-platform:web-checkout`; folder `hangar` in workspace `hangar` on branch `feat/x` gives `hangar:feat/x` | Folder name, then branch (decided) |
 
-**Numbering.** If another open tab, in any workspace, already has the proposed name, a number is added (`-2`, then `-3`, and so on; the comparison ignores upper and lower case). The numbered design is artboard `Shell/Start-claude-numbered`.
+**Numbering.** If another open tab, in any workspace, already has the proposed name, a number is added (`-2`, then `-3`, and so on; the comparison ignores upper and lower case). The tab's own name does not count. The numbered design is artboard `Shell/Start-claude-numbered`, with a note that names the other tab.
 
-**Edit.** The user can change the name before the start. A changed name is the name that is used (criterion 3). An empty name starts Claude without `--name` (criterion 3).
+**Details.**
+- The name "of another tab" is its session name (`Session.session_name`).
+- The name a tab had before (rule 1) is kept in `Session.former_name` when Claude Code reports a name, and saved as `SavedTab.former_name` when the tab no longer has that name.
+- A linked worktree is a folder whose `.git` is a file that points into `.git/worktrees/`. A submodule is not one. The worktree name is the name of that folder.
+- Rule 4 without a folder name uses the branch; without both, the name is the workspace name alone.
+- Characters that the name may not hold (section 4.2) are removed from a proposal, and it is cut to the length limit.
+
+**Edit.** The user can change the name before the start. A changed name is the name that is used (criterion 3). An empty name, or one of spaces only, starts Claude without `--name` (criterion 3). The changed name belongs to its tab and is not saved. The field does not take focus by itself.
 
 **Out of scope.** Names for Codex and agy. Renaming a session that is already running.
 
@@ -246,10 +253,10 @@ pub enum Status { Ready(Lookup), Pending }
 
 The name is typed into the tab's PTY as one line. Quoting protects against the shell, and the rules below protect against everything else.
 
-1. **Refuse control characters.** A line break, a carriage return or a tab in the name would send the line early or run a second command. The name field refuses these characters. Length limit: open (section 9). `src/claude_session.rs` has a private limit of 128 bytes for session ids (`MAX_SESSION_ID_LEN`).
-2. **Quote in single quotes.** Inside single quotes the shell does not expand `$`, backticks, `;`, `|`, `&` or spaces. A single quote inside the name is written as `'\''`.
-3. **Use `--name=` with the value attached.** A name that starts with `-` must not be read as an option. `--name=-n` gives the value `-n`. **To check in #75:** the installed `claude` accepts the `--name=VALUE` form, and rush, zsh and bash quote the line the same way. This check is part of #75 (section 9).
-4. **Send one line.** The line is written to the PTY once, followed by one Enter. The name is not written in parts.
+1. **Refuse control characters.** All of C0, DEL, C1, the line and paragraph separators (U+2028, U+2029) and the characters that change the direction of text are refused. The field drops them, also from pasted text. The line is checked again right before it is written, by the process that writes it. **Length limit: 128 bytes of UTF-8.**
+2. **Quote in single quotes.** Inside single quotes the shell does not expand `$`, backticks, `;`, `|`, `&`, `!` or spaces. A single quote inside the name is written as `'\''`.
+3. **Use `--name=` with the value attached.** A name that starts with `-` must not be read as an option. `--name=-n` gives the value `-n`.
+4. **Send one line.** The line and one Enter are written to the PTY in one write. A failed request to `hangard` is not sent again, because it may have arrived.
 
 | Name typed | Line sent to the shell |
 |---|---|
@@ -260,13 +267,46 @@ The name is typed into the tab's PTY as one line. Quoting protects against the s
 | `-n` | `claude --name='-n'` |
 | empty | `claude` |
 
-The test in section 7 runs the built line through `sh -c` with a stub `claude` that prints its argv. It checks that each name arrives as one argument and that nothing else runs.
+Checked with a stub `claude` in `/bin/sh`, zsh, bash and rush (`tests/start_claude_shells.rs`): each name of the table arrives as one argument and nothing else runs. The installed `claude` (2.1.353) lists `-n, --name <name>` in its help and accepts `--name=-n --version`; no session was started.
 
-### 4.3 When the button is there
+### 4.3 When the button can be used
 
-The button is shown only for a shell tab that shows its prompt. It is disabled when a program is running in the tab, and when it is not certain that the prompt is empty (criterion 5). rush emits OSC 133 `A`, the prompt mark (confirmed in its source). How to see that text was typed is open for #75 (section 9).
+The button is there for a shell tab. It is enabled only when it is certain that the tab shows its prompt, no program runs in the foreground and nothing is typed. When that is not certain it is disabled, and its accessible name says why.
 
-After the start, the panel shows the agent content, and keyboard focus goes to the terminal (criterion 6).
+The process that holds the PTY decides (the window for its own shells, `hangard` for a tab of the daemon), in `Terminal::prompt` (`src/terminal/prompt.rs`). All of these must hold:
+
+1. The shell marked the end of its prompt (OSC 133 `B`). Marks `A`, `C`, `D` and a reset take it back.
+2. Nothing was written to the terminal since that mark: keys, pasted text, history arrows, control input, auto-Ask.
+3. The mark counts only if the last input before it ended a line: it ended with Enter (not Alt+Enter) or was Ctrl+C. Text typed while a command ran keeps the button off until Enter.
+4. The shell itself is in the foreground, the tty is not in line or echo mode, bracketed paste is on and the alternate screen is off.
+5. The cursor line is as it was at the mark, and nothing follows the cursor. A resize does not change this.
+6. 200 ms have passed since the mark, so that input that waited for the shell has started.
+
+The click does not trust the drawn button. The holder of the PTY checks all of this again and writes the line in one step, with its input locked.
+
+| State | Accessible name |
+|---|---|
+| Ready | `Start Claude` |
+| No mark seen (zsh or bash without shell integration, or a shell that marks only OSC 133 `A`) | `Start Claude unavailable: this shell does not mark the end of its prompt` |
+| A program in the foreground, or not at the prompt | `Start Claude unavailable: a program is running in this tab` |
+| Something typed | `Start Claude unavailable: something is typed at the prompt; press Enter or Ctrl+C` |
+| Not yet settled or not certain | `Start Claude unavailable: the prompt is not ready` |
+| Shell ended | `Start Claude unavailable: the shell has ended` |
+| `hangard` of an older version | `Start Claude unavailable: the background session is from an older Hangar` |
+
+Limits: a program that the shell runs inside itself (a built-in `read`) and prints a forged mark while it also turns on raw mode and bracketed paste is not told apart. Deleting typed text with Backspace does not enable the button again; Enter or Ctrl+C does. A shell that draws text to the right of the cursor at an empty prompt, such as a right prompt, keeps the button off.
+
+After the start, keyboard focus is in the terminal, and the panel shows the agent content when the report arrives. When `claude` is not installed, the shell shows its own error.
+
+### 4.4 Resume a recent session
+
+The panel lists up to 3 Claude Code sessions of the tab's folder, newest first, from `~/.claude/projects/<folder>/*.jsonl`. A background thread reads at most 2000 entries of that directory, opens at most 10 files, and reads at most 64 KiB from the start and 64 KiB from the end of each. A session whose transcript names another folder is left out. The line shows the session's title (its custom name, agent name or generated title, else its branch, else the start of its id) and its age. Without a session there is no heading.
+
+A session that another open tab holds (its `claude_session_id`, in any workspace, also a tab that waits to resume it) is not listed, so that it is not opened twice. It is left out before the limit of 3, so older sessions move up, and it is listed again when that tab no longer has it. The click checks this again and types nothing when another tab has the session by then.
+
+Limits: only the tabs of this window are known. A Claude Code session outside Hangar is not detected, nor is one in a tab that was closed and can still be brought back. A session that just started is known only when its tab reports it.
+
+**Resume** types `claude --resume <id>` under the same rules as Start Claude (4.3). The id must pass `claude_session::is_valid_session_id` and must not start with `-`.
 
 ## 5. What is saved over a restart (#63 criterion 5, #74)
 
@@ -325,8 +365,9 @@ Design ids from the canvas, and the ids used in code today:
 | Panel | `inspector-pane` | none | `inspector-pane` |
 | Overview tab | `tab-overview` | `inspector-tab-overview` | keep |
 | Processes tab | none | `inspector-tab-processes` | keep |
-| Start button | none | none | `inspector-start-claude` |
-| Session name field | none | none | `inspector-session-name` |
+| Start button | `inspector-start-claude` | `inspector-start-claude` | keep |
+| Resume button | none | `inspector-resume-0` to `-2` | keep |
+| Session name field | `inspector-session-name` | `inspector-session-name` | keep |
 | Pull request line | none | none | `inspector-pr-line` |
 | Processes list | none | `inspector-processes` | keep |
 | Branch chip | none (the approved design has no id) | `info-branch` (`src/view.rs`, `context_row`) | keep |
@@ -413,9 +454,9 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 
 ### 9.2 Still open
 
-1. **Length limit for a session name** (4.2). To be set in #75.
-2. **How to tell that text is typed at the prompt** (4.3). To be found in #75. Until then the button is disabled when unsure.
-3. **`claude --name=VALUE` and the quoting in rush, zsh and bash** (4.2). To be checked with the installed tools in #75.
+1. **Length limit for a session name**: 128 bytes (4.2, #75).
+2. **How to tell that text is typed at the prompt**: 4.3 (#75).
+3. **`claude --name=VALUE` and the quoting**: checked in #75 (4.2).
 4. **Pull request types** (3.2). If the types of `src/pull_request.rs` change, section 3.2 changes too.
 5. **macOS calls for arguments and listening ports** (3.1). Verified on 2026-12-19 with a real child process (3.1, last paragraph).
 6. **Panel hiding width** (1.3). Settled in #63: 1116 px at the default 13 px font.

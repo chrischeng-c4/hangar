@@ -149,6 +149,9 @@ pub(crate) struct SavedTab {
     /// Optional Claude Code / user session name (e.g. from `/rename`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// The last session name the tab had, also after its Claude Code ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub former_name: Option<String>,
     /// Last known tab status (`"running"` / `"waiting"` / `"done"` / `"failed"` / `"idle"`).
     #[serde(default, alias = "status", skip_serializing_if = "Option::is_none")]
     pub last_status: Option<String>,
@@ -402,6 +405,7 @@ mod tests {
                     pinned: false,
                     claude_session_id: None,
                     session_name: None,
+                    former_name: None,
                     last_status: None,
                     task_summary: None,
                     features: FeatureOverrides::default(),

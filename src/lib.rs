@@ -44,6 +44,10 @@ pub mod rush_bridge;
 mod sample;
 mod sessions;
 pub mod sort;
+pub mod start_claude;
+#[cfg(test)]
+mod start_claude_tests;
+mod start_claude_view;
 mod store;
 mod strip;
 pub mod sys_metrics;
@@ -297,6 +301,10 @@ fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    session.former_name = saved
+        .former_name
+        .clone()
+        .or_else(|| session.session_name.clone());
     session.features = saved.features;
 }
 
@@ -549,6 +557,8 @@ pub struct Session {
     pub claude_session_id: Option<String>,
     /// Active or restored Claude Code / user session name (e.g. from `/rename`), if any.
     pub session_name: Option<String>,
+    /// The last session name the tab had, for Start Claude.
+    former_name: Option<String>,
     /// Only temporary interactive PTYs have a parent. Never persist them.
     tty_parent: Option<SessionId>,
     /// True while an auto-resumed `claude --resume <id>` is booting on startup,
@@ -592,6 +602,7 @@ impl Session {
             last_active_seq: 0,
             claude_session_id: None,
             session_name: None,
+            former_name: None,
             tty_parent: None,
             resume_pending: false,
             restored_status_pending: false,
@@ -1010,6 +1021,7 @@ pub struct Hangar {
     inspector_page: process_page::InspectorPage,
     /// The changed files of the folders that the Inspector showed.
     changes: std::collections::HashMap<PathBuf, inspector::Changes>,
+    shell_panel: start_claude::ShellPanel,
     /// The pull request answer of the tab that the Inspector shows.
     pull_line: Option<pull_line::Line>,
     /// What the time is, for the status line.
@@ -1082,6 +1094,7 @@ impl Hangar {
             inspector_open: false,
             inspector_page: Default::default(),
             changes: Default::default(),
+            shell_panel: Default::default(),
             pull_line: None,
             clock: Rc::new(Instant::now),
             filter_focused: Cell::new(false),
@@ -1794,6 +1807,11 @@ impl Hangar {
             pinned: session.pinned,
             claude_session_id: session.claude_session_id.clone(),
             session_name: session.session_name.clone(),
+            // Only when it says more than the name does.
+            former_name: session
+                .former_name
+                .clone()
+                .filter(|former| session.session_name.as_ref() != Some(former)),
             last_status: (session.status != Status::Idle)
                 .then(|| status_str(session.status).to_owned()),
             task_summary: session.task_summary.clone(),
@@ -1839,6 +1857,7 @@ impl Hangar {
                     pinned: false,
                     claude_session_id: None,
                     session_name: None,
+                    former_name: None,
                     last_status: None,
                     task_summary: None,
                     features: FeatureOverrides::default(),
@@ -2049,6 +2068,9 @@ impl Hangar {
             session.progress = next.progress;
             session.subtasks = next.subtasks;
             session.claude_session_id = next.claude_session_id;
+            if next.session_name.is_some() {
+                session.former_name.clone_from(&next.session_name);
+            }
             session.session_name = next.session_name;
             session.resume_pending = next.resume_pending;
             session.restored_status_pending = next.restored_status_pending;
@@ -2619,6 +2641,7 @@ fn window(
                 counter.want(folder);
             }
         });
+        start_claude_view::watch(cx, state, set_state, &sessions);
         process_page::watch(state, Rc::clone(&sessions));
         cx.receive(ticks, move |()| set_state.update(|_| {}));
         cx.receive(counts, move |(folder, changes)| {
@@ -3474,6 +3497,9 @@ fn snapshot_live_session(session: &mut Session, sessions: &Sessions) {
     session.progress = next.progress;
     session.subtasks = next.subtasks;
     session.claude_session_id = next.claude_session_id;
+    if next.session_name.is_some() {
+        session.former_name.clone_from(&next.session_name);
+    }
     session.session_name = next.session_name;
     session.resume_pending = next.resume_pending;
     session.restored_status_pending = next.restored_status_pending;
@@ -4593,7 +4619,10 @@ fn shortcuts(
     }
     // Fallback when focus is outside a text field. The terminal's own
     // hidden IME field handles clipboard chords in Live::input_view.
-    if state.with(|hangar| !hangar.has_modal_open() && !hangar.search_open) {
+    // Not while the session name field has the chord.
+    if state.with(|hangar| {
+        !hangar.has_modal_open() && !hangar.search_open && !hangar.shell_panel.chord_in_field.take()
+    }) {
         let ui_copy = ui.clone();
         shortcuts.push(Shortcut::new(
             key("c"),
@@ -6435,6 +6464,7 @@ mod tests {
                         pinned: false,
                         claude_session_id: None,
                         session_name: None,
+                        former_name: None,
                         last_status: None,
                         task_summary: None,
                         features: FeatureOverrides::default(),
@@ -6445,6 +6475,7 @@ mod tests {
                         pinned: false,
                         claude_session_id: None,
                         session_name: None,
+                        former_name: None,
                         last_status: None,
                         task_summary: None,
                         features: FeatureOverrides::default(),
@@ -7175,6 +7206,7 @@ mod tests {
                         pinned: false,
                         claude_session_id: None,
                         session_name: None,
+                        former_name: None,
                         last_status: None,
                         task_summary: None,
                         features: FeatureOverrides::default(),
@@ -7185,6 +7217,7 @@ mod tests {
                         pinned: true,
                         claude_session_id: None,
                         session_name: None,
+                        former_name: None,
                         last_status: None,
                         task_summary: None,
                         features: FeatureOverrides::default(),
@@ -7195,6 +7228,7 @@ mod tests {
                         pinned: true,
                         claude_session_id: None,
                         session_name: None,
+                        former_name: None,
                         last_status: None,
                         task_summary: None,
                         features: FeatureOverrides::default(),
@@ -7232,6 +7266,7 @@ mod tests {
                         pinned: false,
                         claude_session_id: Some("uuid-1111-aaaa".to_owned()),
                         session_name: Some("  qa:console  ".to_owned()),
+                        former_name: None,
                         last_status: Some("waiting".to_owned()),
                         task_summary: Some("Approve migration".to_owned()),
                         features: FeatureOverrides::default(),
@@ -7242,6 +7277,7 @@ mod tests {
                         pinned: false,
                         claude_session_id: Some("bad; rm -rf /".to_owned()),
                         session_name: Some("   ".to_owned()),
+                        former_name: None,
                         last_status: Some("done".to_owned()),
                         task_summary: None,
                         features: FeatureOverrides::default(),

@@ -25,6 +25,7 @@
 //! is called, however much output arrives.
 
 mod io;
+mod prompt;
 mod pty;
 mod screen;
 mod shell;
@@ -43,6 +44,7 @@ use std::time::Duration;
 
 use alacritty_terminal::sync::FairMutex;
 
+pub use prompt::Prompt;
 pub use shell::{default_shell, resolve_shell, Shell, ShellError, SHELL_VARIABLE};
 pub use snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
@@ -162,10 +164,38 @@ fn clamp(columns: u16, rows: u16) -> Size {
     }
 }
 
-#[derive(Default)]
 struct Input {
     bytes: VecDeque<u8>,
     closed: bool,
+    /// How many writes there were.
+    seq: u64,
+    /// The last write left no line started.
+    ends_line: bool,
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            closed: false,
+            seq: 0,
+            // Nothing typed yet.
+            ends_line: true,
+        }
+    }
+}
+
+impl Input {
+    /// Queues bytes that a user or a program on their behalf sends. The
+    /// answers to terminal queries do not count.
+    fn take(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.bytes.extend(bytes);
+        self.seq += 1;
+        self.ends_line = prompt::ends_line(bytes);
+    }
 }
 
 /// What the I/O thread and the handle both use.
@@ -189,6 +219,12 @@ struct Shared {
 impl Shared {
     fn input(&self) -> MutexGuard<'_, Input> {
         self.input.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The count of writes, and whether the last left no line started.
+    fn typed(&self) -> (u64, bool) {
+        let input = self.input();
+        (input.seq, input.ends_line)
     }
 
     fn notify(&self) {
@@ -227,7 +263,7 @@ impl Shared {
         if input.bytes.len() + bytes.len() > INPUT_LIMIT {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        input.bytes.extend(bytes);
+        input.take(bytes);
         drop(input);
         self.queue.wake();
         Ok(())
@@ -486,7 +522,7 @@ impl Drop for Terminal {
 pub(crate) fn snapshot_from_vt(columns: u16, rows: u16, bytes: &[u8]) -> Snapshot {
     let mut screen = screen::Screen::new(clamp(columns, rows), 0, None);
     let mut parser = screen::Parser::default();
-    screen.advance(&mut parser, bytes, || None);
+    screen.advance(&mut parser, bytes, || None, || (0, true));
     (*screen.snapshot()).clone()
 }
 
