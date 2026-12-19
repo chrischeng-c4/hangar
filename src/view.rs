@@ -261,11 +261,12 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
     if let Some(sessions) = ui {
         sessions.show(app.shown_live());
     }
-    let body = group(
-        "",
-        Style::row().grow(1.).clip(true),
-        [sidebar(app, state, ui), main_area(app, state, ui)],
-    );
+    // The body gives up height, so that a tall panel cannot push the
+    // shortcut bar out of a low window.
+    let body = Node::new(Role::Group, "")
+        .styled(Style::row().grow(1.).clip(true))
+        .shrink_to_fit_height();
+    let body = View::new(body).children([sidebar(app, state, ui), main_area(app, state, ui)]);
     View::new(
         Node::new(Role::Window, "hangar").id("window").styled(
             Style::column()
@@ -854,11 +855,13 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
     // this, many tabs would widen the terminal beyond the window.
     let column = Node::new(Role::Group, "")
         .styled(Style::column().grow(1.).clip(true))
-        .shrink_to_fit_width();
+        .shrink_to_fit_width()
+        .shrink_to_fit_height();
     let main = Node::new(Role::Group, "Sessions")
         .id("main")
         .styled(Style::row().grow(1.).clip(true))
-        .shrink_to_fit_width();
+        .shrink_to_fit_width()
+        .shrink_to_fit_height();
     View::new(main).children([View::new(column).children(children), pad(MARGIN)])
 }
 
@@ -868,20 +871,18 @@ fn beside_inspector(app: &Hangar, session: &Session, body: Vec<V>, state: Shared
     let column = Node::new(Role::Group, "")
         .styled(Style::column().grow(1.).clip(true))
         .shrink_to_fit_width();
-    let panel = group(
-        "",
-        Style::column().width(Length::Px(inspector::WIDTH)),
-        [inspector::panel(app, session, state, ui), gap(4.)],
-    );
-    group(
-        "",
-        Style::row().grow(1.).clip(true),
-        [
-            View::new(column).children(body),
-            pad(inspector::SPACE),
-            panel,
-        ],
-    )
+    let panel = Node::new(Role::Group, "")
+        .styled(Style::column().width(Length::Px(inspector::WIDTH)))
+        .shrink_to_fit_height();
+    let panel = View::new(panel).children([inspector::panel(app, session, state, ui), gap(4.)]);
+    let row = Node::new(Role::Group, "")
+        .styled(Style::row().grow(1.).clip(true))
+        .shrink_to_fit_height();
+    View::new(row).children([
+        View::new(column).children(body),
+        pad(inspector::SPACE),
+        panel,
+    ])
 }
 
 /// A block above the terminal pane or the pane itself, 8px from the sides.

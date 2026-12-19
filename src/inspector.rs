@@ -8,7 +8,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use surface::{Align, Color, Length, Node, Role, Style};
+use surface::{Align, Color, Edges, Length, Node, Role, Style};
+use surface_app::View;
 use surface_material::MaterialSymbol;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -31,12 +32,19 @@ use crate::{
 
 /// The width of the panel.
 pub(crate) const WIDTH: f32 = 320.;
+/// The space inside the panel around its parts.
+const PADDING: f32 = 16.;
+/// The width of the parts.
+const CONTENT: f32 = WIDTH - 2. * PADDING;
+/// Between the icon, the title and the close button.
+const HEADER_GAP: f32 = 10.;
 /// The space between the terminal and the panel.
 pub(crate) const SPACE: f32 = 8.;
 /// The panel hides when the terminal would get fewer columns than this.
 const MIN_COLUMNS: f32 = 60.;
-/// The sidebar, the margin of the window and the inset of the terminal.
-const BESIDE: f32 = 264. + 8. + 16.;
+/// The sidebar, the margin of the window, the inset of the terminal pane and
+/// the padding inside it.
+const BESIDE: f32 = 264. + 8. + 16. + 32.;
 /// A cell of the terminal font is this share of the font size wide.
 const CELL: f32 = 0.6;
 
@@ -86,6 +94,47 @@ pub(crate) fn one_line(text: &str, columns: usize) -> String {
         width += grapheme.width();
         if width > columns {
             return format!("{}…", &line[..start]);
+        }
+    }
+    line
+}
+
+/// A little more than the width of `grapheme` in the UI font, in parts of
+/// the font size. Surface cannot measure or elide a text while a view is
+/// built.
+fn advance(grapheme: &str) -> f32 {
+    match grapheme.chars().next().unwrap_or(' ') {
+        ' ' => 0.27,
+        'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.31,
+        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '/' | '"' => 0.42,
+        'm' | 'w' => 0.88,
+        'M' | 'W' => 1.0,
+        '@' => 1.1,
+        '%' => 1.0,
+        '0'..='9' => 0.6,
+        'A'..='Z' => 0.72,
+        'a'..='z' => 0.56,
+        c if c.is_ascii() => 0.66,
+        c if u32::from(c) >= 0x1f000 => 1.35,
+        _ if grapheme.width() > 1 => 1.02,
+        _ => 0.92,
+    }
+}
+
+/// `text` as one line that is at most `width` pixels wide at `size`.
+pub(crate) fn fitted(text: &str, width: f32, size: f32) -> String {
+    let line = one_line(text, WHOLE);
+    let room = width / size;
+    let mut used = 0.;
+    // Where to cut, so that the ellipsis still fits.
+    let mut cut = 0;
+    for (start, grapheme) in line.grapheme_indices(true) {
+        used += advance(grapheme);
+        if used > room {
+            return format!("{}…", line[..cut].trim_end());
+        }
+        if used <= room - 1. {
+            cut = start + grapheme.len();
         }
     }
     line
@@ -269,7 +318,7 @@ fn heading(title: &str) -> V {
 fn section(title: &str, lines: impl IntoIterator<Item = V>) -> V {
     group(
         "",
-        Style::column().gap(6.).clip(true),
+        Style::column().gap(6.),
         [heading(title)].into_iter().chain(lines),
     )
 }
@@ -312,7 +361,9 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let title = medium(&one_line(session.display_name(), 22), 14., ON_SURFACE);
+    // Beside the icon and the close button, and the mark of a session name.
+    let room = CONTENT - 2. * 32. - 2. * HEADER_GAP - if named.is_some() { 22. } else { 0. };
+    let title = medium(&fitted(session.display_name(), room, 14.), 14., ON_SURFACE);
     let title = match named {
         Some(name) => inline(
             4.,
@@ -325,7 +376,7 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
     };
     let words = group(
         "",
-        Style::column().clip(true),
+        Style::column().grow(1.).clip(true),
         [
             title,
             part(
@@ -345,8 +396,8 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
     .on_press(close_inspector(state, ui));
     group(
         "",
-        Style::row().gap(10.).align(Align::Center),
-        [circle, words, spacer(), close],
+        Style::row().gap(HEADER_GAP).align(Align::Center),
+        [circle, words, close],
     )
 }
 
@@ -418,8 +469,13 @@ fn status_line(app: &Hangar, session: &Session) -> Option<V> {
         lines.push(part(
             "inspector-status-detail",
             &one_line(message, WHOLE),
-            Style::row().clip(true),
-            [mono(&one_line(message, 30), 12., ON_SURFACE)],
+            Style::row(),
+            // The mono font is 0.6 of its size wide.
+            [mono(
+                &one_line(message, ((CONTENT - 24.) / 7.2) as usize - 1),
+                12.,
+                ON_SURFACE,
+            )],
         ));
     }
     Some(part(
@@ -429,7 +485,6 @@ fn status_line(app: &Hangar, session: &Session) -> Option<V> {
             .gap(6.)
             .padding(12.)
             .radius(16.)
-            .clip(true)
             .background(fill),
         lines,
     ))
@@ -438,14 +493,12 @@ fn status_line(app: &Hangar, session: &Session) -> Option<V> {
 /// The most of a text that a screen reader gets; the panel shows less.
 const WHOLE: usize = 500;
 
-const PROGRESS_WIDTH: f32 = 224.;
-
 fn progress_bar(percent: u8) -> V {
     let percent = percent.min(100);
     let fill = group(
         "",
         Style::row()
-            .width(Length::Px(PROGRESS_WIDTH * f32::from(percent) / 100.))
+            .width(Length::Percent(f32::from(percent) / 100.))
             .height(Length::Px(6.))
             .radius(3.)
             .background(RUNNING),
@@ -454,10 +507,9 @@ fn progress_bar(percent: u8) -> V {
     let track = group(
         "",
         Style::row()
-            .width(Length::Px(PROGRESS_WIDTH))
+            .grow(1.)
             .height(Length::Px(6.))
             .radius(3.)
-            .clip(true)
             .background(SURFACE_HIGH),
         [fill],
     );
@@ -488,8 +540,8 @@ fn task(session: &Session) -> Option<V> {
         part(
             "info-task-summary",
             &title,
-            Style::row().clip(true),
-            [text(&one_line(&title, 32), 13., ON_SURFACE)],
+            Style::row(),
+            [text(&fitted(&title, CONTENT, 13.), 13., ON_SURFACE)],
         )
     });
     let progress = session.progress.map(progress_bar);
@@ -569,7 +621,7 @@ fn resources(app: &Hangar, session: &Session) -> Option<V> {
         lines.push(part(
             "info-sys-tree",
             &line,
-            Style::row().clip(true),
+            Style::row(),
             [text(&line, 13., ON_SURFACE_VARIANT)],
         ));
     }
@@ -633,10 +685,16 @@ fn auto_ask(app: &Hangar, state: Shared, ui: &Ui) -> V {
     group("", Style::row(), [pill, spacer()])
 }
 
-/// The panel of `session`. A part without data is not there at all.
+/// The panel of `session`. A part without data is not there at all. The
+/// header stays; the parts below it scroll in a low window.
 pub(crate) fn panel(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
     let tab = tab_of(session, ui);
-    let mut parts = vec![header(session, tab.as_ref(), state, ui)];
+    let head = group(
+        "",
+        Style::column().padding(PADDING).shrink(0.),
+        [header(session, tab.as_ref(), state, ui)],
+    );
+    let mut parts = Vec::new();
     parts.extend(status_line(app, session));
     parts.extend(task(session));
     parts.extend(subtasks(session));
@@ -645,16 +703,36 @@ pub(crate) fn panel(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> 
     if session.tty_parent.is_none() {
         parts.push(auto_ask(app, state, ui));
     }
-    part(
-        "inspector-pane",
-        "Inspector",
-        Style::column()
-            .width(Length::Px(WIDTH))
-            .padding(16.)
-            .gap(16.)
-            .radius(16.)
-            .clip(true)
-            .background(DIALOG),
+    let below = Edges {
+        left: PADDING,
+        right: PADDING,
+        bottom: PADDING,
+        top: 0.,
+    };
+    let content = group(
+        "",
+        Style::column().padding_edges(below).gap(PADDING).shrink(0.),
         parts,
-    )
+    );
+    let body = Node::new(Role::Group, "Inspector parts")
+        .id("inspector-scroll")
+        .styled(Style::column().grow(1.).clip(true))
+        .shrink_to_fit_height();
+    let body = View::new(body)
+        .children([content])
+        .on_scroll_input(|_| None)
+        .vertical_touch_scroll()
+        .accessibility_scroll_pages();
+    let pane = Node::new(Role::Group, "Inspector")
+        .id("inspector-pane")
+        .styled(
+            Style::column()
+                .width(Length::Px(WIDTH))
+                .grow(1.)
+                .radius(16.)
+                .clip(true)
+                .background(DIALOG),
+        )
+        .shrink_to_fit_height();
+    View::new(pane).children([head, body])
 }

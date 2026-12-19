@@ -16,7 +16,7 @@ The panel part of #63 is in the code (`src/inspector.rs`). Where the sections be
 
 - **Done**: the panel (320 px), the button in the context row, `⌘I`, the close button, the status line with the elapsed time, the task, sub-tasks, changes, resources and Auto-Ask, the saved `inspector_open`, and the hiding below 60 columns. The elapsed time is `Session.status_since`; `Session.reported` says whether there is a report.
 - **Elapsed time after a re-attach**: `hangard` keeps no time of the state change, so the time counts from the re-attach.
-- **Narrow window**: the panel shows from a window width of 1084 px at the default 13 px font. A cell is counted as 0.6 of the font size. Below that the button is off and `⌘I` does nothing.
+- **Narrow window**: the panel shows from a window width of 1116 px at the default 13 px font. A cell is counted as 0.6 of the font size. Below that the button is off and `⌘I` does nothing.
 - **Context row**: it keeps the path (its start is cut when there is no room), the branch and the button. The program, the session name, the number of active commands, the process totals, the OSC 7501 state, task, progress and sub-tasks, and the Auto-Ask pill are in the panel. "Back to Terminal" is at the top of the telemetry panel. The lifecycle words at the right end are gone: the tab icon and the notices of the terminal area show the same.
 - **Auto-Ask** is in the panel of shell tabs too, because it is the way to the tab settings.
 - **Not done**: the polite live region of the status line (6.4). Surface has no API for it.
@@ -374,7 +374,7 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 3. **`claude --name=VALUE` and the quoting in rush, zsh and bash** (4.2). To be checked with the installed tools in #75.
 4. **Pull request types** (3.2). If the types of `src/pull_request.rs` change, section 3.2 changes too.
 5. **macOS calls for arguments and listening ports** (3.1). Candidates only. To be verified in #64.
-6. **Panel hiding width** (1.3). Settled in #63: 1084 px at the default 13 px font.
+6. **Panel hiding width** (1.3). Settled in #63: 1116 px at the default 13 px font.
 
 ## 10. Design artboards
 
