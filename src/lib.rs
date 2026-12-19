@@ -30,6 +30,7 @@ mod look;
 pub mod mcp;
 mod new_workspace;
 pub mod notify;
+pub mod pull_request;
 mod picker;
 pub mod rush_bridge;
 mod sample;
