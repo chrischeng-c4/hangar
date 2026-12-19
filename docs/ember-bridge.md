@@ -181,6 +181,8 @@ Phases: `claiming`, `claimed`, `typing`, `typed`, `started`, `reminded`, `handed
 
 The content of a report is not on disk. When the bridge dies during a report, the session's command fails and the session runs it again. The text of a second `complete` or `fail` can differ from the first, and the server then answers `409 IDEMPOTENCY_KEY_REUSED`. The bridge asks for the task's state (`held`, protocol 7.2). `ended` means the task is done: the bridge does not report a failure to the session. If the state does not settle it, the bridge stops for a person.
 
+The same applies to `ask-approval`: a resend with other text gets the same `409`. If `held` says `waiting_approval`, `approved` or `rejected`, the request has succeeded, and the bridge goes on from that state. Only when the state does not settle it does the bridge stop for a person.
+
 - **Same `run_id` resumes.** It does not count as an attempt.
 - **After a release, always a new `run_id`.** The old one is refused.
 - **State lost or damaged:** poll with `recover=1` and follow protocol 5.2. A damaged file is kept for inspection and reported to the user.
@@ -341,7 +343,7 @@ If the Mac sleeps past the lease, renew gets `409`. The bridge claims again with
 
 When an allowed binding has no open session and a task is for it, the window can open a tab in the folder and start the CLI with a fixed command. Then the gate applies as usual, so a trust dialog keeps the task queued. Without the window the task stays queued.
 
-To learn that such a task exists, the bridge polls with `state=no_session` and `slots=1`, and **does not claim** until the gate is open. Ember will add the value `no_session` to the protocol; the draft in ember pull request #24 may not have it yet.
+To learn that such a task exists, the bridge polls with `state=no_session` and `slots=1`, and **does not claim** until the gate is open. This is `no_session` of protocol 6.1, 7.2 and 12.
 
 ## 9. Safety
 
@@ -473,7 +475,7 @@ A list only. They are drawn in Claude Design after this plan is approved.
 | Cancel or rejection reaches the session at the next tool call; later reports refused | Cancel, then call each command | 3, 5 |
 | Approval goes to the same tab, else a new session with the checkpoint | Both cases | 5, 6 |
 | Repeating progress, message, completion posts once | Lose the response and let the bridge resend: one post | 5 |
-| A second `complete` with other text after a bridge crash | Fake server answers `409 IDEMPOTENCY_KEY_REUSED`; `held` is `ended` (success) or unclear (needs a person) | 3, 5 |
+| A second `complete` with other text after a bridge crash | Fake server answers `409 IDEMPOTENCY_KEY_REUSED`; `held` is `ended` (success) or unclear (needs a person). The same for `ask-approval`: `waiting_approval`, `approved` or `rejected` mean it succeeded | 3, 5 |
 | Step limit | Fake server answers `409 MAX_STEPS_EXCEEDED`; the session gets the note, `complete` works, renewals go on | 5 |
 | No session: window opens one; without window queued | Both cases | 6 |
 | Ember limits hops and tasks; Hangar has its own daily limit | Server refusals are shown (Ember's limits are tested in Ember); local limit stops the binding | 4 |
@@ -503,7 +505,7 @@ One agent, one directly assigned task, Claude Code only.
 - No reminder yet and no `task wait`: a session that ends its turn without a report goes to a person at once. So the session that receives an M1 task must finish it itself, in the same turn, and must not hand it to another tab.
 - Automated test: fake server and fixture CLI run assign, claim, deliver, fetch, complete, with a restart in the middle. One manual run with the real CLI against the Ember emulator.
 - No origin and no trigger list yet (Ember's fifth pull request). The task output says "source unknown, untrusted" (section 7).
-- The `held` states at M1 are `in_progress`, `ended`, `cancelled`, `needs_human` and `unavailable`.
+- The `held` states at M1 are the five of Ember's second pull request (protocol 7.2): `in_progress`, `ended`, `cancelled`, `needs_human` and `unavailable`.
 - Until Ember's third pull request, completion cannot be repeated safely. After a lost answer the bridge **does not resend**: it asks for the state with `held`, and if that does not settle it, it stops for a person. `ended` only means that the task is over: the result message may be missing from the thread, and Hangar says so to the user.
 
 **Production stays blocked** until Ember's fifth pull request (origin and trigger list) and Hangar's allow list, Stop all and limits (PR 4) are ready.
