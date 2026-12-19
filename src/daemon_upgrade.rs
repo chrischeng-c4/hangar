@@ -3,7 +3,7 @@
 //! and the saved file, and it changes neither until the user confirms.
 
 use std::cell::{Cell, RefCell};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,7 +16,7 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
 
-use crate::daemon_client::DaemonClient;
+use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
 use crate::look::*;
 use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
 
@@ -454,6 +454,18 @@ pub(crate) enum Unreachable {
     Silent,
     /// The socket is not one of this user.
     Refused,
+}
+
+/// The error line for a hangard that does not answer. A read that ran out of
+/// time says so in the words of the system, which name neither.
+pub(crate) fn silence(error: &io::Error) -> String {
+    match error.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => format!(
+            "hangard did not answer within {} seconds.",
+            CLIENT_IO_TIMEOUT.as_secs()
+        ),
+        _ => error.to_string(),
+    }
 }
 
 impl Unreachable {

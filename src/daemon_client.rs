@@ -29,7 +29,7 @@ use crate::terminal::{
 };
 use crate::transport::SessionTransport;
 
-const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
 

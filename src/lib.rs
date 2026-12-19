@@ -2779,7 +2779,7 @@ pub fn live_app_auto_daemon(
             return daemon_upgrade::unreachable(
                 wake,
                 daemon_upgrade::Unreachable::Silent,
-                err.to_string(),
+                daemon_upgrade::silence(&err),
                 daemon_upgrade::relaunch,
             );
         }
