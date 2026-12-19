@@ -43,6 +43,7 @@ mod profile_view;
 pub mod profiles;
 #[cfg_attr(not(test), allow(dead_code))]
 mod restart;
+mod restart_claude;
 mod restart_window;
 use profiles::{AuthSource, Binding, ProfileState};
 mod process_page;
