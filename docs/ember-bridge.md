@@ -1,7 +1,7 @@
 # Ember bridge: design
 
 **Status: Draft, waits for the user's approval.** No code implements it.
-Issue: [#88](https://github.com/chrischeng-c4/hangar/issues/88). Ember side: [chrischeng-c4/ember#23](https://github.com/chrischeng-c4/ember/issues/23).
+Epic: [#88](https://github.com/chrischeng-c4/hangar/issues/88). Ember side: [chrischeng-c4/ember#23](https://github.com/chrischeng-c4/ember/issues/23).
 
 The bridge lets agent sessions on this machine (Claude Code, Codex, Antigravity) take tasks from Ember and report the result in the same thread.
 
@@ -471,7 +471,7 @@ Each message and status names the hub (its name or host).
 
 ## 14. Screens needed
 
-A list only. They are drawn in Claude Design after this plan is approved.
+A list only. They are drawn in Claude Design after this plan is approved. The user confirms the artboards before the tests of the sub-issue that shows them are written.
 
 - Bindings and permission (with the hub and the permission mode of the session).
 - Key entry.
@@ -516,16 +516,18 @@ A list only. They are drawn in Claude Design after this plan is approved.
 
 ## 16. Pull requests
 
-| # | Scope | Depends on | Acceptance |
-|---|---|---|---|
-| 1 | The gate in the terminal owner, `hangard` requests, "deliver when idle" and a waiting `tab.wait` | — (install only after #89, because it replaces `hangard`) | Every row of 6.2 with fixtures. `--when-idle` waits and delivers once. An old daemon gives "closed". Part of #34. |
-| 2 | Bridge process, state on disk, lock, start and stop | — | Every row of section 5 with a fake server. A second start exits. Nothing allowed: no process. |
-| 3 | `hangar task` commands (get, complete, fail) and one Claude Code session against the fake server. **M1** | 1, 2; Ember PRs 1, 2 and 6a (`ember-client`) | See below |
-| 4 | Keychain, bindings, allow list, Stop all, limits | 3 | Rows of section 15 for these. A key is nowhere but the Keychain and memory. |
-| 5 | Progress, thread, message, approval, reminder, `task wait`, needs a person | 4; Ember PRs 3, 4 and 6b | Repeats post once. Approval and cancel cases. One reminder only; none after `task wait`. |
-| 6 | Opening a session | 4 | Window attached: a tab opens and waits for the gate. Window closed: queued. |
-| 7 | Codex, then agy | 5 | Gate and submit rules measured again for the version in use; separate Enter and confirmation for Codex. A shell command of each CLI reaches the bridge socket (Codex sandbox) and is found in the process tree of its tab (agy shared server); when no tab is found it is refused, with no fallback to the environment. |
-| 8 | Screens | Claude Design approved; 4, 5 | One UI test for each state of sections 12 and 14. |
+Each row is a sub-issue of the epic. Each follows this order: docs, Claude Design (for a visible change), tests first, review, merge.
+
+| # | Issue | Scope | Depends on | Acceptance |
+|---|---|---|---|---|
+| 1 | #96 | The gate in the terminal owner, `hangard` requests, "deliver when idle" and a waiting `tab.wait` | — (install only after #89, because it replaces `hangard`) | Every row of 6.2 with fixtures. `--when-idle` waits and delivers once. An old daemon gives "closed". Part of #34. |
+| 2 | #98 | Bridge process, state on disk, lock, start and stop | — | Every row of section 5 with a fake server. A second start exits. Nothing allowed: no process. |
+| 3 | #100 | `hangar task` commands (get, complete, fail) and one Claude Code session against the fake server. **M1** | 1, 2; Ember PRs 1, 2 and 6a (`ember-client`) | See below |
+| 4 | #101 | Keychain, bindings, allow list, Stop all, limits | 3 | Rows of section 15 for these. A key is nowhere but the Keychain and memory. |
+| 5 | #103 | Progress, thread, message, approval, reminder, `task wait`, needs a person | 4; Ember PRs 3, 4 and 6b | Repeats post once. Approval and cancel cases. One reminder only; none after `task wait`. |
+| 6 | #104 | Opening a session | 4 | Window attached: a tab opens and waits for the gate. Window closed: queued. |
+| 7 | #106 | Codex, then agy | 5 | Gate and submit rules measured again for the version in use; separate Enter and confirmation for Codex. A shell command of each CLI reaches the bridge socket (Codex sandbox) and is found in the process tree of its tab (agy shared server); when no tab is found it is refused, with no fallback to the environment. |
+| 8 | #107 | Screens | Claude Design approved; 4, 5 | One UI test for each state of sections 12 and 14. |
 
 The order is the suggested one, with one change. The screens to allow a binding, enter a key and stop all are built **in PR 4**, after their artboards are approved, because Keychain entry, permission and Stop all cannot work without them. PR 8 is the other screens.
 
