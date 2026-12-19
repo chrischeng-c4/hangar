@@ -20,6 +20,22 @@ impl AuthSource {
     pub fn native(&self) -> bool {
         *self == Self::Native
     }
+    /// The word that starts Claude Code in a tab. A profile tab names the
+    /// program of its profile: a login shell may put another `claude` first.
+    pub(crate) fn claude_command(self) -> &'static str {
+        if self.native() {
+            "claude"
+        } else {
+            "\"$HANGAR_CLAUDE\""
+        }
+    }
+    /// `line`, which starts with `claude`, as this tab types it.
+    pub(crate) fn claude_line(self, line: &str) -> String {
+        match line.strip_prefix("claude") {
+            Some(rest) => format!("{}{rest}", self.claude_command()),
+            None => line.to_owned(),
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Native => "Native",

@@ -2192,11 +2192,7 @@ impl Hangar {
     }
 
     fn resume_command(binding: &Binding, id: &str) -> String {
-        if binding.auth_source.native() {
-            format!("claude --resume {id}\r")
-        } else {
-            format!("\"$HANGAR_CLAUDE\" --resume {id}\r")
-        }
+        format!("{} --resume {id}\r", binding.auth_source.claude_command())
     }
 
     /// Background-starts every saved Claude Code tab across all workspaces and

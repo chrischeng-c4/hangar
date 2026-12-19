@@ -221,7 +221,6 @@ pub struct DaemonStatus {
 /// Session status, metadata, and `user_input_seq` reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatusReply {
-    pub claude: Option<crate::claude_session::ClaudeSessionInfo>,
     pub exit: Option<ExitStatus>,
     pub status: Option<ProgramStatus>,
     pub user_input_seq: u64,
@@ -399,7 +398,6 @@ pub enum DaemonEvent {
 pub type DaemonEventListener = Arc<dyn Fn(DaemonEvent) + Send + Sync>;
 
 struct ManagedSession {
-    claude: Arc<Mutex<Option<crate::claude_session::ClaudeSessionInfo>>>,
     pub binding: crate::profiles::Binding,
     id: SessionId,
     tab_id: String,
@@ -443,14 +441,7 @@ impl ManagedSession {
 
     fn status_reply(&self) -> ProgramStatusReply {
         let (exit, status) = self.transport.program_status();
-        // Never hold this lock while reading folder/branch (opposite watch order).
-        let claude = self
-            .claude
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
         ProgramStatusReply {
-            claude,
             exit,
             status,
             user_input_seq: self.transport.user_input_seq(),
@@ -849,15 +840,12 @@ impl DaemonState {
             .map_err(limiter_err)?,
         );
 
-        let claude = Arc::new(Mutex::new(None));
         let folder_limiter = Arc::new(
             wake::Limiter::new(folder::INTERVAL, {
                 let weak = Arc::downgrade(self);
                 let folder = Arc::clone(&folder);
                 let branch = Arc::clone(&branch);
                 let pid = Arc::clone(&pid_atomic);
-                let dir = req.binding.directory();
-                let claude = Arc::clone(&claude);
                 move || {
                     let mut last_dir = folder.lock().unwrap_or_else(PoisonError::into_inner);
                     let Some(now_dir) = folder::of_process(pid.load(Ordering::SeqCst)) else {
@@ -865,19 +853,7 @@ impl DaemonState {
                     };
                     let next_branch = git_head::branch_for(&now_dir);
                     let mut last_branch = branch.lock().unwrap_or_else(PoisonError::into_inner);
-                    let detected = dir.as_ref().and_then(|d| {
-                        crate::claude_session::for_process_tree_in(
-                            pid.load(Ordering::SeqCst),
-                            &d.join("sessions"),
-                        )
-                    });
-                    let changed = {
-                        let mut last = claude.lock().unwrap_or_else(PoisonError::into_inner);
-                        let changed = *last != detected;
-                        *last = detected;
-                        changed
-                    };
-                    if changed || *last_dir != now_dir || *last_branch != next_branch {
+                    if *last_dir != now_dir || *last_branch != next_branch {
                         *last_dir = now_dir.clone();
                         *last_branch = next_branch.clone();
                         drop(last_branch);
@@ -926,7 +902,6 @@ impl DaemonState {
 
         let transport = Arc::new(InProcessTransport::new(terminal));
         let managed = Arc::new(ManagedSession {
-            claude,
             id,
             tab_id,
             workspace: req.workspace.clone(),

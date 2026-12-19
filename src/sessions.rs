@@ -462,7 +462,7 @@ impl Sessions {
             transport,
             self.clipboard.clone(),
         );
-        self.watch_claude(info.id, &live);
+        self.watch_claude(info.id, &live, &info.binding);
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
@@ -834,9 +834,14 @@ impl Sessions {
     }
 
     /// Puts a daemon-backed tab under the Claude scanner, and asks for a pass.
-    fn watch_claude(&self, id: SessionId, live: &Live) {
+    fn watch_claude(&self, id: SessionId, live: &Live, binding: &crate::profiles::Binding) {
         if let Some(scan) = &self.claude_scan {
-            scan.scanner().register(id, live.claude_slot());
+            // `Default` uses the scanner's own folder, which tests can replace.
+            let dir = (binding.profile_id != crate::profiles::DEFAULT)
+                .then(|| binding.directory())
+                .flatten()
+                .map(|dir| dir.join("sessions"));
+            scan.scanner().register_in(id, live.claude_slot(), dir);
             scan.request();
         }
     }
