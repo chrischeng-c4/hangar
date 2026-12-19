@@ -17,6 +17,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use zeroize::Zeroizing;
 
@@ -136,13 +137,35 @@ fn link_cli(bin: &Path, name: &str) -> Result<PathBuf, String> {
         .and_then(fs::canonicalize)
         .map_err(|e| e.to_string())?;
     let link = bin.join(name);
-    if fs::read_link(&link).ok().as_ref() != Some(&exe) {
-        if link.is_symlink() {
-            fs::remove_file(&link).map_err(|e| e.to_string())?;
-        }
-        symlink(exe, &link).map_err(|e| e.to_string())?;
-    }
+    put_link(&exe, &link).map_err(|e| e.to_string())?;
     Ok(link)
+}
+
+/// Makes `link` point to `target`. Never replaces anything but a symlink.
+///
+/// Shells of one profile can start at the same time, so the link is made under
+/// a name of this call alone and renamed into place: it is there at all times,
+/// and a second writer replaces it with the same one.
+fn put_link(target: &Path, link: &Path) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if fs::read_link(link).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
+    if fs::symlink_metadata(link).is_ok_and(|found| !found.is_symlink()) {
+        return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    let mut name = std::ffi::OsString::from(".");
+    name.push(link.file_name().unwrap_or_default());
+    name.push(format!(
+        ".{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let fresh = link.with_file_name(name);
+    symlink(target, &fresh)?;
+    fs::rename(&fresh, link).inspect_err(|_| {
+        let _ = fs::remove_file(&fresh);
+    })
 }
 
 /// Other shells have no shim directory. Without this, `hangar` in a Preview
@@ -272,13 +295,7 @@ impl Binding {
             if let Some((_, dir)) = opts.env.iter_mut().find(|(k, _)| k == "RUSH_SHIM_DIR") {
                 rush_dir = Some(PathBuf::from(&*dir));
                 for name in ["sh", "bash", "zsh", "rush-agent"] {
-                    let dest = bin.join(name);
-                    if fs::read_link(&dest).ok().as_ref() != Some(&opts.program) {
-                        if dest.is_symlink() {
-                            fs::remove_file(&dest).map_err(|e| e.to_string())?;
-                        }
-                        symlink(&opts.program, dest).map_err(|e| e.to_string())?;
-                    }
+                    put_link(&opts.program, &bin.join(name)).map_err(|e| e.to_string())?;
                 }
                 *dir = bin.clone().into_os_string();
             } else {
