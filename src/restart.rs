@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// The handoff file, next to `workspaces.json` in the channel folder.
 pub(crate) const MARKER_FILE: &str = "restart.json";
@@ -313,6 +313,21 @@ pub(crate) fn outcome(marker: &Marker) -> Outcome {
     }
 }
 
+/// Collects the install facts of the bundle at `bundle`: a staging file of an
+/// install in progress, the age of the binary `exe`, and the probed build.
+/// `codesign_ok` is the result of `codesign --verify`, run by the caller.
+pub(crate) fn gather_install_facts(
+    bundle: &Path,
+    exe: &str,
+    plist_build: &str,
+    probed: Option<&InstalledBuild>,
+    codesign_ok: bool,
+    now: std::time::SystemTime,
+) -> InstallFacts {
+    let _ = (bundle, exe, plist_build, probed, codesign_ok, now);
+    todo!("gather_install_facts")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +617,62 @@ mod tests {
         m.state = State::Failed;
         m.reason = Some("the tabs differ".into());
         assert_eq!(outcome(&m), Outcome::Failed);
+    }
+
+    fn bundle_with(name: &str, exe: &str, age: Duration) -> std::path::PathBuf {
+        let bundle = scratch(name).join("Hangar.app");
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let binary = macos.join(exe);
+        std::fs::write(&binary, b"bin").unwrap();
+        let when = SystemTime::now() - age;
+        std::fs::File::options()
+            .write(true)
+            .open(&binary)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        bundle
+    }
+
+    #[test]
+    fn a_finished_install_gathers_facts_that_pass() {
+        let bundle = bundle_with("facts-ok", "hangar", Duration::from_secs(60));
+        let built = installed(FULL_SHA, 2);
+        let facts = gather_install_facts(&bundle, "hangar", "0.6.3+abc1234", Some(&built), true, SystemTime::now());
+        assert!(install_complete(&facts));
+        let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
+    }
+
+    #[test]
+    fn a_staging_file_or_a_fresh_binary_or_a_mismatch_keeps_the_install_open() {
+        let built = installed(FULL_SHA, 2);
+        let staged = bundle_with("facts-staged", "hangar", Duration::from_secs(60));
+        std::fs::write(staged.join("Contents/MacOS/.hangar.tmp.123"), b"x").unwrap();
+        let facts = gather_install_facts(&staged, "hangar", "0.6.3+abc1234", Some(&built), true, SystemTime::now());
+        assert!(facts.staging_file_present);
+        assert!(!install_complete(&facts));
+        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+
+        let fresh = bundle_with("facts-fresh", "hangar", Duration::from_secs(2));
+        let facts = gather_install_facts(&fresh, "hangar", "0.6.3+abc1234", Some(&built), true, SystemTime::now());
+        assert!(!install_complete(&facts), "binary younger than the quiet period");
+        let _ = std::fs::remove_dir_all(fresh.parent().unwrap());
+
+        let mismatch = bundle_with("facts-mismatch", "hangar", Duration::from_secs(60));
+        let facts = gather_install_facts(&mismatch, "hangar", "0.6.2+fff0000", Some(&built), true, SystemTime::now());
+        assert!(!install_complete(&facts));
+        let _ = std::fs::remove_dir_all(mismatch.parent().unwrap());
+
+        let unsigned = bundle_with("facts-unsigned", "hangar", Duration::from_secs(60));
+        let facts = gather_install_facts(&unsigned, "hangar", "0.6.3+abc1234", Some(&built), false, SystemTime::now());
+        assert!(!install_complete(&facts));
+        let _ = std::fs::remove_dir_all(unsigned.parent().unwrap());
+
+        let no_probe = bundle_with("facts-noprobe", "hangar", Duration::from_secs(60));
+        let facts = gather_install_facts(&no_probe, "hangar", "0.6.3+abc1234", None, true, SystemTime::now());
+        assert!(!install_complete(&facts), "the binary reports nothing");
+        let _ = std::fs::remove_dir_all(no_probe.parent().unwrap());
     }
 
     #[test]
