@@ -260,3 +260,37 @@ fn a_cargo_that_names_no_build_folder_builds_in_the_target_folder() {
     let (error, built) = build_with(&scratch, None);
     assert!(built, "{error}");
 }
+
+#[test]
+fn the_build_folder_of_rush_is_looked_at_too() {
+    let scratch = Scratch::new("build-rush");
+    scratch.folder("rush-source", 0o755);
+    fs::write(scratch.0.join("rush-source/Cargo.toml"), "").unwrap();
+    let open = scratch.folder("intermediate", 0o777);
+    scratch.folder(".cargo", 0o755);
+    scratch.folder(".cargo/bin", 0o755);
+    let cargo = scratch.0.join(".cargo/bin/cargo");
+    fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\nmetadata) echo '{{\"build_directory\": \"{}\"}}' ;;\n\
+             *) exit 42 ;;\nesac\n",
+            open.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new("/bin/bash")
+        .arg(script())
+        .env("HOME", &scratch.0)
+        .env("RUSH_DIR", scratch.0.join("rush-source"))
+        .env("HANGAR_TARGET_DIR", scratch.folder("target", 0o755))
+        .env("RUSH_TARGET_DIR", scratch.folder("rush", 0o755))
+        .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
+    assert!(error.contains("others can write"), "{error}");
+    assert!(!scratch.0.join("Applications").exists());
+}

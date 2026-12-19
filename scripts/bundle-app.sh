@@ -276,6 +276,18 @@ require_target_dir() {
     fi
 }
 
+# The folder cargo builds in for the project in $1, which `build.build-dir` can put outside the
+# target folder $2. What is in it goes into the programs. A cargo before 1.91 names none: it builds
+# in the target folder.
+require_build_dir() {
+    local report dir
+    report="$(cd "$1" && CARGO_TARGET_DIR="$2" cargo metadata --no-deps --format-version 1)"
+    dir="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("build_directory") or "")' <<<"$report")"
+    if [[ -n "$dir" ]]; then
+        require_target_dir "$dir"
+    fi
+}
+
 if [[ -z "$ICON_ONLY_OUT" ]]; then
     require_target_dir "$HANGAR_TARGET_DIR"
     if [[ "$APP_ONLY" -eq 0 ]]; then
@@ -621,6 +633,7 @@ if [[ "$APP_ONLY" -eq 0 ]]; then
             echo "error: Rush Cargo.toml not found at $RUSH_DIR/Cargo.toml" >&2
             exit 1
         fi
+        require_build_dir "$RUSH_DIR" "$RUSH_TARGET_DIR"
         echo "==> Building rush (release, target-dir: $RUSH_TARGET_DIR)..."
         (cd "$RUSH_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSH_TARGET_DIR")
     fi
@@ -665,6 +678,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
         echo "error: Hangar Cargo.toml not found at $HANGAR_DIR/Cargo.toml" >&2
         exit 1
     fi
+    require_build_dir "$HANGAR_DIR" "$HANGAR_TARGET_DIR"
     echo "==> Building hangar (release, target-dir: $HANGAR_TARGET_DIR)..."
     (cd "$HANGAR_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$HANGAR_TARGET_DIR")
 fi
