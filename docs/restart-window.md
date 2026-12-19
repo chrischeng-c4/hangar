@@ -130,7 +130,7 @@ Open questions for the approval:
 5. Completion marker: a `bundle-app.sh` change that writes a marker last would make the install check exact. The script is held by another session.
 6. New command `hangar --version --json`, and the dismissed build kept in `dismissed-build.json`.
 
-## Decisions (approved in review, 2026-12-19 session)
+## Decisions (answers from hangar:console; the user has not approved yet)
 
 - a. Language: notice and menu in English; ⌘Q dialog and the "would end" question in Chinese.
 - b. No keyboard shortcut for *Restart Hangar*.
