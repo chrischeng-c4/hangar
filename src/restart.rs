@@ -470,8 +470,10 @@ pub(crate) fn attach_and_check(
 /// A number that tells one process start from another, from the text that
 /// `ps -o lstart=` prints for it.
 pub(crate) fn stamp(lstart: &str) -> u64 {
-    let _ = lstart;
-    todo!("stamp")
+    // FNV-1a: stable across runs, unlike the standard hasher.
+    lstart.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Collects the install facts of the bundle at `bundle`: a staging file of an
