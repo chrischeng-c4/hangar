@@ -107,9 +107,10 @@ pub(crate) struct Tracker {
     /// Per tab: the (pid, start time) of each process seen in its tree or in a
     /// tree started by a detached process, and not yet ended.
     seen: HashMap<String, HashSet<(u32, u64)>>,
-    /// Per tab: the start time of its shell at the first sight. A shell pid that
-    /// is used again is a different process, and its tree is not the tab's.
-    root_start: HashMap<String, u64>,
+    /// Per tab: the shell pid and its start time, as first seen. A shell pid used
+    /// again with another start time is another process, and its tree is not the
+    /// tab's. A new shell pid replaces the old one.
+    shell: HashMap<String, (u32, u64)>,
 }
 
 impl Tracker {
@@ -123,19 +124,24 @@ impl Tracker {
         let alive = |pid: u32, started: u64| tree.get(pid).is_some_and(|s| s.started_us == started);
         self.seen
             .retain(|tab, _| input.roots.iter().any(|root| &root.tab_id == tab));
-        self.root_start
+        self.shell
             .retain(|tab, _| input.roots.iter().any(|root| &root.tab_id == tab));
         let mut out = Vec::with_capacity(input.roots.len());
         for root in input.roots {
-            // The shell pid counts only while it is the process first seen.
-            let shell = tree.get(root.pid).and_then(|sample| {
-                let first = *self
-                    .root_start
-                    .entry(root.tab_id.clone())
-                    .or_insert(sample.started_us);
-                (first == sample.started_us).then_some(root.pid)
-            });
             let seen = self.seen.entry(root.tab_id.clone()).or_default();
+            // Dead keys go first: a pid that ended and was used again must not be
+            // walked as the old process.
+            seen.retain(|&(pid, started)| alive(pid, started));
+            let shell = tree.get(root.pid).and_then(|sample| {
+                let known = self
+                    .shell
+                    .entry(root.tab_id.clone())
+                    .or_insert((root.pid, sample.started_us));
+                if known.0 != root.pid {
+                    *known = (root.pid, sample.started_us);
+                }
+                (known.1 == sample.started_us).then_some(root.pid)
+            });
             let mut in_tree = HashSet::new();
             if let Some(shell) = shell {
                 for pid in tree.descendants(shell) {
@@ -155,8 +161,6 @@ impl Tracker {
                     }
                 }
             }
-            // A key that is no longer in this tick ended, or its pid was reused.
-            seen.retain(|&(pid, started)| alive(pid, started));
 
             let on_page = input.detail_tab == Some(root.tab_id.as_str());
             let mut rows: Vec<ProcessRow> = seen
@@ -344,10 +348,21 @@ fn value_end(word: &str, start: usize) -> usize {
     start + end
 }
 
-/// Hides the value of every `=` whose name is a secret name. Each `=` counts,
-/// not only the first one: `--env=TOKEN=x` and `A=1;TOKEN=x` both hide `x`.
+/// The end of a word's content: a word that is quoted at both ends keeps its
+/// closing quote outside the scope.
+fn quoted_scope_end(word: &str) -> usize {
+    match word.chars().next() {
+        Some(q) if (q == '"' || q == '\'') && word.len() > 1 && word.ends_with(q) => word.len() - 1,
+        _ => word.len(),
+    }
+}
+
+/// Hides the value of every `=` whose name is a secret name, and every value
+/// that is a key by its form. Each `=` counts, not only the first one:
+/// `--env=TOKEN=x` and `A=1;TOKEN=x` both hide `x`.
 fn mask_assignments(word: &str) -> String {
-    let bytes = word.as_bytes();
+    let scope = &word[..quoted_scope_end(word)];
+    let bytes = scope.as_bytes();
     let mut out = String::with_capacity(word.len());
     let mut copied = 0;
     let mut at = 0;
@@ -357,15 +372,15 @@ fn mask_assignments(word: &str) -> String {
             while begin > 0 && is_name_byte(bytes[begin - 1]) {
                 begin -= 1;
             }
-            let name = &word[begin..at];
-            if !name.is_empty() && is_secret_name(name) {
-                let value = at + 1;
-                let end = value_end(word, value);
-                if end > value {
-                    out.push_str(&word[copied..value]);
-                    out.push_str(MASK);
-                    copied = end;
-                }
+            let name = &scope[begin..at];
+            let value = at + 1;
+            let end = value_end(scope, value);
+            let value_text = scope[value..end].trim_start_matches(['"', '\'']);
+            let secret = (!name.is_empty() && is_secret_name(name)) || is_key_like(value_text);
+            if secret && end > value {
+                out.push_str(&word[copied..value]);
+                out.push_str(MASK);
+                copied = end;
                 at = end;
                 continue;
             }
@@ -429,7 +444,8 @@ fn mask_json_values(text: &str) -> String {
 }
 
 /// Splits a command line into words. White space outside quotes separates them;
-/// each piece says whether it is white space.
+/// each piece says whether it is white space. A quote that never closes is an
+/// ordinary character, so `echo don't; cmd --token x` keeps its words apart.
 fn words(text: &str) -> Vec<(bool, &str)> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -447,7 +463,7 @@ fn words(text: &str) -> Vec<(bool, &str)> {
             Some(_) => {}
         }
         match quote {
-            None if c == '"' || c == '\'' => quote = Some(c),
+            None if (c == '"' || c == '\'') && text[at + 1..].contains(c) => quote = Some(c),
             Some(q) if c == q => quote = None,
             _ => {}
         }
@@ -458,6 +474,10 @@ fn words(text: &str) -> Vec<(bool, &str)> {
     out
 }
 
+/// How deep a quoted word is masked by its own words. Deeper, the whole word is
+/// hidden.
+const MAX_QUOTE_DEPTH: usize = 4;
+
 /// Masks a command as its arguments come. The state carries from one argument to
 /// the next: a secret option hides the argument after it, and `Authorization:`
 /// or `Cookie:` hides the rest of the command (best effort, more than needed).
@@ -467,6 +487,8 @@ struct Masker {
     expect_value: bool,
     /// Everything from here on is hidden.
     rest: bool,
+    /// How many quoted words the current word is inside.
+    depth: usize,
 }
 
 impl Masker {
@@ -508,28 +530,40 @@ impl Masker {
             self.expect_value = false;
             return MASK.to_owned();
         }
+        let quoted = word.starts_with(['"', '\'']);
         let core = word.trim_start_matches(['"', '\'', '(']);
+        let lead = &word[..word.len() - core.len()];
         let lower = core.to_ascii_lowercase();
         if is_key_like(core) {
             return MASK.to_owned();
         }
-        if lower == "authorization:" || lower == "cookie:" {
-            self.rest = true;
-            return word.to_owned();
-        }
-        if lower == "bearer" || lower == "basic" || lower == "-u" || lower == "--user" {
-            self.expect_value = true;
-            return word.to_owned();
-        }
-        if let Some(name) = lower.strip_suffix(':') {
-            if is_secret_name(name) {
+        if !quoted {
+            if lower == "authorization:" || lower == "cookie:" {
+                self.rest = true;
+                return word.to_owned();
+            }
+            if lower == "bearer" || lower == "basic" || lower == "-u" || lower == "--user" {
+                self.expect_value = true;
+                return word.to_owned();
+            }
+            if let Some(name) = lower.strip_suffix(':') {
+                if is_secret_name(name) {
+                    self.expect_value = true;
+                    return word.to_owned();
+                }
+            }
+            if core.starts_with("-u") && !core.starts_with("--") {
+                // `-uuser:x`: curl takes the value attached to -u.
+                return format!("{lead}-u{MASK}");
+            }
+            if core.starts_with('-') && !core.contains('=') && is_secret_name(core) {
                 self.expect_value = true;
                 return word.to_owned();
             }
         }
         for header in ["authorization:", "cookie:"] {
             if let Some(at) = lower.find(header) {
-                // A quoted header: only the rest of this word is hidden.
+                // A header inside a word: only the rest of this word is hidden.
                 let end = at + header.len();
                 let tail = &word[end..];
                 let closing = if tail.ends_with(['"', '\'']) {
@@ -540,9 +574,26 @@ impl Masker {
                 return format!("{}{MASK}{closing}", &word[..end]);
             }
         }
-        if core.starts_with('-') && !core.contains('=') && is_secret_name(core) {
-            self.expect_value = true;
-            return word.to_owned();
+        if quoted {
+            // The content of a quoted word is masked by its own words.
+            if self.depth >= MAX_QUOTE_DEPTH {
+                return MASK.to_owned();
+            }
+            let q = word.chars().next().unwrap_or('"');
+            let assigned = mask_assignments(word);
+            let closed =
+                assigned.len() > 1 && assigned.ends_with(q) && word.len() > 1 && word.ends_with(q);
+            let inner_end = if closed {
+                assigned.len() - 1
+            } else {
+                assigned.len()
+            };
+            let inner = &assigned[1..inner_end];
+            self.depth += 1;
+            let body = self.line(inner);
+            self.depth -= 1;
+            let close = if closed { q.to_string() } else { String::new() };
+            return format!("{q}{body}{close}");
         }
         mask_assignments(&mask_url_credentials(word))
     }
@@ -1540,18 +1591,17 @@ mod tests {
         );
     }
 
-    // Review C: a quoted word is masked by its own words, to a depth limit.
+    // Review C: a quoted word is masked by its own words, to a depth limit; at the
+    // limit the whole word is hidden.
     #[test]
-    fn deeply_nested_quotes_hide_the_whole_word() {
-        let mut inner = format!("x {SECRET}");
-        for depth in 0..8 {
-            inner = if depth % 2 == 0 {
-                format!("'{inner}'")
-            } else {
-                format!("\"{inner}\"")
-            };
-        }
-        let out = command_text(&[inner.as_bytes().to_vec()]);
+    fn quoted_word_at_the_depth_limit_is_hidden_whole() {
+        let mut masker = Masker {
+            depth: MAX_QUOTE_DEPTH,
+            ..Masker::default()
+        };
+        assert_eq!(masker.word("'harmless words here'"), MASK);
+        let line = format!("sh -c 'sh -c \"cmd --token {SECRET}\"'");
+        let out = command_text(&[line.as_bytes().to_vec()]);
         assert!(!out.contains(SECRET), "{out}");
     }
 

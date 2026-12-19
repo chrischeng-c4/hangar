@@ -114,15 +114,17 @@ Differences from the first proposal: the start time is a `u64` of Unix microseco
 **3.1.2 What stops while the page is closed.**
 - Command text and ports are not collected (#64, criterion 7).
 - The tree walk keeps running, with the totals. The tracker keeps the (pid, start time) of each process it saw in a tree until the process ends (criterion 3).
-- The walk starts at the shell and at each detached process, so a process that a detached process starts later is also kept (test `process_started_by_a_detached_process_is_found`).
-- The shell pid is accepted only with the start time it had at its first sight. A shell pid used again by another process brings no tree into the tab (test `reused_shell_pid_brings_no_tree`).
+- Dead keys (a pid with another start time, or an ended process) are removed first. Then the walk starts at the shell and at each detached process, so a process that a detached process starts later is kept (test `process_started_by_a_detached_process_is_found`). A pid that ended and was used again brings no tree into the tab, for a detached process or for the shell (tests `reused_pid_of_a_detached_process_brings_no_tree`, `reused_shell_pid_in_next_tick_brings_no_tree`).
+- The shell is kept per tab as its pid and start time. A different pid in the tab's root replaces it (a new shell after "Start again"). The same pid with another start time is refused (test `new_shell_in_same_tab_is_accepted`).
 - The tracker forgets a tab when the tab is no longer a root.
 
 **3.1.3 Secrets.** The producer hides them before the text is stored (`mask_secrets`, `command_text`). Each argument is masked in turn, and a shell line inside an argument (for example `sh -c "..."`) is masked by its words, with quotes respected. The rules:
 - A secret option (`--token`, `--password`, `-u`, `--user`) hides the whole next argument, quoted values with spaces included.
 - A secret name hides its value: `NAME=VALUE`, `--name=VALUE`, and every `=` counts, so `--env=TOKEN=x` and `A=1;TOKEN=x` hide `x`. A name is secret when it holds a secret word (`token`, `password`, `passwd`, `secret`, `apikey`, `api-key`, `api_key`, `credential`, `auth`) or when its last part is `key`, `pwd` or `pat`.
 - Headers: `Authorization:` and `Cookie:` hide the rest of the command, and a quoted header hides the rest of its word. Other secret headers (`X-Api-Key:`, `PRIVATE-TOKEN:`) hide the next word. JSON values under a secret key (`"password":"…"`) are hidden.
+- Quoted words are masked by their own words, so `sh -c 'curl -H "X-Api-Key: …"'` hides the key. The depth is limited to 4 quoted levels; a quoted word deeper than that is hidden whole. A quote that never closes is an ordinary character. A quoted value after a secret name or option is hidden whole.
 - Credentials in a URL: `scheme://user:password@host` becomes `scheme://user:••••••@host`, and a user part without a colon is hidden whole.
+- A value that is a key by its form is hidden after `=` too (`X=ghp_…`, `--x=sk-…`), and curl's `-u` takes its value attached (`-uuser:…`).
 - Values that are keys by their form: GitHub (`ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`), GitLab (`glpat-`), `sk-`, Slack (`xoxb-`, `xoxp-`), AWS access keys (`AKIA…`), and JWTs (`eyJ…` with two dots).
 
 The mask is `••••••`. The method is best effort, and when unsure it hides more. It covers these forms, not every form of secret. The test `secret_forms_hidden_as_arguments_and_in_shell_lines` checks each form as separate arguments and inside `sh -c`, with invented values. The raw text never goes into `Debug` output, and the reads return no error text. Control characters become spaces, so a line break separates words. Invalid UTF-8 becomes U+FFFD, and the text is cut to 512 characters with an ellipsis.
