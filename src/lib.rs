@@ -35,6 +35,7 @@ mod new_workspace;
 pub mod notify;
 mod picker;
 mod processes;
+pub mod pull_line;
 pub mod pull_request;
 pub mod rush_bridge;
 mod sample;
@@ -1016,6 +1017,8 @@ pub struct Hangar {
     /// The changed files of the folders that the Inspector showed.
     changes: std::collections::HashMap<PathBuf, inspector::Changes>,
     shell_panel: start_claude::ShellPanel,
+    /// The pull request answer of the tab that the Inspector shows.
+    pull_line: Option<pull_line::Line>,
     /// What the time is, for the status line.
     clock: Rc<dyn Fn() -> Instant>,
     /// Whether `workspace-filter` currently holds keyboard focus (set on filter
@@ -1086,6 +1089,7 @@ impl Hangar {
             inspector_open: false,
             changes: Default::default(),
             shell_panel: Default::default(),
+            pull_line: None,
             clock: Rc::new(Instant::now),
             filter_focused: Cell::new(false),
             telemetry_scroll: 0,
@@ -2587,6 +2591,34 @@ fn window(
         let (counted, counts) = cx.channel::<(PathBuf, Option<inspector::Changes>)>();
         let counter = inspector::ChangesWorker::start(move |folder, changes| {
             counted.send((folder, changes));
+        });
+        // The lookup wakes the window when an answer is in or has expired.
+        let (woke, wakes) = cx.channel::<()>();
+        let pulls = Rc::new(RefCell::new(pull_line::PullLines::start(
+            pull_line::settings(),
+            Arc::new(move || {
+                let _ = woke.send(());
+            }),
+        )));
+        let asked_key = RefCell::new(None::<(PathBuf, Option<String>)>);
+        let asking = Rc::clone(&pulls);
+        effect(move || {
+            let key = state.with(Hangar::pull_key);
+            if *asked_key.borrow() != key {
+                let line = key.as_ref().and_then(|(folder, branch)| {
+                    asking.borrow_mut().ask(folder, branch.as_deref())
+                });
+                asked_key.replace(key.clone());
+                set_state.update(move |h| pull_line::show_answer(h, key, line));
+            }
+        });
+        let answering = Rc::clone(&pulls);
+        cx.receive(wakes, move |()| {
+            let key = state.with(Hangar::pull_key);
+            let line = key
+                .as_ref()
+                .and_then(|(folder, branch)| answering.borrow_mut().ask(folder, branch.as_deref()));
+            set_state.update(move |h| pull_line::show_answer(h, key, line));
         });
         let asked_tick = std::cell::Cell::new(None);
         let asked_folder = RefCell::new(None::<PathBuf>);

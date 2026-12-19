@@ -701,6 +701,7 @@ pub(crate) fn panel(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> 
     parts.extend(crate::start_claude_view::parts(app, session, state, ui));
     parts.extend(changes(app, session));
     parts.extend(resources(app, session));
+    parts.extend(crate::pull_line::section(app, session));
     if session.tty_parent.is_none() {
         parts.push(auto_ask(app, state, ui));
     }
