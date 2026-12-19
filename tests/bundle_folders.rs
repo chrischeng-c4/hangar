@@ -125,3 +125,74 @@ fn the_script_shares_no_fixed_cache_folder_in_tmp() {
     let text = fs::read_to_string(script()).unwrap();
     assert!(!text.contains("/tmp/swift-module-cache"));
 }
+
+#[test]
+fn every_folder_on_the_way_of_a_link_is_looked_at() {
+    let scratch = Scratch::new("chain");
+    scratch.folder("open", 0o777);
+    let target = scratch.folder("target", 0o755);
+    symlink(&target, scratch.0.join("open/second")).unwrap();
+    let first = scratch.0.join("first");
+    symlink(scratch.0.join("open/second"), &first).unwrap();
+    let error = staged(&scratch, &first);
+    assert!(error.contains("others can write"), "{error}");
+}
+
+#[test]
+fn the_system_link_to_tmp_is_followed() {
+    let scratch = Scratch(PathBuf::from(format!(
+        "/tmp/hg-folders-{}",
+        std::process::id()
+    )));
+    let error = staged(&scratch, &scratch.folder("target", 0o755));
+    assert!(error.contains("built hangar binary missing"), "{error}");
+}
+
+#[test]
+fn a_release_folder_that_others_can_write_is_refused() {
+    let scratch = Scratch::new("release");
+    let target = scratch.folder("target", 0o755);
+    scratch.folder("target/release", 0o777);
+    let error = staged(&scratch, &target);
+    assert!(error.contains("others can write"), "{error}");
+}
+
+#[test]
+fn a_stage_folder_that_others_can_write_is_refused() {
+    let scratch = Scratch::new("stage");
+    scratch.folder("stage", 0o777);
+    let error = staged(&scratch, &scratch.folder("target", 0o755));
+    assert!(error.contains("others can write"), "{error}");
+}
+
+/// The script reads the whole output of the program before it judges it.
+#[test]
+fn a_long_version_report_does_not_end_the_script() {
+    let scratch = Scratch::new("pipe");
+    scratch.folder("target", 0o755);
+    scratch.folder("target/release", 0o755);
+    let program = scratch.0.join("target/release/hangar");
+    fs::write(
+        &program,
+        "#!/bin/sh\necho '{}'\nhead -c 300000 /dev/zero | tr '\\0' ' '\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let stage = scratch.0.join("stage");
+    let output = Command::new("/bin/bash")
+        .arg(script())
+        .args(["--skip-build", "--stage-dir", stage.to_str().unwrap()])
+        .env("HOME", &scratch.0)
+        .env("HANGAR_TARGET_DIR", scratch.0.join("target"))
+        .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test")
+        .env_remove("RUSH_SHA")
+        .env_remove("HANGAR_RUSH_SHA")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

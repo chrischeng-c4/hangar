@@ -73,6 +73,8 @@ const UNSEEN: &[(&str, char)] = &[
     ("no-break space", '\u{a0}'),
     ("ideographic space", '\u{3000}'),
     ("variation selector", '\u{fe0f}'),
+    ("object replacement character", '\u{fffc}'),
+    ("a letter without a picture", '\u{16910}'),
 ];
 
 #[test]
@@ -331,4 +333,153 @@ fn the_buttons_move_below_then_above_then_go_away() {
     assert_eq!(buttons_row("echo", "echo"), Some(2), "below");
     assert_eq!(buttons_row("echo", "full"), Some(0), "above");
     assert_eq!(buttons_row("full", "full"), None, "nowhere");
+}
+
+#[test]
+fn a_mark_on_a_blank_in_the_background_color_has_no_run_button() {
+    let window = block("printf '  ! echo a\\033[38;2;1;2;3;48;2;1;2;3m \\314\\270\\033[0mz\\n'");
+    assert_no_run(&window, "a combining mark on a blank");
+}
+
+#[test]
+fn copy_numbers_every_space_but_the_ideographic_one() {
+    let spaces = "\u{a0}\u{1680}\u{2003}\u{2028}\u{2029}\u{202f}\u{205f}";
+    assert_eq!(
+        copied(&format!("echo a{spaces}b\u{3000}c")),
+        "echo a<U+00A0><U+1680><U+2003><U+2028><U+2029><U+202F><U+205F>b\u{3000}c"
+    );
+}
+
+#[test]
+fn copy_keeps_a_joiner_only_between_two_emoji() {
+    assert_eq!(
+        copied("echo 中\u{fe0f}\u{200d}😀 ❤\u{fe0f}\u{200d}🔥"),
+        "echo 中<U+FE0F><U+200D>😀 ❤\u{fe0f}\u{200d}🔥"
+    );
+}
+
+/// The buttons beside a command of two rows stay inside their one row.
+#[test]
+fn buttons_on_a_free_row_do_not_reach_into_the_next_row() {
+    for (below, expected) in [("echo", 3), ("full", 0)] {
+        let script = format!(
+            "stty -echo; cols=$(stty size | cut -d' ' -f2); \
+             full() {{ printf 'x%*sx\\n' $((cols - 3)) ''; }}; \
+             echo; printf '  ! echo a%*s&&\\n' $((cols - 14)) ''; \
+             printf '    echo b%*sc\\n' $((cols - 12)) ''; {below}; \
+             printf '\\nREADY\\n'; read end"
+        );
+        let mut window = Window::tabs_with_undo_grace(&[&script], Duration::ZERO);
+        window.see("READY");
+        let row_height = window.grid().row_height();
+        let (_, top) = window.origin_of(0);
+        let runtime = window.runtime();
+        let dom = runtime.dom();
+        let layout = runtime.computed().unwrap();
+        let start = top + expected as f32 * row_height;
+        for id in ["bang-overlay-0-0", "bang-run-0-0", "bang-copy-0-0"] {
+            let bounds = layout.nodes[dom.by_id(id).expect(id).index()].bounds;
+            assert!(
+                bounds.y >= start && bounds.y + bounds.height <= start + row_height,
+                "{id} {bounds:?} leaves row {expected} ({start}, {row_height} high)"
+            );
+        }
+    }
+}
+
+/// What each way of taking a command gets for one that a wide character made
+/// wrap one column early.
+#[test]
+fn every_way_of_taking_a_command_gives_the_same_text_at_a_wide_wrap() {
+    let mut results = Vec::new();
+    let mut columns = 0;
+    for way in ["bang-run-0-0", "bang-tty-0-0", "bang-copy-0-0", "cmd-click"] {
+        let file = std::env::temp_dir().join(format!("hg-wide-{}-{way}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let script = format!(
+            "stty -echo -icanon min 1; cols=$(stty size | cut -d' ' -f2); \
+             printf '  ! echo '; printf '%*s' $((cols - 10)) '' | tr ' ' x; \
+             printf '中文\\n\\nREADY\\n'; stty icanon; IFS= read -r cmd; \
+             printf %s \"$cmd\" > '{}'; echo SAVED; read end",
+            file.display()
+        );
+        let mut window = Window::tabs_with_undo_grace(&[&script], Duration::ZERO);
+        window.see("READY");
+        columns = window.grid().columns() as usize;
+        let text = match way {
+            "bang-copy-0-0" => {
+                window.press(way);
+                window.clipboard.get_text().unwrap().unwrap()
+            }
+            _ => {
+                if way == "cmd-click" {
+                    cmd_click(&mut window, 6., 0.);
+                    window.enter();
+                } else {
+                    window.press(way);
+                }
+                window.see("SAVED");
+                std::fs::read_to_string(&file).unwrap()
+            }
+        };
+        let _ = std::fs::remove_file(&file);
+        results.push((way, text));
+    }
+    let command = format!("echo {}中文", "x".repeat(columns - 10));
+    let tty = format!("hangar tty -- /bin/sh -c '{command}'");
+    for (way, text) in results {
+        let expected = if way == "bang-tty-0-0" {
+            &tty
+        } else {
+            &command
+        };
+        assert_eq!(&text, expected, "{way}");
+    }
+}
+
+#[test]
+fn cmd_click_sends_nothing_when_the_screen_is_not_the_one_drawn() {
+    let base = std::env::temp_dir().join(format!("hg-drawn-{}", std::process::id()));
+    let (go, gone) = (base.with_extension("go"), base.with_extension("gone"));
+    for file in [&go, &gone] {
+        let _ = std::fs::remove_file(file);
+    }
+    let script = format!(
+        "stty -echo; printf '  ! echo shown\\n\\nREADY\\n'; \
+         while [ ! -f '{}' ]; do sleep 0.05; done; \
+         printf '\\033[H\\033[K  ! echo other\\n\\n'; touch '{}'; \
+         IFS= read -r cmd; printf '\\n\\n\\ninput=<%s>\\n' \"$cmd\"; read end",
+        go.display(),
+        gone.display()
+    );
+    let mut window = Window::tabs_with_undo_grace(&[&script], Duration::ZERO);
+    window.see("READY");
+    let (x, y) = window.origin_of(0);
+    std::fs::write(&go, "").unwrap();
+    while !gone.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // The window has not drawn the new screen: the user clicks the old one.
+    for (phase, click_count) in [(PointerPhase::Down, 1), (PointerPhase::Up, 0)] {
+        window
+            .runtime_mut()
+            .dispatch_pointer_input(PointerInput {
+                phase,
+                button: Some(PointerButton::Primary),
+                position: (x + 49., y + 1.),
+                bounds: surface::Rect::default(),
+                modifiers: Modifiers {
+                    meta: true,
+                    ..Modifiers::default()
+                },
+                click_count,
+            })
+            .unwrap();
+    }
+    let text = received_after_marker(&mut window);
+    assert!(text.contains("input=<marker>"), "{text}");
+    for file in [go, gone] {
+        let _ = std::fs::remove_file(file);
+    }
 }
