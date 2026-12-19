@@ -3,18 +3,29 @@
 //!
 //! A tab that `hangard` runs has no terminal of its own in the window, so the
 //! window looks for the session from the shell's pid, on a background thread.
+//! A wake of a tab asks for a pass. That is not enough: a tab that is not shown
+//! wakes the window once and then no more, so a Claude that starts, or gets
+//! another session, after that would never be seen. So a pass is also made
+//! every [`PERIOD`], which walks only when a session file or the list of tabs
+//! changed.
+//!
 //! A pass only changes a tab's value when the walk says something new. A value
 //! that cannot be read is kept, and so is every value while the daemon cannot
 //! be asked: a stopped or lost daemon ends the shells, and that is not Claude
 //! ending.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, SystemTime};
+
+use serde_json::Value;
 
 use crate::claude_session::{self, ClaudeSessionInfo, Detection};
+use crate::daemon::{DaemonStatus, SessionInfo};
+use crate::daemon_client::DaemonClient;
 use crate::live::SessionId;
 use crate::wake;
 
@@ -22,6 +33,8 @@ use crate::wake;
 /// wakes is one pass, and a wake that comes during the interval is served by
 /// one more pass after it.
 pub(crate) const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+/// The time between the passes that no wake asks for.
+const PERIOD: Duration = Duration::from_secs(5);
 
 /// The shell pid of each daemon session, or `None` when the daemon cannot be
 /// asked. One call serves a whole pass.
@@ -36,6 +49,18 @@ struct Target {
     slot: Slot,
     /// The session files of the tab's profile. `None` is the default folder.
     dir: Option<PathBuf>,
+    /// Whether a pass could say what runs under this shell.
+    known: Arc<AtomicBool>,
+}
+
+/// A tab of one pass: its session, value, folder of session files, and mark.
+type Looked = (SessionId, Slot, Option<PathBuf>, Arc<AtomicBool>);
+
+/// What a pass depends on: the tabs, and the session files of their folders.
+#[derive(PartialEq)]
+struct Stamp {
+    tabs: Vec<SessionId>,
+    files: Vec<(PathBuf, u64, Option<SystemTime>)>,
 }
 
 /// The tabs to look at, and the walk that serves them.
@@ -46,6 +71,9 @@ pub(crate) struct Scanner {
     table: Table,
     walks: AtomicUsize,
     unreachable: AtomicBool,
+    /// Held over a pass, so that an older one cannot win. It has the stamp of
+    /// the last pass that could answer for every tab.
+    complete: Mutex<Option<Stamp>>,
 }
 
 impl Scanner {
@@ -57,6 +85,7 @@ impl Scanner {
             table,
             walks: AtomicUsize::new(0),
             unreachable: AtomicBool::new(false),
+            complete: Mutex::default(),
         }
     }
 
@@ -78,23 +107,77 @@ impl Scanner {
         self.targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(Target { session, slot, dir });
+            .push(Target {
+                session,
+                slot,
+                dir,
+                known: Arc::default(),
+            });
+    }
+
+    /// The tabs that still have a view.
+    fn tabs(&self) -> Vec<Looked> {
+        let default = self
+            .dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        // Only the scanner holds the slot of a tab whose window view is gone.
+        targets.retain(|t| Arc::strong_count(&t.slot) > 1);
+        targets
+            .iter()
+            .map(|t| {
+                let dir = t.dir.clone().or_else(|| default.clone());
+                (t.session, Arc::clone(&t.slot), dir, Arc::clone(&t.known))
+            })
+            .collect()
+    }
+
+    fn stamp(tabs: &[Looked]) -> Stamp {
+        let mut dirs: Vec<&PathBuf> = tabs.iter().filter_map(|t| t.2.as_ref()).collect();
+        dirs.sort();
+        dirs.dedup();
+        let mut files = Vec::new();
+        for dir in dirs {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    let found = entry.metadata().ok();
+                    let len = found.as_ref().map_or(0, std::fs::Metadata::len);
+                    files.push((path, len, found.and_then(|m| m.modified().ok())));
+                }
+            }
+        }
+        files.sort();
+        Stamp {
+            tabs: tabs.iter().map(|t| t.0).collect(),
+            files,
+        }
+    }
+
+    /// A pass that the timer asks for, with no event behind it. It does nothing
+    /// while the tabs and the session files are as at the last complete pass.
+    pub(crate) fn periodic(&self) -> Vec<SessionId> {
+        let stamp = Self::stamp(&self.tabs());
+        let complete = self.complete.lock().unwrap_or_else(PoisonError::into_inner);
+        if complete.as_ref() == Some(&stamp) && !self.unreachable() {
+            return Vec::new();
+        }
+        drop(complete);
+        self.scan()
     }
 
     /// One pass. Returns the tabs whose value changed.
     pub(crate) fn scan(&self) -> Vec<SessionId> {
-        let tabs: Vec<(SessionId, Slot, Option<PathBuf>)> = {
-            let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
-            // Only the scanner holds the slot of a tab whose window view is gone.
-            targets.retain(|t| Arc::strong_count(&t.slot) > 1);
-            targets
-                .iter()
-                .map(|t| (t.session, Arc::clone(&t.slot), t.dir.clone()))
-                .collect()
-        };
+        let mut complete = self.complete.lock().unwrap_or_else(PoisonError::into_inner);
+        *complete = None;
+        let tabs = self.tabs();
         if tabs.is_empty() {
             return Vec::new();
         }
+        // Taken first: a file written during the pass makes the next one walk.
+        let stamp = Self::stamp(&tabs);
         // Asked first, also without files: a daemon that cannot be asked ends
         // its shells, and then nothing is known.
         let Some(shells) = (self.shells)() else {
@@ -102,24 +185,21 @@ impl Scanner {
             return Vec::new();
         };
         self.unreachable.store(false, Ordering::SeqCst);
-        let default = self
-            .dir
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let mut folders: BTreeMap<PathBuf, Vec<(SessionId, Slot)>> = BTreeMap::new();
-        for (session, slot, dir) in tabs {
-            if let Some(dir) = dir.or_else(|| default.clone()) {
-                folders.entry(dir).or_default().push((session, slot));
+        let mut folders: BTreeMap<PathBuf, Vec<(SessionId, Slot, Arc<AtomicBool>)>> =
+            BTreeMap::new();
+        for (session, slot, dir, known) in tabs {
+            if let Some(dir) = dir {
+                folders.entry(dir).or_default().push((session, slot, known));
             }
         }
         // One process table for the whole pass, read only if a folder needs it.
         let mut edges = None;
         let mut changed = Vec::new();
+        let mut all = true;
         for (dir, tabs) in folders {
             let pids: Vec<u32> = tabs
                 .iter()
-                .map(|(session, _)| shells.get(session).copied().unwrap_or(0))
+                .map(|(session, ..)| shells.get(session).copied().unwrap_or(0))
                 .collect();
             let (walks, table) = (&self.walks, &self.table);
             let found = claude_session::detect_trees_with(&pids, &dir, || {
@@ -131,15 +211,20 @@ impl Scanner {
                     .clone()
             });
             let Some(found) = found else {
+                all = false;
                 continue;
             };
-            for ((session, slot), detection) in tabs.into_iter().zip(found) {
+            for ((session, slot, known), detection) in tabs.into_iter().zip(found) {
                 let next = match detection {
                     Detection::Found(info) => Some(info),
                     Detection::Gone => None,
                     // A file that cannot be read now may be read in the next pass.
-                    Detection::Unknown => continue,
+                    Detection::Unknown => {
+                        all = false;
+                        continue;
+                    }
                 };
+                known.store(true, Ordering::SeqCst);
                 let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
                 if *value != next {
                     *value = next;
@@ -147,19 +232,17 @@ impl Scanner {
                 }
             }
         }
+        *complete = all.then_some(stamp);
         changed
     }
 
-    /// A pass that the timer asks for, with no event behind it.
-    #[cfg(test)]
-    pub(crate) fn periodic(&self) -> Vec<SessionId> {
-        Vec::new()
-    }
-
     /// Whether nothing is known yet of the Claude of this tab.
-    #[cfg(test)]
-    pub(crate) fn unknown(&self, _session: SessionId) -> bool {
-        false
+    pub(crate) fn unknown(&self, session: SessionId) -> bool {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|t| t.session == session && !t.known.load(Ordering::SeqCst))
     }
 
     /// Whether the last pass could not ask the daemon.
@@ -183,15 +266,187 @@ impl Scanner {
     }
 }
 
-/// Saves the Claude ids of these daemon sessions into the workspaces `file`.
-#[cfg(test)]
-fn save_ids(
-    _status: &crate::daemon::DaemonStatus,
-    _file: &std::path::Path,
-    _default_dir: &std::path::Path,
-    _table: Table,
+/// Writes into the workspaces `file` the Claude ids that it does not have yet
+/// for the tabs that the daemon at `socket` runs, within `max`. Nothing else of
+/// the file changes, and no id is taken away. For a window that has no state of
+/// these tabs, such as the one that offers to update `hangard`.
+///
+/// `Ok` names the Claude tabs that still have no id: empty means that all are
+/// saved. `Err` says why nothing could be checked, which is not the same.
+#[allow(dead_code)] // The update screen calls it in a change of its own.
+pub(crate) fn save_claude_ids(
+    socket: &Path,
+    file: &Path,
+    max: Duration,
 ) -> Result<Vec<String>, String> {
-    Err("not there yet".into())
+    let (socket, file) = (socket.to_owned(), file.to_owned());
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let run = || {
+            let status = DaemonClient::connect_any_version(&socket)
+                .and_then(|client| client.status())
+                .map_err(|e| format!("cannot ask hangard: {e}"))?;
+            let default = claude_session::default_sessions_dir().ok_or("HOME is not set")?;
+            let table: Table = Arc::new(claude_session::list_pid_ppid);
+            save_ids(&status, &file, &default, table)
+        };
+        let _ = done.send(run());
+    });
+    result
+        .recv_timeout(max)
+        .map_err(|_| "the Claude sessions were not checked in time".to_owned())?
+}
+
+/// Where a tab is in the file: desk, workspace and tab.
+type Place = (usize, usize, usize);
+
+/// The saved tab of each daemon session. Only a tab that is certain is named: a
+/// wrong one would resume another conversation.
+fn places(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> {
+    let mut found: HashMap<SessionId, Place> = HashMap::new();
+    let mut taken = HashSet::new();
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let folder_of = |info: &SessionInfo| Value::from(info.folder.to_string_lossy().into_owned());
+    for (d, desk) in desks.iter().enumerate() {
+        let profile = desk["profile"]["id"]
+            .as_str()
+            .unwrap_or(crate::profiles::DEFAULT);
+        let own: Vec<&SessionInfo> = status
+            .sessions
+            .iter()
+            .filter(|s| s.binding.profile_id == profile)
+            .collect();
+        for (w, workspace) in list(&desk["workspaces"]).iter().enumerate() {
+            let tabs = list(&workspace["tabs"]);
+            let name = workspace["name"].as_str();
+            let mut take = |session: SessionId, t: usize| {
+                if !found.contains_key(&session) && taken.insert((d, w, t)) {
+                    found.insert(session, (d, w, t));
+                }
+            };
+            // By the tab id.
+            for (t, tab) in tabs.iter().enumerate() {
+                let id = tab["tab_id"].as_str();
+                if let Some(s) = own
+                    .iter()
+                    .find(|s| id.is_some() && s.tab_id.as_deref() == id)
+                {
+                    take(s.id, t);
+                }
+            }
+            // By the place in the layout, for a daemon that keeps no tab ids.
+            let laid = status
+                .layout
+                .iter()
+                .filter(|_| d == 0)
+                .flat_map(|layout| &layout.workspaces)
+                .filter(|laid| Some(laid.name.as_str()) == name && laid.tabs.len() == tabs.len());
+            for laid in laid {
+                for (t, slot) in laid.tabs.iter().enumerate() {
+                    let session = own.iter().find(|s| slot.live == Some(s.id));
+                    if let Some(s) =
+                        session.filter(|s| s.tab_id.is_none() && folder_of(s) == tabs[t]["folder"])
+                    {
+                        take(s.id, t);
+                    }
+                }
+            }
+            // By the folder, when only one tab and one shell have it.
+            for (t, tab) in tabs.iter().enumerate() {
+                let here: Vec<_> = own
+                    .iter()
+                    .filter(|s| Some(s.workspace.as_str()) == name)
+                    .filter(|s| folder_of(s) == tab["folder"])
+                    .collect();
+                let alone = tabs.iter().filter(|o| o["folder"] == tab["folder"]).count() == 1;
+                if let [s] = here[..] {
+                    if alone && s.tab_id.is_none() {
+                        take(s.id, t);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn save_ids(
+    status: &DaemonStatus,
+    file: &Path,
+    default_dir: &Path,
+    table: Table,
+) -> Result<Vec<String>, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
+    let bytes = std::fs::read(file).map_err(|e| failed(&e))?;
+    let mut saved: Value = serde_json::from_slice(&bytes).map_err(|e| failed(&e))?;
+    let desks: Vec<&Value> = std::iter::once(&saved)
+        .chain(saved["inactive"].as_array().into_iter().flatten())
+        .collect();
+    let places = places(status, &desks);
+    let edges = table();
+    if edges.is_empty() {
+        return Err("cannot list the processes".into());
+    }
+    let mut missing = Vec::new();
+    let mut changes = Vec::new();
+    for info in &status.sessions {
+        let dir = if info.binding.profile_id == crate::profiles::DEFAULT {
+            Some(default_dir.to_owned())
+        } else {
+            info.binding.directory().map(|dir| dir.join("sessions"))
+        };
+        let (Some(dir), Some(pid), None) = (dir, info.pid, info.exit) else {
+            continue;
+        };
+        let Some(detection) = claude_session::detect_trees_with(&[pid], &dir, || edges.clone())
+            .and_then(|mut found| found.pop())
+        else {
+            continue;
+        };
+        let place = places.get(&info.id);
+        let tab = place.map(|&(d, w, t)| &desks[d]["workspaces"][w]["tabs"][t]);
+        let has_id = tab.is_some_and(|tab| tab["claude_session_id"].is_string());
+        let reports_claude =
+            info.status.as_ref().and_then(|s| s.app.as_deref()) == Some("claude-code");
+        let name = |found: Option<&str>| {
+            let folder = info.folder.file_name().map(|n| n.to_string_lossy());
+            tab.and_then(|tab| tab["session_name"].as_str())
+                .or(found)
+                .map(str::to_owned)
+                .or_else(|| folder.map(std::borrow::Cow::into_owned))
+                .unwrap_or_default()
+        };
+        match detection {
+            Detection::Found(claude) => match place {
+                Some(&place) => changes.push((place, claude)),
+                None => missing.push(name(claude.name.as_deref())),
+            },
+            Detection::Unknown if !has_id => missing.push(name(None)),
+            Detection::Gone if reports_claude && !has_id => missing.push(name(None)),
+            Detection::Unknown | Detection::Gone => {}
+        }
+    }
+    drop(desks);
+    let mut changed = false;
+    for ((d, w, t), claude) in changes {
+        let desk = match d {
+            0 => &mut saved,
+            _ => &mut saved["inactive"][d - 1],
+        };
+        let tab = &mut desk["workspaces"][w]["tabs"][t];
+        if tab["claude_session_id"] != claude.id.as_str() {
+            tab["claude_session_id"] = claude.id.into();
+            if let Some(name) = claude.name {
+                tab["session_name"] = name.into();
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        let bytes = serde_json::to_vec_pretty(&saved).map_err(|e| failed(&e))?;
+        crate::store::replace(file, &bytes).map_err(|e| failed(&e))?;
+    }
+    Ok(missing)
 }
 
 /// A scanner with its timer. A pass runs at most once in each [`SCAN_INTERVAL`],
@@ -200,6 +455,8 @@ fn save_ids(
 pub(crate) struct ScanLoop {
     scanner: Arc<Scanner>,
     limiter: wake::Limiter,
+    /// Dropped with the loop, which ends the timer.
+    _stop: mpsc::Sender<()>,
 }
 
 impl ScanLoop {
@@ -207,27 +464,46 @@ impl ScanLoop {
         shells: Shells,
         on_change: impl Fn(SessionId) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        Self::start_every(PERIOD, shells, on_change)
+    }
+
+    /// As [`Self::start`], with its own time between the periodic passes.
+    fn start_every(
+        period: Duration,
+        shells: Shells,
+        on_change: impl Fn(SessionId) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let scanner = Arc::new(Scanner::new(
             shells,
             Arc::new(claude_session::list_pid_ppid),
         ));
+        let on_change = Arc::new(on_change);
+        let (stop, stopped) = mpsc::channel::<()>();
+        let timed: Weak<Scanner> = Arc::downgrade(&scanner);
+        let told = Arc::clone(&on_change);
+        std::thread::Builder::new()
+            .name("claude scan".to_owned())
+            .spawn(move || {
+                while stopped.recv_timeout(period) == Err(RecvTimeoutError::Timeout) {
+                    let Some(scanner) = timed.upgrade() else {
+                        break;
+                    };
+                    for session in scanner.periodic() {
+                        told(session);
+                    }
+                }
+            })?;
         let pass = Arc::clone(&scanner);
         let limiter = wake::Limiter::new(SCAN_INTERVAL, move || {
             for session in pass.scan() {
                 on_change(session);
             }
         })?;
-        Ok(Self { scanner, limiter })
-    }
-
-    /// As [`Self::start`], with its own time between the periodic passes.
-    #[cfg(test)]
-    fn start_every(
-        _period: Duration,
-        shells: Shells,
-        on_change: impl Fn(SessionId) + Send + Sync + 'static,
-    ) -> std::io::Result<Self> {
-        Self::start(shells, on_change)
+        Ok(Self {
+            scanner,
+            limiter,
+            _stop: stop,
+        })
     }
 
     pub(crate) fn scanner(&self) -> &Arc<Scanner> {

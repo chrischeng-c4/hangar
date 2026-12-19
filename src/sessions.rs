@@ -521,8 +521,48 @@ impl Sessions {
         }
         // Output and status of the tab are the moments its Claude session changes.
         if let Some(scan) = &self.claude_scan {
+            // The window reads the value of this tab next. Before the first
+            // pass over it that is empty, which would read as a Claude that
+            // ended, and the saved id would be dropped.
+            if scan.scanner().unknown(id) {
+                for changed in scan.scanner().scan() {
+                    if changed != id {
+                        self.woken.send(changed);
+                    }
+                }
+            }
             scan.request();
         }
+    }
+
+    /// Whether no pass could say yet what runs in this tab, for example while
+    /// its session file is half written. The window keeps its saved id then.
+    #[allow(dead_code)] // The wake of the window asks it in a change of its own.
+    pub(crate) fn claude_unknown(&self, id: SessionId) -> bool {
+        self.claude_scan
+            .as_ref()
+            .is_some_and(|scan| scan.scanner().unknown(id))
+    }
+
+    /// Looks for the Claude sessions of all tabs now, for at most `max`, and
+    /// returns the tabs whose value changed. The window applies each of them
+    /// as after a wake before it saves or ends the shells.
+    #[allow(dead_code)] // Closing and updating call it in a change of its own.
+    pub(crate) fn scan_claude_now(&self, max: Duration) -> Vec<SessionId> {
+        let Some(scan) = &self.claude_scan else {
+            return Vec::new();
+        };
+        let (scanner, woken) = (Arc::clone(scan.scanner()), self.woken.clone());
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Too late for the caller: the changes come as wakes.
+            if let Err(late) = done.send(scanner.scan()) {
+                for id in late.0 {
+                    woken.send(id);
+                }
+            }
+        });
+        result.recv_timeout(max).unwrap_or_default()
     }
 
     /// Number of running sessions whose underlying program has not yet exited.
