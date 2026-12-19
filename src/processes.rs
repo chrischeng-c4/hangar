@@ -1089,7 +1089,7 @@ mod tests {
         assert_eq!(by(101).command, "echo a; sleep 8");
         assert_eq!(by(100).origin, RowOrigin::InTree);
         assert_eq!(by(102).origin, RowOrigin::InTree);
-        assert_eq!(by(102).command, "/bin/sleep 8");
+        assert_eq!(by(102).command, "sleep 8");
     }
 
     #[test]
@@ -1895,5 +1895,75 @@ mod tests {
             .expect("101");
         assert_eq!(row.origin, RowOrigin::Detached);
         assert_eq!(row.command, "sleep 8");
+    }
+
+    // A program with a path is shown by its file name, so that the arguments
+    // can be seen. Arguments after it stay, and masking works as before.
+    #[test]
+    fn a_program_is_shown_by_its_file_name() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["/usr/bin/python3", "-m", "http.server"],
+                "python3 -m http.server",
+            ),
+            (
+                &["/Applications/My App.app/Contents/MacOS/My App", "/a/b"],
+                "My App /a/b",
+            ),
+            (
+                &["node_modules/.bin/vite", "--port", "5173"],
+                "vite --port 5173",
+            ),
+            (&["./run", "x"], "run x"),
+            (
+                &["/usr/bin/env", "--token", "Zq7Kx2mV9pLr"],
+                "env --token ••••••",
+            ),
+            (&["/opt/bin/ghp_Zq7Kx2mV9pLr"], "••••••"),
+            // No path, or nothing that a file name can be taken from.
+            (&["-zsh"], "-zsh"),
+            (&["cargo", "test"], "cargo test"),
+            (&["/usr/local/", "x"], "/usr/local/ x"),
+            (&["", "30"], " 30"),
+            (&["/a/.."], "/a/.."),
+            // A title that a program wrote over its own name.
+            (
+                &["nginx: master process /usr/sbin/nginx"],
+                "nginx: master process /usr/sbin/nginx",
+            ),
+            (
+                &["/usr/local/bin/puma 5.0 (tcp://0.0.0.0:3000)"],
+                "/usr/local/bin/puma 5.0 (tcp://0.0.0.0:3000)",
+            ),
+            // A whole shell line is not a path.
+            (&["sh -c '/bin/x y'"], "sh -c '/bin/x y'"),
+        ];
+        for (args, want) in cases {
+            assert_eq!(command_text(&argv(args)), *want, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_rush_script_is_shown_by_its_file_name_and_a_line_stays() {
+        let roots = [root("tab-a", 100)];
+        let procs = [proc(100, 1, 10), proc(101, 100, 11)];
+        for (args, want) in [
+            (
+                &["/usr/local/bin/rush", "/a b/deploy.sh", "/x"][..],
+                "deploy.sh /x",
+            ),
+            (&["rush", "-c", "/bin/sleep 8"][..], "/bin/sleep 8"),
+            (
+                &["rush", "--agent-prefix", "/bin/ls /tmp"][..],
+                "/bin/ls /tmp",
+            ),
+            (&["rush-agent", "/bin/sleep 8"][..], "/bin/sleep 8"),
+        ] {
+            let mut probe = Fake::default();
+            probe.args.insert(101, argv(args));
+            let out = tick(&mut Tracker::new(), &roots, &procs, true, &mut probe);
+            let row = rows_of(&out, "tab-a").iter().find(|r| r.pid == 101);
+            assert_eq!(row.expect("101").command, want, "{args:?}");
+        }
     }
 }

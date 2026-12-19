@@ -230,6 +230,20 @@ impl Live {
         Self(harness)
     }
 
+    /// The font weight of the words of the node `id`.
+    fn weight(&self, id: &str) -> u16 {
+        let dom = self.0.runtime().dom();
+        let mut left = vec![dom.by_id(id).unwrap()];
+        while let Some(node) = left.pop() {
+            let data = dom.get(node).unwrap();
+            if data.text_value().is_some() {
+                return data.style().text_style().weight;
+            }
+            left.extend(dom.children(node));
+        }
+        panic!("no words in {id}");
+    }
+
     fn has(&self, id: &str) -> bool {
         self.0.runtime().dom().by_id(id).is_some()
     }
@@ -367,4 +381,14 @@ fn an_agent_that_ends_makes_the_tab_a_shell_and_keeps_the_choice() {
     live.wait("inspector-tab-processes", false);
     assert!(!live.has("inspector-processes"));
     assert_eq!(live.sent(), None);
+}
+
+#[test]
+fn the_open_page_is_drawn_in_the_medium_weight_and_the_other_is_not() {
+    let mut live = Live::on_the_page();
+    assert_eq!(live.weight("inspector-tab-processes"), 500);
+    assert_eq!(live.weight("inspector-tab-overview"), 400);
+    live.press("inspector-tab-overview");
+    assert_eq!(live.weight("inspector-tab-overview"), 500);
+    assert_eq!(live.weight("inspector-tab-processes"), 400);
 }

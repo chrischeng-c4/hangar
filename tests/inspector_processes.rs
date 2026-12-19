@@ -55,7 +55,7 @@ fn runs(window: &Window, group: &str, command: &str) -> bool {
 fn child(window: &Window, part: &str) -> bool {
     rows(window)
         .iter()
-        .any(|(g, name)| g.ends_with("here") && !name.starts_with("/bin/sh") && name.contains(part))
+        .any(|(g, name)| g.ends_with("here") && !name.starts_with("sh ") && name.contains(part))
 }
 
 fn page(window: &mut Window) {
@@ -141,14 +141,12 @@ fn a_detached_process_stays_in_the_other_group_until_it_ends() {
     );
     let mut window = Window::sh(&script);
     page(&mut window);
-    until(&mut window, "in the tab", |w| {
-        runs(w, "here", "/bin/sleep 89")
-    });
-    until(&mut window, "left", |w| runs(w, "left", "/bin/sleep 89"));
-    assert!(!runs(&window, "here", "/bin/sleep 89"));
+    until(&mut window, "in the tab", |w| runs(w, "here", "sleep 89"));
+    until(&mut window, "left", |w| runs(w, "left", "sleep 89"));
+    assert!(!runs(&window, "here", "sleep 89"));
     assert!(window.texts().contains("LEFT THIS TAB (STILL RUNNING)"));
     kill(&pids.0);
-    until(&mut window, "ended", |w| !runs(w, "", "/bin/sleep 89"));
+    until(&mut window, "ended", |w| !runs(w, "", "sleep 89"));
     assert!(
         !window.texts().contains("LEFT THIS TAB"),
         "no empty heading"
