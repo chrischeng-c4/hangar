@@ -138,6 +138,21 @@ fn a_link_that_cannot_be_opened_is_said_in_a_bar() {
             "{id}: {left}..{right} is not inside {terminal:?}"
         );
     }
+    // The long address is shortened in the middle: the domain stays in view,
+    // and the copy is the whole address.
+    let long = format!("https://example.com/{}", "long/".repeat(60));
+    let texts = window.texts();
+    assert!(
+        texts
+            .lines()
+            .any(|line| line.starts_with("https://example.com/") && line.contains('…')),
+        "{texts}"
+    );
+    window.press("link-failed-copy-0");
+    assert_eq!(
+        window.clipboard.get_text().unwrap().as_deref(),
+        Some(long.as_str())
+    );
     window.press("link-failed-dismiss-0");
 
     window.settle(Duration::from_millis(500));

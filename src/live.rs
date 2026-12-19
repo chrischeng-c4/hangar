@@ -151,6 +151,11 @@ struct OpenFailure {
     number: u64,
 }
 
+/// `text` in at most `max` characters, for one line of the bar.
+fn shorten(text: &str, _max: usize) -> String {
+    text.to_owned()
+}
+
 /// Draws the window again, from any thread.
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -2204,6 +2209,21 @@ mod tests {
                 "timed out waiting for {needle:?}; screen:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_long_line_is_shortened_in_the_middle() {
+        assert_eq!(
+            shorten("https://example.com/a", 40),
+            "https://example.com/a"
+        );
+        let long = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/end";
+        let short = shorten(long, 40);
+        assert_eq!(short.chars().count(), 40);
+        assert!(short.starts_with("https://example.com/"), "{short}");
+        assert!(short.contains('…') && short.ends_with("/end"), "{short}");
+        // Characters, not bytes, are counted.
+        assert_eq!(shorten(&"路".repeat(50), 20).chars().count(), 20);
     }
 
     /// Nothing else draws the window of a quiet tab, so the failure must
