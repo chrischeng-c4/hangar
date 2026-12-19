@@ -271,3 +271,46 @@ fn the_inspector_lists_and_starts_from_the_profiles_own_claude_folder() {
     drop(window);
     server.state().shutdown();
 }
+
+#[test]
+fn a_reattach_keeps_the_tab_ids_of_every_profile() {
+    let (folder, file, socket) = scratch("ids");
+    let mut start = saved(&folder, false, false);
+    start["workspaces"][0]["tabs"][0]["tab_id"] = json!("11111111-1111-4111-8111-111111111111");
+    start["inactive"][0]["workspaces"][0]["tabs"][0]["tab_id"] =
+        json!("22222222-2222-4222-8222-222222222222");
+    std::fs::write(&file, start.to_string()).unwrap();
+    let server = DaemonServer::start(&socket).unwrap();
+    let both = (json!("sess-default"), json!(format!("sess-{WORK}")));
+    let mut window = open(&file, &socket, AGENT);
+    select_work(&mut window);
+    wait(&mut window, "both sessions", |_| claude_ids(&file) == both);
+    drop(window);
+    let mut window = open(&file, &socket, AGENT);
+    wait(&mut window, "the Work tab again", |w| {
+        texts(w).contains("ready")
+    });
+    press(&mut window, "profile-menu-button");
+    press(&mut window, "profile-pick-0");
+    wait(&mut window, "the Default tab again", |w| {
+        texts(w).contains("ready")
+    });
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    wait(&mut window, "Default saved as selected", |_| {
+        read()["profile"]["id"] == "default"
+    });
+    let tabs = |value: &Value| value["workspaces"][0]["tabs"].clone();
+    let value = read();
+    assert_eq!(value["profile"]["id"], "default");
+    assert_eq!(tabs(&value).as_array().unwrap().len(), 1);
+    assert_eq!(
+        tabs(&value)[0]["tab_id"],
+        "11111111-1111-4111-8111-111111111111"
+    );
+    let work = tabs(&value["inactive"][0]);
+    assert_eq!(work.as_array().unwrap().len(), 1);
+    assert_eq!(work[0]["tab_id"], "22222222-2222-4222-8222-222222222222");
+    assert_eq!(server.state().hello_info().session_count, 2);
+    drop(window);
+    server.state().shutdown();
+}
