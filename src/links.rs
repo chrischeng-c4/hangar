@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::input;
-use crate::terminal::{Color, LogicalLine, Position, Snapshot};
+use crate::terminal::{Cell, Color, LinkRun, LogicalLine, Position, Snapshot};
 use crate::transport::SessionTransport;
 
 /// Maximum logical lines to scan above or below the clicked row when extracting
@@ -27,11 +27,33 @@ pub enum LinkTarget {
 /// Detects a URL, existing file path, or `! <shell command>` block under `pos`
 /// in `terminal`, reconstructing wrapped logical lines so multi-row URLs,
 /// paths, and bang commands stay intact.
-pub fn detect_at(
+#[cfg(test)]
+pub(crate) fn detect_at(
     transport: &dyn SessionTransport,
     cwd: &Path,
     pos: Position,
 ) -> Option<LinkTarget> {
+    detect_shown_at(transport, &transport.snapshot(), cwd, pos)
+}
+
+/// [`detect_at`] for a `pos` on the screen as `shown` has it. An OSC 8 link is
+/// read from `shown`: output since then cannot put another one under `pos`.
+pub(crate) fn detect_shown_at(
+    transport: &dyn SessionTransport,
+    shown: &Snapshot,
+    cwd: &Path,
+    pos: Position,
+) -> Option<LinkTarget> {
+    // A link of the program's own goes where it says, not where its text
+    // does: it is decided here, with no fall back to the text.
+    let top = shown.history.saturating_sub(shown.scroll_offset);
+    if let Some(row) = pos.line.checked_sub(top) {
+        if let Some(index) = shown.links.iter().position(|run| {
+            usize::from(run.row) == row && (run.start..=run.end).contains(&pos.column)
+        }) {
+            return linked_url(shown, index).map(LinkTarget::Url);
+        }
+    }
     let logical = transport.logical_line(pos.line)?;
     if let Some(char_index) = logical
         .cells
@@ -88,6 +110,150 @@ pub(crate) fn drawn_as_now(
     })
 }
 
+/// The address of the OSC 8 link whose run is `index`, when the window may
+/// open it: the text of the link is the address itself. The destination is
+/// not shown yet, so a link with any other text is not opened.
+fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
+    let runs = &snapshot.links;
+    let uri = runs[index].uri.as_str();
+    if !(uri.starts_with("https://") || uri.starts_with("http://")) || uri.chars().any(hidden) {
+        return None;
+    }
+    let goes_on = |first: &LinkRun, next: &LinkRun| {
+        (first.uri == next.uri)
+            .then(|| broken_between(snapshot, first, next))
+            .flatten()
+    };
+    let (mut from, mut to, mut wrapped) = (index, index, false);
+    while from > 0 {
+        let Some(soft) = goes_on(&runs[from - 1], &runs[from]) else {
+            break;
+        };
+        wrapped |= soft;
+        from -= 1;
+    }
+    while to + 1 < runs.len() {
+        let Some(soft) = goes_on(&runs[to], &runs[to + 1]) else {
+            break;
+        };
+        wrapped |= soft;
+        to += 1;
+    }
+    let text = |run: &LinkRun| {
+        let mut text = String::new();
+        for cell in &snapshot.row(run.row)[usize::from(run.start)..=usize::from(run.end)] {
+            if cell.character != ' ' && crate::cells::unseen(cell) {
+                return None;
+            }
+            if cell.character != '\0' {
+                text.push(cell.character);
+                text.extend(cell.extra.as_deref());
+            }
+        }
+        Some(text)
+    };
+    // One link over several rows, or the same address on lines of its own.
+    let parts: Vec<String> = runs[from..=to].iter().map(text).collect::<Option<_>>()?;
+    let whole = parts.concat() == uri || (!wrapped && parts.iter().all(|part| part == uri));
+    (whole && stands_alone(snapshot, &runs[from], &runs[to], uri)).then(|| uri.to_owned())
+}
+
+/// Whether `next` goes on from `first` over a broken line: the terminal
+/// wrapped the row, or the program broke it near the right edge and indented
+/// the rest. `Some(true)` for a wrap.
+fn broken_between(snapshot: &Snapshot, first: &LinkRun, next: &LinkRun) -> Option<bool> {
+    let blank = |cells: &[Cell]| cells.iter().all(|cell| cell.character == ' ');
+    if next.row != first.row + 1
+        || !blank(&snapshot.row(first.row)[usize::from(first.end) + 1..])
+        || !blank(&snapshot.row(next.row)[..usize::from(next.start)])
+    {
+        return None;
+    }
+    let columns = snapshot.size.columns;
+    // A wide character that did not fit leaves the last column empty.
+    if snapshot.row_wrapped(first.row) && next.start == 0 && first.end + 2 >= columns {
+        return Some(true);
+    }
+    (next.start > 0 && near_the_edge(first.end, columns)).then_some(false)
+}
+
+fn near_the_edge(last_column: u16, columns: u16) -> bool {
+    last_column.saturating_add(BREAK_MARGIN) + 1 >= columns
+}
+
+/// Whether nothing around the link from `first` to `last` reads as more of the
+/// address: what the user sees as one address must not open as a part of it.
+fn stands_alone(snapshot: &Snapshot, first: &LinkRun, last: &LinkRun, uri: &str) -> bool {
+    let columns = usize::from(snapshot.size.columns);
+    let cells = &snapshot.cells;
+    let wraps = |row: usize| snapshot.row_wrapped(row as u16);
+
+    let mut before = Vec::new();
+    let mut at = usize::from(first.row) * columns + usize::from(first.start);
+    while at > 0 && (at % columns != 0 || wraps(at / columns - 1)) {
+        at -= 1;
+        match cells[at].character {
+            '\0' => {}
+            c if ends_address(c) => break,
+            c => before.push(c),
+        }
+    }
+    let before: String = before.into_iter().rev().collect();
+
+    let mut after = String::new();
+    let mut at = usize::from(last.row) * columns + usize::from(last.end) + 1;
+    while at % columns != 0 || wraps(at / columns - 1) {
+        if at == cells.len() {
+            // It goes on below the view.
+            return false;
+        }
+        match cells[at].character {
+            '\0' => {}
+            c if ends_address(c) => break,
+            c => after.push(c),
+        }
+        at += 1;
+    }
+
+    let below = last.row + 1;
+    if !wraps(usize::from(last.row))
+        && below < snapshot.size.rows
+        && near_the_edge(last.end, snapshot.size.columns)
+        && reads_as_more_of_an_address(&snapshot.row_text(below))
+    {
+        return false;
+    }
+    if before.is_empty() && after.is_empty() {
+        return true;
+    }
+    find_url_at(&format!("{before}{uri}{after}"), before.len()).as_deref() == Some(uri)
+}
+
+/// Whether `row` is indented and starts like the rest of an address.
+fn reads_as_more_of_an_address(row: &str) -> bool {
+    row.starts_with(' ')
+        && row.split_whitespace().next().is_some_and(|word| {
+            !word.starts_with("http") && word.contains(['/', '?', '&', '=', '%', '#'])
+        })
+}
+
+/// A character that no address in the text goes past.
+fn ends_address(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
+}
+
+/// A character that a reader cannot see, or that changes the order in which
+/// the others are read.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// How far from the right edge an address can end when the program broke it:
 /// a program leaves a margin of its own.
 const BREAK_MARGIN: u16 = 4;
@@ -115,7 +281,7 @@ fn cut_by_program(
         .1
         .column;
     if next >= snapshot.history + usize::from(snapshot.size.rows)
-        || last_column.saturating_add(BREAK_MARGIN) + 1 < columns
+        || !near_the_edge(last_column, columns)
     {
         return false;
     }
@@ -129,10 +295,7 @@ fn cut_by_program(
             column: columns - 1,
         },
     );
-    row.starts_with(' ')
-        && row.split_whitespace().next().is_some_and(|word| {
-            !word.starts_with("http") && word.contains(['/', '?', '&', '=', '%', '#'])
-        })
+    reads_as_more_of_an_address(&row)
 }
 
 /// Detects a URL or existing file path at `char_index` within a logical line.
@@ -215,9 +378,7 @@ fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
         }
         let raw_end = line[start..]
             .char_indices()
-            .find(|&(_, c)| {
-                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
-            })
+            .find(|&(_, c)| ends_address(c))
             .map_or(line.len(), |(idx, _)| start + idx);
         let candidate = trim_url_trailing(&line[start..raw_end]);
         let end = start + candidate.len();
@@ -1735,6 +1896,140 @@ mod tests {
         assert!(tab.transport.snapshot().text().contains("echo second"));
     }
 
+    /// The `printf` text of an OSC 8 link.
+    fn link(uri: &str, text: &str) -> String {
+        format!("\\033]8;;{uri}\\033\\\\{text}\\033]8;;\\033\\\\")
+    }
+
+    /// A tab of `hangard` that printed `shown`, 40 columns wide.
+    fn linked_tab(name: &str, shown: &str) -> DaemonTab {
+        let script = format!("printf '{shown}\\r\\nDONE'; exec sleep 30");
+        let tab = DaemonTab::start(name, 40, 12, &script);
+        tab.wait("DONE");
+        tab
+    }
+
+    #[test]
+    fn a_link_that_the_program_broke_over_two_rows_opens_whole() {
+        let whole = "https://example.com/team/project/pull/112/files?diff=unified";
+        let (first, second) = whole.split_at(38);
+        let tab = linked_tab(
+            "osc-broken",
+            &format!("{}\\r\\n  {}", link(whole, first), link(whole, second)),
+        );
+        assert_eq!(tab.at(0, 5), url(whole));
+        assert_eq!(tab.at(1, 4), url(whole));
+        assert_eq!(tab.at(1, 0), None, "the indent is not the link");
+    }
+
+    #[test]
+    fn a_link_with_other_text_never_opens_the_address_in_the_text() {
+        let tab = linked_tab(
+            "osc-other",
+            &format!(
+                "{}\\r\\n{}\\r\\n{}",
+                link("https://other.example/", "https://example.com/shown"),
+                link("https://other.example/", "the pull request"),
+                link("ftp://example.com/x", "https://example.com/ftp"),
+            ),
+        );
+        for row in 0..3 {
+            assert_eq!(tab.at(row, 3), None, "row {row}");
+        }
+    }
+
+    #[test]
+    fn a_link_with_hidden_characters_is_not_opened() {
+        // U+202E changes the direction, U+200B has no width.
+        let turned = "https://example.com/\\342\\200\\256gpj";
+        let empty = "https://example.com/a\\342\\200\\213b";
+        let tab = linked_tab(
+            "osc-hidden",
+            &format!("{}\\r\\n{}", link(turned, turned), link(empty, empty)),
+        );
+        assert_eq!(tab.at(0, 3), None);
+        assert_eq!(tab.at(1, 3), None);
+    }
+
+    #[test]
+    fn the_same_link_on_two_rows_opens_but_a_longer_text_does_not() {
+        let same = "https://example.com/same";
+        let tab = linked_tab(
+            "osc-twice",
+            &format!(
+                "{}\\r\\n{}\\r\\nnext\\r\\n{}\\r\\n{}",
+                link(same, same),
+                link(same, same),
+                link(same, same),
+                link(same, ".other.example"),
+            ),
+        );
+        for row in [0, 1] {
+            assert_eq!(tab.at(row, 3), url(same), "row {row}");
+        }
+        assert_eq!(tab.at(3, 3), url(same), "a row of its own");
+        assert_eq!(tab.at(4, 3), None);
+    }
+
+    #[test]
+    fn links_over_a_limit_are_not_opened() {
+        let long = format!("https://example.com/{}", "a".repeat(2100));
+        let tab = linked_tab("osc-long", &link(&long, "https://example.com/short"));
+        assert_eq!(tab.at(0, 3), None);
+
+        // 300 links of one column each: only 256 keep their address.
+        let many: String = (0..300)
+            .map(|_| link("https://example.com/", "x"))
+            .collect();
+        let bytes = many
+            .replace("\\033", "\x1b")
+            .replace("\\\\", "\\")
+            .replace("\\r\\n", "\r\n");
+        let spaced = bytes.replace("x\x1b]8;;\x1b\\", "x\x1b]8;;\x1b\\ ");
+        let snapshot = crate::terminal::snapshot_from_vt(40, 20, spaced.as_bytes());
+        assert_eq!(snapshot.links.len(), 300);
+        assert_eq!(
+            snapshot
+                .links
+                .iter()
+                .filter(|run| !run.uri.is_empty())
+                .count(),
+            256
+        );
+    }
+
+    /// A daemon or a client of before the field must still be understood.
+    #[test]
+    fn snapshots_with_and_without_links_are_read() {
+        let bytes = b"\x1b]8;;https://example.com/\x1b\\ab\x1b]8;;\x1b\\";
+        let linked = crate::terminal::snapshot_from_vt(10, 2, bytes);
+        let run = crate::terminal::LinkRun {
+            row: 0,
+            start: 0,
+            end: 1,
+            uri: "https://example.com/".to_owned(),
+        };
+        assert_eq!(linked.links, [run]);
+        let mut value = serde_json::to_value(&linked).unwrap();
+        let back: Snapshot = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back, linked);
+
+        // What an old client does with a field it does not know.
+        #[derive(serde::Deserialize)]
+        struct Before {
+            history: usize,
+            scroll_offset: usize,
+        }
+        let old: Before = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!((old.history, old.scroll_offset), (0, 0));
+
+        value.as_object_mut().unwrap().remove("links");
+        let from_old: Snapshot = serde_json::from_value(value).unwrap();
+        assert!(from_old.links.is_empty());
+        let plain = crate::terminal::snapshot_from_vt(10, 2, b"ab");
+        assert!(serde_json::to_value(&plain).unwrap().get("links").is_none());
+    }
+
     /// Whether opening `url` with `program` is reported as failed.
     fn reports_failure(program: &str) -> bool {
         let (failed, told) = std::sync::mpsc::channel();
@@ -1758,5 +2053,119 @@ mod tests {
         assert!(reports_failure("/usr/bin/false"));
         assert!(reports_failure("/nonexistent/open"));
         assert!(!reports_failure("/usr/bin/true"));
+    }
+
+    #[test]
+    fn a_link_with_text_right_against_it_is_not_opened() {
+        let uri = "https://a.com/x";
+        let own = link(uri, uri);
+        // 39 columns of blanks and text, so that the link ends at the edge.
+        let at_edge = format!("{}{own}yz", " ".repeat(25));
+        let tab = linked_tab(
+            "osc-against",
+            &format!("{own}yz\\r\\nxyz{own}\\r\\n({own}).\\r\\n{at_edge}"),
+        );
+        assert_eq!(tab.at(0, 3), None, "text after");
+        assert_eq!(tab.at(1, 6), None, "text before");
+        assert_eq!(tab.at(2, 3), url(uri), "punctuation around");
+        assert_eq!(tab.at(3, 30), None, "text after a wrap");
+    }
+
+    #[test]
+    fn a_link_that_an_indented_row_goes_on_is_not_opened() {
+        let uri = "https://a.com/a/long/address/here";
+        let tab = linked_tab(
+            "osc-goes-on",
+            &format!("123456 {}\\r\\n  /and/more", link(uri, uri)),
+        );
+        assert_eq!(tab.at(0, 9), None);
+    }
+
+    #[test]
+    fn parts_are_joined_only_across_a_broken_line() {
+        let uri = "https://a.com/x";
+        let near = "https://a.com/a/long/address/up/to/x";
+        let tab = linked_tab(
+            "osc-apart",
+            &format!(
+                "{}      {}\\r\\n{}\\r\\n  {}",
+                link(uri, "https://a.com"),
+                link(uri, "/x"),
+                link(near, near),
+                link(near, ".other.example"),
+            ),
+        );
+        for (row, column) in [(0, 3), (0, 20), (1, 3), (2, 4)] {
+            assert_eq!(tab.at(row, column), None, "{row},{column}");
+        }
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_seen_is_not_opened() {
+        let uri = "https://a.com/x";
+        let own = link(uri, uri);
+        let tab = linked_tab(
+            "osc-unseen",
+            &format!(
+                "\\033[30;40m{own}\\033[0m\\r\\n\
+                 \\033[38;2;9;9;9;48;2;9;9;9m{own}\\033[0m\\r\\n{own}"
+            ),
+        );
+        assert_eq!(tab.at(0, 3), None);
+        assert_eq!(tab.at(1, 3), None);
+        assert_eq!(tab.at(2, 3), url(uri));
+    }
+
+    #[test]
+    fn the_link_after_the_limit_is_not_opened() {
+        let uri = "http://a";
+        let row = vec![link(uri, uri); 4].join(" ");
+        // 65 rows of four links; the 257th is the first of the last row.
+        let script = format!(
+            "printf '{}DONE'; exec sleep 30",
+            format!("{row}\\r\\n").repeat(65)
+        );
+        let tab = DaemonTab::start("osc-many", 40, 70, &script);
+        tab.wait("DONE");
+        assert_eq!(tab.at(63, 30), url(uri), "the 256th");
+        assert_eq!(tab.at(64, 3), None, "the 257th");
+    }
+
+    #[test]
+    fn a_link_half_scrolled_away_opens_only_when_all_of_it_is_in_view() {
+        let uri = "https://example.com/a/long/address/that/wraps/once";
+        let script = format!(
+            "printf '{}\\r\\n1\\r\\n2\\r\\n3\\r\\n4\\r\\nDONE'; exec sleep 30",
+            link(uri, uri)
+        );
+        let tab = DaemonTab::start("osc-scrolled", 40, 6, &script);
+        tab.wait("DONE");
+        assert_eq!(tab.at(0, 3), None, "its second row alone");
+        tab.transport.scroll(1);
+        assert_eq!(tab.transport.snapshot().scroll_offset, 1);
+        assert_eq!(tab.at(0, 3), url(uri));
+        assert_eq!(tab.at(1, 3), url(uri));
+    }
+
+    #[test]
+    fn a_link_keeps_its_destination_when_the_window_gets_narrower() {
+        let uri = "https://example.com/a/long/address/that/wraps/once";
+        let tab = linked_tab("osc-narrow", &link(uri, uri));
+        tab.transport.resize(30, 12, 8, 16).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while tab.transport.snapshot().size.columns != 30 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(tab.at(0, 3), url(uri));
+        assert_eq!(tab.at(1, 3), url(uri));
+    }
+
+    /// A combining mark is part of the address when the text has it too.
+    #[test]
+    fn a_link_with_a_combining_mark_opens_when_its_text_is_the_same() {
+        let shown = "https://example.com/e\\314\\201";
+        let tab = linked_tab("osc-mark", &link(shown, shown));
+        assert_eq!(tab.at(0, 3), url("https://example.com/e\u{301}"));
     }
 }
