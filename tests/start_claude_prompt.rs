@@ -168,7 +168,7 @@ fn text_typed_before_the_prompt_is_drawn_is_typed() {
 #[test]
 fn a_program_in_the_foreground_is_busy_even_with_a_mark() {
     let script = "set -m\nstty raw -echo\n\
-         printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\nsleep 30";
+         printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\nsleep 30; :";
     let shell = start("job", script);
     shell.becomes(Prompt::Busy);
     shell.never_ready();

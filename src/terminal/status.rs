@@ -91,6 +91,10 @@ pub(super) enum Signal {
     Report(Report),
     /// A shell prompt begins (OSC 133 A).
     Prompt,
+    /// A shell prompt ends (OSC 133 B).
+    PromptEnd,
+    /// A command starts or ends (OSC 133 C and D).
+    Command,
     /// A full reset (RIS).
     Reset,
     /// Kitty keyboard protocol query (`CSI ? u`).
@@ -247,8 +251,13 @@ impl Reader {
                 parse(body).map(Signal::Report)
             };
         }
-        let prompt = self.osc == b"133;A" || self.osc.starts_with(b"133;A;");
-        prompt.then_some(Signal::Prompt)
+        let mark = self.osc.strip_prefix(b"133;")?;
+        match mark {
+            [b'A'] | [b'A', b';', ..] => Some(Signal::Prompt),
+            [b'B'] | [b'B', b';', ..] => Some(Signal::PromptEnd),
+            [b'C' | b'D'] | [b'C' | b'D', b';', ..] => Some(Signal::Command),
+            _ => None,
+        }
     }
 
     /// Parse a Kitty keyboard protocol sequence (`CSI ... u`).
@@ -695,8 +704,9 @@ mod tests {
             // A soft reset, a character set, and another OSC 133 mark.
             &b"\x1b[!p"[..],
             b"\x1b(c",
-            b"\x1b]133;B\x07",
+            b"\x1b]133;P\x07",
             b"\x1b]133;Ax\x07",
+            b"\x1b]133;Bx\x07",
             b"\x1b]0;7501;state=done\x07",
             // Text of a device control string.
             b"\x1bPq]7501;state=done\x07\x1b\\",

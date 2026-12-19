@@ -214,3 +214,16 @@ fn a_long_transcript_is_read_at_its_ends_only() {
     assert_eq!(recent_sessions(&projects, cwd)[0].title, "at the end");
     let _ = fs::remove_dir_all(projects);
 }
+
+#[test]
+fn the_last_name_of_a_tab_is_saved_only_when_the_name_is_gone() {
+    let mut saved: crate::store::SavedTab =
+        serde_json::from_str("{\"folder\":null,\"former_name\":\"earlier\"}").expect("a saved tab");
+    let mut session = crate::Session::new("w", None, crate::Program::Shell, crate::Status::Idle);
+    crate::apply_saved_tab_settings(&mut session, &saved);
+    assert_eq!(session.former_name.as_deref(), Some("earlier"));
+    saved.former_name = None;
+    saved.session_name = Some("now".to_owned());
+    crate::apply_saved_tab_settings(&mut session, &saved);
+    assert_eq!(session.former_name.as_deref(), Some("now"));
+}

@@ -71,7 +71,7 @@ done"#,
         log = log.display()
     );
     let mut window = Window::sh(&script);
-    window.see("$ ");
+    window.see("$");
     window.inspect();
     Shell { window, log }
 }

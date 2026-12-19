@@ -4,8 +4,11 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use hangar::start_claude::start_line;
+use hangar::terminal::{Prompt, SpawnOptions, Terminal};
 
 const NAMES: &[&str] = &[
     "hangar:issue-74",
@@ -87,4 +90,117 @@ fn without_claude_the_shell_says_so_and_goes_on() {
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("claude"));
     assert_eq!(out.stdout, b"still here\n");
+}
+
+/// An interactive shell in a terminal, with an empty home and the stub.
+fn interactive(program: &Path, args: &[&str], dir: &Path) -> Terminal {
+    let path = format!("{}:/usr/bin:/bin", dir.display());
+    let mut options = SpawnOptions::new(program, dir)
+        .args(args.iter().copied())
+        .env("HOME", dir.as_os_str())
+        .env("ZDOTDIR", dir.as_os_str())
+        .env("PATH", path)
+        .env("TERM", "xterm-256color")
+        .size(200, 50);
+    options.inherit_env = false;
+    Terminal::spawn(options, || {}).expect("a shell")
+}
+
+#[track_caller]
+fn wait(terminal: &Terminal, what: &str, done: impl Fn(&Terminal) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done(terminal) {
+        assert!(
+            Instant::now() < deadline,
+            "no {what}: {:?}\n{}",
+            terminal.prompt(),
+            terminal.tail_lines(20).join("\n")
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[track_caller]
+fn becomes(terminal: &Terminal, wanted: Prompt) {
+    wait(terminal, &format!("{wanted:?}"), |t| t.prompt() == wanted);
+}
+
+fn has_line(terminal: &Terminal, wanted: &str) -> bool {
+    terminal.tail_lines(20).iter().any(|line| line == wanted)
+}
+
+/// The whole path with the line editor of the installed rush.
+#[test]
+fn the_installed_rush_is_ready_only_at_an_empty_prompt() {
+    let rush = std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin/rush"));
+    let Some(rush) = rush.filter(|rush| rush.is_file()) else {
+        eprintln!("rush is not installed: not checked");
+        return;
+    };
+    let dir = stub("live");
+    let terminal = interactive(&rush, &[], &dir);
+    let send = |bytes: &[u8]| terminal.write(bytes).unwrap();
+    becomes(&terminal, Prompt::Ready);
+
+    // Typed text, and text that was deleted again.
+    send(b"ls");
+    becomes(&terminal, Prompt::Typed);
+    send(b"\x03");
+    becomes(&terminal, Prompt::Ready);
+
+    // A line from the history.
+    send(b"true\r");
+    becomes(&terminal, Prompt::Ready);
+    send(b"\x1b[A");
+    becomes(&terminal, Prompt::Typed);
+    send(b"\x03");
+    becomes(&terminal, Prompt::Ready);
+
+    // A program in the foreground, and a continuation line.
+    send(b"/bin/sleep 2\r");
+    becomes(&terminal, Prompt::Busy);
+    becomes(&terminal, Prompt::Ready);
+    send(b"echo 'open\r");
+    thread::sleep(Duration::from_millis(600));
+    assert_ne!(terminal.prompt(), Prompt::Ready);
+    send(b"\x03");
+    becomes(&terminal, Prompt::Ready);
+
+    // Typed while a program ran.
+    send(b"/bin/sleep 1\r");
+    becomes(&terminal, Prompt::Busy);
+    send(b"ec");
+    thread::sleep(Duration::from_millis(2000));
+    assert_eq!(terminal.prompt(), Prompt::Typed);
+    send(b"\x03");
+    becomes(&terminal, Prompt::Ready);
+
+    // Each name arrives as one argument of claude.
+    for name in NAMES {
+        becomes(&terminal, Prompt::Ready);
+        let line = start_line(name).unwrap();
+        assert_eq!(terminal.type_at_prompt(&line), Prompt::Ready, "{name}");
+        let wanted = format!("[--name={name}]");
+        wait(&terminal, &wanted, |t| has_line(t, &wanted));
+    }
+    assert!(!dir.join("PWNED").exists());
+    drop(terminal);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn zsh_and_bash_without_shell_integration_are_never_ready() {
+    for (shell, args) in [
+        ("/bin/zsh", &["-f", "-i"]),
+        ("/bin/bash", &["--norc", "-i"]),
+    ] {
+        let dir = stub("nomarks");
+        let terminal = interactive(Path::new(shell), args, &dir);
+        becomes(&terminal, Prompt::NoMark);
+        thread::sleep(Duration::from_millis(800));
+        assert_eq!(terminal.prompt(), Prompt::NoMark, "{shell}");
+        assert_eq!(terminal.type_at_prompt("claude"), Prompt::NoMark);
+        drop(terminal);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
