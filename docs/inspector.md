@@ -52,7 +52,7 @@ A shell tab changes to the agent content when an agent starts in it (#63, criter
 | **idle** | `State::Idle` becomes `Status::Idle` | Idle label, no elapsed time | none new | Today. See the conflict with "no report" below |
 | **no report** | The tab has no OSC 7501 report. `shown_state` (`src/lib.rs:165`) gives `Program::Shell` and `Status::Idle`. If the process exited with success it gives `Status::Done` | Per issue #63 criterion 2: no invented state | none new | **Open**: the code shows Idle or Done, the issue says no state. See section 9 |
 | **narrow window** | Below the minimum width the panel hides and the terminal keeps full width (#63, criterion 7) | Panel hidden, context row with path, branch and Inspector button | `Main-narrow` | **Planned**. No minimum width constant exists in the code (section 9) |
-| **missing tool** | `gh` or `glab` is not installed (#65, criterion 4) | One quiet line in the Overview: "gh is not installed. Pull request status is unavailable." Not an error color | `Main-pr-line` (state 4) | **Planned** |
+| **missing tool** | `gh` or `glab` is not installed: `Quiet(ToolMissing)` (#65, criterion 4) | One quiet line in the Overview: "gh is not installed. Pull request status is unavailable." Not an error color | `Main-pr-line` (quiet-line card) | **Planned** |
 | **offline** | No network, or the host does not answer | One quiet line, the rest of the panel keeps working | none new (same line as missing tool) | **Planned**. Wording open |
 | **signed out** | `gh` or `glab` has no session for the host | One quiet line, as offline | none new | **Planned**. Wording open |
 
@@ -122,34 +122,46 @@ pub struct TabProcesses {
 
 **Candidate macOS calls** (to verify when the code is written, no subprocess): `sysctl` with `KERN_PROCARGS2` for the arguments, and `proc_pidinfo` with the socket flavour for the ports. These are not verified yet.
 
-### 3.2 Pull request line (#65): planned contract
+### 3.2 Pull request line (#65): contract
 
-The lookup is written by another session in `src/pull_request.rs`. That file does not exist yet. The types below are a placeholder. They will be replaced by the real types that `hangar:console` sends.
+The lookup is written in another session, on branch `feat/issue-65-pr-lookup`: `src/pull_request.rs` and `docs/pull-request-lookup.md`. That branch is not on `main` yet. The full design is in its `docs/pull-request-lookup.md`, and that document is the source of truth. This section lists only the types the window reads. The types below were sent by `hangar:console`:
 
 ```rust
-// placeholder until hangar:console sends the real types
-pub enum PrLine {
-    Found { number: u64, title: String, url: String, review: ReviewState, checks: Checks },
-    NoPullRequest,            // branch without a PR (no line, no error)
-    NoRemote,                 // folder without a remote (no line, no error)
-    UnknownHost,              // host is neither GitHub nor GitLab (no line)
-    ToolMissing,              // gh or glab not installed
-    SignedOut,                // tool present, no session for the host
-    Offline,                  // request failed for network reasons
+// from feat/issue-65-pr-lookup, src/pull_request.rs
+pub struct PullRequest {
+    pub number: u64,
+    pub title: String,            // text from outside: one line, cut with an ellipsis
+    pub review: ReviewState,
+    pub checks: ChecksState,
+    pub link: Option<String>,     // opens in the browser on click
 }
-pub struct Checks { pub state: ChecksState, pub passed: u32, pub failed: u32, pub pending: u32 }
-pub enum ChecksState { Passing, Failing, Running, None }
+pub enum ReviewState { Approved, ChangesRequested, ReviewRequired, None, Unknown }
+pub enum ChecksState { Passing, Failing, Pending, None, Unknown }
+pub enum Quiet { ToolMissing, SignedOut, Offline, Timeout, Unavailable }
+pub enum Lookup { Found(PullRequest), None, Quiet(Quiet) }
+pub enum Status { Ready(Lookup), Pending }
+// Lookups::request(folder) -> Status. It never waits.
 ```
 
-**Lookup key.** `(folder, branch)`. The host comes from the `origin` remote of the folder, including a linked worktree. SSH and HTTPS forms are recognized (#65, criterion 1).
+**What the window shows.**
+
+| `Status` | Line in the Overview |
+|---|---|
+| `Ready(Found(pr))` | The line: number, title (one line, ellipsis), review, checks. A click opens `link` |
+| `Ready(None)` | Nothing. No line, no error (#65, criterion 3) |
+| `Ready(Quiet(q))` | One quiet line, not an error color. The rest of the panel keeps working (#65, criterion 4) |
+| `Pending` | Nothing. While the first result is pending, the other lines do not move when it arrives |
+
+**Lookup key and cache.** `Lookups::request` is keyed by repository and branch. The cache holds a result for 60 s. A request times out after 10 s. Hangar sends at least 2 s between two requests (#65, criterion 5).
+
+**Wake, not polling.** `Lookups` takes a callback that wakes the window when a pending request is done. The window does not poll (#65, criterion 6: a slow request never blocks the window or the terminal).
 
 **Refresh.**
-- A change of branch starts a new lookup (criterion 2).
-- Selecting a tab starts a lookup only when the cache has no entry, or the entry has expired (criterion 5). The TTL is open (section 9).
-- Lookups run only while the Inspector is open and the tab is selected. When the Inspector closes, no new requests start. Results already in memory stay until they expire.
-- The rate limit per host is open (section 9).
+- A change of branch calls `request` for the new branch (criterion 2).
+- Selecting a tab calls `request` only when the cache has no entry, or the entry has expired (criterion 5).
+- Lookups run only while the Inspector is open and the tab is selected. When the Inspector closes, no new requests start.
 
-**Auth.** Hangar stores no token. It calls the user's own `gh` or `glab`, which use their own sign-in (#65).
+**Auth.** Hangar stores no token. It calls the user's own `gh` or `glab`, which use their own sign-in. Hangar asks `glab` whether it knows a host, and does not read the `glab` config file. The field `Settings.glab_config` goes away in that branch (#65).
 
 **Tests.** The tests use stub `gh` and `glab` programs on `PATH`, and make no network request (#65, criterion 7).
 
@@ -292,8 +304,8 @@ No code exists yet, so every test below is **planned**. Each test is written bef
 | #65 | 1. GitHub and GitLab remotes recognized in SSH and HTTPS form; self-hosted GitLab | `remote_parse_github_gitlab_selfhosted` | unit |
 | #65 | 2. Branch change changes the line | `branch_change_starts_new_lookup` | unit (stub `git`) |
 | #65 | 3. No PR, no remote, unknown host: no line and no error | `no_pr_no_remote_unknown_host_no_line` | unit |
-| #65 | 4. Missing, signed out or offline: one quiet line; rest works | `tool_missing_quiet_line` and `signed_out_and_offline_quiet_line` | unit with stub `gh`, `glab` |
-| #65 | 5. Quick tab selections do not start a request each; cache is used | `quick_selection_uses_cache` | unit with stub tool that counts calls |
+| #65 | 4. Missing, signed out or offline: one quiet line; rest works | `quiet_variants_one_line` (`ToolMissing`, `SignedOut`, `Offline`, `Timeout`, `Unavailable`) | unit with stub `gh`, `glab` |
+| #65 | 5. Quick tab selections do not start a request each; cache is used (60 s); at least 2 s between requests | `quick_selection_uses_cache_and_spacing` | unit with stub tool that counts calls |
 | #65 | 6. A slow request never blocks the window | `slow_lookup_does_not_block_window` | unit with stub that sleeps |
 | #65 | 7. Tests use stub `gh` and `glab`; no network | `stub_tools_only_no_network` | unit (environment check) |
 | #75 | 1. Each naming rule gives its name; first match wins | `name_rules_first_match_wins` (one case per rule) | unit |
@@ -329,8 +341,8 @@ Each item is reported to `hangar:console`.
 10. **Rush command report.** #64 needs rush to report `{ tab_id, command, started_at }`. This is a change in `faberline/rush`, not in this repo.
 11. **Issue #57 and the stable tab id.** #64 says "#57 adds a stable tab id". The code already has `HANGAR_TAB_ID` (`src/tab_id.rs`) and `SavedTab.tab_id`. Check whether #57 is done.
 12. **Issue #74.** It was not among the issues given for this document. Section 5.3 is based on the code. Check #74 against it.
-13. **Pull request types.** The types in section 3.2 are a placeholder. Replace them with the types from `hangar:console` when they arrive.
-14. **Cache TTL, rate limit and detached-process memory.** Values for the pull request cache, the request rate per host, and how long a detached pid is remembered.
+13. **Pull request types.** The types in section 3.2 come from branch `feat/issue-65-pr-lookup`, which is not merged. If that branch changes them, this section changes with it.
+14. **Detached-process memory.** How long a detached pid is remembered after the process ends. The pull request cache (60 s), timeout (10 s) and spacing (2 s) are set by section 3.2.
 15. **Stitch to Claude Design.** Issue #63 and #75 name Stitch screens. The design moved to the Claude Design canvas (comment of 2026-12-18). Stitch is reference only.
 16. **Accessibility role of the status line.** Live region or plain text.
 17. **Running, done and idle designs.** The approved Overview shows only the waiting state. Running, done and idle have no artboard in the canvas. They are not in the list of new artboards, so none was added. The owner decides.
@@ -348,10 +360,10 @@ Existing artboards used by this document:
 - Shell failed to start: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-failed
 - Shell exited: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-exited
 
-New artboards, **waiting for owner approval**:
+New artboards, **waiting for owner approval** (added to the canvas in this PR; existing artboards are unchanged):
 
 - Shell content with Start Claude and an editable session name: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Start-claude
 - The same with a name that got a number: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Start-claude-numbered
 - Processes page: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-processes
-- Pull request line with four states (passing, failing, running, missing tool): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-pr-line
+- Pull request line in six states (approved or not, checks passing, failing, running, no checks, quiet line), and a pending card that shows nothing: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-pr-line
 - Narrow window with the panel hidden: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-narrow
