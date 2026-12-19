@@ -25,7 +25,7 @@ Every panel has one status line at the top, in the same place for every state, w
 | Overview: subtasks | Count of active sub-task records | `Session.subtasks` | **Today** |
 | Overview: changes | `5 files +120 -34` | `worktree_diff::inspect` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | Module exists. **No UI caller** today. **Planned** |
 | Overview: resources | Processes, CPU, memory of the tab | `SessionMetrics` (`src/sys_metrics.rs:54`) | Totals **today** (`telemetry_view.rs` shows them). Inspector line **planned** |
-| Overview: pull request | PR or MR of the branch, checks | none | **Planned** (#65, section 3.2) |
+| Overview: pull request | PR or MR of the branch: number, title, review and checks, in words. Placed last in the Overview, below Resources. Its heading shows only when a line exists | none | **Planned** (#65, section 3.2) |
 | Processes page | Commands, time, CPU, memory, ports | none | **Planned** (#64, section 3.1) |
 
 ### 1.2 Shell tab
@@ -45,14 +45,14 @@ A shell tab changes to the agent content when an agent starts in it (#63, criter
 
 | State | Meaning and source | What the Inspector shows | Artboard | Status |
 |---|---|---|---|---|
-| **waiting** | Agent blocked: `State::Blocked` in `src/terminal/status.rs:34` becomes `Status::Waiting`. Block kind `Permission`, `Question` or `Auth` (`BlockKind`, `src/terminal/status.rs:52`) | Amber status line: `Waiting for permission` (or question, sign-in) with elapsed time | `Main-inspector` (shows "Waiting for permission 3 min") | Today for the state. Elapsed time planned. Label for `Auth` is open (section 9) |
-| **running** | `State::Working` becomes `Status::Running` | Running label, elapsed time | none new | Today for the state. The design of the Inspector for running is not confirmed (section 9) |
-| **done** | `State::Done` becomes `Status::Done` | Done label, elapsed time | none new | Today for the state. Design not confirmed |
+| **waiting** | Agent blocked: `State::Blocked` in `src/terminal/status.rs:34` becomes `Status::Waiting`. Block kind `Permission`, `Question` or `Auth` (`BlockKind`, `src/terminal/status.rs:52`) | Amber status line: `Waiting for permission`, `Waiting for reply` (question) or `Waiting for sign-in`, with elapsed time | `Main-status-line`, `Main-inspector` | Today for the state. Elapsed time planned. The label for `Auth` is `Waiting for sign-in` (section 9) |
+| **running** | `State::Working` becomes `Status::Running` | Status line "Running", with elapsed time | `Main-status-line` | Today for the state. Elapsed time planned |
+| **done** | `State::Done` becomes `Status::Done` | Status line "Done", with elapsed time | `Main-status-line` | Today for the state. Elapsed time planned |
 | **failed** | `State::Error` becomes `Status::Failed` | Red label with the task message | `Main-agents-failed`, `Shell/Failed-agent` (title "Failed agent state") | Today. Inspector content of these two artboards not checked line by line |
-| **idle** | `State::Idle` becomes `Status::Idle` | Idle label, no elapsed time | none new | Today. See the conflict with "no report" below |
-| **no report** | The tab has no OSC 7501 report. `shown_state` (`src/lib.rs:165`) gives `Program::Shell` and `Status::Idle`. If the process exited with success it gives `Status::Done` | Per issue #63 criterion 2: no invented state | none new | **Open**: the code shows Idle or Done, the issue says no state. See section 9 |
-| **narrow window** | Below the minimum width the panel hides and the terminal keeps full width (#63, criterion 7) | Panel hidden, context row with path, branch and Inspector button | `Main-narrow` | **Planned**. No minimum width constant exists in the code (section 9) |
-| **missing tool** | `gh` or `glab` is not installed: `Quiet(ToolMissing)` (#65, criterion 4) | One quiet line in the Overview: "gh is not installed. Pull request status is unavailable." Not an error color | `Main-pr-line` (quiet-line card) | **Planned** |
+| **idle** | `State::Idle` becomes `Status::Idle` | Status line "Idle", no elapsed time | `Main-status-line` | Today for the state |
+| **no report** | The tab has no OSC 7501 report. Decided: no status line and no invented state. The panel shows the shell content, and a process that ended is shown by the terminal area as today | No status line | `Main-status-line` (state 8) | **Change**: today `shown_state` (`src/lib.rs:165`) gives `Status::Idle`, or `Status::Done` after a successful exit. The code must stop that |
+| **narrow window** | Decided: the terminal would get fewer than 60 columns at the current font size. The panel hides and the terminal keeps the width. No fixed window width is used. At 1280 px with the default font the panel is visible | Panel hidden. Context row with path, branch and the Inspector button, which is shown as not available | `Main-narrow` | **Planned** |
+| **missing tool** | `gh` or `glab` is not installed: `Quiet(ToolMissing)` (#65, criterion 4) | One quiet line in the Overview, in the pull request section: "gh is not installed. Pull request status is unavailable." Not an error color | `Main-pr-line` (card 5) | **Planned** |
 | **offline** | No network, or the host does not answer | One quiet line, the rest of the panel keeps working | none new (same line as missing tool) | **Planned**. Wording open |
 | **signed out** | `gh` or `glab` has no session for the host | One quiet line, as offline | none new | **Planned**. Wording open |
 
@@ -111,14 +111,14 @@ pub struct TabProcesses {
 
 **3.1.2 What stops while the page is closed.**
 - Command text and ports are not collected (#64, criterion 7).
-- The tree walk keeps running. It has to: criterion 3 needs the processes that were seen in the tree before they detached. The walk stores only pids and start times for that. This is a design decision for the owner to confirm.
+- The tree walk may keep running while the page is closed. It runs today. Criterion 3 needs the processes seen in the tree before they detached, so the walk keeps the pids and start times of those processes until each one ends.
 - Totals (CPU, memory) keep running, as today.
 
-**3.1.3 Secrets.** Before a command is stored in `ProcessRow.command`, arguments that look like a token or a password are replaced with `••••••`. This covers `--token VALUE`, `--password=VALUE` and `NAME=VALUE` assignments with a secret-like name. The rule is applied in the producer, so the window never holds the raw text.
+**3.1.3 Secrets.** Before a command is stored in `ProcessRow.command`, the producer hides: arguments that look like a token or a password (`--token VALUE`, `--password=VALUE`, `NAME=VALUE` with a secret-like name); credentials in URLs (`user:password@host` becomes `user:••••••@host`); and the values after `Authorization:` or `Bearer` in the arguments. Hiding is best effort. It covers these patterns, not every form of secret. The rule is applied in the producer, so the window never holds the raw text.
 
 **3.1.4 Detached processes.** A process that leaves the tree has parent 1. Its environment still holds `HANGAR_SESSION_ID`, but macOS does not show another process's environment to the user. So the producer remembers each pid it has seen in a tab's tree. The row moves to the "Left this tab" group and stays until the process ends (#64, criterion 3).
 
-**3.1.5 Commands run by rush.** Rush reports only a count of active commands per tab (`src/rush_bridge.rs`, through `rpc.sock`). The command text is not reported. The planned contract asks `faberline/rush` for `{ tab_id, command, started_at }` per active command. That change is in another repo. Until it exists, the page shows the arguments of the process (`rush-agent`). **Planned, depends on rush.**
+**3.1.5 Commands run by rush.** Rush reports only a count of active commands per tab (`src/rush_bridge.rs`, through `rpc.sock`). The command text is not reported. Decided: rush must report the commands, as `{ tab_id, command, started_at }` per active command. That change is in `faberline/rush`. hangar:console asks rush:console when #64 starts. Until it exists, the page shows the arguments of the process (`rush-agent`). **Planned, depends on rush.**
 
 **Candidate macOS calls** (to verify when the code is written, no subprocess): `sysctl` with `KERN_PROCARGS2` for the arguments, and `proc_pidinfo` with the socket flavour for the ports. These are not verified yet.
 
@@ -147,10 +147,12 @@ pub enum Status { Ready(Lookup), Pending }
 
 | `Status` | Line in the Overview |
 |---|---|
-| `Ready(Found(pr))` | The line: number, title (one line, ellipsis), review, checks. A click opens `link` |
+| `Ready(Found(pr))` | The line: number, title (one line, ellipsis), then the checks state and the review state in words. No counts: `ChecksState` has none. A click opens `link` |
 | `Ready(None)` | Nothing. No line, no error (#65, criterion 3) |
 | `Ready(Quiet(q))` | One quiet line, not an error color. The rest of the panel keeps working (#65, criterion 4) |
 | `Pending` | Nothing. While the first result is pending, the other lines do not move when it arrives |
+
+**Position.** The pull request section is the last part of the Overview, below Resources. Its heading is shown only when a line exists (`Found` or `Quiet`). `Pending` and `None` draw the same empty state. So nothing above the section moves when a lookup finishes.
 
 **Lookup key and cache.** `Lookups::request` is keyed by repository and branch. The cache holds a result for 60 s. A request times out after 10 s. Hangar sends at least 2 s between two requests (#65, criterion 5).
 
@@ -174,9 +176,9 @@ pub enum Status { Ready(Lookup), Pending }
 | 1 | The tab had a session name before: use it again | `hangar:issue-74` (the tab was named this before) | `Session.session_name`, saved in `SavedTab.session_name` (`src/store.rs:133`) |
 | 2 | The tab is in a linked worktree: `<workspace>:<worktree name>` | workspace `hangar`, folder `../hangar-wt/issue-74` gives `hangar:issue-74` | Worktree detection in `src/git_head.rs` (it reads `gitdir:`). Worktree name = folder name (`src/discover.rs` creates `../<repo>-wt/<name>`) |
 | 3 | The workspace has no `<workspace>:console` tab yet: `<workspace>:console` | workspace `weave`, no console tab gives `weave:console` | Names of all open tabs, in all workspaces |
-| 4 | Otherwise: `<workspace>:<folder or branch name>` | workspace `checkout-platform`, folder `web-checkout` gives `checkout-platform:web-checkout` | Folder name. Branch or folder: open (section 9) |
+| 4 | Otherwise: `<workspace>:<folder name>`. If the folder name equals the workspace name, use the branch name | workspace `checkout-platform`, folder `web-checkout` gives `checkout-platform:web-checkout`; folder `hangar` in workspace `hangar` on branch `feat/x` gives `hangar:feat/x` | Folder name, then branch (decided) |
 
-**Numbering.** If another open tab, in any workspace, already has the proposed name, a number is added: `checkout-platform:web-checkout-2`, then `-3`, and so on. The separator and the exact form are open (section 9). The numbered design is artboard `Shell/Start-claude-numbered`.
+**Numbering.** If another open tab, in any workspace, already has the proposed name, a number is added: `checkout-platform:web-checkout-2`, then `-3`, and so on. The number is added as `-2`, `-3` and so on. The comparison ignores upper and lower case (decided). The numbered design is artboard `Shell/Start-claude-numbered`.
 
 **Edit.** The user can change the name before the start. A changed name is the name that is used (criterion 3). An empty name starts Claude without `--name` (criterion 3).
 
@@ -186,9 +188,9 @@ pub enum Status { Ready(Lookup), Pending }
 
 The name is typed into the tab's PTY as one line. Quoting protects against the shell, and the rules below protect against everything else.
 
-1. **Refuse control characters.** A line break, a carriage return or a tab in the name would send the line early or run a second command. The name field refuses these characters. Length limit: open. `src/claude_session.rs` has a private limit of 128 bytes for session ids (`MAX_SESSION_ID_LEN`); a similar limit is proposed for names.
+1. **Refuse control characters.** A line break, a carriage return or a tab in the name would send the line early or run a second command. The name field refuses these characters. Length limit: open (section 9). `src/claude_session.rs` has a private limit of 128 bytes for session ids (`MAX_SESSION_ID_LEN`).
 2. **Quote in single quotes.** Inside single quotes the shell does not expand `$`, backticks, `;`, `|`, `&` or spaces. A single quote inside the name is written as `'\''`.
-3. **Use `--name=` with the value attached.** A name that starts with `-` must not be read as an option. `--name=-n` gives the value `-n`. **Open:** verify that the installed `claude` accepts the `--name=VALUE` form, and that `rush` parses single-quoted strings the same way.
+3. **Use `--name=` with the value attached.** A name that starts with `-` must not be read as an option. `--name=-n` gives the value `-n`. **To check in #75:** the installed `claude` accepts the `--name=VALUE` form, and rush, zsh and bash quote the line the same way. This check is part of #75 (section 9).
 4. **Send one line.** The line is written to the PTY once, followed by one Enter. The name is not written in parts.
 
 | Name typed | Line sent to the shell |
@@ -204,7 +206,7 @@ The test in section 7 runs the built line through `sh -c` with a stub `claude` t
 
 ### 4.3 When the button is there
 
-The button is shown only for a shell tab that shows its prompt. It does nothing when a program is running in the tab or when text is typed at the prompt (criterion 5). The prompt is known from OSC 133 `A` (section 2). Whether rush emits it, and how to see that text was typed, is open (section 9).
+The button is shown only for a shell tab that shows its prompt. It is disabled when a program is running in the tab, and when it is not certain that the prompt is empty (criterion 5). rush emits OSC 133 `A`, the prompt mark (confirmed in its source). How to see that text was typed is open for #75 (section 9).
 
 After the start, the panel shows the agent content, and keyboard focus goes to the terminal (criterion 6).
 
@@ -220,20 +222,24 @@ The file is `~/Library/Application Support/hangar/workspaces.json` (README). `sr
 
 ### 5.2 Planned
 
-- **Inspector open or closed** (#63, criterion 5). A new optional field in `Saved`, `inspector_open: bool`, with `#[serde(default, skip_serializing_if = ...)]`. This follows the pattern of `workspace_sort`. Because the field is optional, the file version does not need to change.
+- **Inspector open or closed** (#63, criterion 5). Applied by the shared function of section 5.3. A new optional field in `Saved`, `inspector_open: bool`, with `#[serde(default, skip_serializing_if = ...)]`. This follows the pattern of `workspace_sort`. Because the field is optional, the file version does not need to change.
 - **Session name** is already saved (`SavedTab.session_name`). The name typed in the field before the start is not saved. This is a proposal; open in section 9.
 - **Overview or Processes page** is not saved.
 
-### 5.3 Both start paths (#74)
+### 5.3 The two start paths and the one place that applies saved values (#74)
 
-Every start goes through `window()` (`src/lib.rs:2285`). That function reads the saved file and calls `Hangar::restored` (`src/lib.rs:1617`, called at `src/lib.rs:2343`). The entry points are:
+Every start goes through `window()` (`src/lib.rs:2285`). It builds the window in one of two ways:
 
-- `live_app_auto_daemon` (`src/lib.rs:2182`): the normal GUI path (`src/main.rs`), attached to `hangard`. The daemon also keeps its own layout (`DaemonLayout`, `src/daemon.rs:188`; `daemon_layout`, `src/lib.rs:1484`).
-- `live_app_with_notifier` (`src/lib.rs:2132`): the path without the daemon. `src/main.rs` uses it for `--smoke`.
+1. **No live sessions in the daemon.** `Hangar::restored` (`src/lib.rs:1617`, called at `src/lib.rs:2343`) builds the window from the saved file.
+2. **Live sessions in the daemon.** `Hangar::reattach_from_daemon` (`src/lib.rs:1509`, called at `src/lib.rs:2340`) builds the window from the `DaemonLayout` that `hangard` holds. The saved file is read in this path only to find missing tab ids (`kept_tab_id`, `src/lib.rs:230`).
 
-**Requirement.** The Inspector state and the session names must come back in both paths. The test in section 7 runs the save and restore through both entry points, with a temporary file and an isolated socket.
+The entry points `live_app_auto_daemon` (`src/lib.rs:2182`, the normal GUI path, attached to `hangard`) and `live_app_with_notifier` (`src/lib.rs:2132`, used by `--smoke`, no daemon) both reach `window()`.
 
-**Note on #74.** Issue #74 was not among the issues given for this document. The description above comes from the code, not from #74. This is in section 9.
+**The bug (#74).** Path 2 does not apply the pins, the session names, the Auto-Ask overrides, the sort orders, the font size or the global Auto-Ask setting. `DaemonTabLayout` and `DaemonWorkspaceLayout` (`src/daemon.rs`) have no fields for them, and after the re-attach the file is written again without them.
+
+**The fix (branch `fix/issue-74-reattach-settings`, not merged).** One shared function applies the saved settings, for a window built by either path. Path 2 takes these values from the saved file and matches tabs by `tab_id`. A daemon from before 0.4.0 has a layout without tab ids, and uses the fallback in `kept_tab_id` (workspace, position, folder). `task_summary`, `last_status` and `claude_session_id` are taken from the live sessions. An old value does not replace a newer one.
+
+**Requirement.** Both paths give the same settings, and the file keeps them after a re-attach. The acceptance criteria of #74 (1 to 7) are its test plan. `inspector_open` (section 5.2) is applied by the same function, so it works on both paths.
 
 ## 6. Keys, focus and accessibility
 
@@ -252,7 +258,7 @@ Existing shortcuts are not changed. `Esc` is not used by the Inspector, because 
 ### 6.2 Focus
 
 - Opening or closing the Inspector resizes the terminal and its PTY. Keyboard focus returns to the terminal (#63, criterion 4). Today the terminal already restores focus to `terminal-screen` (README).
-- Focus is not moved into the Inspector when it opens, so typing still goes to the terminal.
+- Focus is not moved into the Inspector when it opens, so typing still goes to the terminal. The session name field does not look focused unless it has keyboard focus. The artboards show it unfocused.
 
 ### 6.3 Ids
 
@@ -276,7 +282,7 @@ The design ids and the code ids do not have to match. The Rust side uses the Sur
 ### 6.4 Accessibility
 
 - Icon-only buttons have an `aria-label` (toggle, close, copy).
-- The status line announces a state change to screen readers. The role is open (section 9).
+- The status line is a polite live region: a state change is announced once.
 - The "missing tool" line is text, not an icon only.
 - Text contrast follows the rule in `README.md` for the terminal colors: 4.5:1 for text.
 
@@ -290,16 +296,16 @@ No code exists yet, so every test below is **planned**. Each test is written bef
 | #63 | 2. OSC 7501 updates the status; no report, no invented state | `no_report_shows_no_state` (depends on section 9 decision) and `osc7501_updates_status` | unit |
 | #63 | 3. Time restarts only when the state changes | `status_since_changes_only_on_status_change` | unit |
 | #63 | 4. Open and close resizes the PTY and returns focus to the terminal | `toggle_resizes_pty_and_returns_focus` | integration (live app) |
-| #63 | 5. Open state is kept after restart | `inspector_open_survives_restart_both_paths` | integration (store, both entry points) |
+| #63 | 5. Open state is kept after restart | `inspector_open_survives_restart_both_paths` (through the shared function of section 5.3) | integration (store, both entry points) |
 | #63 | 6. At 1280 px with a long path, branch and title, no text leaves the panel | `inspector_layout_1280_long_text` | UI layout check |
-| #63 | 7. Below the minimum width the panel is hidden | `inspector_hidden_below_min_width` (needs the width, section 9) | unit |
+| #63 | 7. Below the minimum width the panel is hidden | `inspector_hidden_below_60_columns`: hidden when the terminal would get fewer than 60 columns; visible at 1280 px with the default font | unit (column arithmetic) |
 | #63 | 8. Shell shows shell content; changes to agent content when an agent starts | `shell_content_then_agent_content` | unit |
 | #64 | 1. Command started by an agent through rush appears only in its tab | `process_list_scoped_to_tab_id` | unit (fixture tree) |
 | #64 | 2. Rush command shows its text when rush reports it | `rush_reported_command_text_used` | unit (fixture report) |
 | #64 | 3. Detached process stays under its tab in the background group until it ends | `detached_process_remembered_until_exit` | unit (fixture tree) |
 | #64 | 4. A listening TCP port is shown | `listening_port_shown` | unit (fixture socket) |
 | #64 | 5. Token or password is hidden | `secrets_masked_in_args_and_env` | unit |
-| #64 | 6. Ended process leaves the list at the next refresh | `ended_process_removed_next_refresh` | unit |
+| #64 | 6. Ended process leaves the list at the next refresh | `ended_process_removed_at_next_refresh`: identified by pid and start time, so a reused pid is not confused with the old process | unit |
 | #64 | 7. While the page is closed, no command text or ports are collected | `no_command_text_collected_while_closed` | unit (counter on the collector) |
 | #65 | 1. GitHub and GitLab remotes recognized in SSH and HTTPS form; self-hosted GitLab | `remote_parse_github_gitlab_selfhosted` | unit |
 | #65 | 2. Branch change changes the line | `branch_change_starts_new_lookup` | unit (stub `git`) |
@@ -325,27 +331,38 @@ No code exists yet, so every test below is **planned**. Each test is written bef
 - Stopping a process from the Inspector (#64).
 - Creating, merging or commenting on a pull request (#65).
 
-## 9. Open questions
+## 9. Decisions and open questions
 
-Each item is reported to `hangar:console`.
+### 9.1 Decided (2026-12-19), written into the sections above
 
-1. **No report is not Idle or Done.** #63 criterion 2 says a tab without a report shows no invented state. `shown_state` (`src/lib.rs:165`) gives `Idle` without a report, and `Done` when the process exited with success. Decide what the panel shows for each case.
-2. **Label for sign-in.** `BlockKind::Auth` is labelled "Auth" (`src/terminal/status.rs:52`). #63 says "sign-in". Choose one label.
-3. **Session tab in the design.** The approved Overview design (`Main-inspector`) has an Overview and a Session tab. The Session tab (agent name, branch) is not in #63. The issue names the Processes page. Keep the Session tab, replace it with Processes, or show both?
-4. **Minimum width.** No minimum width constant exists in the code (search of `src/`). "Usable terminal" is not defined. The narrow artboard uses 900 px as an example only. The owner has to decide the number.
-5. **Status in narrow mode.** Criterion 6 covers 1280 px. It is not decided whether the status is visible when the panel is hidden.
-6. **Branch or folder in rule 4.** The issue says "folder or branch name". This document proposes the folder name. Confirm.
-7. **Duplicate number format.** The design uses `-2`. Confirm the separator and whether the check is case-sensitive.
-8. **Claude flags.** Verify `claude --name=VALUE` with the installed Claude Code, and that rush parses single-quoted strings with `'\''`.
-9. **Shell prompt mark.** Confirm that rush emits OSC 133 `A`, and how to tell that text is typed at the prompt.
-10. **Rush command report.** #64 needs rush to report `{ tab_id, command, started_at }`. This is a change in `faberline/rush`, not in this repo.
-11. **Issue #57 and the stable tab id.** #64 says "#57 adds a stable tab id". The code already has `HANGAR_TAB_ID` (`src/tab_id.rs`) and `SavedTab.tab_id`. Check whether #57 is done.
-12. **Issue #74.** It was not among the issues given for this document. Section 5.3 is based on the code. Check #74 against it.
-13. **Pull request types.** The types in section 3.2 come from branch `feat/issue-65-pr-lookup`, which is not merged. If that branch changes them, this section changes with it.
-14. **Detached-process memory.** How long a detached pid is remembered after the process ends. The pull request cache (60 s), timeout (10 s) and spacing (2 s) are set by section 3.2.
-15. **Stitch to Claude Design.** Issue #63 and #75 name Stitch screens. The design moved to the Claude Design canvas (comment of 2026-12-18). Stitch is reference only.
-16. **Accessibility role of the status line.** Live region or plain text.
-17. **Running, done and idle designs.** The approved Overview shows only the waiting state. Running, done and idle have no artboard in the canvas. They are not in the list of new artboards, so none was added. The owner decides.
+- **No report**: no status line and no invented state. The panel shows the shell content. A process that ended is shown by the terminal area, as today (1.3).
+- **Label**: `Waiting for sign-in` (1.3).
+- **No Session tab**. The pages are Overview and Processes. While only Overview exists (#63 before #64), there is no tab row (1.1, 6).
+- **Minimum width**: the panel hides when the terminal would get fewer than 60 columns at the current font size. No fixed window width is used. At 1280 px with the default font the panel is visible (1.3, 7).
+- **Panel hidden**: the tab icon shows the status as today, and nothing more (1.3).
+- **Rule 4**: the folder name. If it equals the workspace name, the branch name (4.1).
+- **Numbers**: `-2`, `-3`. The comparison ignores upper and lower case (4.1).
+- **rush emits OSC 133 `A`**, confirmed in its source (4.3). The button is disabled when it is not certain that the prompt is empty.
+- **rush must report the commands**. hangar:console asks rush:console when #64 starts (3.1.5).
+- **#57 is done**. `HANGAR_TAB_ID` is the key for tabs (2).
+- **#74 is read**. The two start paths and the one place that applies saved values are in 5.3.
+- **Removal of a process**: at the first refresh after it ended, identified by pid and start time (3.1, 7).
+- **Status line**: a polite live region (6.4).
+- **Running, done and idle**: shown by the status line artboard `Main-status-line` (1.3).
+- **Secrets**: credentials in URLs, and the values of `Authorization` and `Bearer`, are hidden too. Best effort (3.1.3).
+- **Process walk**: command text and ports are read only while the page is open. The tree walk may keep running (3.1.2).
+- **Settings**: `Settings.glab_config` goes away. Hangar asks `glab` whether it knows a host (3.2).
+- **Pull request contract**: the types of branch `feat/issue-65-pr-lookup`. Cache 60 s, timeout 10 s, at least 2 s between requests, a wake callback, no polling (3.2).
+- **Profiles and sign-in**: out, they come after PR #66 (8).
+
+### 9.2 Still open
+
+1. **Length limit for a session name** (4.2). To be set in #75.
+2. **How to tell that text is typed at the prompt** (4.3). To be found in #75. Until then the button is disabled when unsure.
+3. **`claude --name=VALUE` and the quoting in rush, zsh and bash** (4.2). To be checked with the installed tools in #75.
+4. **Pull request types** (3.2). They come from an unmerged branch. If they change before it merges, section 3.2 changes too.
+5. **macOS calls for arguments and listening ports** (3.1). Candidates only. To be verified in #64.
+6. **Panel hiding width** (1.3). The layout estimate is about 1,200 px of window width at the default 13 px font. To be measured in #63.
 
 ## 10. Design artboards
 
@@ -365,5 +382,6 @@ New artboards, **waiting for owner approval** (added to the canvas in this PR; e
 - Shell content with Start Claude and an editable session name: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Start-claude
 - The same with a name that got a number: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Start-claude-numbered
 - Processes page: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-processes
-- Pull request line in six states (approved or not, checks passing, failing, running, no checks, quiet line), and a pending card that shows nothing: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-pr-line
-- Narrow window with the panel hidden: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-narrow
+- Pull request section in the Overview, last, at 320 px, in six states (checks passing, failing, running, no checks, quiet line, and the pending or no-PR empty state): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-pr-line
+- Narrow window with the panel hidden and the Inspector button shown as not available: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-narrow
+- Status line in all states at 320 px (waiting for permission, reply and sign-in; running; done; failed; idle; no report): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-status-line
