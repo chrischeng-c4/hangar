@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::input;
-use crate::terminal::{Color, LogicalLine, Position, Snapshot};
+use crate::terminal::{Color, LinkRun, LogicalLine, Position, Snapshot};
 use crate::transport::SessionTransport;
 
 /// Maximum logical lines to scan above or below the clicked row when extracting
@@ -32,6 +32,17 @@ pub fn detect_at(
     cwd: &Path,
     pos: Position,
 ) -> Option<LinkTarget> {
+    // A link of the program's own goes where it says, not where its text
+    // does: it is decided here, with no fall back to the text.
+    let snapshot = transport.snapshot();
+    let top = snapshot.history.saturating_sub(snapshot.scroll_offset);
+    if let Some(row) = pos.line.checked_sub(top) {
+        if let Some(index) = snapshot.links.iter().position(|run| {
+            usize::from(run.row) == row && (run.start..=run.end).contains(&pos.column)
+        }) {
+            return linked_url(&snapshot, index).map(LinkTarget::Url);
+        }
+    }
     let logical = transport.logical_line(pos.line)?;
     if let Some(char_index) = logical
         .cells
@@ -46,6 +57,65 @@ pub fn detect_at(
         }
     }
     detect_bang_block(transport, &logical).map(LinkTarget::BangCommand)
+}
+
+/// The address of the OSC 8 link whose run is `index`, when the window may
+/// open it: the text of the link is the address itself. The destination is
+/// not shown yet, so a link with any other text is not opened.
+fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
+    let runs = &snapshot.links;
+    let uri = runs[index].uri.as_str();
+    if !(uri.starts_with("https://") || uri.starts_with("http://")) || uri.chars().any(hidden) {
+        return None;
+    }
+    let goes_on = |first: &LinkRun, next: &LinkRun| {
+        first.uri == next.uri && only_blanks_between(snapshot, first, next)
+    };
+    let mut from = index;
+    while from > 0 && goes_on(&runs[from - 1], &runs[from]) {
+        from -= 1;
+    }
+    let mut to = index;
+    while to + 1 < runs.len() && goes_on(&runs[to], &runs[to + 1]) {
+        to += 1;
+    }
+    let text = |run: &LinkRun| {
+        let mut text = String::new();
+        for cell in &snapshot.row(run.row)[usize::from(run.start)..=usize::from(run.end)] {
+            if cell.character != '\0' {
+                text.push(cell.character);
+                text.extend(cell.extra.as_deref());
+            }
+        }
+        text
+    };
+    // One link over several rows, or the same address more than once.
+    let parts: Vec<String> = runs[from..=to].iter().map(text).collect();
+    (parts.concat() == uri || parts.iter().all(|part| part == uri)).then(|| uri.to_owned())
+}
+
+/// Whether `next` is on the same row as `first` or on the row below, with
+/// nothing but blanks from the end of the one to the start of the other.
+fn only_blanks_between(snapshot: &Snapshot, first: &LinkRun, next: &LinkRun) -> bool {
+    let columns = usize::from(snapshot.size.columns);
+    let start = |run: &LinkRun| usize::from(run.row) * columns + usize::from(run.start);
+    next.row <= first.row + 1
+        && snapshot.cells
+            [usize::from(first.row) * columns + usize::from(first.end) + 1..start(next)]
+            .iter()
+            .all(|cell| cell.character == ' ')
+}
+
+/// A character that a reader cannot see, or that changes the order in which
+/// the others are read.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// How far from the right edge an address can end when the program broke it:
