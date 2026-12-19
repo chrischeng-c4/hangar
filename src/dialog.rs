@@ -1456,6 +1456,54 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     Some(bar)
 }
 
+/// Why the last restart did not finish, with a way to close the line.
+pub(crate) fn restart_error(app: &Hangar, state: Shared) -> Option<V> {
+    let reason = app.restart_error.clone()?;
+    let (_, set_state) = state;
+    let dismiss = View::new(
+        Node::new(Role::Button, "Dismiss")
+            .id("restart-error-dismiss")
+            .styled(
+                Style::row()
+                    .height(Length::Px(30.))
+                    .radius(15.)
+                    .align(Align::Center)
+                    .state_layer(ON_SURFACE),
+            ),
+    )
+    .children([pad(12.), medium("Dismiss", 13., ON_SURFACE), pad(12.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(action(move || set_state.update(|h| h.restart_error = None)));
+    let top = if app.update_build.is_some() { 86. } else { 46. };
+    let bar = View::new(
+        Node::new(Role::Group, "Restart error")
+            .id("restart-error")
+            .styled(
+                Style::row()
+                    .height(Length::Px(40.))
+                    .align(Align::Center)
+                    .padding(12.)
+                    .background(ERROR_CONTAINER)
+                    .absolute(Insets {
+                        left: Length::Px(220.),
+                        top: Length::Px(top),
+                        right: Length::Px(0.),
+                        bottom: Length::Auto,
+                    }),
+            ),
+    )
+    .children([
+        medium(
+            &format!("Restart did not finish: {reason}"),
+            13.,
+            ON_SURFACE,
+        ),
+        spacer(),
+        dismiss,
+    ]);
+    Some(bar)
+}
+
 /// The question of a restart: tabs would end, or every tab has to stop.
 pub(crate) fn restart_ask(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     let sessions = ui.as_ref()?;

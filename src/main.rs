@@ -167,9 +167,9 @@ fn run_gui(args: &[String]) -> Result<(), HostError> {
         .windows(2)
         .find(|pair| pair[0] == "--restart")
         .map(|pair| pair[1].as_str());
-    if let Err(reason) = hangar::prepare_restart(token, std::env::var_os("HOME")) {
+    let arrival_failed = hangar::prepare_restart(token, std::env::var_os("HOME")).err();
+    if let Some(reason) = &arrival_failed {
         eprintln!("hangar: {reason}");
-        return Err(HostError::new(reason));
     }
     let pty_socket = default_pty_socket_path();
     let mut config = HostConfig::new(options).with_left_option_as_meta();
@@ -185,7 +185,9 @@ fn run_gui(args: &[String]) -> Result<(), HostError> {
         if !sample && !smoke {
             hangar::notify::enable_os_notifications();
         }
-        let app = if sample {
+        let app = if let Some(reason) = &arrival_failed {
+            hangar::restart_failed_app(wake, reason.clone())
+        } else if sample {
             hangar::app(wake, hangar::Hangar::default())
         } else if smoke {
             hangar::live_app_with_notifier(

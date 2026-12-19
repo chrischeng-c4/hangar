@@ -13,7 +13,7 @@ use crate::restart::{self, OldProcess};
 use crate::restart_claude::{self, WouldEnd};
 
 /// How long the new window waits for the old one to close before it gives up.
-pub(crate) const WAIT_FOR_OLD: Duration = Duration::from_secs(30);
+pub(crate) const WAIT_FOR_OLD: Duration = Duration::from_secs(10);
 
 /// The folder of this channel: `workspaces.json` and `restart.json` live there.
 pub(crate) fn channel_dir(home: Option<&OsStr>) -> Option<PathBuf> {
@@ -143,6 +143,7 @@ pub(crate) enum Ask {
 struct Handle {
     done: weave_desktop::Sender<Done>,
     ask: weave_desktop::Sender<Ask>,
+    closed: weave_desktop::Sender<()>,
 }
 
 thread_local! {
@@ -150,8 +151,25 @@ thread_local! {
 }
 
 /// Called once by the window setup, on the UI thread.
-pub(crate) fn install(done: weave_desktop::Sender<Done>, ask: weave_desktop::Sender<Ask>) {
-    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done, ask }));
+pub(crate) fn install(
+    done: weave_desktop::Sender<Done>,
+    ask: weave_desktop::Sender<Ask>,
+    closed: weave_desktop::Sender<()>,
+) {
+    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done, ask, closed }));
+}
+
+/// ⌘Q "close the window": scans for the Claude ids off the UI thread, then
+/// asks the window to close. Without a window to answer, it closes at once.
+pub(crate) fn close_after_scan(sessions: &std::rc::Rc<crate::sessions::Sessions>) {
+    let Some(closed) = HANDLE.with(|h| h.borrow().as_ref().map(|h| h.closed.clone())) else {
+        sessions.close_window();
+        return;
+    };
+    std::thread::spawn(move || {
+        before_close(&NoScan);
+        closed.send(());
+    });
 }
 
 /// Called by `main` before the window opens. A new window waits here, before
@@ -171,14 +189,31 @@ pub(crate) fn arrival() -> Option<(PathBuf, String)> {
     ARRIVAL.get().cloned()
 }
 
-/// Checks the attach of a new window: the tabs it shows must be the saved ones.
-pub(crate) fn attach_on_arrival(saved: &BTreeSet<String>, running: BTreeSet<String>) {
-    let Some((dir, token)) = arrival() else {
-        return;
-    };
-    match restart::attach_and_check(&dir, &token, saved, || Ok(running)) {
-        Ok(count) => eprintln!("hangar: restarted, {count} tabs attached"),
-        Err(reason) => eprintln!("hangar: restart did not attach: {reason}"),
+/// Checks the attach of a new window: the tabs it shows must be the saved
+/// ones. The reason of a failure is for the window to show.
+pub(crate) fn attach_on_arrival(
+    saved: &BTreeSet<String>,
+    running: BTreeSet<String>,
+) -> Option<String> {
+    let (dir, token) = arrival()?;
+    check_attach(&dir, &token, saved, running)
+}
+
+fn check_attach(
+    dir: &Path,
+    token: &str,
+    saved: &BTreeSet<String>,
+    running: BTreeSet<String>,
+) -> Option<String> {
+    match restart::attach_and_check(dir, token, saved, || Ok(running)) {
+        Ok(count) => {
+            eprintln!("hangar: restarted, {count} tabs attached");
+            None
+        }
+        Err(reason) => {
+            eprintln!("hangar: restart did not attach: {reason}");
+            Some(reason)
+        }
     }
 }
 
@@ -301,6 +336,7 @@ fn start_as(plan: Plan, reply: Option<Pending>) -> bool {
     };
     let token = new_token();
     std::thread::spawn(move || {
+        before_close(&NoScan);
         done.send(run_restart_as(
             &dir,
             &token,
@@ -334,7 +370,6 @@ pub(crate) fn press(
 ) -> usize {
     let (_, set_state) = state;
     set_state.update(|h| h.quit_dialog = None);
-    before_close(&NoScan);
     let ending = sessions.map_or_else(WouldEnd::default, |s| ending(state, s));
     if ending.total() > 0 {
         set_state.update(|h| h.restart_ask = Some(Ask::WouldEnd(ending)));
@@ -409,11 +444,15 @@ pub(crate) fn finish(
     shared: crate::Shared,
     sessions: &std::rc::Rc<crate::sessions::Sessions>,
 ) {
+    let failed = done.result.as_ref().err().cloned();
     if answer(done) {
         crate::quit_detach(shared, sessions);
     } else {
         // A stop that did not restart leaves the window as it was.
-        shared.1.update(|h| h.quit_confirmed = false);
+        shared.1.update(|h| {
+            h.quit_confirmed = false;
+            h.restart_error = failed;
+        });
     }
 }
 
@@ -703,6 +742,24 @@ mod tests {
         set_test_dir(None);
         let text = std::fs::read_to_string(dir.join(restart::DISMISSED_FILE)).unwrap();
         assert!(text.contains("9.9.9+abc1234"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wait_for_the_old_window_is_ten_seconds() {
+        assert_eq!(WAIT_FOR_OLD, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_failed_attach_gives_the_window_its_reason() {
+        let dir = scratch("attach");
+        let old = this_process();
+        restart::begin(&dir, old, "0+a", "tok", 1_700_000_000).unwrap();
+        let saved = BTreeSet::from(["1".to_owned()]);
+        let running = BTreeSet::from(["2".to_owned()]);
+        let reason = check_attach(&dir, "tok", &saved, running).unwrap();
+        assert!(reason.contains("differ"), "{reason}");
+        assert_eq!(check_attach(&dir, "tok", &saved, saved.clone()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

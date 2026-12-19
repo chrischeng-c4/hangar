@@ -205,3 +205,25 @@ fn the_would_end_question_offers_cancel_and_confirm() {
         assert!(state_of(&kept).0.with(|h| h.restart_ask.is_none()), "{id}");
     }
 }
+
+#[test]
+fn a_failed_restart_shows_its_reason_until_dismissed() {
+    let mut shown = hangar();
+    shown.restart_error = Some("the tabs differ".to_owned());
+    let (mut harness, kept) = open(shown);
+    assert!(press(&mut harness, "restart-error-dismiss"), "no notice");
+    assert!(state_of(&kept).0.with(|h| h.restart_error.is_none()));
+}
+
+#[test]
+fn a_window_whose_restart_failed_offers_only_to_close() {
+    let mut harness = Harness::open(900., 600., |wake| {
+        restart_failed_app(
+            move || wake.wake(),
+            "the previous window did not close".to_owned(),
+        )
+    });
+    harness.draw();
+    assert!(harness.runtime_mut().activate("unreachable-again").is_err());
+    assert!(harness.runtime_mut().activate("unreachable-close").is_ok());
+}

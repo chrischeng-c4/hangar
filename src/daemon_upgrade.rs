@@ -489,6 +489,8 @@ pub(crate) enum Unreachable {
     Silent,
     /// The socket is not one of this user.
     Refused,
+    /// The window that asked for a restart did not close.
+    RestartFailed,
 }
 
 /// The error line for a hangard that does not answer. A read that ran out of
@@ -504,11 +506,19 @@ pub(crate) fn silence(error: &io::Error) -> String {
 }
 
 impl Unreachable {
+    fn heading(self) -> &'static str {
+        match self {
+            Self::RestartFailed => "Hangar did not restart",
+            _ => "Hangar cannot reach hangard",
+        }
+    }
+
     /// The title of the window.
     fn title(self) -> &'static str {
         match self {
             Self::Silent => "Hangar · hangard does not answer",
             Self::Refused => "Hangar · cannot reach hangard",
+            Self::RestartFailed => "Hangar · restart did not finish",
         }
     }
 
@@ -523,6 +533,10 @@ impl Unreachable {
                 "Something else uses the address of the service that runs your tabs (hangard), \
                  so Hangar did not connect.",
                 "Nothing was started or stopped.",
+            ],
+            Self::RestartFailed => &[
+                "The previous Hangar window did not close, so this window did not open your tabs.",
+                "Nothing was started or stopped. Your tabs are still running.",
             ],
         }
     }
@@ -559,28 +573,29 @@ pub(crate) fn unreachable(
         });
         move || {
             let body = [
-                medium("Hangar cannot reach hangard", 22., ON_SURFACE),
+                medium(why.heading(), 22., ON_SURFACE),
                 text(why.explanation()[0], 14., ON_SURFACE_VARIANT),
                 text(why.explanation()[1], 14., ON_SURFACE_VARIANT),
                 text(&error, 13., ERROR),
                 inline(
                     10.,
-                    [
-                        pill(
-                            "unreachable-close",
-                            "Close window",
-                            SECONDARY_CONTAINER,
-                            ON_SECONDARY_CONTAINER,
-                            close_window.clone(),
-                        ),
+                    std::iter::once(pill(
+                        "unreachable-close",
+                        "Close window",
+                        SECONDARY_CONTAINER,
+                        ON_SECONDARY_CONTAINER,
+                        close_window.clone(),
+                    ))
+                    // Opening again would skip the wait for the old window.
+                    .chain((!matches!(why, Unreachable::RestartFailed)).then(|| {
                         pill(
                             "unreachable-again",
                             "Try again",
                             PRIMARY,
                             SURFACE_LOWEST,
                             again.clone(),
-                        ),
-                    ],
+                        )
+                    })),
                 ),
             ];
             View::new(

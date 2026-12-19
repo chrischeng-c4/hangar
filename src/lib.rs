@@ -1078,6 +1078,8 @@ pub struct Hangar {
     pub(crate) update_needs_stop: bool,
     /// The question a restart asks, while it is open.
     pub(crate) restart_ask: Option<restart_window::Ask>,
+    /// Why the last restart did not finish, until the user dismisses it.
+    pub(crate) restart_error: Option<String>,
     /// True once the user confirmed quitting via the Quit Choice Dialog.
     quit_confirmed: bool,
     /// Whether this window is connected to a live `hangard` background daemon.
@@ -1178,6 +1180,7 @@ impl Hangar {
             update_build: None,
             update_needs_stop: false,
             restart_ask: None,
+            restart_error: None,
             quit_confirmed: false,
             daemon_connected: false,
             daemon_pid: None,
@@ -2538,6 +2541,17 @@ pub fn prepare_restart(
     restart_window::prepare(token, restart_window::channel_dir(home.as_deref()))
 }
 
+/// The window of a new Hangar that could not finish a restart: it says why and
+/// starts nothing.
+pub fn restart_failed_app(wake: impl Fn() + Send + Sync + 'static, reason: String) -> WeaveApp {
+    daemon_upgrade::unreachable(
+        wake,
+        daemon_upgrade::Unreachable::RestartFailed,
+        reason,
+        || {},
+    )
+}
+
 pub fn app(wake: impl Fn() + Send + Sync + 'static, hangar: Hangar) -> WeaveApp {
     WeaveApp::new(wake, |cx| view_of(cx, signal(hangar), None, None))
 }
@@ -2939,7 +2953,8 @@ fn window(
         let (restart_tx, restart_rx) = cx.channel::<restart_window::Done>();
         let (update_tx, update_rx) = cx.channel::<Option<(String, bool)>>();
         let (ask_tx, ask_rx) = cx.channel::<restart_window::Ask>();
-        restart_window::install(restart_tx, ask_tx);
+        let (closed_tx, closed_rx) = cx.channel::<()>();
+        restart_window::install(restart_tx, ask_tx, closed_tx);
         restart_window::check_update(update_tx);
         let (profile_tx, profile_rx) = cx.channel::<profile_view::Reply>();
         let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
@@ -3012,7 +3027,8 @@ fn window(
         }
         let (rush_results, versions) = cx.channel();
         hangar.rush_results = Some(rush_results);
-        restart_window::attach_on_arrival(&kept_tabs, restart_window::tab_ids(&hangar.saved()));
+        hangar.restart_error =
+            restart_window::attach_on_arrival(&kept_tabs, restart_window::tab_ids(&hangar.saved()));
         let (state, set_state) = signal(hangar);
         let restart_sessions = Rc::clone(&sessions);
         cx.receive(restart_rx, move |done| {
@@ -3024,6 +3040,8 @@ fn window(
                 h.update_build = offer.map(|o| o.0);
             })
         });
+        let closing_sessions = Rc::clone(&sessions);
+        cx.receive(closed_rx, move |()| closing_sessions.close_window());
         cx.receive(ask_rx, move |ask| {
             set_state.update(|h| h.restart_ask = Some(ask))
         });
@@ -3452,12 +3470,11 @@ pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>)
 }
 
 pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
-    restart_window::before_close(&restart_window::NoScan);
     set_state.update(|hangar| {
         hangar.quit_dialog = None;
         hangar.quit_confirmed = true;
     });
-    sessions.close_window();
+    restart_window::close_after_scan(sessions);
 }
 
 pub(crate) fn quit_stop_all((_, set_state): Shared, sessions: &Rc<Sessions>) {
