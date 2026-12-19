@@ -144,3 +144,11 @@ Open questions for the approval:
 ## Notice layout
 
 The notices are one line in the content column, between the tab strip and the terminal. They do not cover the traffic lights, the sidebar, the tab strip or the terminal. Both notices use *Later* as the secondary button. Artboards: `#artboard-Restart-notice`, `#artboard-Restart-notice-stop-all`.
+
+## Version query and the rush probe (review of #125, 2026-12-19)
+
+- `hangar --version --json` now prints `hangard_protocol`. It is the protocol constant of that build.
+- The probe of an installed bundle sets `HANGAR_VERSION_SKIP_RUSH=1`. Then the query does not start rush at all, so a stuck rush cannot use up the 500 ms limit. The output is the same JSON, without rush's result. Without the variable, the output is unchanged apart from the new field.
+- An old build does not print `hangard_protocol`, and it does not know the variable. Its version and sha are still read, so the install checks still run. Its protocol is **unknown**, and an unknown protocol is never taken as the same as the running one.
+- Unknown protocol shows the "all tabs must stop" notice (`#artboard-Restart-notice-stop-all`), with the text *Hangar X needs a newer hangard. All N tabs must stop before it can update.* Nothing stops until the user confirms in the existing *Stop all and update…* dialog. This is the same flow as a known protocol change.
+- Tests: `version_query_tests` in `build_info.rs` (JSON field, skipped rush not started, stuck rush not waited for when skipped); `restart_probe_tests` (variable passed by the probe, probe returns within 2 s with a stuck rush, old build gives version and sha with protocol unknown).
