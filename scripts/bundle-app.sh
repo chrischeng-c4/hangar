@@ -212,6 +212,92 @@ if [[ "$CARGO_OFFLINE" == "1" ]]; then
     CARGO_FLAGS+=(--offline)
 fi
 
+# The script runs and installs what it finds in its build folders, and the default ones are below
+# /tmp, where every account can create files. Each folder on the way to $1 must be one that no other
+# account can write or replace, and $1 itself must belong to this user. Creates what is missing.
+require_own_dir() {
+    local wanted="$1" path="" next rest part owner mode target me links=0
+    me="$(id -u)"
+    [[ "$wanted" == /* ]] || wanted="$PWD/$wanted"
+    rest="${wanted#/}"
+    # Component by component, and through each link by hand, so that every link and every folder on
+    # the way is looked at.
+    while [[ -n "$rest" ]]; do
+        part="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        case "$part" in
+            "" | .) continue ;;
+            ..)
+                path="${path%/*}"
+                continue
+                ;;
+        esac
+        next="$path/$part"
+        # Fails when another process was first. The owner check below decides.
+        [[ -e "$next" || -L "$next" ]] || mkdir -m 755 "$next" 2>/dev/null || true
+        read -r owner mode < <(/usr/bin/stat -f '%u %p' "$next") || unsafe_dir "$1" "$next cannot be read"
+        [[ "$owner" == "$me" || "$owner" == 0 ]] || unsafe_dir "$1" "$next belongs to another user"
+        if [[ -L "$next" ]]; then
+            links=$((links + 1))
+            [[ "$links" -le 32 ]] || unsafe_dir "$1" "$next leads nowhere"
+            target="$(/usr/bin/readlink "$next")" || unsafe_dir "$1" "$next cannot be read"
+            [[ "$target" != /* ]] || path=""
+            rest="${target#/}${rest:+/$rest}"
+            continue
+        fi
+        require_closed "$1" "$next" "$owner" "$mode" "$me"
+        path="$next"
+    done
+    read -r owner mode < <(/usr/bin/stat -f '%u %p' "${path:-/}")
+    [[ "$owner" == "$me" ]] || unsafe_dir "$1" "${path:-/} belongs to another user"
+    (( (8#$mode & 8#022) == 0 )) || unsafe_dir "$1" "others can write $path"
+}
+
+# Refuses the folder $2 on the way to $1 when another account owns it or can replace what is in it.
+# $3 and $4 are its owner and mode, $5 is this user.
+require_closed() {
+    [[ "$3" == "$5" || "$3" == 0 ]] || unsafe_dir "$1" "$2 belongs to another user"
+    # In a sticky folder such as /tmp, others cannot rename or remove what is not theirs.
+    if (( (8#$4 & 8#022) != 0 && (8#$4 & 8#1000) == 0 )); then
+        unsafe_dir "$1" "others can write $2"
+    fi
+}
+
+unsafe_dir() {
+    echo "error: not building in $1: $2" >&2
+    exit 1
+}
+
+# A target folder and the folder in it that the programs are taken from.
+require_target_dir() {
+    require_own_dir "$1"
+    if [[ -e "$1/release" || -L "$1/release" ]]; then
+        require_own_dir "$1/release"
+    fi
+}
+
+# The folder cargo builds in for the project in $1, which `build.build-dir` can put outside the
+# target folder $2. What is in it goes into the programs. A cargo before 1.91 names none: it builds
+# in the target folder.
+require_build_dir() {
+    local report dir
+    report="$(cd "$1" && CARGO_TARGET_DIR="$2" cargo metadata --no-deps --format-version 1)"
+    dir="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("build_directory") or "")' <<<"$report")"
+    if [[ -n "$dir" ]]; then
+        require_target_dir "$dir"
+    fi
+}
+
+if [[ -z "$ICON_ONLY_OUT" ]]; then
+    require_target_dir "$HANGAR_TARGET_DIR"
+    if [[ "$APP_ONLY" -eq 0 ]]; then
+        require_target_dir "$RUSH_TARGET_DIR"
+    fi
+    if [[ -n "$STAGE_DIR" ]]; then
+        require_own_dir "$STAGE_DIR"
+    fi
+fi
+
 WORK_TMP="$(mktemp -d /tmp/hangar-bundle.XXXXXX)"
 cleanup() {
     rm -rf "$WORK_TMP"
@@ -482,7 +568,7 @@ for (name, px) in specs {
 SWIFT
 
     echo "==> Generating Hangar AppIcon.icns..."
-    /usr/bin/swift -module-cache-path /tmp/swift-module-cache "$swift_src" "$iconset_dir"
+    /usr/bin/swift -module-cache-path "$WORK_TMP/swift-module-cache" "$swift_src" "$iconset_dir"
     if ! /usr/bin/iconutil -c icns "$iconset_dir" -o "$out_icns" 2>/dev/null; then
         echo "==> iconutil -c icns unavailable in current environment; packing standard .icns container directly..."
         local pack_swift="$WORK_TMP/pack_icns.swift"
@@ -527,7 +613,7 @@ out.append(body)
 
 try out.write(to: outURL, options: .atomic)
 PACK_SWIFT
-        /usr/bin/swift -module-cache-path /tmp/swift-module-cache "$pack_swift" "$iconset_dir" "$out_icns"
+        /usr/bin/swift -module-cache-path "$WORK_TMP/swift-module-cache" "$pack_swift" "$iconset_dir" "$out_icns"
     fi
 }
 
@@ -547,6 +633,7 @@ if [[ "$APP_ONLY" -eq 0 ]]; then
             echo "error: Rush Cargo.toml not found at $RUSH_DIR/Cargo.toml" >&2
             exit 1
         fi
+        require_build_dir "$RUSH_DIR" "$RUSH_TARGET_DIR"
         echo "==> Building rush (release, target-dir: $RUSH_TARGET_DIR)..."
         (cd "$RUSH_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSH_TARGET_DIR")
     fi
@@ -572,11 +659,14 @@ elif [[ -s "$HOME/.local/bin/rush.sha" ]]; then
     HANGAR_RUSH_SHA="$(<"$HOME/.local/bin/rush.sha")"
     export HANGAR_RUSH_SHA
 fi
+# The report is read whole first: a reader that stops early would end the program with SIGPIPE.
 validate_rush() {
-    "$1" --version --json | python3 -c 'import json,os,sys
+    local report
+    report="$("$1" --version --json)"
+    python3 -c 'import json,os,sys
 b=json.load(sys.stdin)
 if b.get("git_sha")!=os.environ["HANGAR_RUSH_SHA"] or b.get("dirty") is not False or b.get("protocol_version")!=2:
-    sys.exit("Rush build mismatch or dirty tree")'
+    sys.exit("Rush build mismatch or dirty tree")' <<<"$report"
 }
 if [[ "$APP_ONLY" -eq 0 ]]; then
     validate_rush "$RUSH_BIN"
@@ -588,6 +678,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
         echo "error: Hangar Cargo.toml not found at $HANGAR_DIR/Cargo.toml" >&2
         exit 1
     fi
+    require_build_dir "$HANGAR_DIR" "$HANGAR_TARGET_DIR"
     echo "==> Building hangar (release, target-dir: $HANGAR_TARGET_DIR)..."
     (cd "$HANGAR_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$HANGAR_TARGET_DIR")
 fi
@@ -598,10 +689,11 @@ if [[ ! -x "$HANGAR_BIN" ]]; then
     exit 1
 fi
 
-"$HANGAR_BIN" --version --json | python3 -c 'import json,os,sys
+HANGAR_REPORT="$("$HANGAR_BIN" --version --json)"
+python3 -c 'import json,os,sys
 want=os.environ.get("HANGAR_RUSH_SHA")
 if want and json.load(sys.stdin).get("expected_rush_sha")!=want:
-    sys.exit("Hangar does not match the requested Rush build")'
+    sys.exit("Hangar does not match the requested Rush build")' <<<"$HANGAR_REPORT"
 
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"

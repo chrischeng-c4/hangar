@@ -48,7 +48,7 @@ pub use prompt::Prompt;
 pub use shell::{default_shell, resolve_shell, Shell, ShellError, SHELL_VARIABLE};
 pub use snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
-    LineSpan, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
+    LineSpan, LinkRun, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
 };
 pub use status::{BlockKind, ProgramStatus, State};
 

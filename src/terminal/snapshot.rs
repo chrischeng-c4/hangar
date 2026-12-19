@@ -117,7 +117,8 @@ impl std::ops::Not for KeyboardFlags {
 /// One character cell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
-    /// `'\0'` in the second column of a wide character.
+    /// `'\0'` in the second column of a wide character, and in the last column
+    /// of a wrapped row whose next wide character did not fit there.
     pub character: char,
     /// Trailing zero-width codepoints (such as variation selector `U+FE0F`,
     /// combining marks, or ZWJ `U+200D`) attached to this cell. `None` for
@@ -225,6 +226,17 @@ impl ExitStatus {
     }
 }
 
+/// One row of a link that a program set with OSC 8.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRun {
+    pub row: u16,
+    /// The first and the last column, both included.
+    pub start: u16,
+    pub end: u16,
+    /// The destination, or empty when the link is over a limit.
+    pub uri: String,
+}
+
 /// The visible screen at one moment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -261,6 +273,24 @@ pub struct Snapshot {
     pub scroll_offset: usize,
     /// `Some` once the program has ended. Its last output is in `cells`.
     pub exit: Option<ExitStatus>,
+    /// The OSC 8 links in view, in row and column order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkRun>,
+    /// The rows above the view of the line that wraps into its top row, as
+    /// whole rows of cells. A click reads an address from one frame.
+    #[serde(default, skip_serializing_if = "no_cells", with = "arc_cells")]
+    pub above: Arc<[Cell]>,
+    /// The line goes on further up than `above` holds.
+    #[serde(default)]
+    pub above_cut: bool,
+    /// In a view scrolled up: the rest of the line that wraps out of the bottom
+    /// row, and the row after it.
+    #[serde(default, skip_serializing_if = "no_cells", with = "arc_cells")]
+    pub below: Arc<[Cell]>,
+}
+
+fn no_cells(cells: &Arc<[Cell]>) -> bool {
+    cells.is_empty()
 }
 
 impl Snapshot {

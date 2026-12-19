@@ -3,7 +3,7 @@
 //! and the saved file, and it changes neither until the user confirms.
 
 use std::cell::{Cell, RefCell};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,7 +16,7 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
 
-use crate::daemon_client::DaemonClient;
+use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
 use crate::look::*;
 use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
 
@@ -86,7 +86,9 @@ fn stop(socket: &Path) -> Result<(), String> {
     // A refusal is final. A lost or late answer is not: a daemon that is busy
     // stopping its tabs may give none.
     match sent {
-        Err(err) if err.kind() == ErrorKind::Other => return Err(failed(err)),
+        Err(err) if err.kind() == ErrorKind::Other || crate::peer::refused(&err) => {
+            return Err(failed(err))
+        }
         _ => {}
     }
     while socket.exists() {
@@ -447,15 +449,62 @@ fn view(
     .children(children)
 }
 
-/// The window when a hangard listens but does not answer. It starts no shell:
-/// the tabs may still run there.
+/// Why the window has no connection to hangard.
+#[derive(Clone, Copy)]
+pub(crate) enum Unreachable {
+    /// A hangard listens but does not answer.
+    Silent,
+    /// The socket is not one of this user.
+    Refused,
+}
+
+/// The error line for a hangard that does not answer. A read that ran out of
+/// time says so in the words of the system, which name neither.
+pub(crate) fn silence(error: &io::Error) -> String {
+    match error.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => format!(
+            "hangard did not answer within {} seconds.",
+            CLIENT_IO_TIMEOUT.as_secs()
+        ),
+        _ => error.to_string(),
+    }
+}
+
+impl Unreachable {
+    /// The title of the window.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Silent => "Hangar · hangard does not answer",
+            Self::Refused => "Hangar · cannot reach hangard",
+        }
+    }
+
+    /// The text between the heading and the error.
+    fn explanation(self) -> &'static [&'static str] {
+        match self {
+            Self::Silent => &[
+                "The service that runs your tabs (hangard) is there but does not answer.",
+                "Nothing was started or stopped. Your tabs may still be running.",
+            ],
+            Self::Refused => &[
+                "Something else uses the address of the service that runs your tabs (hangard), \
+                 so Hangar did not connect.",
+                "Nothing was started or stopped.",
+            ],
+        }
+    }
+}
+
+/// The window when Hangar has no connection to a hangard that may hold the
+/// tabs. It starts no shell.
 pub(crate) fn unreachable(
     wake: impl Fn() + Send + Sync + 'static,
+    why: Unreachable,
     error: String,
     relaunch: impl Fn() + 'static,
 ) -> WeaveApp {
     WeaveApp::new(wake, move |cx| {
-        cx.title("Hangar · hangard does not answer");
+        cx.title(why.title());
         let close: Close = Rc::default();
         let attached = Rc::clone(&close);
         cx.attach_queue(move |queue: Queue<Action>| {
@@ -478,16 +527,8 @@ pub(crate) fn unreachable(
         move || {
             let body = [
                 medium("Hangar cannot reach hangard", 22., ON_SURFACE),
-                text(
-                    "The service that runs your tabs (hangard) is there but does not answer.",
-                    14.,
-                    ON_SURFACE_VARIANT,
-                ),
-                text(
-                    "Nothing was started or stopped. Your tabs may still be running.",
-                    14.,
-                    ON_SURFACE_VARIANT,
-                ),
+                text(why.explanation()[0], 14., ON_SURFACE_VARIANT),
+                text(why.explanation()[1], 14., ON_SURFACE_VARIANT),
                 text(&error, 13., ERROR),
                 inline(
                     10.,

@@ -29,7 +29,7 @@ use crate::terminal::{
 };
 use crate::transport::SessionTransport;
 
-const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
 
@@ -40,7 +40,7 @@ struct RpcConn {
 
 impl RpcConn {
     fn connect(socket_path: &Path) -> io::Result<Self> {
-        let stream = UnixStream::connect(socket_path)?;
+        let stream = crate::peer::connect(socket_path)?;
         stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let writer = stream.try_clone()?;
@@ -462,7 +462,7 @@ impl DaemonClient {
         &self,
         on_push: impl Fn(DaemonPush) + Send + 'static,
     ) -> io::Result<SubscriptionHandle> {
-        let mut stream = UnixStream::connect(&self.socket_path)?;
+        let mut stream = crate::peer::connect(&self.socket_path)?;
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let mut payload = serde_json::to_vec(&DaemonRequest::Subscribe)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -557,6 +557,10 @@ fn empty_snapshot() -> Snapshot {
         history: 0,
         scroll_offset: 0,
         exit: None,
+        links: Vec::new(),
+        above: Default::default(),
+        above_cut: false,
+        below: Default::default(),
     }
 }
 

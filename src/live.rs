@@ -122,11 +122,13 @@ impl CommandActions {
             let expected = Rc::clone(&expected);
             AccessibilityPress::new(action(move || {
                 let Some(live) = live.upgrade() else { return };
-                let current = live.shown.borrow().bang_blocks.get(index) == Some(expected.as_ref());
-                if current
-                    && links::visible_bang_blocks(&live.transport.snapshot()).get(index)
-                        == Some(expected.as_ref())
-                {
+                let now = live.transport.snapshot();
+                let current = {
+                    let shown = live.shown.borrow();
+                    shown.bang_blocks.get(index) == Some(expected.as_ref())
+                        && links::still_shown(&now, &shown.snapshot, &expected)
+                };
+                if current {
                     invoke(&live, &expected.command);
                 }
             }))
@@ -948,7 +950,7 @@ impl Live {
     /// keyboard focus to the terminal.
     pub fn copy_bang_command(&self, cmd: &str) {
         if !cmd.is_empty() {
-            if let Err(error) = self.clipboard.set_text(cmd) {
+            if let Err(error) = self.clipboard.set_text(&links::visible_copy(cmd)) {
                 eprintln!("hangar: {error}");
             }
         }
@@ -1073,7 +1075,7 @@ impl Live {
     }
 
     fn pointer_down(&self, input: PointerInput) {
-        let (pos, col, row, mouse_mode, sgr_mouse) = {
+        let (screen, pos, col, row, mouse_mode, sgr_mouse) = {
             let shown = self.shown.borrow();
             let (row, col) = cells::cell_at(
                 &shown.snapshot,
@@ -1083,6 +1085,7 @@ impl Live {
             );
             let pos = cells::position(&shown.snapshot, row, col);
             (
+                Arc::clone(&shown.snapshot),
                 pos,
                 col,
                 row,
@@ -1094,7 +1097,9 @@ impl Live {
         // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
         // even inside a TUI with mouse reporting enabled.
         if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
-            if let Some(target) = links::detect_at(self.transport.as_ref(), &self.folder(), pos) {
+            let found =
+                links::detect_shown_at(self.transport.as_ref(), &screen, &self.folder(), pos);
+            if let Some(target) = found {
                 let mut shown = self.shown.borrow_mut();
                 shown.gesture = Some(PointerGesture::CmdClick {
                     origin: input.position,
@@ -1718,8 +1723,11 @@ impl Live {
                 }),
         );
         if command_actions {
-            for (idx, block) in shown.bang_blocks.iter().enumerate() {
-                children.push(self.bang_overlay_view(idx, block, &shown));
+            for (idx, row) in overlay_rows(&shown).into_iter().enumerate() {
+                if let Some(row) = row {
+                    let block = &shown.bang_blocks[idx];
+                    children.push(self.bang_overlay_view(idx, block, row, &shown));
+                }
             }
         }
         let failed = self
@@ -1925,6 +1933,7 @@ impl Live {
         self: &Rc<Self>,
         idx: usize,
         block: &links::VisibleBangBlock,
+        row: Option<u16>,
         shown: &Shown,
     ) -> V {
         const BUTTON: f32 = 24.;
@@ -1937,8 +1946,21 @@ impl Live {
         // Leave a pixel between adjacent commands even at the smallest zoom.
         // Keep the targets wide without borrowing height from another row.
         let block_height = block_rows * cell_height;
-        let height = (block_height - 1.).clamp(1., 24.);
-        let offset = ((block_height - height) * 0.5).floor();
+        // Beside the command they stay inside their one row.
+        let room = if row.is_some() {
+            cell_height
+        } else {
+            block_height
+        };
+        let height = (room - 1.).clamp(1., 24.);
+        // The buttons sit on the command, or on the free row beside it.
+        let offset = match row {
+            None => ((block_height - height) * 0.5).floor(),
+            Some(row) => {
+                (f32::from(row) - f32::from(block.start_row)) * cell_height
+                    + ((cell_height - height) * 0.5).floor()
+            }
+        };
         let top = f32::from(block.start_row) * cell_height + offset;
         let button_style = |color: Color| {
             Style::row()
@@ -2057,8 +2079,51 @@ impl Live {
                         .align(Align::Center),
                 ),
         )
-        .children([run_button, tty_button, copy_button])
+        .children(if block.runnable {
+            vec![run_button, tty_button, copy_button]
+        } else {
+            vec![copy_button]
+        })
     }
+}
+
+/// The width of the buttons and their margin at the right edge, in pixels.
+const OVERLAY_REACH: f32 = 92.;
+
+/// Where the buttons of each block go so that they cover no text: `Some(None)`
+/// on the block, `Some(Some(row))` on a free row beside it, `None` nowhere.
+fn overlay_rows(shown: &Shown) -> Vec<Option<Option<u16>>> {
+    let size = shown.snapshot.size;
+    let reach = (OVERLAY_REACH / shown.cell.width).ceil() as u16;
+    let first = usize::from(size.columns.saturating_sub(reach));
+    let free = |row: u16| {
+        shown.snapshot.row(row)[first..]
+            .iter()
+            .all(|cell| matches!(cell.character, ' ' | '\0'))
+    };
+    let mut taken = Vec::new();
+    shown
+        .bang_blocks
+        .iter()
+        .map(|block| {
+            // The rows under the buttons when they are centered on the block.
+            let rows = block.end_row - block.start_row + 1;
+            let height = (f32::from(rows) * shown.cell.height - 1.).clamp(1., 24.);
+            let inset = (f32::from(rows) * shown.cell.height - height) * 0.5;
+            let from = block.start_row + (inset / shown.cell.height) as u16;
+            let to = block.end_row - (inset / shown.cell.height) as u16;
+            if (from..=to).all(free) {
+                return Some(None);
+            }
+            let below = Some(block.end_row + 1).filter(|&row| row < size.rows);
+            let row = [below, block.start_row.checked_sub(1)]
+                .into_iter()
+                .flatten()
+                .find(|&row| !taken.contains(&row) && free(row))?;
+            taken.push(row);
+            Some(Some(row))
+        })
+        .collect()
 }
 
 fn compact_copy_icon(id: &str, size: f32) -> V {
@@ -2286,6 +2351,41 @@ mod tests {
         woken.recv_timeout(Duration::from_secs(30)).expect("a wake");
         let shown = live.open_failure.lock().unwrap().shown.clone();
         assert_eq!(shown, Some(("https://example.com/".to_owned(), false)));
+    }
+
+    /// The link is the one on the screen as it is drawn, also when the
+    /// program has written another one since.
+    #[test]
+    fn a_click_reads_the_link_that_is_shown() {
+        let link = |uri: &str| format!("\\033]8;;{uri}\\033\\\\{uri}\\033]8;;\\033\\\\");
+        let script = format!(
+            "printf '{}'; read x; printf '\\033[H{}'; exec sleep 30",
+            link("https://a.com/old"),
+            link("https://a.com/new")
+        );
+        let (live, wakes) = start_live(&script, 40, 8);
+        wait_text(&live, &wakes, "a.com/old");
+        live.transport.write_user(b"\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !live.transport.snapshot().text().contains("a.com/new") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        live.pointer_input(PointerInput {
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            position: (look::FONT_SIZE * 0.6 * 1.5, 1.),
+            bounds: surface::Rect::default(),
+            modifiers: Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+            click_count: 1,
+        });
+        assert_eq!(
+            live.shown.borrow().pressed_link,
+            Some(links::LinkTarget::Url("https://a.com/old".to_owned()))
+        );
     }
 
     #[test]
@@ -2834,6 +2934,7 @@ mod tests {
                 start_row: 0,
                 end_row: 0,
                 command: "echo claude_ok".into(),
+                runnable: true,
             }]
         );
 

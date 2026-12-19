@@ -6,7 +6,6 @@
 //! `main` proceeds to launch the GUI window normally.
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -43,7 +42,8 @@ fn env_default_workspace() -> Option<String> {
 /// Sends a single newline-delimited JSON-RPC request over the Hangar control
 /// Unix socket and returns the `result` value on success.
 pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(socket).map_err(|err| match err.kind() {
+    let mut stream = crate::peer::connect(socket).map_err(|err| match err.kind() {
+        _ if crate::peer::refused(&err) => err.to_string(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => format!(
             "Hangar is not running (could not connect to {}). Launch Hangar.app first.",
             socket.display()
