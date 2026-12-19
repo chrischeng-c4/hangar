@@ -1,0 +1,106 @@
+# Restart the window, and say when a new build is installed
+
+Issue: #125. Epic: #35 (background hangard). This document is the design. It is approved before any test or code is written (AGENTS.md, step 1 and 2).
+
+## What exists today
+
+- `⌘Q` with live tabs opens the quit dialog (`src/lib.rs` `close_requested`, `src/dialog.rs` `quit_dialog`). Its choices: Cancel, *全部停止並離開* (`quit_stop_all`, which calls `daemon.shutdown`), and *僅關閉視窗（保留 Sessions）* (`quit_detach`, which only closes the window).
+- `daemon_upgrade::relaunch` (`src/daemon_upgrade.rs`) reopens the bundle with `/usr/bin/open -n <bundle>`. The old window does not wait for anything: it closes at once.
+- The workspace file is written by `store::Saver` (`src/store.rs`). Each write is a temporary file that is flushed and renamed over the saved file, then the folder is synced. The saver thread is joined when the saver is dropped, so a dropped saver has written its last state.
+- The window of a new build that meets an old hangard is `daemon_upgrade::app` (protocol mismatch). It stops the old hangard only after confirmation.
+
+## 1. How the new window waits for the old one
+
+`open -n` starts a second process while the old window is still open. Two windows must not attach the same tabs or write the same file, so the handoff uses a marker file in the channel folder (`~/Library/Application Support/hangar/` or `.../hangar-preview/`, next to `workspaces.json`):
+
+`restart.json`
+
+    {
+      "token": "<random, 128 bit>",
+      "old": { "pid": 1234, "started": "<process start time from the kernel>" },
+      "build": "<version+sha of the old window>",
+      "state": "requested | started | attached | failed",
+      "reason": "<only when failed>",
+      "tabs": 3
+    }
+
+Sequence:
+
+1. **Old window** (on `restart` or the menu item, after confirmation if needed): it does not stop anything in hangard. It drops its `Saver` so the last state is on disk, writes `restart.json` with `state: requested`, and starts `open -n <bundle> --args --restart <token>`. It waits up to 15 s for `state: started`.
+2. **New window** starts with `--restart <token>`. It writes `state: started` and its own pid. It shows *Waiting for the previous window to close*. It does not read the workspace file and does not create a saver yet.
+3. **Old window** sees `started`. It answers the control call (see 5), closes its control server (so the socket path is free) and closes the window. It exits.
+4. **New window** polls the old pid. It is gone when the pid does not exist or the start time differs (pid reuse). Only then does it read the workspace file, create the saver, attach to hangard by the same ids, and write `state: attached` with the tab count. On any error it writes `state: failed` with the reason and keeps its window open with the error.
+
+If step 2 does not happen within 15 s, the old window stays open and says why (*Hangar could not start the new window: …*). Nothing is stopped. If `open` itself fails, the same happens.
+
+A marker whose `state` is `attached` or `failed` is removed by the new window after it has been read once. A marker older than 5 minutes is ignored.
+
+Pid and start time together identify the old process; the token identifies this restart. Two restarts at once: the second `requested` is refused while a marker is in state `requested` or `started`.
+
+## 2. Tabs that do not run in hangard, and private terminals
+
+- **In-process tabs.** When no hangard is reachable, the window runs its sessions itself (`client: None` in `live_app_auto_daemon`). Closing the window ends them. These are counted as *would end*.
+- **Private TTY tabs** (`hangar tty`, `docs/private-tty.md`). They are temporary foreground tabs outside the saved layout. They are counted as *would end* too. Step 4 checks whether they run in hangard; the count follows the check.
+- **Tabs in hangard.** They keep running. Nothing about them changes.
+
+When the count of *would end* is greater than zero, the restart asks first: the dialog names the tabs (*2 tabs run outside hangard and end when Hangar restarts.*) and offers **Cancel** and **End 2 and restart**. Cancel changes nothing: no marker, no spawn, no close. When the count is zero, the restart does not ask.
+
+The ⌘Q dialog gets a third choice *重新啟動 Hangar* between the two existing ones. It appears under the same condition as the dialog (live sessions exist). The menu item *Restart Hangar* is always there.
+
+## 3. How the installed build is read, without starting it
+
+Two facts are needed: the build (version and git sha) and the hangard protocol it speaks.
+
+- **Build.** `scripts/bundle-app.sh` writes `CFBundleShortVersionString` and `CFBundleVersion` (`<version>+<sha>`) into `Contents/Info.plist`. It is read with a plain file read, no process. This is the first check.
+- **Protocol.** The plist does not carry it. The protocol is a constant in `src/daemon.rs` (`DAEMON_PROTOCOL_VERSION`). The installed binary reports it with a new `hangar version --json` command. It is handled in `main.rs` before the GUI starts, like `hangar daemon`, so it starts no window. It is probed like rush's version (`src/build_info.rs` `probe`): `env_clear`, `PATH=/usr/bin:/bin`, stdin and stderr null, 500 ms limit, a 1 KiB read, and strict validation of the output. Output: `{"version": "...", "git_sha": "...", "hangard_protocol": 2}`.
+- **Running hangard.** Its protocol comes from `status.protocol_version`. A protocol 1 daemon does not send that field (`src/daemon.rs`), so a missing field means 1.
+
+The notice compares the installed build with the window's own build and the installed protocol with the running hangard's protocol.
+
+## 4. How a half-finished install is recognised
+
+`bundle-app.sh` writes in this order: `Info.plist` (new), then the binary (`MacOS/.hangar.tmp.<pid>`, renamed into place), then the icon, then the signature, then LaunchServices, then rush and the link. So during an install the plist and the binary can disagree, or the signature can be out of date.
+
+The notice is shown only when **all** of these hold, checked on two polls in a row:
+
+1. No `MacOS/.hangar.tmp.*` file exists in the bundle.
+2. `codesign --verify --deep --strict` on the bundle passes.
+3. The plist `CFBundleVersion` equals the build reported by the binary (`hangar version --json`).
+4. The binary's modification time is at least 10 s old.
+
+Polls run every 20 s, so the notice appears within about a minute of a finished install, also when the version number is the same (the sha differs). A build that fails check 2 or 3 is never shown as installed.
+
+Open point: a completion marker written last by `bundle-app.sh` would make check 1 and 4 exact. It means a change to `scripts/bundle-app.sh`, which another session is changing (see *Files*).
+
+Dismissal: the dismissed build (`version+sha`) is stored in `dismissed-build.json` in the channel folder. A new build shows the notice again. The workspace file is not changed.
+
+Protocol change: if the installed protocol differs from the running hangard's, the notice says *All tabs must stop before the update.* Its button goes through the existing `daemon_upgrade` confirmation (*Stop all and update…*). Nothing stops without it. If the protocol is the same, the restart keeps hangard running.
+
+## 5. `hangar restart` from a tab, and the answer when the window ends
+
+- The CLI sends a new control method `app.restart` with `{"confirm": false}` to the channel's control socket (stable or Preview, as `client_socket_path` picks it).
+- If nothing would end, the window starts the sequence of section 1 at once. If something would end, the window shows the dialog of section 2 and the request waits for the answer. The CLI prints *waiting for confirmation in the Hangar window*. Cancel answers with an error.
+- The old window answers the control call when it has `state: started`. The answer is *restarting*, not *restarted*: the old window is about to end.
+- The CLI then polls `restart.json` every 250 ms, up to 60 s. It prints the result of the new window: `attached` (with the tab count) or `failed` (with the reason).
+
+Exit codes: `0` attached. `1` cancelled in the window. `2` the new window did not start (the old window is still open). `3` the new window started and failed to attach, or the 60 s passed. Nothing is stopped in any case, except what the user confirmed.
+
+A tab that calls `hangar restart` runs in hangard, so its own shell lives on. The restart does not stop it.
+
+Preview: `hangar-preview restart` uses the Preview control socket, its folder, and `open -n` on `Hangar Preview.app` (the bundle of the running executable). The stable app is never addressed.
+
+## Limits of the design
+
+- Two windows exist for a short time (old until `started`, new until the old pid is gone). Only the old window writes the file during that time, and only before `started`. The new window reads the file after the old one is gone.
+- If the new window fails after `started` (for example hangard cannot be reached), the old window is already gone, and the tabs stay in hangard. The window says why, and the user can start Hangar again. This is the only case where the user needs to act after a failed restart.
+- The control socket (`/tmp/hangar-ctl-<uid>.sock`) is held by the old window until `started`. The new window binds it only after the old pid is gone.
+
+## Tests (step 4, not yet written)
+
+Stub `open` (a script on a temporary `PATH`), temporary sockets and folders, a fake hangard. No real Hangar, hangard or rush is started. Tests will cover each acceptance criterion of #125, the marker states, the pid-reuse check, cancel changing nothing, the install checks 1 to 4, and the exit codes.
+
+## Files
+
+Step 4 changes: `src/daemon_upgrade.rs`, `src/dialog.rs`, `src/lib.rs`, `src/store.rs`, `src/control.rs`, `src/main.rs`, `src/build_info.rs`, `src/daemon.rs` (read only), and possibly `scripts/bundle-app.sh`.
+
+Another session currently changes `src/daemon_client.rs`, `src/control.rs`, `scripts/bundle-app.sh` and parts of `src/live.rs`. Before step 4, the files that are free are asked for at hangar:console.
