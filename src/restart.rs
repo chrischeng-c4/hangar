@@ -249,6 +249,39 @@ pub(crate) fn exit_code(outcome: Outcome) -> i32 {
     }
 }
 
+
+/// Starts a restart for the old window: writes `requested`. Refused while a
+/// restart is already waiting.
+pub(crate) fn begin(
+    dir: &Path,
+    old: OldProcess,
+    build: &str,
+    token: &str,
+    now_secs: u64,
+) -> io::Result<Marker> {
+    let _ = (dir, old, build, token, now_secs);
+    todo!("begin")
+}
+
+/// The new window says it has started. Only the marker with `token` changes.
+pub(crate) fn mark(dir: &Path, token: &str, state: State, reason: Option<&str>, tabs: usize) -> io::Result<()> {
+    let _ = (dir, token, state, reason, tabs);
+    todo!("mark")
+}
+
+/// Waits until the marker with `token` is in one of `wanted`, or until
+/// `timeout`. Returns the marker it saw, or `None` at the timeout.
+pub(crate) fn await_state(dir: &Path, token: &str, wanted: &[State], timeout: Duration) -> Option<Marker> {
+    let _ = (dir, token, wanted, timeout);
+    todo!("await_state")
+}
+
+/// The answer that the CLI or the old window gives for a finished marker.
+pub(crate) fn outcome(marker: &Marker) -> Outcome {
+    let _ = marker;
+    todo!("outcome")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +492,85 @@ mod tests {
         assert!(s.poll(true), "the second one holds");
         assert!(!s.poll(false), "a change starts over");
         assert!(!s.poll(true));
+    }
+
+
+    #[test]
+    fn begin_writes_requested_and_refuses_a_second_restart_while_it_waits() {
+        let dir = scratch("begin");
+        let old = OldProcess { pid: 4120, started: 1_700_000_000 };
+        let first = begin(&dir, old.clone(), "0.6.3+abc1234", "tok-1", 1_700_000_100).unwrap();
+        assert_eq!(first.state, State::Requested);
+        assert_eq!(read_marker(&dir), Some(first));
+        let second = begin(&dir, old.clone(), "0.6.3+abc1234", "tok-2", 1_700_000_110);
+        assert!(second.is_err(), "a second restart waits for the first");
+        let later = begin(&dir, old, "0.6.3+abc1234", "tok-3", 1_700_000_500).unwrap();
+        assert_eq!(later.token, "tok-3", "a stale marker does not block");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_changes_only_the_marker_with_the_same_token() {
+        let dir = scratch("mark");
+        let old = OldProcess { pid: 4120, started: 1_700_000_000 };
+        begin(&dir, old, "0.6.3+abc1234", "tok-1", 1_700_000_100).unwrap();
+        assert!(mark(&dir, "someone-else", State::Started, None, 0).is_err());
+        assert_eq!(read_marker(&dir).unwrap().state, State::Requested);
+        mark(&dir, "tok-1", State::Started, None, 0).unwrap();
+        assert_eq!(read_marker(&dir).unwrap().state, State::Started);
+        mark(&dir, "tok-1", State::Attached, None, 3).unwrap();
+        let done = read_marker(&dir).unwrap();
+        assert_eq!((done.state, done.tabs), (State::Attached, 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn await_state_sees_the_new_window_within_the_timeout() {
+        let dir = scratch("await");
+        let old = OldProcess { pid: 4120, started: 1_700_000_000 };
+        begin(&dir, old, "0.6.3+abc1234", "tok-1", 1_700_000_100).unwrap();
+        let writer_dir = dir.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            mark(&writer_dir, "tok-1", State::Started, None, 0).unwrap();
+        });
+        let seen = await_state(&dir, "tok-1", &[State::Started, State::Failed], Duration::from_secs(5));
+        writer.join().unwrap();
+        assert_eq!(seen.map(|m| m.state), Some(State::Started));
+        assert!(await_state(&dir, "tok-1", &[State::Attached], Duration::from_millis(150)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_that_never_comes_is_recorded_as_failed_and_stops_blocking() {
+        let dir = scratch("timeout");
+        let old = OldProcess { pid: 4120, started: 1_700_000_000 };
+        let now = 1_700_000_100;
+        begin(&dir, old, "0.6.3+abc1234", "tok-1", now).unwrap();
+        assert!(await_state(&dir, "tok-1", &[State::Started], Duration::from_millis(100)).is_none());
+        mark(&dir, "tok-1", State::Failed, Some("the new window did not start"), 0).unwrap();
+        let failed = read_marker(&dir).unwrap();
+        assert_eq!(outcome(&failed), Outcome::NotStarted);
+        assert!(!blocks_new_restart(Some(&failed), now + 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outcomes_follow_the_final_state() {
+        let old = OldProcess { pid: 1, started: 1 };
+        let mut m = Marker {
+            token: "t".into(),
+            old,
+            build: "0.6.3+abc1234".into(),
+            state: State::Attached,
+            reason: None,
+            tabs: 2,
+            created: 1,
+        };
+        assert_eq!(outcome(&m), Outcome::Attached);
+        m.state = State::Failed;
+        m.reason = Some("the tabs differ".into());
+        assert_eq!(outcome(&m), Outcome::Failed);
     }
 
     #[test]
