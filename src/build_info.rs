@@ -74,7 +74,7 @@ pub(crate) fn rush_version() -> Option<String> {
     probe(&shell.program)
 }
 pub(crate) fn probe(path: &std::path::Path) -> Option<String> {
-    let line = read_version(path, true).or_else(|| read_version(path, false))?;
+    let line = read_version(path, true, &[]).or_else(|| read_version(path, false, &[]))?;
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
         let version = validate(v["version"].as_str()?)?;
         let sha = v["git_sha"].as_str()?;
@@ -96,7 +96,7 @@ pub(crate) fn probe(path: &std::path::Path) -> Option<String> {
             .strip_prefix("rush ")?,
     )
 }
-fn read_version(path: &std::path::Path, json: bool) -> Option<String> {
+fn read_version(path: &std::path::Path, json: bool, env: &[(&str, &str)]) -> Option<String> {
     // A wrapper may hang, flood stdout or leave it open in a descendant.
     // A version fits in the socket buffer. Read only after exit, without blocking.
     let (reader, writer) = UnixStream::pair().ok()?;
@@ -106,6 +106,7 @@ fn read_version(path: &std::path::Path, json: bool) -> Option<String> {
         .args(json.then_some("--json"))
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(OwnedFd::from(writer))
@@ -153,15 +154,44 @@ pub(crate) const SKIP_RUSH_ENV: &str = "HANGAR_VERSION_SKIP_RUSH";
 
 /// The rush version for `--version`, or `None` when the query asks to skip it.
 /// `probe` runs only when it is not skipped.
-pub(crate) fn rush_for_query_with(skip: bool, probe: impl FnOnce() -> Option<String>) -> Option<String> {
-    let _ = (skip, probe);
-    todo!("rush_for_query_with")
+pub(crate) fn rush_for_query_with(
+    skip: bool,
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if skip {
+        None
+    } else {
+        probe()
+    }
+}
+
+/// The rush version for `hangar --version --json`. Skipped when the caller set
+/// [`SKIP_RUSH_ENV`]; the installed-build probe always does.
+pub(crate) fn rush_for_query() -> Option<String> {
+    let skip = std::env::var_os(SKIP_RUSH_ENV).is_some_and(|v| !v.is_empty());
+    rush_for_query_with(skip, rush_version)
 }
 
 /// The JSON of `hangar --version --json`: the build and the hangard protocol.
 pub(crate) fn version_json(rush: Option<&str>, hangard_protocol: u32) -> serde_json::Value {
-    let _ = (rush, hangard_protocol);
-    todo!("version_json")
+    let mut info = serde_json::json!({
+        "name": "hangar",
+        "version": HANGAR.version,
+        "git_sha": HANGAR.git_sha,
+        "expected_rush_sha": option_env!("HANGAR_RUSH_SHA"),
+        "hangard_protocol": hangard_protocol,
+    });
+    for (name, version) in components(rush) {
+        info[name.to_ascii_lowercase()] = serde_json::json!(version);
+    }
+    if let Some(sha) = components(rush)[0].1.git_sha {
+        info["rush"]["git_sha"] = serde_json::json!(sha.trim_end_matches("-dirty"));
+        info["rush"]["dirty"] = serde_json::json!(sha.ends_with("-dirty"));
+    }
+    if crate::instance_name() != "hangar" {
+        info["instance"] = serde_json::json!(crate::instance_name());
+    }
+    info
 }
 
 /// Reads what an installed Hangar reports with `--version --json`, without
@@ -169,7 +199,7 @@ pub(crate) fn version_json(rush: Option<&str>, hangard_protocol: u32) -> serde_j
 /// does not answer in time, exits with an error or reports no protocol is
 /// `None`.
 pub(crate) fn probe_installed(path: &std::path::Path) -> Option<crate::restart::InstalledBuild> {
-    crate::restart::parse_version(&read_version(path, true)?)
+    crate::restart::parse_version(&read_version(path, true, &[(SKIP_RUSH_ENV, "1")])?)
 }
 
 #[cfg(test)]
@@ -245,7 +275,10 @@ mod restart_probe_tests {
 
     #[test]
     fn an_old_build_without_a_protocol_is_known_but_its_protocol_is_unknown() {
-        let old = stub("old-proto", &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}"}}'"#));
+        let old = stub(
+            "old-proto",
+            &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}"}}'"#),
+        );
         let built = probe_installed(&old).expect("version and sha are still reported");
         assert_eq!(built.protocol, None);
     }
@@ -292,6 +325,9 @@ mod version_query_tests {
 
     #[test]
     fn rush_is_asked_when_not_skipped() {
-        assert_eq!(rush_for_query_with(false, || Some("0.1.0".to_owned())), Some("0.1.0".to_owned()));
+        assert_eq!(
+            rush_for_query_with(false, || Some("0.1.0".to_owned())),
+            Some("0.1.0".to_owned())
+        );
     }
 }

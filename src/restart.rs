@@ -366,7 +366,7 @@ pub(crate) fn gather_install_facts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()

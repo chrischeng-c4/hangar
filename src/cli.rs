@@ -214,30 +214,14 @@ fn execute_parsed<W: Write, E: Write>(
             0
         }
         Ok(Command::Version { json }) => {
-            use crate::build_info::{components, rush_version, HANGAR};
-            let rush = rush_version();
-            let versions = components(rush.as_deref());
+            use crate::build_info::{components, rush_for_query, version_json, HANGAR};
+            let rush = rush_for_query();
             if json {
-                let mut info = json!({
-                    "name": "hangar",
-                    "version": HANGAR.version,
-                    "git_sha": HANGAR.git_sha,
-                    "expected_rush_sha":option_env!("HANGAR_RUSH_SHA"),
-                });
-                for (name, version) in versions {
-                    info[name.to_ascii_lowercase()] = json!(version);
-                }
-                if crate::instance_name() != "hangar" {
-                    info["instance"] = json!(crate::instance_name());
-                }
-                if let Some(sha) = versions[0].1.git_sha {
-                    info["rush"]["git_sha"] = json!(sha.trim_end_matches("-dirty"));
-                    info["rush"]["dirty"] = json!(sha.ends_with("-dirty"));
-                }
+                let info = version_json(rush.as_deref(), crate::daemon::DAEMON_PROTOCOL_VERSION);
                 let _ = writeln!(stdout, "{info}");
             } else {
                 let _ = writeln!(stdout, "hangar {HANGAR}");
-                for (name, version) in versions {
+                for (name, version) in components(rush.as_deref()) {
                     let _ = writeln!(stdout, "{name} {version}");
                 }
             }
