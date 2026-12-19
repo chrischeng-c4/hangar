@@ -8,7 +8,7 @@ This document specifies the Tab Inspector, the right-hand panel that shows the s
 
 Profiles and the sign-in method are left out here. Profiles exist only in the open PR #66; they come after it.
 
-> **Approval needed.** The new artboards listed in section 10 are not approved yet. The owner has to approve them before the window code starts. No window code is written until then.
+> **Approved.** The owner approved the six new artboards listed in section 10 on 2026-12-19. Condition: the top edge of the panel is at the level of the context row, as in the approved `Main-inspector`, and not lower as in the new artboards. The window code follows that rule.
 
 ## 1. What the Inspector shows
 
@@ -25,6 +25,7 @@ Every panel has one status line at the top, in the same place for every state, w
 | Overview: subtasks | Count of active sub-task records | `Session.subtasks` | **Today** |
 | Overview: changes | `5 files +120 -34` | `worktree_diff::inspect` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | Module exists. **No UI caller** today. **Planned** |
 | Overview: resources | Processes, CPU, memory of the tab | `SessionMetrics` (`src/sys_metrics.rs:54`) | Totals **today** (`telemetry_view.rs` shows them). Inspector line **planned** |
+| Status line | The state of the agent, one line at the top. Every state is shown in `Main-status-line` | `Session.status` | see 1.3 |
 | Overview: pull request | PR or MR of the branch: number, title, review and checks, in words. Placed last in the Overview, below Resources. Its heading shows only when a line exists | none | **Planned** (#65, section 3.2) |
 | Processes page | Commands, time, CPU, memory, ports | none | **Planned** (#64, section 3.1) |
 
@@ -48,7 +49,7 @@ A shell tab changes to the agent content when an agent starts in it (#63, criter
 | **waiting** | Agent blocked: `State::Blocked` in `src/terminal/status.rs:34` becomes `Status::Waiting`. Block kind `Permission`, `Question` or `Auth` (`BlockKind`, `src/terminal/status.rs:52`) | Amber status line: `Waiting for permission`, `Waiting for reply` (question) or `Waiting for sign-in`, with elapsed time | `Main-status-line`, `Main-inspector` | Today for the state. Elapsed time planned. The label for `Auth` is `Waiting for sign-in` (section 9) |
 | **running** | `State::Working` becomes `Status::Running` | Status line "Running", with elapsed time | `Main-status-line` | Today for the state. Elapsed time planned |
 | **done** | `State::Done` becomes `Status::Done` | Status line "Done", with elapsed time | `Main-status-line` | Today for the state. Elapsed time planned |
-| **failed** | `State::Error` becomes `Status::Failed` | Red label with the task message | `Main-agents-failed`, `Shell/Failed-agent` (title "Failed agent state") | Today. Inspector content of these two artboards not checked line by line |
+| **failed** | `State::Error` becomes `Status::Failed` | Red label with the task message | `Main-status-line`, `Main-agents-failed`, `Shell/Failed-agent` (title "Failed agent state") | Today. Inspector content of these two artboards not checked line by line |
 | **idle** | `State::Idle` becomes `Status::Idle` | Status line "Idle", no elapsed time | `Main-status-line` | Today for the state |
 | **no report** | The tab has no OSC 7501 report. Decided: no status line and no invented state. The panel shows the shell content, and a process that ended is shown by the terminal area as today | No status line | `Main-status-line` (state 8) | **Change**: today `shown_state` (`src/lib.rs:165`) gives `Status::Idle`, or `Status::Done` after a successful exit. The code must stop that |
 | **narrow window** | Decided: the terminal would get fewer than 60 columns at the current font size. The panel hides and the terminal keeps the width. No fixed window width is used. At 1280 px with the default font the panel is visible | Panel hidden. Context row with path, branch and the Inspector button, which is shown as not available | `Main-narrow` | **Planned** |
@@ -124,10 +125,10 @@ pub struct TabProcesses {
 
 ### 3.2 Pull request line (#65): contract
 
-The lookup is written in another session, on branch `feat/issue-65-pr-lookup`: `src/pull_request.rs` and `docs/pull-request-lookup.md`. That branch is not on `main` yet. The full design is in its `docs/pull-request-lookup.md`, and that document is the source of truth. This section lists only the types the window reads. The types below were sent by `hangar:console`:
+The lookup lives in the module `src/pull_request.rs`, and its design is in `docs/pull-request-lookup.md`. That document is the source of truth. This section lists only the types the window reads, as given by `hangar:console`:
 
 ```rust
-// from feat/issue-65-pr-lookup, src/pull_request.rs
+// from src/pull_request.rs
 pub struct PullRequest {
     pub number: u64,
     pub title: String,            // text from outside: one line, cut with an ellipsis
@@ -178,7 +179,7 @@ pub enum Status { Ready(Lookup), Pending }
 | 3 | The workspace has no `<workspace>:console` tab yet: `<workspace>:console` | workspace `weave`, no console tab gives `weave:console` | Names of all open tabs, in all workspaces |
 | 4 | Otherwise: `<workspace>:<folder name>`. If the folder name equals the workspace name, use the branch name | workspace `checkout-platform`, folder `web-checkout` gives `checkout-platform:web-checkout`; folder `hangar` in workspace `hangar` on branch `feat/x` gives `hangar:feat/x` | Folder name, then branch (decided) |
 
-**Numbering.** If another open tab, in any workspace, already has the proposed name, a number is added: `checkout-platform:web-checkout-2`, then `-3`, and so on. The number is added as `-2`, `-3` and so on. The comparison ignores upper and lower case (decided). The numbered design is artboard `Shell/Start-claude-numbered`.
+**Numbering.** If another open tab, in any workspace, already has the proposed name, a number is added (`-2`, then `-3`, and so on; the comparison ignores upper and lower case). The numbered design is artboard `Shell/Start-claude-numbered`.
 
 **Edit.** The user can change the name before the start. A changed name is the name that is used (criterion 3). An empty name starts Claude without `--name` (criterion 3).
 
@@ -223,23 +224,21 @@ The file is `~/Library/Application Support/hangar/workspaces.json` (README). `sr
 ### 5.2 Planned
 
 - **Inspector open or closed** (#63, criterion 5). Applied by the shared function of section 5.3. A new optional field in `Saved`, `inspector_open: bool`, with `#[serde(default, skip_serializing_if = ...)]`. This follows the pattern of `workspace_sort`. Because the field is optional, the file version does not need to change.
-- **Session name** is already saved (`SavedTab.session_name`). The name typed in the field before the start is not saved. This is a proposal; open in section 9.
+- **Session name** is already saved (`SavedTab.session_name`). The name typed in the field before the start is not saved (decided).
 - **Overview or Processes page** is not saved.
 
-### 5.3 The two start paths and the one place that applies saved values (#74)
+### 5.3 The two start paths and the shared functions that apply saved values (#74)
 
-Every start goes through `window()` (`src/lib.rs:2285`). It builds the window in one of two ways:
+Every start goes through `window()`, which builds the window in one of two ways:
 
-1. **No live sessions in the daemon.** `Hangar::restored` (`src/lib.rs:1617`, called at `src/lib.rs:2343`) builds the window from the saved file.
-2. **Live sessions in the daemon.** `Hangar::reattach_from_daemon` (`src/lib.rs:1509`, called at `src/lib.rs:2340`) builds the window from the `DaemonLayout` that `hangard` holds. The saved file is read in this path only to find missing tab ids (`kept_tab_id`, `src/lib.rs:230`).
+1. **No live sessions in the daemon.** `Hangar::restored` builds the window from the saved file.
+2. **Live sessions in the daemon.** `Hangar::reattach_from_daemon` builds the window from the daemon layout that `hangard` holds. The saved file is read in this path to find tab ids that the layout lacks.
 
-The entry points `live_app_auto_daemon` (`src/lib.rs:2182`, the normal GUI path, attached to `hangard`) and `live_app_with_notifier` (`src/lib.rs:2132`, used by `--smoke`, no daemon) both reach `window()`.
+Both entry points, `live_app_auto_daemon` (the normal GUI path, attached to `hangard`) and `live_app_with_notifier` (used by `--smoke`, without a daemon), reach `window()`.
 
-**The bug (#74).** Path 2 does not apply the pins, the session names, the Auto-Ask overrides, the sort orders, the font size or the global Auto-Ask setting. `DaemonTabLayout` and `DaemonWorkspaceLayout` (`src/daemon.rs`) have no fields for them, and after the re-attach the file is written again without them.
+The saved values are applied by three shared functions, `apply_saved_tab_settings`, `apply_saved_workspace_settings` and `apply_saved_app_settings`. Both paths call them, so the values are applied the same way on either path. Tabs are matched by `tab_id`. A layout without tab ids (a daemon from before 0.4.0) is matched by workspace, position and folder. Values that live sessions report (`task_summary`, `last_status`, `claude_session_id`) are not overwritten by an older saved value.
 
-**The fix (branch `fix/issue-74-reattach-settings`, not merged).** One shared function applies the saved settings, for a window built by either path. Path 2 takes these values from the saved file and matches tabs by `tab_id`. A daemon from before 0.4.0 has a layout without tab ids, and uses the fallback in `kept_tab_id` (workspace, position, folder). `task_summary`, `last_status` and `claude_session_id` are taken from the live sessions. An old value does not replace a newer one.
-
-**Requirement.** Both paths give the same settings, and the file keeps them after a re-attach. The acceptance criteria of #74 (1 to 7) are its test plan. `inspector_open` (section 5.2) is applied by the same function, so it works on both paths.
+The reason for this structure is a bug in the re-attach path, which did not apply the pins, session names, Auto-Ask overrides, sort orders, font size or global Auto-Ask setting, and then wrote the file back without them (#74). The fix is in PR #77, which probably merges first or soon after. Its tests are the acceptance criteria of #74 (1 to 7). `inspector_open` (section 5.2) is applied by the same functions, so it works on both paths.
 
 ## 6. Keys, focus and accessibility
 
@@ -293,7 +292,7 @@ No code exists yet, so every test below is **planned**. Each test is written bef
 | Issue | Criterion | Planned test | Level |
 |---|---|---|---|
 | #63 | 1. Selecting another tab or workspace changes the Inspector | `inspector_follows_selected_tab` | unit (lib state) |
-| #63 | 2. OSC 7501 updates the status; no report, no invented state | `no_report_shows_no_state` (depends on section 9 decision) and `osc7501_updates_status` | unit |
+| #63 | 2. OSC 7501 updates the status; no report, no invented state | `no_report_shows_no_state` and `osc7501_updates_status` | unit |
 | #63 | 3. Time restarts only when the state changes | `status_since_changes_only_on_status_change` | unit |
 | #63 | 4. Open and close resizes the PTY and returns focus to the terminal | `toggle_resizes_pty_and_returns_focus` | integration (live app) |
 | #63 | 5. Open state is kept after restart | `inspector_open_survives_restart_both_paths` (through the shared function of section 5.3) | integration (store, both entry points) |
@@ -352,7 +351,7 @@ No code exists yet, so every test below is **planned**. Each test is written bef
 - **Secrets**: credentials in URLs, and the values of `Authorization` and `Bearer`, are hidden too. Best effort (3.1.3).
 - **Process walk**: command text and ports are read only while the page is open. The tree walk may keep running (3.1.2).
 - **Settings**: `Settings.glab_config` goes away. Hangar asks `glab` whether it knows a host (3.2).
-- **Pull request contract**: the types of branch `feat/issue-65-pr-lookup`. Cache 60 s, timeout 10 s, at least 2 s between requests, a wake callback, no polling (3.2).
+- **Pull request contract**: the types of the module `src/pull_request.rs`. Cache 60 s, timeout 10 s, at least 2 s between requests, a wake callback, no polling (3.2).
 - **Profiles and sign-in**: out, they come after PR #66 (8).
 
 ### 9.2 Still open
@@ -360,7 +359,7 @@ No code exists yet, so every test below is **planned**. Each test is written bef
 1. **Length limit for a session name** (4.2). To be set in #75.
 2. **How to tell that text is typed at the prompt** (4.3). To be found in #75. Until then the button is disabled when unsure.
 3. **`claude --name=VALUE` and the quoting in rush, zsh and bash** (4.2). To be checked with the installed tools in #75.
-4. **Pull request types** (3.2). They come from an unmerged branch. If they change before it merges, section 3.2 changes too.
+4. **Pull request types** (3.2). If the types of `src/pull_request.rs` change, section 3.2 changes too.
 5. **macOS calls for arguments and listening ports** (3.1). Candidates only. To be verified in #64.
 6. **Panel hiding width** (1.3). The layout estimate is about 1,200 px of window width at the default 13 px font. To be measured in #63.
 
@@ -377,7 +376,7 @@ Existing artboards used by this document:
 - Shell failed to start: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-failed
 - Shell exited: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-exited
 
-New artboards, **waiting for owner approval** (added to the canvas in this PR; existing artboards are unchanged):
+New artboards, **approved by the owner on 2026-12-19** (added to the canvas in this PR; existing artboards are unchanged). The panel position rule of the note at the top applies: the top edge of the panel is at the level of the context row, as in `Main-inspector`.
 
 - Shell content with Start Claude and an editable session name: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Start-claude
 - The same with a name that got a number: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Start-claude-numbered
