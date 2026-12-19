@@ -10,7 +10,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hangar::pull_line::{found_words, line_for, quiet_words, safe_link, title_line, PullLines};
+use hangar::pull_line::{
+    found_words, line_for, quiet_words, replace_line, safe_link, title_line, PullLines, QUIET_WIDTH,
+};
+use surface::TextMeasurer as _;
+use surface_wgpu::TextSystem;
 use hangar::pull_request::{
     ChecksState, Clock, Lookup, Provider, PullRequest, Quiet, ReviewState, Settings,
 };
@@ -563,4 +567,86 @@ fn an_answer_is_shown_only_for_the_selected_folder_and_branch() {
     assert!(line_for(answer.as_ref(), Some(&tab_a), Some("other")).is_none());
     assert!(line_for(answer.as_ref(), None, None).is_none());
     assert!(line_for(None, Some(&tab_a), Some("main")).is_none());
+}
+
+#[test]
+fn an_expiry_counts_from_when_the_answer_came_in_not_from_the_next_ask() {
+    let scratch = Scratch::new("fetched");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    gh.respond(GH_FOUND, "", 0);
+    let folder = repo_folder(&scratch, "repo", "main");
+    let start = clock.now();
+    let mut pulls = PullLines::start(settings(&gh, &glab, &clock), wake());
+    pulls.ask(&folder, Some("main"));
+    pulls.settle();
+    // The answer came in at `start`. The tab is left and selected again 50 s later.
+    clock.advance(Duration::from_secs(50));
+    assert!(pulls.ask(&folder, Some("main")).is_some());
+    assert_eq!(pulls.next_expiry(), Some(start + Duration::from_secs(60)));
+}
+
+#[test]
+fn a_refresh_keeps_the_shown_line_only_for_the_same_folder_and_branch() {
+    let scratch = Scratch::new("refresh");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    gh.respond(GH_FOUND, "", 0);
+    let tab_a = repo_folder(&scratch, "tab-a", "main");
+    let tab_b = repo_folder(&scratch, "tab-b", "main");
+    let mut pulls = PullLines::start(settings(&gh, &glab, &clock), wake());
+    pulls.ask(&tab_a, Some("main"));
+    pulls.settle();
+    let shown = pulls.ask(&tab_a, Some("main"));
+    assert!(shown.is_some());
+
+    // A refresh of the same folder and branch is pending: the shown line stays.
+    clock.advance(Duration::from_secs(61));
+    let pending = pulls.ask(&tab_a, Some("main"));
+    assert!(pending.is_none());
+    let kept = replace_line(shown.clone(), Some(&tab_a), Some("main"), pending.clone());
+    assert_eq!(kept, shown);
+
+    // Another folder, or another branch, shows nothing until its own answer is in.
+    assert_eq!(replace_line(shown.clone(), Some(&tab_b), Some("main"), pending.clone()), None);
+    assert_eq!(replace_line(shown.clone(), Some(&tab_a), Some("other"), pending.clone()), None);
+
+    // A new answer replaces the shown line.
+    pulls.settle();
+    let fresh = pulls.ask(&tab_a, Some("main"));
+    assert!(fresh.is_some());
+    assert_eq!(replace_line(shown, Some(&tab_a), Some("main"), fresh.clone()), fresh);
+}
+
+#[test]
+fn every_quiet_line_fits_in_two_lines_at_the_real_font() {
+    let mut fonts = TextSystem::default();
+    for font in hangar::fonts() {
+        fonts.add_font(font);
+    }
+    // The style of the quiet line: the UI font at 11 px, as the panel draws it.
+    let style = surface::Style::default()
+        .font_family(surface::FontFamily::Named("Roboto Flex".to_owned()))
+        .font_size(11.)
+        .text_style();
+    let line_height = fonts.measure_text("Ag", &style, None).1;
+    let kinds = [
+        Quiet::ToolMissing,
+        Quiet::SignedOut,
+        Quiet::Offline,
+        Quiet::Timeout,
+        Quiet::Unavailable,
+    ];
+    for kind in kinds {
+        for provider in [Provider::GitHub, Provider::GitLab] {
+            let words = quiet_words(kind, provider);
+            let (_, height) = fonts.measure_text(&words, &style, Some(QUIET_WIDTH));
+            assert!(
+                height <= 2.0 * line_height + 0.5,
+                "{kind:?} {provider:?} needs {height} px for {words:?}"
+            );
+        }
+    }
 }
