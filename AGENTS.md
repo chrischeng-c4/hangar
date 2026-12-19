@@ -6,12 +6,16 @@ hangar is a macOS terminal app written in Rust that manages many AI agents. Each
 
 ## Order of work for each change
 
-Follow these steps in this order for every change:
+Every iteration follows these six steps, in this order. A step is done before the next one starts.
 
-1. **Issue.** Look for an open GitHub issue that already covers the work. If there is none, open one with `gh issue create`. It states the goal, the scope and acceptance criteria that a test can check.
-2. **Docs.** Update `docs/` (and README.md if it is affected) to describe the change.
-3. **Design.** If the change is visible to the user, update the Claude Design canvas "Hangar Design" first: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy (one artboard for each screen; the artboard links are in `docs/auto-nudge.md`, `docs/md3-adoption.md` and `docs/system-metrics.md`). A change with no visible effect skips this step. The Stitch project is only a reference now and is not updated.
-4. **TDD.** Write the tests first. Run them and confirm that they fail because the behavior is missing. Commit the tests, then write the code until they pass. Do not weaken or remove a test to make it pass. A bug fix starts with a test that shows the bug.
+1. **Epic and issues.** Each iteration has a GitHub epic with its goal, scope and order of work, and sub-issues with acceptance criteria that a test can check. Look for an open epic and open issues that already cover the work before you create new ones.
+2. **Docs.** Write or update the spec, the design and the reasons for important decisions in `docs/`, and in README.md if it is affected.
+3. **Claude Design.** If the change is visible to the user, update the Claude Design canvas "Hangar Design" first: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy (one artboard for each screen; the artboard links are in `docs/auto-nudge.md`, `docs/md3-adoption.md` and `docs/system-metrics.md`). The user approves the design before step 4. A change with no visible effect skips this step, and the pull request says so. The Stitch project is only a reference now and is not updated.
+4. **TDD.** Write the tests first, from the acceptance criteria. Run them and confirm that they fail because the behavior is missing. Commit the tests, then write the code until they pass. Do not weaken or remove a test to make it pass. A bug fix starts with a test that shows the bug. A documentation-only change needs no TDD.
+5. **Review.** Someone who did not write the change (another person or another session) checks the diff, the tests and steps 1 to 4. Problems are fixed before the review counts as passed. A documentation-only change needs a review too.
+6. **Merge.** Merge only after the required checks and the review have passed.
+
+Closing issues, the 1.0.0 tag, deployments, repo settings and rulesets stay with the user.
 
 ## Build and test
 
