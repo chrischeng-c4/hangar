@@ -130,15 +130,16 @@ Open questions for the approval:
 5. Completion marker: a `bundle-app.sh` change that writes a marker last would make the install check exact. The script is held by another session.
 6. New command `hangar --version --json`, and the dismissed build kept in `dismissed-build.json`.
 
-## Decisions (answers from hangar:console; the user has not approved yet)
+## Decisions (approved by the user on 2026-12-19)
 
 - a. Language: notice and menu in English; ⌘Q dialog and the "would end" question in Chinese.
 - b. No keyboard shortcut for *Restart Hangar*.
+- Menu entry: the pinned Weave revision (`743e7d4`) has no native menu API (Surface has `with_native_menus`, Weave does not pass it on). The menu entry is therefore replaced by a *Restart Hangar* button in the App settings window. The user agreed to this fallback on 2026-12-19. The menu artboard is not used.
 - c. The ⌘Q dialog has *重新啟動 Hangar* as a separate row.
 - d. "Would end" covers in-process tabs and private tty tabs; step 4 verifies whether `hangar tty` runs in hangard.
 - e. `scripts/bundle-app.sh` is not changed; the install check uses the four checks of section 4.
 - f. `dismissed-build.json` in the channel folder stores the "Later" build.
-- g. The issue is a sub-issue of epic #35.
+- g. The issue is a sub-issue of epic #35 (linked on 2026-12-19).
 
 ## Notice layout
 
