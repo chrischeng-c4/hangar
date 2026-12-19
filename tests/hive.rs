@@ -1160,3 +1160,23 @@ fn hive_is_off_and_invisible_unless_the_process_enables_it() {
     assert!(off(&["daemon", "stop"]).status().unwrap().success());
     daemon.wait().unwrap();
 }
+
+#[test]
+fn a_worktree_that_git_cannot_add_pauses_the_run_with_gits_own_words() {
+    let f = Fixture::new();
+    f.init("claude", "true");
+    // What another `git worktree add` leaves for a moment, here for good.
+    let half = f.repo.join(".git/worktrees/half");
+    fs::create_dir_all(&half).unwrap();
+    fs::write(half.join("gitdir"), "/nowhere/.git\n").unwrap();
+    fs::write(half.join("commondir"), "").unwrap();
+    let id = f.submit(json!([{"id":"a","role":"sa"}]), "half");
+    let paused = f.wait(&id, "paused");
+    assert!(
+        paused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("half/commondir"),
+        "{paused}"
+    );
+}

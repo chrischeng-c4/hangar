@@ -3,6 +3,8 @@
 //! a conflict cannot leave the source checkout in the middle of a merge.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{error, process, Result};
@@ -64,6 +66,12 @@ pub fn root(path: &Path) -> Result<PathBuf> {
 
 pub fn head(cwd: &Path) -> Result<String> {
     git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])
+}
+
+/// The lock of the worktree commands of one repository.
+#[cfg(test)]
+fn worktree_lock(_project: &Path) -> Result<Arc<Mutex<()>>> {
+    Ok(Arc::default())
 }
 
 pub fn checkout(project: &Path, dir: &Path, base: &str) -> Result<()> {
@@ -367,5 +375,97 @@ mod tests {
             git(&r.0, &["rev-parse", "refs/hangar/hive/run"]).unwrap(),
             newer
         );
+    }
+
+    /// A worktree entry as another `git worktree add` leaves it for a moment:
+    /// `commondir` is there and still empty. Git then refuses every `add` and
+    /// `remove` of the repository.
+    fn half_written_entry(repo: &Path) -> PathBuf {
+        let entry = repo.join(".git/worktrees/half");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("gitdir"), "/nowhere/.git\n").unwrap();
+        fs::write(entry.join("commondir"), "").unwrap();
+        entry
+    }
+
+    fn gone_after(entry: PathBuf, wait: Duration) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            fs::remove_dir_all(entry).unwrap();
+        })
+    }
+
+    #[test]
+    fn a_half_written_entry_of_another_git_is_waited_out() {
+        let (r, base) = Repo::new();
+        let out = Repo::new().0;
+        let dir = out.0.join("tree");
+        let other = gone_after(half_written_entry(&r.0), Duration::from_millis(200));
+        checkout(&r.0, &dir, &base).unwrap();
+        other.join().unwrap();
+        assert_eq!(head(&dir).unwrap(), base);
+
+        let other = gone_after(half_written_entry(&r.0), Duration::from_millis(200));
+        release(&r.0, &dir);
+        other.join().unwrap();
+        assert!(!dir.exists(), "the worktree was not removed");
+    }
+
+    #[test]
+    fn a_half_written_entry_that_stays_is_reported_in_a_bounded_time() {
+        let (r, base) = Repo::new();
+        let out = Repo::new().0;
+        let dir = out.0.join("tree");
+        half_written_entry(&r.0);
+        let start = std::time::Instant::now();
+        let why = checkout(&r.0, &dir, &base).unwrap_err();
+        assert!(why.contains("half/commondir"), "{why}");
+        assert!(start.elapsed() < Duration::from_secs(10), "waited too long");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn worktree_commands_of_one_repository_wait_for_each_other() {
+        let (r, base) = Repo::new();
+        let out = Repo::new().0;
+        let linked = out.0.join("linked");
+        checkout(&r.0, &linked, &base).unwrap();
+        // The main checkout and a linked one are one repository.
+        let lock = worktree_lock(&linked).unwrap();
+        let held = lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (repo, dir, start) = (r.0.clone(), out.0.join("tree"), base.clone());
+        let waiting = std::thread::spawn(move || {
+            tx.send(checkout(&repo, &dir, &start)).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a worktree was added while the lock was held"
+        );
+        // Another repository does not wait.
+        let (elsewhere, its_base) = Repo::new();
+        checkout(&elsewhere.0, &out.0.join("other"), &its_base).unwrap();
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        waiting.join().unwrap();
+    }
+
+    #[test]
+    fn workers_that_start_together_all_get_their_worktree() {
+        let (r, base) = Repo::new();
+        let out = Repo::new().0;
+        for round in 0..20 {
+            std::thread::scope(|scope| {
+                for n in 0..4 {
+                    let dir = out.0.join(format!("{round}-{n}"));
+                    let (repo, base) = (&r.0, &base);
+                    scope.spawn(move || {
+                        checkout(repo, &dir, base).unwrap();
+                        release(repo, &dir);
+                        assert!(!dir.exists());
+                    });
+                }
+            });
+        }
     }
 }
