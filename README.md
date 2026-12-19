@@ -320,7 +320,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 ```
 
 它會依序完成：
-1. 依根目錄的 `rush.pair` 抓取配對的 Rush commit 到 `~/Library/Caches/hangar/rush/<commit>`，核對標籤與乾淨狀態後編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」），並以簽章身分簽章（見下方「簽章身分」）。不需要另外準備 Rush checkout。細節見[配對的 Rush 版本](docs/rush-upgrade.md)。
+1. 依根目錄的 `rush.pair` 把配對的 Rush commit 保存到 `~/Library/Caches/hangar/rush/rush.git`，在 `~/Library/Caches/hangar/rush/work/rush` 建立新的工作目錄，核對標籤、commit 與乾淨狀態後，以 `--locked` 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」），並以簽章身分簽章（見下方「簽章身分」）。不需要另外準備 Rush checkout。細節見[配對的 Rush 版本](docs/rush-upgrade.md)。
 2. 編譯 `hangar`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Hangar.app`（`com.faberline.hangar`，向 LaunchServices 註冊），並以同一個簽章身分簽章。
 3. 建立 CLI symlink：`~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar`。
 

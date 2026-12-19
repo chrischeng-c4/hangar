@@ -80,6 +80,11 @@ RUSH_REMOTE="${RUSH_REMOTE:-https://github.com/chrischeng-c4/rush.git}"
 RUSH_CACHE_DIR="${HANGAR_RUSH_CACHE:-$HOME/Library/Caches/hangar/rush}"
 PAIR_FILE="$HANGAR_DIR/rush.pair"
 RUSH_STAGE_DIR=""
+RUSH_LOCK_DIR=""
+RUSH_LOCK_HELD=0
+RUSH_LOCK_WAIT="${HANGAR_RUSH_LOCK_WAIT:-60}"
+RUSH_BARE=""
+RUSH_SRC=""
 PREPARE_RUSH=0
 # The Hangar version, from its Cargo.toml. From 0.7.0 on it is also the Rush version.
 APP_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$HANGAR_DIR/Cargo.toml" 2>/dev/null | head -n 1 || true)"
@@ -319,6 +324,9 @@ cleanup() {
     rm -rf "$WORK_TMP"
     if [[ -n "$RUSH_STAGE_DIR" ]]; then
         rm -rf "$RUSH_STAGE_DIR"
+    fi
+    if [[ "$RUSH_LOCK_HELD" -eq 1 ]]; then
+        rm -rf "$RUSH_LOCK_DIR"
     fi
 }
 trap cleanup EXIT
@@ -679,11 +687,27 @@ read_pair_file() {
     [[ "$PAIR_COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "rush.pair has no full commit id"
 }
 
+# Every git call of the Rush cache goes through here. The system and user configuration are not read,
+# and neither are the programs that a repository names: no hooks, no fsmonitor. No prompts.
+rgit() {
+    env -i PATH="$PATH" LANG=C \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+}
+
+# Fails unless the checkout $1 has no changed, untracked or ignored files. A git that cannot report
+# its status fails the check; it is never taken for a clean tree.
+git_clean() {
+    local changed
+    changed="$(rgit -C "$1" status --porcelain --ignored)" || fail "git status failed in $1"
+    [[ -z "$changed" ]] || fail "$1 has changed or ignored files"
+}
+
 # Prints the commit that tag $1 points to on the remote: the peeled commit of an annotated tag, or
 # the tag itself. Returns 1 when the remote has no such tag and 2 when the remote cannot be reached.
 remote_tag_commit() {
     local tag="$1" listing sha ref peeled="" plain=""
-    listing="$(GIT_CONFIG_GLOBAL=/dev/null git ls-remote --tags "$RUSH_REMOTE" "refs/tags/$tag*" 2>/dev/null)" || return 2
+    listing="$(rgit ls-remote --tags "$RUSH_REMOTE" "refs/tags/$tag*" 2>/dev/null)" || return 2
     # The trailing * also lists the peeled line of an annotated tag. Only the exact names are used.
     while IFS=$'\t' read -r sha ref; do
         case "$ref" in
@@ -713,58 +737,124 @@ check_remote_tag() {
     esac
 }
 
-# Fails unless the checkout $1 is at commit $2 and has no changed files.
-check_copy() {
-    local head
-    head="$(GIT_CONFIG_GLOBAL=/dev/null git -C "$1" rev-parse HEAD)" || head=""
-    [[ "$head" == "$2" ]] || fail "$1 is not at commit $2"
-    [[ -z "$(GIT_CONFIG_GLOBAL=/dev/null git -C "$1" status --porcelain)" ]] || fail "$1 has changed files; remove that folder and try again"
+# Takes the lock of the Rush cache. A second install waits up to RUSH_LOCK_WAIT seconds, then stops with
+# a message. A lock whose process is gone is taken over.
+acquire_rush_lock() {
+    local waited=0 pid
+    RUSH_LOCK_DIR="$RUSH_CACHE_DIR/.lock"
+    while ! mkdir "$RUSH_LOCK_DIR" 2>/dev/null; do
+        pid="$(cat "$RUSH_LOCK_DIR/pid" 2>/dev/null || true)"
+        if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+            rm -rf "$RUSH_LOCK_DIR"
+            continue
+        fi
+        if (( waited >= RUSH_LOCK_WAIT )); then
+            fail "another install is using the Rush cache ($RUSH_LOCK_DIR); wait for it to finish"
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo "$$" > "$RUSH_LOCK_DIR/pid"
+    RUSH_LOCK_HELD=1
 }
 
-# Makes $RUSH_CACHE_DIR/<commit> a checkout of commit $1 with no changed files, and checks tag $2 against
-# the remote when it is given. A new copy is fetched into a staging folder and kept only after its checks
-# pass. Without a network, a copy that was checked before is used. Sets RUSH_SRC.
-prepare_rush_source() {
-    local commit="$1" tag="$2" folder="$RUSH_CACHE_DIR/$1" stage status=0
-    require_own_dir "$RUSH_CACHE_DIR"
-    if [[ -e "$folder" || -L "$folder" ]]; then
-        require_own_dir "$folder"
-        [[ -d "$folder/.git" ]] || fail "$folder is not a Rush checkout; remove it and try again"
-        check_copy "$folder" "$commit"
-        if [[ -n "$tag" ]]; then
-            check_remote_tag "$tag" "$commit" || status=$?
-            if [[ "$status" -eq 2 ]]; then
-                echo "==> Rush remote not reached; using the copy checked before: $folder" >&2
-            fi
+# The bare repository holds the objects only. Its configuration is written again on every run, so no
+# setting left by an earlier run is used.
+prepare_bare_repo() {
+    if [[ ! -f "$RUSH_BARE/HEAD" ]]; then
+        rm -rf "$RUSH_BARE"
+        rgit init -q --bare --template= "$RUSH_BARE" || fail "cannot create the Rush cache at $RUSH_BARE"
+    fi
+    require_own_dir "$RUSH_BARE"
+    rm -rf "$RUSH_BARE/hooks"
+    printf '[core]\n\trepositoryformatversion = 0\n\tbare = true\n' > "$RUSH_BARE/config"
+}
+
+# Fails when a Cargo configuration file above the build folder $1 would change the build. The home folder
+# is not checked: its configuration belongs to the user.
+check_no_cargo_config() {
+    local dir
+    dir="$(dirname "$1")"
+    while [[ "$dir" != "/" && "$dir" != "." && "$dir" != "$HOME" ]]; do
+        if [[ -e "$dir/.cargo/config.toml" || -e "$dir/.cargo/config" ]]; then
+            fail "$dir/.cargo would change the Rush build; move it away and try again"
         fi
-        RUSH_SRC="$folder"
-        return
+        dir="$(dirname "$dir")"
+    done
+}
+
+# Makes a new build folder at $RUSH_CACHE_DIR/work/rush from the cache and checks that its HEAD is commit $1.
+# The folder that an earlier run made is removed first. A folder that hangar did not make is refused.
+make_work_folder() {
+    local commit="$1" work folder head changed
+    work="$RUSH_CACHE_DIR/work"
+    folder="$work/rush"
+    if [[ -L "$folder" ]]; then
+        fail "$folder is a link; remove it and try again"
     fi
-    stage="$RUSH_CACHE_DIR/.staging.$$"
-    RUSH_STAGE_DIR="$stage"
-    rm -rf "$stage"
-    mkdir -m 755 "$stage"
-    echo "==> Fetching Rush commit $commit from $RUSH_REMOTE..." >&2
-    GIT_CONFIG_GLOBAL=/dev/null git init -q "$stage"
-    GIT_CONFIG_GLOBAL=/dev/null git -C "$stage" fetch -q --depth 1 "$RUSH_REMOTE" "$commit" \
-        || fail "cannot fetch commit $commit from $RUSH_REMOTE; nothing was replaced"
-    GIT_CONFIG_GLOBAL=/dev/null git -C "$stage" checkout -q --detach FETCH_HEAD
-    if [[ -n "$tag" ]]; then
-        check_remote_tag "$tag" "$commit" || fail "cannot reach $RUSH_REMOTE to check tag $tag; nothing was replaced"
+    if [[ -e "$folder" ]]; then
+        [[ -f "$work/.made-by-hangar" ]] || fail "$folder was not made by hangar; remove it and try again"
+        rm -rf "$folder"
     fi
-    check_copy "$stage" "$commit"
-    mv "$stage" "$folder"
-    RUSH_STAGE_DIR=""
+    require_own_dir "$work"
+    : > "$work/.made-by-hangar"
+    check_no_cargo_config "$folder"
+    rgit clone -q --no-local --no-checkout --template= "$RUSH_BARE" "$folder" || fail "cannot make the build folder $folder"
+    rgit -C "$folder" checkout -q --detach "$commit" || fail "cannot check out $commit in $folder"
+    head="$(rgit -C "$folder" rev-parse HEAD)" || fail "git rev-parse failed in $folder"
+    [[ "$head" == "$commit" ]] || fail "$folder is at $head, not $commit"
+    git_clean "$folder"
+    require_own_dir "$folder"
     RUSH_SRC="$folder"
+}
+
+# Makes the cache hold commit $1 as checked, and makes a fresh build folder of it. The tag $2 is checked
+# against the remote when it is given. A commit that was checked before is used without a network.
+prepare_rush_source() {
+    local commit="$1" tag="$2" have=0 status=0
+    require_own_dir "$RUSH_CACHE_DIR"
+    RUSH_BARE="$RUSH_CACHE_DIR/rush.git"
+    acquire_rush_lock
+    prepare_bare_repo
+    if rgit -C "$RUSH_BARE" show-ref --verify --quiet "refs/hangar/$commit" \
+        && rgit -C "$RUSH_BARE" cat-file -e "$commit^{commit}" 2>/dev/null; then
+        have=1
+    fi
+    if [[ "$have" -eq 0 ]]; then
+        echo "==> Fetching Rush commit $commit from $RUSH_REMOTE..." >&2
+        rgit -C "$RUSH_BARE" fetch -q --depth 1 "$RUSH_REMOTE" "$commit" \
+            || fail "cannot fetch commit $commit from $RUSH_REMOTE; nothing was replaced"
+        rgit -C "$RUSH_BARE" cat-file -e "$commit^{commit}" || fail "the fetched commit $commit is missing"
+    fi
+    if [[ -n "$tag" ]]; then
+        check_remote_tag "$tag" "$commit" || status=$?
+        if [[ "$status" -eq 2 ]]; then
+            if [[ "$have" -eq 0 ]]; then
+                fail "cannot reach $RUSH_REMOTE to check tag $tag; nothing was replaced"
+            fi
+            echo "==> Rush remote not reached; using the commit checked before" >&2
+        fi
+    fi
+    rgit -C "$RUSH_BARE" update-ref "refs/hangar/$commit" "$commit" || fail "cannot record commit $commit"
+    rgit -C "$RUSH_BARE" update-ref refs/heads/rush-pair "$commit" || fail "cannot record commit $commit"
+    rgit -C "$RUSH_BARE" symbolic-ref HEAD refs/heads/rush-pair || fail "cannot set HEAD of the Rush cache"
+    make_work_folder "$commit"
 }
 
 # Sets RUSH_COMMIT_EXPECT and RUSH_TAG_EXPECT (empty when the tag is not checked), and says when the
 # pair is overridden for development.
 plan_rush() {
+    local head dirty
     if [[ -n "$RUSH_DIR" ]]; then
         [[ -f "$RUSH_DIR/Cargo.toml" ]] || fail "Rush Cargo.toml not found at $RUSH_DIR/Cargo.toml"
-        [[ -z "$(git -C "$RUSH_DIR" status --porcelain)" ]] || fail "commit or isolate Rush changes before release"
-        RUSH_COMMIT_EXPECT="${RUSH_SHA:-$(git -C "$RUSH_DIR" rev-parse HEAD)}"
+        dirty="$(rgit -C "$RUSH_DIR" status --porcelain)" || fail "git status failed in $RUSH_DIR"
+        [[ -z "$dirty" ]] || fail "commit or isolate Rush changes before release"
+        if [[ -n "${RUSH_SHA:-}" ]]; then
+            RUSH_COMMIT_EXPECT="$RUSH_SHA"
+        else
+            head="$(rgit -C "$RUSH_DIR" rev-parse HEAD)" || fail "git rev-parse failed in $RUSH_DIR"
+            RUSH_COMMIT_EXPECT="$head"
+        fi
         RUSH_TAG_EXPECT=""
         echo "==> Rush pair overridden by RUSH_DIR=$RUSH_DIR: commit $RUSH_COMMIT_EXPECT, the tag is not checked" >&2
         return
@@ -813,7 +903,7 @@ if [[ "$APP_ONLY" -eq 0 ]]; then
         [[ -f "$RUSH_SRC/Cargo.toml" ]] || fail "Rush Cargo.toml not found at $RUSH_SRC/Cargo.toml"
         require_build_dir "$RUSH_SRC" "$RUSH_TARGET_DIR"
         echo "==> Building rush ${RUSH_TAG_EXPECT:-overridden} at $RUSH_COMMIT_EXPECT (release, target-dir: $RUSH_TARGET_DIR)..."
-        (cd "$RUSH_SRC" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSH_TARGET_DIR")
+        (cd "$RUSH_SRC" && cargo build "${CARGO_FLAGS[@]}" --locked --target-dir "$RUSH_TARGET_DIR")
     fi
 
     RUSH_BIN="$RUSH_TARGET_DIR/release/rush"

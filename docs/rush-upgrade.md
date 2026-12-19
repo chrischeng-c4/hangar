@@ -8,7 +8,7 @@ Hangar 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
     commit=21922411b4ecf38b0c7888beb83c22bbf254d55b
 
 - `tag` 是 Rush 的發行標籤，`commit` 是該標籤指向的完整 commit id。比對的是標籤指向的 commit，不是標籤物件，所以輕量標籤與附註標籤都能用（`git rev-parse <tag>^{commit}` 的結果）。
-- 改配對是一般的 pull request。
+- 改配對是一般的 pull request。升版的 PR 必須同時更新 `rush.pair`，而且 Rush 自己的 Cargo 版本也要是同一個號碼。
 - **從 Hangar 0.7.0 起，兩者使用同一個版本號。** Hangar `0.X.Y` 對應 Rush `v0.X.Y`，`tag` 必須等於 `v` 加上 Hangar 的版本，腳本不符時拒絕安裝。在 0.7.0 之前，`tag` 直接寫出 Rush 標籤（目前為 `v0.3.3`，用於開發與測試配對）。
 - 兩個 repo 都以同一個號發行，即使其中一方沒有其他改動。順序是先為 Rush 打標籤（在 Rush 的 `main` CI 通過後），再在 Hangar 記錄 commit 並發行。
 - 已發布的標籤不移動。Rush 需要修正時，兩邊一起發下一個版本號。
@@ -16,15 +16,16 @@ Hangar 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
 
 ## 安裝流程
 
-`scripts/bundle-app.sh` 不需要使用者準備 Rush checkout：
+`scripts/bundle-app.sh` 不需要使用者準備 Rush checkout。所有 git 呼叫都在不讀取系統與使用者設定、不執行 hook 與 fsmonitor 的環境下進行。
 
-1. 讀取 `rush.pair`，若 Hangar 版本 ≥ 0.7.0，確認 `tag` 等於 `v<Hangar 版本>`。
-2. 把 `commit` 抓取到自己的資料夾 `~/Library/Caches/hangar/rush/<commit>`，只包含該 commit。
-3. 向 Rush 的遠端查詢 `tag` 指向的 commit。與 `rush.pair` 不同就拒絕。
-4. 確認資料夾中的 HEAD 是該 commit，且沒有修改過的檔案。
-5. 在這個資料夾建置 Rush，安裝前再以 `rush --version --json` 核對版本、commit、乾淨狀態與通訊協定版本。
+1. 讀取 `rush.pair`。若 Hangar 版本 ≥ 0.7.0，確認 `tag` 等於 `v<Hangar 版本>`。
+2. 取得同一個 Lock，防止兩個安裝同時使用快取。另一個安裝仍在執行時等待，超過時間就停止並說明。已不存在的程序留下的 Lock 會被接手。
+3. 在 `~/Library/Caches/hangar/rush/rush.git` 保存 bare repository，裡面只有 git 物件。每次執行都重寫它的設定。`commit` 缺少時才抓取，抓取後向遠端查詢 `tag` 指向的 commit（以 commit 比對，不比對標籤物件）。不一致就拒絕。
+4. 每次安裝都在 `~/Library/Caches/hangar/rush/work/rush` 建立新的工作目錄：從 bare repository 複製（不借用硬連結），再 checkout 記錄的完整 commit，確認 HEAD 相同，且沒有任何已修改、未追蹤或被忽略的檔案。上一次建立的工作目錄會先被移除；由 hangar 以外建立的目錄會被拒絕。
+5. 工作目錄的上層不可有 `.cargo/config.toml` 或 `.cargo/config`，否則停止（使用者自己的 `~/.cargo` 不在此限）。
+6. 用 `cargo build --locked` 建置，安裝前再以 `rush --version --json` 核對版本、commit、乾淨狀態與通訊協定版本。
 
-以上任一步失敗時，腳本在替換任何執行檔之前停止，並印出原因。已經抓取並核對過的資料夾不需要網路，直接使用；若網路不通又沒有已核對的資料夾，安裝停止。
+以上任一步失敗時，腳本在替換任何執行檔之前停止，並印出原因。已經抓取並核對過的 commit 不需要網路，直接使用；若網路不通又沒有已核對的 commit，安裝停止。
 
 用 `./scripts/bundle-app.sh --prepare-rush` 只執行第 1 至 4 步並印出資料夾路徑，不建置。
 
