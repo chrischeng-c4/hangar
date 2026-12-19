@@ -1041,16 +1041,27 @@ mod link_tests {
                     .map(|_| {
                         scope.spawn(|| {
                             gate.wait();
-                            link_cli(&bin, "claude")
+                            let link = link_cli(&bin, "claude")?;
+                            // The link that this shell is about to use.
+                            let found = fs::symlink_metadata(&link).map_err(|e| e.to_string())?;
+                            Ok::<_, String>((link, found.ino()))
                         })
                     })
                     .collect();
-                for shell in started {
-                    let link = shell
-                        .join()
-                        .unwrap()
-                        .unwrap_or_else(|e| panic!("round {round}: the shell did not start: {e}"));
-                    assert_eq!(fs::read_link(link).unwrap(), exe);
+                let seen: Vec<_> = started
+                    .into_iter()
+                    .map(|shell| {
+                        shell.join().unwrap().unwrap_or_else(|e| {
+                            panic!("round {round}: the shell did not start: {e}")
+                        })
+                    })
+                    .collect();
+                for (link, ino) in seen {
+                    assert_eq!(fs::read_link(&link).unwrap(), exe);
+                    // On macOS a link that is replaced while it is read can
+                    // answer with `EINVAL`, so a right one must stay.
+                    let last = fs::symlink_metadata(&link).unwrap().ino();
+                    assert_eq!(ino, last, "round {round}: a right link was replaced");
                 }
             });
             assert_eq!(fs::read_dir(&bin).unwrap().count(), 1, "left a temporary");
