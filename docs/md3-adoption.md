@@ -7,7 +7,7 @@ Hangar adopts `weave_surface::desktop` (`weave-surface` with `default-features =
 Hangar depends on `weave-surface` with only the `desktop` feature enabled (pulling in zero `surface-material-html`, `weave-view`, or `axum` dependencies), pinned via `[patch]` / workspace coordinates to the exact same `surface` and `weave` revisions used by `weave-desktop` and `surface-material`:
 
 ```toml
-weave-surface = { git = "https://github.com/faberline/weave", rev = "...", default-features = false, features = ["desktop"] }
+weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "...", default-features = false, features = ["desktop"] }
 ```
 
 ### Desktop MD3 Defaults (`src/dialog.rs`, `DesktopTheme`)

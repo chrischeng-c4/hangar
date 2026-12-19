@@ -1,7 +1,7 @@
 # hangar
 
-用來管理多個 AI agent 的終端機。以 Rust 開發：框架是 [Weave](https://github.com/faberline/weave)
-（`weave-desktop`，仍是實驗性質），元件庫是 [Surface](https://github.com/faberline/surface)。
+用來管理多個 AI agent 的終端機。以 Rust 開發：框架是 [Weave](https://github.com/chrischeng-c4/weave)
+（`weave-desktop`，仍是實驗性質），元件庫是 [Surface](https://github.com/chrischeng-c4/surface)。
 
 延伸閱讀：
 - [Control Plane, CLI & MCP Server](docs/control-plane.md)（`hangar` CLI、`/tmp/hangar-ctl-<uid>.sock` JSON-RPC、`hangar mcp`）

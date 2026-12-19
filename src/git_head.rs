@@ -205,10 +205,10 @@ mod tests {
         fs::create_dir_all(root.join(".git")).unwrap();
         fs::write(
             root.join(".git/HEAD"),
-            "a34c5ca7d7be3576bfa43f552c81978bea9609bd\n",
+            "13cd13614b983f19f32ea645799da668effaa591\n",
         )
         .unwrap();
-        assert_eq!(branch_for(&root).as_deref(), Some("a34c5ca"));
+        assert_eq!(branch_for(&root).as_deref(), Some("13cd136"));
         let _ = fs::remove_dir_all(root);
     }
 
