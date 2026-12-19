@@ -216,31 +216,40 @@ fi
 # /tmp, where every account can create files. Each folder on the way to $1 must be one that no other
 # account can write or replace, and $1 itself must belong to this user. Creates what is missing.
 require_own_dir() {
-    local wanted="$1" path="" part owner mode me
-    local -a parts
+    local wanted="$1" path="" next rest part owner mode target me links=0
     me="$(id -u)"
     [[ "$wanted" == /* ]] || wanted="$PWD/$wanted"
-    IFS=/ read -r -a parts <<< "${wanted#/}"
-    for part in "${parts[@]}"; do
-        [[ -n "$part" ]] || continue
-        path="$path/$part"
+    rest="${wanted#/}"
+    # Component by component, and through each link by hand, so that every link and every folder on
+    # the way is looked at.
+    while [[ -n "$rest" ]]; do
+        part="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        case "$part" in
+            "" | .) continue ;;
+            ..)
+                path="${path%/*}"
+                continue
+                ;;
+        esac
+        next="$path/$part"
         # Fails when another process was first. The owner check below decides.
-        [[ -e "$path" || -L "$path" ]] || mkdir -m 755 "$path" 2>/dev/null || true
-        read -r owner mode < <(/usr/bin/stat -f '%u %p' "$path") || unsafe_dir "$1" "$path cannot be read"
-        if [[ -L "$path" ]]; then
-            path="$(cd "$path" && pwd -P)" || unsafe_dir "$1" "$path leads nowhere"
-            # The folders above the end of the link count as well.
-            local above="${path%/*}"
-            while [[ -n "$above" ]]; do
-                read -r owner mode < <(/usr/bin/stat -f '%u %p' "$above")
-                require_closed "$1" "$above" "$owner" "$mode" "$me"
-                above="${above%/*}"
-            done
-            read -r owner mode < <(/usr/bin/stat -f '%u %p' "$path")
+        [[ -e "$next" || -L "$next" ]] || mkdir -m 755 "$next" 2>/dev/null || true
+        read -r owner mode < <(/usr/bin/stat -f '%u %p' "$next") || unsafe_dir "$1" "$next cannot be read"
+        [[ "$owner" == "$me" || "$owner" == 0 ]] || unsafe_dir "$1" "$next belongs to another user"
+        if [[ -L "$next" ]]; then
+            links=$((links + 1))
+            [[ "$links" -le 32 ]] || unsafe_dir "$1" "$next leads nowhere"
+            target="$(/usr/bin/readlink "$next")" || unsafe_dir "$1" "$next cannot be read"
+            [[ "$target" != /* ]] || path=""
+            rest="${target#/}${rest:+/$rest}"
+            continue
         fi
-        require_closed "$1" "$path" "$owner" "$mode" "$me"
+        require_closed "$1" "$next" "$owner" "$mode" "$me"
+        path="$next"
     done
-    [[ "$owner" == "$me" ]] || unsafe_dir "$1" "$path belongs to another user"
+    read -r owner mode < <(/usr/bin/stat -f '%u %p' "${path:-/}")
+    [[ "$owner" == "$me" ]] || unsafe_dir "$1" "${path:-/} belongs to another user"
     (( (8#$mode & 8#022) == 0 )) || unsafe_dir "$1" "others can write $path"
 }
 
@@ -259,10 +268,21 @@ unsafe_dir() {
     exit 1
 }
 
+# A target folder and the folder in it that the programs are taken from.
+require_target_dir() {
+    require_own_dir "$1"
+    if [[ -e "$1/release" || -L "$1/release" ]]; then
+        require_own_dir "$1/release"
+    fi
+}
+
 if [[ -z "$ICON_ONLY_OUT" ]]; then
-    require_own_dir "$HANGAR_TARGET_DIR"
+    require_target_dir "$HANGAR_TARGET_DIR"
     if [[ "$APP_ONLY" -eq 0 ]]; then
-        require_own_dir "$RUSH_TARGET_DIR"
+        require_target_dir "$RUSH_TARGET_DIR"
+    fi
+    if [[ -n "$STAGE_DIR" ]]; then
+        require_own_dir "$STAGE_DIR"
     fi
 fi
 
@@ -626,11 +646,14 @@ elif [[ -s "$HOME/.local/bin/rush.sha" ]]; then
     HANGAR_RUSH_SHA="$(<"$HOME/.local/bin/rush.sha")"
     export HANGAR_RUSH_SHA
 fi
+# The report is read whole first: a reader that stops early would end the program with SIGPIPE.
 validate_rush() {
-    "$1" --version --json | python3 -c 'import json,os,sys
+    local report
+    report="$("$1" --version --json)"
+    python3 -c 'import json,os,sys
 b=json.load(sys.stdin)
 if b.get("git_sha")!=os.environ["HANGAR_RUSH_SHA"] or b.get("dirty") is not False or b.get("protocol_version")!=2:
-    sys.exit("Rush build mismatch or dirty tree")'
+    sys.exit("Rush build mismatch or dirty tree")' <<<"$report"
 }
 if [[ "$APP_ONLY" -eq 0 ]]; then
     validate_rush "$RUSH_BIN"
@@ -652,10 +675,11 @@ if [[ ! -x "$HANGAR_BIN" ]]; then
     exit 1
 fi
 
-"$HANGAR_BIN" --version --json | python3 -c 'import json,os,sys
+HANGAR_REPORT="$("$HANGAR_BIN" --version --json)"
+python3 -c 'import json,os,sys
 want=os.environ.get("HANGAR_RUSH_SHA")
 if want and json.load(sys.stdin).get("expected_rush_sha")!=want:
-    sys.exit("Hangar does not match the requested Rush build")'
+    sys.exit("Hangar does not match the requested Rush build")' <<<"$HANGAR_REPORT"
 
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"

@@ -86,7 +86,9 @@ fn stop(socket: &Path) -> Result<(), String> {
     // A refusal is final. A lost or late answer is not: a daemon that is busy
     // stopping its tabs may give none.
     match sent {
-        Err(err) if err.kind() == ErrorKind::Other => return Err(failed(err)),
+        Err(err) if err.kind() == ErrorKind::Other || crate::peer::refused(&err) => {
+            return Err(failed(err))
+        }
         _ => {}
     }
     while socket.exists() {

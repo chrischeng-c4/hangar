@@ -12,7 +12,7 @@ When Hangar starts a live window, `src/control.rs` (`ControlServer`) binds a new
   - `prepare_socket_path` refuses symlinks, non-socket files, and sockets owned by a different UID.
   - Both ends check the user of the other end (`src/peer.rs`, `getpeereid`). This holds for the control socket and for the `hangard` socket (`/tmp/hangar-pty-<uid>.sock`), for the window, the CLI, MCP, `hangar tty` and Hive. A server drops a connection of another user.
   - A client also refuses a socket path that is a symlink, is not a socket or belongs to another user, and says which (`Not connected: …`). The window then has the title `Hangar · cannot reach hangard`. The path can change between this look and the connect, so the check of the peer is the one that counts.
-  - The window then starts no in-process shell, because tabs may still run in `hangard`. `hangard` itself replaces only a socket of its own user that nothing answers.
+  - The window then starts no in-process shell, because tabs may still run in `hangard`. `hangard` itself removes what is left at its path when nothing answers there and it belongs to its own user, a socket or a plain file. It refuses a link and a file of another user.
   - Stale sockets left behind by a crashed instance (`ECONNREFUSED`) are cleaned up before binding; an already-active socket prevents duplicate binding.
   - Removed cleanly on `Drop` only if `(st_dev, st_ino)` matches the socket bound by that process.
 - **Framing & limits**:

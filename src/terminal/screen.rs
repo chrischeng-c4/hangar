@@ -770,7 +770,12 @@ fn convert(cell: &TermCell) -> Cell {
             flags |= to;
         }
     }
-    let character = if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+    // Nor is the blank that stays in the last column when a wide character
+    // does not fit there.
+    let character = if cell
+        .flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    {
         '\0'
     } else if cell.flags.contains(Flags::HIDDEN) || cell.c == '\t' {
         ' '

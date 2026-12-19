@@ -397,13 +397,16 @@ fn every_way_of_taking_a_command_gives_the_same_text_at_a_wide_wrap() {
         let file = std::env::temp_dir().join(format!("hg-wide-{}-{way}", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let script = format!(
-            "stty -echo -icanon min 1; cols=$(stty size | cut -d' ' -f2); \
+            "stty -echo; echo SIZED?; read go; cols=$(stty size | cut -d' ' -f2); \
              printf '  ! echo '; printf '%*s' $((cols - 10)) '' | tr ' ' x; \
-             printf '中文\\n\\nREADY\\n'; stty icanon; IFS= read -r cmd; \
+             printf '中文\\n\\nREADY\\n'; IFS= read -r cmd; \
              printf %s \"$cmd\" > '{}'; echo SAVED; read end",
             file.display()
         );
         let mut window = Window::tabs_with_undo_grace(&[&script], Duration::ZERO);
+        // The window has given the terminal its size by the time it shows.
+        window.see("SIZED?");
+        window.enter();
         window.see("READY");
         columns = window.grid().columns() as usize;
         let text = match way {
@@ -413,7 +416,7 @@ fn every_way_of_taking_a_command_gives_the_same_text_at_a_wide_wrap() {
             }
             _ => {
                 if way == "cmd-click" {
-                    cmd_click(&mut window, 6., 0.);
+                    cmd_click(&mut window, 6., 1.);
                     window.enter();
                 } else {
                     window.press(way);

@@ -45,14 +45,47 @@ pub fn detect_at(
             }
         }
     }
-    let (first_line, last_line, command) = detect_bang_block(transport, &logical)?;
-    // ⌘+Click types the command, so all of it has to be on the screen.
-    let snapshot = transport.snapshot();
+    let block = shown_bang_block(transport, &transport.snapshot(), &logical)?;
+    Some(LinkTarget::BangCommand(block.command))
+}
+
+/// The `! <cmd>` block of `logical` when `snapshot` shows all of its command.
+fn shown_bang_block(
+    transport: &dyn SessionTransport,
+    snapshot: &Snapshot,
+    logical: &LogicalLine,
+) -> Option<VisibleBangBlock> {
+    let (first_line, last_line, command) = detect_bang_block(transport, logical)?;
     let top = snapshot.history.saturating_sub(snapshot.scroll_offset);
-    let start = u16::try_from(first_line.checked_sub(top)?).ok()?;
-    let end = u16::try_from(last_line.checked_sub(top)?).ok()?;
-    (end < snapshot.size.rows && shows_all_of(&snapshot, start, end, &command))
-        .then_some(LinkTarget::BangCommand(command))
+    let start_row = u16::try_from(first_line.checked_sub(top)?).ok()?;
+    let end_row = u16::try_from(last_line.checked_sub(top)?).ok()?;
+    (end_row < snapshot.size.rows && shows_all_of(snapshot, start_row, end_row, &command))
+        .then_some(VisibleBangBlock {
+            start_row,
+            end_row,
+            command,
+            runnable: true,
+        })
+}
+
+/// Whether the screen `drawn` in the window still shows `command` at `pos` as
+/// the terminal has it now, so that ⌘+Click sends what the user saw.
+pub(crate) fn drawn_as_now(
+    transport: &dyn SessionTransport,
+    drawn: &Snapshot,
+    pos: Position,
+    command: &str,
+) -> bool {
+    let now = transport.snapshot();
+    let block = transport
+        .logical_line(pos.line)
+        .and_then(|logical| shown_bang_block(transport, &now, &logical));
+    block.is_some_and(|block| {
+        block.command == command
+            && drawn.size == now.size
+            && drawn.scroll_offset == now.scroll_offset
+            && (block.start_row..=block.end_row).all(|row| drawn.row(row) == now.row(row))
+    })
 }
 
 /// How far from the right edge an address can end when the program broke it:
@@ -421,7 +454,9 @@ fn shows_all_of(snapshot: &Snapshot, start: u16, end: u16, command: &str) -> boo
             snapshot.row(row).iter().all(|cell| {
                 // Concealed text is read as a blank with an empty `extra`.
                 cell.extra.as_deref() != Some("")
-                    && (matches!(cell.character, ' ' | '\0') || crate::cells::is_legible(cell))
+                    // A blank with a mark on it has a picture to hide.
+                    && ((matches!(cell.character, ' ' | '\0') && cell.extra.is_none())
+                        || crate::cells::is_legible(cell))
             })
         })
 }
@@ -447,40 +482,43 @@ fn is_emoji(c: char) -> bool {
 }
 
 /// `command` as Copy gives it: a character without a picture is written as its
-/// number. The joiners and selectors inside an emoji stay, and so do the
-/// spaces, which ordinary Chinese and Japanese text uses.
+/// number, and so is every space but the ASCII one and `U+3000`, which ordinary
+/// Chinese and Japanese text uses. The joiners and selectors inside an emoji
+/// stay.
 pub(crate) fn visible_copy(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
     let mut characters = command.chars().peekable();
     let mut previous = ' ';
+    // Whether the last character was an emoji, with its selector or not.
+    let mut after_emoji = false;
     while let Some(c) = characters.next() {
         let part_of_emoji = match c {
             '\u{fe0e}' | '\u{fe0f}' => is_emoji(previous),
-            '\u{200d}' => {
-                (is_emoji(previous) || previous == '\u{fe0f}')
-                    && characters.peek().is_some_and(|&next| is_emoji(next))
-            }
+            '\u{200d}' => after_emoji && characters.peek().is_some_and(|&next| is_emoji(next)),
             _ => false,
         };
-        if !part_of_emoji && (c.is_control() || is_invisible(c)) {
+        let odd_space = !c.is_ascii() && c.is_whitespace() && c != '\u{3000}';
+        if !part_of_emoji && (c.is_control() || odd_space || is_invisible(c)) {
             out.push_str(&format!("<U+{:04X}>", u32::from(c)));
         } else {
             out.push(c);
         }
+        after_emoji = is_emoji(c) || (c == '\u{fe0f}' && is_emoji(previous));
         previous = c;
     }
     out
 }
 
-/// Unicode `Default_Ignorable_Code_Point`, format characters and the blank
-/// braille pattern.
+/// Unicode `Default_Ignorable_Code_Point`, format characters, the blank braille
+/// pattern, and `U+FFFC` and `U+16910`, which the fonts of Hangar draw as
+/// nothing.
 fn is_invisible(c: char) -> bool {
     matches!(c,
         '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
         | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
         | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffc}' | '\u{16910}' | '\u{110bd}' | '\u{110cd}'
         | '\u{13430}'..='\u{1345f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
         | '\u{e0000}'..='\u{e0fff}')
 }
