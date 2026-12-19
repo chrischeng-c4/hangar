@@ -25,7 +25,7 @@ The panel part of #63 is in the code (`src/inspector.rs`). Where the sections be
 
 ## 1. What the Inspector shows
 
-The Inspector is a 320 px panel at the right of the terminal. It opens and closes with a button in the context row and with `⌘I`. The context row keeps the path, the branch and the Inspector button. Other items move into the panel (#63). **Planned.** Today, `context_row` in `src/view.rs:1733` also draws the agent label (`info-agent`) and the session name (`info-session-name`).
+The Inspector is a 320 px panel at the right of the terminal. It opens and closes with a button in the context row and with `⌘I`. The context row keeps the path, the branch and the Inspector button. Other items move into the panel (#63). **Today**: `context_row` (`src/view.rs:1762`) draws only the path, the branch and the button.
 
 Every panel has one status line at the top, in the same place for every state, with the time since the state began. For a shell tab, the status line and the pages are not shown (section 1.3).
 
@@ -33,11 +33,11 @@ Every panel has one status line at the top, in the same place for every state, w
 
 | Part | Content | Source today | Status |
 |---|---|---|---|
-| Status line | State label and elapsed time | `Session.status` (`src/lib.rs`, `Status` at line 113) | Label **today** in `shown_state` (`src/lib.rs:165`). Elapsed time **planned**: no timestamp exists yet, `Session` only has `last_active_seq` |
+| Status line | State label and elapsed time | `Session.status` (`src/lib.rs`, `Status` at line 113) | Label **today** in `shown_state` (`src/lib.rs:165`). Elapsed time **today**: `Session.status_since` (`src/lib.rs:545`), shown by `status_line` (`src/inspector.rs:446`) |
 | Overview: task | Task title, detail, progress | `Session.task_title`, `task_message`, `progress` (`src/lib.rs` around lines 391–401) | **Today** |
 | Overview: subtasks | Count of active sub-task records | `Session.subtasks` | **Today** |
-| Overview: changes | `5 files +120 -34` | `worktree_diff::inspect` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | Module exists. **No UI caller** today. **Planned** |
-| Overview: resources | Processes, CPU, memory of the tab | `SessionMetrics` (`src/sys_metrics.rs:54`) | Totals **today** (`telemetry_view.rs` shows them). Inspector line **planned** |
+| Overview: changes | `5 files +120 -34` | `worktree_diff::inspect` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | **Today**: `ChangesWorker` (`src/inspector.rs:223`) counts it on its own thread, and `changes` (`src/inspector.rs:573`) draws the line |
+| Overview: resources | Processes, CPU, memory of the tab | `SessionMetrics` (`src/sys_metrics.rs:54`) | Totals **today** (`telemetry_view.rs` shows them). Inspector line **today** (`resources`, `src/inspector.rs:603`) |
 | Status line | The state of the agent, one line at the top. Every state is shown in `Main-status-line` | `Session.status` | see 1.3 |
 | Overview: pull request | PR or MR of the branch: number, title, review and checks, in words. Placed last in the Overview, below Resources. Its heading shows only when a line exists | `src/pull_line.rs` (`section`), lookup in `src/pull_request.rs` | **Today** for agent tabs (#65, section 3.2). Not for shell tabs |
 | Processes page | Commands, time, CPU, memory, ports | `src/process_page.rs`, rows from `Sessions::processes` | **Today** (#64, section 3.1) |
@@ -48,8 +48,8 @@ Shell tabs have no status line and no pages (#63). Their content is:
 
 - **Start agent**: a "Start Claude" button with a session name field (#75, section 4). **Today** (`src/start_claude.rs`, `src/start_claude_view.rs`).
 - **Resume recent session**: one line per recent Claude Code session of the folder (#75, section 4.4). **Today.**
-- **Changes**: one line, as above. **Planned.**
-- **Resources**: total processes, CPU and memory of the tab. **Planned** as an Inspector line; the totals are **today**.
+- **Changes**: one line, as above. **Today** (#82).
+- **Resources**: total processes, CPU and memory of the tab. **Today** as an Inspector line (`resources`, `src/inspector.rs:603`).
 
 A shell tab changes to the agent content when an agent starts in it (#63, criterion 8). This comes from the OSC 7501 report (section 2).
 
@@ -59,13 +59,13 @@ A shell tab changes to the agent content when an agent starts in it (#63, criter
 
 | State | Meaning and source | What the Inspector shows | Artboard | Status |
 |---|---|---|---|---|
-| **waiting** | Agent blocked: `State::Blocked` in `src/terminal/status.rs:34` becomes `Status::Waiting`. Block kind `Permission`, `Question` or `Auth` (`BlockKind`, `src/terminal/status.rs:52`) | Amber status line: `Waiting for permission`, `Waiting for reply` (question) or `Waiting for sign-in`, with elapsed time | `Main-status-line`, `Main-inspector` | Today for the state. Elapsed time planned. The label for `Auth` is `Waiting for sign-in` (section 9) |
-| **running** | `State::Working` becomes `Status::Running` | Status line "Running", with elapsed time | `Main-status-line` | Today for the state. Elapsed time planned |
-| **done** | `State::Done` becomes `Status::Done` | Status line "Done", with elapsed time | `Main-status-line` | Today for the state. Elapsed time planned |
+| **waiting** | Agent blocked: `State::Blocked` in `src/terminal/status.rs:34` becomes `Status::Waiting`. Block kind `Permission`, `Question` or `Auth` (`BlockKind`, `src/terminal/status.rs:52`) | Amber status line: `Waiting for permission`, `Waiting for reply` (question) or `Waiting for sign-in`, with elapsed time | `Main-status-line`, `Main-inspector` | Today, with elapsed time. The label for `Auth` is `Waiting for sign-in` (section 9) |
+| **running** | `State::Working` becomes `Status::Running` | Status line "Running", with elapsed time | `Main-status-line` | Today, with elapsed time |
+| **done** | `State::Done` becomes `Status::Done` | Status line "Done", with elapsed time | `Main-status-line` | Today, with elapsed time |
 | **failed** | `State::Error` becomes `Status::Failed` | Red label with the task message | `Main-status-line`, `Main-agents-failed`, `Shell/Failed-agent` (title "Failed agent state") | Today. Inspector content of these two artboards not checked line by line |
 | **idle** | `State::Idle` becomes `Status::Idle` | Status line "Idle", no elapsed time | `Main-status-line` | Today for the state |
 | **no report** | The tab has no OSC 7501 report. Decided: no status line and no invented state. The panel shows the shell content, and a process that ended is shown by the terminal area as today | No status line | `Main-status-line` (state 8) | **Change**: today `shown_state` (`src/lib.rs:165`) gives `Status::Idle`, or `Status::Done` after a successful exit. The code must stop that |
-| **narrow window** | Decided: the terminal would get fewer than 60 columns at the current font size. The panel hides and the terminal keeps the width. No fixed window width is used. At 1280 px with the default font the panel is visible | Panel hidden. Context row with path, branch and the Inspector button, which is shown as not available | `Main-narrow` | **Planned** |
+| **narrow window** | Decided: the terminal would get fewer than 60 columns at the current font size. The panel hides and the terminal keeps the width. No fixed window width is used. At 1280 px with the default font the panel is visible | Panel hidden. Context row with path, branch and the Inspector button, which is shown as not available | `Main-narrow` | Hiding **today** (`MIN_COLUMNS` = 60, `src/inspector.rs:45`). The button state: not checked |
 | **missing tool** | `gh` or `glab` is not installed: `Quiet(ToolMissing)` (#65, criterion 4) | One quiet line in the Overview, in the pull request section: "gh is not installed. Pull request status is unavailable." Not an error color | `Main-pr-line` (card 5) | **Today** (window part of #65) |
 | **offline** | No network, or the host does not answer | One quiet line, the rest of the panel keeps working: "No connection to the host. Pull request status is unavailable." | none new (same line as missing tool) | **Today**. Wording decided (see 3.2) |
 | **signed out** | `gh` or `glab` has no session for the host | One quiet line: "Not signed in to gh. Pull request status is unavailable." (`glab` for GitLab) | none new | **Today**. Wording decided (see 3.2) |
@@ -81,10 +81,10 @@ Shell tab states that already exist in the design: `Shell/Shell-fallback` (rush 
 | Block kind | `BlockKind` (`src/terminal/status.rs:52`), `Session.block_kind` | On each report | Today |
 | Task title, detail, summary, progress | `Session.task_title`, `task_message`, `task_summary`, `progress`; `shown_summary` (`src/lib.rs`) | On each report | Today |
 | Sub-task count | `ProgramStatus` sub-task records, `Session.subtasks` | On each report | Today |
-| Time since the state began | none. `Session.last_active_seq` is a sequence number, not a time | Planned: set a `status_since: Instant` only when the `Status` value changes (#63, criterion 3) | Planned |
+| Time since the state began | `Session.status_since: Instant`, set only when the `Status` value changes (`src/sessions.rs:436`, `src/lib.rs:395`) | Set on each change of status (#63, criterion 3) | Today |
 | Claude Code session id and name | `ClaudeSessionInfo { id, name }` (`src/claude_session.rs:27`) from `~/.claude/sessions/<pid>.json`, via `claude_session::for_process_tree` (`src/claude_session.rs:53`); stored in `Session.claude_session_id` and `Session.session_name` | Every poll in `src/live.rs` (around line 303) | Today |
 | Resources of a tab | `SysMetricsSampler` (`src/sys_metrics.rs:795`) with `SAMPLE_INTERVAL` = 2.0 s (`src/sys_metrics.rs:19`), `aggregate_session_trees` (`src/sys_metrics.rs:191`) giving `SessionMetrics { procs, cpu_pct, rss_bytes }`. Started in `src/sessions.rs:255` | Every 2.0 s, background thread `hangar-sys-metrics` | Today |
-| Changed files | `worktree_diff::inspect(dir, DiffBase)` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | Not called by the UI | Module exists. Planned |
+| Changed files | `worktree_diff::inspect(dir, DiffBase)` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | Called by `ChangesWorker` (`src/inspector.rs:223`) for the shown folder, on its own thread | Today (#82) |
 | Telemetry panel gate | `telemetry_open` (`src/lib.rs:868`), toggled at `src/lib.rs:3910`, forwarded to `sessions.set_telemetry_open` and to the daemon (`DaemonState::set_telemetry_open`, `src/daemon.rs:931`; `DaemonClient::set_telemetry_open`, `src/daemon_client.rs:329`) | On toggle | Today. The same pattern is the precedent for gating the Processes page (section 3.1) |
 | Per-tab stable id | `HANGAR_TAB_ID` (`src/tab_id.rs`), `SavedTab.tab_id` (`src/store.rs:133`) | Created once per tab | Today (see section 9 on #57) |
 | Shell prompt mark | OSC 133 `A` (prompt start) is parsed in `src/terminal/status.rs:250` | On each prompt | Parser today. Whether rush emits it: to confirm |
