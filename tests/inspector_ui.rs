@@ -78,7 +78,9 @@ fn assert_within(window: &Window, root: &str) {
 fn the_button_and_command_i_open_and_close_the_panel_and_resize_the_terminal() {
     let mut window = wide("while read x; do stty size; done");
     assert!(!window.has("inspector-pane"), "closed at first");
-    let closed = window.until("a grid", |grid| grid.columns() > 100).columns();
+    let closed = window
+        .until("a grid", |grid| grid.columns() > 100)
+        .columns();
 
     open(&mut window);
     let opened = window
@@ -242,12 +244,9 @@ fn another_tab_changes_the_panel() {
 }
 
 #[test]
-fn long_and_control_text_stays_in_the_panel_at_1280() {
-    let title = format!(
-        "first line {}\nsecond\tline\u{1b}[31m red \u{7} {}",
-        "W".repeat(120),
-        "長".repeat(80)
-    );
+fn long_text_stays_in_the_panel_at_1280() {
+    // As long as a report can be: 192 bytes.
+    let title = format!("{} {}", "W".repeat(60), "長".repeat(40));
     let long = report(&format!(
         "state=blocked:app=claude-code:kind=question:title={}:msg={}:progress=40",
         b64(&title),
@@ -264,12 +263,27 @@ fn long_and_control_text_stays_in_the_panel_at_1280() {
     let mut window = keeping(&file, &format!("{long}; read a"));
     window.wait("the report", |w| w.has("info-task-summary"));
 
-    let title = window.name("info-task-summary");
-    assert!(!title.chars().any(char::is_control), "{title:?}");
-    assert!(title.ends_with('…'), "{title:?}");
+    assert!(window.texts().contains("WWW…\n") || window.texts().contains("WW…\n"));
     assert_within(&window, "inspector-pane");
     assert_within(&window, "info");
     assert_within(&window, "main");
+}
+
+#[test]
+fn a_kept_task_with_line_breaks_and_controls_is_one_line() {
+    let (_scratch, root) = scratch("controls");
+    let file = root.join("workspaces.json");
+    let mut kept = saved(&root, true);
+    kept["workspaces"][0]["tabs"][0]["task_summary"] =
+        json!("first\nsecond\r\n\tthird \u{1b}[31mred\u{7}");
+    put(&file, &kept);
+    let mut window = keeping(&file, "read a");
+    window.wait("the kept task", |w| w.has("info-task-summary"));
+    assert_eq!(
+        window.name("info-task-summary"),
+        "first second third [31mred"
+    );
+    assert_within(&window, "inspector-pane");
 }
 
 fn scratch(test: &str) -> (Scratch, PathBuf) {

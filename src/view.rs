@@ -20,6 +20,7 @@ use weave_surface::desktop::{
     SegmentedControl,
 };
 
+use crate::inspector;
 use crate::live::Live;
 use crate::look::{
     DONE, ERROR, FONT_FAMILY, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE,
@@ -29,16 +30,16 @@ use crate::look::{
 use crate::sessions::Tab;
 use crate::sort::SortOrder;
 use crate::strip::{FADE, GAP};
-use crate::terminal::{BlockKind, ExitStatus};
+use crate::terminal::ExitStatus;
 use crate::{
-    close_search, close_tab, close_tab_list, close_tab_menu, close_telemetry, close_workspace_menu,
+    close_search, close_tab, close_tab_list, close_tab_menu, close_workspace_menu,
     close_workspace_sort_menu, dismiss_auto_nudge_notice, move_selected_workspace, move_tab_at,
     move_workspace_at, open_app_settings, open_quick_tab_picker, open_tab, open_tab_menu,
-    open_tab_settings, open_workspace_menu, open_workspace_settings, open_workspace_settings_for,
-    reopen_closed_tab, request_close_workspace, request_close_workspace_at, select,
-    set_current_tab_sort, set_workspace_sort_action, start_again, step_search, telemetry_view,
-    toggle_pin_tab, toggle_pin_workspace, toggle_workspace_sort_menu, update_search_query,
-    AutoNudgeSource, Hangar, Program, Session, Shared, Status, Ui, Workspace,
+    open_workspace_menu, open_workspace_settings, open_workspace_settings_for, reopen_closed_tab,
+    request_close_workspace, request_close_workspace_at, select, set_current_tab_sort,
+    set_workspace_sort_action, start_again, step_search, telemetry_view, toggle_pin_tab,
+    toggle_pin_workspace, toggle_workspace_sort_menu, update_search_query, Hangar, Program,
+    Session, Shared, Status, Ui, Workspace,
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
@@ -101,7 +102,7 @@ pub(crate) fn agent_look(program: Program) -> (MaterialSymbol, Color) {
 }
 
 /// How a status looks: its icon and color.
-fn status_look(status: Status) -> (&'static VectorIcon, Color) {
+pub(crate) fn status_look(status: Status) -> (&'static VectorIcon, Color) {
     match status {
         Status::Failed => (MaterialSymbol::Error.icon(), ERROR),
         Status::Waiting => (MaterialSymbol::HourglassEmpty.icon(), WAITING),
@@ -210,7 +211,7 @@ fn control(id: &str, name: &str, style: Style, children: impl IntoIterator<Item 
         .cursor(CursorStyle::Pointer)
 }
 
-fn icon_button(id: &str, name: &str, diameter: f32, artwork: MaterialSymbol) -> V {
+pub(crate) fn icon_button(id: &str, name: &str, diameter: f32, artwork: MaterialSymbol) -> V {
     icon_button_colored(id, name, diameter, artwork, ON_SURFACE_VARIANT)
 }
 
@@ -823,15 +824,20 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
             children.push(tab_bar(app, workspace, state, ui));
             match workspace.current() {
                 Some(session) => {
-                    children.push(context_row(app, session, state, ui));
+                    let mut body = vec![context_row(app, session, state, ui)];
                     if app.telemetry_open {
-                        children.push(telemetry_view::panel(app, state, ui));
-                        children.push(gap(4.));
+                        body.push(telemetry_view::panel(app, state, ui));
+                        body.push(gap(4.));
                     } else {
                         if app.search_open {
-                            children.extend(terminal_search_bar(app, state, ui));
+                            body.extend(terminal_search_bar(app, state, ui));
                         }
-                        children.extend(terminal_area(workspace.selected, session, state, ui));
+                        body.extend(terminal_area(workspace.selected, session, state, ui));
+                    }
+                    if app.inspector_shown() {
+                        children.push(beside_inspector(app, session, body, state, ui));
+                    } else {
+                        children.extend(body);
                     }
                 }
                 None => children.push(text(
@@ -854,6 +860,28 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
         .styled(Style::row().grow(1.).clip(true))
         .shrink_to_fit_width();
     View::new(main).children([View::new(column).children(children), pad(MARGIN)])
+}
+
+/// The context row and the terminal with the Inspector at their right. Its
+/// top is at the level of the context row.
+fn beside_inspector(app: &Hangar, session: &Session, body: Vec<V>, state: Shared, ui: &Ui) -> V {
+    let column = Node::new(Role::Group, "")
+        .styled(Style::column().grow(1.).clip(true))
+        .shrink_to_fit_width();
+    let panel = group(
+        "",
+        Style::column().width(Length::Px(inspector::WIDTH)),
+        [inspector::panel(app, session, state, ui), gap(4.)],
+    );
+    group(
+        "",
+        Style::row().grow(1.).clip(true),
+        [
+            View::new(column).children(body),
+            pad(inspector::SPACE),
+            panel,
+        ],
+    )
 }
 
 /// A block above the terminal pane or the pane itself, 8px from the sides.
@@ -1731,8 +1759,28 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
 }
 
 fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
-    let mut parts = vec![mono(&session.folder, 12., ON_SURFACE_VARIANT)];
-    if let Some(branch) = &session.branch {
+    // What the window, the sidebar, the margin and the panel leave.
+    let panel = if app.inspector_shown() {
+        inspector::WIDTH + inspector::SPACE
+    } else {
+        0.
+    };
+    let width = app.window.0 - SIDEBAR_WIDTH - MARGIN - panel;
+    // A column of the two texts is 8px or less; the rest is for the button,
+    // the sides and the branch chip.
+    let columns = ((width - 24. - 40. - 24.) / 8.).max(16.) as usize;
+    let branch = session
+        .branch
+        .as_deref()
+        .map(|branch| (branch, inspector::one_line(branch, (columns / 3).min(30))));
+    let taken = branch.as_ref().map_or(0, |(_, shown)| shown.width() + 1);
+    let folder = inspector::path_end(&session.folder, columns.saturating_sub(taken));
+    let mut parts = vec![View::new(
+        Node::new(Role::Text, &session.folder)
+            .text(folder.as_str())
+            .styled(type_style(12., ON_SURFACE_VARIANT, FONT_FAMILY)),
+    )];
+    if let Some((branch, shown)) = branch {
         let style = Style::row()
             .height(Length::Px(24.))
             .radius(8.)
@@ -1745,248 +1793,20 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
                     .id("info-branch")
                     .styled(style),
             )
-            .children([pad(10.), medium(branch, 11., ON_SURFACE), pad(10.)]),
+            .children([pad(10.), medium(&shown, 11., ON_SURFACE), pad(10.)]),
         );
     }
-    let (agent_sym, agent_color) = agent_look(session.program);
-    let agent_style = Style::row()
-        .height(Length::Px(24.))
-        .radius(8.)
-        .gap(4.)
-        .align(Align::Center)
-        .background(SURFACE_HIGH);
-    parts.push(pad(4.));
-    parts.push(
-        View::new(
-            Node::new(Role::Group, session.program.label())
-                .id("info-agent")
-                .styled(agent_style),
-        )
-        .children([
-            pad(6.),
-            symbol("info-agent-icon", agent_sym, agent_color),
-            medium(session.program.label(), 11., agent_color),
-            pad(8.),
-        ]),
-    );
-    if let Some(session_name) = session
-        .session_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let name_style = Style::row()
-            .height(Length::Px(24.))
-            .radius(8.)
-            .gap(4.)
-            .align(Align::Center)
-            .background(SECONDARY_CONTAINER);
-        parts.push(pad(4.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, session_name)
-                    .id("info-session-name")
-                    .styled(name_style),
-            )
-            .children([
-                pad(6.),
-                symbol("info-session-name-icon", MaterialSymbol::Label, PRIMARY),
-                medium(session_name, 11., ON_SECONDARY_CONTAINER),
-                pad(8.),
-            ]),
-        );
-    }
-    let session_id = session
-        .live
-        .map_or_else(|| "0".to_owned(), |id| id.to_string());
-    let active_cmds = app
-        .telemetry
-        .as_ref()
-        .map_or(0, |snap| snap.active_cmds_for(&session_id));
-    if active_cmds > 0 {
-        let cmds_label = if active_cmds == 1 {
-            "1 active cmd".to_owned()
-        } else {
-            format!("{active_cmds} active cmds")
-        };
-        let style = Style::row()
-            .height(Length::Px(24.))
-            .radius(8.)
-            .align(Align::Center)
-            .background(SECONDARY_CONTAINER);
-        parts.push(pad(4.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &cmds_label)
-                    .id("info-active-cmds")
-                    .styled(style),
-            )
-            .children([
-                pad(8.),
-                medium(&cmds_label, 11., ON_SECONDARY_CONTAINER),
-                pad(8.),
-            ]),
-        );
-    }
-    let live_id = session.live.unwrap_or(0);
-    if let Some(tree_badge) = app
-        .sys_metrics
-        .as_ref()
-        .and_then(|sys| sys.session(live_id))
-        .and_then(crate::sys_metrics::format_session_badge)
-    {
-        let style = Style::row()
-            .height(Length::Px(24.))
-            .radius(8.)
-            .align(Align::Center)
-            .background(SURFACE_HIGH);
-        parts.push(pad(4.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &tree_badge)
-                    .id("info-sys-tree")
-                    .styled(style),
-            )
-            .children([pad(8.), mono(&tree_badge, 11., ON_SURFACE_VARIANT), pad(8.)]),
-        );
-    }
-    if let Some(kind) = session.block_kind {
-        let (fg, bg) = match kind {
-            BlockKind::Permission => (Color(255, 185, 95, 255), Color(72, 48, 16, 255)),
-            BlockKind::Question => (Color(56, 189, 248, 255), Color(18, 52, 72, 255)),
-            BlockKind::Auth => (Color(221, 184, 255, 255), Color(58, 34, 82, 255)),
-        };
-        parts.push(pad(6.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, kind.label())
-                    .id("osc7501-kind")
-                    .styled(
-                        Style::row()
-                            .height(Length::Px(22.))
-                            .radius(999.)
-                            .align(Align::Center)
-                            .background(bg),
-                    ),
-            )
-            .children([pad(8.), medium(kind.label(), 11., fg), pad(8.)]),
-        );
-    }
-    if let Some(summary) = &session.task_summary {
-        let label = match session.progress {
-            Some(pct) => format!("{summary} ({}%)", pct.min(100)),
-            None => summary.clone(),
-        };
-        parts.push(pad(8.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &label)
-                    .id("info-task-summary")
-                    .styled(Style::row().align(Align::Center).clip(true)),
-            )
-            .children([text(&label, 12., ON_SURFACE)]),
-        );
-    } else if let Some(pct) = session.progress {
-        let label = format!("{}%", pct.min(100));
-        parts.push(pad(8.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &label)
-                    .id("osc7501-progress")
-                    .styled(Style::row().align(Align::Center)),
-            )
-            .children([mono(&label, 11., ON_SURFACE_VARIANT)]),
-        );
-    }
-    let (art, color, label) = state_of(session, tab_of(session, ui).as_ref());
-    let label_color = if color == ERROR {
-        ERROR
-    } else {
-        ON_SURFACE_VARIANT
-    };
     parts.push(spacer());
-    if session.subtasks > 0 {
-        let subtasks_label = if session.subtasks == 1 {
-            "1 sub-task".to_owned()
-        } else {
-            format!("{} sub-tasks", session.subtasks)
-        };
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &subtasks_label)
-                    .id("osc7501-subtasks")
-                    .styled(
-                        Style::row()
-                            .height(Length::Px(22.))
-                            .radius(999.)
-                            .align(Align::Center)
-                            .background(SECONDARY_CONTAINER),
-                    ),
-            )
-            .children([
-                pad(8.),
-                text(&subtasks_label, 11., ON_SECONDARY_CONTAINER),
-                pad(8.),
-            ]),
-        );
-        parts.push(pad(8.));
-    }
-    let tab_idx = app.current().map_or(0, |ws| ws.selected);
-    let (auto_eff, auto_src) = app.resolve_auto_nudge(app.selected, tab_idx);
-    let auto_label = match (auto_eff, auto_src) {
-        (true, AutoNudgeSource::Tab) => "Auto-Ask · ON",
-        (false, AutoNudgeSource::Tab) => "Auto-Ask · OFF",
-        (true, _) => "Auto-Ask · Inherit (ON)",
-        (false, _) => "Auto-Ask · Inherit (OFF)",
-    };
-    let (auto_bg, auto_fg, bolt_color) = if auto_eff {
-        (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER, PRIMARY)
-    } else {
-        (SURFACE_HIGH, ON_SURFACE_VARIANT, ON_SURFACE_VARIANT)
-    };
-    let auto_pill = control(
-        "info-auto-nudge",
-        "Tab settings",
-        Style::row()
-            .height(Length::Px(26.))
-            .radius(13.)
-            .gap(4.)
-            .align(Align::Center)
-            .background(auto_bg)
-            .foreground(auto_fg)
-            .state_layer(auto_fg),
-        [
-            pad(8.),
-            symbol("info-auto-nudge-icon", MaterialSymbol::Bolt, bolt_color),
-            medium(auto_label, 11., auto_fg),
-            pad(8.),
-        ],
-    )
-    .on_press(open_tab_settings(state, ui));
-    if session.tty_parent.is_none() {
-        parts.push(auto_pill);
-        parts.push(pad(8.));
-    }
-    parts.push(inline(
-        6.,
-        [
-            icon("info-status", art, color),
-            text(&label, 12., label_color),
-        ],
-    ));
-    if app.telemetry_open {
-        parts.push(pad(8.));
-        parts.push(
-            text_button(
-                "telemetry-close",
-                "Back to Terminal",
-                SECONDARY_CONTAINER,
-                ON_SECONDARY_CONTAINER,
-            )
-            .on_press(close_telemetry(state, ui)),
-        );
-    }
-    bar("Session", "info", 36., 12., parts)
+    parts.push(inspector::toggle_button(app, state, ui));
+    let style = Style::row()
+        .height(Length::Px(36.))
+        .align(Align::Center)
+        .clip(true);
+    let row = Node::new(Role::Group, "Session")
+        .id("info")
+        .styled(style)
+        .shrink_to_fit_width();
+    View::new(row).children([pad(12.)].into_iter().chain(parts).chain([pad(12.)]))
 }
 
 fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
@@ -1997,6 +1817,7 @@ fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
         ("⌘1-9", "Workspace"),
         ("⌘J", "Next waiting"),
         ("⌘F", "Find"),
+        ("⌘I", "Inspector"),
     ];
     if app.telemetry_open {
         hint_pairs.push(("Esc", "Terminal"));

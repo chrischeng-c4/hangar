@@ -15,7 +15,11 @@ fn report(state: State, app: &str) -> ProgramStatus {
     ProgramStatus {
         state,
         app: Some(app.to_owned()),
-        ..ProgramStatus::default()
+        kind: None,
+        title: None,
+        message: None,
+        progress: None,
+        subtasks: 0,
     }
 }
 

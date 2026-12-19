@@ -908,7 +908,10 @@ fn option_c_tab_shows_session_name_and_agent_icon_while_context_row_shows_full_d
         "Option C tab omits branch text: {tab0_texts:?}"
     );
 
-    // Context Row (#info): displays full folder, branch pill, agent pill, and session_name chip.
+    // The context row (#info) has the full folder and the branch; the program
+    // and the session name are in the Inspector.
+    window.0.resize(1280., 800.);
+    window.press("inspector-toggle-btn");
     assert_eq!(window.name("info-branch"), "feat/console-ux");
     assert_eq!(window.name("info-agent"), "claude");
     assert!(window.has("info-agent-icon"));

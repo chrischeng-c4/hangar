@@ -173,6 +173,13 @@ impl Window {
         self.harness.resize(width, height);
     }
 
+    /// Opens the Inspector in a window with room for it: the program of a tab
+    /// and what it reports are there.
+    pub fn inspect(&mut self) {
+        self.resize(1280., 800.);
+        self.press("inspector-toggle-btn");
+    }
+
     pub fn has(&self, id: &str) -> bool {
         self.runtime().dom().by_id(id).is_some()
     }
