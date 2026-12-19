@@ -253,9 +253,9 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
     let runs = &snapshot.links;
     let uri = runs[index].uri.as_str();
     if !(uri.starts_with("https://") || uri.starts_with("http://"))
-        || uri
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || is_invisible(c))
+        || uri.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || is_invisible(c) || is_wide_punctuation(c)
+        })
     {
         return None;
     }
@@ -419,7 +419,10 @@ fn reads_as_more_of_an_address(row: &str) -> bool {
 
 /// A character that no address in the text goes past.
 fn ends_address(c: char) -> bool {
-    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(c, '<' | '>' | '"' | '`')
+        || is_wide_punctuation(c)
 }
 
 /// How far from the right edge an address can end when the program broke it:
@@ -550,10 +553,10 @@ fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
             offset = start + scheme_len;
             continue;
         }
-        let raw_end = line[start..]
-            .char_indices()
-            .find(|&(_, c)| ends_address(c))
-            .map_or(line.len(), |(idx, _)| start + idx);
+        let Some(raw_end) = url_end(line, start, scheme_len) else {
+            offset = start + scheme_len;
+            continue;
+        };
         let candidate = trim_url_trailing(&line[start..raw_end]);
         let end = start + candidate.len();
         if candidate.len() > scheme_len
@@ -568,12 +571,132 @@ fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
     None
 }
 
+/// Where the address that starts at `start` ends in `line`, before trailing
+/// punctuation is trimmed (issue #129). The first character that ends it cuts
+/// it. `None` when the cut would leave a host that may be another host: see
+/// [`is_complete_host`] and [`cut_run_reads_as_host`].
+fn url_end(line: &str, start: usize, scheme_len: usize) -> Option<usize> {
+    let host_start = start + scheme_len;
+    let mut in_host = true;
+    let mut prev: Option<char> = None;
+    for (idx, c) in line[host_start..].char_indices() {
+        let at = host_start + idx;
+        if in_host && matches!(c, '/' | '?' | '#') {
+            in_host = false;
+        }
+        if in_host && is_fullwidth_alnum(c) {
+            return None;
+        }
+        if ends_address(c) {
+            let host_cut = in_host && !c.is_ascii() && !c.is_whitespace();
+            if host_cut && !is_complete_host(&line[host_start..at]) {
+                return None;
+            }
+            return Some(at);
+        }
+        if is_cjk_letter(c) || is_fullwidth_alnum(c) {
+            if in_host {
+                if !is_complete_host(&line[host_start..at]) || cut_run_reads_as_host(&line[at..]) {
+                    return None;
+                }
+                return Some(at);
+            }
+            if prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
+                return Some(at);
+            }
+        }
+        prev = Some(c);
+    }
+    Some(line.len())
+}
+
+/// Whether `host`, the text of an address up to a cut in its host, is a complete
+/// host: a name with a dot whose last label is two or more ASCII letters,
+/// `localhost`, or an IPv4 address, each with an optional port.
+fn is_complete_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port))
+            if !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            name
+        }
+        Some(_) => return false,
+        None => host,
+    };
+    if name == "localhost" || is_ipv4(name) {
+        return true;
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && labels
+            .last()
+            .is_some_and(|label| label.len() >= 2 && label.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn is_ipv4(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 3
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<u8>().is_ok()
+        })
+}
+
+/// Whether the text after a cut in a host, up to the next blank or punctuation,
+/// reads as the host going on: a `.`, `/`, `:` or `@` in it.
+fn cut_run_reads_as_host(run: &str) -> bool {
+    run.chars()
+        .take_while(|&c| !ends_address(c))
+        .any(|c| matches!(c, '.' | '/' | ':' | '@'))
+}
+
+/// Whether `c` is in one of the `(first, last)` ranges.
+fn in_ranges(c: char, ranges: &[(char, char)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&c))
+}
+
+/// Punctuation that always ends an address (issue #129).
+fn is_wide_punctuation(c: char) -> bool {
+    in_ranges(c, PUNCTUATION_RANGES)
+}
+
+/// CJK letters: in a path, they end an address only after an ASCII letter or digit.
+fn is_cjk_letter(c: char) -> bool {
+    in_ranges(c, CJK_LETTER_RANGES)
+}
+
+/// Full-width letters and digits: CJK text in a path, and no part of a host.
+fn is_fullwidth_alnum(c: char) -> bool {
+    in_ranges(c, FULLWIDTH_ALNUM_RANGES)
+}
+
+/// A lone `%`, or an incomplete `%X` at the end, is not part of an address.
+fn without_incomplete_escape(url: &str) -> &str {
+    match url.rfind('%') {
+        Some(at) if url.len() - at < 3 && url[at + 1..].bytes().all(|b| b.is_ascii_hexdigit()) => {
+            &url[..at]
+        }
+        _ => url,
+    }
+}
+
 /// Strips sentence/delimiter punctuation from a URL while preserving balanced
 /// parentheses and square brackets (e.g. Wikipedia and Markdown links).
 fn trim_url_trailing(mut url: &str) -> &str {
+    url = without_incomplete_escape(url);
     while let Some(last) = url.chars().next_back() {
         let strip = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '}' => true,
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '}' | '*' | '%' => true,
             ')' => {
                 let open = url.chars().filter(|&c| c == '(').count();
                 let close = url.chars().filter(|&c| c == ')').count();
@@ -1035,7 +1158,6 @@ fn looks_like_shell_continuation(block: &[&str], next: &str) -> bool {
 }
 
 /// Punctuation that always ends an address (issue #129), as (first, last) of each range.
-#[cfg(test)]
 const PUNCTUATION_RANGES: &[(char, char)] = &[
     ('\u{3001}', '\u{3004}'),
     ('\u{3008}', '\u{3020}'),
@@ -1052,7 +1174,6 @@ const PUNCTUATION_RANGES: &[(char, char)] = &[
 ];
 
 /// CJK letters, which end an address only after an ASCII letter or digit in the path.
-#[cfg(test)]
 const CJK_LETTER_RANGES: &[(char, char)] = &[
     ('\u{3005}', '\u{3007}'),
     ('\u{3021}', '\u{3029}'),
@@ -1074,28 +1195,11 @@ const CJK_LETTER_RANGES: &[(char, char)] = &[
 ];
 
 /// Full-width letters and digits: they count as CJK letters in a path, and no host has one.
-#[cfg(test)]
 const FULLWIDTH_ALNUM_RANGES: &[(char, char)] = &[
     ('\u{FF10}', '\u{FF19}'),
     ('\u{FF21}', '\u{FF3A}'),
     ('\u{FF41}', '\u{FF5A}'),
 ];
-
-/// Stubs until the rule is implemented: these answer no.
-#[cfg(test)]
-fn is_wide_punctuation(_c: char) -> bool {
-    false
-}
-
-#[cfg(test)]
-fn is_cjk_letter(_c: char) -> bool {
-    false
-}
-
-#[cfg(test)]
-fn is_fullwidth_alnum(_c: char) -> bool {
-    false
-}
 
 #[cfg(test)]
 mod tests {
@@ -1944,9 +2048,11 @@ mod tests {
 
     #[test]
     fn a_cut_on_a_wrapped_row_opens_the_address_up_to_it() {
-        // The 20 columns end with the address; the cut falls on the next row.
-        let tab = still(20, 4, "https://example.com/請看");
-        assert_eq!(click(&tab, 0, 5), url("https://example.com/"));
+        // The first row ends with the "a" of the address, and the CJK text that
+        // cuts it starts the next row: the cut falls exactly on the wrap.
+        let tab = still(21, 4, "https://example.com/a請看");
+        assert_eq!(tab.snapshot().row_text(1).chars().next(), Some('請'));
+        assert_eq!(click(&tab, 0, 5), url("https://example.com/a"));
         assert_eq!(click(&tab, 1, 0), None);
     }
 
