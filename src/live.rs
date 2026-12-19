@@ -2748,6 +2748,135 @@ mod tests {
         assert_eq!(live.shown.borrow().snapshot.scroll_offset, 0);
     }
 
+    use crate::transport::SearchDone;
+
+    /// A local terminal whose searches are answered when the test says so.
+    struct Held {
+        inner: InProcessTransport,
+        asked: Mutex<Vec<(String, SearchDone)>>,
+    }
+
+    impl SessionTransport for Held {
+        fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.write_user(bytes)
+        }
+        fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
+            self.inner.send_control_input(text, submit)
+        }
+        fn resize(&self, c: u16, r: u16, w: u16, h: u16) -> std::io::Result<()> {
+            self.inner.resize(c, r, w, h)
+        }
+        fn scroll(&self, lines: i32) {
+            self.inner.scroll(lines);
+        }
+        fn scroll_to_bottom(&self) {
+            self.inner.scroll_to_bottom();
+        }
+        fn snapshot(&self) -> Arc<Snapshot> {
+            self.inner.snapshot()
+        }
+        fn tail_lines(&self, max: usize) -> Vec<String> {
+            self.inner.tail_lines(max)
+        }
+        fn text_between(&self, start: Position, end: Position) -> String {
+            self.inner.text_between(start, end)
+        }
+        fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+            self.inner.program_status()
+        }
+        fn acknowledge_status(&self) {
+            self.inner.acknowledge_status();
+        }
+        fn prompt(&self) -> Prompt {
+            self.inner.prompt()
+        }
+        fn type_at_prompt(&self, line: &str) -> std::io::Result<Prompt> {
+            self.inner.type_at_prompt(line)
+        }
+        fn pid(&self) -> Option<u32> {
+            self.inner.pid()
+        }
+        fn terminate(&self) {
+            self.inner.terminate();
+        }
+        fn wait(&self) {
+            self.inner.wait();
+        }
+        fn user_input_seq(&self) -> u64 {
+            self.inner.user_input_seq()
+        }
+        fn search(&self, query: &str, done: SearchDone) {
+            self.asked.lock().unwrap().push((query.to_owned(), done));
+        }
+        fn scroll_to_position(&self, pos: Position) {
+            self.inner.scroll_to_position(pos);
+        }
+        fn clear_scrollback(&self) -> bool {
+            self.inner.clear_scrollback()
+        }
+        fn logical_line(&self, line: usize) -> Option<LogicalLine> {
+            self.inner.logical_line(line)
+        }
+    }
+
+    #[test]
+    fn a_late_answer_is_shown_after_a_wake_and_one_for_an_older_query_is_dropped() {
+        let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", "echo ab ab; read x"]);
+        options.inherit_env = false;
+        let terminal = Terminal::spawn(options, || {}).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !terminal.snapshot().text().contains("ab ab") {
+            assert!(Instant::now() < deadline, "no output");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let held = Arc::new(Held {
+            inner: InProcessTransport::new(terminal),
+            asked: Mutex::new(Vec::new()),
+        });
+        let live = Live::from_transport(
+            0,
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&held) as Arc<dyn SessionTransport>,
+            Clipboard::memory(),
+        );
+        let (wake, woken) = mpsc::channel();
+        live.set_waker(move || {
+            let _ = wake.send(());
+        });
+        let answer = |index: usize| {
+            let (query, done) = held.asked.lock().unwrap().remove(index);
+            let matches = held.inner.terminal().search(&query);
+            std::thread::spawn(move || done(matches)).join().unwrap();
+        };
+
+        assert_eq!(live.set_search("a"), (0, 0));
+        assert_eq!(live.set_search("ab"), (0, 0));
+        answer(0);
+        live.refresh();
+        assert_eq!(live.search_count(), (0, 0), "the answer for `a` is old");
+        answer(0);
+        woken.recv_timeout(Duration::from_secs(5)).expect("a wake");
+        live.refresh();
+        assert_eq!(live.search_count(), (2, 2));
+
+        // Clear drops the matches and asks again; what was on its way is old.
+        live.set_search("b");
+        live.clear_scrollback();
+        assert_eq!(live.search_count(), (0, 0));
+        answer(0);
+        live.refresh();
+        assert_eq!(live.search_count(), (0, 0));
+        answer(0);
+        live.refresh();
+        assert_eq!(live.search_count(), (2, 2));
+
+        live.clear_search();
+        live.end();
+    }
+
     #[test]
     fn edge_auto_scroll_extends_local_drag_into_scrollback() {
         let script =
