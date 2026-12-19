@@ -365,14 +365,58 @@ pub(crate) fn request_restart(
     stop: impl FnOnce() -> Result<(), String>,
     open: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Marker, Refusal> {
-    let _ = (window, confirm, stop, open);
-    todo!("request_restart")
+    if blocks_new_restart(read_marker(window.dir).as_ref(), window.now_secs) {
+        return Err(Refusal::AlreadyWaiting);
+    }
+    if window.needs_confirm && !confirm() {
+        return Err(Refusal::Cancelled);
+    }
+    if window.stops_hangard {
+        stop().map_err(Refusal::StopFailed)?;
+    }
+    let marker = begin(
+        window.dir,
+        window.old.clone(),
+        window.build,
+        window.token,
+        window.now_secs,
+    )
+    .map_err(|_| Refusal::AlreadyWaiting)?;
+    if let Err(reason) = open(window.token) {
+        let _ = mark(window.dir, window.token, State::NotStarted, Some(&reason), 0);
+        return Err(Refusal::OpenFailed(reason));
+    }
+    match await_state(
+        window.dir,
+        window.token,
+        &[State::Started],
+        window.start_timeout,
+    ) {
+        Some(started) => Ok(started),
+        None => {
+            let _ = mark(
+                window.dir,
+                window.token,
+                State::NotStarted,
+                Some("the new window did not start"),
+                0,
+            );
+            let _ = marker;
+            Err(Refusal::NotStarted)
+        }
+    }
 }
 
 /// The new window says it has started, if a restart with `token` waits.
 pub(crate) fn new_window_starts(dir: &Path, token: &str) -> Result<Marker, String> {
-    let _ = (dir, token);
-    todo!("new_window_starts")
+    let marker = read_marker(dir)
+        .filter(|m| m.token == token && m.state == State::Requested)
+        .ok_or_else(|| "no restart waits for this window".to_owned())?;
+    mark(dir, token, State::Started, None, 0).map_err(|e| e.to_string())?;
+    Ok(Marker {
+        state: State::Started,
+        ..marker
+    })
 }
 
 /// The new window waits until the old process is gone. On timeout it records
@@ -383,8 +427,21 @@ pub(crate) fn wait_for_old_window(
     start_time_of: impl Fn(u32) -> Option<u64>,
     timeout: Duration,
 ) -> Result<(), String> {
-    let _ = (dir, token, start_time_of, timeout);
-    todo!("wait_for_old_window")
+    let deadline = std::time::Instant::now() + timeout;
+    let Some(marker) = read_marker(dir).filter(|m| m.token == token) else {
+        return Err("no restart waits for this window".to_owned());
+    };
+    loop {
+        if old_is_gone(&start_time_of, &marker.old) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let reason = "the previous window did not close".to_owned();
+            let _ = mark(dir, token, State::Failed, Some(&reason), 0);
+            return Err(reason);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The new window attaches and checks that the same tab ids are back. Any
@@ -395,8 +452,19 @@ pub(crate) fn attach_and_check(
     saved: &BTreeSet<String>,
     attach: impl FnOnce() -> Result<BTreeSet<String>, String>,
 ) -> Result<usize, String> {
-    let _ = (dir, token, saved, attach);
-    todo!("attach_and_check")
+    let fail = |reason: String| {
+        let _ = mark(dir, token, State::Failed, Some(&reason), 0);
+        Err(reason)
+    };
+    let running = match attach() {
+        Ok(ids) => ids,
+        Err(reason) => return fail(reason),
+    };
+    if !tabs_attached(saved, &running) {
+        return fail("the tabs differ from the ones before the restart".to_owned());
+    }
+    mark(dir, token, State::Attached, None, running.len()).map_err(|e| e.to_string())?;
+    Ok(running.len())
 }
 
 /// Collects the install facts of the bundle at `bundle`: a staging file of an
@@ -900,7 +968,7 @@ mod tests {
         w.start_timeout = Duration::from_secs(5);
         let marker = request_restart(w, || true, || Ok(()), |_| Ok(())).unwrap();
         new_side.join().unwrap();
-        assert_eq!(marker.state, State::Requested);
+        assert_eq!(marker.state, State::Started, "returned once the new window said so");
         assert_eq!(read_marker(&dir).unwrap().state, State::Started);
         let _ = std::fs::remove_dir_all(&dir);
     }
