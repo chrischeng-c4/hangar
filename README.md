@@ -83,7 +83,7 @@ Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不
   四者都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=hangar`；
-  `TERM_PROGRAM_VERSION` 是 Hangar 版本（`hangar --version` 開頭的版本號，例如 `0.6.1`），
+  `TERM_PROGRAM_VERSION` 是 Hangar 版本（`hangar --version` 開頭的版本號，例如 `0.6.2`），
   `LC_TERMINAL=hangar` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
   每個分頁有 `HANGAR_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
   重新連上 `hangard`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
@@ -266,7 +266,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | **連點兩下／三下** | 選取單字／完整邏輯行（含 `WRAPLINE` 換行） |
 | **Claude Code 與 `?1000h` Click 模式** | `ClickOrSelect`：拖曳（> 3 px 或跨格）優先轉為本地文字選取，單純點擊則傳送 SGR Press+Release 給程式 |
 | **`Option` 或 `Shift` + 拖曳** | 在啟用 `?1002h`/`?1003h` 滑鼠回報的 TUI 中強制進行本地選取；`Option` + 滾輪強制捲動本地 scrollback |
-| **`⌘+Click`** | 開啟 `http(s)://` URL、檔案路徑（`path`、`path:line`、`path:line:col`、`file://`），或展開並貼上 Claude Code `! <cmd>` 指令區塊 |
+| **`⌘+Click`** | 開啟 `http(s)://` URL、檔案路徑（`path`、`path:line`、`path:line:col`、`file://`），或展開並貼上 Claude Code `! <cmd>` 指令區塊。以按下時指到的內容為準；直接點擊不會開啟；被程式自行斷行、只讀得到一部分的網址不會開啟 |
 | **浮動 `▷`／`❐` 按鈕** | 只在 `! <cmd>` 指令建議右側顯示。滑鼠移到執行（`▷`）或複製（`❐`）按鈕時，整條指令連同續行會淡淡反白，移開就恢復。按住期間若指令或位置變動，放開時會取消點擊。操作後焦點留在終端機。已送出、執行中及排隊中的指令列不顯示按鈕。 |
 | **雙指捏合** | 動態調整終端機字體大小（`9.0`–`28.0` px） |
 
