@@ -21,6 +21,7 @@ use surface_material::MaterialSymbol;
 
 use crate::inspector::{fitted, one_line};
 use crate::look::{DONE, ERROR, ON_SURFACE, ON_SURFACE_VARIANT, RUNNING, SURFACE_HIGH};
+use crate::process_page::InspectorPage;
 use crate::pull_request::{
     checkout_for, ChecksState, Clock, Lookup, Lookups, Provider, PullRequest, Quiet, ReviewState,
     Settings, Status,
@@ -262,12 +263,13 @@ pub(crate) fn settings() -> Settings {
 }
 
 impl Hangar {
-    /// The folder and branch of the agent tab that the Inspector shows. The
-    /// window asks the lookup for this key only. A shell tab has none, so the
-    /// lookup starts only when an agent starts in the tab.
+    /// The folder and branch of the agent tab whose Overview the Inspector
+    /// shows. The window asks the lookup for this key only. A shell tab has
+    /// none, so the lookup starts only when an agent starts in the tab. The
+    /// Processes page has none either.
     pub(crate) fn pull_key(&self) -> Option<(PathBuf, Option<String>)> {
         let session = self.inspected()?;
-        if session.program == Program::Shell {
+        if session.program == Program::Shell || self.inspector_page != InspectorPage::Overview {
             return None;
         }
         Some((session.path.clone()?, session.branch.clone()))

@@ -198,7 +198,7 @@ Hangar 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，讓
 - 路徑長度上限、退回行為等細節見 [docs/rush-runtime.md](docs/rush-runtime.md)。
 
 - 頂部列右側的 `sys-capsule`（`CPU · Mem`，GPU ≥ 20% 或可用磁碟 < 60 GB 時動態追加）與 `rush` 膠囊均可點擊或按 `⌘⇧M` 切換遙測面板（按 `Esc` 回到終端機）；主機資源採 2 秒週期與 deadband 節流，不觸發非必要重繪或磁碟寫入。
-- 資訊列只顯示資料夾路徑、git branch 與 Inspector 按鈕。程式種類、session 名稱、狀態與經過時間、任務與進度、子任務、變更行數、程序樹資源（程序數／CPU%／記憶體）與 Auto-Ask 在右側的 Inspector（`⌘I`，見 [Tab Inspector](docs/inspector.md)）。終端機會少於 60 欄時（預設字型下視窗寬度小於 1116 px），Inspector 自動隱藏。
+- 資訊列只顯示資料夾路徑、git branch 與 Inspector 按鈕。程式種類、session 名稱、狀態與經過時間、任務與進度、子任務、變更行數、程序樹資源（程序數／CPU%／記憶體）與 Auto-Ask 在右側的 Inspector（`⌘I`，見 [Tab Inspector](docs/inspector.md)）。終端機會少於 60 欄時（預設字型下視窗寬度小於 1116 px），Inspector 自動隱藏。Agent 分頁的 Inspector 另有 Processes 頁：列出分頁中與已離開分頁的程序（指令、執行時間、CPU、記憶體、listening port），指令文字與 port 只在此頁開啟時讀取，秘密值會遮蔽。
 - 遙測面板的 Host Hardware（CPU／Apple GPU／Memory／Disk）、Session Swarm Resources（固定 6 列）、Top Command Forms（固定 10 列）與 Fallback Reasons（固定 5 列）皆採用固定節點槽位虛擬化，捲動或即時更新時不改變 MicroDOM 拓撲。
 
 限制：判斷「哪個 job 送的」用的是讀到回報當下的前景 process group。送完回報立刻結束的程式可能被算成
