@@ -637,6 +637,7 @@ fn every_setting_file(root: &Path) -> serde_json::Value {
         "selected": 0,
         "font_size": 15.0,
         "workspace_sort": "name",
+        "inspector_open": true,
         "features": { "auto_nudge": true },
         "workspaces": [
             {
@@ -774,6 +775,8 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
     assert!(!dom_has(&h2, "session-1-pin"));
     assert!(dom_has(&h2, "pinned-tabs"));
     assert!(dom_has(&h2, "tab-count-sort"), "the tab sort is kept");
+    h2.resize(1600., 800.);
+    assert!(dom_has(&h2, "inspector-pane"), "the Inspector stays open");
 
     // Stop everything through the dialog; the file is written on the way out.
     assert!(!h2.runtime_mut().request_close().expect("close 2"));
@@ -790,6 +793,7 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
     let after = read_json(&file);
     assert_eq!(after["font_size"], 15.0);
     assert_eq!(after["workspace_sort"], "name");
+    assert_eq!(after["inspector_open"], true);
     assert_eq!(after["features"]["auto_nudge"], true);
     let ws = &after["workspaces"];
     assert_eq!(ws[0]["name"], "ops");

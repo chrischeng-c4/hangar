@@ -309,6 +309,8 @@ fn gui_renders_auto_nudge_strip_and_settings_actions() {
     h.draw();
 
     // Auto-Ask pill opens Tab Settings dialog, and strip dismiss removes the notice.
+    h.runtime_mut().activate("inspector-toggle-btn").unwrap();
+    h.draw();
     assert!(h.runtime().dom().by_id("info-auto-nudge").is_some());
     assert!(h.runtime().dom().by_id("auto-nudge-strip").is_some());
     h.runtime_mut().activate("auto-nudge-dismiss").unwrap();

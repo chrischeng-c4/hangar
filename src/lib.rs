@@ -24,6 +24,9 @@ pub mod discover;
 mod folder;
 mod git_head;
 mod input;
+mod inspector;
+#[cfg(test)]
+mod inspector_tests;
 pub(crate) mod links;
 mod live;
 mod look;
@@ -303,10 +306,11 @@ fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorksp
 }
 
 /// The settings of the app that the file keeps: the global Auto-Ask setting,
-/// the workspace sort and the font size. The order of the workspaces is set
+/// the workspace sort, the font size and whether the Inspector is open. The order of the workspaces is set
 /// again here, so `hangar.selected` must be right before the call.
 fn apply_saved_app_settings(hangar: &mut Hangar, saved: &Saved) {
     hangar.features = saved.features;
+    hangar.inspector_open = saved.inspector_open;
     hangar.workspace_sort = saved.workspace_sort;
     hangar.normalize_pinned_workspaces();
     hangar.apply_workspace_sort();
@@ -351,6 +355,8 @@ fn apply_started_session(slot: &mut Session, started: Session) {
     slot.exit = started.exit;
     slot.fallback_dismissed = false;
     slot.exit_dismissed = false;
+    slot.reported = false;
+    slot.status_since = None;
 }
 
 struct SessionUpdate {
@@ -367,6 +373,18 @@ struct SessionUpdate {
     session_name: Option<String>,
     resume_pending: bool,
     restored_status_pending: bool,
+    reported: bool,
+}
+
+/// Takes what `next` says of the report, before the status of `session`
+/// changes: the time starts again only when the state is another one.
+fn restart_status_clock(session: &mut Session, next: &SessionUpdate, now: Instant) {
+    if !next.reported {
+        session.status_since = None;
+    } else if !session.reported || session.status != next.status || session.exit != next.exit {
+        session.status_since = Some(now);
+    }
+    session.reported = next.reported;
 }
 
 fn resolved_session_update(
@@ -481,6 +499,7 @@ fn resolved_session_update(
         session_name,
         resume_pending,
         restored_status_pending: preserve_restored_status,
+        reported: report.is_some(),
     }
 }
 
@@ -507,6 +526,11 @@ pub struct Session {
     pub progress: Option<u8>,
     /// Number of active OSC 7501 sub-task records.
     pub subtasks: usize,
+    /// Whether the program sends OSC 7501 reports. Without one the Inspector
+    /// shows no state.
+    pub reported: bool,
+    /// Since when `status` is what it is. `None` without a report.
+    pub status_since: Option<Instant>,
     /// Inline notice shown when Hangar auto-nudged this Claude Code tab (#36).
     pub auto_nudge_notice: Option<auto_nudge::AutoNudgeNotice>,
     /// Per-tab feature flag overrides (all default to `Inherit`).
@@ -555,6 +579,8 @@ impl Session {
             task_summary: None,
             progress: None,
             subtasks: 0,
+            reported: false,
+            status_since: None,
             auto_nudge_notice: None,
             features: FeatureOverrides::default(),
             exit: None,
@@ -973,6 +999,13 @@ pub struct Hangar {
     history_minutes: u64,
     history: serde_json::Value,
     pub telemetry_open: bool,
+    /// Whether the user has the Tab Inspector open. A narrow window hides it
+    /// and keeps this.
+    pub inspector_open: bool,
+    /// The changed files of the folders that the Inspector showed.
+    changes: std::collections::HashMap<PathBuf, inspector::Changes>,
+    /// What the time is, for the status line.
+    clock: Rc<dyn Fn() -> Instant>,
     /// Whether `workspace-filter` currently holds keyboard focus (set on filter
     /// press/input, cleared on tab/workspace/terminal focus so Esc/Cancel restores it).
     filter_focused: Cell<bool>,
@@ -1038,6 +1071,9 @@ impl Hangar {
             history_minutes: 30,
             history: serde_json::Value::Null,
             telemetry_open: false,
+            inspector_open: false,
+            changes: Default::default(),
+            clock: Rc::new(Instant::now),
             filter_focused: Cell::new(false),
             telemetry_scroll: 0,
             search_open: false,
@@ -1046,6 +1082,31 @@ impl Hangar {
             font_size: FONT_SIZE_DEFAULT,
             features: GlobalFeatureFlags::default(),
         }
+    }
+
+    /// Whether the window has room for the Inspector beside the terminal.
+    fn inspector_fits(&self) -> bool {
+        inspector::fits(self.window.0, self.font_size)
+    }
+
+    fn inspector_shown(&self) -> bool {
+        self.inspector_open && self.inspector_fits()
+    }
+
+    fn inspected(&self) -> Option<&Session> {
+        self.inspector_shown()
+            .then(|| self.current().and_then(Workspace::current))
+            .flatten()
+    }
+
+    /// When the elapsed time that the window shows changes next.
+    fn next_tick(&self) -> Option<Instant> {
+        let session = self.inspected()?;
+        if session.exit.is_none() && session.status == Status::Idle {
+            return None;
+        }
+        let since = session.status_since?;
+        Some(inspector::next_change(since, (self.clock)()))
     }
 
     fn has_modal_open(&self) -> bool {
@@ -1745,6 +1806,7 @@ impl Hangar {
             font_size,
             workspace_sort: self.workspace_sort,
             features: self.features,
+            inspector_open: self.inspector_open,
         }
     }
 
@@ -1912,7 +1974,7 @@ impl Hangar {
                 let next = resolved_session_update(session, exit, report, detected_claude);
                 (
                     session.exit,
-                    (session.program, session.status),
+                    (session.program, session.status, session.reported),
                     session.block_kind,
                     session.task_title.as_deref(),
                     session.task_message.as_deref(),
@@ -1925,7 +1987,7 @@ impl Hangar {
                     session.restored_status_pending,
                 ) != (
                     next.exit,
-                    (next.program, next.status),
+                    (next.program, next.status, next.reported),
                     next.block_kind,
                     next.task_title.as_deref(),
                     next.task_message.as_deref(),
@@ -1963,8 +2025,10 @@ impl Hangar {
             let status_changed = prev_status != next.status;
             let name_changed = prev_name != next.session_name;
             let seq = status_changed.then(|| self.next_activity_seq());
+            let now = (self.clock)();
             let ws = &mut self.workspaces[ws_idx];
             let session = &mut ws.sessions[tab_idx];
+            restart_status_clock(session, &next, now);
             session.exit = next.exit;
             session.program = next.program;
             session.status = next.status;
@@ -2493,6 +2557,40 @@ fn window(
             if state.with(|h| h.app_settings_open && h.rush_query == query) {
                 set_state.update(|h| h.rush_version = version);
             }
+        });
+        let (ticked, ticks) = cx.channel::<()>();
+        let ticker = inspector::Ticker::start(move || {
+            ticked.send(());
+        });
+        let (counted, counts) = cx.channel::<(PathBuf, Option<inspector::Changes>)>();
+        let counter = inspector::ChangesWorker::start(move |folder, changes| {
+            counted.send((folder, changes));
+        });
+        let asked_tick = std::cell::Cell::new(None);
+        let asked_folder = RefCell::new(None::<PathBuf>);
+        effect(move || {
+            let (tick, folder) = state.with(|h| {
+                let folder = h.inspected().and_then(|session| session.path.clone());
+                (h.next_tick(), folder)
+            });
+            if asked_tick.replace(tick) != tick {
+                ticker.at(tick);
+            }
+            if *asked_folder.borrow() != folder {
+                asked_folder.replace(folder.clone());
+                counter.want(folder);
+            }
+        });
+        cx.receive(ticks, move |()| set_state.update(|_| {}));
+        cx.receive(counts, move |(folder, changes)| {
+            set_state.update(|h| match changes {
+                Some(changes) => {
+                    h.changes.insert(folder, changes);
+                }
+                None => {
+                    h.changes.remove(&folder);
+                }
+            });
         });
         if sessions.is_daemon_connected() {
             let layout_sessions = Rc::clone(&sessions);
@@ -3326,6 +3424,7 @@ fn snapshot_live_session(session: &mut Session, sessions: &Sessions) {
         report.as_ref(),
         detected_claude.as_ref(),
     );
+    restart_status_clock(session, &next, Instant::now());
     session.exit = next.exit;
     session.program = next.program;
     session.status = next.status;
@@ -4008,6 +4107,32 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
     })
 }
 
+/// Opens or closes the Tab Inspector. In a window without room for it, and
+/// so with the button off, it does nothing.
+fn set_inspector((_, set_state): Shared, ui: &Ui, open: Option<bool>) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut shown = None;
+        set_state.update(|hangar| {
+            if hangar.inspector_fits() {
+                hangar.inspector_open = open.unwrap_or(!hangar.inspector_open);
+            }
+            shown = hangar.shown_live();
+        });
+        if let Some(sessions) = &ui {
+            sessions.focus(shown);
+        }
+    })
+}
+
+pub(crate) fn toggle_inspector(shared: Shared, ui: &Ui) -> Action {
+    set_inspector(shared, ui, None)
+}
+
+pub(crate) fn close_inspector(shared: Shared, ui: &Ui) -> Action {
+    set_inspector(shared, ui, Some(false))
+}
+
 /// Toggles the Telemetry & Concurrency Gate Control panel.
 fn toggle_telemetry((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
@@ -4031,7 +4156,7 @@ fn toggle_telemetry((state, set_state): Shared, ui: &Ui) -> Action {
 }
 
 /// Closes the Telemetry panel and returns keyboard focus to the terminal.
-fn close_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
+pub(crate) fn close_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
@@ -4379,6 +4504,7 @@ fn shortcuts(
         ),
         Shortcut::new(key("k"), command, clear_terminal(shared, ui)),
         Shortcut::new(key(","), command, open_app_settings(shared, ui)),
+        Shortcut::new(key("i"), command, toggle_inspector(shared, ui)),
         Shortcut::new(key("m"), command_shift, toggle_telemetry(shared, ui)),
         Shortcut::new(key("M"), command_shift, toggle_telemetry(shared, ui)),
         Shortcut::new(Key::ArrowLeft, command, to(Hangar::previous_tab)),
@@ -6217,6 +6343,13 @@ mod tests {
         ])
     }
 
+    /// `hangar` with the Inspector open, in a window with room for it.
+    fn inspecting(mut hangar: Hangar) -> Hangar {
+        hangar.window = (1280., 800.);
+        hangar.inspector_open = true;
+        hangar
+    }
+
     #[test]
     fn session_name_is_the_last_folder_part() {
         let at = |folder: &str| Session::new(folder, None, Program::Shell, Status::Idle);
@@ -6247,6 +6380,7 @@ mod tests {
     #[test]
     fn a_restored_tab_has_its_folder_name_and_no_shell() {
         let saved = Saved {
+            inspector_open: false,
             selected: 0,
             workspaces: vec![SavedWorkspace {
                 name: "a".to_owned(),
@@ -6601,7 +6735,9 @@ mod tests {
                 "⌘J",
                 "Next waiting",
                 "⌘F",
-                "Find"
+                "Find",
+                "⌘I",
+                "Inspector"
             ]
         );
     }
@@ -6984,6 +7120,7 @@ mod tests {
     #[test]
     fn restored_normalizes_pinned_tabs_to_front_and_preserves_selection() {
         let saved = Saved {
+            inspector_open: false,
             selected: 0,
             workspaces: vec![SavedWorkspace {
                 name: "w".to_owned(),
@@ -7040,6 +7177,7 @@ mod tests {
     #[test]
     fn restored_initializes_claude_program_status_summary_and_rejects_unsafe_id() {
         let saved = Saved {
+            inspector_open: false,
             selected: 0,
             workspaces: vec![SavedWorkspace {
                 name: "w".to_owned(),
@@ -7363,6 +7501,7 @@ mod tests {
             "selected": 0,
             "font_size": 15.0,
             "workspace_sort": "name",
+            "inspector_open": true,
             "features": { "auto_nudge": true },
             "workspaces": [
                 {
@@ -7458,7 +7597,7 @@ mod tests {
 
     #[test]
     fn app_and_tab_settings_dialogs_open_and_toggle_flags() {
-        let mut rt = Runtime::new(app(|| {}, hangar())).unwrap();
+        let mut rt = Runtime::new(app(|| {}, inspecting(hangar()))).unwrap();
         // Open App Settings via sidebar Settings button.
         rt.activate("app-settings-button").unwrap();
         assert!(rt.dom().by_id("app-settings-dialog").is_some());
@@ -7466,7 +7605,7 @@ mod tests {
         rt.activate("app-settings-close").unwrap();
         assert!(rt.dom().by_id("app-settings-dialog").is_none());
 
-        // Open Tab Settings via Context Row Auto-Ask pill.
+        // Open Tab Settings via the Auto-Ask pill of the Inspector.
         rt.activate("info-auto-nudge").unwrap();
         assert!(rt.dom().by_id("tab-settings-dialog").is_some());
         assert!(rt.dom().by_id("tab-settings-session-title").is_some());
@@ -7634,7 +7773,8 @@ mod tests {
             position: (100., 100.),
         });
         app_badges.tab_list = true;
-        let mut rt = Runtime::new(app(|| {}, app_badges)).unwrap();
+        app_badges.workspaces[0].sessions[0].reported = true;
+        let mut rt = Runtime::new(app(|| {}, inspecting(app_badges))).unwrap();
         assert!(rt.dom().by_id("osc7501-kind").is_some());
         assert!(rt.dom().by_id("osc7501-progress").is_some());
         assert!(rt.dom().by_id("info-active-cmds").is_some());

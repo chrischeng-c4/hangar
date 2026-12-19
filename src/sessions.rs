@@ -431,6 +431,9 @@ impl Sessions {
         session.task_summary = task_summary;
         session.progress = progress;
         session.subtasks = info.status.as_ref().map_or(0, |r| r.subtasks);
+        session.reported = info.status.is_some();
+        // The daemon keeps no time of the change, so it counts from here.
+        session.status_since = session.reported.then(Instant::now);
         session
     }
 

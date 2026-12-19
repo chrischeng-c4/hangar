@@ -170,7 +170,7 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與�
 - `working`、`blocked`、`idle` 在 shell 提示符號（OSC 133 A）、程式結束時移除。zsh 預設不送 OSC 133，
   所以送出回報的 job 消失、或 shell 回到前景時也會移除。
 - 回報是不可信的輸入：超過規格限制、base64 解不開或含控制字元的回報整筆丟棄；寫回 PTY 的只有查詢回覆。
-  `title`、`msg`、`progress` 驗證後會顯示在資訊列。
+  `title`、`msg`、`progress` 驗證後會顯示在 Inspector。
 
 ## 從 Claude Code 執行互動指令
 
@@ -198,7 +198,7 @@ Hangar 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，讓
 - 路徑長度上限、退回行為等細節見 [docs/rush-runtime.md](docs/rush-runtime.md)。
 
 - 頂部列右側的 `sys-capsule`（`CPU · Mem`，GPU ≥ 20% 或可用磁碟 < 60 GB 時動態追加）與 `rush` 膠囊均可點擊或按 `⌘⇧M` 切換遙測面板（按 `Esc` 回到終端機）；主機資源採 2 秒週期與 deadband 節流，不觸發非必要重繪或磁碟寫入。
-- 資訊列會顯示資料夾路徑、git branch、目前分頁執行中的子命令數量、程序樹資源（程序數／CPU%／記憶體），以及 OSC 7501 任務摘要／進度。
+- 資訊列只顯示資料夾路徑、git branch 與 Inspector 按鈕。程式種類、session 名稱、狀態與經過時間、任務與進度、子任務、變更行數、程序樹資源（程序數／CPU%／記憶體）與 Auto-Ask 在右側的 Inspector（`⌘I`，見 [Tab Inspector](docs/inspector.md)）。終端機會少於 60 欄時（預設字型下視窗寬度小於 1116 px），Inspector 自動隱藏。
 - 遙測面板的 Host Hardware（CPU／Apple GPU／Memory／Disk）、Session Swarm Resources（固定 6 列）、Top Command Forms（固定 10 列）與 Fallback Reasons（固定 5 列）皆採用固定節點槽位虛擬化，捲動或即時更新時不改變 MicroDOM 拓撲。
 
 限制：判斷「哪個 job 送的」用的是讀到回報當下的前景 process group。送完回報立刻結束的程式可能被算成
@@ -221,6 +221,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | `⌘↑` `⌘↓` | 上一個、下一個 workspace |
 | `⌘⇧↑` `⌘⇧↓` | 將目前 workspace 在側欄上移／下移排序 |
 | `⌘J` | 跳到下一個等待中（`Waiting`）的 session |
+| `⌘I` | 開啟／關閉分頁右側的 Inspector |
 | `⌘⇧M` | 開啟／關閉系統資源與 Rush 遙測面板（開啟時按 `Esc` 關閉） |
 | `⌘F`、`⌘G`、`⌘⇧G` | 開啟終端機搜尋列、跳到下一個／上一個符合項目（搜尋列內可用 `Enter` / `Shift+Enter` / `Esc`） |
 | `⌘+`（`⌘=`）、`⌘-`、`⌘0` | 放大、縮小、重設終端機字體大小（亦支援觸控板雙指捏合縮放） |

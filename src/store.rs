@@ -111,6 +111,9 @@ pub(crate) struct Saved {
     pub workspace_sort: SortOrder,
     #[serde(default, skip_serializing_if = "GlobalFeatureFlags::is_default")]
     pub features: GlobalFeatureFlags,
+    /// Whether the Tab Inspector is open. A file of an older version has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspector_open: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +387,7 @@ mod tests {
 
     fn saved(selected: usize) -> Saved {
         Saved {
+            inspector_open: false,
             selected,
             workspaces: vec![SavedWorkspace {
                 name: "home".to_owned(),

@@ -635,11 +635,10 @@ fn claude_tabs_auto_resume_in_background_and_restore_status_while_plain_shell_st
 
     // Visible Claude tab received `claude --resume <vis_id>` and shows restored status/summary/session_name.
     see(&mut window, 0, &format!("got:claude --resume {vis_id}"));
+    window.inspect();
     let visible_texts = window.texts();
-    assert!(
-        visible_texts.contains("Waiting for reply"),
-        "restored status shown before OSC 7501:\n{visible_texts}"
-    );
+    // Without a report the Inspector shows no state; the tab keeps its own.
+    assert!(!window.has("inspector-status"), "{visible_texts}");
     assert!(
         visible_texts.contains("Approve schema change"),
         "restored task_summary shown before OSC 7501:\n{visible_texts}"
@@ -743,6 +742,7 @@ fn live_status_and_task_summary_persist_and_restore_across_restart() {
         },
         file.clone(),
     );
+    window.inspect();
     window.see("emitted");
     window.wait("waiting status", |w| {
         w.texts().contains("Waiting for reply")
@@ -756,8 +756,10 @@ fn live_status_and_task_summary_persist_and_restore_across_restart() {
     // Reopen with a quiet shell (no OSC 7501 yet): UI immediately restores Waiting + Need review.
     let mut reopened = open(&file);
     reopened.window.see("at:");
+    reopened.window.resize(1280., 800.);
     let texts = reopened.window.texts();
-    assert!(texts.contains("Waiting for reply"), "{texts}");
+    // Without a report there is no state line; the task is kept.
+    assert!(!reopened.window.has("inspector-status"), "{texts}");
     assert!(texts.contains("Need review"), "{texts}");
 }
 
