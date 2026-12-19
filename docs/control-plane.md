@@ -203,7 +203,7 @@ The CLI waits on the connection. The GUI stays responsive and ordinary control r
 
 Hangar never submits an additional chat message. Claude Code itself controls what happens after a `!` command. With Claude Code 2.1.351 in an isolated `--bare` session, a local test endpoint received the command and its status in the next model request for success, failure and cancellation. Neither the TTY prompt, the typed test value nor the command output appeared in that request. Other clients and versions may handle shell results differently. Keep credentials out of the command itself.
 
-Temporary tabs do not enter saved layouts, session restore or the undo stack. They always have Auto-Ask disabled and reject control-plane reads, messages and input. The user should enter credentials in the PTY only. When the temporary tab closes, Hangar restores the caller only if the temporary tab is still selected.
+Temporary tabs do not enter saved layouts, session restore or the undo stack. They always have Auto-Ask disabled. `tab.status` is the only control method that may name one: every other method, including `tab.close`, `tab.focus`, `tab.move` and `tab.wait`, is refused. To cancel, close the tab in the window or end the `hangar tty` process. The user should enter credentials in the PTY only. When the temporary tab closes, Hangar restores the caller only if the temporary tab is still selected.
 
 ### Workflow 1: GitLab Group / Multi-Repo `1+N` Orchestration
 

@@ -127,32 +127,49 @@ pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
             .enumerate()
             .map(|(i, p)| {
                 if i != app.profile_index && hidden > 0 {
-                    format!("{} · {hidden}", short(&p.profile.name, 6))
+                    format!("{} · {hidden}", p.profile.name)
                 } else {
                     p.profile.name.clone()
                 }
             })
             .collect();
-        if let Some(view) = SegmentedControl::new("profile-switch", "Profiles")
-            .width(196.)
-            .single_line_labels(true)
-            // The fill shows the selection; a check mark would cut "Default".
-            .show_selected_icon(false)
-            .choices([
-                SegmentedChoice::new("profile-0", &names[0], switch(state, ui, 0)),
-                SegmentedChoice::new("profile-1", &names[1], switch(state, ui, 1)),
-            ])
-            .single(
-                dialog::theme(),
-                if app.profile_index == 0 {
-                    "profile-0"
-                } else {
-                    "profile-1"
-                },
+        // Drawn here: Surface's segmented control labels are in the terminal
+        // font, which cuts "Default".
+        let segment = |index: usize| {
+            let selected = app.profile_index == index;
+            let mut style = Style::row()
+                .height(Length::Px(32.))
+                .width(Length::Px(97.))
+                .radius(16.)
+                .align(Align::Center)
+                .justify(Align::Center)
+                .state_layer(ON_SURFACE);
+            if selected {
+                style = style.background(SECONDARY_CONTAINER);
+            }
+            let ink = if selected {
+                ON_SECONDARY_CONTAINER
+            } else {
+                ON_SURFACE
+            };
+            View::new(
+                Node::new(Role::Radio, &names[index])
+                    .id(format!("profile-{index}"))
+                    .checked(selected)
+                    .styled(style),
             )
-        {
-            items.push(view);
-        }
+            .children([medium(&names[index], 13., ink)])
+            .cursor(CursorStyle::Pointer)
+            .on_press(switch(state, ui, index))
+        };
+        items.push(group(
+            "Profiles",
+            Style::row()
+                .width(Length::Px(196.))
+                .radius(16.)
+                .border(1., OUTLINE),
+            [segment(0), segment(1)],
+        ));
     }
     if items.is_empty() {
         items.push(
@@ -283,8 +300,7 @@ fn menu(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let opts = MenuAtOptions::new("profile-menu", "Profiles", (12., 88.))
         .with_viewport(app.window.0, app.window.1)
         .with_preferred_width(240.);
-    let content = group("", Style::column().width(Length::Px(240.)), rows);
-    context_menu_custom(dialog::theme(), opts, [content], close(state, ui))
+    context_menu_custom(dialog::theme(), opts, rows, close(state, ui))
         .modal_initial_focus(format!("profile-pick-{}", app.profile_index))
 }
 

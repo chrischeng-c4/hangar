@@ -677,7 +677,18 @@ fn a_temporary_tty_tab_has_its_id_in_its_environment() {
         .find(|tab| tab["session_name"] == "Interactive TTY")
         .expect("the temporary tab");
     assert_eq!(written.trim_end(), tab_id(&tty));
-    window.ok("tab.close", json!({ "session_id": tty["tab_id"] }));
+    let index = window
+        .tabs()
+        .iter()
+        .position(|tab| tab["session_name"] == "Interactive TTY")
+        .unwrap();
+    window.harness.draw();
+    window
+        .harness
+        .runtime_mut()
+        .activate(&format!("close-{index}"))
+        .unwrap();
+    window.harness.draw();
     let result = window.pump(move || waiter.join().expect("waiter"));
     assert_eq!(result.expect("tty.run")["cancelled"], true);
 }

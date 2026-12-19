@@ -22,7 +22,7 @@
 ./scripts/hive-preview mcp
 ```
 
-試跑資料位於 `~/Library/Application Support/hangar/hive-preview/`。一般安裝使用另外的資料目錄。關閉視窗時可以選擇保留背景工作，或在確認工作已經完成後停止這個試跑實例。
+試跑資料位於 `~/Library/Application Support/hangar-hive/`。一般安裝使用另外的資料目錄。關閉視窗時可以選擇保留背景工作，或在確認工作已經完成後停止這個試跑實例。
 
 ## 第一次設定
 

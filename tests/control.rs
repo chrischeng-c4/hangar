@@ -1523,9 +1523,6 @@ fn tty_exits_cancels_and_restores_only_its_own_focus() {
     }
     let child = start_tty(&win, dir.path(), caller, "touch ready; read x");
     let tty_id = wait_for_tty(&mut win, &dir.path().join("ready"));
-    let other = win.rpc_ok("tab.open", json!({}))["session_id"]
-        .as_u64()
-        .unwrap();
     for method in ["tab.close", "tab.focus", "tab.move", "tab.pin", "tab.wait"] {
         let error = win
             .rpc(method, json!({"session_id":tty_id,"delta":-1}))
@@ -1543,18 +1540,27 @@ fn tty_exits_cancels_and_restores_only_its_own_focus() {
     win.harness.draw();
     win.harness
         .runtime_mut()
+        .activate(&format!("session-{index}"))
+        .unwrap();
+    win.harness.draw();
+    win.harness
+        .runtime_mut()
         .activate(&format!("close-{index}"))
         .unwrap();
     win.harness.draw();
     let result = tty_result(&mut win, child, 130);
     assert!(result.contains("cancel"), "{result}");
     assert_eq!(
-        win.rpc_ok("tab.status", json!({"session_id":other}))["active"],
+        win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
         true
     );
     assert_eq!(win.rpc_ok("tab.closed", json!({}))["closed"], json!([]));
     let mut abandoned = start_tty(&win, dir.path(), caller, "touch waiting; read x");
     let temp_id = wait_for_tty(&mut win, &dir.path().join("waiting"));
+    // The person went to another tab; losing the caller keeps them there.
+    let other = win.rpc_ok("tab.open", json!({}))["session_id"]
+        .as_u64()
+        .unwrap();
     abandoned.kill().unwrap();
     abandoned.wait().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1566,7 +1572,7 @@ fn tty_exits_cancels_and_restores_only_its_own_focus() {
         win.harness.take_wake(Duration::from_millis(20));
     }
     assert_eq!(
-        win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
+        win.rpc_ok("tab.status", json!({"session_id":other}))["active"],
         true
     );
 }

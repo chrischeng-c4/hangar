@@ -295,7 +295,13 @@ fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V
                     .gap(14.)
                     .width(Length::Px(width))
                     .radius(22.)
-                    .background(DIALOG),
+                    .background(DIALOG)
+                    .absolute(Insets {
+                        left: Length::Px((size.0 - width) / 2.),
+                        top: Length::Px((size.1 - 260.).max(0.) / 2.),
+                        right: Length::Auto,
+                        bottom: Length::Auto,
+                    }),
             ),
     )
     .children(lines);
