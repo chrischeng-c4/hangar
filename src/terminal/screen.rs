@@ -771,19 +771,24 @@ const MAX_LINK_URI: usize = 2048;
 struct Links {
     runs: Vec<LinkRun>,
     addressed: usize,
-    /// The address of the last run, also when it was not kept.
+    /// The address of the last run, also when it was not kept, and where the
+    /// cell's copy of it is: the cells of one link share it.
     last: String,
+    last_at: usize,
 }
 
 impl Links {
     fn add(&mut self, row: u16, column: u16, uri: &str) {
         if let Some(run) = self.runs.last_mut() {
-            if run.row == row && run.end + 1 == column && self.last == uri {
+            let same = self.last_at == uri.as_ptr() as usize || self.last == uri;
+            if run.row == row && run.end + 1 == column && same {
+                self.last_at = uri.as_ptr() as usize;
                 run.end = column;
                 return;
             }
         }
         uri.clone_into(&mut self.last);
+        self.last_at = uri.as_ptr() as usize;
         // Over a limit the run stays, without an address: the cells are still
         // a link, and must not be read as the text they show.
         let kept = uri.len() <= MAX_LINK_URI && self.addressed < MAX_LINKS;

@@ -1073,7 +1073,7 @@ impl Live {
     }
 
     fn pointer_down(&self, input: PointerInput) {
-        let (pos, col, row, mouse_mode, sgr_mouse) = {
+        let (screen, pos, col, row, mouse_mode, sgr_mouse) = {
             let shown = self.shown.borrow();
             let (row, col) = cells::cell_at(
                 &shown.snapshot,
@@ -1083,6 +1083,7 @@ impl Live {
             );
             let pos = cells::position(&shown.snapshot, row, col);
             (
+                Arc::clone(&shown.snapshot),
                 pos,
                 col,
                 row,
@@ -1094,7 +1095,9 @@ impl Live {
         // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
         // even inside a TUI with mouse reporting enabled.
         if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
-            if let Some(target) = links::detect_at(self.transport.as_ref(), &self.folder(), pos) {
+            let found =
+                links::detect_shown_at(self.transport.as_ref(), &screen, &self.folder(), pos);
+            if let Some(target) = found {
                 let mut shown = self.shown.borrow_mut();
                 shown.gesture = Some(PointerGesture::CmdClick {
                     origin: input.position,

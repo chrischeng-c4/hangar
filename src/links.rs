@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::input;
-use crate::terminal::{Color, LinkRun, LogicalLine, Position, Snapshot};
+use crate::terminal::{Cell, Color, LinkRun, LogicalLine, Position, Snapshot};
 use crate::transport::SessionTransport;
 
 /// Maximum logical lines to scan above or below the clicked row when extracting
@@ -27,20 +27,31 @@ pub enum LinkTarget {
 /// Detects a URL, existing file path, or `! <shell command>` block under `pos`
 /// in `terminal`, reconstructing wrapped logical lines so multi-row URLs,
 /// paths, and bang commands stay intact.
-pub fn detect_at(
+#[cfg(test)]
+pub(crate) fn detect_at(
     transport: &dyn SessionTransport,
+    cwd: &Path,
+    pos: Position,
+) -> Option<LinkTarget> {
+    detect_shown_at(transport, &transport.snapshot(), cwd, pos)
+}
+
+/// [`detect_at`] for a `pos` on the screen as `shown` has it. An OSC 8 link is
+/// read from `shown`: output since then cannot put another one under `pos`.
+pub(crate) fn detect_shown_at(
+    transport: &dyn SessionTransport,
+    shown: &Snapshot,
     cwd: &Path,
     pos: Position,
 ) -> Option<LinkTarget> {
     // A link of the program's own goes where it says, not where its text
     // does: it is decided here, with no fall back to the text.
-    let snapshot = transport.snapshot();
-    let top = snapshot.history.saturating_sub(snapshot.scroll_offset);
+    let top = shown.history.saturating_sub(shown.scroll_offset);
     if let Some(row) = pos.line.checked_sub(top) {
-        if let Some(index) = snapshot.links.iter().position(|run| {
+        if let Some(index) = shown.links.iter().position(|run| {
             usize::from(run.row) == row && (run.start..=run.end).contains(&pos.column)
         }) {
-            return linked_url(&snapshot, index).map(LinkTarget::Url);
+            return linked_url(shown, index).map(LinkTarget::Url);
         }
     }
     let logical = transport.logical_line(pos.line)?;
@@ -69,41 +80,126 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
         return None;
     }
     let goes_on = |first: &LinkRun, next: &LinkRun| {
-        first.uri == next.uri && only_blanks_between(snapshot, first, next)
+        (first.uri == next.uri)
+            .then(|| broken_between(snapshot, first, next))
+            .flatten()
     };
-    let mut from = index;
-    while from > 0 && goes_on(&runs[from - 1], &runs[from]) {
+    let (mut from, mut to, mut wrapped) = (index, index, false);
+    while from > 0 {
+        let Some(soft) = goes_on(&runs[from - 1], &runs[from]) else {
+            break;
+        };
+        wrapped |= soft;
         from -= 1;
     }
-    let mut to = index;
-    while to + 1 < runs.len() && goes_on(&runs[to], &runs[to + 1]) {
+    while to + 1 < runs.len() {
+        let Some(soft) = goes_on(&runs[to], &runs[to + 1]) else {
+            break;
+        };
+        wrapped |= soft;
         to += 1;
     }
     let text = |run: &LinkRun| {
         let mut text = String::new();
         for cell in &snapshot.row(run.row)[usize::from(run.start)..=usize::from(run.end)] {
+            if cell.character != ' ' && crate::cells::unseen(cell) {
+                return None;
+            }
             if cell.character != '\0' {
                 text.push(cell.character);
                 text.extend(cell.extra.as_deref());
             }
         }
-        text
+        Some(text)
     };
-    // One link over several rows, or the same address more than once.
-    let parts: Vec<String> = runs[from..=to].iter().map(text).collect();
-    (parts.concat() == uri || parts.iter().all(|part| part == uri)).then(|| uri.to_owned())
+    // One link over several rows, or the same address on lines of its own.
+    let parts: Vec<String> = runs[from..=to].iter().map(text).collect::<Option<_>>()?;
+    let whole = parts.concat() == uri || (!wrapped && parts.iter().all(|part| part == uri));
+    (whole && stands_alone(snapshot, &runs[from], &runs[to], uri)).then(|| uri.to_owned())
 }
 
-/// Whether `next` is on the same row as `first` or on the row below, with
-/// nothing but blanks from the end of the one to the start of the other.
-fn only_blanks_between(snapshot: &Snapshot, first: &LinkRun, next: &LinkRun) -> bool {
+/// Whether `next` goes on from `first` over a broken line: the terminal
+/// wrapped the row, or the program broke it near the right edge and indented
+/// the rest. `Some(true)` for a wrap.
+fn broken_between(snapshot: &Snapshot, first: &LinkRun, next: &LinkRun) -> Option<bool> {
+    let blank = |cells: &[Cell]| cells.iter().all(|cell| cell.character == ' ');
+    if next.row != first.row + 1
+        || !blank(&snapshot.row(first.row)[usize::from(first.end) + 1..])
+        || !blank(&snapshot.row(next.row)[..usize::from(next.start)])
+    {
+        return None;
+    }
+    let columns = snapshot.size.columns;
+    // A wide character that did not fit leaves the last column empty.
+    if snapshot.row_wrapped(first.row) && next.start == 0 && first.end + 2 >= columns {
+        return Some(true);
+    }
+    (next.start > 0 && near_the_edge(first.end, columns)).then_some(false)
+}
+
+fn near_the_edge(last_column: u16, columns: u16) -> bool {
+    last_column.saturating_add(BREAK_MARGIN) + 1 >= columns
+}
+
+/// Whether nothing around the link from `first` to `last` reads as more of the
+/// address: what the user sees as one address must not open as a part of it.
+fn stands_alone(snapshot: &Snapshot, first: &LinkRun, last: &LinkRun, uri: &str) -> bool {
     let columns = usize::from(snapshot.size.columns);
-    let start = |run: &LinkRun| usize::from(run.row) * columns + usize::from(run.start);
-    next.row <= first.row + 1
-        && snapshot.cells
-            [usize::from(first.row) * columns + usize::from(first.end) + 1..start(next)]
-            .iter()
-            .all(|cell| cell.character == ' ')
+    let cells = &snapshot.cells;
+    let wraps = |row: usize| snapshot.row_wrapped(row as u16);
+
+    let mut before = Vec::new();
+    let mut at = usize::from(first.row) * columns + usize::from(first.start);
+    while at > 0 && (at % columns != 0 || wraps(at / columns - 1)) {
+        at -= 1;
+        match cells[at].character {
+            '\0' => {}
+            c if ends_address(c) => break,
+            c => before.push(c),
+        }
+    }
+    let before: String = before.into_iter().rev().collect();
+
+    let mut after = String::new();
+    let mut at = usize::from(last.row) * columns + usize::from(last.end) + 1;
+    while at % columns != 0 || wraps(at / columns - 1) {
+        if at == cells.len() {
+            // It goes on below the view.
+            return false;
+        }
+        match cells[at].character {
+            '\0' => {}
+            c if ends_address(c) => break,
+            c => after.push(c),
+        }
+        at += 1;
+    }
+
+    let below = last.row + 1;
+    if !wraps(usize::from(last.row))
+        && below < snapshot.size.rows
+        && near_the_edge(last.end, snapshot.size.columns)
+        && reads_as_more_of_an_address(&snapshot.row_text(below))
+    {
+        return false;
+    }
+    if before.is_empty() && after.is_empty() {
+        return true;
+    }
+    find_url_at(&format!("{before}{uri}{after}"), before.len()).as_deref() == Some(uri)
+}
+
+/// Whether `row` is indented and starts like the rest of an address.
+fn reads_as_more_of_an_address(row: &str) -> bool {
+    row.starts_with(' ')
+        && row.split_whitespace().next().is_some_and(|word| {
+            !word.starts_with("http") && word.contains(['/', '?', '&', '=', '%', '#'])
+        })
+}
+
+/// A character that no address in the text goes past.
+fn ends_address(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
 }
 
 /// A character that a reader cannot see, or that changes the order in which
@@ -145,7 +241,7 @@ fn cut_by_program(
         .1
         .column;
     if next >= snapshot.history + usize::from(snapshot.size.rows)
-        || last_column.saturating_add(BREAK_MARGIN) + 1 < columns
+        || !near_the_edge(last_column, columns)
     {
         return false;
     }
@@ -159,10 +255,7 @@ fn cut_by_program(
             column: columns - 1,
         },
     );
-    row.starts_with(' ')
-        && row.split_whitespace().next().is_some_and(|word| {
-            !word.starts_with("http") && word.contains(['/', '?', '&', '=', '%', '#'])
-        })
+    reads_as_more_of_an_address(&row)
 }
 
 /// Detects a URL or existing file path at `char_index` within a logical line.
@@ -245,9 +338,7 @@ fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
         }
         let raw_end = line[start..]
             .char_indices()
-            .find(|&(_, c)| {
-                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
-            })
+            .find(|&(_, c)| ends_address(c))
             .map_or(line.len(), |(idx, _)| start + idx);
         let candidate = trim_url_trailing(&line[start..raw_end]);
         let end = start + candidate.len();

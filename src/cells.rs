@@ -98,6 +98,12 @@ fn resolve(color: terminal::Color, default: Color) -> Color {
     }
 }
 
+/// Whether the text of `cell` has the color of its background.
+pub(crate) fn unseen(cell: &terminal::Cell) -> bool {
+    resolve(cell.foreground, look::TERMINAL_FOREGROUND)
+        == resolve(cell.background, look::TERMINAL_BACKGROUND)
+}
+
 /// Two parts of `color` and one part of `toward`.
 fn dim(color: Color, toward: Color) -> Color {
     let mix = |a: u8, b: u8| ((2 * u16::from(a) + u16::from(b)) / 3) as u8;
