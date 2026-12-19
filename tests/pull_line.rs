@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hangar::pull_line::{found_words, quiet_words, safe_link, title_line, PullLines};
+use hangar::pull_line::{found_words, line_for, quiet_words, safe_link, title_line, PullLines};
 use hangar::pull_request::{
     ChecksState, Clock, Lookup, Provider, PullRequest, Quiet, ReviewState, Settings,
 };
@@ -356,8 +356,15 @@ fn fast_selection_of_many_tabs_starts_one_request_for_the_last_one() {
     let glab = Stub::new(&scratch, "glab");
     let clock = FakeClock::new();
     gh.respond("[]", "", 0);
+    // Each tab is another repository, so each one needs its own request.
     let tabs: Vec<PathBuf> = (0..10)
-        .map(|n| repo_folder(&scratch, &format!("tab-{n}"), "main"))
+        .map(|n| {
+            let folder = repo_folder(&scratch, &format!("tab-{n}"), "main");
+            let config = folder.join(".git/config");
+            let text = fs::read_to_string(&config).unwrap();
+            fs::write(&config, text.replace("owner/repo", &format!("owner/repo-{n}"))).unwrap();
+            folder
+        })
         .collect();
     let mut pulls = PullLines::start(settings(&gh, &glab, &clock), wake());
 
@@ -478,4 +485,56 @@ fn a_folder_without_a_checkout_has_no_line_and_no_request() {
     let mut pulls = PullLines::start(settings(&gh, &glab, &clock), wake());
     assert_eq!(pulls.ask(&plain, None).map(|l| l.lookup), Some(Lookup::None));
     assert_eq!(gh.calls(), 0);
+}
+
+#[test]
+fn a_link_on_another_scheme_or_host_is_not_a_button_in_the_window() {
+    let scratch = Scratch::new("links");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    let folder = repo_folder(&scratch, "repo", "main");
+    let mut pulls = PullLines::start(settings(&gh, &glab, &clock), wake());
+    for link in [
+        "http://github.com/owner/repo/pull/65",
+        "https://example.com/owner/repo/pull/65",
+    ] {
+        let body = format!(
+            r#"[{{"number":65,"title":"Inspector","url":"{link}","reviewDecision":"","statusCheckRollup":[]}}]"#
+        );
+        gh.respond(&body, "", 0);
+        clock.advance(Duration::from_secs(61));
+        pulls.ask(&folder, Some("main"));
+        pulls.settle();
+        let line = pulls.ask(&folder, Some("main")).expect("ready");
+        let Lookup::Found(found) = &line.lookup else {
+            panic!("expected a found pull request, got {:?}", line.lookup);
+        };
+        assert_eq!(found.link, None, "{link}");
+        assert_eq!(safe_link(found.link.as_deref(), &line.host), None);
+    }
+}
+
+#[test]
+fn an_answer_is_shown_only_for_the_selected_folder_and_branch() {
+    let scratch = Scratch::new("filter");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    gh.respond(GH_FOUND, "", 0);
+    let tab_a = repo_folder(&scratch, "tab-a", "main");
+    let tab_b = repo_folder(&scratch, "tab-b", "main");
+    let mut pulls = PullLines::start(settings(&gh, &glab, &clock), wake());
+    pulls.ask(&tab_a, Some("main"));
+    pulls.settle();
+    let answer = pulls.ask(&tab_a, Some("main"));
+    assert!(answer.is_some());
+
+    // A's answer is kept, but it is not shown for B, for another branch of A,
+    // or when no tab is selected.
+    assert!(line_for(answer.as_ref(), Some(&tab_a), Some("main")).is_some());
+    assert!(line_for(answer.as_ref(), Some(&tab_b), Some("main")).is_none());
+    assert!(line_for(answer.as_ref(), Some(&tab_a), Some("other")).is_none());
+    assert!(line_for(answer.as_ref(), None, None).is_none());
+    assert!(line_for(None, Some(&tab_a), Some("main")).is_none());
 }
