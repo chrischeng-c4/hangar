@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,9 +26,9 @@ use crate::live::SessionId;
 use crate::rush_bridge::TelemetrySnapshot;
 use crate::terminal::{
     Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
-    ProgramStatus, Prompt, Size, Snapshot,
+    ProgramStatus, Prompt, SearchMatch, Size, Snapshot,
 };
-use crate::transport::SessionTransport;
+use crate::transport::{SearchDone, SessionTransport};
 
 pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,6 +93,8 @@ impl Drop for SubscriptionHandle {
 pub struct DaemonClient {
     socket_path: PathBuf,
     conn: Mutex<RpcConn>,
+    /// It was said in the log that this `hangard` misses a request.
+    unsupported_noted: AtomicBool,
 }
 
 impl DaemonClient {
@@ -103,6 +106,7 @@ impl DaemonClient {
         let client = Self {
             socket_path,
             conn: Mutex::new(conn),
+            unsupported_noted: AtomicBool::new(false),
         };
         let hello = client.hello(DAEMON_PROTOCOL_VERSION)?;
         if hello.protocol_version != DAEMON_PROTOCOL_VERSION {
@@ -120,7 +124,11 @@ impl DaemonClient {
     pub fn connect_any_version(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref().to_path_buf();
         let conn = Mutex::new(RpcConn::connect(&socket_path)?);
-        Ok(Self { socket_path, conn })
+        Ok(Self {
+            socket_path,
+            conn,
+            unsupported_noted: AtomicBool::new(false),
+        })
     }
 
     /// Connects to `hangard` at `socket_path`, spawning a detached background
@@ -401,6 +409,60 @@ impl DaemonClient {
         expect_ok(self.request(DaemonRequest::AcknowledgeStatus { id })?)
     }
 
+    /// [`crate::terminal::Terminal::search`] in the daemon, on a connection
+    /// of its own, so that a long search holds up no other request. A daemon
+    /// that does not know the request finds nothing.
+    pub fn search(&self, id: SessionId, query: &str) -> io::Result<Vec<SearchMatch>> {
+        let request = DaemonRequest::Search {
+            id,
+            query: query.to_owned(),
+        };
+        match RpcConn::connect(&self.socket_path)?.call(&request)? {
+            DaemonResponse::Matches { matches } => Ok(matches),
+            DaemonResponse::Error { message } if message.starts_with("invalid request") => {
+                self.note_unsupported();
+                Ok(Vec::new())
+            }
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected search response: {other:?}"),
+            )),
+        }
+    }
+
+    /// False when the daemon does not know the request.
+    pub fn scroll_to_position(&self, id: SessionId, pos: Position) -> io::Result<bool> {
+        self.optional(DaemonRequest::ScrollToPosition { id, pos })
+    }
+
+    /// False when the daemon does not know the request.
+    pub fn clear_scrollback(&self, id: SessionId) -> io::Result<bool> {
+        self.optional(DaemonRequest::ClearScrollback { id })
+    }
+
+    /// A request that an earlier `hangard` of this protocol does not have.
+    fn optional(&self, request: DaemonRequest) -> io::Result<bool> {
+        match self.request(request)? {
+            DaemonResponse::Error { message } if message.starts_with("invalid request") => {
+                self.note_unsupported();
+                Ok(false)
+            }
+            response => expect_ok(response).map(|()| true),
+        }
+    }
+
+    /// Writes to the log once for each connection. True when it wrote.
+    fn note_unsupported(&self) -> bool {
+        let first = !self
+            .unsupported_noted
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        if first {
+            eprintln!("hangar: this hangard cannot search or clear the scrollback");
+        }
+        first
+    }
+
     pub fn close_session(&self, id: SessionId) -> io::Result<()> {
         expect_ok(self.request(DaemonRequest::CloseSession { id })?)
     }
@@ -573,6 +635,30 @@ pub struct DaemonSessionTransport {
     id: SessionId,
     cached_snapshot: Mutex<Arc<Snapshot>>,
     cached_pid: Mutex<Option<u32>>,
+    searches: Arc<Mutex<Searches>>,
+}
+
+/// The searches of one tab: one is on its way, and the newest of those that
+/// came since waits.
+#[derive(Default)]
+struct Searches {
+    next: Option<(String, SearchDone)>,
+    running: bool,
+}
+
+/// Asks the daemon until no query waits.
+fn run_searches(client: &DaemonClient, id: SessionId, searches: &Mutex<Searches>) {
+    loop {
+        let (query, done) = {
+            let mut searches = searches.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(next) = searches.next.take() else {
+                searches.running = false;
+                return;
+            };
+            next
+        };
+        done(client.search(id, &query).unwrap_or_default());
+    }
 }
 
 impl DaemonSessionTransport {
@@ -584,6 +670,7 @@ impl DaemonSessionTransport {
             id,
             cached_snapshot: Mutex::new(Arc::new(initial)),
             cached_pid: Mutex::new(initial_pid),
+            searches: Arc::default(),
         }
     }
 
@@ -680,6 +767,33 @@ impl SessionTransport for DaemonSessionTransport {
             .program_status(self.id)
             .map(|r| r.user_input_seq)
             .unwrap_or(0)
+    }
+
+    fn wait(&self) {
+        // The daemon owns the program and ends it.
+    }
+
+    fn search(&self, query: &str, done: SearchDone) {
+        let mut searches = self.searches.lock().unwrap_or_else(PoisonError::into_inner);
+        searches.next = Some((query.to_owned(), done));
+        if searches.running {
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        let shared = Arc::clone(&self.searches);
+        let id = self.id;
+        searches.running = thread::Builder::new()
+            .name("hangar-search".into())
+            .spawn(move || run_searches(&client, id, &shared))
+            .is_ok();
+    }
+
+    fn scroll_to_position(&self, pos: Position) {
+        let _ = self.client.scroll_to_position(self.id, pos);
+    }
+
+    fn clear_scrollback(&self) -> bool {
+        self.client.clear_scrollback(self.id).unwrap_or(false)
     }
 
     /// Rebuilds the line from the screen that is shown, so a `hangard` that
@@ -1054,6 +1168,15 @@ mod replay_tests {
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_secs(15), "{took:?}");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_missing_request_is_written_to_the_log_once() {
+        let (socket, _) = lossy("note");
+        let client = DaemonClient::connect(&socket).unwrap();
+        assert!(client.note_unsupported());
+        assert!(!client.note_unsupported());
+        std::fs::remove_file(socket).unwrap();
     }
 
     #[test]

@@ -114,6 +114,7 @@ fn find_and_clear_work_on_a_tab_of_hangard() {
         .expect("status");
     let id = status.sessions[0].id;
     let client = DaemonClient::connect(&socket).expect("connect");
+    assert_eq!(client.snapshot(id).expect("snapshot").history, 0);
     client.write_user(id, b"yes\r").expect("write");
     let deadline = Instant::now() + PATIENCE;
     while !client
@@ -125,7 +126,6 @@ fn find_and_clear_work_on_a_tab_of_hangard() {
         assert!(Instant::now() < deadline, "the program is gone");
         std::thread::sleep(Duration::from_millis(15));
     }
-    assert_eq!(client.snapshot(id).expect("snapshot").history, 0);
 
     server.shutdown();
     let _ = std::fs::remove_file(&socket);

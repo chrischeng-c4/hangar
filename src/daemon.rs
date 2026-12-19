@@ -30,7 +30,8 @@ use serde::{Deserialize, Serialize};
 use crate::live::SessionId;
 use crate::rush_bridge::{self, RushBridge, RushDirs, TelemetrySnapshot};
 use crate::terminal::{
-    DefaultColors, ExitStatus, Position, ProgramStatus, Prompt, Snapshot, SpawnOptions, Terminal,
+    DefaultColors, ExitStatus, Position, ProgramStatus, Prompt, SearchMatch, Snapshot,
+    SpawnOptions, Terminal,
 };
 use crate::transport::{self, InProcessTransport, SessionTransport};
 use crate::{folder, git_head, look, wake};
@@ -288,6 +289,17 @@ pub(crate) enum DaemonRequest {
     ProgramStatus {
         id: SessionId,
     },
+    Search {
+        id: SessionId,
+        query: String,
+    },
+    ScrollToPosition {
+        id: SessionId,
+        pos: Position,
+    },
+    ClearScrollback {
+        id: SessionId,
+    },
     PromptState {
         id: SessionId,
     },
@@ -337,6 +349,7 @@ pub(crate) enum DaemonResponse {
     Text { text: String },
     ProgramStatus(ProgramStatusReply),
     Prompt { prompt: Prompt },
+    Matches { matches: Vec<SearchMatch> },
     Telemetry { snapshot: Option<TelemetrySnapshot> },
     ShutdownAck,
 }
@@ -1494,6 +1507,32 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             };
             DaemonResponse::ProgramStatus(session.status_reply())
         }
+        DaemonRequest::Search { id, query } => match state.get_managed(id) {
+            Some(session) => DaemonResponse::Matches {
+                matches: session.transport.terminal().search(&query),
+            },
+            None => DaemonResponse::Error {
+                message: format!("unknown session {id}"),
+            },
+        },
+        DaemonRequest::ScrollToPosition { id, pos } => match state.get_managed(id) {
+            Some(session) => {
+                session.transport.scroll_to_position(pos);
+                DaemonResponse::Ok
+            }
+            None => DaemonResponse::Error {
+                message: format!("unknown session {id}"),
+            },
+        },
+        DaemonRequest::ClearScrollback { id } => match state.get_managed(id) {
+            Some(session) => {
+                session.transport.clear_scrollback();
+                DaemonResponse::Ok
+            }
+            None => DaemonResponse::Error {
+                message: format!("unknown session {id}"),
+            },
+        },
         DaemonRequest::AcknowledgeStatus { id } => {
             let Some(session) = state.get_managed(id) else {
                 return DaemonResponse::Error {
