@@ -1,10 +1,10 @@
 //! Git never checks out or commits in the caller's checkout. Each write worker
 //! produces a commit on a detached worktree. Combine these with merge-tree, so
 //! a conflict cannot leave the source checkout in the middle of a merge.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::{error, process, Result};
@@ -14,10 +14,20 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// The returned text is a bounded tail. `seen` receives every stdout byte.
-fn observe(cwd: &Path, args: &[&str], mut seen: impl FnMut(&[u8])) -> Result<String> {
+fn observe(cwd: &Path, args: &[&str], seen: impl FnMut(&[u8])) -> Result<String> {
+    observe_in(cwd, args, &[], seen)
+}
+
+fn observe_in(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    mut seen: impl FnMut(&[u8]),
+) -> Result<String> {
     let mut cmd = process::command(Path::new("/usr/bin/git"), cwd);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .envs(env.iter().copied())
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -68,10 +78,46 @@ pub fn head(cwd: &Path) -> Result<String> {
     git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])
 }
 
-/// The lock of the worktree commands of one repository.
-#[cfg(test)]
-fn worktree_lock(_project: &Path) -> Result<Arc<Mutex<()>>> {
-    Ok(Arc::default())
+/// The lock of the worktree commands of one repository, by the real path of
+/// its common Git folder.
+fn worktree_lock(project: &Path) -> Result<Arc<Mutex<()>>> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let common = git(project, &["rev-parse", "--git-common-dir"])?;
+    let common = project.join(common).canonicalize().map_err(error)?;
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(locks.entry(common).or_default()))
+}
+
+/// The pauses before a worktree command is tried again, 750 ms in all.
+const RETRY_PAUSES: [u64; 4] = [50, 100, 200, 400];
+
+/// Runs `git worktree …`. Git reads the entries of all worktrees for `add` and
+/// `remove`, and fails while another command has made a `commondir` and not yet
+/// written it. So the commands of this process wait for each other, and one
+/// that meets a git of somebody else is tried again a few times. `unchanged`
+/// says that the failed command left nothing behind.
+fn worktree(project: &Path, args: &[&str], unchanged: impl Fn() -> bool) -> Result<()> {
+    let lock = worktree_lock(project)?;
+    let mut pauses = RETRY_PAUSES.iter();
+    loop {
+        let held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        // `LC_ALL`: the message below must not depend on the language.
+        let result = observe_in(project, args, &[("LC_ALL", "C")], |_| {});
+        drop(held);
+        let Err(why) = result else {
+            return Ok(());
+        };
+        match pauses.next() {
+            Some(&pause) if half_written(&why) && unchanged() => {
+                std::thread::sleep(Duration::from_millis(pause));
+            }
+            _ => return Err(why),
+        }
+    }
+}
+
+fn half_written(why: &str) -> bool {
+    why.contains("fatal: failed to read ") && why.contains("/commondir: ")
 }
 
 pub fn checkout(project: &Path, dir: &Path, base: &str) -> Result<()> {
@@ -79,11 +125,11 @@ pub fn checkout(project: &Path, dir: &Path, base: &str) -> Result<()> {
     if dir.try_exists().map_err(error)? {
         return Err(format!("Refusing to reuse existing worktree {path}"));
     }
-    git(
+    worktree(
         project,
         &["worktree", "add", "--quiet", "--detach", path, base],
-    )?;
-    Ok(())
+        || !dir.exists(),
+    )
 }
 
 pub fn diff(dir: &Path, base: &str) -> Result<String> {
@@ -279,7 +325,7 @@ pub fn pin(project: &Path, run: &str, base: &str, head: &str, commit: &str) -> R
 /// Never force removal. Preserve failed or locally modified work for inspection.
 pub fn release(project: &Path, dir: &Path) {
     if let Some(path) = dir.to_str() {
-        let _ = git(project, &["worktree", "remove", path]);
+        let _ = worktree(project, &["worktree", "remove", path], || dir.exists());
     }
 }
 
