@@ -287,14 +287,26 @@ fn a_link_is_a_button_only_when_it_is_https_on_the_remote_host() {
         Some("https://github.com/owner/repo/pull/65")
     );
     // Another scheme on the same host.
-    assert_eq!(safe_link(Some("http://github.com/owner/repo/pull/65"), host), None);
+    assert_eq!(
+        safe_link(Some("http://github.com/owner/repo/pull/65"), host),
+        None
+    );
     assert_eq!(safe_link(Some("file:///etc/passwd"), host), None);
     assert_eq!(safe_link(Some("javascript:alert(1)"), host), None);
     // Another host.
-    assert_eq!(safe_link(Some("https://evil.example/owner/repo/pull/65"), host), None);
-    assert_eq!(safe_link(Some("https://github.com.evil.example/x"), host), None);
+    assert_eq!(
+        safe_link(Some("https://evil.example/owner/repo/pull/65"), host),
+        None
+    );
+    assert_eq!(
+        safe_link(Some("https://github.com.evil.example/x"), host),
+        None
+    );
     // User information in the link.
-    assert_eq!(safe_link(Some("https://user@github.com/owner/repo"), host), None);
+    assert_eq!(
+        safe_link(Some("https://user@github.com/owner/repo"), host),
+        None
+    );
     // No link at all, or whitespace in it.
     assert_eq!(safe_link(None, host), None);
     assert_eq!(safe_link(Some("https://github.com/a b"), host), None);
@@ -362,7 +374,11 @@ fn fast_selection_of_many_tabs_starts_one_request_for_the_last_one() {
             let folder = repo_folder(&scratch, &format!("tab-{n}"), "main");
             let config = folder.join(".git/config");
             let text = fs::read_to_string(&config).unwrap();
-            fs::write(&config, text.replace("owner/repo", &format!("owner/repo-{n}"))).unwrap();
+            fs::write(
+                &config,
+                text.replace("owner/repo", &format!("owner/repo-{n}")),
+            )
+            .unwrap();
             folder
         })
         .collect();
@@ -395,13 +411,19 @@ fn a_slow_program_does_not_block_the_caller_and_closing_does_not_wait_for_it() {
     for _ in 0..20 {
         assert!(pulls.ask(&folder, Some("main")).is_none());
     }
-    assert!(started.elapsed() < Duration::from_secs(1), "the caller waited");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the caller waited"
+    );
 
     // The terminal keeps taking input: the window thread is free while the
     // stub holds. Dropping the lookups cancels the program at once.
     let closing = Instant::now();
     drop(pulls);
-    assert!(closing.elapsed() < Duration::from_secs(3), "the drop waited for gh");
+    assert!(
+        closing.elapsed() < Duration::from_secs(3),
+        "the drop waited for gh"
+    );
 }
 
 #[test]
@@ -428,7 +450,11 @@ fn signed_out_and_offline_are_quiet_lines() {
     let gh = Stub::new(&scratch, "gh");
     let glab = Stub::new(&scratch, "glab");
     let clock = FakeClock::new();
-    gh.respond("", "To get started with GitHub CLI, please run:  gh auth login\n", 4);
+    gh.respond(
+        "",
+        "To get started with GitHub CLI, please run:  gh auth login\n",
+        4,
+    );
     let folder = repo_folder(&scratch, "repo", "main");
     let mut pulls = PullLines::start(settings(&gh, &glab, &clock), wake());
     pulls.ask(&folder, Some("main"));
@@ -468,7 +494,10 @@ fn a_cached_answer_expires_and_is_asked_again_after_its_time_to_live() {
     assert_eq!(gh.calls(), 1);
 
     clock.advance(Duration::from_secs(61));
-    assert!(pulls.ask(&folder, Some("main")).is_none(), "expired answer reused");
+    assert!(
+        pulls.ask(&folder, Some("main")).is_none(),
+        "expired answer reused"
+    );
     pulls.settle();
     assert_eq!(gh.calls(), 2);
     assert!(pulls.ask(&folder, Some("main")).is_some());
@@ -483,7 +512,10 @@ fn a_folder_without_a_checkout_has_no_line_and_no_request() {
     let plain = scratch.path().join("plain");
     fs::create_dir_all(&plain).unwrap();
     let mut pulls = PullLines::start(settings(&gh, &glab, &clock), wake());
-    assert_eq!(pulls.ask(&plain, None).map(|l| l.lookup), Some(Lookup::None));
+    assert_eq!(
+        pulls.ask(&plain, None).map(|l| l.lookup),
+        Some(Lookup::None)
+    );
     assert_eq!(gh.calls(), 0);
 }
 
