@@ -40,6 +40,9 @@ pub mod rush_bridge;
 mod sample;
 mod sessions;
 pub mod sort;
+pub mod start_claude;
+#[cfg(test)]
+mod start_claude_tests;
 mod store;
 mod strip;
 pub mod sys_metrics;

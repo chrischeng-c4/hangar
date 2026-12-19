@@ -25,6 +25,7 @@
 //! is called, however much output arrives.
 
 mod io;
+mod prompt;
 mod pty;
 mod screen;
 mod shell;
@@ -43,6 +44,7 @@ use std::time::Duration;
 
 use alacritty_terminal::sync::FairMutex;
 
+pub use prompt::Prompt;
 pub use shell::{default_shell, resolve_shell, Shell, ShellError, SHELL_VARIABLE};
 pub use snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
