@@ -104,3 +104,22 @@ Stub `open` (a script on a temporary `PATH`), temporary sockets and folders, a f
 Step 4 changes: `src/daemon_upgrade.rs`, `src/dialog.rs`, `src/lib.rs`, `src/store.rs`, `src/control.rs`, `src/main.rs`, `src/build_info.rs`, `src/daemon.rs` (read only), and possibly `scripts/bundle-app.sh`.
 
 Another session currently changes `src/daemon_client.rs`, `src/control.rs`, `scripts/bundle-app.sh` and parts of `src/live.rs`. Before step 4, the files that are free are asked for at hangar:console.
+
+## Design (Claude Design)
+
+Canvas "Hangar Design", page "Profiles", row at y 11632 (new artboards only; existing screens are unchanged):
+
+- Menu entry: `#artboard-Restart-menu`
+- ⌘Q dialog with the third choice: `#artboard-Restart-quit-dialog`
+- Notice, normal: `#artboard-Restart-notice`
+- Notice, all tabs must stop: `#artboard-Restart-notice-stop-all`
+- Question when something would end: `#artboard-Restart-would-end`
+
+Open questions for the approval:
+
+1. Language. The notice and the menu are in English, like the daemon update screens. The ⌘Q dialog and the question are in Chinese, like the existing ⌘Q dialog.
+2. Shortcut for *Restart Hangar*. None is proposed.
+3. The ⌘Q dialog gets *重新啟動 Hangar* as a separate row, because four buttons do not fit in 540 px.
+4. Tabs counted as *would end*: in-process tabs and private TTY tabs. Step 4 verifies whether `hangar tty` tabs run in hangard.
+5. Completion marker: a `bundle-app.sh` change that writes a marker last would make the install check exact. The script is held by another session.
+6. New command `hangar version --json`, and the dismissed build kept in `dismissed-build.json`.
