@@ -180,6 +180,8 @@ pub(crate) struct Sessions {
     telemetry: Sender<TelemetrySnapshot>,
     /// Native macOS host + per-session process-tree metrics sampler.
     sys_metrics: Option<SysMetricsSampler>,
+    /// The `HANGAR_TAB_ID` of each session, for the process rows of its tab.
+    tab_ids: RefCell<BTreeMap<SessionId, String>>,
     /// Terminal font size applied to newly opened and live sessions.
     font_size: Cell<f32>,
     /// Local Unix-domain-socket control plane server, when active.
@@ -324,6 +326,7 @@ impl Sessions {
             rush: RefCell::new(None),
             telemetry,
             sys_metrics,
+            tab_ids: RefCell::new(BTreeMap::new()),
             font_size: Cell::new(look::FONT_SIZE),
             control_server: None,
             daemon,
@@ -407,6 +410,9 @@ impl Sessions {
             fallback: info.fallback.clone(),
         };
         self.tabs.borrow_mut().insert(info.id, tab);
+        if let Some(id) = &info.tab_id {
+            self.tab_ids.borrow_mut().insert(info.id, id.clone());
+        }
         self.sync_sys_roots();
 
         let shown = self.shown_folder(&info.folder);
@@ -579,6 +585,7 @@ impl Sessions {
             .as_deref()
             .map_or_else(|| "~".to_owned(), |path| self.shown_folder(path));
         self.tabs.borrow_mut().insert(id, tab);
+        self.tab_ids.borrow_mut().insert(id, tab_id.to_owned());
         self.sync_sys_roots();
         let mut session = Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
         session.tab_id = tab_id.to_owned();
@@ -612,6 +619,7 @@ impl Sessions {
                 let mut session = self.attach_existing(&info);
                 // Also with an older daemon, which does not send the id back.
                 session.tab_id = tab_id.to_owned();
+                self.tab_ids.borrow_mut().insert(info.id, tab_id.to_owned());
                 session
             }
             Err(error) => {
@@ -745,16 +753,49 @@ impl Sessions {
         let Some(sampler) = &self.sys_metrics else {
             return;
         };
-        let roots: Vec<(SessionId, u32)> = self
-            .tabs
-            .borrow()
+        let tabs = self.tabs.borrow();
+        let tab_ids = self.tab_ids.borrow();
+        let roots: Vec<(SessionId, u32)> = tabs
             .iter()
             .filter_map(|(&id, tab)| match tab {
                 Tab::Running { live, .. } => live.pid().map(|pid| (id, pid)),
                 Tab::Failed(_) => None,
             })
             .collect();
+        let process_roots: Vec<crate::processes::TabRoot> = tabs
+            .iter()
+            .filter_map(|(id, tab)| match tab {
+                Tab::Running { live, .. } => Some((id, live.pid()?)),
+                Tab::Failed(_) => None,
+            })
+            .filter_map(|(id, pid)| {
+                Some(crate::processes::TabRoot {
+                    tab_id: tab_ids.get(id)?.clone(),
+                    pid,
+                })
+            })
+            .collect();
         sampler.set_roots(roots);
+        sampler.set_process_roots(process_roots);
+    }
+
+    /// Whether the Processes page is open: command text and ports are read
+    /// only then. Nothing calls this until the window part of #64 lands.
+    #[allow(dead_code)]
+    pub fn set_process_detail(&self, on: bool) {
+        if let Some(sampler) = &self.sys_metrics {
+            sampler.set_process_detail(on);
+        }
+    }
+
+    /// The process rows of each tab at the last sampler tick. The window reads
+    /// it in part #64 of the Inspector work.
+    #[allow(dead_code)]
+    pub fn processes(&self) -> Vec<crate::processes::TabProcesses> {
+        self.sys_metrics
+            .as_ref()
+            .map(SysMetricsSampler::processes)
+            .unwrap_or_default()
     }
 
     pub fn set_gate(&self, limit: usize) {

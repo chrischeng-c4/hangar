@@ -7,9 +7,11 @@
 //! `detail` is on, through [`Probe`]. A process is identified by its pid and
 //! its start time, because a pid can be used again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_int;
+use std::mem::size_of;
 
-use crate::sys_metrics::ProcSample;
+use crate::sys_metrics::{ProcSample, ProcTree};
 
 /// What hides a secret in a command text.
 pub(crate) const MASK: &str = "••••••";
@@ -68,6 +70,15 @@ pub(crate) struct RushMark {
     pub started_us: u64,
 }
 
+/// What the sampler is asked to track: the tabs, whether the Processes page is
+/// open (command text and ports are read only then), and the rush marks.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProcessRequest {
+    pub roots: Vec<TabRoot>,
+    pub detail: bool,
+    pub marks: Vec<RushMark>,
+}
+
 /// What the kernel gives for one process: the arguments, and the listening
 /// TCP ports. Behind a trait, so the tests can count the calls.
 pub(crate) trait Probe {
@@ -93,7 +104,9 @@ pub(crate) struct Input<'a> {
 /// Keeps, for each tab, the processes seen in its tree until they end.
 #[derive(Default)]
 pub(crate) struct Tracker {
-    _seen: HashMap<String, Vec<(u32, u64)>>,
+    /// Per tab: the (pid, start time) of each process seen in its tree and not
+    /// yet ended. A process that left the tree stays here.
+    seen: HashMap<String, HashSet<(u32, u64)>>,
 }
 
 impl Tracker {
@@ -103,58 +116,445 @@ impl Tracker {
 
     /// One refresh: the rows of every tab in `input.roots`.
     pub(crate) fn update(&mut self, input: Input<'_>, probe: &mut dyn Probe) -> Vec<TabProcesses> {
-        let _ = (input, probe);
-        todo!("implemented after the tests are committed")
+        let tree = ProcTree::new(input.procs);
+        self.seen
+            .retain(|tab, _| input.roots.iter().any(|root| &root.tab_id == tab));
+        let mut out = Vec::with_capacity(input.roots.len());
+        for root in input.roots {
+            let seen = self.seen.entry(root.tab_id.clone()).or_default();
+            let mut in_tree = HashSet::new();
+            for pid in tree.descendants(root.pid) {
+                if let Some(sample) = tree.get(pid) {
+                    in_tree.insert((sample.pid, sample.started_us));
+                }
+            }
+            seen.extend(in_tree.iter().copied());
+            // A key that is no longer in this tick ended, or its pid was reused.
+            seen.retain(|&(pid, started)| tree.get(pid).is_some_and(|s| s.started_us == started));
+
+            let mut rows: Vec<ProcessRow> = seen
+                .iter()
+                .filter_map(|&(pid, started)| {
+                    let sample = tree.get(pid)?;
+                    let key = (pid, started);
+                    let mut origin = if in_tree.contains(&key) {
+                        RowOrigin::InTree
+                    } else {
+                        RowOrigin::Detached
+                    };
+                    if input
+                        .marks
+                        .iter()
+                        .any(|m| m.pid == pid && m.started_us == started)
+                    {
+                        origin = RowOrigin::RushRun;
+                    }
+                    let (mut command, mut ports) = (String::new(), Vec::new());
+                    if input.detail {
+                        if let Some(argv) = probe.arguments(pid) {
+                            let words = lossy_words(&argv);
+                            match rush_command(&words) {
+                                Some(text) => {
+                                    origin = RowOrigin::RushRun;
+                                    command = finish(&text);
+                                }
+                                None => command = command_text(&argv),
+                            }
+                        }
+                        ports = probe.listen_ports(pid);
+                    }
+                    let cpu_pct = match input.prev_cpu.get(&pid) {
+                        Some(&prev) if input.elapsed_ns > 0 => {
+                            let delta = sample.cpu_time_ns.saturating_sub(prev);
+                            (delta as f64 / input.elapsed_ns as f64 * 100.0) as f32
+                        }
+                        _ => 0.0,
+                    };
+                    Some(ProcessRow {
+                        pid,
+                        ppid: sample.ppid,
+                        command,
+                        started_us: started,
+                        cpu_pct,
+                        rss_bytes: sample.rss_bytes,
+                        ports,
+                        origin,
+                    })
+                })
+                .collect();
+            rows.sort_by_key(|row| row.pid);
+            out.push(TabProcesses {
+                tab_id: root.tab_id.clone(),
+                rows,
+            });
+        }
+        out
     }
 }
 
-/// The text of a command: control characters removed, secrets hidden, and
-/// cut to [`COMMAND_LIMIT`] characters. Bytes that are not UTF-8 become U+FFFD.
+/// The arguments as text. Bytes that are not UTF-8 become U+FFFD.
+fn lossy_words(argv: &[Vec<u8>]) -> Vec<String> {
+    argv.iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
+/// The text that is stored: control characters removed, secrets hidden, and cut
+/// to [`COMMAND_LIMIT`] characters.
+fn finish(text: &str) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    let masked = mask_secrets(&clean);
+    if masked.chars().count() > COMMAND_LIMIT {
+        let mut cut: String = masked.chars().take(COMMAND_LIMIT - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        masked
+    }
+}
+
+/// The text of a command: the arguments joined by spaces, then [`finish`].
 pub(crate) fn command_text(argv: &[Vec<u8>]) -> String {
-    let _ = argv;
-    todo!("implemented after the tests are committed")
+    finish(&lossy_words(argv).join(" "))
+}
+
+/// Words of a command line, each with whether it is white space.
+fn pieces(text: &str) -> Vec<(bool, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_space = None;
+    for (at, c) in text.char_indices() {
+        let space = c.is_whitespace();
+        match in_space {
+            None => in_space = Some(space),
+            Some(prev) if prev != space => {
+                out.push((prev, &text[start..at]));
+                start = at;
+                in_space = Some(space);
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(prev) = in_space {
+        out.push((prev, &text[start..]));
+    }
+    out
+}
+
+/// A name that holds a secret: the value after `NAME=` or `--name=` is hidden.
+fn is_secret_name(name: &str) -> bool {
+    let lower = name.trim_start_matches('-').to_ascii_lowercase();
+    [
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "apikey",
+        "api-key",
+        "api_key",
+        "credential",
+        "auth",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
+
+/// `scheme://user:password@host` becomes `scheme://user:••••••@host`.
+fn mask_url_credentials(word: &str) -> String {
+    let Some(at_scheme) = word.find("://") else {
+        return word.to_owned();
+    };
+    let start = at_scheme + 3;
+    let rest = &word[start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return word.to_owned();
+    };
+    let userinfo = &authority[..at];
+    let Some(colon) = userinfo.find(':') else {
+        return word.to_owned();
+    };
+    format!(
+        "{}{}{}{}",
+        &word[..start],
+        &userinfo[..=colon],
+        MASK,
+        &word[start + at..]
+    )
+}
+
+/// What the next word of a command line is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    /// An ordinary word.
+    Plain,
+    /// The value of a secret option, or of `Bearer`.
+    Value,
+    /// The word after `Authorization:`: the scheme or the value.
+    AuthScheme,
 }
 
 /// Hides secrets in a command line, best effort. See `docs/inspector.md`, 3.1.3.
+/// The text is one argument or a whole shell line: secrets are found in both.
 pub(crate) fn mask_secrets(text: &str) -> String {
-    let _ = text;
-    todo!("implemented after the tests are committed")
+    let mut out = String::with_capacity(text.len());
+    let mut expect = Expect::Plain;
+    for (is_space, piece) in pieces(text) {
+        if is_space {
+            out.push_str(piece);
+            continue;
+        }
+        let word = mask_url_credentials(piece);
+        let core = word.trim_start_matches(['"', '\'', '(']);
+        let lead = &word[..word.len() - core.len()];
+        let lower = core.to_ascii_lowercase();
+        match expect {
+            Expect::Value => {
+                out.push_str(lead);
+                out.push_str(MASK);
+                expect = Expect::Plain;
+            }
+            Expect::AuthScheme => {
+                if lower == "bearer" || lower == "basic" {
+                    out.push_str(&word);
+                    expect = Expect::Value;
+                } else {
+                    out.push_str(lead);
+                    out.push_str(MASK);
+                    expect = Expect::Plain;
+                }
+            }
+            Expect::Plain => {
+                if lower == "authorization:" {
+                    out.push_str(&word);
+                    expect = Expect::AuthScheme;
+                } else if lower == "bearer" {
+                    out.push_str(&word);
+                    expect = Expect::Value;
+                } else if let Some((name, _)) = core.split_once('=') {
+                    if is_secret_name(name) {
+                        let value_at = lead.len() + name.len() + 1;
+                        out.push_str(&word[..value_at]);
+                        out.push_str(MASK);
+                    } else {
+                        out.push_str(&word);
+                    }
+                } else if core.starts_with('-') && is_secret_name(core) {
+                    out.push_str(&word);
+                    expect = Expect::Value;
+                } else {
+                    out.push_str(&word);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The command that rush runs, from the arguments of a rush process. `None`
 /// for a process that is not rush, and for an interactive rush.
 pub(crate) fn rush_command(argv: &[String]) -> Option<String> {
-    let _ = argv;
-    todo!("implemented after the tests are committed")
+    let first = argv.first()?;
+    let name = first.rsplit('/').next().unwrap_or(first);
+    match name {
+        "rush-agent" => {
+            let rest = &argv[1..];
+            let rest = match rest.first().map(String::as_str) {
+                Some("-c") | Some("--agent-prefix") => &rest[1..],
+                _ => rest,
+            };
+            Some(rest.join(" "))
+        }
+        "rush" => match argv.get(1).map(String::as_str) {
+            None => None,
+            Some("-c") | Some("--agent-prefix") => Some(argv[2..].join(" ")),
+            Some(flag) if flag.starts_with('-') => None,
+            Some(_) => Some(argv[1..].join(" ")),
+        },
+        _ => None,
+    }
 }
 
-/// The arguments of a `KERN_PROCARGS2` buffer. The environment after them is
-/// never read. `None` when the buffer does not hold what its count says.
+/// Most arguments that a process may have. More than this is not a real command.
+const MAX_ARGS: usize = 4096;
+
+/// The arguments of a `KERN_PROCARGS2` buffer: the argument count, the exec
+/// path, the padding, then the arguments. The environment after them is never
+/// read. `None` when the buffer does not hold what its count says.
 pub(crate) fn parse_procargs(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let _ = buf;
-    todo!("implemented after the tests are committed")
+    let count = i32::from_ne_bytes(buf.get(0..4)?.try_into().ok()?);
+    let count = usize::try_from(count).ok()?;
+    if count > MAX_ARGS {
+        return None;
+    }
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let mut at = 4;
+    // The exec path, then the NUL padding after it.
+    at += buf.get(at..)?.iter().position(|&b| b == 0)? + 1;
+    while buf.get(at) == Some(&0) {
+        at += 1;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = buf.get(at..)?.iter().position(|&b| b == 0)?;
+        out.push(buf[at..at + len].to_vec());
+        at += len + 1;
+    }
+    Some(out)
 }
+
+// Offsets in `struct socket_fdinfo` (sys/proc_info.h, macOS): the file info
+// of 24 bytes comes first, then `socket_info`. The TCP fields are in
+// `soi_proto`, which starts at 240 in `socket_info`; the TCP state comes after
+// the 80-byte `in_sockinfo` in `tcp_sockinfo`.
+const SOCKET_INFO_AT: usize = 24;
+const SOI_PROTOCOL_AT: usize = SOCKET_INFO_AT + 156;
+const SOI_KIND_AT: usize = SOCKET_INFO_AT + 232;
+const TCP_LPORT_AT: usize = SOCKET_INFO_AT + 240 + 4;
+const TCP_STATE_AT: usize = SOCKET_INFO_AT + 240 + 80;
+const SOCKINFO_TCP: i32 = 2;
+const IPPROTO_TCP: i32 = 6;
+const TCPS_LISTEN: i32 = 1;
 
 /// The local port of a `socket_fdinfo` buffer, when it is a TCP socket in
 /// LISTEN state. `None` otherwise, and for a short buffer.
 pub(crate) fn parse_listen_port(buf: &[u8]) -> Option<u16> {
-    let _ = buf;
-    todo!("implemented after the tests are committed")
+    let int_at = |at: usize| -> Option<i32> {
+        Some(i32::from_ne_bytes(buf.get(at..at + 4)?.try_into().ok()?))
+    };
+    if int_at(SOI_KIND_AT)? != SOCKINFO_TCP || int_at(SOI_PROTOCOL_AT)? != IPPROTO_TCP {
+        return None;
+    }
+    if int_at(TCP_STATE_AT)? != TCPS_LISTEN {
+        return None;
+    }
+    // The port is in network byte order, in the low 16 bits of an int.
+    let raw = u32::from_ne_bytes(buf.get(TCP_LPORT_AT..TCP_LPORT_AT + 4)?.try_into().ok()?);
+    let port = u16::from_be((raw & 0xffff) as u16);
+    (port != 0).then_some(port)
 }
 
-/// The kernel calls of macOS. Each one reads a process other than this one.
+/// Reads of the macOS kernel for other processes: `sysctl` for the arguments,
+/// `proc_pidinfo` and `proc_pidfdinfo` for the sockets.
 #[derive(Default)]
 pub(crate) struct MacProbe;
 
+/// The largest argument buffer read. The kernel's `ARG_MAX` is far below this.
+const MAX_PROCARGS: usize = 1024 * 1024;
+const PROC_PIDLISTFDS: c_int = 1;
+const PROC_PIDFDSOCKETINFO: c_int = 3;
+const PROXY_FDTYPE_SOCKET: u32 = 2;
+/// Room for one `socket_fdinfo`, which is about 800 bytes.
+const SOCKET_FDINFO_ROOM: usize = 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcFdInfo {
+    proc_fd: i32,
+    proc_fdtype: u32,
+}
+
 impl Probe for MacProbe {
     fn arguments(&mut self, pid: u32) -> Option<Vec<Vec<u8>>> {
-        let _ = pid;
-        todo!("implemented after the tests are committed")
+        let pid = c_int::try_from(pid).ok()?;
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut len = 0usize;
+        // SAFETY: `mib` names three ints; a null buffer asks only for the size.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 || len > MAX_PROCARGS {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        let mut got = len;
+        // SAFETY: `buf` has `got` writable bytes, and the kernel writes at most that.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut got,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        buf.truncate(got.min(len));
+        parse_procargs(&buf)
     }
 
     fn listen_ports(&mut self, pid: u32) -> Vec<u16> {
-        let _ = pid;
-        todo!("implemented after the tests are committed")
+        let Ok(pid) = c_int::try_from(pid) else {
+            return Vec::new();
+        };
+        let fd_size = size_of::<ProcFdInfo>();
+        // SAFETY: a null buffer asks only for the byte count of the fd list.
+        let need = unsafe { libc::proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if need <= 0 {
+            return Vec::new();
+        }
+        let capacity = (need as usize / fd_size).min(MAX_PROCARGS);
+        let mut fds = vec![
+            ProcFdInfo {
+                proc_fd: 0,
+                proc_fdtype: 0
+            };
+            capacity
+        ];
+        // SAFETY: `fds` holds `capacity` entries, and the size passed is its byte length.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (capacity * fd_size) as c_int,
+            )
+        };
+        if got <= 0 {
+            return Vec::new();
+        }
+        let count = (got as usize / fd_size).min(capacity);
+        let mut ports = Vec::new();
+        for fd in fds[..count]
+            .iter()
+            .filter(|fd| fd.proc_fdtype == PROXY_FDTYPE_SOCKET)
+        {
+            let mut buf = vec![0u8; SOCKET_FDINFO_ROOM];
+            // SAFETY: `buf` has `SOCKET_FDINFO_ROOM` writable bytes, as passed.
+            let written = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    fd.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    buf.as_mut_ptr().cast(),
+                    SOCKET_FDINFO_ROOM as c_int,
+                )
+            };
+            if written <= 0 {
+                continue;
+            }
+            buf.truncate((written as usize).min(SOCKET_FDINFO_ROOM));
+            if let Some(port) = parse_listen_port(&buf) {
+                ports.push(port);
+            }
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        ports
     }
 }
 
@@ -283,7 +683,10 @@ mod tests {
             &mut probe,
         );
         let rows = rows_of(&out, "tab-a");
-        let detached = rows.iter().find(|r| r.pid == 101).expect("101 stays listed");
+        let detached = rows
+            .iter()
+            .find(|r| r.pid == 101)
+            .expect("101 stays listed");
         assert_eq!(detached.origin, RowOrigin::Detached);
 
         // The tab shell has ended, but 101 still runs: it stays under the tab.
@@ -374,7 +777,10 @@ mod tests {
             &mut probe,
         );
         let rows = rows_of(&out, "tab-a");
-        assert_eq!(rows.iter().find(|r| r.pid == 101).unwrap().ports, vec![8080]);
+        assert_eq!(
+            rows.iter().find(|r| r.pid == 101).unwrap().ports,
+            vec![8080]
+        );
         assert!(rows.iter().find(|r| r.pid == 100).unwrap().ports.is_empty());
     }
 
@@ -383,7 +789,10 @@ mod tests {
     #[test]
     fn rush_run_command_text_from_arguments() {
         let cases: &[(&[&str], Option<&str>)] = &[
-            (&["/usr/local/bin/rush-agent", "echo a; sleep 8"], Some("echo a; sleep 8")),
+            (
+                &["/usr/local/bin/rush-agent", "echo a; sleep 8"],
+                Some("echo a; sleep 8"),
+            ),
             (&["rush-agent"], Some("")),
             (&["rush", "-c", "echo a; sleep 8"], Some("echo a; sleep 8")),
             (&["rush", "--agent-prefix", "ls -la"], Some("ls -la")),
@@ -404,7 +813,9 @@ mod tests {
         let procs = [proc(100, 1, 10), proc(101, 100, 11), proc(102, 100, 12)];
         let mut probe = Fake::default();
         probe.args.insert(100, argv(&["/bin/zsh", "-l"]));
-        probe.args.insert(101, argv(&["rush-agent", "echo a; sleep 8"]));
+        probe
+            .args
+            .insert(101, argv(&["rush-agent", "echo a; sleep 8"]));
         probe.args.insert(102, argv(&["/bin/sleep", "8"]));
         let mut tracker = Tracker::new();
         let out = tick(&mut tracker, &roots, &procs, true, &mut probe);
@@ -449,7 +860,10 @@ mod tests {
             ("--token abc123", "--token ••••••"),
             ("--password=hunter2", "--password=••••••"),
             ("GITHUB_TOKEN=ghp_x cmd", "GITHUB_TOKEN=•••••• cmd"),
-            ("https://user:pw@example.com/x", "https://user:••••••@example.com/x"),
+            (
+                "https://user:pw@example.com/x",
+                "https://user:••••••@example.com/x",
+            ),
             (
                 "curl -H Authorization: Bearer abc123 https://x",
                 "curl -H Authorization: Bearer •••••• https://x",
@@ -476,7 +890,10 @@ mod tests {
             true,
             &mut probe,
         );
-        let row = rows_of(&out, "tab-a").iter().find(|r| r.pid == 101).unwrap();
+        let row = rows_of(&out, "tab-a")
+            .iter()
+            .find(|r| r.pid == 101)
+            .unwrap();
         assert_eq!(row.command, "sh -c TOKEN=•••••• cmd");
         assert!(!format!("{out:?}").contains("abc"));
     }
@@ -509,7 +926,10 @@ mod tests {
             true,
             &mut probe,
         );
-        let row = rows_of(&out, "tab-a").iter().find(|r| r.pid == 101).unwrap();
+        let row = rows_of(&out, "tab-a")
+            .iter()
+            .find(|r| r.pid == 101)
+            .unwrap();
         assert!(row.command.is_empty());
         assert!(row.ports.is_empty());
     }
@@ -573,9 +993,20 @@ mod tests {
 
     #[test]
     fn parse_listen_port_reads_only_tcp_listen_sockets() {
-        assert_eq!(parse_listen_port(&socket_buffer(2, 6, 49889, 1)), Some(49889));
-        assert_eq!(parse_listen_port(&socket_buffer(2, 6, 49889, 4)), None, "established");
-        assert_eq!(parse_listen_port(&socket_buffer(0, 6, 49889, 1)), None, "not a tcp socket");
+        assert_eq!(
+            parse_listen_port(&socket_buffer(2, 6, 49889, 1)),
+            Some(49889)
+        );
+        assert_eq!(
+            parse_listen_port(&socket_buffer(2, 6, 49889, 4)),
+            None,
+            "established"
+        );
+        assert_eq!(
+            parse_listen_port(&socket_buffer(0, 6, 49889, 1)),
+            None,
+            "not a tcp socket"
+        );
         assert_eq!(parse_listen_port(&socket_buffer(2, 17, 53, 1)), None, "udp");
         assert_eq!(parse_listen_port(&[0u8; 100]), None, "short buffer");
     }
@@ -594,6 +1025,47 @@ mod tests {
             &mut probe,
         );
         assert!(!format!("{out:?}").contains("hunter2"));
+    }
+
+    /// The sampler's own tick, on this test process: its tree is listed under
+    /// its tab, with the command only while the detail flag is on.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_tick_lists_this_process_under_its_tab() {
+        use crate::sys_metrics::SamplerState;
+
+        let mut state = SamplerState::new();
+        let roots = vec![TabRoot {
+            tab_id: "tab-live".to_owned(),
+            pid: std::process::id(),
+        }];
+        let closed = ProcessRequest {
+            roots: roots.clone(),
+            detail: false,
+            marks: Vec::new(),
+        };
+        state.sample(&[], &closed);
+        let rows = &state.processes()[0].rows;
+        assert_eq!(state.processes()[0].tab_id, "tab-live");
+        let me = rows
+            .iter()
+            .find(|r| r.pid == std::process::id())
+            .expect("self");
+        assert!(me.command.is_empty(), "no text while closed");
+
+        let open = ProcessRequest {
+            roots,
+            detail: true,
+            marks: Vec::new(),
+        };
+        state.sample(&[], &open);
+        let me = state.processes()[0]
+            .rows
+            .iter()
+            .find(|r| r.pid == std::process::id())
+            .expect("self")
+            .clone();
+        assert!(!me.command.is_empty(), "the test binary has arguments");
     }
 
     /// A real child process on this Mac: its arguments and its listening port.
@@ -622,7 +1094,10 @@ mod tests {
         let args = probe.arguments(pid).expect("own user may read the child");
         let text = command_text(&args);
         assert!(text.contains("--token ••••••"), "{text}");
-        assert!(!text.contains("hunter2") && !text.contains("pw@h"), "{text}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("pw@h"),
+            "{text}"
+        );
         assert!(!format!("{args:?}").contains("envsecret"));
         assert_eq!(probe.listen_ports(pid), vec![port]);
 
