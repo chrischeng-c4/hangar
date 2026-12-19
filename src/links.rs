@@ -37,7 +37,8 @@ pub(crate) fn detect_at(
 }
 
 /// [`detect_at`] for a `pos` on the screen as `shown` has it. An OSC 8 link is
-/// read from `shown`: output since then cannot put another one under `pos`.
+/// read from `shown`: output since then cannot put another one under `pos`. A
+/// command block is taken only while `shown` has it as the terminal does.
 pub(crate) fn detect_shown_at(
     transport: &dyn SessionTransport,
     shown: &Snapshot,
@@ -67,8 +68,15 @@ pub(crate) fn detect_shown_at(
             }
         }
     }
-    let block = shown_bang_block(transport, &transport.snapshot(), &logical)?;
-    Some(LinkTarget::BangCommand(block.command))
+    let now = transport.snapshot();
+    let block = shown_bang_block(transport, &now, &logical)?;
+    // ⌘+Click sends what the user saw. The row below counts too: the command on
+    // `shown` may have gone on there.
+    let last = block.end_row.saturating_add(1).min(now.size.rows - 1);
+    (shown.size == now.size
+        && shown.scroll_offset == now.scroll_offset
+        && (block.start_row..=last).all(|row| shown.row(row) == now.row(row)))
+    .then_some(LinkTarget::BangCommand(block.command))
 }
 
 /// The `! <cmd>` block of `logical` when `snapshot` shows all of its command.
@@ -88,26 +96,6 @@ fn shown_bang_block(
             command,
             runnable: true,
         })
-}
-
-/// Whether the screen `drawn` in the window still shows `command` at `pos` as
-/// the terminal has it now, so that ⌘+Click sends what the user saw.
-pub(crate) fn drawn_as_now(
-    transport: &dyn SessionTransport,
-    drawn: &Snapshot,
-    pos: Position,
-    command: &str,
-) -> bool {
-    let now = transport.snapshot();
-    let block = transport
-        .logical_line(pos.line)
-        .and_then(|logical| shown_bang_block(transport, &now, &logical));
-    block.is_some_and(|block| {
-        block.command == command
-            && drawn.size == now.size
-            && drawn.scroll_offset == now.scroll_offset
-            && (block.start_row..=block.end_row).all(|row| drawn.row(row) == now.row(row))
-    })
 }
 
 /// The address of the OSC 8 link whose run is `index`, when the window may
@@ -142,7 +130,7 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
     let text = |run: &LinkRun| {
         let mut text = String::new();
         for cell in &snapshot.row(run.row)[usize::from(run.start)..=usize::from(run.end)] {
-            if cell.character != ' ' && crate::cells::unseen(cell) {
+            if !crate::cells::readable(cell) {
                 return None;
             }
             if cell.character != '\0' {
@@ -611,15 +599,7 @@ fn shows_all_of(snapshot: &Snapshot, start: u16, end: u16, command: &str) -> boo
     let cut =
         end + 1 >= snapshot.size.rows && (snapshot.row_wrapped(end) || snapshot.scroll_offset > 0);
     !cut && !has_unseen_character(command)
-        && (start..=end).all(|row| {
-            snapshot.row(row).iter().all(|cell| {
-                // Concealed text is read as a blank with an empty `extra`.
-                cell.extra.as_deref() != Some("")
-                    // A blank with a mark on it has a picture to hide.
-                    && ((matches!(cell.character, ' ' | '\0') && cell.extra.is_none())
-                        || crate::cells::is_legible(cell))
-            })
-        })
+        && (start..=end).all(|row| snapshot.row(row).iter().all(crate::cells::readable))
 }
 
 /// A character that changes what a program receives and has no picture of its

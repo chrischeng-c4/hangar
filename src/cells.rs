@@ -98,12 +98,6 @@ fn resolve(color: terminal::Color, default: Color) -> Color {
     }
 }
 
-/// Whether the text of `cell` has the color of its background.
-pub(crate) fn unseen(cell: &terminal::Cell) -> bool {
-    resolve(cell.foreground, look::TERMINAL_FOREGROUND)
-        == resolve(cell.background, look::TERMINAL_BACKGROUND)
-}
-
 /// Two parts of `color` and one part of `toward`.
 fn dim(color: Color, toward: Color) -> Color {
     let mix = |a: u8, b: u8| ((2 * u16::from(a) + u16::from(b)) / 3) as u8;
@@ -170,8 +164,17 @@ fn convert(cell: &terminal::Cell, selected: bool, search: Option<MatchKind>) -> 
     out
 }
 
-/// Whether the text of `cell` can be told from its background.
-pub(crate) fn is_legible(cell: &terminal::Cell) -> bool {
+/// Whether the user can read what `cell` holds: it is not concealed, and its
+/// text, or the mark on its blank, can be told from the background. Command
+/// blocks and links of a program's own both go by this.
+pub(crate) fn readable(cell: &terminal::Cell) -> bool {
+    // Concealed text is read as a blank with an empty `extra`.
+    if cell.extra.as_deref() == Some("") {
+        return false;
+    }
+    if matches!(cell.character, ' ' | '\0') && cell.extra.is_none() {
+        return true;
+    }
     let drawn = convert(cell, false, None);
     let light = |color: Color| {
         let linear = |part: u8| {

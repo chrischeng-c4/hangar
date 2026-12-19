@@ -1072,17 +1072,6 @@ impl Live {
         }
     }
 
-    /// Whether a command that ⌘+Click would type is on the screen as drawn.
-    /// Other targets are opened as they were clicked.
-    fn is_drawn(&self, drawn: &Snapshot, target: &links::LinkTarget, pos: Position) -> bool {
-        match target {
-            links::LinkTarget::BangCommand(command) => {
-                links::drawn_as_now(self.transport.as_ref(), drawn, pos, command)
-            }
-            _ => true,
-        }
-    }
-
     fn pointer_down(&self, input: PointerInput) {
         let (screen, pos, col, row, mouse_mode, sgr_mouse) = {
             let shown = self.shown.borrow();
@@ -1113,9 +1102,7 @@ impl Live {
                 shown.gesture = Some(PointerGesture::CmdClick {
                     origin: input.position,
                 });
-                // Checked at the press: `Up` sends what was seen then.
-                shown.pressed_link =
-                    Some(target).filter(|target| self.is_drawn(&shown.snapshot, target, pos));
+                shown.pressed_link = Some(target);
                 shown.last_hover_cell = None;
                 drop(shown);
                 self.focus();
