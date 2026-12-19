@@ -179,6 +179,7 @@ impl Tracker {
                         .marks
                         .iter()
                         .any(|m| m.pid == pid && m.started_us == started)
+                        && origin == RowOrigin::InTree
                     {
                         origin = RowOrigin::RushRun;
                     }
@@ -188,7 +189,10 @@ impl Tracker {
                             let words = lossy_words(&argv);
                             match rush_arguments(&words) {
                                 Some(rest) => {
-                                    origin = RowOrigin::RushRun;
+                                    // One that left the tree stays detached.
+                                    if origin == RowOrigin::InTree {
+                                        origin = RowOrigin::RushRun;
+                                    }
                                     command = masked_command(&rest);
                                 }
                                 None => command = command_text(&argv),
@@ -218,7 +222,7 @@ impl Tracker {
             rows.sort_by_key(|row| row.pid);
             out.push(TabProcesses {
                 tab_id: root.tab_id.clone(),
-                detailed: false,
+                detailed: input.detail_tab == Some(root.tab_id.as_str()),
                 rows,
             });
         }

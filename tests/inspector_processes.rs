@@ -43,6 +43,21 @@ fn any(window: &Window, group: &str, part: &str) -> bool {
         .any(|(g, name)| g.ends_with(group) && name.contains(part))
 }
 
+/// Whether a row of `group` is a child whose command is `command` itself, and
+/// not the shell that has it in its script.
+fn runs(window: &Window, group: &str, command: &str) -> bool {
+    rows(window)
+        .iter()
+        .any(|(g, name)| g.ends_with(group) && name == command)
+}
+
+/// Whether a child, not a shell, has `part` in a row of the tab.
+fn child(window: &Window, part: &str) -> bool {
+    rows(window)
+        .iter()
+        .any(|(g, name)| g.ends_with("here") && !name.starts_with("/bin/sh") && name.contains(part))
+}
+
 fn page(window: &mut Window) {
     window.inspect();
     window.wait("the page row", |w| w.has("inspector-tab-processes"));
@@ -104,16 +119,14 @@ fn a_command_is_listed_in_its_own_tab_with_port_and_hidden_secret() {
     until(&mut window, "the port", |w| {
         any(w, "here", &format!(":{port} listening"))
     });
-    assert!(
-        any(&window, "here", "--token ••••••"),
-        "{:?}",
-        rows(&window)
-    );
+    assert!(child(&window, "--token ••••••"), "{:?}", rows(&window));
     assert!(!window.texts().contains(SECRET));
-    assert!(!any(&window, "here", "sleep 87"));
+    assert!(!runs(&window, "here", "sleep 87"));
 
     window.chord("t");
-    until(&mut window, "the other tab", |w| any(w, "here", "sleep 87"));
+    until(&mut window, "the other tab", |w| {
+        runs(w, "here", "sleep 87")
+    });
     assert!(!window.texts().contains("socket"), "{:?}", rows(&window));
 }
 
@@ -128,12 +141,14 @@ fn a_detached_process_stays_in_the_other_group_until_it_ends() {
     );
     let mut window = Window::sh(&script);
     page(&mut window);
-    until(&mut window, "in the tab", |w| any(w, "here", "sleep 89"));
-    until(&mut window, "left", |w| any(w, "left", "sleep 89"));
-    assert!(!any(&window, "here", "sleep 89"));
+    until(&mut window, "in the tab", |w| {
+        runs(w, "here", "/bin/sleep 89")
+    });
+    until(&mut window, "left", |w| runs(w, "left", "/bin/sleep 89"));
+    assert!(!runs(&window, "here", "/bin/sleep 89"));
     assert!(window.texts().contains("LEFT THIS TAB (STILL RUNNING)"));
     kill(&pids.0);
-    until(&mut window, "ended", |w| !any(w, "", "sleep 89"));
+    until(&mut window, "ended", |w| !runs(w, "", "/bin/sleep 89"));
     assert!(
         !window.texts().contains("LEFT THIS TAB"),
         "no empty heading"

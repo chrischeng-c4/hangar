@@ -2587,6 +2587,7 @@ fn window(
                 counter.want(folder);
             }
         });
+        process_page::watch(state, Rc::clone(&sessions));
         cx.receive(ticks, move |()| set_state.update(|_| {}));
         cx.receive(counts, move |(folder, changes)| {
             set_state.update(|h| match changes {

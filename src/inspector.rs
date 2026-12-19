@@ -18,6 +18,7 @@ use crate::look::{
     DIALOG, DONE, ERROR, ERROR_CONTAINER, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT,
     PRIMARY, RUNNING, SECONDARY_CONTAINER, SURFACE, SURFACE_HIGH, WAITING, WARNING_CONTAINER,
 };
+use crate::process_page;
 use crate::sessions::Tab;
 use crate::terminal::{BlockKind, ExitStatus};
 use crate::view::{
@@ -491,7 +492,7 @@ fn status_line(app: &Hangar, session: &Session) -> Option<V> {
 }
 
 /// The most of a text that a screen reader gets; the panel shows less.
-const WHOLE: usize = 500;
+pub(crate) const WHOLE: usize = 500;
 
 fn progress_bar(percent: u8) -> V {
     let percent = percent.min(100);
@@ -590,7 +591,7 @@ fn changes(app: &Hangar, session: &Session) -> Option<V> {
     Some(section("CHANGES", [line]))
 }
 
-fn memory(bytes: u64) -> String {
+pub(crate) fn memory(bytes: u64) -> String {
     let megabytes = bytes as f64 / (1024. * 1024.);
     if megabytes >= 1024. {
         format!("{:.1} GB", megabytes / 1024.)
@@ -696,6 +697,7 @@ pub(crate) fn panel(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> 
     );
     let mut parts = Vec::new();
     parts.extend(status_line(app, session));
+    let below_status = parts.len();
     parts.extend(task(session));
     parts.extend(subtasks(session));
     parts.extend(changes(app, session));
@@ -703,6 +705,7 @@ pub(crate) fn panel(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> 
     if session.tty_parent.is_none() {
         parts.push(auto_ask(app, state, ui));
     }
+    process_page::pages(app, session, state, ui, below_status, &mut parts);
     let below = Edges {
         left: PADDING,
         right: PADDING,
