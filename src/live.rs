@@ -151,10 +151,26 @@ struct OpenFailure {
     number: u64,
 }
 
-/// `text` in at most `max` characters, for one line of the bar.
-fn shorten(text: &str, _max: usize) -> String {
-    text.to_owned()
+/// `text` in at most `max` characters, for one line of the bar: the middle
+/// gives way, so that the domain of an address and its end stay in view.
+/// Surface has no ellipsis of its own.
+fn shorten(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let tail = max / 3;
+    let head = max.saturating_sub(tail + 1);
+    let mut short: String = text.chars().take(head).collect();
+    short.push('…');
+    short.extend(text.chars().skip(count - tail));
+    short
 }
+
+/// The width of the bar that the icon, the buttons and the space take, and a
+/// generous width of one character of its small text.
+const OPEN_FAILED_TAKEN: f32 = 230.;
+const OPEN_FAILED_CHARACTER: f32 = 7.;
 
 /// Draws the window again, from any thread.
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -1703,7 +1719,10 @@ impl Live {
             .shown
             .clone();
         if let Some((what, is_file)) = failed {
-            children.push(self.open_failed_view(what, is_file));
+            let width = f32::from(shown.snapshot.size.columns) * shown.cell.width;
+            let room = (width - OPEN_FAILED_TAKEN) / OPEN_FAILED_CHARACTER;
+            // A cast saturates, so a narrow terminal still shows a few.
+            children.push(self.open_failed_view(what, is_file, (room as usize).max(24)));
         }
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
@@ -1766,29 +1785,30 @@ impl Live {
 
     /// The bar over the bottom of the terminal that says a link could not be
     /// opened. A click on it leaves the keyboard with the terminal.
-    fn open_failed_view(self: &Rc<Self>, what: String, is_file: bool) -> V {
+    fn open_failed_view(self: &Rc<Self>, what: String, is_file: bool, room: usize) -> V {
         let session = self.session_id;
         let (title, copy) = if is_file {
             ("Could not open the file", "Copy path")
         } else {
             ("Could not open the link", "Copy address")
         };
-        let line = |text: &str, size: f32, color: Color| {
+        // The terminal's font is inherited here; the bar is part of the window.
+        let style =
+            |size: f32, color: Color| crate::view::type_style(size, color, look::UI_FONT_FAMILY);
+        let line = |id: &str, text: &str, style: Style| {
             View::new(
-                Node::new(Role::Group, text).text(text).styled(
-                    Style::default()
-                        .font_size(size)
-                        .foreground(color)
-                        .wrap(false),
-                ),
+                Node::new(Role::Text, text)
+                    .id(format!("link-failed-{id}-{session}"))
+                    .text(text)
+                    .styled(style),
             )
         };
-        let button = |name: &str, id: String, act: Action| {
+        let button = |name: &str, id: String, pad: f32, act: Action| {
             View::new(
                 Node::new(Role::Button, name).id(id).styled(
                     Style::row()
                         .height(Length::Px(32.))
-                        .padding_edges(Edges::new(8., 0., 8., 0.))
+                        .padding_edges(Edges::new(pad, 0., pad, 0.))
                         .radius(8.)
                         .align(Align::Center)
                         .foreground(look::PRIMARY)
@@ -1804,6 +1824,7 @@ impl Live {
         let copy_button = button(
             copy,
             format!("link-failed-copy-{session}"),
+            10.,
             action(move || {
                 if let Err(error) = live.clipboard.set_text(&text) {
                     eprintln!("hangar: {error}");
@@ -1811,11 +1832,16 @@ impl Live {
                 live.focus();
             }),
         )
-        .children([line(copy, 12., look::PRIMARY)]);
+        .children([line(
+            "copy-label",
+            copy,
+            style(12., look::PRIMARY).font_weight(500),
+        )]);
         let live = Rc::clone(self);
         let dismiss = button(
             "Dismiss",
             format!("link-failed-dismiss-{session}"),
+            8.,
             action(move || {
                 live.open_failure
                     .lock()
@@ -1841,8 +1867,16 @@ impl Live {
             ),
         )
         .children([
-            line(title, 13., look::ON_SURFACE),
-            line(&what, 12., look::ON_SURFACE_VARIANT),
+            line(
+                "title",
+                title,
+                style(13., look::ON_SURFACE).font_weight(500),
+            ),
+            line(
+                "detail",
+                &shorten(&what, room),
+                style(12., look::ON_SURFACE_VARIANT),
+            ),
         ]);
         View::new(
             Node::new(Role::Status, format!("{title}: {what}"))
