@@ -161,7 +161,7 @@ One file for each binding, in the application support folder, mode `0600`. It is
 
 Fields: `run_id`, `claim_id`, task id, tab UUID, phase, times, the nonce of the run (section 7). **No content of a task or message, and no key.**
 
-Phases: `claiming`, `claimed`, `typing`, `typed`, `started`, `reminded`, `waiting_approval`, `reporting`, then the run is cleared. The file also keeps what must outlive a run: a failed delivery (no new typing, section 6.2), "Stop all", and the daily count.
+Phases: `claiming`, `claimed`, `typing`, `typed`, `started`, `reminded`, `handed_off`, `waiting_approval`, `reporting`, then the run is cleared. The file also keeps what must outlive a run: a failed delivery (no new typing, section 6.2), "Stop all", and the daily count.
 
 | Crash | State found | What the bridge does after it starts again |
 |---|---|---|
@@ -170,7 +170,7 @@ Phases: `claiming`, `claimed`, `typing`, `typed`, `started`, `reminded`, `waitin
 | After the claim, before typing | `claimed` | Claim with the same `run_id`, then go through the gate again. |
 | While typing | `typing` (saved before the request to type) | It cannot be known whether the line was typed. Do not type again: wait for the fetch. If no fetch comes in time, release with `started: false`. |
 | After typing, before the fetch | `typed` | Wait for the fetch, with the same time limit. |
-| After the fetch | `started` or `reminded` | Resume: renew. Never type the delivery line again, or a second reminder. |
+| After the fetch | `started`, `reminded` or `handed_off` | Resume: renew. Never type the delivery line again, or a second reminder. No reminder at all in `handed_off`. |
 | While waiting for approval | `waiting_approval` | Keep the id in `held`. |
 | During complete or fail | `reporting` | See below. |
 
@@ -250,6 +250,7 @@ A `hangar` CLI command is the common path, because a shell command works in all 
 | Ask approval | `hangar task ask-approval --action <type> <summary>` | 7.7 |
 | Complete | `hangar task complete <summary>` | 7.8 |
 | Fail | `hangar task fail <reason>` | 7.8 |
+| Wait for handed-off work | `hangar task wait [--for <text>]` | none; local to the bridge, renewals continue (7.4) |
 
 Long text is read from standard input. The commands go to the bridge socket, not to the window, so they work with the window closed.
 
@@ -259,7 +260,7 @@ The output of `get` has two parts. First, fixed text from Hangar: how to report,
 
 - `HANGAR_TAB_ID` from the environment is a **claim by the caller**. Any process can set it. Codex's MCP process did not get it at all, and tabs opened before 0.6.0 may not have it.
 - The process tree is better evidence: the bridge takes the pid of the socket peer and walks its parents to the shell pid of a tab, as `hangard` reports it.
-- The bridge requires the process tree to name the bound tab. The variable alone is not enough.
+- The bridge requires the process tree to name the bound tab. The variable alone is not enough. If no tab is found, the command is refused; there is no fallback to the variable. Whether this works with every CLI is not measured (section 11).
 - `get` also prints a nonce for the run, and the report commands send it back. This stops a late command of an earlier run.
 
 **This is not a security boundary.** Processes of the same user can read each other's files and environment, start processes under a tab, or type into it through the control socket. The checks prevent mistakes and cross-talk between sessions. They do not stop a hostile local program.
@@ -272,7 +273,9 @@ The output of `get` has two parts. First, fixed text from Hangar: how to report,
 
 **Started** means that the session got the content (protocol 7.6). The fetch sets it, not the typed line.
 
-A started session that ends its turn without a report (`done`, nothing pending) gets **one reminder**, a second constant line, through the same gate. If the next turn also ends without a report, or the program ends, the bridge releases with `started: true`, `needs_human: true` and a fixed reason text, for example `Hangar: the session ended its turn without a report.` It never copies terminal output into the reason. Nothing redoes the task by itself.
+A started session that ends its turn without a report (`done`, nothing pending) and did not say that it is waiting (below) gets **one reminder**, a second constant line, through the same gate. If the next turn also ends without a report, or the program ends, the bridge releases with `started: true`, `needs_human: true` and a fixed reason text, for example `Hangar: the session ended its turn without a report.` It never copies terminal output into the reason. Nothing redoes the task by itself.
+
+**Handed-off work.** The default receiver is the console tab. A console often gives the work to other tabs, ends its turn and waits for the result. It says so with `hangar task wait [--for <text>]`. From then on the bridge renews the lease and sends **no reminder**, until the session completes or fails the task, the program ends, the task is cancelled, the binding is stopped or the time limit is reached. The binding stays occupied. `--for` is a short note for the window; it stays in memory and is not saved (section 5). M1 does not have this operation (section 16).
 
 ```mermaid
 stateDiagram-v2
@@ -288,6 +291,12 @@ stateDiagram-v2
     started --> reminded: turn ended without report
     reminded --> started: progress
     reminded --> needs_person: again no report
+    started --> handed_off: task wait
+    reminded --> handed_off: task wait
+    handed_off --> handed_off: renew, progress
+    handed_off --> waiting: complete, fail or cancelled
+    handed_off --> needs_person: program ended or time limit
+    handed_off --> waiting_approval: ask-approval
     started --> needs_person: program ended
     started --> waiting_approval: ask-approval
     waiting_approval --> waiting: approved, claim with a new run_id
@@ -362,12 +371,22 @@ Measured on 2026-12-19 with Claude Code 2.1.353, Codex 0.179.0 and agy 1.6.0.
 | One line into an idle box | submitted once | **not submitted** when text and Enter were sent together (2 tries); a later separate Enter submitted it | submitted once |
 | MCP for one session | works; permission asked once in the default mode, not in the automatic mode | works with `-c` overrides, but the MCP process gets none of the HANGAR variables | no way found without changing the user's config |
 | Shell command | works | works, no question for simple commands | works, no question for simple commands |
+| `HANGAR_SESSION_ID` in a shell command | not recorded | visible | not recorded |
 
 - **Unsent text.** For all three the only sign is that `done` becomes `idle`, the same as a fresh start. In the code, Hangar makes this change itself when input passes through the window (section 1). So the state alone cannot show a draft; the gate uses the input counter.
 - **Claude Code, draft.** A line sent while there was unsent text was added to it and submitted with it (one try). Not tried with Codex and agy.
 - **Claude Code, question.** A line sent while a question was open became the answer to the question. This is why the gate exists.
 - **Codex** showed `idle` while a promotion dialog was open. So `idle` alone never proves an empty input box.
-- Tabs opened before 0.6.0 may have no `HANGAR_TAB_ID`.
+- Tabs opened before 0.6.0 may have no `HANGAR_TAB_ID`. The test tab for Codex was such a tab, so there is no result for `HANGAR_TAB_ID` in a Codex shell command.
+- **How the line was sent (inference).** The lines went through `send_control_input`. In `src/live.rs` it waits before it writes Enter for Claude Code, for pasted text and for more than 32 bytes. Otherwise it writes text and Enter as two writes with no delay, which Codex can read as one. This is probably why the short line was not submitted in Codex. It is not tested.
+
+**Unknown, not measured:**
+
+- Whether Claude Code in its default mode asks for permission to run `hangar task get`.
+- Whether the shell commands of agy are in the process tree of the tab. Its help speaks of "attach to or start a shared server" and has `--no-server`, so they may run under another process.
+- Whether the Codex sandbox allows a connection to the bridge's Unix socket.
+
+If either of the last two fails, the CLI cannot use the session tools as designed. The bridge does not fall back to trusting the environment.
 
 **Limits of these results:** one machine, these versions, few tries. No permission or question dialog could be produced in Codex and agy. A new CLI version can change any row, so the bridge records the versions it was tested with.
 
@@ -383,6 +402,7 @@ Codex therefore needs its own way to submit (Enter as a separate write) and a ch
 | Typed but not fetched | "Needs you" | "The session did not fetch the task. Retry?" |
 | No report after the reminder | "Needs you", thread | "The session ended without a report." |
 | Program ended | "Needs you", thread | "The session ended." |
+| Work handed off (not a failure) | Status of the binding | "Waiting for handed-off work." and the `--for` note |
 | Time limit | "Needs you", thread | "Time limit reached. The session may still be working." |
 | Daily limit | Status, "needs you" | "Daily limit reached. The binding is stopped." |
 | Cancelled in Ember | Status of the tab | "The task was cancelled in Ember." |
@@ -429,6 +449,7 @@ A list only. They are drawn in Claude Design after this plan is approved.
 | One task, one run; lost claim response and restart continue it | Drop the claim response; kill the bridge at each phase of section 5 | 2 |
 | Lease renewed while working; stops at end of program, stop, time limit | Fake clock, one case each | 2, 4 |
 | At most one reminder, then needs a person, not repeated | Fixture that never reports | 5 |
+| Handed-off work (`task wait`): renewed, no reminder, not released, until an end of section 8.1 | Fixture calls `wait` and ends its turn; advance the clock; then each end | 5 |
 | Cancel or rejection reaches the session at the next tool call; later reports refused | Cancel, then call each command | 3, 5 |
 | Approval goes to the same tab, else a new session with the checkpoint | Both cases | 5, 6 |
 | Repeating progress, message, completion posts once | Send each twice and after a lost response | 5 |
@@ -444,9 +465,9 @@ A list only. They are drawn in Claude Design after this plan is approved.
 | 2 | Bridge process, state on disk, lock, start and stop | — | Every row of section 5 with a fake server. A second start exits. Nothing allowed: no process. |
 | 3 | `hangar task` commands (get, complete, fail) and one Claude Code session against the fake server. **M1** | 1, 2; Ember PRs 1, 2 and 6a (`ember-client`) | See below |
 | 4 | Keychain, bindings, allow list, Stop all, limits | 3 | Rows of section 15 for these. A key is nowhere but the Keychain and memory. |
-| 5 | Progress, thread, message, approval, reminder, needs a person | 4; Ember PRs 3, 4 and 6b | Repeats post once. Approval and cancel cases. One reminder only. |
+| 5 | Progress, thread, message, approval, reminder, `task wait`, needs a person | 4; Ember PRs 3, 4 and 6b | Repeats post once. Approval and cancel cases. One reminder only; none after `task wait`. |
 | 6 | Opening a session | 4 | Window attached: a tab opens and waits for the gate. Window closed: queued. |
-| 7 | Codex, then agy | 5 | Gate and submit rules measured again for the version in use; separate Enter and confirmation for Codex. |
+| 7 | Codex, then agy | 5 | Gate and submit rules measured again for the version in use; separate Enter and confirmation for Codex. A shell command of each CLI reaches the bridge socket (Codex sandbox) and is found in the process tree of its tab (agy shared server); when no tab is found it is refused, with no fallback to the environment. |
 | 8 | Screens | Claude Design approved; 4, 5 | One UI test for each state of sections 12 and 14. |
 
 The order is the suggested one, with one change. The screens to allow a binding, enter a key and stop all are built **in PR 4**, after their artboards are approved, because Keychain entry, permission and Stop all cannot work without them. PR 8 is the other screens.
@@ -457,7 +478,7 @@ One agent, one directly assigned task, Claude Code only.
 
 - The code accepts **only emulator or loopback addresses**.
 - A binding is set with a developer command; there is no screen. The key is entered at a prompt with echo off.
-- No reminder yet: a session that ends its turn without a report goes to a person at once.
+- No reminder yet and no `task wait`: a session that ends its turn without a report goes to a person at once. So the session that receives an M1 task must finish it itself, in the same turn, and must not hand it to another tab.
 - Automated test: fake server and fixture CLI run assign, claim, deliver, fetch, complete, with a restart in the middle. One manual run with the real CLI against the Ember emulator.
 - Until Ember's third pull request, completion cannot be repeated safely. After a lost answer the bridge **does not resend**: it asks for the task's state (`held`, protocol 7.2, where the server already offers it), and if that does not settle it, it stops for a person.
 
@@ -473,5 +494,5 @@ One agent, one directly assigned task, Claude Code only.
 | 4 | Only the creator of an agent can start it, by default? | Yes | The work runs on the creator's machine. |
 | 5 | Only people on that list can approve and retry? | Yes | Both make a local session continue. |
 | 6 | Limits: hop 4, 8 agent tasks for each thread, 100 for each agent in a day, 2 attempts | Accept; set Hangar's own daily limit lower, 20 | The first numbers bound a mistake; a local turn costs real money. |
-| 7 | Time limit for one task | 60 minutes, set for each binding | Long enough for a test run and a fix; short enough to notice a stuck session. |
+| 7 | Time limit for one task | 60 minutes, set for each binding; set a longer one for a console that hands work to other tabs | Long enough for a test run and a fix; short enough to notice a stuck session. It may be too short for handed-off work, which can take hours. |
 | 8 | Stop for a person after the last attempt? | Yes | A third run would repeat side effects. |
