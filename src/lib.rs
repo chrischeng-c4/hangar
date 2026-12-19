@@ -2765,13 +2765,23 @@ pub fn live_app_auto_daemon(
         // local shell runs beside tabs that may still be running.
         Err(err) if peer::refused(&err) => {
             eprintln!("hangar: {err}");
-            return daemon_upgrade::unreachable(wake, err.to_string(), daemon_upgrade::relaunch);
+            return daemon_upgrade::unreachable(
+                wake,
+                daemon_upgrade::Unreachable::Refused,
+                err.to_string(),
+                daemon_upgrade::relaunch,
+            );
         }
         // Something listens there and may hold the tabs. Local shells beside
         // it would resume each Claude conversation a second time.
         Err(err) if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() => {
             eprintln!("hangar: hangard does not answer: {err}");
-            return daemon_upgrade::unreachable(wake, err.to_string(), daemon_upgrade::relaunch);
+            return daemon_upgrade::unreachable(
+                wake,
+                daemon_upgrade::Unreachable::Silent,
+                err.to_string(),
+                daemon_upgrade::relaunch,
+            );
         }
         Err(err) => {
             eprintln!(

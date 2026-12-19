@@ -447,10 +447,37 @@ fn view(
     .children(children)
 }
 
-/// The window when a hangard listens but does not answer. It starts no shell:
-/// the tabs may still run there.
+/// Why the window has no connection to hangard.
+#[derive(Clone, Copy)]
+pub(crate) enum Unreachable {
+    /// A hangard listens but does not answer.
+    Silent,
+    /// The socket is not one of this user.
+    Refused,
+}
+
+impl Unreachable {
+    /// The text between the heading and the error.
+    fn explanation(self) -> &'static [&'static str] {
+        match self {
+            Self::Silent => &[
+                "The service that runs your tabs (hangard) is there but does not answer.",
+                "Nothing was started or stopped. Your tabs may still be running.",
+            ],
+            Self::Refused => &[
+                "Something else uses the address of the service that runs your tabs (hangard), \
+                 so Hangar did not connect.",
+                "Nothing was started or stopped.",
+            ],
+        }
+    }
+}
+
+/// The window when Hangar has no connection to a hangard that may hold the
+/// tabs. It starts no shell.
 pub(crate) fn unreachable(
     wake: impl Fn() + Send + Sync + 'static,
+    why: Unreachable,
     error: String,
     relaunch: impl Fn() + 'static,
 ) -> WeaveApp {
@@ -478,16 +505,8 @@ pub(crate) fn unreachable(
         move || {
             let body = [
                 medium("Hangar cannot reach hangard", 22., ON_SURFACE),
-                text(
-                    "The service that runs your tabs (hangard) is there but does not answer.",
-                    14.,
-                    ON_SURFACE_VARIANT,
-                ),
-                text(
-                    "Nothing was started or stopped. Your tabs may still be running.",
-                    14.,
-                    ON_SURFACE_VARIANT,
-                ),
+                text(why.explanation()[0], 14., ON_SURFACE_VARIANT),
+                text(why.explanation()[1], 14., ON_SURFACE_VARIANT),
                 text(&error, 13., ERROR),
                 inline(
                     10.,
