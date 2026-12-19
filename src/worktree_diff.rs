@@ -184,7 +184,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inspect_rejects_a_non_git_dir_and_counts_untracked_lines() {
+    fn inspect_rejects_a_non_git_dir_even_with_untracked_files() {
         let dir = std::env::temp_dir().join(format!("hg-wd-cov-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
