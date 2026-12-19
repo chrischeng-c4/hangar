@@ -1117,4 +1117,180 @@ mod tests {
         assert_eq!(detect_in_line("not_a_real_file_xyz.rs", 5, &cwd), None);
         let _ = std::fs::remove_dir_all(&cwd);
     }
+
+    /// A tab of `hangard` on a socket of its own. The daemon and its session
+    /// stop when this is dropped.
+    struct DaemonTab {
+        transport: crate::daemon_client::DaemonSessionTransport,
+        server: crate::daemon::DaemonServer,
+        socket: PathBuf,
+    }
+
+    impl DaemonTab {
+        fn start(name: &str, columns: u16, rows: u16, script: &str) -> Self {
+            let socket = PathBuf::from(format!("/tmp/hg-ln-{}-{name}.sock", std::process::id()));
+            let server = crate::daemon::DaemonServer::start(&socket).unwrap();
+            let client =
+                std::sync::Arc::new(crate::daemon_client::DaemonClient::connect(&socket).unwrap());
+            let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/")
+                .args(["-c", script])
+                .env("PATH", "/usr/bin:/bin")
+                .size(columns, rows);
+            options.inherit_env = false;
+            let request =
+                crate::daemon::SpawnSessionRequest::from_options("links".into(), options, false);
+            let id = client.spawn_session(request).unwrap().id;
+            let transport = crate::daemon_client::DaemonSessionTransport::new(client, id);
+            Self {
+                transport,
+                server,
+                socket,
+            }
+        }
+
+        fn wait(&self, needle: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !self.transport.snapshot().text().contains(needle) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no {needle:?} on the screen:\n{}",
+                    self.transport.snapshot().text()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        /// What is under a cell of the screen as it is shown.
+        fn at(&self, row: u16, column: u16) -> Option<LinkTarget> {
+            let position = crate::cells::position(&self.transport.snapshot(), row, column);
+            detect_at(&self.transport, Path::new("/"), position)
+        }
+    }
+
+    impl Drop for DaemonTab {
+        fn drop(&mut self) {
+            self.server.shutdown();
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    fn url(text: &str) -> Option<LinkTarget> {
+        Some(LinkTarget::Url(text.to_owned()))
+    }
+
+    #[test]
+    fn a_tab_of_hangard_finds_an_address() {
+        let tab = DaemonTab::start(
+            "shell",
+            80,
+            6,
+            "echo 'see https://example.com/page now'; echo READY; exec sleep 30",
+        );
+        tab.wait("READY");
+        assert_eq!(tab.at(0, 6), url("https://example.com/page"));
+        assert_eq!(tab.at(0, 0), None);
+    }
+
+    #[test]
+    fn a_tab_of_hangard_finds_an_address_while_the_program_reads_the_mouse() {
+        let tab = DaemonTab::start(
+            "agent",
+            80,
+            6,
+            "printf '\\033[?1003h\\033[?1006h'; echo 'https://example.com/agent'; \
+             echo READY; exec sleep 30",
+        );
+        tab.wait("READY");
+        assert_eq!(tab.at(0, 3), url("https://example.com/agent"));
+    }
+
+    #[test]
+    fn a_tab_of_hangard_joins_a_wrapped_address() {
+        let tab = DaemonTab::start(
+            "wrap",
+            20,
+            8,
+            "echo 'https://example.com/a/very/long/path'; echo READY; exec sleep 30",
+        );
+        tab.wait("READY");
+        let whole = url("https://example.com/a/very/long/path");
+        assert_eq!(tab.at(0, 2), whole);
+        assert_eq!(tab.at(1, 2), whole);
+    }
+
+    /// Opening half of an address would open another page.
+    #[test]
+    fn a_tab_of_hangard_reads_a_wrapped_address_beyond_the_top_of_the_screen() {
+        // 80 characters on 4 rows of 20, then blank rows push 2 of them out.
+        let address = "https://example.com/0123456789/0123456789/0123456789/0123456789/end-of-it";
+        let tab = DaemonTab::start(
+            "top",
+            20,
+            4,
+            &format!("echo '{address}'; printf 'READY'; exec sleep 30"),
+        );
+        tab.wait("READY");
+        let snapshot = tab.transport.snapshot();
+        assert!(!snapshot.row_text(0).starts_with("https://"));
+        assert_eq!(tab.at(0, 2), url(address));
+    }
+
+    #[test]
+    fn a_tab_of_hangard_reads_a_wrapped_address_beyond_the_bottom_of_the_screen() {
+        let address = "https://example.com/0123456789/0123456789/0123456789/0123456789/end-of-it";
+        let tab = DaemonTab::start(
+            "bottom",
+            20,
+            4,
+            &format!(
+                "printf '1\\n2\\n3\\n'; echo '{address}'; printf '4\\n5\\nREADY'; exec sleep 30"
+            ),
+        );
+        tab.wait("READY");
+        // Scroll up until only the first row of the address is in view.
+        tab.transport.scroll(i32::MAX);
+        let row = (0..4).find(|&row| {
+            tab.transport
+                .snapshot()
+                .row_text(row)
+                .starts_with("https://")
+        });
+        let row = match row {
+            Some(row) => row,
+            None => panic!("{}", tab.transport.snapshot().text()),
+        };
+        assert_eq!(tab.at(row, 2), url(address));
+    }
+
+    /// A tab of `hangard` and a tab of the window read the same lines.
+    #[test]
+    fn a_tab_of_hangard_reads_the_same_logical_lines() {
+        let script = "printf 'plain\\n\\344\\270\\255\\346\\226\\207 https://example.com/wide/and/long\\n\\n\
+                      e\\314\\201 combining\\nREADY'; exec sleep 30";
+        let tab = DaemonTab::start("parity", 20, 10, script);
+        tab.wait("READY");
+        let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/")
+            .args(["-c", script])
+            .env("PATH", "/usr/bin:/bin")
+            .size(20, 10);
+        options.inherit_env = false;
+        let (woken, wakes) = std::sync::mpsc::channel();
+        let terminal = Terminal::spawn(options, move || {
+            let _ = woken.send(());
+        })
+        .unwrap();
+        let local = InProcessTransport::new(terminal);
+        while !local.snapshot().text().contains("READY") {
+            wakes
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("output");
+        }
+        for line in 0..10 {
+            assert_eq!(
+                tab.transport.logical_line(line),
+                local.logical_line(line),
+                "line {line}"
+            );
+        }
+    }
 }
