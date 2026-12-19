@@ -314,6 +314,13 @@ impl Live {
         let start_branch = git_head::branch_for(&start);
         let folder = Arc::new(Mutex::new(start));
         let branch = Arc::new(Mutex::new(start_branch));
+        let session_dir = options
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+            .map(|(_, p)| PathBuf::from(p).join("sessions"))
+            .or_else(crate::claude_session::default_sessions_dir);
         let claude_session = Arc::new(Mutex::new(None));
         let pid = Arc::new(AtomicU32::new(0));
         // Reads the folder, git HEAD, and active Claude Code session info of
@@ -342,7 +349,9 @@ impl Live {
                         changed = true;
                     }
                 }
-                let next_claude = crate::claude_session::for_process_tree(shell_pid);
+                let next_claude = session_dir
+                    .as_deref()
+                    .and_then(|dir| crate::claude_session::for_process_tree_in(shell_pid, dir));
                 let mut last_claude = claude_session
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
@@ -387,15 +396,12 @@ impl Live {
         )
         .map_err(|error| error.to_string())?;
         let transport: Arc<dyn SessionTransport> = Arc::new(InProcessTransport::new(terminal));
-        let live = Self::from_transport(session, visible, folder, branch, transport, clipboard);
+        let mut live = Self::from_transport(session, visible, folder, branch, transport, clipboard);
+        // Keep the watcher's live cell, not a one-time copy at startup.
+        Rc::get_mut(&mut live)
+            .expect("freshly created Live")
+            .claude_session = claude_session;
         live.set_waker(move || told(session));
-        *live
-            .claude_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = claude_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
         Ok(live)
     }
 
@@ -925,13 +931,17 @@ impl Live {
             .take(3)
             .eq(["hangar", "tty", "--"])
         {
-            self.run_bang_command(cmd);
+            let args = cmd.trim_start().strip_prefix("hangar").unwrap_or(cmd);
+            self.run_bang_command(&format!("{}{args}", crate::instance_name()));
             return;
         }
         // Quote once for the caller. Run expansions, redirections and
         // pipelines only in the shell connected to the temporary PTY.
         let quoted = cmd.replace('\'', "'\\''");
-        self.run_bang_command(&format!("hangar tty -- /bin/sh -c '{quoted}'"));
+        self.run_bang_command(&format!(
+            "{} tty -- /bin/sh -c '{quoted}'",
+            crate::instance_name()
+        ));
     }
 
     /// Copies an extracted `! <cmd>` shell command to the clipboard and restores

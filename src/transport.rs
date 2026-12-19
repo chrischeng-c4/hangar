@@ -27,15 +27,14 @@ pub fn resolve_control_socket_path(override_env: Option<&OsStr>) -> PathBuf {
     if let Some(path) = override_env.filter(|v| !v.is_empty()) {
         return PathBuf::from(path);
     }
-    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/hangar-ctl-{uid}.sock"))
+    crate::control::default_socket_path()
 }
 
 /// Returns the Control Plane UDS socket path for this user (honoring
 /// `HANGAR_SOCKET` when set and non-empty).
 pub fn default_control_socket_path() -> PathBuf {
-    resolve_control_socket_path(std::env::var_os("HANGAR_SOCKET").as_deref())
+    let path = resolve_control_socket_path(std::env::var_os("HANGAR_SOCKET").as_deref());
+    crate::instance_socket(path, "ctl")
 }
 
 /// Abstract transport to a single running terminal session.

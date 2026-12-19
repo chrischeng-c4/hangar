@@ -110,6 +110,7 @@ pub(crate) const FOLDER_FIELD: &str = "workspace-folder";
 /// The open "New workspace" or "Workspace settings" dialog.
 #[derive(Default)]
 pub(crate) struct Form {
+    pub layout: crate::discover::WorktreeLayout,
     /// `None` when creating a new workspace, `Some(index)` when editing an
     /// existing workspace's settings.
     pub editing: Option<usize>,

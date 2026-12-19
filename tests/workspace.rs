@@ -850,7 +850,7 @@ fn the_rows_are_not_tab_stops() {
     window.type_text(&at(&scratch, "check"));
     window.wait("the folders", |w| w.has("folder-row-2"));
     let mut stops = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         window
             .runtime_mut()
             .dispatch(Event::FocusNext { reverse: false })
@@ -860,7 +860,10 @@ fn the_rows_are_not_tab_stops() {
     }
     let cancel = format!("{DIALOG}-cancel");
     let confirm = format!("{DIALOG}-confirm");
-    assert_eq!(stops, [BROWSE, NAME, &cancel, &confirm, FOLDER]);
+    assert_eq!(
+        stops,
+        [BROWSE, NAME, "ws-grouped", &cancel, &confirm, FOLDER]
+    );
 }
 
 #[test]
@@ -1405,6 +1408,7 @@ fn workspace_settings_edits_folder_and_name_via_typing_persists_and_preserves_ru
     click(&mut window, FOLDER);
     retype(&mut window, &dir_b.to_string_lossy());
     assert_eq!(value(&window, NAME), "Custom WS");
+    window.press("ws-alongside");
     click(&mut window, &format!("{SETTINGS_DIALOG}-confirm"));
     window.wait("settings dialog closes", |w| !w.has(SETTINGS_DIALOG));
     assert_eq!(window.name("workspace-1"), "Custom WS");
@@ -1417,7 +1421,9 @@ fn workspace_settings_edits_folder_and_name_via_typing_persists_and_preserves_ru
     // Persisted to workspaces.json with updated folder and preserved name.
     let dir_b_str = dir_b.to_string_lossy().into_owned();
     wait_saved_json(&file, "folder updated in workspaces.json", |v| {
-        v["workspaces"][1]["name"] == "Custom WS" && v["workspaces"][1]["folder"] == dir_b_str
+        v["workspaces"][1]["name"] == "Custom WS"
+            && v["workspaces"][1]["folder"] == dir_b_str
+            && v["workspaces"][1]["worktree_layout"] == "alongside"
     });
 
     // New tabs start in the updated folder (beta-group).
@@ -1442,7 +1448,9 @@ fn workspace_settings_edits_folder_and_name_via_typing_persists_and_preserves_ru
         !w.has(SETTINGS_DIALOG) && w.name("workspace-1") == "beta-group"
     });
     wait_saved_json(&file, "fallback name persisted", |v| {
-        v["workspaces"][1]["name"] == "beta-group" && v["workspaces"][1]["folder"] == dir_b_str
+        v["workspaces"][1]["name"] == "beta-group"
+            && v["workspaces"][1]["folder"] == dir_b_str
+            && v["workspaces"][1]["worktree_layout"] == "alongside"
     });
 }
 

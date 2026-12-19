@@ -23,7 +23,7 @@ const MAX_SESSION_ID_LEN: usize = 128;
 const PROC_ALL_PIDS: u32 = 1;
 
 /// Active Claude Code session metadata parsed from `$HOME/.claude/sessions/<pid>.json`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClaudeSessionInfo {
     pub id: String,
     pub name: Option<String>,

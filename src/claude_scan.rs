@@ -8,7 +8,7 @@
 //! be asked: a stopped or lost daemon ends the shells, and that is not Claude
 //! ending.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,6 +34,8 @@ pub(crate) type Slot = Arc<Mutex<Option<ClaudeSessionInfo>>>;
 struct Target {
     session: SessionId,
     slot: Slot,
+    /// The session files of the tab's profile. `None` is the default folder.
+    dir: Option<PathBuf>,
 }
 
 /// The tabs to look at, and the walk that serves them.
@@ -64,23 +66,30 @@ impl Scanner {
         *self.dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
-    /// Adds a tab. The scanner forgets it once its slot has no other holder.
+    /// Adds a tab of the default profile. The scanner forgets it once its slot
+    /// has no other holder.
+    #[cfg(test)]
     pub(crate) fn register(&self, session: SessionId, slot: Slot) {
+        self.register_in(session, slot, None);
+    }
+
+    /// Adds a tab whose session files are in `dir`.
+    pub(crate) fn register_in(&self, session: SessionId, slot: Slot, dir: Option<PathBuf>) {
         self.targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(Target { session, slot });
+            .push(Target { session, slot, dir });
     }
 
     /// One pass. Returns the tabs whose value changed.
     pub(crate) fn scan(&self) -> Vec<SessionId> {
-        let tabs: Vec<(SessionId, Slot)> = {
+        let tabs: Vec<(SessionId, Slot, Option<PathBuf>)> = {
             let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
             // Only the scanner holds the slot of a tab whose window view is gone.
             targets.retain(|t| Arc::strong_count(&t.slot) > 1);
             targets
                 .iter()
-                .map(|t| (t.session, Arc::clone(&t.slot)))
+                .map(|t| (t.session, Arc::clone(&t.slot), t.dir.clone()))
                 .collect()
         };
         if tabs.is_empty() {
@@ -93,38 +102,49 @@ impl Scanner {
             return Vec::new();
         };
         self.unreachable.store(false, Ordering::SeqCst);
-        let Some(dir) = self
+        let default = self
             .dir
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-        else {
-            return Vec::new();
-        };
-        let pids: Vec<u32> = tabs
-            .iter()
-            .map(|(session, _)| shells.get(session).copied().unwrap_or(0))
-            .collect();
-        let (walks, table) = (&self.walks, &self.table);
-        let found = claude_session::detect_trees_with(&pids, &dir, || {
-            walks.fetch_add(1, Ordering::SeqCst);
-            table()
-        });
-        let Some(found) = found else {
-            return Vec::new();
-        };
+            .clone();
+        let mut folders: BTreeMap<PathBuf, Vec<(SessionId, Slot)>> = BTreeMap::new();
+        for (session, slot, dir) in tabs {
+            if let Some(dir) = dir.or_else(|| default.clone()) {
+                folders.entry(dir).or_default().push((session, slot));
+            }
+        }
+        // One process table for the whole pass, read only if a folder needs it.
+        let mut edges = None;
         let mut changed = Vec::new();
-        for ((session, slot), detection) in tabs.into_iter().zip(found) {
-            let next = match detection {
-                Detection::Found(info) => Some(info),
-                Detection::Gone => None,
-                // A file that cannot be read now may be read in the next pass.
-                Detection::Unknown => continue,
+        for (dir, tabs) in folders {
+            let pids: Vec<u32> = tabs
+                .iter()
+                .map(|(session, _)| shells.get(session).copied().unwrap_or(0))
+                .collect();
+            let (walks, table) = (&self.walks, &self.table);
+            let found = claude_session::detect_trees_with(&pids, &dir, || {
+                edges
+                    .get_or_insert_with(|| {
+                        walks.fetch_add(1, Ordering::SeqCst);
+                        table()
+                    })
+                    .clone()
+            });
+            let Some(found) = found else {
+                continue;
             };
-            let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
-            if *value != next {
-                *value = next;
-                changed.push(session);
+            for ((session, slot), detection) in tabs.into_iter().zip(found) {
+                let next = match detection {
+                    Detection::Found(info) => Some(info),
+                    Detection::Gone => None,
+                    // A file that cannot be read now may be read in the next pass.
+                    Detection::Unknown => continue,
+                };
+                let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if *value != next {
+                    *value = next;
+                    changed.push(session);
+                }
             }
         }
         changed

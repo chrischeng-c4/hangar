@@ -591,7 +591,8 @@ fn daemon_cli_serve_status_stop_lifecycle() {
     };
     let stdout = String::from_utf8_lossy(&status_out.stdout);
     assert!(
-        stdout.contains("hangard running") && stdout.contains("protocol=1"),
+        stdout.contains("hangard running")
+            && stdout.contains(&format!("protocol={DAEMON_PROTOCOL_VERSION}")),
         "unexpected daemon status output: {stdout}"
     );
 
@@ -618,6 +619,89 @@ fn daemon_cli_serve_status_stop_lifecycle() {
         .output()
         .expect("status after stop");
     assert!(!after.status.success());
+}
+
+#[test]
+fn old_daemon_remains_untouched_and_gui_explains_the_upgrade() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let socket = isolated_socket("old");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let old = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["op"], "hello");
+        assert_eq!(request["client_protocol"], 2);
+        writeln!(stream,"{}",serde_json::json!({"kind":"hello","protocol_version":1,"daemon_pid":10,"uptime_secs":12,"session_count":1})).unwrap();
+        line.clear();
+        assert_eq!(BufReader::new(&stream).read_line(&mut line).unwrap(), 0);
+    });
+    let sock = socket.clone();
+    let mut h = Harness::open(900., 620., move |wake| {
+        hangar::live_app_auto_daemon(
+            move || wake.wake(),
+            || panic!("should not spawn another shell"),
+            Clipboard::memory(),
+            None,
+            Arc::new(hangar::notify::NoopNotifier),
+            sock,
+        )
+    });
+    h.draw();
+    assert!(h.runtime().dom().by_id("window").is_some());
+    assert!(dom_texts(&h).contains("still running"));
+    old.join().unwrap();
+    assert!(socket.exists());
+    std::fs::remove_file(socket).unwrap();
+}
+
+#[test]
+fn upgraded_cli_can_inspect_and_stop_the_previous_daemon() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let socket = isolated_socket("v1");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let path = socket.clone();
+    let old = std::thread::spawn(move || {
+        // Protocol 1 sessions have no profile binding.
+        for (op, reply) in [
+            (
+                "status",
+                serde_json::json!({"kind":"status","protocol_version":1,"daemon_pid":10,"uptime_secs":12,"layout":null,
+                    "sessions":[{"id":0,"workspace":"home","folder":"/","branch":null,"fallback":null,"pid":11,"exit":null,"status":null,"user_input_seq":0}]}),
+            ),
+            ("shutdown", serde_json::json!({"kind":"ok"})),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["op"], op);
+            if op == "shutdown" {
+                std::fs::remove_file(&path).unwrap();
+            }
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+    let run = |op: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+            .args(["daemon", op, "--socket"])
+            .arg(&socket)
+            .output()
+            .unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(out.status.success(), "{text}");
+        text
+    };
+    let status = run("status");
+    assert!(
+        status.contains("pid=10") && status.contains("protocol=1") && status.contains("sessions=1"),
+        "{status}"
+    );
+    run("stop");
+    old.join().unwrap();
 }
 
 /// A saved file with a value at every level that the file keeps: the app,
@@ -863,6 +947,7 @@ fn reattach_to_a_daemon_without_tab_ids_matches_by_position_and_keeps_a_new_sess
         .expect("spawn a plain session");
     client
         .save_layout(DaemonLayout {
+            snapshot: None,
             selected: 0,
             workspaces: vec![DaemonWorkspaceLayout {
                 name: "alpha-proj".to_owned(),
