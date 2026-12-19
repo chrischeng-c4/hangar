@@ -10,6 +10,19 @@ Profiles and the sign-in method are left out here. Profiles exist only in the op
 
 > **Approved.** The owner approved the six new artboards listed in section 10 on 2026-12-19. Condition: the top edge of the panel is at the level of the context row, as in the approved `Main-inspector`, and not lower as in the new artboards. The window code follows that rule.
 
+### State of #63
+
+The panel part of #63 is in the code (`src/inspector.rs`). Where the sections below say **Planned** for a part of #63, read them with this list:
+
+- **Done**: the panel (320 px), the button in the context row, `⌘I`, the close button, the status line with the elapsed time, the task, sub-tasks, changes, resources and Auto-Ask, the saved `inspector_open`, and the hiding below 60 columns. The elapsed time is `Session.status_since`; `Session.reported` says whether there is a report.
+- **Elapsed time after a re-attach**: `hangard` keeps no time of the state change, so the time counts from the re-attach.
+- **Narrow window**: the panel shows from a window width of 1084 px at the default 13 px font. A cell is counted as 0.6 of the font size. Below that the button is off and `⌘I` does nothing.
+- **Context row**: it keeps the path (its start is cut when there is no room), the branch and the button. The program, the session name, the number of active commands, the process totals, the OSC 7501 state, task, progress and sub-tasks, and the Auto-Ask pill are in the panel. "Back to Terminal" is at the top of the telemetry panel. The lifecycle words at the right end are gone: the tab icon and the notices of the terminal area show the same.
+- **Auto-Ask** is in the panel of shell tabs too, because it is the way to the tab settings.
+- **Not done**: the polite live region of the status line (6.4). Surface has no API for it.
+- **Changes line**: git runs on a thread of its own, only for the shown folder, at most once in 10 seconds, with a time limit of 10 seconds and without external helpers. It counts against `HEAD`. A folder without changes or without a repository has no line.
+- **Not in #63**: "Start Claude" and "Resume recent session" (#75), the Processes page (#64), the pull request line (#65).
+
 ## 1. What the Inspector shows
 
 The Inspector is a 320 px panel at the right of the terminal. It opens and closes with a button in the context row and with `⌘I`. The context row keeps the path, the branch and the Inspector button. Other items move into the panel (#63). **Planned.** Today, `context_row` in `src/view.rs:1733` also draws the agent label (`info-agent`) and the session name (`info-session-name`).
@@ -287,7 +300,7 @@ The design ids and the code ids do not have to match. The Rust side uses the Sur
 
 ## 7. Acceptance criteria and planned tests
 
-No code exists yet, so every test below is **planned**. Each test is written before the code, as `AGENTS.md` asks.
+Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exist, under other names, in `tests/inspector_ui.rs`, `tests/inspector_git.rs`, `tests/daemon_reattach.rs` and `src/inspector_tests.rs`. The other tests are **planned**.
 
 | Issue | Criterion | Planned test | Level |
 |---|---|---|---|
@@ -361,7 +374,7 @@ No code exists yet, so every test below is **planned**. Each test is written bef
 3. **`claude --name=VALUE` and the quoting in rush, zsh and bash** (4.2). To be checked with the installed tools in #75.
 4. **Pull request types** (3.2). If the types of `src/pull_request.rs` change, section 3.2 changes too.
 5. **macOS calls for arguments and listening ports** (3.1). Candidates only. To be verified in #64.
-6. **Panel hiding width** (1.3). The layout estimate is about 1,200 px of window width at the default 13 px font. To be measured in #63.
+6. **Panel hiding width** (1.3). Settled in #63: 1084 px at the default 13 px font.
 
 ## 10. Design artboards
 

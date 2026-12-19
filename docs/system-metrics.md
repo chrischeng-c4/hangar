@@ -62,10 +62,10 @@ Placed in the Top Bar beside `rush-capsule`, clicking `sys-capsule` toggles the 
   - **Warning** (`WAITING` amber): `disk_avail_gb < 60.0`, or `cpu_pct >= 85`, or memory pressure warning (`mem_pct >= 85` or `pressure_level == Warn`).
   - **Critical** (`ERROR` red): `disk_avail_gb < 20.0`, or memory pressure critical (`mem_pct >= 94` or `pressure_level == Critical`).
 
-### Tier 2 — Context Row & Telemetry Panel Full Detail
+### Tier 2 — Tab Inspector & Telemetry Panel Full Detail
 
-- **Context Row (`src/view.rs`)**:
-  - When the current session has live process-tree activity (descendant processes `> 1`, or CPU `>= 1%`, or RSS `> 0`), display a compact per-session resource badge (e.g., `14 procs · 142% CPU · 1.8G`).
+- **Tab Inspector (`src/inspector.rs`)**:
+  - When the current session has live process-tree activity (processes, CPU `>= 1%`, or RSS `> 0`), its Resources section shows the totals (e.g., `14 processes, 142% CPU, 1.8 GB`).
 - **Telemetry Panel (`src/telemetry_view.rs`)**:
   - **Host & Agent Fleet Resources** strip (4 equal compact cards above or alongside the Rush cards):
     1. **CPU**: `<total>%` headline + `user <u%> · sys <s%>`
@@ -88,7 +88,7 @@ Placed in the Top Bar beside `rush-capsule`, clicking `sys-capsule` toggles the 
    - Subtree `MicroDom` node count of `sys-capsule` is **identical** across all combinations of GPU/Disk segment visibility.
    - Clicking `sys-capsule` toggles `telemetry_open`.
 5. **Tier 2 Fixed-Slot Virtualization**:
-   - Context Row displays the current session's process-tree badge (`procs · CPU% · RSS`).
+   - The Tab Inspector displays the current session's process totals (`14 processes, 142% CPU, 1.8 GB`).
    - Telemetry Panel displays Host CPU, GPU, Memory, and Disk cards plus `VISIBLE_SESSION_ROWS = 6` fixed slots (`telemetry-session-row-0..5`).
    - Harness test proves `telemetry-panel` `MicroDom` node count is **100% invariant** across 0, 3, 6, and 50 sessions.
 6. **No Persistence Churn & Clean `--sample`**: Updating `Hangar.sys_metrics` never triggers `Saver` writes; `--sample` (`src/sample.rs`) populates realistic host and per-session metrics matching the `Hangar Design` canvas (Telemetry artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Telemetry-Rush-telemetry).
