@@ -2161,8 +2161,30 @@ pub fn live_app_with_daemon(
     notifier: Arc<dyn notify::Notifier>,
     socket_path: PathBuf,
 ) -> WeaveApp {
-    let client = DaemonClient::connect(&socket_path).ok().map(Arc::new);
     let control_socket = file.as_ref().map(|_| control::default_socket_path());
+    live_app_with_daemon_and_control(
+        wake,
+        launch,
+        clipboard,
+        file,
+        notifier,
+        socket_path,
+        control_socket,
+    )
+}
+
+/// [`live_app_with_daemon`] with the control socket given by the caller, so
+/// that a test can use its own socket and not the one of the user's Hangar.
+pub fn live_app_with_daemon_and_control(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+    socket_path: PathBuf,
+    control_socket: Option<PathBuf>,
+) -> WeaveApp {
+    let client = DaemonClient::connect(&socket_path).ok().map(Arc::new);
     window(
         wake,
         launch,
@@ -7244,6 +7266,57 @@ mod tests {
 
         client.shutdown().unwrap();
         server.join();
+    }
+
+    /// Every value the file keeps, at each level, comes back from a restore
+    /// and is written back unchanged. A value added to `Saved` must be added
+    /// here too, or this test does not cover it.
+    #[test]
+    fn every_saved_setting_is_restored_and_written_back_unchanged() {
+        let saved: Saved = serde_json::from_value(serde_json::json!({
+            "selected": 0,
+            "font_size": 15.0,
+            "workspace_sort": "name",
+            "features": { "auto_nudge": true },
+            "workspaces": [
+                {
+                    "name": "alpha",
+                    "folder": "/work/alpha",
+                    "selected": 1,
+                    "pinned": true,
+                    "tab_sort": "name",
+                    "features": { "auto_nudge": "on" },
+                    "tabs": [
+                        {
+                            "tab_id": "00000000-0000-4000-8000-00000000000a",
+                            "folder": "/work/alpha",
+                            "pinned": true,
+                            "session_name": "Build room",
+                            "last_status": "waiting",
+                            "task_summary": "Checking the build",
+                            "features": { "auto_nudge": "off" }
+                        },
+                        {
+                            "tab_id": "00000000-0000-4000-8000-00000000000b",
+                            "folder": "/work/beta"
+                        }
+                    ]
+                },
+                {
+                    "name": "beta",
+                    "folder": "/work/beta",
+                    "selected": 0,
+                    "tabs": [
+                        { "tab_id": "00000000-0000-4000-8000-00000000000c", "folder": "/work/beta" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let hangar = Hangar::restored(&saved, |path| path.display().to_string());
+
+        assert_eq!(hangar.saved(), saved);
     }
 
     #[test]
