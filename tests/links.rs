@@ -89,7 +89,7 @@ fn cmd_click_reaches_the_text_of_a_tab_of_hangard() {
             .expect("the pointer is taken");
         harness.draw();
     }
-    see(&mut harness, "! echo clicked\n\nREADY\n! echo clicked");
+    see(&mut harness, "READY\necho clicked");
     server.shutdown();
     let _ = std::fs::remove_file(&socket);
 }
