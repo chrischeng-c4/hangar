@@ -540,6 +540,7 @@ mod tests {
             "public.source-code",
             "public.json",
             "public.comma-separated-values-text",
+            "public.toml",
             "public.html",
             "public.svg-image",
             "public.image",
