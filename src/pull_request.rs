@@ -10,10 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -455,6 +455,7 @@ fn create_output_file(name: &str) -> Option<(PathBuf, File)> {
         .write(true)
         .read(true)
         .create_new(true)
+        .mode(0o600)
         .open(&path)
         .ok()?;
     Some((path, file))
@@ -475,6 +476,12 @@ fn is_program(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// A folder that may hold a program: absolute and not empty. An empty `PATH`
+/// entry, or a relative one, would search the current folder.
+fn usable_folder(dir: &Path) -> bool {
+    dir.is_absolute()
+}
+
 /// The file a program name stands for: the first executable of `search`. A
 /// path with a `/` is used as it is. No login shell is started.
 fn resolve_program(program: &Path, search: &[PathBuf]) -> Option<PathBuf> {
@@ -483,6 +490,7 @@ fn resolve_program(program: &Path, search: &[PathBuf]) -> Option<PathBuf> {
     }
     search
         .iter()
+        .filter(|dir| usable_folder(dir))
         .map(|dir| dir.join(program))
         .find(|candidate| is_program(candidate))
 }
@@ -492,6 +500,7 @@ fn child_path(settings: &Settings) -> OsString {
     let dirs = settings
         .search_path
         .iter()
+        .filter(|dir| usable_folder(dir))
         .cloned()
         .chain(SYSTEM_DIRS.iter().map(PathBuf::from));
     std::env::join_paths(dirs).unwrap_or_else(|_| OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"))
@@ -539,7 +548,12 @@ fn kill_group(pid: u32) {
 /// timeout of `settings` for it to exit, and returns its output. The timeout
 /// covers the whole run. When the program exits, its group is ended before it
 /// is reaped; a timed-out program and its group are killed.
-fn run(program: &Path, args: &[String], settings: &Settings) -> Result<Output, Quiet> {
+fn run(
+    program: &Path,
+    args: &[String],
+    settings: &Settings,
+    cancel: &AtomicBool,
+) -> Result<Output, Quiet> {
     use std::os::unix::process::CommandExt;
 
     let Some(program) = resolve_program(program, &settings.search_path) else {
@@ -585,6 +599,11 @@ fn run(program: &Path, args: &[String], settings: &Settings) -> Result<Output, Q
             }
             Waited::Running => {}
         }
+        if cancel.load(Ordering::SeqCst) {
+            kill_group(pid);
+            let _ = child.wait();
+            return Err(Quiet::Unavailable);
+        }
         if settings.clock.now().saturating_sub(start) >= settings.timeout {
             kill_group(pid);
             let _ = child.wait();
@@ -609,13 +628,13 @@ fn run(program: &Path, args: &[String], settings: &Settings) -> Result<Output, Q
 /// authenticated"), and it does not print a token here. A host that `glab`
 /// knows but cannot reach counts as known: the pull request request then
 /// reports the network problem.
-fn probe_host(host: &str, settings: &Settings) -> Result<bool, Quiet> {
+fn probe_host(host: &str, settings: &Settings, cancel: &AtomicBool) -> Result<bool, Quiet> {
     let args = vec![
         "auth".to_owned(),
         "status".to_owned(),
         format!("--hostname={host}"),
     ];
-    match run(&settings.glab, &args, settings) {
+    match run(&settings.glab, &args, settings, cancel) {
         Err(Quiet::ToolMissing) => Ok(false),
         Err(quiet) => Err(quiet),
         Ok(output) => {
@@ -831,7 +850,7 @@ fn classify(output: &Output) -> Quiet {
 }
 
 /// The pull request query of a checkout whose provider is known.
-fn query(checkout: &Checkout, settings: &Settings) -> Lookup {
+fn query(checkout: &Checkout, settings: &Settings, cancel: &AtomicBool) -> Lookup {
     let Some(provider) = checkout.provider else {
         return Lookup::None;
     };
@@ -864,7 +883,7 @@ fn query(checkout: &Checkout, settings: &Settings) -> Lookup {
             ],
         ),
     };
-    let output = match run(program, &args, settings) {
+    let output = match run(program, &args, settings, cancel) {
         Ok(output) => output,
         Err(quiet) => return Lookup::Quiet(quiet),
     };
@@ -894,13 +913,13 @@ fn encode(text: &str) -> String {
 /// of `settings`. A host with no provider is asked about with `glab` first.
 pub fn lookup(checkout: &Checkout, settings: &Settings) -> Lookup {
     if checkout.provider.is_some() {
-        return query(checkout, settings);
+        return query(checkout, settings, &AtomicBool::new(false));
     }
-    match probe_host(&checkout.host, settings) {
+    match probe_host(&checkout.host, settings, &AtomicBool::new(false)) {
         Ok(true) => {
             let mut resolved = checkout.clone();
             resolved.provider = Some(Provider::GitLab);
-            query(&resolved, settings)
+            query(&resolved, settings, &AtomicBool::new(false))
         }
         Ok(false) => Lookup::None,
         Err(quiet) => Lookup::Quiet(quiet),
@@ -917,10 +936,9 @@ fn key_of(checkout: &Checkout) -> Key {
     )
 }
 
-/// How often the scheduler checks the clock while a request waits.
+/// How often the scheduler checks the clock while a request waits. When nothing
+/// waits, the scheduler sleeps without a time limit until it is notified.
 const WAIT_POLL: Duration = Duration::from_millis(5);
-/// How long the scheduler sleeps when no request waits. A new request wakes it.
-const IDLE_POLL: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 struct State {
@@ -938,8 +956,13 @@ struct State {
 /// The state that the caller, the scheduler and the workers share.
 #[derive(Default)]
 struct Shared {
+    /// Changed only under `state`, so that a notification is never lost.
     state: Mutex<State>,
     wake: Condvar,
+    /// Set by a drop: running programs are killed and no result is stored.
+    cancel: AtomicBool,
+    /// Held while `on_ready` runs. A drop waits for it, so no call starts after the drop began.
+    gate: Mutex<()>,
 }
 
 fn lock(shared: &Shared) -> MutexGuard<'_, State> {
@@ -977,14 +1000,19 @@ fn known_answer(
 }
 
 /// The answer for a host, from the cache or from `glab`.
-fn cached_host(shared: &Shared, host: &str, settings: &Settings) -> Result<bool, Quiet> {
+fn cached_host(
+    shared: &Shared,
+    host: &str,
+    settings: &Settings,
+    cancel: &AtomicBool,
+) -> Result<bool, Quiet> {
     let now = settings.clock.now();
     if let Some((at, known)) = lock(shared).hosts.get(host) {
         if now.saturating_sub(*at) < settings.ttl {
             return Ok(*known);
         }
     }
-    let known = probe_host(host, settings)?;
+    let known = probe_host(host, settings, cancel)?;
     let mut state = lock(shared);
     if state.hosts.len() >= HOST_LIMIT {
         state.hosts.clear();
@@ -1010,18 +1038,22 @@ fn start(
     state.workers.retain(|worker| !worker.is_finished());
     let (shared_w, settings_w, on_ready_w) = (shared.clone(), settings.clone(), on_ready.clone());
     let worker = thread::spawn(move || {
+        let cancel = &shared_w.cancel;
         let result = match checkout.provider {
-            Some(_) => query(&checkout, &settings_w),
-            None => match cached_host(&shared_w, &checkout.host, &settings_w) {
+            Some(_) => query(&checkout, &settings_w, cancel),
+            None => match cached_host(&shared_w, &checkout.host, &settings_w, cancel) {
                 Ok(true) => {
                     let mut resolved = checkout.clone();
                     resolved.provider = Some(Provider::GitLab);
-                    query(&resolved, &settings_w)
+                    query(&resolved, &settings_w, cancel)
                 }
                 Ok(false) => Lookup::None,
                 Err(quiet) => Lookup::Quiet(quiet),
             },
         };
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         {
             let mut state = lock(&shared_w);
             state.inflight.remove(&key);
@@ -1033,7 +1065,10 @@ fn start(
             state.cache.insert(key, (at, result));
         }
         shared_w.wake.notify_all();
-        on_ready_w();
+        let _gate = shared_w.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if !cancel.load(Ordering::SeqCst) {
+            on_ready_w();
+        }
     });
     state.workers.push(worker);
 }
@@ -1059,12 +1094,18 @@ fn schedule(shared: Arc<Shared>, settings: Settings, on_ready: Arc<dyn Fn() + Se
             shared.wake.notify_all();
             continue;
         }
-        let pause = if waiting { WAIT_POLL } else { IDLE_POLL };
-        state = shared
-            .wake
-            .wait_timeout(state, pause)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
+        state = if waiting {
+            shared
+                .wake
+                .wait_timeout(state, WAIT_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+        } else {
+            shared
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner)
+        };
     }
 }
 
@@ -1157,7 +1198,8 @@ impl Lookups {
 }
 
 impl Drop for Lookups {
-    /// Ends the scheduler and joins the workers, so that no thread outlives the lookups.
+    /// Cancels the running programs, ends the scheduler and joins the workers.
+    /// No result is stored and no `on_ready` call starts after this begins.
     fn drop(&mut self) {
         let workers = {
             let mut state = lock(&self.shared);
@@ -1165,7 +1207,15 @@ impl Drop for Lookups {
             state.waiting = None;
             std::mem::take(&mut state.workers)
         };
+        self.shared.cancel.store(true, Ordering::SeqCst);
         self.shared.wake.notify_all();
+        // A callback in progress finishes first; none starts after the cancel.
+        drop(
+            self.shared
+                .gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         if let Some(scheduler) = self.scheduler.take() {
             let _ = scheduler.join();
         }

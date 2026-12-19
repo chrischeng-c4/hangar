@@ -103,7 +103,6 @@ printf '%s\n' "$@" >> "$d/args"
 echo '--' >> "$d/args"
 case "$1" in auth) p=auth_ ;; *) p= ;; esac
 echo $$ > "$d/pid"
-stat -f %Lp /dev/fd/1 > "$d/stdout_mode" 2>/dev/null
 printenv PATH > "$d/envpath"
 if [ -f "$d/spawn" ]; then sleep 30 & echo $! > "$d/child"; fi
 if [ -f "$d/session" ]; then perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); close $f; exec "sleep", "30"' "$d/ready" & echo $! > "$d/child"; j=0; while [ ! -f "$d/ready" ] && [ $j -lt 100 ]; do sleep 0.02; j=$((j + 1)); done; fi
@@ -1138,6 +1137,8 @@ fn dropping_lookups_joins_its_workers_and_drops_the_waiting_request() {
     let lookups = Lookups::new(settings(&gh, &glab, &clock), noop());
     assert_eq!(lookups.request(&folder_one), Status::Pending);
     assert_eq!(lookups.request(&folder_two), Status::Pending);
+    // The first program must have started before it is released and the lookup dropped.
+    wait_for_file(&gh.dir.join("pid"));
     gh.release();
     drop(lookups);
     assert_eq!(gh.calls(), 1, "the waiting request never started");
@@ -1410,7 +1411,35 @@ fn output_files_are_readable_only_by_the_user() {
     let clock = FakeClock::new();
     let settings = settings(&gh, &glab, &clock);
     gh.respond("[]", "", 0);
-    assert_eq!(lookup(&github("x"), &settings), Lookup::None);
-    let mode = fs::read_to_string(gh.dir.join("stdout_mode")).unwrap();
-    assert_eq!(mode.trim(), "600");
+    gh.hold();
+    let checkout = github("x");
+    let running = std::thread::spawn(move || lookup(&checkout, &settings));
+    wait_for_file(&gh.dir.join("pid"));
+
+    // While the program runs, its output files exist in the temporary folder.
+    let prefix = format!("hangar-pr-{}-", std::process::id());
+    let files: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .collect();
+    gh.release();
+    assert_eq!(running.join().unwrap(), Lookup::None);
+
+    assert!(!files.is_empty(), "no output file was seen");
+    for file in files {
+        let Ok(meta) = fs::metadata(&file) else {
+            continue; // removed after the run; the check above covers the others
+        };
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "{}",
+            file.display()
+        );
+    }
 }

@@ -28,6 +28,10 @@ executable file wins. A macOS app started from Finder has only the system folder
 in its `PATH`, so these folders are needed. No login shell is started. A program
 given with a `/` is used as it is.
 
+Only absolute, non-empty folders are used. An empty `PATH` entry, or a relative
+one, would search the current folder, so such entries are ignored, both for the
+search and for the `PATH` of a started program.
+
 A started program gets the search folders and the system folders
 (`/usr/bin:/bin:/usr/sbin:/sbin`) in its `PATH`, because `gh` may start `git`.
 
@@ -87,8 +91,10 @@ become an option or a command.
 
 Each program runs:
 
-- with its output in temporary files, not in pipes. A process that the program
-  started, and that keeps an output open, cannot hold the result.
+- with its output in two temporary files, not in pipes. A process that the program
+  started, and that keeps an output open, cannot hold the result. The files are
+  created with mode `0600`, so that only the user can read them, and they are
+  removed when the run ends.
 - in its own process group. The whole timeout covers the run. When the program
   exits, its group is killed before the program is reaped, so the group id still
   names it; then the output is read. A timed-out program and its group are killed.
@@ -139,11 +145,19 @@ scheduler thread:
 - `request` never waits for a program. A slow request does not block the caller.
   `request` on a folder with no checkout, or on a host that `glab` does not
   know, returns `Ready(None)` at once.
+- Dropping the `Lookups` (for example when the window closes) cancels the work.
+  A running program is killed and reaped at once; the drop does not wait for its
+  timeout. No result is stored, and `on_ready` is not called after the drop
+  begins. A callback that is already running finishes first.
 - `on_ready` is called on the worker thread once for each finished request. It
   runs after the result is in the cache and with no lock held, so it may call
   `request`. The Inspector uses it to redraw when a `Pending` result is ready.
 - Finished workers are dropped from the list when a new one starts. Dropping the
   `Lookups` ends the scheduler and joins the workers, so no thread is left behind.
+- The scheduler sleeps without a time limit when no request waits, and a new
+  waiting request or a drop wakes it. The state is changed under the lock, so a
+  wake-up is not lost. Only while a request waits does it check the clock, in
+  short steps, for at most the interval.
 - The time, the timeout, the interval, the program paths and the search folders
   can be set through `Settings`, so that tests do not depend on the real time or
   on the real `gh` and `glab`.
