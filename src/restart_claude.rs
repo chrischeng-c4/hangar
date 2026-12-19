@@ -5,6 +5,60 @@ use std::collections::BTreeMap;
 
 use crate::claude_session::Detection;
 
+/// What Claude runs under the shell of each pid. A table that cannot be read
+/// says nothing, so every shell is unknown.
+pub(crate) fn detect(pids: &[u32]) -> Vec<Detection> {
+    let Some(dir) = crate::claude_session::default_sessions_dir() else {
+        return vec![Detection::Unknown; pids.len()];
+    };
+    crate::claude_session::detect_trees_with(pids, &dir, crate::claude_session::list_pid_ppid)
+        .unwrap_or_else(|| vec![Detection::Unknown; pids.len()])
+}
+
+/// The Claude conversations that stopping the hangard at `socket` would lose,
+/// for tabs that are running. `saved` is what the saved state holds.
+pub(crate) fn missing_at(
+    socket: &std::path::Path,
+    saved: &BTreeMap<String, SavedClaude>,
+) -> Vec<String> {
+    let Ok(status) = crate::daemon_client::DaemonClient::connect_any_version(socket)
+        .and_then(|client| client.status())
+    else {
+        return Vec::new();
+    };
+    let running: Vec<_> = status
+        .sessions
+        .into_iter()
+        .filter(|s| s.exit.is_none())
+        .collect();
+    let pids: Vec<u32> = running.iter().map(|s| s.pid.unwrap_or(0)).collect();
+    let tabs: Vec<RunningTab> = running
+        .into_iter()
+        .map(|s| RunningTab {
+            tab_id: s.tab_id,
+            workspace: s.workspace,
+        })
+        .collect();
+    missing_claude(&tabs, saved, &detect(&pids))
+}
+
+/// The saved Claude facts of every tab in a saved file, of every protocol.
+pub(crate) fn saved_claude(file: &serde_json::Value) -> BTreeMap<String, SavedClaude> {
+    let desks = std::iter::once(file).chain(file["inactive"].as_array().into_iter().flatten());
+    desks
+        .flat_map(|desk| desk["workspaces"].as_array().into_iter().flatten())
+        .flat_map(|workspace| workspace["tabs"].as_array().into_iter().flatten())
+        .filter_map(|tab| {
+            let id = tab["tab_id"].as_str()?.to_owned();
+            let claude = SavedClaude {
+                id: tab["claude_session_id"].as_str().map(str::to_owned),
+                name: tab["session_name"].as_str().map(str::to_owned),
+            };
+            Some((id, claude))
+        })
+        .collect()
+}
+
 /// A running tab as hangard reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunningTab {
@@ -120,6 +174,17 @@ mod tests {
                 ((*tab).to_owned(), claude)
             })
             .collect()
+    }
+
+    #[test]
+    fn saved_claude_reads_the_tabs_of_every_profile() {
+        let file = serde_json::json!({
+            "workspaces": [{ "tabs": [{ "tab_id": "1", "claude_session_id": "a" }] }],
+            "inactive": [{ "workspaces": [{ "tabs": [{ "tab_id": "2", "session_name": "n" }] }] }],
+        });
+        let got = saved_claude(&file);
+        assert_eq!(got["1"].id.as_deref(), Some("a"));
+        assert_eq!(got["2"].name.as_deref(), Some("n"));
     }
 
     #[test]

@@ -396,6 +396,12 @@ impl Sessions {
         self.daemon.is_some()
     }
 
+    pub(crate) fn daemon_socket(&self) -> Option<std::path::PathBuf> {
+        self.daemon
+            .as_ref()
+            .map(|d| d.client.socket_path().to_owned())
+    }
+
     pub fn daemon_pid(&self) -> Option<u32> {
         self.daemon.as_ref().map(|d| d.daemon_pid)
     }

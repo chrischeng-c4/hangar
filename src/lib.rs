@@ -1074,6 +1074,10 @@ pub struct Hangar {
     pub(crate) quit_dialog: Option<QuitDialog>,
     /// The installed build the update notice offers, while it is open.
     pub(crate) update_build: Option<String>,
+    /// Whether that build needs every tab in hangard to stop first.
+    pub(crate) update_needs_stop: bool,
+    /// The question a restart asks, while it is open.
+    pub(crate) restart_ask: Option<restart_window::Ask>,
     /// True once the user confirmed quitting via the Quit Choice Dialog.
     quit_confirmed: bool,
     /// Whether this window is connected to a live `hangard` background daemon.
@@ -1172,6 +1176,8 @@ impl Hangar {
             tab_settings_open: false,
             quit_dialog: None,
             update_build: None,
+            update_needs_stop: false,
+            restart_ask: None,
             quit_confirmed: false,
             daemon_connected: false,
             daemon_pid: None,
@@ -2931,8 +2937,9 @@ fn window(
         let (telemetry_tx, telemetry_rx) = cx.channel::<TelemetrySnapshot>();
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
         let (restart_tx, restart_rx) = cx.channel::<restart_window::Done>();
-        let (update_tx, update_rx) = cx.channel::<Option<String>>();
-        restart_window::install(restart_tx);
+        let (update_tx, update_rx) = cx.channel::<Option<(String, bool)>>();
+        let (ask_tx, ask_rx) = cx.channel::<restart_window::Ask>();
+        restart_window::install(restart_tx, ask_tx);
         restart_window::check_update(update_tx);
         let (profile_tx, profile_rx) = cx.channel::<profile_view::Reply>();
         let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
@@ -3011,8 +3018,14 @@ fn window(
         cx.receive(restart_rx, move |done| {
             restart_window::finish(done, (state, set_state), &restart_sessions)
         });
-        cx.receive(update_rx, move |build| {
-            set_state.update(|h| h.update_build = build)
+        cx.receive(update_rx, move |offer: Option<(String, bool)>| {
+            set_state.update(|h| {
+                h.update_needs_stop = offer.as_ref().is_some_and(|o| o.1);
+                h.update_build = offer.map(|o| o.0);
+            })
+        });
+        cx.receive(ask_rx, move |ask| {
+            set_state.update(|h| h.restart_ask = Some(ask))
         });
         let (history_tx, history_rx) = cx.channel();
         let (select, requests) = std::sync::mpsc::channel();
@@ -5347,7 +5360,17 @@ fn handle_control_request(
         return;
     }
     if envelope.request.method == "app.restart" {
-        restart_window::start(Some((envelope.reply.clone(), envelope.request.id.clone())));
+        let id = envelope.request.id.clone();
+        let ending = restart_window::ending(shared, sessions);
+        if ending.total() > 0 {
+            shared
+                .1
+                .update(|h| h.restart_ask = Some(restart_window::Ask::WouldEnd(ending)));
+            let body = serde_json::json!({ "needs_confirm": ending.total() });
+            let _ = envelope.reply.send(control::ControlResponse::ok(id, body));
+        } else {
+            restart_window::start(Some((envelope.reply.clone(), id)));
+        }
         return;
     }
     if shared.0.with(|h| h.panel.login.is_some()) {

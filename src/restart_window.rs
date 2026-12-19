@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::restart::{self, OldProcess};
+use crate::restart_claude::{self, WouldEnd};
 
 /// How long the new window waits for the old one to close before it gives up.
 pub(crate) const WAIT_FOR_OLD: Duration = Duration::from_secs(30);
@@ -125,9 +126,23 @@ pub(crate) struct Done {
     pending: Option<Pending>,
 }
 
+/// The question a restart asks before it goes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+    /// Tabs would end with this window.
+    WouldEnd(WouldEnd),
+    /// Every tab in hangard stops before the update.
+    StopAll {
+        tabs: usize,
+        saved: crate::daemon_upgrade::Saved,
+        missing: Vec<String>,
+    },
+}
+
 /// What the window keeps for a restart: the way back from the worker thread.
 struct Handle {
     done: weave_desktop::Sender<Done>,
+    ask: weave_desktop::Sender<Ask>,
 }
 
 thread_local! {
@@ -135,8 +150,8 @@ thread_local! {
 }
 
 /// Called once by the window setup, on the UI thread.
-pub(crate) fn install(done: weave_desktop::Sender<Done>) {
-    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done }));
+pub(crate) fn install(done: weave_desktop::Sender<Done>, ask: weave_desktop::Sender<Ask>) {
+    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done, ask }));
 }
 
 /// Called by `main` before the window opens. A new window waits here, before
@@ -204,10 +219,32 @@ pub(crate) fn set_test_dir(dir: Option<PathBuf>) {
 }
 
 /// One restart as the worker thread runs it. `open` starts the new window.
+#[cfg(test)]
 pub(crate) fn run_restart(
     dir: &Path,
     token: &str,
     start_timeout: Duration,
+    open: impl FnOnce(&str) -> Result<(), String>,
+    reply: Option<Pending>,
+) -> Done {
+    run_restart_as(dir, token, start_timeout, Plan::default(), open, reply)
+}
+
+/// What a restart does besides opening the new window.
+#[derive(Default)]
+pub(crate) struct Plan {
+    /// Tabs would end, so the restart needs the user's yes.
+    pub needs_confirm: bool,
+    pub confirmed: bool,
+    /// The hangard to stop first.
+    pub stop: Option<PathBuf>,
+}
+
+pub(crate) fn run_restart_as(
+    dir: &Path,
+    token: &str,
+    start_timeout: Duration,
+    plan: Plan,
     open: impl FnOnce(&str) -> Result<(), String>,
     reply: Option<Pending>,
 ) -> Done {
@@ -221,11 +258,16 @@ pub(crate) fn run_restart(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
-        needs_confirm: false,
-        stops_hangard: false,
+        needs_confirm: plan.needs_confirm,
+        stops_hangard: plan.stop.is_some(),
         start_timeout,
     };
-    let result = restart::request_restart(window, || true, || Ok(()), open)
+    let confirm = || plan.confirmed;
+    let stop = || match &plan.stop {
+        Some(socket) => crate::daemon_upgrade::stop(socket),
+        None => Ok(()),
+    };
+    let result = restart::request_restart(window, confirm, stop, open)
         .map(|marker| marker.token)
         .map_err(describe);
     Done {
@@ -237,10 +279,16 @@ pub(crate) fn run_restart(
 /// Starts the restart on a worker thread and returns at once. A failure before
 /// the worker starts is answered at once, to `reply` if there is one.
 pub(crate) fn start(reply: Option<Pending>) {
+    start_as(Plan::default(), reply);
+}
+
+/// Returns whether a worker thread took the restart.
+fn start_as(plan: Plan, reply: Option<Pending>) -> bool {
     let fail = |reply: Option<Pending>, reason: String| {
         if let Some((tx, id)) = reply {
             let _ = tx.send(crate::control::ControlResponse::err(id, reason));
         }
+        false
     };
     let Some(bundle) = current_bundle() else {
         return fail(reply, "Restart needs the installed Hangar app.".to_owned());
@@ -253,21 +301,104 @@ pub(crate) fn start(reply: Option<Pending>) {
     };
     let token = new_token();
     std::thread::spawn(move || {
-        done.send(run_restart(
+        done.send(run_restart_as(
             &dir,
             &token,
             restart::START_TIMEOUT,
+            plan,
             |t| open_bundle(&bundle, t),
             reply,
         ));
     });
+    true
 }
 
-/// The restart button. The quit dialog closes; the answer comes in [`finish`].
-pub(crate) fn press((_, set_state): crate::Shared) {
+/// What would end with this window now.
+pub(crate) fn ending(
+    state: crate::Shared,
+    sessions: &std::rc::Rc<crate::sessions::Sessions>,
+) -> WouldEnd {
+    let login = state.0.with(|h| h.panel.login.is_some());
+    let private = sessions.tty_jobs.borrow().len() + usize::from(login);
+    restart_claude::would_end(
+        sessions.is_daemon_connected(),
+        sessions.live_session_count(),
+        private,
+    )
+}
+
+/// The restart button. It asks first when tabs would end. Returns how many.
+pub(crate) fn press(
+    state: crate::Shared,
+    sessions: Option<&std::rc::Rc<crate::sessions::Sessions>>,
+) -> usize {
+    let (_, set_state) = state;
     set_state.update(|h| h.quit_dialog = None);
     before_close(&NoScan);
+    let ending = sessions.map_or_else(WouldEnd::default, |s| ending(state, s));
+    if ending.total() > 0 {
+        set_state.update(|h| h.restart_ask = Some(Ask::WouldEnd(ending)));
+        return ending.total();
+    }
     start(None);
+    0
+}
+
+/// "End N tabs and restart": the user said yes.
+pub(crate) fn confirm_would_end((_, set_state): crate::Shared) {
+    set_state.update(|h| h.restart_ask = None);
+    let plan = Plan {
+        needs_confirm: true,
+        confirmed: true,
+        stop: None,
+    };
+    start_as(plan, None);
+}
+
+/// "Stop all and update…": counts what stopping would lose, off the UI thread,
+/// then asks.
+pub(crate) fn ask_stop_all(
+    (state, _): crate::Shared,
+    sessions: &std::rc::Rc<crate::sessions::Sessions>,
+) {
+    let Some(socket) = sessions.daemon_socket() else {
+        return;
+    };
+    let Some(ask) = HANDLE.with(|h| h.borrow().as_ref().map(|h| h.ask.clone())) else {
+        return;
+    };
+    let file = state.with(|h| serde_json::to_value(h.saved()).unwrap_or_default());
+    let tabs = sessions.live_session_count();
+    std::thread::spawn(move || {
+        let saved = restart_claude::saved_claude(&file);
+        let resumable = saved.values().filter(|s| s.id.is_some()).count();
+        let others = saved.len() - resumable;
+        ask.send(Ask::StopAll {
+            tabs,
+            saved: crate::daemon_upgrade::Saved { resumable, others },
+            missing: restart_claude::missing_at(&socket, &saved),
+        });
+    });
+}
+
+/// The user confirmed: stop hangard and restart into the installed build.
+pub(crate) fn confirm_stop_all(
+    (_, set_state): crate::Shared,
+    sessions: &std::rc::Rc<crate::sessions::Sessions>,
+) {
+    set_state.update(|h| {
+        h.restart_ask = None;
+        // The tabs end now; their Claude ids stay in the saved file.
+        h.quit_confirmed = true;
+    });
+    let plan = Plan {
+        needs_confirm: false,
+        confirmed: true,
+        stop: sessions.daemon_socket(),
+    };
+    if !start_as(plan, None) {
+        set_state.update(|h| h.quit_confirmed = false);
+    }
 }
 
 /// The restart finished, on the UI thread. On success the caller is answered
@@ -280,6 +411,9 @@ pub(crate) fn finish(
 ) {
     if answer(done) {
         crate::quit_detach(shared, sessions);
+    } else {
+        // A stop that did not restart leaves the window as it was.
+        shared.1.update(|h| h.quit_confirmed = false);
     }
 }
 
@@ -305,14 +439,14 @@ pub(crate) fn answer(done: Done) -> bool {
 
 /// Looks, off the UI thread, for an installed build that is newer than the
 /// running one. The answer goes back as the build to offer, or nothing.
-pub(crate) fn check_update(tx: weave_desktop::Sender<Option<String>>) {
+pub(crate) fn check_update(tx: weave_desktop::Sender<Option<(String, bool)>>) {
     std::thread::spawn(move || {
         let offered = installed_offer();
         tx.send(offered);
     });
 }
 
-fn installed_offer() -> Option<String> {
+fn installed_offer() -> Option<(String, bool)> {
     let bundle = current_bundle()?;
     let plist = bundle.join("Contents/Info.plist");
     let out = Command::new("/usr/bin/plutil")
@@ -352,9 +486,9 @@ fn installed_offer() -> Option<String> {
         .and_then(|v| v["build"].as_str().map(str::to_owned));
     let protocol = crate::daemon::DAEMON_PROTOCOL_VERSION;
     match restart::notice_for(&installed, &running, protocol, dismissed.as_deref()) {
-        // A build that needs every tab stopped is not offered here yet.
-        restart::Notice::Normal => Some(restart::key(&installed)),
-        restart::Notice::None | restart::Notice::StopAll => None,
+        restart::Notice::Normal => Some((restart::key(&installed), false)),
+        restart::Notice::StopAll => Some((restart::key(&installed), true)),
+        restart::Notice::None => None,
     }
 }
 
@@ -399,13 +533,6 @@ pub(crate) fn before_close(scan: &dyn ClaudeIds) -> Vec<String> {
         );
     }
     missing
-}
-
-/// Before "Stop all and update": stopping is refused until the user confirms
-/// when some Claude tab has no id, because those conversations cannot be
-/// resumed automatically.
-pub(crate) fn stop_all_needs_confirm(missing: &[String]) -> bool {
-    !missing.is_empty()
 }
 
 #[cfg(test)]
@@ -499,12 +626,6 @@ mod tests {
     fn a_close_with_missing_ids_still_returns_so_the_close_goes_on() {
         let missing = before_close(&Fake(vec!["claude · restart".to_owned()]));
         assert_eq!(missing, vec!["claude · restart".to_owned()]);
-    }
-
-    #[test]
-    fn stop_all_asks_first_when_a_claude_tab_has_no_id() {
-        assert!(stop_all_needs_confirm(&["claude · x".to_owned()]));
-        assert!(!stop_all_needs_confirm(&[]));
     }
 
     #[test]

@@ -26,17 +26,19 @@ const WIDTH: f32 = 600.;
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What can be known about the tabs. `None` is a number that nothing gave.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Counts {
     running: Option<usize>,
     saved: Option<Saved>,
+    /// The warning about Claude conversations that cannot be resumed.
+    missing: Option<String>,
 }
 
 /// The saved tabs of every profile.
-#[derive(Clone, Copy)]
-struct Saved {
-    resumable: usize,
-    others: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Saved {
+    pub resumable: usize,
+    pub others: usize,
 }
 
 #[derive(Clone, Default)]
@@ -69,6 +71,17 @@ fn saved_tabs(file: &Path) -> Option<Saved> {
     })
 }
 
+/// The warning line for the tabs of the hangard at `socket` and the saved file.
+fn missing_warning(socket: &Path, file: Option<&Path>) -> Option<String> {
+    let saved = file
+        .and_then(|file| std::fs::read(file).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let names =
+        crate::restart_claude::missing_at(socket, &crate::restart_claude::saved_claude(&saved));
+    crate::restart_claude::missing_line(&names)
+}
+
 /// Nothing listens at `socket`: it is gone, or a dead daemon left it.
 fn gone(socket: &Path) -> bool {
     !socket.exists()
@@ -76,7 +89,7 @@ fn gone(socket: &Path) -> bool {
 }
 
 /// Stops the old daemon and waits until its socket is gone.
-fn stop(socket: &Path) -> Result<(), String> {
+pub(crate) fn stop(socket: &Path) -> Result<(), String> {
     if gone(socket) {
         return Ok(());
     }
@@ -127,6 +140,7 @@ pub(crate) fn app(
     let counts = Counts {
         running: running_tabs(&socket),
         saved: file.as_deref().and_then(saved_tabs),
+        missing: missing_warning(&socket, file.as_deref()),
     };
     WeaveApp::new(wake, move |cx| {
         cx.title("Hangar · Daemon update required");
@@ -169,7 +183,7 @@ pub(crate) fn app(
                 close();
             }
         });
-        move || view(counts, state, window.get(), &close_window, &update)
+        move || view(counts.clone(), state, window.get(), &close_window, &update)
     })
 }
 
@@ -216,8 +230,17 @@ fn pill(id: &str, label: &str, fill: Color, ink: Color, press: Action) -> V {
     .on_press(press)
 }
 
-fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V {
-    let (heading, confirm, first) = match counts.running {
+/// The confirmation before hangard is stopped, shared by this window and the
+/// update notice of a running window.
+pub(crate) fn stop_dialog(
+    running: Option<usize>,
+    saved: Option<Saved>,
+    missing: Option<&str>,
+    size: (f32, f32),
+    cancel: Action,
+    update: Action,
+) -> V {
+    let (heading, confirm, first) = match running {
         Some(n) => (
             format!("Stop all {} and update?", tabs(n)),
             format!("Stop {} and update", tabs(n)),
@@ -233,7 +256,7 @@ fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V
         format!("{first} Unsaved work in running programs is lost. This cannot be undone.");
     let mut lines = vec![medium(&heading, 19., ON_SURFACE)];
     lines.push(text(&message, 13., ON_SURFACE_VARIANT));
-    match counts.saved {
+    match saved {
         Some(saved) => {
             lines.push(text(
                 &match saved.resumable {
@@ -266,7 +289,10 @@ fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V
             ON_SURFACE_VARIANT,
         )),
     }
-    let cancel = || action(move || state.1.update(|s| s.confirm = false));
+    if let Some(missing) = missing {
+        lines.push(medium(missing, 13., WAITING));
+    }
+    let cancel = || cancel.clone();
     lines.push(inline(
         8.,
         [
@@ -283,7 +309,7 @@ fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V
                 &confirm,
                 ERROR,
                 SURFACE_LOWEST,
-                update.clone(),
+                update,
             ),
         ],
     ));
@@ -434,7 +460,14 @@ fn view(
         body,
     )];
     if now.confirm {
-        children.push(dialog(counts, state, size, update));
+        children.push(stop_dialog(
+            counts.running,
+            counts.saved,
+            counts.missing.as_deref(),
+            size,
+            action(move || state.1.update(|s| s.confirm = false)),
+            update.clone(),
+        ));
     }
     View::new(
         Node::new(Role::Window, "Hangar update")

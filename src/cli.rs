@@ -2564,6 +2564,13 @@ fn restart_from_cli_in(
             return 2;
         }
     };
+    if let Some(tabs) = reply["needs_confirm"].as_u64() {
+        let _ = writeln!(
+            stderr,
+            "hangar restart: {tabs} tabs would end; confirm in the Hangar window"
+        );
+        return 1;
+    }
     let Some(token) = reply["token"].as_str().map(str::to_owned) else {
         let _ = writeln!(
             stderr,
@@ -2609,7 +2616,7 @@ fn restart_from_cli_in(
 #[cfg(test)]
 mod restart_command_tests {
     use super::*;
-    use std::io::{BufRead, Write as _};
+    use std::io::BufRead;
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
 
@@ -2699,6 +2706,17 @@ mod restart_command_tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = restart_from_cli_in(&socket, None, Duration::ZERO, &mut out, &mut err);
         assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn a_restart_that_needs_a_yes_in_the_window_exits_1() {
+        let (socket, asked) = server("confirm", serde_json::json!({ "needs_confirm": 3 }));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = restart_from_cli_in(&socket, None, Duration::ZERO, &mut out, &mut err);
+        asked.join().unwrap();
+        let _ = std::fs::remove_file(&socket);
+        assert_eq!(code, 1);
+        assert!(String::from_utf8(err).unwrap().contains("3 tabs would end"));
     }
 
     #[test]

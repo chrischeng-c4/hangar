@@ -846,7 +846,10 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
             bottom: Length::Auto,
         });
 
-    let restart_action = action(move || crate::restart_window::press(state));
+    let restart_sessions = Rc::clone(sessions);
+    let restart_action = action(move || {
+        crate::restart_window::press(state, Some(&restart_sessions));
+    });
     let restart_hint = text(
         "重新啟動會關閉視窗並重新開啟 Hangar。所有分頁留在 hangar 中，不會停止，也不會重新啟動。",
         12.,
@@ -1143,7 +1146,7 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     )
     .children([pad(14.), medium("Restart Hangar", 13., PRIMARY), pad(14.)])
     .cursor(CursorStyle::Pointer)
-    .on_press(action(move || crate::restart_window::press(state)));
+    .on_press(restart_press(state, ui));
     let mut footer = vec![restart_settings, spacer(), close_btn];
     if crate::hive::enabled() {
         footer.insert(0, profiles);
@@ -1346,10 +1349,19 @@ pub(crate) fn tab_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     )
 }
 
+/// The press of a "Restart Hangar" button.
+fn restart_press(state: Shared, ui: &Ui) -> weave_desktop::Action {
+    let sessions = ui.clone();
+    action(move || {
+        crate::restart_window::press(state, sessions.as_ref());
+    })
+}
+
 /// The update notice: one line under the tab strip, above the terminal. It is
 /// shown when a newer build is installed and was not dismissed with "Later".
 pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     let build = app.update_build.clone()?;
+    let needs_stop = app.update_needs_stop;
     let version = build.split('+').next().unwrap_or_default().to_owned();
     let tabs = ui
         .as_ref()
@@ -1372,36 +1384,56 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     .children([pad(12.), medium("Later", 13., ON_SURFACE), pad(12.)])
     .cursor(CursorStyle::Pointer)
     .on_press(later);
+    let (label, fill, ink) = if needs_stop {
+        ("Stop all and update…", ERROR, SURFACE_LOWEST)
+    } else {
+        ("Restart Hangar", PRIMARY, SURFACE_LOWEST)
+    };
+    let press = match (needs_stop, ui) {
+        (true, Some(sessions)) => {
+            let sessions = Rc::clone(sessions);
+            action(move || crate::restart_window::ask_stop_all(state, &sessions))
+        }
+        _ => restart_press(state, ui),
+    };
     let restart_btn = View::new(
-        Node::new(Role::Button, "Restart Hangar")
-            .id("update-restart")
-            .styled(
-                Style::row()
-                    .height(Length::Px(30.))
-                    .radius(15.)
-                    .align(Align::Center)
-                    .background(PRIMARY)
-                    .state_layer(SURFACE_LOWEST),
-            ),
+        Node::new(Role::Button, label).id("update-restart").styled(
+            Style::row()
+                .height(Length::Px(30.))
+                .radius(15.)
+                .align(Align::Center)
+                .background(fill)
+                .state_layer(ink),
+        ),
     )
-    .children([
-        pad(12.),
-        medium("Restart Hangar", 13., SURFACE_LOWEST),
-        pad(12.),
-    ])
+    .children([pad(12.), medium(label, 13., ink), pad(12.)])
     .cursor(CursorStyle::Pointer)
-    .on_press(action(move || crate::restart_window::press(state)));
+    .on_press(press);
+    let (head, rest) = if needs_stop {
+        (
+            format!("Hangar {version} needs a newer hangard."),
+            format!(
+                "All {tabs} tabs must stop before it can update. Nothing stops until you confirm."
+            ),
+        )
+    } else {
+        (
+            format!("Hangar {version} is installed."),
+            format!("Restart to use it. Your {tabs} tabs keep running."),
+        )
+    };
     let message = inline(
         6.,
         [
-            medium(&format!("Hangar {version} is installed."), 13., ON_SURFACE),
-            text(
-                &format!("Restart to use it. Your {tabs} tabs keep running."),
-                13.,
-                ON_SURFACE_VARIANT,
-            ),
+            medium(&head, 13., ON_SURFACE),
+            text(&rest, 13., ON_SURFACE_VARIANT),
         ],
     );
+    let background = if needs_stop {
+        ERROR_CONTAINER
+    } else {
+        SECONDARY_CONTAINER
+    };
     let bar = View::new(
         Node::new(Role::Group, "Update notice")
             .id("update-notice")
@@ -1410,7 +1442,7 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
                     .height(Length::Px(40.))
                     .align(Align::Center)
                     .padding(12.)
-                    .background(SECONDARY_CONTAINER)
+                    .background(background)
                     .foreground(ON_SECONDARY_CONTAINER)
                     .absolute(Insets {
                         left: Length::Px(220.),
@@ -1422,4 +1454,152 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     )
     .children([message, spacer(), later_btn, restart_btn]);
     Some(bar)
+}
+
+/// The question of a restart: tabs would end, or every tab has to stop.
+pub(crate) fn restart_ask(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    let sessions = ui.as_ref()?;
+    let (_, set_state) = state;
+    let cancel = move || action(move || set_state.update(|h| h.restart_ask = None));
+    match app.restart_ask.as_ref()? {
+        crate::restart_window::Ask::StopAll {
+            tabs,
+            saved,
+            missing,
+        } => {
+            let sessions = Rc::clone(sessions);
+            let update = action(move || crate::restart_window::confirm_stop_all(state, &sessions));
+            Some(crate::daemon_upgrade::stop_dialog(
+                Some(*tabs),
+                Some(*saved),
+                crate::restart_claude::missing_line(missing).as_deref(),
+                (app.window.0, app.window.1),
+                cancel(),
+                update,
+            ))
+        }
+        crate::restart_window::Ask::WouldEnd(ending) => Some(would_end_dialog(
+            app,
+            *ending,
+            cancel,
+            action(move || crate::restart_window::confirm_would_end(state)),
+        )),
+    }
+}
+
+fn would_end_dialog(
+    app: &Hangar,
+    ending: crate::restart_claude::WouldEnd,
+    cancel: impl Fn() -> weave_desktop::Action,
+    confirm: weave_desktop::Action,
+) -> V {
+    let total = ending.total();
+    let headline = medium("重新啟動 Hangar？", 20., ON_SURFACE);
+    let supporting = text(
+        "視窗會關閉並重新開啟。分頁留在 hangard 中，不會停止。",
+        13.,
+        ON_SURFACE_VARIANT,
+    );
+    let mut lines = vec![medium(
+        &format!("以下 {total} 個分頁不在 hangard 中，重新啟動時會結束："),
+        13.,
+        ERROR,
+    )];
+    if ending.private > 0 {
+        lines.push(text(
+            &format!("{} 個私人終端分頁（hangar tty，登入用）", ending.private),
+            13.,
+            ON_SURFACE,
+        ));
+    }
+    if ending.in_window > 0 {
+        lines.push(text(
+            &format!(
+                "{} 個分頁在視窗內執行（hangard 無法連線時）",
+                ending.in_window
+            ),
+            13.,
+            ON_SURFACE,
+        ));
+    }
+    let list = group(
+        "",
+        Style::column()
+            .gap(10.)
+            .padding(16.)
+            .radius(16.)
+            .background(SURFACE_HIGH),
+        lines,
+    );
+    let note = text(
+        "取消不會改變任何東西：分頁、視窗和程式都維持原樣。",
+        12.,
+        ON_SURFACE_VARIANT,
+    );
+    let cancel_btn = View::new(
+        Node::new(Role::Button, "取消")
+            .id("would-end-cancel")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .state_layer(ON_SURFACE),
+            ),
+    )
+    .children([pad(14.), medium("取消", 13., ON_SURFACE_VARIANT), pad(14.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(cancel());
+    let label = format!("結束 {total} 個分頁並重新啟動");
+    let confirm_btn = View::new(
+        Node::new(Role::Button, &label)
+            .id("would-end-confirm")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .background(ERROR)
+                    .state_layer(SURFACE_LOWEST),
+            ),
+    )
+    .children([pad(16.), medium(&label, 13., SURFACE_LOWEST), pad(16.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(confirm);
+    let width = 540_f32.min((app.window.0 - 32.).max(360.));
+    let panel = View::new(
+        Node::new(Role::Dialog, "重新啟動 Hangar？")
+            .id("would-end-dialog")
+            .styled(
+                Style::column()
+                    .width(Length::Px(width))
+                    .padding(24.)
+                    .gap(14.)
+                    .radius(28.)
+                    .background(DIALOG)
+                    .foreground(ON_SURFACE)
+                    .absolute(Insets {
+                        left: Length::Px(((app.window.0 - width) / 2.).max(16.)),
+                        top: Length::Px(((app.window.1 - 320.) / 2.).max(48.)),
+                        right: Length::Auto,
+                        bottom: Length::Auto,
+                    }),
+            ),
+    )
+    .children([
+        headline,
+        supporting,
+        list,
+        note,
+        inline(8., [spacer(), cancel_btn, confirm_btn]),
+    ]);
+    let backdrop = Node::new(Role::Group, "").id("would-end-backdrop").styled(
+        Style::default()
+            .background(Color(0, 0, 0, 153))
+            .absolute(Insets::all(0.)),
+    );
+    panel
+        .modal_with_backdrop(backdrop, cancel())
+        .modal_dismissal(ModalDismissal::Escape)
+        .modal_initial_focus("would-end-cancel")
 }
