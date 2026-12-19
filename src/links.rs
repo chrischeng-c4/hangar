@@ -523,8 +523,12 @@ pub(crate) fn open_with(
         .name("hangar-open".to_owned())
         .spawn(move || {
             // Looked at here: it reads the file and asks macOS.
-            let reveal =
-                file.is_some_and(|path| !crate::opening::only_shows(&path, &crate::opening::facts));
+            // The pool frees what macOS hands out on a thread of our own.
+            let reveal = file.is_some_and(|path| {
+                objc2::rc::autoreleasepool(|_| {
+                    !crate::opening::only_shows(&path, &crate::opening::facts)
+                })
+            });
             if reveal {
                 command.arg("-R");
             }

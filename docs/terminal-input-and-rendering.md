@@ -115,8 +115,18 @@ When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
 
 ## ⌘+Click on a file
 
-The path comes from the text on the screen, so a click must not run anything. `opening::only_shows` decides; a file it does not pass is revealed in Finder (`open -R`).
+The path comes from the text on the screen, so a click must not run anything. Only what is known to be a document is opened; everything else is revealed in Finder (`open -R`). `opening::only_shows` decides, from the file and from what macOS says about it (its default application, its type, whether a folder is a package).
 
-Revealed: apps, commands, installers, disk images, location files (`.webloc`, `.fileloc` and the like) and other extensions that macOS runs or follows; bundles; Mach-O programs, packages and Finder aliases by their content; a link that leads to any of these; a file no application is known for, or whose application runs it (Terminal, Installer, Python Launcher and the like). A file with an execute permission or a `#!` line is opened only when its application is a known editor.
+Opened:
 
-Limits: a program that is not on the list and runs the documents it owns is not recognized. The file can change between the look and the opening.
+- a folder that is no package and that Finder opens;
+- text: plain text, source code, JSON, CSV, XML, YAML, RTF and HTML, and a file of a type macOS does not know that reads as text;
+- pictures (SVG included), PDF, audio and video;
+- Office documents without macros (`.docx`, `.xlsx`, `.pptx`) and iWork documents;
+- archives that Archive Utility unpacks.
+
+HTML and SVG open in the browser and run there, as a web address does.
+
+A second check comes first and cannot be passed by the type: apps, commands, installers, disk images, location files and other extensions on the list; Mach-O programs, installer packages and Finder aliases by their content; a link that leads to any of these; a file with no default application, or whose application runs it. A text file or script that can run (execute permission, `#!`, or a script type) opens only in a known editor (`EDITORS` in `src/opening.rs`). The execute bit does not matter for pictures, PDF, audio and video.
+
+Limits: the lists cannot name every program that runs the documents it owns. The file can change between the look and the opening. An iWork or RTFD document that is saved as a folder, and the old Office formats, are revealed.

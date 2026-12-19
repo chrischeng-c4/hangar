@@ -1,8 +1,9 @@
 //! Whether ⌘+Click opens a file or only shows it in Finder.
 //!
 //! The path comes from the text of a terminal, so it is not the user's choice
-//! of a program. Whatever could run one, or lead to another place, is only
-//! shown; so is a file this cannot tell about.
+//! of a program. Only what is known to be a document is opened. Everything
+//! else is shown, and so is what is on the lists of things that run, whatever
+//! its type says.
 
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -10,6 +11,19 @@ use std::path::Path;
 
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSBundle, NSString, NSURL};
+
+/// What macOS says about a file or a folder.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Facts {
+    /// The bundle identifier of the application that opens it.
+    pub(crate) app: Option<String>,
+    /// Its type, and the types of [`KNOWN_TYPES`] that one conforms to.
+    pub(crate) kinds: Vec<String>,
+    /// A folder that Finder shows as one file.
+    pub(crate) package: bool,
+}
+
+pub(crate) type System<'a> = &'a dyn Fn(&Path) -> Facts;
 
 /// Extensions of files and packages that macOS runs, installs, mounts or
 /// follows to another place when it opens them.
@@ -49,6 +63,19 @@ const RUNS_OR_LEADS: &[&str] = &[
     "tool",
     "url",
     "vncloc",
+    "cdr",
+    "class",
+    "configprofile",
+    "docm",
+    "jnlp",
+    "ovpn",
+    "pptm",
+    "rdp",
+    "sparsebundle",
+    "sparseimage",
+    "vsix",
+    "webarchive",
+    "xlsm",
     "wdgt",
     "webloc",
     "workflow",
@@ -60,6 +87,9 @@ const RUNNERS: &[&str] = &[
     "com.apple.Terminal",
     "com.apple.installer",
     "com.apple.JarLauncher",
+    "com.apple.JavaLauncher",
+    "com.apple.mcx.ProfileHelper",
+    "com.apple.AutomatorInstaller",
     "com.apple.DiskImageMounter",
     "com.googlecode.iterm2",
     "org.python.PythonLauncher",
@@ -70,14 +100,17 @@ const RUNNERS: &[&str] = &[
     "dev.warp.Warp-Stable",
 ];
 
-/// Editors: the only programs a file that can run is opened in.
+/// Editors: the only programs a file that can run is opened in. JetBrains is
+/// taken by its prefix.
 const EDITORS: &[&str] = &[
     "com.apple.TextEdit",
     "com.apple.dt.Xcode",
     "com.apple.ScriptEditor2",
     "com.microsoft.VSCode",
     "com.microsoft.VSCodeInsiders",
+    "com.vscodium",
     "com.todesktop.230313mzl4w4u92",
+    "com.google.antigravity",
     "com.exafunction.windsurf",
     "com.google.android.studio",
     "com.sublimetext.3",
@@ -89,13 +122,75 @@ const EDITORS: &[&str] = &[
     "dev.zed.Zed",
     "dev.zed.Zed-Preview",
     "org.vim.MacVim",
+    "org.gnu.Emacs",
 ];
 
+/// Text: source code and data that is read.
+const TEXT: &[&str] = &[
+    "public.plain-text",
+    "public.source-code",
+    "public.script",
+    "public.json",
+    "public.xml",
+    "public.yaml",
+    "public.delimited-values-text",
+    "public.comma-separated-values-text",
+    "public.rtf",
+    "public.html",
+];
+
+/// Documents that are shown by the program that opens them and run nothing.
+/// Office formats that can hold macros are not among them.
+const DOCUMENTS: &[&str] = &[
+    "public.image",
+    "public.svg-image",
+    "com.adobe.pdf",
+    "public.audiovisual-content",
+    "org.openxmlformats.wordprocessingml.document",
+    "org.openxmlformats.spreadsheetml.sheet",
+    "org.openxmlformats.presentationml.presentation",
+    "com.apple.iwork.pages.sffpages",
+    "com.apple.iwork.numbers.sffnumbers",
+    "com.apple.iwork.keynote.sffkey",
+];
+
+/// Archives, which open when Archive Utility unpacks them.
+const ARCHIVES: &[&str] = &["public.zip-archive", "public.archive"];
+
+const DISK_IMAGE: &str = "public.disk-image";
+const FINDER: &str = "com.apple.finder";
+const ARCHIVE_UTILITY: &str = "com.apple.archiveutility";
+
+/// The types that the rules ask about.
+fn known_types() -> impl Iterator<Item = &'static str> {
+    [TEXT, DOCUMENTS, ARCHIVES, &[DISK_IMAGE]]
+        .into_iter()
+        .flatten()
+        .copied()
+}
+
 /// What macOS says about `path` now.
+// The calls that replace these need a crate that Hangar does not use.
+#[allow(deprecated)]
 pub(crate) fn facts(path: &Path) -> Facts {
+    let Some(text) = path.to_str() else {
+        return Facts::default();
+    };
+    let workspace = NSWorkspace::sharedWorkspace();
+    let name = NSString::from_str(text);
+    let mut kinds = Vec::new();
+    if let Ok(kind) = workspace.typeOfFile_error(&name) {
+        kinds.push(kind.to_string());
+        kinds.extend(
+            known_types()
+                .filter(|base| workspace.type_conformsToType(&kind, &NSString::from_str(base)))
+                .map(str::to_owned),
+        );
+    }
     Facts {
         app: default_app(path),
-        ..Facts::default()
+        kinds,
+        package: workspace.isFilePackageAtPath(&name),
     }
 }
 
@@ -136,18 +231,37 @@ fn runs_by_content(head: &[u8]) -> bool {
     STARTS.iter().any(|start| head.starts_with(start))
 }
 
-/// What macOS says about a file or a folder.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Facts {
-    /// The bundle identifier of the application that opens it.
-    pub(crate) app: Option<String>,
-    /// Its type, and the types that one conforms to.
-    pub(crate) kinds: Vec<String>,
-    /// A folder that Finder shows as one file.
-    pub(crate) package: bool,
+/// Whether `file` reads as text: UTF-8 with no control character that text
+/// does not have.
+fn reads_as_text(path: &Path) -> bool {
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head));
+    if read.is_err() {
+        return false;
+    }
+    let text = match std::str::from_utf8(&head) {
+        Ok(text) => text,
+        // The last character can be cut at the end of what was read.
+        Err(error) if error.error_len().is_none() && head.len() == 4096 => {
+            std::str::from_utf8(&head[..error.valid_up_to()]).unwrap_or("\0")
+        }
+        Err(_) => return false,
+    };
+    !text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c' | '\x1b'))
 }
 
-pub(crate) type System<'a> = &'a dyn Fn(&Path) -> Facts;
+/// Whether macOS has no real type for a file of these kinds.
+fn unknown_type(kinds: &[String]) -> bool {
+    kinds.first().is_none_or(|kind| {
+        kind.starts_with("dyn.")
+            || matches!(
+                kind.as_str(),
+                "public.data" | "public.item" | "public.content" | "public.unix-executable"
+            )
+    })
+}
 
 /// Whether opening `path` shows its content and runs nothing.
 pub(crate) fn only_shows(path: &Path, system: System) -> bool {
@@ -161,8 +275,11 @@ pub(crate) fn only_shows(path: &Path, system: System) -> bool {
         return false;
     }
     if metadata.is_dir() {
-        // A bundle without an extension of its own.
-        return !real.join("Contents/Info.plist").exists();
+        // Only a plain folder, which Finder itself opens.
+        let facts = system(&real);
+        return !facts.package
+            && facts.app.as_deref() == Some(FINDER)
+            && !real.join("Contents/Info.plist").exists();
     }
     // Reading a pipe or a device could wait for ever.
     if !metadata.is_file() {
@@ -173,14 +290,31 @@ pub(crate) fn only_shows(path: &Path, system: System) -> bool {
     if read.is_err() || runs_by_content(&head) {
         return false;
     }
-    let Some(app) = system(&real).app else {
+    let facts = system(&real);
+    let Some(app) = facts.app.as_deref() else {
         return false;
     };
-    if metadata.permissions().mode() & 0o111 != 0 || head.starts_with(b"#!") {
-        EDITORS.contains(&app.as_str()) || app.starts_with("com.jetbrains.")
-    } else {
-        !RUNNERS.contains(&app.as_str())
+    if RUNNERS.contains(&app) {
+        return false;
     }
+    let is = |types: &[&str]| {
+        facts
+            .kinds
+            .iter()
+            .any(|kind| types.contains(&kind.as_str()))
+    };
+    // A picture or a film is not run, whatever its execute bit says: every
+    // file of some volumes has it.
+    if is(DOCUMENTS) {
+        return true;
+    }
+    if is(TEXT) || (unknown_type(&facts.kinds) && reads_as_text(&real)) {
+        let can_run = metadata.permissions().mode() & 0o111 != 0
+            || head.starts_with(b"#!")
+            || is(&["public.script"]);
+        return !can_run || EDITORS.contains(&app) || app.starts_with("com.jetbrains.");
+    }
+    is(ARCHIVES) && !is(&[DISK_IMAGE]) && app == ARCHIVE_UTILITY
 }
 
 #[cfg(test)]
@@ -276,7 +410,11 @@ mod tests {
             assert!(opened_by(&file, Some(EDITOR)), "{name}");
         }
         let image = scratch.file("a.png", b"\x89PNG\r\n", 0o644);
-        assert!(opened_by(&image, Some("com.apple.Preview")));
+        assert!(opened_by_kinds(
+            &image,
+            "com.apple.Preview",
+            &["public.image"]
+        ));
         assert!(opened_by(&scratch.folder("src"), Some(FINDER)));
     }
 
