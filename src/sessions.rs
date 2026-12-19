@@ -14,6 +14,7 @@ use surface_platform::Clipboard;
 use weave_desktop::{Action, Sender};
 
 use crate::auto_nudge::AutoNudgeNotice;
+use crate::claude_scan::{PidOf, ScanLoop};
 use crate::control::ControlServer;
 use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
 use crate::daemon_client::{DaemonClient, DaemonSessionTransport, SubscriptionHandle};
@@ -190,6 +191,8 @@ pub(crate) struct Sessions {
     daemon: Option<DaemonRuntime>,
     /// Pending inline Auto-Ask notices pushed by `hangard` awaiting GUI pickup.
     auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>>,
+    /// Finds the Claude session of the daemon-backed tabs.
+    claude_scan: Option<ScanLoop>,
 }
 
 impl Sessions {
@@ -302,6 +305,9 @@ impl Sessions {
                 daemon_pid,
             })
         });
+        let claude_scan = daemon
+            .as_ref()
+            .and_then(|_| ScanLoop::start(woken.clone()).ok());
         Self {
             tabs: RefCell::default(),
             parked: RefCell::default(),
@@ -331,6 +337,7 @@ impl Sessions {
             control_server: None,
             daemon,
             auto_nudge_notices,
+            claude_scan,
         }
     }
 
@@ -393,6 +400,7 @@ impl Sessions {
             Arc::clone(&daemon.client),
             info.id,
         ));
+        let scanned = Arc::clone(&transport);
         let live = Live::from_transport(
             info.id,
             Arc::new(AtomicBool::new(true)),
@@ -401,6 +409,7 @@ impl Sessions {
             transport,
             self.clipboard.clone(),
         );
+        self.watch_claude(info.id, scanned, &live);
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
@@ -447,6 +456,10 @@ impl Sessions {
         };
         if let Ok(reply) = daemon.client.program_status(id) {
             live.update_location(reply.folder, reply.branch);
+        }
+        // Output and status of the tab are the moments its Claude session changes.
+        if let Some(scan) = &self.claude_scan {
+            scan.request();
         }
     }
 
@@ -744,7 +757,18 @@ impl Sessions {
     /// Test seam: reads the Claude session files of this folder.
     #[cfg(test)]
     pub(crate) fn set_claude_sessions_dir(&self, dir: PathBuf) {
-        let _ = dir;
+        if let Some(scan) = &self.claude_scan {
+            scan.scanner().set_dir(dir);
+        }
+    }
+
+    /// Puts a daemon-backed tab under the Claude scanner, and asks for a pass.
+    fn watch_claude(&self, id: SessionId, transport: Arc<dyn SessionTransport>, live: &Live) {
+        if let Some(scan) = &self.claude_scan {
+            let pid: PidOf = Arc::new(move || transport.pid());
+            scan.scanner().register(id, pid, live.claude_slot());
+            scan.request();
+        }
     }
 
     pub fn set_telemetry_open(&self, open: bool) {
@@ -1365,6 +1389,7 @@ mod tests {
         let server = crate::daemon::DaemonServer::start_with_state(&sock, Arc::clone(&state))
             .expect("daemon start");
         let client = DaemonClient::connect(&sock).expect("daemon connect");
+        let sock_again = sock.clone();
 
         let (wake_tx, _wake_rx) = std::sync::mpsc::channel::<()>();
         let _app = weave_desktop::WeaveApp::new(
@@ -1392,7 +1417,7 @@ mod tests {
                     answered_tx,
                     telem_tx,
                     sys_tx,
-                    before_read,
+                    Arc::clone(&before_read),
                     Some(Arc::new(client)),
                 );
                 sessions.set_claude_sessions_dir(claude_dir.clone());
@@ -1451,7 +1476,36 @@ mod tests {
                 );
                 assert_eq!(
                     sessions.live(second).and_then(|l| l.claude_session()),
-                    Some(second_claude)
+                    Some(second_claude.clone())
+                );
+
+                // The window starts again and attaches the tab that is still running.
+                let again_client = DaemonClient::connect(&sock_again).expect("second connect");
+                let status = again_client.status().expect("daemon status");
+                let info = status
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == second)
+                    .expect("the open tab is listed by the daemon");
+                let (w2, _) = cx.channel::<SessionId>();
+                let (a2, _) = cx.channel::<Answer>();
+                let (t2, _) = cx.channel::<TelemetrySnapshot>();
+                let (s2, _) = cx.channel::<SystemMetrics>();
+                let again = Sessions::new_with_daemon(
+                    || Err("no new session".to_owned()),
+                    Clipboard::memory(),
+                    w2,
+                    a2,
+                    t2,
+                    s2,
+                    before_read,
+                    Some(Arc::new(again_client)),
+                );
+                again.set_claude_sessions_dir(claude_dir.clone());
+                let _attached = again.attach_existing(info);
+                assert!(
+                    wait_for_claude(&again, second, Some(second_claude)),
+                    "an attached tab does not know its Claude session"
                 );
 
                 sessions.close(first);

@@ -6,14 +6,15 @@
 //! A pass only changes a tab's value when the walk says something new: a
 //! value that cannot be read is kept.
 
-#![allow(dead_code)]
-
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::claude_session::ClaudeSessionInfo;
+use weave_desktop::Sender;
+
+use crate::claude_session::{self, ClaudeSessionInfo, Detection};
 use crate::live::SessionId;
+use crate::{folder, wake};
 
 /// The shell pid of a tab, when known.
 pub(crate) type PidOf = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
@@ -52,6 +53,7 @@ impl Scanner {
     }
 
     /// Reads the session files of this folder instead of `$HOME/.claude/sessions`.
+    #[cfg(test)]
     pub(crate) fn set_dir(&self, dir: PathBuf) {
         *self.dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
     }
@@ -66,20 +68,95 @@ impl Scanner {
 
     /// One pass. Returns the tabs whose value changed.
     pub(crate) fn scan(&self) -> Vec<SessionId> {
-        Vec::new()
+        let tabs: Vec<(SessionId, PidOf, Slot)> = {
+            let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+            // Only the scanner holds the slot of a tab whose window view is gone.
+            targets.retain(|t| Arc::strong_count(&t.slot) > 1);
+            targets
+                .iter()
+                .map(|t| (t.session, Arc::clone(&t.pid), Arc::clone(&t.slot)))
+                .collect()
+        };
+        if tabs.is_empty() {
+            return Vec::new();
+        }
+        let Some(dir) = self.sessions_dir() else {
+            return Vec::new();
+        };
+        // The pids may come from the daemon, so they are asked with no lock held.
+        let pids: Vec<u32> = tabs.iter().map(|(_, pid, _)| pid().unwrap_or(0)).collect();
+        let (walks, table) = (&self.walks, &self.table);
+        let found = claude_session::detect_trees_with(&pids, &dir, || {
+            walks.fetch_add(1, Ordering::SeqCst);
+            table()
+        });
+        let Some(found) = found else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        for ((session, _, slot), detection) in tabs.into_iter().zip(found) {
+            let next = match detection {
+                Detection::Found(info) => Some(info),
+                Detection::Gone => None,
+                // A file that cannot be read now may be read in the next pass.
+                Detection::Unknown => continue,
+            };
+            let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if *value != next {
+                *value = next;
+                changed.push(session);
+            }
+        }
+        changed
+    }
+
+    fn sessions_dir(&self) -> Option<PathBuf> {
+        self.dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .or_else(claude_session::default_sessions_dir)
     }
 
     /// Process walks made so far.
+    #[cfg(test)]
     pub(crate) fn walks(&self) -> usize {
-        self.walks.load(std::sync::atomic::Ordering::SeqCst)
+        self.walks.load(Ordering::SeqCst)
     }
 
     /// Tabs registered and not yet forgotten.
+    #[cfg(test)]
     pub(crate) fn tab_count(&self) -> usize {
-        self.targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.targets.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// A scanner with its timer. A pass runs at most once in each folder interval,
+/// on the shared timer thread, and tells the window about each tab that changed.
+pub(crate) struct ScanLoop {
+    scanner: Arc<Scanner>,
+    limiter: wake::Limiter,
+}
+
+impl ScanLoop {
+    pub(crate) fn start(woken: Sender<SessionId>) -> std::io::Result<Self> {
+        let scanner = Arc::new(Scanner::new());
+        let pass = Arc::clone(&scanner);
+        let limiter = wake::Limiter::new(folder::INTERVAL, move || {
+            for session in pass.scan() {
+                let _ = woken.send(session);
+            }
+        })?;
+        Ok(Self { scanner, limiter })
+    }
+
+    pub(crate) fn scanner(&self) -> &Arc<Scanner> {
+        &self.scanner
+    }
+
+    /// Asks for a pass. Requests that come close together share one pass.
+    pub(crate) fn request(&self) {
+        self.limiter.request();
     }
 }
 
@@ -135,7 +212,11 @@ mod tests {
     #[test]
     fn one_walk_serves_every_tab() {
         let dir = scratch("one-walk");
-        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a","name":"alpha"}"#).unwrap();
+        fs::write(
+            dir.join("101.json"),
+            br#"{"sessionId":"sess-a","name":"alpha"}"#,
+        )
+        .unwrap();
         fs::write(dir.join("201.json"), br#"{"sessionId":"sess-b"}"#).unwrap();
         let scanner = Scanner::with_table(three_trees());
         scanner.set_dir(dir.clone());
@@ -202,14 +283,22 @@ mod tests {
     #[test]
     fn a_rename_is_seen() {
         let dir = scratch("rename");
-        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a","name":"old"}"#).unwrap();
+        fs::write(
+            dir.join("101.json"),
+            br#"{"sessionId":"sess-a","name":"old"}"#,
+        )
+        .unwrap();
         let scanner = Scanner::with_table(three_trees());
         scanner.set_dir(dir.clone());
         let a = slot(None);
         scanner.register(1, pid_of(100), Arc::clone(&a));
         assert_eq!(scanner.scan(), vec![1]);
 
-        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a","name":"new"}"#).unwrap();
+        fs::write(
+            dir.join("101.json"),
+            br#"{"sessionId":"sess-a","name":"new"}"#,
+        )
+        .unwrap();
         assert_eq!(scanner.scan(), vec![1]);
         assert_eq!(value(&a), Some(info("sess-a", Some("new"))));
         fs::remove_dir_all(&dir).unwrap();

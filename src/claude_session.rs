@@ -93,14 +93,58 @@ pub(crate) enum Detection {
 /// walk: `table` lists the `(pid, ppid)` pairs and is called at most once.
 /// Without any session file in `sessions_dir` no walk happens and every shell
 /// is `Gone`. `None` when the table is empty, which means it was not read.
-#[allow(dead_code)]
 pub(crate) fn detect_trees_with(
     shell_pids: &[u32],
     sessions_dir: &Path,
     table: impl FnOnce() -> Vec<(u32, u32)>,
 ) -> Option<Vec<Detection>> {
-    let _ = (shell_pids, sessions_dir, table);
-    None
+    let session_pids = session_file_pids(sessions_dir);
+    if session_pids.is_empty() {
+        return Some(
+            shell_pids
+                .iter()
+                .map(|&pid| {
+                    if pid == 0 {
+                        Detection::Unknown
+                    } else {
+                        Detection::Gone
+                    }
+                })
+                .collect(),
+        );
+    }
+    let edges = table();
+    if edges.is_empty() {
+        return None;
+    }
+    Some(
+        shell_pids
+            .iter()
+            .map(|&shell| detect_one(shell, &edges, &session_pids, sessions_dir))
+            .collect(),
+    )
+}
+
+fn detect_one(
+    shell_pid: u32,
+    edges: &[(u32, u32)],
+    session_pids: &HashSet<u32>,
+    sessions_dir: &Path,
+) -> Detection {
+    if shell_pid == 0 {
+        return Detection::Unknown;
+    }
+    let matching: Vec<u32> = descendants_bfs(shell_pid, edges)
+        .into_iter()
+        .filter(|pid| session_pids.contains(pid))
+        .collect();
+    if matching.is_empty() {
+        return Detection::Gone;
+    }
+    match read_session_in(sessions_dir, &matching) {
+        Some(info) => Detection::Found(info),
+        None => Detection::Unknown,
+    }
 }
 
 /// Reads `<sessions_dir>/<pid>.json` for each PID in `pids` (ordered shallowest

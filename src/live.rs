@@ -455,6 +455,12 @@ impl Live {
             .clone()
     }
 
+    /// The slot that holds the Claude session of this tab. The scanner of
+    /// daemon-backed tabs writes it, so it keeps a clone of this handle.
+    pub(crate) fn claude_slot(&self) -> Arc<Mutex<Option<ClaudeSessionInfo>>> {
+        Arc::clone(&self.claude_session)
+    }
+
     /// The active Claude Code session ID detected under this tab's shell, if any.
     #[allow(dead_code)]
     pub fn claude_session_id(&self) -> Option<String> {
