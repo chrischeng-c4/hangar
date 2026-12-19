@@ -196,3 +196,67 @@ fn a_long_version_report_does_not_end_the_script() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// Runs an app-only build with a `cargo` of its own, which says that its build
+/// folder is `build`, or names none as an older `cargo` does. Returns what the
+/// script wrote to stderr and whether it went on to build.
+fn build_with(scratch: &Scratch, build: Option<&Path>) -> (String, bool) {
+    scratch.folder("target", 0o755);
+    scratch.folder(".cargo", 0o755);
+    scratch.folder(".cargo/bin", 0o755);
+    let report = match build {
+        Some(build) => format!("{{\"build_directory\": \"{}\"}}", build.display()),
+        None => "{}".to_owned(),
+    };
+    let built = scratch.0.join("built");
+    let cargo = scratch.0.join(".cargo/bin/cargo");
+    fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\nmetadata) echo '{report}' ;;\n\
+             build) : > '{}'; exit 42 ;;\n*) exit 43 ;;\nesac\n",
+            built.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let stage = scratch.0.join("stage");
+    let error = run(
+        scratch,
+        &["--app-only", "--stage-dir", stage.to_str().unwrap()],
+        &scratch.0.join("target"),
+        &scratch.0.join("rush"),
+    );
+    (error, built.exists())
+}
+
+#[test]
+fn a_build_folder_of_this_user_is_built_in() {
+    let scratch = Scratch::new("build-own");
+    let build = scratch.0.join("intermediate/0a1b");
+    let (error, built) = build_with(&scratch, Some(&build));
+    assert!(built, "{error}");
+    assert!(build.is_dir(), "a missing folder is made");
+}
+
+#[test]
+fn a_build_folder_that_others_can_write_is_refused() {
+    let scratch = Scratch::new("build-open");
+    let (error, built) = build_with(&scratch, Some(&scratch.folder("intermediate", 0o777)));
+    assert!(!built && error.contains("others can write"), "{error}");
+}
+
+#[test]
+fn a_missing_build_folder_below_an_open_one_is_refused() {
+    let scratch = Scratch::new("build-parent");
+    let open = scratch.folder("open", 0o777);
+    let (error, built) = build_with(&scratch, Some(&open.join("b0/0a1b")));
+    assert!(!built && error.contains("others can write"), "{error}");
+}
+
+#[test]
+fn a_cargo_that_names_no_build_folder_builds_in_the_target_folder() {
+    let scratch = Scratch::new("build-old");
+    let (error, built) = build_with(&scratch, None);
+    assert!(built, "{error}");
+}
