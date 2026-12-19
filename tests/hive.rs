@@ -197,6 +197,24 @@ impl Fixture {
         }
     }
 
+    /// Waits until a resume that the window sends on a thread of its own has
+    /// arrived. Until then the run is paused as before, which [`Self::wait`]
+    /// takes for the end. A request that is lost fails here.
+    fn wait_resumed(&self, id: &str) {
+        let start = Instant::now();
+        loop {
+            let run = self.request(&["status", id]);
+            if run["status"] != "paused" || run["attempts"].as_array().unwrap().len() > 1 {
+                return;
+            }
+            assert!(
+                start.elapsed().as_secs() < 20,
+                "the resume request did not arrive: {run:#}"
+            );
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    }
+
     fn mcp(&self, name: &str, arguments: Value) -> Value {
         let mut child = self
             .command()
@@ -503,6 +521,7 @@ fn native_board_reads_reports_and_resumes_without_a_gui_control_socket() {
         .unwrap();
     h.draw();
     click(&mut h, "hive-resume");
+    f.wait_resumed(&id);
     f.wait(&id, "passed");
     click(&mut h, "hive-refresh");
     wait_text(&mut h, "passed");
