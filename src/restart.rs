@@ -324,8 +324,25 @@ pub(crate) fn gather_install_facts(
     codesign_ok: bool,
     now: std::time::SystemTime,
 ) -> InstallFacts {
-    let _ = (bundle, exe, plist_build, probed, codesign_ok, now);
-    todo!("gather_install_facts")
+    let macos = bundle.join("Contents/MacOS");
+    let staging_file_present = std::fs::read_dir(&macos)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(".hangar.tmp."))
+        })
+        .unwrap_or(true);
+    let binary_age = std::fs::metadata(macos.join(exe))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .unwrap_or(Duration::ZERO);
+    InstallFacts {
+        staging_file_present,
+        codesign_ok,
+        plist_matches_binary: probed.is_some_and(|built| plist_matches(plist_build, built)),
+        binary_age,
+    }
 }
 
 #[cfg(test)]
