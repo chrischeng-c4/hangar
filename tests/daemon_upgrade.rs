@@ -275,3 +275,33 @@ fn it_invents_no_number_that_the_old_daemon_did_not_give() {
     }
     assert_eq!(relaunched.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn a_socket_that_turns_into_a_link_is_reported_at_once() {
+    let (socket, stopped) = old_daemon("link", 1);
+    let file = saved("link");
+    let relaunched = Arc::new(AtomicUsize::new(0));
+    let mut window = open(socket.clone(), file.clone(), &relaunched);
+    let real = socket.with_extension("real");
+    std::fs::rename(&socket, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &socket).unwrap();
+    click(&mut window, "upgrade-stop");
+    click(&mut window, "upgrade-dialog-confirm");
+    let started = Instant::now();
+    while !texts(&window).contains("Could not stop hangard") {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{}",
+            texts(&window)
+        );
+        window.take_wake(Duration::from_millis(20));
+        window.draw();
+    }
+    let shown = texts(&window);
+    assert!(shown.contains("is a symbolic link."), "{shown}");
+    assert!(started.elapsed() < Duration::from_secs(3), "it waited");
+    assert_eq!(stopped.load(Ordering::SeqCst), 0);
+    for path in [socket, real, file] {
+        std::fs::remove_file(path).unwrap();
+    }
+}

@@ -115,7 +115,11 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("hangard not running at {}: {err}", socket.display());
+                if hangar::peer::refused(&err) {
+                    eprintln!("{err}");
+                } else {
+                    eprintln!("hangard not running at {}: {err}", socket.display());
+                }
                 ExitCode::FAILURE
             }
         },
@@ -129,7 +133,11 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("hangard stop failed at {}: {err}", socket.display());
+                if hangar::peer::refused(&err) {
+                    eprintln!("{err}");
+                } else {
+                    eprintln!("hangard stop failed at {}: {err}", socket.display());
+                }
                 ExitCode::FAILURE
             }
         },

@@ -37,6 +37,7 @@ mod look;
 pub mod mcp;
 mod new_workspace;
 pub mod notify;
+pub mod peer;
 mod picker;
 mod profile_view;
 pub mod profiles;
@@ -2760,11 +2761,27 @@ pub fn live_app_auto_daemon(
             eprintln!("hangar: {err}. The old hangard keeps its tabs until you stop it.");
             return daemon_upgrade::app(wake, socket_path, file, daemon_upgrade::relaunch);
         }
+        // A socket that is not this user's: nothing is sent to it, and no
+        // local shell runs beside tabs that may still be running.
+        Err(err) if peer::refused(&err) => {
+            eprintln!("hangar: {err}");
+            return daemon_upgrade::unreachable(
+                wake,
+                daemon_upgrade::Unreachable::Refused,
+                err.to_string(),
+                daemon_upgrade::relaunch,
+            );
+        }
         // Something listens there and may hold the tabs. Local shells beside
         // it would resume each Claude conversation a second time.
         Err(err) if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() => {
             eprintln!("hangar: hangard does not answer: {err}");
-            return daemon_upgrade::unreachable(wake, err.to_string(), daemon_upgrade::relaunch);
+            return daemon_upgrade::unreachable(
+                wake,
+                daemon_upgrade::Unreachable::Silent,
+                daemon_upgrade::silence(&err),
+                daemon_upgrade::relaunch,
+            );
         }
         Err(err) => {
             eprintln!(

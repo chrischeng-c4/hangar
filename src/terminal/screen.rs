@@ -706,6 +706,7 @@ impl Screen {
             }
         }
         let links = links.runs;
+        let (above, above_cut, below) = self.outside_view();
         let mode = self.term.mode();
         let mouse_mode = if mode.contains(TermMode::MOUSE_MOTION) {
             MouseMode::Motion
@@ -734,7 +735,42 @@ impl Screen {
             scroll_offset: offset,
             exit: self.exit,
             links,
+            above: above.into(),
+            above_cut,
+            below: below.into(),
         }
+    }
+
+    /// `above`, `above_cut` and `below` of a [`Snapshot`].
+    fn outside_view(&self) -> (Vec<Cell>, bool, Vec<Cell>) {
+        let grid = self.term.grid();
+        let columns = self.size.columns();
+        let top = -(grid.display_offset() as i32);
+        let bottom = top + self.size.screen_lines() as i32 - 1;
+        let topmost = -(grid.history_size() as i32);
+        let wraps = |line: i32| {
+            grid[Line(line)][Column(columns - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        };
+        let row =
+            |line: i32| (0..columns).map(move |column| convert(&grid[Line(line)][Column(column)]));
+
+        let mut first = top;
+        while first > topmost && top - first < OUTSIDE_ROWS && wraps(first - 1) {
+            first -= 1;
+        }
+        let above_cut = first > topmost && wraps(first - 1);
+        let above = (first..top).flat_map(row).collect();
+
+        let mut below = Vec::new();
+        for line in bottom + 1..self.size.screen_lines() as i32 {
+            below.extend(row(line));
+            if !wraps(line - 1) || line - bottom > OUTSIDE_ROWS {
+                break;
+            }
+        }
+        (above, above_cut, below)
     }
 
     fn cursor(&self, offset: usize) -> Option<Cursor> {
@@ -802,6 +838,10 @@ impl Links {
     }
 }
 
+/// The most rows of a wrapped line that a [`Snapshot`] holds past either edge
+/// of the view.
+const OUTSIDE_ROWS: i32 = 64;
+
 fn convert(cell: &TermCell) -> Cell {
     let mut flags = CellFlags::NONE;
     for (from, to) in [
@@ -818,14 +858,22 @@ fn convert(cell: &TermCell) -> Cell {
             flags |= to;
         }
     }
-    let character = if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+    // Nor is the blank that stays in the last column when a wide character
+    // does not fit there.
+    let character = if cell
+        .flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    {
         '\0'
     } else if cell.flags.contains(Flags::HIDDEN) || cell.c == '\t' {
         ' '
     } else {
         cell.c
     };
-    let extra = if cell
+    // Concealed text reads as a blank. An empty `extra` tells it from one.
+    let extra = if cell.flags.contains(Flags::HIDDEN) && !matches!(cell.c, ' ' | '\t') {
+        Some(Arc::<str>::from(""))
+    } else if cell
         .flags
         .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
         || cell.c == '\t'
