@@ -863,6 +863,7 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
                     .height(Length::Px(36.))
                     .radius(18.)
                     .align(Align::Center)
+                    .justify(Align::Center)
                     .background(PRIMARY_CONTAINER)
                     .foreground(ON_SECONDARY_CONTAINER)
                     .state_layer(ON_SECONDARY_CONTAINER),
@@ -887,7 +888,12 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
         status_chip,
         gap(4.),
         actions,
-        gap(6.),
+        gap(2.),
+        group(
+            "",
+            Style::default().height(Length::Px(1.)).background(OUTLINE),
+            [],
+        ),
         restart_hint,
         restart_btn,
     ]);
@@ -1422,9 +1428,15 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
             format!("Restart to use it. Your {tabs} tabs keep running."),
         )
     };
+    let (glyph, tint) = if needs_stop {
+        (MaterialSymbol::Warning, ERROR)
+    } else {
+        (MaterialSymbol::Download, ON_SURFACE)
+    };
     let message = inline(
         6.,
         [
+            symbol("update-icon", glyph, tint),
             medium(&head, 13., ON_SURFACE),
             text(&rest, 13., ON_SURFACE_VARIANT),
         ],
@@ -1444,12 +1456,7 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
                     .padding(12.)
                     .background(background)
                     .foreground(ON_SECONDARY_CONTAINER)
-                    .absolute(Insets {
-                        left: Length::Px(220.),
-                        top: Length::Px(46.),
-                        right: Length::Px(0.),
-                        bottom: Length::Auto,
-                    }),
+                    .radius(12.),
             ),
     )
     .children([message, spacer(), later_btn, restart_btn]);
@@ -1474,7 +1481,6 @@ pub(crate) fn restart_error(app: &Hangar, state: Shared) -> Option<V> {
     .children([pad(12.), medium("Dismiss", 13., ON_SURFACE), pad(12.)])
     .cursor(CursorStyle::Pointer)
     .on_press(action(move || set_state.update(|h| h.restart_error = None)));
-    let top = if app.update_build.is_some() { 86. } else { 46. };
     let bar = View::new(
         Node::new(Role::Group, "Restart error")
             .id("restart-error")
@@ -1484,12 +1490,7 @@ pub(crate) fn restart_error(app: &Hangar, state: Shared) -> Option<V> {
                     .align(Align::Center)
                     .padding(12.)
                     .background(ERROR_CONTAINER)
-                    .absolute(Insets {
-                        left: Length::Px(220.),
-                        top: Length::Px(top),
-                        right: Length::Px(0.),
-                        bottom: Length::Auto,
-                    }),
+                    .radius(12.),
             ),
     )
     .children([
@@ -1553,22 +1554,34 @@ fn would_end_dialog(
         13.,
         ERROR,
     )];
+    let dotted = |words: String| {
+        inline(
+            10.,
+            [
+                group(
+                    "",
+                    Style::default()
+                        .width(Length::Px(8.))
+                        .height(Length::Px(8.))
+                        .radius(4.)
+                        .background(WAITING),
+                    [],
+                ),
+                text(&words, 13., ON_SURFACE),
+            ],
+        )
+    };
     if ending.private > 0 {
-        lines.push(text(
-            &format!("{} 個私人終端分頁（hangar tty，登入用）", ending.private),
-            13.,
-            ON_SURFACE,
-        ));
+        lines.push(dotted(format!(
+            "{} 個私人終端分頁（hangar tty，登入用）",
+            ending.private
+        )));
     }
     if ending.in_window > 0 {
-        lines.push(text(
-            &format!(
-                "{} 個分頁在視窗內執行（hangard 無法連線時）",
-                ending.in_window
-            ),
-            13.,
-            ON_SURFACE,
-        ));
+        lines.push(dotted(format!(
+            "{} 個分頁在視窗內執行（hangard 無法連線時）",
+            ending.in_window
+        )));
     }
     let list = group(
         "",

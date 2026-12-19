@@ -293,8 +293,6 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
             .chain(crate::profile_view::dialog_view(app, state, ui))
             .chain(crate::dialog::tab_settings_dialog(app, state, ui))
             .chain(crate::dialog::quit_dialog(app, state, ui))
-            .chain(crate::dialog::update_notice(app, state, ui))
-            .chain(crate::dialog::restart_error(app, state))
             .chain(crate::dialog::restart_ask(app, state, ui))
             .chain(tab_list(app, state, ui))
             .chain(tab_context_menu(app, state, ui))
@@ -903,6 +901,8 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
     match app.current() {
         Some(workspace) => {
             children.push(tab_bar(app, workspace, state, ui));
+            children.extend(crate::dialog::update_notice(app, state, ui));
+            children.extend(crate::dialog::restart_error(app, state));
             match workspace.current() {
                 Some(session) => {
                     let mut body = vec![context_row(app, session, state, ui)];
