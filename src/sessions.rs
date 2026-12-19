@@ -1010,6 +1010,7 @@ impl Sessions {
     /// the soft-close pool.
     pub fn hard_close(&self, id: SessionId) {
         self.tty_jobs.borrow_mut().remove(&id);
+        self.tab_ids.borrow_mut().remove(&id);
         let active = self.tabs.borrow_mut().remove(&id);
         let parked = self.parked.borrow_mut().remove(&id).map(|(tab, _)| tab);
         self.sync_sys_roots();

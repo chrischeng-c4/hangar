@@ -3,9 +3,9 @@
 //!
 //! The process tree walk belongs to the sampler (`sys_metrics`). This module
 //! takes the walk's result and turns it into one [`TabProcesses`] per tab.
-//! Command text and listening ports are read from the kernel only while
-//! `detail` is on, through [`Probe`]. A process is identified by its pid and
-//! its start time, because a pid can be used again.
+//! Command text and listening ports are read from the kernel only for the one
+//! tab on the Processes page, through [`Probe`]. A process is identified by its
+//! pid and its start time, because a pid can be used again.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_int;
@@ -34,14 +34,14 @@ pub(crate) enum RowOrigin {
 pub(crate) struct ProcessRow {
     pub pid: u32,
     pub ppid: u32,
-    /// Empty while the detail flag is off, or when the arguments cannot be read.
-    /// Secrets are hidden here, before the text is stored.
+    /// Empty while the tab is not on the page, or when the arguments cannot be
+    /// read. Secrets are hidden here, before the text is stored.
     pub command: String,
     /// Kernel start time in Unix microseconds. With the pid, it identifies the process.
     pub started_us: u64,
     pub cpu_pct: f32,
     pub rss_bytes: u64,
-    /// TCP ports in LISTEN state. Empty while the detail flag is off.
+    /// TCP ports in LISTEN state. Empty while the tab is not on the page.
     pub ports: Vec<u16>,
     pub origin: RowOrigin,
 }
@@ -70,12 +70,11 @@ pub(crate) struct RushMark {
     pub started_us: u64,
 }
 
-/// What the sampler is asked to track: the tabs, whether the Processes page is
-/// open (command text and ports are read only then), and the rush marks.
+/// What the sampler is asked to track: the tabs, the one tab whose command
+/// text and ports are read (the Processes page), and the rush marks.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProcessRequest {
     pub roots: Vec<TabRoot>,
-    /// The tab on the Processes page: only its command text and ports are read.
     pub detail_tab: Option<String>,
     pub marks: Vec<RushMark>,
 }
@@ -97,7 +96,7 @@ pub(crate) struct Input<'a> {
     /// Cumulative CPU time of each pid at the previous tick, in nanoseconds.
     pub prev_cpu: &'a HashMap<u32, u64>,
     pub elapsed_ns: u64,
-    /// The tab whose command text and ports are read this tick, if any.
+    /// The one tab whose command text and ports are read this tick.
     pub detail_tab: Option<&'a str>,
     pub marks: &'a [RushMark],
 }
@@ -105,9 +104,12 @@ pub(crate) struct Input<'a> {
 /// Keeps, for each tab, the processes seen in its tree until they end.
 #[derive(Default)]
 pub(crate) struct Tracker {
-    /// Per tab: the (pid, start time) of each process seen in its tree and not
-    /// yet ended. A process that left the tree stays here.
+    /// Per tab: the (pid, start time) of each process seen in its tree or in a
+    /// tree started by a detached process, and not yet ended.
     seen: HashMap<String, HashSet<(u32, u64)>>,
+    /// Per tab: the start time of its shell at the first sight. A shell pid that
+    /// is used again is a different process, and its tree is not the tab's.
+    root_start: HashMap<String, u64>,
 }
 
 impl Tracker {
@@ -118,21 +120,45 @@ impl Tracker {
     /// One refresh: the rows of every tab in `input.roots`.
     pub(crate) fn update(&mut self, input: Input<'_>, probe: &mut dyn Probe) -> Vec<TabProcesses> {
         let tree = ProcTree::new(input.procs);
+        let alive = |pid: u32, started: u64| tree.get(pid).is_some_and(|s| s.started_us == started);
         self.seen
+            .retain(|tab, _| input.roots.iter().any(|root| &root.tab_id == tab));
+        self.root_start
             .retain(|tab, _| input.roots.iter().any(|root| &root.tab_id == tab));
         let mut out = Vec::with_capacity(input.roots.len());
         for root in input.roots {
+            // The shell pid counts only while it is the process first seen.
+            let shell = tree.get(root.pid).and_then(|sample| {
+                let first = *self
+                    .root_start
+                    .entry(root.tab_id.clone())
+                    .or_insert(sample.started_us);
+                (first == sample.started_us).then_some(root.pid)
+            });
             let seen = self.seen.entry(root.tab_id.clone()).or_default();
             let mut in_tree = HashSet::new();
-            for pid in tree.descendants(root.pid) {
-                if let Some(sample) = tree.get(pid) {
-                    in_tree.insert((sample.pid, sample.started_us));
+            if let Some(shell) = shell {
+                for pid in tree.descendants(shell) {
+                    if let Some(sample) = tree.get(pid) {
+                        in_tree.insert((sample.pid, sample.started_us));
+                    }
                 }
             }
             seen.extend(in_tree.iter().copied());
+            // Walk again from the processes that left the tree: what they start
+            // later is part of the tab too.
+            let detached: Vec<(u32, u64)> = seen.iter().copied().collect();
+            for (pid, _) in detached {
+                for below in tree.descendants(pid) {
+                    if let Some(sample) = tree.get(below) {
+                        seen.insert((sample.pid, sample.started_us));
+                    }
+                }
+            }
             // A key that is no longer in this tick ended, or its pid was reused.
-            seen.retain(|&(pid, started)| tree.get(pid).is_some_and(|s| s.started_us == started));
+            seen.retain(|&(pid, started)| alive(pid, started));
 
+            let on_page = input.detail_tab == Some(root.tab_id.as_str());
             let mut rows: Vec<ProcessRow> = seen
                 .iter()
                 .filter_map(|&(pid, started)| {
@@ -151,13 +177,13 @@ impl Tracker {
                         origin = RowOrigin::RushRun;
                     }
                     let (mut command, mut ports) = (String::new(), Vec::new());
-                    if input.detail_tab.is_some() {
+                    if on_page {
                         if let Some(argv) = probe.arguments(pid) {
                             let words = lossy_words(&argv);
-                            match rush_command(&words) {
-                                Some(text) => {
+                            match rush_arguments(&words) {
+                                Some(rest) => {
                                     origin = RowOrigin::RushRun;
-                                    command = finish(&text);
+                                    command = masked_command(&rest);
                                 }
                                 None => command = command_text(&argv),
                             }
@@ -200,52 +226,36 @@ fn lossy_words(argv: &[Vec<u8>]) -> Vec<String> {
         .collect()
 }
 
-/// The text that is stored: control characters removed, secrets hidden, and cut
-/// to [`COMMAND_LIMIT`] characters.
-fn finish(text: &str) -> String {
-    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-    let masked = mask_secrets(&clean);
-    if masked.chars().count() > COMMAND_LIMIT {
-        let mut cut: String = masked.chars().take(COMMAND_LIMIT - 1).collect();
+/// The text of a command: each argument masked in turn, joined by spaces, and
+/// cut to [`COMMAND_LIMIT`] characters.
+fn masked_command<S: AsRef<str>>(args: &[S]) -> String {
+    let mut masker = Masker::default();
+    let joined: Vec<String> = args.iter().map(|arg| masker.arg(arg.as_ref())).collect();
+    let text = joined.join(" ");
+    if text.chars().count() > COMMAND_LIMIT {
+        let mut cut: String = text.chars().take(COMMAND_LIMIT - 1).collect();
         cut.push('…');
         cut
     } else {
-        masked
+        text
     }
 }
 
-/// The text of a command: the arguments joined by spaces, then [`finish`].
+/// The text of a command from its raw arguments. See [`masked_command`].
 pub(crate) fn command_text(argv: &[Vec<u8>]) -> String {
-    finish(&lossy_words(argv).join(" "))
+    masked_command(&lossy_words(argv))
 }
 
-/// Words of a command line, each with whether it is white space.
-fn pieces(text: &str) -> Vec<(bool, &str)> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut in_space = None;
-    for (at, c) in text.char_indices() {
-        let space = c.is_whitespace();
-        match in_space {
-            None => in_space = Some(space),
-            Some(prev) if prev != space => {
-                out.push((prev, &text[start..at]));
-                start = at;
-                in_space = Some(space);
-            }
-            Some(_) => {}
-        }
-    }
-    if let Some(prev) = in_space {
-        out.push((prev, &text[start..]));
-    }
-    out
+/// Hides secrets in one command line, best effort (`docs/inspector.md`, 3.1.3).
+#[cfg(test)]
+pub(crate) fn mask_secrets(text: &str) -> String {
+    Masker::default().arg(text)
 }
 
-/// A name that holds a secret: the value after `NAME=` or `--name=` is hidden.
+/// A name that holds a secret: a word of it is a secret word, or its last part
+/// is `key`, `pwd` or `pat`.
 fn is_secret_name(name: &str) -> bool {
-    let lower = name.trim_start_matches('-').to_ascii_lowercase();
-    [
+    const WORDS: [&str; 9] = [
         "token",
         "password",
         "passwd",
@@ -255,12 +265,41 @@ fn is_secret_name(name: &str) -> bool {
         "api_key",
         "credential",
         "auth",
-    ]
-    .iter()
-    .any(|word| lower.contains(word))
+    ];
+    let lower = name.trim_start_matches('-').to_ascii_lowercase();
+    if WORDS.iter().any(|word| lower.contains(word)) {
+        return true;
+    }
+    lower
+        .rsplit(['_', '-', '.'])
+        .next()
+        .is_some_and(|last| matches!(last, "key" | "pwd" | "pat"))
 }
 
-/// `scheme://user:password@host` becomes `scheme://user:••••••@host`.
+/// A value that is a key by its form, whatever its name.
+fn is_key_like(core: &str) -> bool {
+    const PREFIXES: [&str; 9] = [
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "glpat-",
+        "sk-",
+        "xoxb-",
+        "xoxp-",
+    ];
+    PREFIXES.iter().any(|prefix| core.starts_with(prefix))
+        || (core.starts_with("AKIA")
+            && core.len() >= 16
+            && core
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        || (core.starts_with("eyJ") && core.matches('.').count() >= 2)
+}
+
+/// `scheme://user:password@host` becomes `scheme://user:••••••@host`, and a user
+/// part without a colon is hidden whole: `scheme://token@host`.
 fn mask_url_credentials(word: &str) -> String {
     let Some(at_scheme) = word.find("://") else {
         return word.to_owned();
@@ -273,105 +312,261 @@ fn mask_url_credentials(word: &str) -> String {
         return word.to_owned();
     };
     let userinfo = &authority[..at];
-    let Some(colon) = userinfo.find(':') else {
-        return word.to_owned();
-    };
+    let keep = userinfo.find(':').map_or(0, |colon| colon + 1);
     format!(
         "{}{}{}{}",
         &word[..start],
-        &userinfo[..=colon],
+        &userinfo[..keep],
         MASK,
         &word[start + at..]
     )
 }
 
-/// What the next word of a command line is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Expect {
-    /// An ordinary word.
-    Plain,
-    /// The value of a secret option, or of `Bearer`.
-    Value,
-    /// The word after `Authorization:`: the scheme or the value.
-    AuthScheme,
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
 }
 
-/// Hides secrets in a command line, best effort. See `docs/inspector.md`, 3.1.3.
-/// The text is one argument or a whole shell line: secrets are found in both.
-pub(crate) fn mask_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut expect = Expect::Plain;
-    for (is_space, piece) in pieces(text) {
-        if is_space {
-            out.push_str(piece);
-            continue;
-        }
-        let word = mask_url_credentials(piece);
-        let core = word.trim_start_matches(['"', '\'', '(']);
-        let lead = &word[..word.len() - core.len()];
-        let lower = core.to_ascii_lowercase();
-        match expect {
-            Expect::Value => {
-                out.push_str(lead);
-                out.push_str(MASK);
-                expect = Expect::Plain;
+/// Where the value that starts at `start` ends. A quoted value runs to its
+/// closing quote; any other value ends at white space or a separator.
+fn value_end(word: &str, start: usize) -> usize {
+    let rest = &word[start..];
+    if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        return match rest[1..].find(quote) {
+            Some(at) => start + 1 + at + 1,
+            None => word.len(),
+        };
+    }
+    let end = rest
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')' | '"' | '\'' | ',' | '}' | ']')
+        })
+        .unwrap_or(rest.len());
+    start + end
+}
+
+/// Hides the value of every `=` whose name is a secret name. Each `=` counts,
+/// not only the first one: `--env=TOKEN=x` and `A=1;TOKEN=x` both hide `x`.
+fn mask_assignments(word: &str) -> String {
+    let bytes = word.as_bytes();
+    let mut out = String::with_capacity(word.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'=' {
+            let mut begin = at;
+            while begin > 0 && is_name_byte(bytes[begin - 1]) {
+                begin -= 1;
             }
-            Expect::AuthScheme => {
-                if lower == "bearer" || lower == "basic" {
-                    out.push_str(&word);
-                    expect = Expect::Value;
-                } else {
-                    out.push_str(lead);
+            let name = &word[begin..at];
+            if !name.is_empty() && is_secret_name(name) {
+                let value = at + 1;
+                let end = value_end(word, value);
+                if end > value {
+                    out.push_str(&word[copied..value]);
                     out.push_str(MASK);
-                    expect = Expect::Plain;
+                    copied = end;
                 }
+                at = end;
+                continue;
             }
-            Expect::Plain => {
-                if lower == "authorization:" {
-                    out.push_str(&word);
-                    expect = Expect::AuthScheme;
-                } else if lower == "bearer" {
-                    out.push_str(&word);
-                    expect = Expect::Value;
-                } else if let Some((name, _)) = core.split_once('=') {
-                    if is_secret_name(name) {
-                        let value_at = lead.len() + name.len() + 1;
-                        out.push_str(&word[..value_at]);
-                        out.push_str(MASK);
-                    } else {
-                        out.push_str(&word);
+        }
+        at += 1;
+    }
+    out.push_str(&word[copied..]);
+    out
+}
+
+/// Hides the value of each `"name":` in JSON whose name is a secret name.
+fn mask_json_values(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < len {
+        if chars[at] == '"' {
+            if let Some(close) = chars[at + 1..]
+                .iter()
+                .position(|&c| c == '"')
+                .map(|p| at + 1 + p)
+            {
+                let name: String = chars[at + 1..close].iter().collect();
+                let mut colon = close + 1;
+                while colon < len && chars[colon] == ' ' {
+                    colon += 1;
+                }
+                if colon < len
+                    && chars[colon] == ':'
+                    && !name.contains(char::is_whitespace)
+                    && is_secret_name(&name)
+                {
+                    out.extend(&chars[at..=colon]);
+                    let mut value = colon + 1;
+                    while value < len && chars[value] == ' ' {
+                        value += 1;
                     }
-                } else if core.starts_with('-') && is_secret_name(core) {
-                    out.push_str(&word);
-                    expect = Expect::Value;
-                } else {
-                    out.push_str(&word);
+                    let end = match chars.get(value) {
+                        Some(&q) if q == '"' || q == '\'' => chars[value + 1..]
+                            .iter()
+                            .position(|&c| c == q)
+                            .map_or(len, |p| value + 1 + p + 1),
+                        _ => chars[value..]
+                            .iter()
+                            .position(|&c| matches!(c, ',' | '}' | ']' | ' '))
+                            .map_or(len, |p| value + p),
+                    };
+                    if end > value {
+                        out.push_str(MASK);
+                    }
+                    at = end;
+                    continue;
                 }
             }
         }
+        out.push(chars[at]);
+        at += 1;
     }
     out
 }
 
-/// The command that rush runs, from the arguments of a rush process. `None`
-/// for a process that is not rush, and for an interactive rush.
-pub(crate) fn rush_command(argv: &[String]) -> Option<String> {
+/// Splits a command line into words. White space outside quotes separates them;
+/// each piece says whether it is white space.
+fn words(text: &str) -> Vec<(bool, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut run: Option<bool> = None;
+    for (at, c) in text.char_indices() {
+        let space = quote.is_none() && c.is_whitespace();
+        match run {
+            None => run = Some(space),
+            Some(prev) if prev != space => {
+                out.push((prev, &text[start..at]));
+                start = at;
+                run = Some(space);
+            }
+            Some(_) => {}
+        }
+        match quote {
+            None if c == '"' || c == '\'' => quote = Some(c),
+            Some(q) if c == q => quote = None,
+            _ => {}
+        }
+    }
+    if let Some(prev) = run {
+        out.push((prev, &text[start..]));
+    }
+    out
+}
+
+/// Masks a command as its arguments come. The state carries from one argument to
+/// the next: a secret option hides the argument after it, and `Authorization:`
+/// or `Cookie:` hides the rest of the command (best effort, more than needed).
+#[derive(Default)]
+struct Masker {
+    /// The next word, or the next argument, is a secret value.
+    expect_value: bool,
+    /// Everything from here on is hidden.
+    rest: bool,
+}
+
+impl Masker {
+    /// One argument. Control characters become spaces, so a line break separates
+    /// words and does not join them.
+    fn arg(&mut self, arg: &str) -> String {
+        let text: String = arg
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        if self.rest {
+            return MASK.to_owned();
+        }
+        if self.expect_value {
+            self.expect_value = false;
+            return MASK.to_owned();
+        }
+        self.line(&text)
+    }
+
+    fn line(&mut self, text: &str) -> String {
+        let text = mask_json_values(text);
+        let mut out = String::with_capacity(text.len());
+        for (is_space, piece) in words(&text) {
+            if is_space {
+                out.push_str(piece);
+            } else {
+                out.push_str(&self.word(piece));
+            }
+        }
+        out
+    }
+
+    fn word(&mut self, word: &str) -> String {
+        if self.rest {
+            return MASK.to_owned();
+        }
+        if self.expect_value {
+            self.expect_value = false;
+            return MASK.to_owned();
+        }
+        let core = word.trim_start_matches(['"', '\'', '(']);
+        let lower = core.to_ascii_lowercase();
+        if is_key_like(core) {
+            return MASK.to_owned();
+        }
+        if lower == "authorization:" || lower == "cookie:" {
+            self.rest = true;
+            return word.to_owned();
+        }
+        if lower == "bearer" || lower == "basic" || lower == "-u" || lower == "--user" {
+            self.expect_value = true;
+            return word.to_owned();
+        }
+        if let Some(name) = lower.strip_suffix(':') {
+            if is_secret_name(name) {
+                self.expect_value = true;
+                return word.to_owned();
+            }
+        }
+        for header in ["authorization:", "cookie:"] {
+            if let Some(at) = lower.find(header) {
+                // A quoted header: only the rest of this word is hidden.
+                let end = at + header.len();
+                let tail = &word[end..];
+                let closing = if tail.ends_with(['"', '\'']) {
+                    &tail[tail.len() - 1..]
+                } else {
+                    ""
+                };
+                return format!("{}{MASK}{closing}", &word[..end]);
+            }
+        }
+        if core.starts_with('-') && !core.contains('=') && is_secret_name(core) {
+            self.expect_value = true;
+            return word.to_owned();
+        }
+        mask_assignments(&mask_url_credentials(word))
+    }
+}
+
+/// The arguments of a rush command: the words after the program name and the
+/// mode flag. `None` for a process that is not rush, and for an interactive rush.
+pub(crate) fn rush_arguments(argv: &[String]) -> Option<Vec<String>> {
     let first = argv.first()?;
     let name = first.rsplit('/').next().unwrap_or(first);
     match name {
         "rush-agent" => {
             let rest = &argv[1..];
             let rest = match rest.first().map(String::as_str) {
-                Some("-c") | Some("--agent-prefix") => &rest[1..],
+                Some("-c" | "--agent-prefix") => &rest[1..],
                 _ => rest,
             };
-            Some(rest.join(" "))
+            Some(rest.to_vec())
         }
         "rush" => match argv.get(1).map(String::as_str) {
             None => None,
-            Some("-c") | Some("--agent-prefix") => Some(argv[2..].join(" ")),
+            Some("-c" | "--agent-prefix") => Some(argv[2..].to_vec()),
             Some(flag) if flag.starts_with('-') => None,
-            Some(_) => Some(argv[1..].join(" ")),
+            Some(_) => Some(argv[1..].to_vec()),
         },
         _ => None,
     }
@@ -381,8 +576,14 @@ pub(crate) fn rush_command(argv: &[String]) -> Option<String> {
 const MAX_ARGS: usize = 4096;
 
 /// The arguments of a `KERN_PROCARGS2` buffer: the argument count, the exec
-/// path, the padding, then the arguments. The environment after them is never
-/// read. `None` when the buffer does not hold what its count says.
+/// path, the NUL padding, then the arguments, then the environment. Only the
+/// arguments are read.
+///
+/// The arguments start at `4 + round_up(exec_end - 4, 8)`, where `exec_end` is
+/// the offset after the exec path's NUL. That was measured on macOS (2026-12-19)
+/// for four exec path lengths, including an empty argv[0]. Only NUL bytes may lie
+/// between the exec path and the arguments; anything else returns `None`, so an
+/// empty argv[0] can never shift the arguments into the environment.
 pub(crate) fn parse_procargs(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     let count = i32::from_ne_bytes(buf.get(0..4)?.try_into().ok()?);
     let count = usize::try_from(count).ok()?;
@@ -392,12 +593,12 @@ pub(crate) fn parse_procargs(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     if count == 0 {
         return Some(Vec::new());
     }
-    let mut at = 4;
-    // The exec path, then the NUL padding after it.
-    at += buf.get(at..)?.iter().position(|&b| b == 0)? + 1;
-    while buf.get(at) == Some(&0) {
-        at += 1;
+    let exec_end = 4 + buf.get(4..)?.iter().position(|&b| b == 0)? + 1;
+    let argv_start = 4 + (exec_end - 4).next_multiple_of(8);
+    if buf.get(exec_end..argv_start)?.iter().any(|&b| b != 0) {
+        return None;
     }
+    let mut at = argv_start;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let len = buf.get(at..)?.iter().position(|&b| b == 0)?;
@@ -807,7 +1008,8 @@ mod tests {
         ];
         for (args, want) in cases {
             let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-            assert_eq!(rush_command(&owned).as_deref(), *want, "{args:?}");
+            let got = rush_arguments(&owned).map(|words| words.join(" "));
+            assert_eq!(got.as_deref(), *want, "{args:?}");
         }
     }
 
@@ -870,7 +1072,7 @@ mod tests {
             ),
             (
                 "curl -H Authorization: Bearer abc123 https://x",
-                "curl -H Authorization: Bearer •••••• https://x",
+                "curl -H Authorization: •••••• •••••• ••••••",
             ),
             ("sh -c \"TOKEN=abc cmd\"", "sh -c \"TOKEN=•••••• cmd\""),
             ("--port=8080 PATH=/usr/bin", "--port=8080 PATH=/usr/bin"),
@@ -904,7 +1106,7 @@ mod tests {
 
     #[test]
     fn command_text_sanitized_limited_and_lossy() {
-        assert_eq!(command_text(&argv(&["echo", "a\u{7}b\nc"])), "echo abc");
+        assert_eq!(command_text(&argv(&["echo", "a\u{7}b\nc"])), "echo a b c");
         assert_eq!(command_text(&[]), "");
         assert_eq!(
             command_text(&[b"cat".to_vec(), vec![0xff, 0xfe]]),
@@ -968,7 +1170,9 @@ mod tests {
     #[test]
     fn parse_procargs_reads_arguments_not_environment() {
         let mut buf = 2i32.to_ne_bytes().to_vec();
-        buf.extend_from_slice(b"/bin/echo\0\0\0echo\0hi\0PATH=/SECRETENV\0");
+        buf.extend_from_slice(b"/bin/echo\0"); // exec path: 10 bytes, ends at 14
+        buf.extend_from_slice(&[0u8; 6]); // padding up to offset 20
+        buf.extend_from_slice(b"echo\0hi\0PATH=/SECRETENV\0");
         assert_eq!(parse_procargs(&buf), Some(argv(&["echo", "hi"])));
         let none = parse_procargs(&0i32.to_ne_bytes()).expect("empty list");
         assert!(none.is_empty());

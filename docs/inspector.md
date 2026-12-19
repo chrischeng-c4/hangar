@@ -107,22 +107,25 @@ Differences from the first proposal: the start time is a `u64` of Unix microseco
 
 **Key.** The key is `tab_id`. `HANGAR_TAB_ID` does not change across restarts. `HANGAR_SESSION_ID` can change.
 
-**Where the work runs.** The window process walks the tree, also when it is attached to `hangard`. The daemon gives only the pid of each tab's shell (`DaemonSessionTransport::pid`), so the daemon protocol does not change. Each tab is a root in `SysMetricsSampler::set_process_roots`. The tab id of each session is recorded in `Sessions` where the session is created or re-attached (`src/sessions.rs`).
+**Where the work runs.** The window process walks the tree, also when it is attached to `hangard`. The daemon gives only the pid of each tab's shell (`DaemonSessionTransport::pid`), so the daemon protocol does not change. Each tab is a root in `SysMetricsSampler::set_process_roots`. The tab id of each session is recorded in `Sessions` where the session is created or re-attached, and removed when the tab is closed (`hard_close`).
 
-**3.1.1 Refresh.** The tree walk runs every 2.0 s with the sampler, as before. CPU and memory are read every tick. Command text and ports are read only while the flag `detail` is on (`SysMetricsSampler::set_process_detail`, called by `Sessions::set_process_detail`). With the flag off, no code path calls `Probe::arguments` or `Probe::listen_ports` (test `no_command_text_collected_while_closed`). The window will set the flag when the Processes page opens and clear it when the page closes.
+**3.1.1 Refresh.** The tree walk runs every 2.0 s with the sampler, as before. CPU and memory are read every tick. Command text and ports are read only for the one tab on the Processes page: `SysMetricsSampler::set_process_detail(Some(tab_id))`, called by `Sessions::set_process_detail`. `None` turns it off. Other tabs cause no call to `Probe::arguments` or `Probe::listen_ports` (test `detail_read_only_for_the_tab_on_the_page`). Setting the detail wakes the sampler at once. While the detail is on, each tick notifies the window, also when the telemetry panel is closed (test `detail_on_wakes_the_sampler_and_notifies_each_tick`). With the detail off, no code path reads the arguments or the ports (test `no_command_text_collected_while_closed`).
 
 **3.1.2 What stops while the page is closed.**
 - Command text and ports are not collected (#64, criterion 7).
 - The tree walk keeps running, with the totals. The tracker keeps the (pid, start time) of each process it saw in a tree until the process ends (criterion 3).
+- The walk starts at the shell and at each detached process, so a process that a detached process starts later is also kept (test `process_started_by_a_detached_process_is_found`).
+- The shell pid is accepted only with the start time it had at its first sight. A shell pid used again by another process brings no tree into the tab (test `reused_shell_pid_brings_no_tree`).
 - The tracker forgets a tab when the tab is no longer a root.
 
-**3.1.3 Secrets.** The producer hides them before the text is stored (`mask_secrets`, `command_text`). Rules, applied to each whitespace-separated word, so they also work inside a shell line such as `sh -c "TOKEN=abc cmd"`:
-- An option whose name holds a secret word (`token`, `password`, `passwd`, `secret`, `apikey`, `api-key`, `api_key`, `credential`, `auth`): the next word, or the value after `=`, is hidden. `--token VALUE`, `--password=VALUE`.
-- `NAME=VALUE` where the name holds a secret word: the value is hidden.
-- Credentials in a URL: `scheme://user:password@host` becomes `scheme://user:••••••@host`.
-- The word after `Authorization:`, and the value after `Bearer` or `Basic`.
+**3.1.3 Secrets.** The producer hides them before the text is stored (`mask_secrets`, `command_text`). Each argument is masked in turn, and a shell line inside an argument (for example `sh -c "..."`) is masked by its words, with quotes respected. The rules:
+- A secret option (`--token`, `--password`, `-u`, `--user`) hides the whole next argument, quoted values with spaces included.
+- A secret name hides its value: `NAME=VALUE`, `--name=VALUE`, and every `=` counts, so `--env=TOKEN=x` and `A=1;TOKEN=x` hide `x`. A name is secret when it holds a secret word (`token`, `password`, `passwd`, `secret`, `apikey`, `api-key`, `api_key`, `credential`, `auth`) or when its last part is `key`, `pwd` or `pat`.
+- Headers: `Authorization:` and `Cookie:` hide the rest of the command, and a quoted header hides the rest of its word. Other secret headers (`X-Api-Key:`, `PRIVATE-TOKEN:`) hide the next word. JSON values under a secret key (`"password":"…"`) are hidden.
+- Credentials in a URL: `scheme://user:password@host` becomes `scheme://user:••••••@host`, and a user part without a colon is hidden whole.
+- Values that are keys by their form: GitHub (`ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`), GitLab (`glpat-`), `sk-`, Slack (`xoxb-`, `xoxp-`), AWS access keys (`AKIA…`), and JWTs (`eyJ…` with two dots).
 
-The mask is `••••••`. The method is best effort. It covers these forms, not every form of secret. The raw text never goes into `Debug` output, and the reads return no error text. Control characters are removed, invalid UTF-8 becomes U+FFFD, and the text is cut to 512 characters with an ellipsis.
+The mask is `••••••`. The method is best effort, and when unsure it hides more. It covers these forms, not every form of secret. The test `secret_forms_hidden_as_arguments_and_in_shell_lines` checks each form as separate arguments and inside `sh -c`, with invented values. The raw text never goes into `Debug` output, and the reads return no error text. Control characters become spaces, so a line break separates words. Invalid UTF-8 becomes U+FFFD, and the text is cut to 512 characters with an ellipsis.
 
 **3.1.4 Detached processes.** A process that leaves the tree has parent 1, and macOS does not show its environment. So the tracker keeps each (pid, start time) it saw in a tab's tree. Its row has origin `Detached` until the process ends. The first refresh after the process ends removes it. A reused pid with a new start time is a new row, not the old one (test `reused_pid_with_new_start_time_is_a_new_row`).
 
@@ -134,6 +137,10 @@ The mask is `••••••`. The method is best effort. It covers these for
 - A command that rush starts as an external program, for example `/bin/sleep 8`, is an ordinary row with its own arguments.
 
 A row for a rush command has origin `RushRun`. The place for a later report from rush (rush issue 93: pid, tab, start time) is `RushMark` (`pid` and `started_us`) in `ProcessRequest::marks`. Nothing fills it yet, and the wire format is not defined here.
+
+**Arguments on macOS.** The arguments start at `4 + round_up(exec_end - 4, 8)`, where `exec_end` is the offset after the exec path's NUL. Only NUL bytes may lie between the exec path and the arguments; otherwise the buffer is refused (`None`). This was measured for four exec path lengths and for an empty argv[0] (test `real_child_with_empty_argv0_never_shows_environment`). The environment is never returned.
+
+**Cost.** A release build, one tick with the detail on for a tab with 30 processes (31 rows with the shell), took 2.19 ms on average and 2.40 ms at worst over 50 ticks (test `measure_detail_tick_with_30_processes`, ignored, run with `--release -- --ignored`). This includes the host metrics of the same tick.
 
 **Checked on macOS (2026-12-19).** A test program started a Python child that listened on a loopback port and was given `--token hunter2` and `url=https://u:pw@h/x`. The `KERN_PROCARGS2` read returned the arguments and not the environment. `proc_pidinfo` with `PROC_PIDLISTFDS`, then `proc_pidfdinfo` with `PROC_PIDFDSOCKETINFO`, returned the listening port and state LISTEN. The offsets are in `src/processes.rs` (`TCP_STATE_AT` and the others). The test `real_child_arguments_port_and_environment` runs the same check. Reading pid 1 gives no arguments and no error.
 

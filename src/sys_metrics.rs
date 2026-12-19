@@ -900,6 +900,7 @@ impl SysMetricsSampler {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
+                    let detail_on = snapshot_processes.detail_tab.is_some();
                     let next = state.sample(&snapshot_roots, &snapshot_processes);
                     *t_latest.lock().unwrap_or_else(PoisonError::into_inner) =
                         state.processes().to_vec();
@@ -910,7 +911,7 @@ impl SysMetricsSampler {
                     };
                     let should_send = match &last_sent {
                         None => true,
-                        Some(_) if open => true,
+                        Some(_) if open || detail_on => true,
                         Some(prev) => should_wake_closed(prev, &next, shown),
                     };
                     if should_send {
@@ -968,10 +969,22 @@ impl SysMetricsSampler {
 
     /// Whether command text and ports are read. The Processes page sets it.
     pub(crate) fn set_process_detail(&self, tab: Option<String>) {
-        self.process_request
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .detail_tab = tab;
+        let changed = {
+            let mut request = self
+                .process_request
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = request.detail_tab != tab;
+            request.detail_tab = tab;
+            changed
+        };
+        if changed {
+            // Wake the sampler now, as set_panel_open does, so the page fills at once.
+            let (lock, cv) = &*self.signal;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.poke = guard.poke.wrapping_add(1);
+            cv.notify_all();
+        }
     }
 
     /// The rows of each tab at the last tick.
