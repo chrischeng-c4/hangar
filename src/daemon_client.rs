@@ -186,10 +186,12 @@ impl DaemonClient {
             Err(first_err) => {
                 // Retry once on transient broken-pipe / reconnect, except for what
                 // may have arrived the first time: Shutdown, a line for the shell
-                // and a pipeline action.
+                // and a pipeline action. A greeting is not repeated either:
+                // the window tries the whole connection again itself.
                 if matches!(
                     req,
-                    DaemonRequest::Shutdown
+                    DaemonRequest::Hello { .. }
+                        | DaemonRequest::Shutdown
                         | DaemonRequest::TypeAtPrompt { .. }
                         | DaemonRequest::Pipeline { .. }
                 ) {

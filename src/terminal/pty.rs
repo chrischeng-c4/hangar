@@ -99,6 +99,9 @@ fn command(options: &SpawnOptions) -> Command {
         .env("LC_TERMINAL_VERSION", env!("CARGO_PKG_VERSION"))
         // The inherited one names the folder hangar was started in.
         .env("PWD", &options.cwd);
+    // The Hive preview launcher sets this for itself alone: a Hangar started
+    // from one of its tabs must use its own data folder.
+    command.env_remove("HANGAR_HIVE_PREVIEW");
     for name in &options.env_remove {
         command.env_remove(name);
     }

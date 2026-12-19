@@ -7,7 +7,7 @@ use crate::look::*;
 use crate::view::{group, inline, medium, mono, pad, spacer, text, V};
 use std::sync::OnceLock;
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
-use surface_app::{CursorStyle, ModalDismissal, View};
+use surface_app::{CursorStyle, ModalDismissal, Roving, View};
 use surface_material::{MaterialSymbol, OutlinedTextFieldOptions, VectorIcon};
 use weave_desktop::Sender;
 use weave_surface::desktop::{
@@ -143,6 +143,7 @@ pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
                 .radius(16.)
                 .align(Align::Center)
                 .justify(Align::Center)
+                .foreground(ON_SURFACE)
                 .state_layer(ON_SURFACE);
             if selected {
                 style = style.background(SECONDARY_CONTAINER);
@@ -162,14 +163,21 @@ pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
             .cursor(CursorStyle::Pointer)
             .on_press(switch(state, ui, index))
         };
-        items.push(group(
-            "Profiles",
-            Style::row()
-                .width(Length::Px(196.))
-                .radius(16.)
-                .border(1., OUTLINE),
-            [segment(0), segment(1)],
-        ));
+        items.push(
+            View::new(
+                Node::new(Role::RadioGroup, "Profiles")
+                    .id("profile-switch")
+                    .styled(
+                        Style::row()
+                            .width(Length::Px(196.))
+                            .radius(16.)
+                            .border(1., OUTLINE),
+                    ),
+            )
+            .children([segment(0), segment(1)])
+            // Left and Right move; Enter selects.
+            .roving_first(Roving::horizontal(false)),
+        );
     }
     if items.is_empty() {
         items.push(
@@ -252,7 +260,10 @@ fn menu_row(id: &str, label: &str, art: Option<MaterialSymbol>, checked: bool, p
         label,
         Style::row()
             .height(Length::Px(36.))
+            .radius(8.)
             .align(Align::Center)
+            // The colour of the focus outline, as on the other buttons.
+            .foreground(ON_SURFACE)
             .state_layer(ON_SURFACE),
         children,
     )
