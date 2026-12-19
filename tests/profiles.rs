@@ -307,3 +307,12 @@ fn management_switcher_and_destructive_confirmation_return_to_default() {
     click(&mut w, "profile-confirm");
     assert!(w.runtime().dom().by_id("profile-name").is_some());
 }
+
+#[test]
+fn settings_offer_no_agent_profiles_while_hive_is_off() {
+    let mut w = open(model(1), 720.);
+    click(&mut w, "app-settings-button");
+    let dom = w.runtime().dom();
+    assert!(dom.by_id("app-settings-dialog").is_some());
+    assert!(dom.by_id("app-agent-profiles").is_none());
+}
