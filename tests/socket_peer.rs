@@ -1,0 +1,181 @@
+//! Hangar talks only to a socket of its own user. Every socket is a temporary
+//! one. A test has one user, so the comparisons are called with another uid.
+
+mod support;
+
+use std::os::unix::fs::symlink;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use hangar::daemon::DaemonServer;
+use hangar::daemon_client::DaemonClient;
+use serde_json::json;
+use support::sh;
+use weave_desktop::testing::Harness;
+
+fn temporary(tag: &str) -> PathBuf {
+    let path = PathBuf::from(format!("/tmp/hg-pr-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+fn me() -> u32 {
+    // SAFETY: `geteuid` has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[test]
+fn a_path_of_another_user_is_refused() {
+    let socket = temporary("owner.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    hangar::peer::check_path(&socket, me()).unwrap();
+    let error = hangar::peer::check_path(&socket, me() + 1).unwrap_err();
+    assert!(
+        error.to_string().contains("belongs to another user"),
+        "{error}"
+    );
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn a_symbolic_link_and_a_file_are_refused() {
+    let socket = temporary("real.sock");
+    let link = temporary("link.sock");
+    let file = temporary("plain.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    symlink(&socket, &link).unwrap();
+    std::fs::write(&file, "").unwrap();
+    let error = hangar::peer::check_path(&link, me()).unwrap_err();
+    assert!(error.to_string().contains("is a symbolic link"), "{error}");
+    let error = hangar::peer::check_path(&file, me()).unwrap_err();
+    assert!(error.to_string().contains("is not a socket"), "{error}");
+    for path in [socket, link, file] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn a_peer_of_another_user_is_refused() {
+    let (near, _far) = UnixStream::pair().unwrap();
+    hangar::peer::check_peer(&near, Path::new("x"), me()).unwrap();
+    let error = hangar::peer::check_peer(&near, Path::new("x"), me() + 1).unwrap_err();
+    assert!(
+        error.to_string().contains("runs as another user"),
+        "{error}"
+    );
+}
+
+#[test]
+fn no_client_follows_a_link_to_a_hangard() {
+    let socket = temporary("daemon.sock");
+    let link = temporary("daemon-link.sock");
+    let server = DaemonServer::start(&socket).unwrap();
+    symlink(&socket, &link).unwrap();
+    assert!(
+        DaemonClient::connect(&link).is_err(),
+        "the window and the CLI"
+    );
+    assert!(
+        DaemonClient::connect_any_version(&link).is_err(),
+        "daemon stop"
+    );
+    server.shutdown();
+    let _ = std::fs::remove_file(&link);
+}
+
+#[test]
+fn no_request_is_sent_over_a_link_to_a_control_socket() {
+    let socket = temporary("ctl.sock");
+    let link = temporary("ctl-link.sock");
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&seen);
+    let _server = hangar::control::ControlServer::start(socket.clone(), move |envelope| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let _ = envelope.reply.send(hangar::control::ControlResponse::ok(
+            envelope.request.id.clone(),
+            json!(true),
+        ));
+    })
+    .unwrap();
+    symlink(&socket, &link).unwrap();
+    assert!(hangar::control::send_request(&link, "ping", json!({})).is_err());
+    assert!(hangar::cli::send_request(&link, "ping", json!({})).is_err());
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_file(&link);
+}
+
+/// The window must show that it could not connect, and start no shell of its
+/// own beside tabs that may still run.
+fn refuses(path: PathBuf) {
+    let launched = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&launched);
+    let mut harness = Harness::open(1000., 600., move |wake| {
+        hangar::live_app_auto_daemon(
+            move || wake.wake(),
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(hangar::Launch {
+                    options: sh("read line"),
+                    fallback: false,
+                })
+            },
+            surface_platform::Clipboard::memory(),
+            None,
+            Arc::new(hangar::notify::NoopNotifier),
+            path.clone(),
+        )
+    });
+    harness.draw();
+    let dom = harness.runtime().dom();
+    let mut stack = vec![dom.by_id("window").expect("window node")];
+    let mut shown = String::new();
+    while let Some(node) = stack.pop() {
+        shown.push_str(dom.get(node).unwrap().name());
+        shown.push('\n');
+        stack.extend(dom.children(node));
+    }
+    assert!(shown.contains("Hangar cannot reach hangard"), "{shown}");
+    assert!(shown.contains("Not connected: "), "{shown}");
+    assert_eq!(
+        launched.load(Ordering::SeqCst),
+        0,
+        "a local shell was started"
+    );
+}
+
+#[test]
+fn the_window_does_not_fall_back_when_the_socket_is_a_link() {
+    let socket = temporary("window.sock");
+    let link = temporary("window-link.sock");
+    let server = DaemonServer::start(&socket).unwrap();
+    symlink(&socket, &link).unwrap();
+    refuses(link.clone());
+    server.shutdown();
+    let _ = std::fs::remove_file(&link);
+}
+
+#[test]
+fn the_window_does_not_fall_back_when_the_socket_path_is_a_file() {
+    let file = temporary("window-file.sock");
+    std::fs::write(&file, "").unwrap();
+    refuses(file.clone());
+    assert!(file.exists(), "the file is left alone");
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn hangard_does_not_replace_a_file_or_a_link_at_its_socket_path() {
+    let file = temporary("serve-file.sock");
+    let link = temporary("serve-link.sock");
+    std::fs::write(&file, "keep").unwrap();
+    symlink(&file, &link).unwrap();
+    assert!(DaemonServer::start(&file).is_err());
+    assert!(DaemonServer::start(&link).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    for path in [file, link] {
+        let _ = std::fs::remove_file(path);
+    }
+}
