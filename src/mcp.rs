@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::cli::{send_request, socket_path};
 use crate::sort::SortOrder;
+use crate::tab_id::TabRef;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -325,10 +326,10 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
             require_sort_order(args, "order", tool_name)?;
         }
         "hangar_focus_tab" | "hangar_tab_status" | "hangar_read_screen" => {
-            require_u64(args, "session_id", tool_name)?;
+            require_tab(args, "session_id", tool_name)?;
         }
         "hangar_close_tab" => {
-            require_u64(args, "session_id", tool_name)?;
+            require_tab(args, "session_id", tool_name)?;
             if let Some(force) = args.get("force") {
                 if !force.is_null() && !force.is_boolean() {
                     return Err(format!("'force' for {tool_name} must be a boolean."));
@@ -336,7 +337,7 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
             }
         }
         "hangar_pin_tab" => {
-            require_u64(args, "session_id", tool_name)?;
+            require_tab(args, "session_id", tool_name)?;
             if let Some(pinned) = args.get("pinned") {
                 if !pinned.is_null() && !pinned.is_boolean() {
                     return Err(format!("'pinned' for {tool_name} must be a boolean."));
@@ -344,7 +345,7 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
             }
         }
         "hangar_move_tab" => {
-            require_u64(args, "session_id", tool_name)?;
+            require_tab(args, "session_id", tool_name)?;
             let has_delta = match args.get("delta") {
                 None | Some(Value::Null) => false,
                 Some(v) if v.as_i64().is_some() => true,
@@ -376,7 +377,7 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
             require_sort_order(args, "order", tool_name)?;
         }
         "hangar_send_input" => {
-            require_u64(args, "session_id", tool_name)?;
+            require_tab(args, "session_id", tool_name)?;
             require_string(args, "text", tool_name)?;
         }
         "hangar_set_tab_auto_nudge" => {
@@ -414,11 +415,15 @@ fn require_string(args: &Map<String, Value>, key: &str, tool_name: &str) -> Resu
     }
 }
 
-fn require_u64(args: &Map<String, Value>, key: &str, tool_name: &str) -> Result<(), String> {
-    match args.get(key).and_then(Value::as_u64) {
+fn require_tab(args: &Map<String, Value>, key: &str, tool_name: &str) -> Result<(), String> {
+    let known = args.get(key).is_some_and(|value| match value {
+        Value::String(raw) => TabRef::parse(raw.trim()).is_some(),
+        other => other.as_u64().is_some(),
+    });
+    match known.then_some(()) {
         Some(_) => Ok(()),
         None if args.contains_key(key) => Err(format!(
-            "'{key}' for {tool_name} must be a non-negative integer."
+            "'{key}' for {tool_name} must be a non-negative integer or a tab id."
         )),
         None => Err(format!(
             "Missing required argument '{key}' for {tool_name}."
@@ -639,14 +644,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_focus_tab",
-            "description": "Focus a specific terminal tab by its numeric session_id, switching workspaces if needed.",
+            "description": "Focus a specific terminal tab by its session_id or tab id, switching workspaces if needed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": {
-                        "type": "integer",
+                        "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id of the tab to focus."
+                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to focus."
                     }
                 },
                 "required": ["session_id"],
@@ -655,14 +660,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_pin_tab",
-            "description": "Pin, unpin, or toggle the pinned state of a terminal tab by its numeric session_id. Pinned tabs stay fixed on the left of the tab strip and cannot be closed until unpinned.",
+            "description": "Pin, unpin, or toggle the pinned state of a terminal tab by its session_id or tab id. Pinned tabs stay fixed on the left of the tab strip and cannot be closed until unpinned.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": {
-                        "type": "integer",
+                        "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id of the tab to pin or unpin."
+                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to pin or unpin."
                     },
                     "pinned": {
                         "type": "boolean",
@@ -680,9 +685,9 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "session_id": {
-                        "type": "integer",
+                        "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id of the tab to move."
+                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to move."
                     },
                     "delta": {
                         "type": "integer",
@@ -722,9 +727,9 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "session_id": {
-                        "type": "integer",
+                        "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id of the tab to close."
+                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to close."
                     },
                     "force": {
                         "type": "boolean",
@@ -760,9 +765,9 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "session_id": {
-                        "type": "integer",
+                        "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id of the tab."
+                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab."
                     }
                 },
                 "required": ["session_id"],
@@ -776,9 +781,9 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "session_id": {
-                        "type": "integer",
+                        "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id of the tab to read."
+                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to read."
                     },
                     "lines": {
                         "type": "integer",
@@ -798,9 +803,9 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "session_id": {
-                        "type": "integer",
+                        "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id of the target tab."
+                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the target tab."
                     },
                     "text": {
                         "type": "string",
@@ -840,7 +845,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "session_id": { "type": "integer", "minimum": 0 },
+                    "session_id": { "type": ["integer", "string"], "minimum": 0 },
                     "target": { "type": "string" },
                     "caller_workspace": { "type": "string" },
                     "mode": { "type": "string", "enum": ["inherit", "on", "off"] }
@@ -851,11 +856,11 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_wait_session",
-            "description": "Get a single status snapshot using session_id or target. This call returns immediately.",
+            "description": "Get a single status snapshot using a session_id, a tab id or a target selector. This call returns immediately.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "session_id": { "type": "integer", "minimum": 0 },
+                    "session_id": { "type": ["integer", "string"], "minimum": 0 },
                     "target": { "type": "string" },
                     "caller_workspace": { "type": "string" }
                 },
@@ -885,7 +890,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "workspace": { "type": "string" },
-                    "session_id": { "type": "integer", "minimum": 0 },
+                    "session_id": { "type": ["integer", "string"], "minimum": 0 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
                 },
                 "additionalProperties": false

@@ -215,7 +215,8 @@ pub(crate) fn finish(
             ws.selected -= 1;
         }
         if ws.sessions.is_empty() {
-            ws.sessions.push(sessions.spawn_bound(
+            ws.sessions.push(sessions.start_in(
+                &crate::tab_id::new(),
                 ws.folder.as_deref(),
                 Some(&ws.name),
                 true,

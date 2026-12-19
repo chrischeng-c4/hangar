@@ -113,6 +113,9 @@ pub(crate) struct Saved {
     pub font_size: Option<f32>,
     #[serde(default, skip_serializing_if = "GlobalFeatureFlags::is_default")]
     pub features: GlobalFeatureFlags,
+    /// Whether the Tab Inspector is open. A file of an older version has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspector_open: bool,
 }
 
 impl std::ops::Deref for Saved {
@@ -127,6 +130,13 @@ impl std::ops::DerefMut for Saved {
     }
 }
 impl Saved {
+    /// The desk of the Default profile, which may not be the selected one.
+    pub(crate) fn default_desk(&self) -> &SavedDesk {
+        match self.inactive.first() {
+            Some(first) if self.profile_index != 0 => first,
+            _ => &self.active,
+        }
+    }
     pub(crate) fn valid(&self) -> bool {
         let mut ids = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
@@ -189,6 +199,9 @@ pub(crate) struct SavedWorkspace {
 pub(crate) struct SavedTab {
     #[serde(default, skip_serializing_if = "crate::profiles::AuthSource::native")]
     pub auth_source: crate::profiles::AuthSource,
+    /// The stable id of the tab. A file of an older version has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
     /// Where its shell is. `None` is the folder of the launch.
     #[serde(with = "folder")]
     pub folder: Option<PathBuf>,
@@ -201,6 +214,9 @@ pub(crate) struct SavedTab {
     /// Optional Claude Code / user session name (e.g. from `/rename`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// The last session name the tab had, also after its Claude Code ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub former_name: Option<String>,
     /// Last known tab status (`"running"` / `"waiting"` / `"done"` / `"failed"` / `"idle"`).
     #[serde(default, alias = "status", skip_serializing_if = "Option::is_none")]
     pub last_status: Option<String>,
@@ -460,6 +476,7 @@ mod tests {
         Saved {
             inactive: vec![],
             profile_index: 0,
+            inspector_open: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -474,10 +491,12 @@ mod tests {
                     features: FeatureOverrides::default(),
                     tabs: vec![SavedTab {
                         auth_source: Default::default(),
+                        tab_id: None,
                         folder: Some("/tmp".into()),
                         pinned: false,
                         claude_session_id: None,
                         session_name: None,
+                        former_name: None,
                         last_status: None,
                         task_summary: None,
                         features: FeatureOverrides::default(),

@@ -176,7 +176,9 @@ impl Binding {
         ));
         if self.auth_source == AuthSource::Native {
             if crate::instance_name() == "hangar-preview" {
-                let bin = crate::rush_bridge::default_runtime_dir().join("shims");
+                let bin = crate::rush_bridge::default_dirs()
+                    .ok_or("HOME unavailable")?
+                    .shims();
                 if opts
                     .env
                     .iter()
@@ -792,10 +794,6 @@ esac"#,
             .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && Path::new(v) == oauth.config(&dir)));
         Job::Check.execute(&oauth).unwrap();
         Job::Logout.execute(&oauth).unwrap();
-        let review =
-            crate::review::run_bound(crate::review::ReviewAgent::Claude, &dir, "fixture", &oauth)
-                .unwrap();
-        assert_eq!(Path::new(&review), oauth.config(&dir));
         let mut c = Command::new(&bin);
         api.configure(&mut c).unwrap();
         let args: Vec<_> = c.get_args().collect();

@@ -105,6 +105,11 @@ fn snapshot_with_forms(form_count: usize, fallback_count: usize) -> TelemetrySna
 #[test]
 fn top_capsule_toggles_telemetry_panel_and_context_row_shows_metadata() {
     let mut harness = open_sample(Hangar::default());
+    harness
+        .runtime_mut()
+        .activate("inspector-toggle-btn")
+        .unwrap();
+    harness.draw();
     let all = texts(&harness);
     assert!(
         harness.runtime().dom().by_id("rush-capsule").is_some(),
@@ -117,7 +122,7 @@ fn top_capsule_toggles_telemetry_panel_and_context_row_shows_metadata() {
     );
     assert!(
         all.contains("Awaiting approval for JWT key rotation migration"),
-        "context row shows OSC 7501 task summary:\n{all}"
+        "the Inspector shows the OSC 7501 task:\n{all}"
     );
     assert!(
         harness.runtime().dom().by_id("telemetry-panel").is_none(),
@@ -164,6 +169,25 @@ fn top_capsule_toggles_telemetry_panel_and_context_row_shows_metadata() {
     assert!(harness.runtime_mut().shortcut(&press).unwrap());
     harness.draw();
     assert!(harness.runtime().dom().by_id("telemetry-panel").is_some());
+}
+
+#[test]
+fn escape_closes_the_open_telemetry_panel() {
+    let mut harness = open_sample(Hangar::default());
+    harness.runtime_mut().activate("rush-capsule").unwrap();
+    harness.draw();
+    harness.draw();
+    assert!(harness.runtime().dom().by_id("telemetry-panel").is_some());
+
+    // Escape is an application shortcut while the panel is open and no modal is.
+    let escape = KeyPress::new(Key::Escape, Modifiers::default());
+    assert!(harness.runtime_mut().shortcut(&escape).unwrap());
+    harness.draw();
+    harness.draw();
+    assert!(
+        harness.runtime().dom().by_id("telemetry-panel").is_none(),
+        "Escape must close the telemetry panel"
+    );
 }
 
 #[test]
@@ -331,6 +355,7 @@ fn context_row_and_telemetry_panel_hardware_and_fixed_six_session_rows() {
         let mut hangar = Hangar::default();
         hangar.sys_metrics = Some(sample_sys_metrics(session_count, 14.0, 49.6));
         hangar.telemetry_open = true;
+        hangar.inspector_open = true;
         let harness = open_sample(hangar);
         let all = texts(&harness);
         assert!(all.contains("Host CPU"), "missing Host CPU card:\n{all}");
@@ -343,8 +368,8 @@ fn context_row_and_telemetry_panel_hardware_and_fixed_six_session_rows() {
         );
         if session_count > 0 {
             assert!(
-                all.contains("14 procs · 142% CPU · 1.8G"),
-                "context row missing process-tree badge:\n{all}"
+                all.contains("14 processes, 142% CPU, 1.8 GB"),
+                "the Inspector is missing the process tree:\n{all}"
             );
         }
         let dom = harness.runtime().dom();

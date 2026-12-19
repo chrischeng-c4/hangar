@@ -14,7 +14,8 @@ use crate::rush_bridge::{FallbackTelemetry, FormTelemetry, TelemetrySnapshot};
 use crate::sys_metrics::{AlertLevel, SessionMetrics, SystemMetrics};
 use crate::view::{group, mono, pad, spacer, symbol, V};
 use crate::{
-    adjust_gate, reset_telemetry, toggle_debug_trace, toggle_telemetry, Hangar, Shared, Ui,
+    adjust_gate, close_telemetry, reset_telemetry, toggle_debug_trace, toggle_telemetry, Hangar,
+    Shared, Ui,
 };
 
 /// Constant number of DOM row slots emitted for Top Command Forms.
@@ -168,6 +169,22 @@ pub(crate) fn top_capsule(app: &Hangar, state: Shared, ui: &Ui) -> V {
     .on_press(toggle_telemetry(state, ui))
 }
 
+/// The way back to the terminal, at the top of the panel.
+fn back(state: Shared, ui: &Ui) -> V {
+    let style = Style::row()
+        .height(Length::Px(32.))
+        .radius(16.)
+        .padding(7.)
+        .align(Align::Center)
+        .background(SECONDARY_CONTAINER)
+        .foreground(ON_SECONDARY_CONTAINER)
+        .state_layer(ON_SECONDARY_CONTAINER);
+    let label = medium("Back to Terminal", 13., ON_SECONDARY_CONTAINER);
+    let button = control("telemetry-close", "Back to Terminal", style, [label])
+        .on_press(close_telemetry(state, ui));
+    group("", Style::row(), [spacer(), button])
+}
+
 /// The full Telemetry & Concurrency Gate Control Panel, rendered in place of
 /// the terminal pane while `app.telemetry_open` is true.
 pub(crate) fn panel(app: &Hangar, state: Shared, ui: &Ui) -> V {
@@ -215,7 +232,7 @@ pub(crate) fn panel(app: &Hangar, state: Shared, ui: &Ui) -> V {
                     .background(SURFACE_LOWEST),
             ),
     )
-    .children([hardware, history, metrics, split]);
+    .children([back(state, ui), hardware, history, metrics, split]);
 
     group(
         "",

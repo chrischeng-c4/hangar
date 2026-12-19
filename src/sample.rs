@@ -7,6 +7,16 @@ use crate::Status::{Done, Idle, Running, Waiting};
 use crate::{Session, Workspace};
 
 pub fn workspaces() -> Vec<Workspace> {
+    let mut workspaces = sample_workspaces();
+    let since = std::time::Instant::now();
+    for session in workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+        session.reported = session.program != Shell;
+        session.status_since = session.reported.then_some(since);
+    }
+    workspaces
+}
+
+fn sample_workspaces() -> Vec<Workspace> {
     let s = Session::new;
     let mut first_api = s(
         "~/dev/checkout-platform/api-gateway",

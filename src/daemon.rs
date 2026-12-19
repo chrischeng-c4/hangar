@@ -28,9 +28,9 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 use crate::live::SessionId;
-use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
+use crate::rush_bridge::{self, RushBridge, RushDirs, TelemetrySnapshot};
 use crate::terminal::{
-    DefaultColors, ExitStatus, Position, ProgramStatus, Snapshot, SpawnOptions, Terminal,
+    DefaultColors, ExitStatus, Position, ProgramStatus, Prompt, Snapshot, SpawnOptions, Terminal,
 };
 use crate::transport::{self, InProcessTransport, SessionTransport};
 use crate::{folder, git_head, look, wake};
@@ -119,6 +119,7 @@ impl WireSpawnOptions {
                 .into_iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v)))
                 .collect(),
+            env_remove: Vec::new(),
             inherit_env: self.inherit_env,
             columns: self.columns,
             rows: self.rows,
@@ -156,6 +157,9 @@ pub struct SessionInfo {
     #[serde(default)]
     pub binding: crate::profiles::Binding,
     pub id: SessionId,
+    /// The stable tab id. An older daemon does not send one.
+    #[serde(default)]
+    pub tab_id: Option<String>,
     pub workspace: String,
     pub folder: PathBuf,
     pub branch: Option<String>,
@@ -169,6 +173,9 @@ pub struct SessionInfo {
 /// Persisted tab placement synced from GUI to daemon for seamless re-attach.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonTabLayout {
+    /// The stable tab id. An older daemon does not keep it.
+    #[serde(default)]
+    pub tab_id: Option<String>,
     pub folder: Option<PathBuf>,
     pub live: Option<SessionId>,
 }
@@ -282,6 +289,13 @@ pub(crate) enum DaemonRequest {
     ProgramStatus {
         id: SessionId,
     },
+    PromptState {
+        id: SessionId,
+    },
+    TypeAtPrompt {
+        id: SessionId,
+        line: String,
+    },
     AcknowledgeStatus {
         id: SessionId,
     },
@@ -323,6 +337,7 @@ pub(crate) enum DaemonResponse {
     TailLines { lines: Vec<String> },
     Text { text: String },
     ProgramStatus(ProgramStatusReply),
+    Prompt { prompt: Prompt },
     Telemetry { snapshot: Option<TelemetrySnapshot> },
     ShutdownAck,
 }
@@ -387,6 +402,7 @@ struct ManagedSession {
     claude: Arc<Mutex<Option<crate::claude_session::ClaudeSessionInfo>>>,
     pub binding: crate::profiles::Binding,
     id: SessionId,
+    tab_id: String,
     workspace: String,
     fallback: Option<PathBuf>,
     folder: Arc<Mutex<PathBuf>>,
@@ -405,6 +421,7 @@ impl ManagedSession {
         SessionInfo {
             binding: self.binding.clone(),
             id: self.id,
+            tab_id: Some(self.tab_id.clone()),
             workspace: self.workspace.clone(),
             folder: self
                 .folder
@@ -520,7 +537,7 @@ pub struct DaemonState {
     status_notifier: Arc<(Mutex<u64>, Condvar)>,
     listeners: Mutex<Vec<DaemonEventListener>>,
     subscribers: Mutex<Vec<Arc<Subscriber>>>,
-    rush_runtime_dir: PathBuf,
+    rush_dirs: Option<RushDirs>,
     rush: Mutex<Option<RushBridge>>,
     latest_telemetry: Mutex<Option<TelemetrySnapshot>>,
     shutting_down: AtomicBool,
@@ -544,7 +561,7 @@ impl DaemonState {
             status_notifier: Arc::new((Mutex::new(0), Condvar::new())),
             listeners: Mutex::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
-            rush_runtime_dir: rush_bridge::default_runtime_dir(),
+            rush_dirs: rush_bridge::default_dirs(),
             rush: Mutex::new(None),
             latest_telemetry: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
@@ -696,14 +713,20 @@ impl DaemonState {
             return;
         }
         let weak = Arc::downgrade(self);
-        let runtime_dir = self.rush_runtime_dir.clone();
-        if let Ok(bridge) =
-            RushBridge::start(rush_program.to_path_buf(), runtime_dir, move |snap| {
+        let Some(dirs) = self.rush_dirs.clone() else {
+            eprintln!("hangar: rush shims unavailable: HOME is not set");
+            return;
+        };
+        if let Ok(bridge) = RushBridge::start_with(
+            rush_program.to_path_buf(),
+            dirs,
+            rush_bridge::REPAIR_INTERVAL,
+            move |snap| {
                 if let Some(state) = weak.upgrade() {
                     state.push_telemetry_to_subscribers(snap);
                 }
-            })
-        {
+            },
+        ) {
             *guard = Some(bridge);
         }
     }
@@ -759,6 +782,15 @@ impl DaemonState {
         options
             .env
             .push(("HANGAR_SESSION_ID".into(), id.to_string().into()));
+        // The window names its tab; a request without a name gets one here.
+        let tab_id = options
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == crate::tab_id::VARIABLE)
+            .and_then(|(_, v)| v.to_str().and_then(crate::tab_id::normalized))
+            .unwrap_or_else(crate::tab_id::new);
+        crate::tab_id::set_in(&mut options.env, &tab_id);
 
         if !req.fallback && rush_bridge::is_rush_program(&options.program) {
             self.ensure_rush_bridge(&options.program);
@@ -768,7 +800,10 @@ impl DaemonState {
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
             {
-                bridge.inject_session_env(id, &mut options);
+                let rush = options.program.clone();
+                if let Err(err) = bridge.prepare_session(&rush, id, &mut options) {
+                    eprintln!("hangar: rush shims unavailable: {err}");
+                }
             }
         }
 
@@ -893,6 +928,7 @@ impl DaemonState {
         let managed = Arc::new(ManagedSession {
             claude,
             id,
+            tab_id,
             workspace: req.workspace.clone(),
             binding: req.binding,
             fallback,
@@ -1476,6 +1512,25 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             state.close_session(id);
             DaemonResponse::Ok
         }
+        DaemonRequest::PromptState { id } => match state.get_managed(id) {
+            Some(session) => DaemonResponse::Prompt {
+                prompt: session.transport.prompt(),
+            },
+            None => DaemonResponse::Error {
+                message: format!("unknown session {id}"),
+            },
+        },
+        DaemonRequest::TypeAtPrompt { id, line } => match state.get_managed(id) {
+            Some(session) => match session.transport.type_at_prompt(&line) {
+                Ok(prompt) => DaemonResponse::Prompt { prompt },
+                Err(err) => DaemonResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            None => DaemonResponse::Error {
+                message: format!("unknown session {id}"),
+            },
+        },
         DaemonRequest::TelemetrySnapshot => DaemonResponse::Telemetry {
             snapshot: state.telemetry_snapshot(),
         },
@@ -1767,7 +1822,7 @@ mod tests {
     fn auto_nudge_push_and_state_error_paths() {
         let fake_dir = tmp_dir("fake-rush");
         let state = Arc::new(DaemonState {
-            rush_runtime_dir: fake_dir.join("runtime"),
+            rush_dirs: Some(RushDirs::under(fake_dir.join("runtime"))),
             ..DaemonState::default()
         });
 

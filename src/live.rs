@@ -454,17 +454,17 @@ impl Live {
 
     /// The active Claude Code session info (`sessionId` + optional `name`)
     /// detected under this tab's shell, if any.
-    pub fn update_claude(&self, info: Option<ClaudeSessionInfo>) {
-        *self
-            .claude_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = info;
-    }
     pub fn claude_session(&self) -> Option<ClaudeSessionInfo> {
         self.claude_session
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The slot that holds the Claude session of this tab. The scanner of
+    /// daemon-backed tabs writes it, so it keeps a clone of this handle.
+    pub(crate) fn claude_slot(&self) -> Arc<Mutex<Option<ClaudeSessionInfo>>> {
+        Arc::clone(&self.claude_session)
     }
 
     /// The active Claude Code session ID detected under this tab's shell, if any.
@@ -896,23 +896,6 @@ impl Live {
             Ok(_) => {}
             Err(error) => eprintln!("hangar: {error}"),
         }
-    }
-
-    /// Sends `text` to the terminal using bracketed paste when the program
-    /// enabled it, respecting `INPUT_LIMIT`.
-    pub fn paste_text(&self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if text.len() > INPUT_LIMIT - PASTE_MARKS {
-            eprintln!(
-                "hangar: not pasted: {} bytes are more than the {INPUT_LIMIT} a paste takes",
-                text.len()
-            );
-            return;
-        }
-        let bracketed = self.shown.borrow().snapshot.bracketed_paste;
-        self.send(&input::paste(text, bracketed));
     }
 
     /// What a key press does, or `None` when it is not for the terminal.

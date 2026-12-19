@@ -1,4 +1,4 @@
-//! Behavioral coverage tests for `worktree_diff`, `review`, `claude_session`,
+//! Behavioral coverage tests for `worktree_diff`, `claude_session`,
 //! `auto_nudge`, `sys_metrics`, and GUI view/action paths (`src/view.rs`,
 //! `src/lib.rs`).
 
@@ -15,17 +15,12 @@ use hangar::claude_session::{
     default_projects_dir, encode_project_dir, extract_latest_assistant_turn_from_file,
     find_latest_assistant_turn_in, from_tail_lines,
 };
-use hangar::review::{
-    format_paste_prompt, parse_findings, run_review, Finding, ReviewAgent, ReviewState, Severity,
-};
 use hangar::sys_metrics::{
     format_session_badge, AlertLevel, MemoryPressure, SessionMetrics, SystemMetrics,
 };
 use hangar::terminal::{BlockKind, State};
-use hangar::worktree_diff::{
-    inspect, ChangedFile, DiffBase, DiffLine, DiffLineKind, FileStatus, WorktreeDiff,
-};
-use hangar::{Hangar, Program, Session, SessionView, Status, Workspace};
+use hangar::worktree_diff::{inspect, DiffBase, FileStatus};
+use hangar::{Hangar, Program, Session, Status, Workspace};
 use weave_desktop::testing::Harness;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -57,17 +52,12 @@ fn run_git(dir: &Path, args: &[&str]) {
 }
 
 #[test]
-fn worktree_diff_covers_merge_base_file_statuses_selection_and_non_git_error() {
-    assert_eq!(DiffBase::Head.label(), "HEAD");
-    assert_eq!(DiffBase::MergeBase.label(), "main (merge-base)");
-    assert_eq!(FileStatus::Modified.badge(), "M");
-    assert_eq!(FileStatus::Added.badge(), "A");
-    assert_eq!(FileStatus::Deleted.badge(), "D");
-    assert_eq!(FileStatus::Untracked.badge(), "?");
+fn worktree_diff_covers_merge_base_file_statuses_counts_and_non_git_error() {
+    assert_eq!(DiffBase::Head, DiffBase::default());
 
     // Non-git directory returns clean error.
     let non_git = scratch_dir("nongit");
-    assert!(inspect(&non_git, DiffBase::Head, None).is_err());
+    assert!(inspect(&non_git, DiffBase::Head).is_err());
     let _ = fs::remove_dir_all(&non_git);
 
     // Git repo with main + feature branch + added/modified/deleted/untracked files.
@@ -90,122 +80,25 @@ fn worktree_diff_covers_merge_base_file_statuses_selection_and_non_git_error() {
     fs::remove_file(repo.join("drop.txt")).unwrap();
     fs::write(repo.join("untracked.txt"), "fresh1\nfresh2\n").unwrap();
 
-    let mb = inspect(&repo, DiffBase::MergeBase, Some("untracked.txt")).unwrap();
+    // Against main: added.txt (+2), keep.txt (+1 -1), drop.txt (-1), untracked.txt (+2).
+    let mb = inspect(&repo, DiffBase::MergeBase).unwrap();
     assert_eq!(mb.base, DiffBase::MergeBase);
-    assert_eq!(mb.selected_file.as_deref(), Some("untracked.txt"));
-    assert!(mb
-        .diff_lines
-        .iter()
-        .any(|l| l.kind == DiffLineKind::Header && l.text.contains("untracked")));
-    assert!(mb
-        .diff_lines
-        .iter()
-        .any(|l| l.kind == DiffLineKind::Added && l.text == "+fresh1"));
     assert!(mb.files.iter().any(|f| f.status == FileStatus::Added));
     assert!(mb.files.iter().any(|f| f.status == FileStatus::Modified));
     assert!(mb.files.iter().any(|f| f.status == FileStatus::Deleted));
     assert!(mb.files.iter().any(|f| f.status == FileStatus::Untracked));
+    assert_eq!(mb.files.len(), 4);
+    assert_eq!(mb.total_additions, 5);
+    assert_eq!(mb.total_deletions, 2);
 
-    let head = inspect(&repo, DiffBase::Head, Some("keep.txt")).unwrap();
-    assert_eq!(head.selected_file.as_deref(), Some("keep.txt"));
-    assert!(head.diff_lines.iter().any(|l| l.kind == DiffLineKind::Hunk));
-    assert!(head
-        .diff_lines
-        .iter()
-        .any(|l| l.kind == DiffLineKind::Removed));
-    assert!(head
-        .diff_lines
-        .iter()
-        .any(|l| l.kind == DiffLineKind::Added));
-    assert!(head
-        .diff_lines
-        .iter()
-        .any(|l| l.kind == DiffLineKind::Context));
-
-    // Selecting nonexistent file falls back to first changed file.
-    let fallback = inspect(&repo, DiffBase::Head, Some("does-not-exist")).unwrap();
-    assert!(fallback.selected_file.is_some());
+    // Against HEAD: keep.txt (+1 -1), drop.txt (-1), untracked.txt (+2).
+    let head = inspect(&repo, DiffBase::Head).unwrap();
+    assert_eq!(head.base, DiffBase::Head);
+    assert_eq!(head.files.len(), 3);
+    assert_eq!(head.total_additions, 3);
+    assert_eq!(head.total_deletions, 2);
 
     let _ = fs::remove_dir_all(&repo);
-}
-
-#[test]
-fn review_covers_agents_parsing_bullets_prompt_formatting_and_runner_errors() {
-    for (agent, label, badge) in [
-        (ReviewAgent::Claude, "claude", "claude -p"),
-        (
-            ReviewAgent::Codex,
-            "codex",
-            "codex exec --sandbox read-only",
-        ),
-        (ReviewAgent::Agy, "agy", "agy -p"),
-    ] {
-        assert_eq!(agent.label(), label);
-        assert_eq!(agent.badge(), badge);
-        let (prog, args) = agent.command_spec("check diff");
-        assert_eq!(prog, label);
-        assert!(args.iter().any(|a| a == "check diff"));
-    }
-
-    assert_eq!(Severity::High.label(), "High");
-    assert_eq!(Severity::Medium.label(), "Medium");
-    assert_eq!(Severity::Low.label(), "Low");
-
-    let mut next_id = 1;
-    let json_raw = r#"Here are findings:
-```json
-[
-  {"severity":"critical","file":"src/a.rs","line":42,"title":"Leak","rationale":"FD leaked","prompt":"Close fd"},
-  {"severity":"warning","file":"src/b.rs","title":"Style","rationale":"Unused var","prompt":""},
-  {"severity":"low","file":"","title":""}
-]
-```"#;
-    let findings = parse_findings(json_raw, &mut next_id);
-    assert_eq!(findings.len(), 2);
-    assert_eq!(findings[0].severity, Severity::High);
-    assert_eq!(findings[0].location(), "src/a.rs:42");
-    assert_eq!(findings[1].severity, Severity::Medium);
-    assert_eq!(findings[1].location(), "src/b.rs");
-    assert_eq!(findings[1].prompt, "Unused var");
-
-    let pasted = format_paste_prompt(&findings[0]);
-    assert!(pasted.contains("Fix [High] src/a.rs:42 — Leak"));
-    assert!(pasted.contains("FD leaked"));
-    assert!(pasted.contains("Close fd"));
-
-    let pasted_same = format_paste_prompt(&findings[1]);
-    assert_eq!(pasted_same.matches("Unused var").count(), 1);
-
-    // Markdown bullet fallback covering `-`, `*`, `•`, `—`, with/without line & rationale.
-    let md_raw = concat!(
-        "not a bullet\n",
-        "- no bracket here\n",
-        "- [high unclosed\n",
-        "- [high] src/x.rs:10 — Race condition: Missing lock\n",
-        "* [med] src/y.rs - Nit\n",
-        "• [info] \n"
-    );
-    let md_findings = parse_findings(md_raw, &mut next_id);
-    assert_eq!(md_findings.len(), 2);
-    assert_eq!(md_findings[0].severity, Severity::High);
-    assert_eq!(md_findings[0].line, Some(10));
-    assert_eq!(md_findings[1].severity, Severity::Medium);
-    assert_eq!(md_findings[1].line, None);
-    assert_eq!(md_findings[1].prompt, "Nit");
-
-    let mut state = ReviewState::default();
-    state.replace_round(findings);
-    assert_eq!(state.active_findings().len(), 2);
-    assert_eq!(state.archived_count(), 0);
-    state.archive(1);
-    assert_eq!(state.active_findings().len(), 1);
-    assert_eq!(state.archived_count(), 1);
-    state.replace_round(md_findings);
-    assert_eq!(state.archived_count(), 2);
-    assert_eq!(state.active_findings().len(), 2);
-
-    // Nonexistent working dir produces clean error in run_review.
-    assert!(run_review(ReviewAgent::Agy, Path::new("/no/such/worktree/dir"), "diff").is_err());
 }
 
 #[test]
@@ -395,106 +288,13 @@ fn sys_metrics_helpers_and_alert_levels() {
 }
 
 #[test]
-fn gui_renders_diff_review_and_auto_nudge_views_and_actions() {
+fn gui_renders_auto_nudge_strip_and_settings_actions() {
     let mut session = Session::new(
         "~/dev/repo",
         Some("feature/x"),
         Program::Claude,
         Status::Waiting,
     );
-    session.view = SessionView::Diff;
-    session.diff = Some(WorktreeDiff {
-        base: DiffBase::Head,
-        files: vec![
-            ChangedFile {
-                path: "src/a.rs".into(),
-                status: FileStatus::Modified,
-                additions: 3,
-                deletions: 1,
-            },
-            ChangedFile {
-                path: "src/new.rs".into(),
-                status: FileStatus::Added,
-                additions: 10,
-                deletions: 0,
-            },
-            ChangedFile {
-                path: "src/old.rs".into(),
-                status: FileStatus::Deleted,
-                additions: 0,
-                deletions: 5,
-            },
-            ChangedFile {
-                path: "notes.md".into(),
-                status: FileStatus::Untracked,
-                additions: 2,
-                deletions: 0,
-            },
-        ],
-        selected_file: Some("src/a.rs".into()),
-        diff_lines: vec![
-            DiffLine {
-                kind: DiffLineKind::Header,
-                text: "diff --git a/src/a.rs b/src/a.rs".into(),
-            },
-            DiffLine {
-                kind: DiffLineKind::Hunk,
-                text: "@@ -1,2 +1,3 @@".into(),
-            },
-            DiffLine {
-                kind: DiffLineKind::Context,
-                text: " fn main() {}".into(),
-            },
-            DiffLine {
-                kind: DiffLineKind::Removed,
-                text: "-old".into(),
-            },
-            DiffLine {
-                kind: DiffLineKind::Added,
-                text: "+new".into(),
-            },
-        ],
-        total_additions: 15,
-        total_deletions: 6,
-    });
-    session.review = ReviewState {
-        agent: ReviewAgent::Claude,
-        findings: vec![
-            Finding {
-                id: 1,
-                severity: Severity::High,
-                file: "src/a.rs".into(),
-                line: Some(12),
-                title: "Race condition".into(),
-                rationale: "Shared state unlocked".into(),
-                prompt: "Guard with mutex".into(),
-                archived: false,
-            },
-            Finding {
-                id: 2,
-                severity: Severity::Medium,
-                file: "src/b.rs".into(),
-                line: None,
-                title: "Minor cleanup".into(),
-                rationale: "".into(),
-                prompt: "Simplify".into(),
-                archived: false,
-            },
-            Finding {
-                id: 3,
-                severity: Severity::Low,
-                file: "src/c.rs".into(),
-                line: Some(5),
-                title: "Doc typo".into(),
-                rationale: "".into(),
-                prompt: "Fix typo".into(),
-                archived: true,
-            },
-        ],
-        next_id: 4,
-        running: false,
-        error: Some("sample error banner".into()),
-    };
     session.auto_nudge_notice = Some(AutoNudgeNotice {
         reason: "explicit_choice_prompt".into(),
         debounce_ms: 1500,
@@ -509,6 +309,8 @@ fn gui_renders_diff_review_and_auto_nudge_views_and_actions() {
     h.draw();
 
     // Auto-Ask pill opens Tab Settings dialog, and strip dismiss removes the notice.
+    h.runtime_mut().activate("inspector-toggle-btn").unwrap();
+    h.draw();
     assert!(h.runtime().dom().by_id("info-auto-nudge").is_some());
     assert!(h.runtime().dom().by_id("auto-nudge-strip").is_some());
     h.runtime_mut().activate("auto-nudge-dismiss").unwrap();
@@ -520,62 +322,6 @@ fn gui_renders_diff_review_and_auto_nudge_views_and_actions() {
     h.runtime_mut().activate("tab-settings-close").unwrap();
     h.draw();
     assert!(h.runtime().dom().by_id("tab-settings-dialog").is_none());
-
-    // Live git-backed tab exercising Diff pane + Review pane + mock agent findings + archive + paste!
-    let repo = scratch_dir("live-view");
-    run_git(&repo, &["init", "-b", "main"]);
-    run_git(&repo, &["config", "user.email", "test@example.com"]);
-    run_git(&repo, &["config", "user.name", "Test"]);
-    fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
-    run_git(&repo, &["add", "."]);
-    run_git(&repo, &["commit", "-m", "init"]);
-    fs::write(repo.join("a.rs"), "fn a() { println!(\"hi\"); }\n").unwrap();
-    fs::write(repo.join("b.txt"), "untracked\n").unwrap();
-
-    let repo_cwd = repo.clone();
-    let mut live_h = Harness::open(1280., 800., move |wake| {
-        let cwd = repo_cwd.clone();
-        hangar::live_app(
-            move || wake.wake(),
-            move || {
-                let mut opts = hangar::terminal::SpawnOptions::new("/bin/sh", cwd.clone())
-                    .args(["-c", "echo live-git-ready; read x"])
-                    .env("PATH", "/usr/bin:/bin");
-                opts.inherit_env = false;
-                Ok(hangar::Launch {
-                    options: opts,
-                    fallback: false,
-                })
-            },
-            surface_platform::Clipboard::memory(),
-        )
-    });
-    live_h.draw();
-    live_h.draw();
-
-    // Switch to Diff view, switch base to MergeBase, select second file, refresh.
-    live_h.runtime_mut().activate("view-diff").unwrap();
-    live_h.draw();
-    assert!(live_h.runtime().dom().by_id("worktree-diff-pane").is_some());
-    live_h.runtime_mut().activate("diff-base-merge").unwrap();
-    live_h.draw();
-    live_h.runtime_mut().activate("diff-file-1").unwrap();
-    live_h.draw();
-    live_h.runtime_mut().activate("diff-refresh").unwrap();
-    live_h.draw();
-
-    // Switch to Review view, switch agents, trigger review run, return to Chat.
-    live_h.runtime_mut().activate("view-review").unwrap();
-    live_h.draw();
-    live_h.runtime_mut().activate("review-agent-codex").unwrap();
-    live_h.draw();
-    live_h.runtime_mut().activate("review-agent-agy").unwrap();
-    live_h.draw();
-    live_h.runtime_mut().activate("view-chat").unwrap();
-    live_h.draw();
-
-    drop(live_h);
-    let _ = fs::remove_dir_all(&repo);
 }
 
 #[test]
@@ -771,16 +517,16 @@ fn sys_metrics_deadband_telemetry_view_states_and_worktree_diff_edges() {
     run_git(&repo, &["commit", "-m", "init"]);
 
     // Clean repo -> no changed files, MergeBase falls back to HEAD when no main/master exists.
-    let clean = inspect(&repo, DiffBase::MergeBase, None).unwrap();
+    let clean = inspect(&repo, DiffBase::MergeBase).unwrap();
     assert!(clean.files.is_empty());
-    assert!(clean.selected_file.is_none());
-    assert!(clean.diff_lines.is_empty());
+    assert_eq!(clean.total_additions, 0);
+    assert_eq!(clean.total_deletions, 0);
 
     // Delete `gone.txt` and stage new `added.txt`.
     fs::remove_file(repo.join("gone.txt")).unwrap();
     fs::write(repo.join("added.txt"), "brand new\n").unwrap();
     run_git(&repo, &["add", "added.txt"]);
-    let dirty = inspect(&repo, DiffBase::Head, Some("added.txt")).unwrap();
+    let dirty = inspect(&repo, DiffBase::Head).unwrap();
     assert!(dirty
         .files
         .iter()

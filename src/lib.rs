@@ -10,9 +10,11 @@
 use crate::claude_session::ClaudeSessionInfo;
 use crate::strip::StripController;
 pub mod auth;
+use crate::tab_id::TabRef;
 pub mod auto_nudge;
 mod build_info;
 mod cells;
+mod claude_scan;
 pub mod claude_session;
 pub mod cli;
 pub mod control;
@@ -25,6 +27,9 @@ mod git_head;
 mod hive;
 mod hive_view;
 mod input;
+mod inspector;
+#[cfg(test)]
+mod inspector_tests;
 pub(crate) mod links;
 mod live;
 mod look;
@@ -35,14 +40,24 @@ mod picker;
 mod profile_view;
 pub mod profiles;
 use profiles::{AuthSource, Binding, ProfileState};
-pub mod review;
+mod process_page;
+#[cfg(test)]
+mod process_page_tests;
+mod processes;
+pub mod pull_line;
+pub mod pull_request;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
 pub mod sort;
+pub mod start_claude;
+#[cfg(test)]
+mod start_claude_tests;
+mod start_claude_view;
 mod store;
 mod strip;
 pub mod sys_metrics;
+mod tab_id;
 mod telemetry_view;
 pub mod terminal;
 pub mod transport;
@@ -292,6 +307,134 @@ fn parse_saved_status(raw: Option<&str>) -> Status {
     }
 }
 
+/// The kept tab with this id, in any workspace.
+fn kept_tab_by_id<'a>(kept: &'a SavedDesk, id: &str) -> Option<&'a SavedTab> {
+    kept.workspaces
+        .iter()
+        .flat_map(|workspace| workspace.tabs.iter())
+        .find(|tab| {
+            tab.tab_id
+                .as_deref()
+                .and_then(tab_id::normalized)
+                .as_deref()
+                == Some(id)
+        })
+}
+
+/// The kept tab at `index` of the workspace `name`, when that tab is in
+/// `folder`. Only for a daemon that keeps no tab ids.
+fn kept_tab_at<'a>(
+    kept: &'a SavedDesk,
+    name: &str,
+    index: usize,
+    folder: Option<&Path>,
+) -> Option<&'a SavedTab> {
+    let workspace = kept.workspaces.iter().find(|w| w.name == name)?;
+    let tab = workspace.tabs.get(index)?;
+    (tab.folder.as_deref() == folder).then_some(tab)
+}
+
+fn kept_workspace<'a>(kept: Option<&'a SavedDesk>, name: &str) -> Option<&'a SavedWorkspace> {
+    kept?.workspaces.iter().find(|w| w.name == name)
+}
+
+/// Sets the recency of the workspaces and of their tabs from their place in
+/// the list, the first being the most recent, so that a Recent sort keeps the
+/// list as it is. Then every workspace is pinned and sorted, and the list is
+/// the one the window shows. Returns the clock that the next use continues
+/// from. Both start paths call this once the list is complete.
+fn order_as_listed(workspaces: &mut [Workspace], sort: bool) -> u64 {
+    let ws_len = workspaces.len() as u64;
+    let mut clock = ws_len;
+    for (i, ws) in workspaces.iter_mut().enumerate() {
+        let tab_len = ws.sessions.len() as u64;
+        for (j, session) in ws.sessions.iter_mut().enumerate() {
+            session.last_active_seq = tab_len - j as u64;
+        }
+        ws.last_active_seq = ws_len - i as u64;
+        clock = clock.max(tab_len);
+        if sort {
+            ws.normalize_pinned();
+            ws.apply_tab_sort();
+        }
+    }
+    clock
+}
+
+/// The settings of a tab that the file keeps: its pin, its name and its
+/// Auto-Ask override. Both start paths apply them, so a setting added to
+/// `SavedTab` is added here once.
+fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
+    session.pinned = saved.pinned;
+    session.session_name = saved
+        .session_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    session.former_name = saved
+        .former_name
+        .clone()
+        .or_else(|| session.session_name.clone());
+    session.features = saved.features;
+}
+
+/// The settings of a workspace that the file keeps: its folder for new tabs,
+/// its pin, its tab sort and its Auto-Ask override.
+fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorkspace) {
+    workspace.folder.clone_from(&saved.folder);
+    workspace.pinned = saved.pinned;
+    workspace.tab_sort = saved.tab_sort;
+    workspace.worktree_layout = saved.worktree_layout;
+    workspace.features = saved.features;
+}
+
+/// The settings of the app that the file keeps: the global Auto-Ask setting,
+/// the font size and whether the Inspector is open.
+fn apply_saved_app_settings(hangar: &mut Hangar, saved: &Saved) {
+    hangar.features = saved.features;
+    hangar.inspector_open = saved.inspector_open;
+    if let Some(font_size) = saved.font_size {
+        hangar.set_font_size(font_size);
+    }
+}
+
+/// Sorts the selected profile's workspaces. `selected` must be right before.
+fn apply_desk_sort(hangar: &mut Hangar, sort: SortOrder) {
+    hangar.workspace_sort = sort;
+    hangar.normalize_pinned_workspaces();
+    hangar.apply_workspace_sort();
+}
+
+/// A tab of the file that has no live session yet, with its settings and the
+/// state it had. The window shows it, and starts its shell when it is shown.
+fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
+    let claude_session_id = saved
+        .claude_session_id
+        .as_deref()
+        .filter(|id| claude_session::is_valid_session_id(id))
+        .map(str::to_owned);
+    let program = if claude_session_id.is_some() {
+        Program::Claude
+    } else {
+        Program::Shell
+    };
+    let status = parse_saved_status(saved.last_status.as_deref());
+    let mut session = Session::new(&folder, None, program, status);
+    if let Some(id) = saved.tab_id.as_deref().and_then(tab_id::normalized) {
+        session.tab_id = id;
+    }
+    session.path.clone_from(&saved.folder);
+    session.auth_source = saved.auth_source;
+    apply_saved_tab_settings(&mut session, saved);
+    session.task_summary.clone_from(&saved.task_summary);
+    session.claude_session_id = claude_session_id;
+    session.restored_status_pending = session.status != Status::Idle
+        || session.task_summary.is_some()
+        || session.claude_session_id.is_some();
+    session
+}
+
 fn apply_started_session(slot: &mut Session, started: Session) {
     slot.live = started.live;
     slot.folder = started.folder;
@@ -300,6 +443,8 @@ fn apply_started_session(slot: &mut Session, started: Session) {
     slot.exit = started.exit;
     slot.fallback_dismissed = false;
     slot.exit_dismissed = false;
+    slot.reported = false;
+    slot.status_since = None;
 }
 
 struct SessionUpdate {
@@ -316,6 +461,18 @@ struct SessionUpdate {
     session_name: Option<String>,
     resume_pending: bool,
     restored_status_pending: bool,
+    reported: bool,
+}
+
+/// Takes what `next` says of the report, before the status of `session`
+/// changes: the time starts again only when the state is another one.
+fn restart_status_clock(session: &mut Session, next: &SessionUpdate, now: Instant) {
+    if !next.reported {
+        session.status_since = None;
+    } else if !session.reported || session.status != next.status || session.exit != next.exit {
+        session.status_since = Some(now);
+    }
+    session.reported = next.reported;
 }
 
 fn resolved_session_update(
@@ -430,36 +587,22 @@ fn resolved_session_update(
         session_name,
         resume_pending,
         restored_status_pending: preserve_restored_status,
+        reported: report.is_some(),
     }
-}
-
-/// Active sub-view inside a git-backed session tab.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SessionView {
-    #[default]
-    Chat,
-    Diff,
-    Review,
 }
 
 /// One tab: a working folder and the program that runs in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     pub auth_source: AuthSource,
+    /// The id that stays the same across restarts (`HANGAR_TAB_ID`).
+    tab_id: String,
     /// The working folder, as shown to the user.
     pub folder: String,
     /// The git branch of the folder. `None` when it is not a git checkout.
     pub branch: Option<String>,
     pub program: Program,
     pub status: Status,
-    /// Active view mode (`Chat`, `Diff`, or `Review`) for git-backed tabs.
-    pub view: SessionView,
-    /// Base ref for lock-free diff inspection (`HEAD` or `main` merge-base).
-    pub diff_base: worktree_diff::DiffBase,
-    /// Latest lock-free diff snapshot for this session's worktree.
-    pub diff: Option<worktree_diff::WorktreeDiff>,
-    /// Agent-agnostic code review findings and runner selection.
-    pub review: review::ReviewState,
     /// Current OSC 7501 block kind (`permission`, `question`, `auth`), when reported.
     pub block_kind: Option<BlockKind>,
     /// Current OSC 7501 task title, when reported.
@@ -472,6 +615,11 @@ pub struct Session {
     pub progress: Option<u8>,
     /// Number of active OSC 7501 sub-task records.
     pub subtasks: usize,
+    /// Whether the program sends OSC 7501 reports. Without one the Inspector
+    /// shows no state.
+    pub reported: bool,
+    /// Since when `status` is what it is. `None` without a report.
+    pub status_since: Option<Instant>,
     /// Inline notice shown when Hangar auto-nudged this Claude Code tab (#36).
     pub auto_nudge_notice: Option<auto_nudge::AutoNudgeNotice>,
     /// Per-tab feature flag overrides (all default to `Inherit`).
@@ -486,6 +634,8 @@ pub struct Session {
     pub claude_session_id: Option<String>,
     /// Active or restored Claude Code / user session name (e.g. from `/rename`), if any.
     pub session_name: Option<String>,
+    /// The last session name the tab had, for Start Claude.
+    former_name: Option<String>,
     /// Only temporary interactive PTYs have a parent. Never persist them.
     tty_parent: Option<SessionId>,
     /// True while an auto-resumed `claude --resume <id>` is booting on startup,
@@ -510,20 +660,19 @@ impl Session {
     pub fn new(folder: &str, branch: Option<&str>, program: Program, status: Status) -> Self {
         Self {
             auth_source: AuthSource::Native,
+            tab_id: tab_id::new(),
             folder: folder.to_owned(),
             branch: branch.map(str::to_owned),
             program,
             status,
-            view: SessionView::Chat,
-            diff_base: worktree_diff::DiffBase::Head,
-            diff: None,
-            review: review::ReviewState::default(),
             block_kind: None,
             task_title: None,
             task_message: None,
             task_summary: None,
             progress: None,
             subtasks: 0,
+            reported: false,
+            status_since: None,
             auto_nudge_notice: None,
             features: FeatureOverrides::default(),
             exit: None,
@@ -531,6 +680,7 @@ impl Session {
             last_active_seq: 0,
             claude_session_id: None,
             session_name: None,
+            former_name: None,
             tty_parent: None,
             resume_pending: false,
             restored_status_pending: false,
@@ -539,6 +689,11 @@ impl Session {
             live: None,
             path: None,
         }
+    }
+
+    /// The id of the tab that stays the same across restarts.
+    pub fn tab_id(&self) -> &str {
+        &self.tab_id
     }
 
     /// The tab title: the last part of the folder path.
@@ -936,6 +1091,18 @@ pub struct Hangar {
     history_minutes: u64,
     history: serde_json::Value,
     pub telemetry_open: bool,
+    /// Whether the user has the Tab Inspector open. A narrow window hides it
+    /// and keeps this.
+    pub inspector_open: bool,
+    /// The page of the Inspector for agent tabs.
+    inspector_page: process_page::InspectorPage,
+    /// The changed files of the folders that the Inspector showed.
+    changes: std::collections::HashMap<PathBuf, inspector::Changes>,
+    shell_panel: start_claude::ShellPanel,
+    /// The pull request answer of the tab that the Inspector shows.
+    pull_line: Option<pull_line::Line>,
+    /// What the time is, for the status line.
+    clock: Rc<dyn Fn() -> Instant>,
     /// Whether `workspace-filter` currently holds keyboard focus (set on filter
     /// press/input, cleared on tab/workspace/terminal focus so Esc/Cancel restores it).
     filter_focused: Cell<bool>,
@@ -1005,6 +1172,12 @@ impl Hangar {
             history_minutes: 30,
             history: serde_json::Value::Null,
             telemetry_open: false,
+            inspector_open: false,
+            inspector_page: Default::default(),
+            changes: Default::default(),
+            shell_panel: Default::default(),
+            pull_line: None,
+            clock: Rc::new(Instant::now),
             filter_focused: Cell::new(false),
             telemetry_scroll: 0,
             search_open: false,
@@ -1013,6 +1186,31 @@ impl Hangar {
             font_size: FONT_SIZE_DEFAULT,
             features: GlobalFeatureFlags::default(),
         }
+    }
+
+    /// Whether the window has room for the Inspector beside the terminal.
+    fn inspector_fits(&self) -> bool {
+        inspector::fits(self.window.0, self.font_size)
+    }
+
+    fn inspector_shown(&self) -> bool {
+        self.inspector_open && self.inspector_fits()
+    }
+
+    fn inspected(&self) -> Option<&Session> {
+        self.inspector_shown()
+            .then(|| self.current().and_then(Workspace::current))
+            .flatten()
+    }
+
+    /// When the elapsed time that the window shows changes next.
+    fn next_tick(&self) -> Option<Instant> {
+        let session = self.inspected()?;
+        if session.exit.is_none() && session.status == Status::Idle {
+            return None;
+        }
+        let since = session.status_since?;
+        Some(inspector::next_change(since, (self.clock)()))
     }
 
     fn has_modal_open(&self) -> bool {
@@ -1561,6 +1759,7 @@ impl Hangar {
                     tabs: w
                         .persistent_tabs()
                         .map(|s| DaemonTabLayout {
+                            tab_id: Some(s.tab_id.clone()),
                             folder: s.path.clone(),
                             live: s.live,
                         })
@@ -1571,95 +1770,101 @@ impl Hangar {
     }
 
     /// Reconstructs workspaces and seamlessly re-attaches all live sessions
-    /// currently owned by `hangard`.
+    /// currently owned by `hangard`. The settings of the file are applied
+    /// before the window exists, so nothing is saved without them.
     fn reattach_from_daemon(
         status: &DaemonStatus,
         sessions: &Sessions,
-        disk: Option<&Saved>,
+        kept: Option<&Saved>,
     ) -> Self {
         let mut by_id: std::collections::BTreeMap<SessionId, &daemon::SessionInfo> =
             status.sessions.iter().map(|s| (s.id, s)).collect();
-        let saved = status
-            .layout
-            .as_ref()
+        let layout = status.layout.as_ref();
+        let snapshot = layout
             .and_then(|l| l.snapshot.as_ref())
             .and_then(|v| serde_json::from_value::<Saved>(v.clone()).ok())
             .filter(Saved::valid);
-        let has_snapshot = saved.is_some();
-        let mut hangar = match saved.as_ref().or(disk) {
-            // Slot IDs are positional. Keep the daemon's order even when the
-            // restored status or folder would sort differently on a cold start.
-            Some(snapshot) => {
-                Self::restore_profiles(snapshot, |path| sessions.shown_folder(path), false)
+        // The snapshot that came with the layout has the profiles and their
+        // tabs. Without a layout the file has them. A layout without a snapshot
+        // is of a window that had no profiles.
+        let base = snapshot
+            .as_ref()
+            .or_else(|| layout.is_none().then_some(kept).flatten());
+        let mut hangar = match base {
+            Some(saved) => {
+                // A snapshot keeps the order that the window showed, also where
+                // a sort by name or status would now give another one.
+                let sort = snapshot.is_none();
+                let mut hangar =
+                    Self::restore_profiles(saved, |path| sessions.shown_folder(path), sort);
+                hangar.attach_listed(sessions, layout, &mut by_id);
+                hangar.attach_unlisted(sessions, by_id, None, layout.is_none());
+                hangar
             }
-            None => Self::new(vec![]),
+            None => Self::from_layout(layout, sessions, kept, by_id),
         };
-        if let Some(layout) = &status.layout {
-            // Older test/standalone clients can supply just a placement map.
-            if !has_snapshot && disk.is_none() {
-                for w in &layout.workspaces {
-                    let mut ws = Workspace::new(
-                        &w.name,
-                        w.tabs
-                            .iter()
-                            .map(|t| {
-                                let mut s = Session::new(
-                                    &t.folder
-                                        .as_deref()
-                                        .map_or_else(|| "~".into(), |p| sessions.shown_folder(p)),
-                                    None,
-                                    Program::Shell,
-                                    Status::Idle,
-                                );
-                                s.path.clone_from(&t.folder);
-                                s
-                            })
-                            .collect(),
-                    );
-                    ws.folder.clone_from(&w.folder);
-                    ws.selected = w.selected.min(ws.sessions.len().saturating_sub(1));
-                    hangar.workspaces.push(ws);
-                }
-                hangar.selected = layout
-                    .selected
-                    .min(hangar.workspaces.len().saturating_sub(1));
-            }
-            // A disk fallback has no live slot map. Avoid joining two
-            // independent snapshots by position.
-            let mut positions = layout
-                .workspaces
-                .iter()
-                .filter(|_| has_snapshot || disk.is_none());
-            for profile in &mut hangar.profiles {
-                for ws in &mut profile.workspaces {
-                    let Some(slots) = positions.next() else { break };
-                    if slots.name != ws.name {
-                        continue;
-                    }
-                    for (slot, tab) in slots.tabs.iter().zip(&mut ws.sessions) {
-                        let Some(id) = slot.live else { continue };
-                        if let Some(info) = by_id.get(&id).filter(|i| {
-                            i.binding.profile_id == profile.profile.id
-                                && i.binding.auth_source == tab.auth_source
-                        }) {
-                            let mut attached = sessions.attach_existing(info);
-                            attached.pinned = tab.pinned;
-                            attached.features = tab.features;
-                            attached.claude_session_id = tab.claude_session_id.take();
-                            attached.session_name = tab.session_name.take();
-                            *tab = attached;
-                            by_id.remove(&id);
-                        }
-                    }
-                }
+        hangar.daemon_connected = true;
+        hangar.daemon_pid = Some(status.daemon_pid);
+        hangar
+    }
+
+    /// Attaches the live sessions of the listed tabs, by tab id, in the
+    /// selected profile and in every other one. A session never goes to a tab of
+    /// another profile or sign-in.
+    fn attach_listed(
+        &mut self,
+        sessions: &Sessions,
+        layout: Option<&DaemonLayout>,
+        by_id: &mut std::collections::BTreeMap<SessionId, &daemon::SessionInfo>,
+    ) {
+        let slots: std::collections::HashMap<String, SessionId> = layout
+            .iter()
+            .flat_map(|l| &l.workspaces)
+            .flat_map(|w| &w.tabs)
+            .filter_map(|t| Some((tab_id::normalized(t.tab_id.as_deref()?)?, t.live?)))
+            .collect();
+        for desk in &mut self.profiles {
+            for tab in desk.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+                // The daemon's record of the tab comes first.
+                let id = by_id
+                    .values()
+                    .find(|i| i.tab_id.as_deref() == Some(tab.tab_id.as_str()))
+                    .map(|i| i.id)
+                    .or_else(|| slots.get(&tab.tab_id).copied());
+                let Some(info) = id.and_then(|id| by_id.get(&id)).copied().filter(|i| {
+                    i.binding.profile_id == desk.profile.id
+                        && i.binding.auth_source == tab.auth_source
+                }) else {
+                    continue;
+                };
+                by_id.remove(&info.id);
+                let mut attached = sessions.attach_existing(info);
+                attached.tab_id.clone_from(&tab.tab_id);
+                attached.last_active_seq = tab.last_active_seq;
+                attached.pinned = tab.pinned;
+                attached.features = tab.features;
+                attached.claude_session_id = tab.claude_session_id.take();
+                attached.session_name = tab.session_name.take();
+                attached.former_name = tab.former_name.take();
+                *tab = attached;
             }
         }
-        // Never match a same-named workspace across profile boundaries.
+    }
+
+    /// Attaches the live sessions that no list has (a tab opened by the CLI, or
+    /// a profile whose entry was lost), each to the profile of its binding.
+    fn attach_unlisted(
+        &mut self,
+        sessions: &Sessions,
+        by_id: std::collections::BTreeMap<SessionId, &daemon::SessionInfo>,
+        kept: Option<&SavedDesk>,
+        by_folder: bool,
+    ) {
         for info in by_id.into_values() {
             if !info.binding.valid() {
                 continue;
             }
-            let index = hangar
+            let index = self
                 .profiles
                 .iter()
                 .position(|p| p.profile.id == info.binding.profile_id)
@@ -1668,13 +1873,14 @@ impl Hangar {
                     p.profile.id = info.binding.profile_id.clone();
                     p.profile.source = info.binding.auth_source;
                     p.profile.name = format!("Recovered {}", &info.binding.profile_id[..8]);
-                    hangar.profiles.push(p);
-                    hangar.profiles.len() - 1
+                    self.profiles.push(p);
+                    self.profiles.len() - 1
                 });
-            let list = &mut hangar.profiles[index].workspaces;
+            let list = &mut self.profiles[index].workspaces;
             let attached = sessions.attach_existing(info);
             if let Some(ws) = list.iter_mut().find(|w| w.name == info.workspace) {
-                if !has_snapshot && disk.is_some() {
+                // A daemon that keeps no tab ids: the file's tab in the same folder.
+                if by_folder && info.tab_id.is_none() {
                     if let Some(tab) = ws.sessions.iter_mut().find(|t| {
                         t.live.is_none()
                             && t.path.as_ref() == Some(&info.folder)
@@ -1690,26 +1896,143 @@ impl Hangar {
                 }
                 ws.sessions.push(attached);
             } else {
-                let mut ws = Workspace::new(
-                    if info.workspace.is_empty() {
-                        "home"
-                    } else {
-                        &info.workspace
-                    },
-                    vec![attached],
-                );
+                let name = if info.workspace.is_empty() {
+                    "home"
+                } else {
+                    &info.workspace
+                };
+                let mut ws = Workspace::new(name, vec![attached]);
                 ws.folder = Some(info.folder.clone());
+                if let Some(saved) = kept
+                    .filter(|_| index == 0)
+                    .and_then(|k| kept_workspace(Some(k), name))
+                {
+                    apply_saved_workspace_settings(&mut ws, saved);
+                }
                 list.push(ws);
             }
         }
-        if hangar.profiles[0].workspaces.is_empty() && hangar.profiles[0].profile.native() {
-            hangar.profiles[0].workspaces.push(Workspace::new(
+        if self.profiles[0].workspaces.is_empty() {
+            self.profiles[0].workspaces.push(Workspace::new(
                 "home",
                 vec![Session::new("~", None, Program::Shell, Status::Idle)],
             ));
         }
-        hangar.daemon_connected = true;
-        hangar.daemon_pid = Some(status.daemon_pid);
+    }
+
+    /// Sets recency and sort of every profile once its list is complete.
+    fn order_profiles(&mut self) {
+        let shown = self.profile_index;
+        let mut clock = self.activity_clock;
+        for index in 0..self.profiles.len() {
+            self.profile_index = index;
+            clock = clock.max(order_as_listed(&mut self.workspaces, true));
+            let sort = self.workspace_sort;
+            apply_desk_sort(self, sort);
+        }
+        self.profile_index = shown;
+        self.activity_clock = clock;
+    }
+
+    /// A layout without a snapshot: the daemon's list of the Default profile's
+    /// tabs, with the settings of the file.
+    fn from_layout(
+        layout: Option<&DaemonLayout>,
+        sessions: &Sessions,
+        kept: Option<&Saved>,
+        mut by_id: std::collections::BTreeMap<SessionId, &daemon::SessionInfo>,
+    ) -> Self {
+        let desk = kept.map(Saved::default_desk);
+        let mut workspaces: Vec<Workspace> = Vec::new();
+        let mut selected = 0usize;
+        for ws_layout in layout.iter().flat_map(|l| &l.workspaces) {
+            let mut ws_sessions = Vec::new();
+            for (tab_idx, tab) in ws_layout.tabs.iter().enumerate() {
+                // A tab is matched by its id. A daemon that keeps no ids is
+                // matched by the place of the tab and its folder.
+                let layout_id = tab.tab_id.as_deref().and_then(tab_id::normalized);
+                let saved_tab = desk.and_then(|kept| match &layout_id {
+                    Some(id) => kept_tab_by_id(kept, id),
+                    None => kept_tab_at(kept, &ws_layout.name, tab_idx, tab.folder.as_deref()),
+                });
+                let tab_id = layout_id.or_else(|| {
+                    saved_tab.and_then(|saved| saved.tab_id.as_deref().and_then(tab_id::normalized))
+                });
+                if let Some(info) = tab
+                    .live
+                    .filter(|id| {
+                        by_id
+                            .get(id)
+                            .is_some_and(|i| i.binding == Binding::default())
+                    })
+                    .and_then(|id| by_id.remove(&id))
+                {
+                    let mut session = sessions.attach_existing(info);
+                    if let (None, Some(tab_id)) = (&info.tab_id, tab_id) {
+                        session.tab_id = tab_id;
+                    }
+                    // The live session has the newer state; only the settings come from the file.
+                    if let Some(saved) = saved_tab {
+                        apply_saved_tab_settings(&mut session, saved);
+                    }
+                    ws_sessions.push(session);
+                    continue;
+                }
+                let shown = tab
+                    .folder
+                    .as_deref()
+                    .map_or_else(|| "~".to_owned(), |p| sessions.shown_folder(p));
+                let mut placeholder = match saved_tab {
+                    Some(saved) => saved_tab_session(saved, shown),
+                    None => Session::new(&shown, None, Program::Shell, Status::Idle),
+                };
+                // The folder of the daemon's layout is the newer one.
+                placeholder.path.clone_from(&tab.folder);
+                if let Some(tab_id) = tab_id {
+                    placeholder.tab_id = tab_id;
+                }
+                ws_sessions.push(placeholder);
+            }
+            if !ws_sessions.is_empty() {
+                let mut ws = Workspace::new(&ws_layout.name, ws_sessions);
+                if let Some(saved) = kept_workspace(desk, &ws_layout.name) {
+                    apply_saved_workspace_settings(&mut ws, saved);
+                }
+                ws.folder.clone_from(&ws_layout.folder);
+                ws.selected = ws_layout.selected.min(ws.sessions.len().saturating_sub(1));
+                workspaces.push(ws);
+            }
+        }
+        if let Some(layout) = layout {
+            selected = layout.selected;
+        }
+        let mut hangar = Self::new(workspaces);
+        if let Some(kept) = desk {
+            hangar.profile = kept.profile.clone();
+            hangar.filter.clone_from(&kept.filter);
+            hangar.workspace_sort = kept.workspace_sort;
+        }
+        // The other profiles of the file, with their live sessions.
+        if let Some(kept) = kept {
+            let mut all = Self::restored(kept, |path| sessions.shown_folder(path));
+            all.profiles.retain(|p| !p.profile.native());
+            let shown = kept.profile_index;
+            all.profiles.insert(0, hangar.profiles.remove(0));
+            hangar.profiles = all.profiles;
+            hangar.profile_index = shown.min(hangar.profiles.len() - 1);
+            hangar.attach_listed(sessions, None, &mut by_id);
+        }
+        // Sessions added after the layout are last in their workspace, so they
+        // are also the least recent; the order is set once the list is complete.
+        hangar.attach_unlisted(sessions, by_id, desk, false);
+        let shown = hangar.profile_index;
+        hangar.profile_index = 0;
+        hangar.selected = selected.min(hangar.workspaces.len().saturating_sub(1));
+        hangar.profile_index = shown;
+        hangar.order_profiles();
+        if let Some(saved) = kept {
+            apply_saved_app_settings(&mut hangar, saved);
+        }
         hangar
     }
 
@@ -1729,15 +2052,22 @@ impl Hangar {
                 .collect(),
             features: self.features,
             font_size,
+            inspector_open: self.inspector_open,
         }
     }
     fn save_desk(desk: &ProfileState) -> SavedDesk {
         let tab = |session: &Session| SavedTab {
             auth_source: session.auth_source,
+            tab_id: Some(session.tab_id.clone()),
             folder: session.path.clone(),
             pinned: session.pinned,
             claude_session_id: session.claude_session_id.clone(),
             session_name: session.session_name.clone(),
+            // Only when it says more than the name does.
+            former_name: session
+                .former_name
+                .clone()
+                .filter(|former| session.session_name.as_ref() != Some(former)),
             last_status: (session.status != Status::Idle)
                 .then(|| status_str(session.status).to_owned()),
             task_summary: session.task_summary.clone(),
@@ -1767,12 +2097,9 @@ impl Hangar {
     fn restored(saved: &Saved, shown: impl Fn(&Path) -> String) -> Self {
         Self::restore_profiles(saved, shown, true)
     }
+
     fn restore_profiles(saved: &Saved, shown: impl Fn(&Path) -> String, sort: bool) -> Self {
         let mut hangar = Self::restore_desk(&saved.active, &shown, sort);
-        hangar.features = saved.features;
-        if let Some(size) = saved.font_size {
-            hangar.set_font_size(size);
-        }
         for (index, next) in saved.inactive.iter().enumerate() {
             let mut other = Self::restore_desk(next, &shown, sort);
             hangar.activity_clock = hangar.activity_clock.max(other.activity_clock);
@@ -1784,6 +2111,7 @@ impl Hangar {
             hangar.profiles.insert(dest, other.profiles.remove(0));
         }
         hangar.profile_index = saved.profile_index.min(hangar.profiles.len() - 1);
+        apply_saved_app_settings(&mut hangar, saved);
         hangar
     }
     fn restore_desk(saved: &SavedDesk, shown: &impl Fn(&Path) -> String, sort: bool) -> Self {
@@ -1792,75 +2120,32 @@ impl Hangar {
                 .folder
                 .as_deref()
                 .map_or_else(|| "~".to_owned(), shown);
-            let claude_session_id = saved
-                .claude_session_id
-                .as_deref()
-                .filter(|id| claude_session::is_valid_session_id(id))
-                .map(str::to_owned);
-            let session_name = saved
-                .session_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let program = if claude_session_id.is_some() {
-                Program::Claude
-            } else {
-                Program::Shell
-            };
-            let status = parse_saved_status(saved.last_status.as_deref());
-            let mut session = Session::new(&folder, None, program, status);
-            session.path.clone_from(&saved.folder);
-            session.pinned = saved.pinned;
-            session.task_summary.clone_from(&saved.task_summary);
-            session.claude_session_id = claude_session_id;
-            session.session_name = session_name;
-            session.features = saved.features;
-            session.auth_source = saved.auth_source;
-            session.restored_status_pending = session.status != Status::Idle
-                || session.task_summary.is_some()
-                || session.claude_session_id.is_some();
-            session
+            saved_tab_session(saved, folder)
         };
         let workspace = |saved: &SavedWorkspace| {
             let mut sessions: Vec<Session> = saved.tabs.iter().map(tab).collect();
             if sessions.is_empty() {
                 let default_tab = SavedTab {
                     auth_source: Default::default(),
+                    tab_id: None,
                     folder: saved.folder.clone(),
                     pinned: false,
                     claude_session_id: None,
                     session_name: None,
+                    former_name: None,
                     last_status: None,
                     task_summary: None,
                     features: FeatureOverrides::default(),
                 };
                 sessions.push(tab(&default_tab));
             }
-            let tab_len = sessions.len() as u64;
-            for (i, session) in sessions.iter_mut().enumerate() {
-                session.last_active_seq = tab_len - i as u64;
-            }
             let mut workspace = Workspace::new(&saved.name, sessions);
-            workspace.folder.clone_from(&saved.folder);
             workspace.selected = saved.selected.min(workspace.sessions.len() - 1);
-            workspace.pinned = saved.pinned;
-            workspace.tab_sort = saved.tab_sort;
-            workspace.worktree_layout = saved.worktree_layout;
-            workspace.features = saved.features;
-            if sort {
-                workspace.normalize_pinned();
-                workspace.apply_tab_sort();
-            }
+            apply_saved_workspace_settings(&mut workspace, saved);
             workspace
         };
         let mut workspaces: Vec<Workspace> = saved.workspaces.iter().map(workspace).collect();
-        let ws_len = workspaces.len() as u64;
-        let mut max_seq = ws_len;
-        for (i, ws) in workspaces.iter_mut().enumerate() {
-            ws.last_active_seq = ws_len - i as u64;
-            max_seq = max_seq.max(ws.sessions.len() as u64);
-        }
+        let clock = order_as_listed(&mut workspaces, sort);
         let mut hangar = Self::new(workspaces);
         hangar.profile = saved.profile.clone();
         hangar.filter.clone_from(&saved.filter);
@@ -1872,16 +2157,14 @@ impl Hangar {
                 }
             }
         }
-        hangar.activity_clock = max_seq;
+        hangar.activity_clock = clock;
         hangar.selected = saved
             .selected
             .min(hangar.workspaces.len().saturating_sub(1));
         hangar.workspace_sort = saved.workspace_sort;
         if sort {
-            hangar.normalize_pinned_workspaces();
-            hangar.apply_workspace_sort();
+            apply_desk_sort(&mut hangar, saved.workspace_sort);
         }
-
         hangar
     }
 
@@ -1896,8 +2179,13 @@ impl Hangar {
         if let Some(session) = workspace.sessions.get_mut(workspace.selected) {
             if session.live.is_none() {
                 binding.auth_source = session.auth_source;
-                let started =
-                    sessions.spawn_bound(session.path.as_deref(), Some(&ws_name), true, &binding);
+                let started = sessions.start_in(
+                    &session.tab_id,
+                    session.path.as_deref(),
+                    Some(&ws_name),
+                    true,
+                    &binding,
+                );
                 apply_started_session(session, started);
             }
         }
@@ -1935,7 +2223,8 @@ impl Hangar {
                     let is_shown = pi == self.profile_index
                         && ws_idx == selected_ws
                         && tab_idx == selected_tab;
-                    let started = sessions.spawn_bound(
+                    let started = sessions.start_in(
+                        &session.tab_id,
                         session.path.as_deref(),
                         Some(&ws_name),
                         is_shown,
@@ -1969,6 +2258,11 @@ impl Hangar {
             self.profile_index = prev;
         }
     }
+    fn tab_id_of(&self, id: SessionId) -> Option<String> {
+        let (ws_idx, tab_idx) = find_session_location(self, id)?;
+        Some(self.workspaces[ws_idx].sessions[tab_idx].tab_id.clone())
+    }
+
     fn live_session(&mut self, id: SessionId) -> Option<&mut Session> {
         self.workspaces
             .iter_mut()
@@ -2030,7 +2324,7 @@ impl Hangar {
                 let next = resolved_session_update(session, exit, report, detected_claude);
                 (
                     session.exit,
-                    (session.program, session.status),
+                    (session.program, session.status, session.reported),
                     session.block_kind,
                     session.task_title.as_deref(),
                     session.task_message.as_deref(),
@@ -2043,7 +2337,7 @@ impl Hangar {
                     session.restored_status_pending,
                 ) != (
                     next.exit,
-                    (next.program, next.status),
+                    (next.program, next.status, next.reported),
                     next.block_kind,
                     next.task_title.as_deref(),
                     next.task_message.as_deref(),
@@ -2066,23 +2360,34 @@ impl Hangar {
         exit: Option<ExitStatus>,
         report: Option<&ProgramStatus>,
         detected_claude: Option<&ClaudeSessionInfo>,
+        keep_claude: bool,
     ) {
         if let Some((ws_idx, tab_idx)) = find_session_location(self, id) {
             let prev_status = self.workspaces[ws_idx].sessions[tab_idx].status;
             let prev_name = self.workspaces[ws_idx].sessions[tab_idx]
                 .session_name
                 .clone();
-            let next = resolved_session_update(
+            let mut next = resolved_session_update(
                 &self.workspaces[ws_idx].sessions[tab_idx],
                 exit,
                 report,
                 detected_claude,
             );
+            if keep_claude {
+                // The shell ends with a stop or a lost daemon, and that is not
+                // Claude ending: the Claude values stay as they are.
+                let kept = &self.workspaces[ws_idx].sessions[tab_idx];
+                next.claude_session_id.clone_from(&kept.claude_session_id);
+                next.session_name.clone_from(&kept.session_name);
+                next.resume_pending = kept.resume_pending;
+            }
             let status_changed = prev_status != next.status;
             let name_changed = prev_name != next.session_name;
             let seq = status_changed.then(|| self.next_activity_seq());
+            let now = (self.clock)();
             let ws = &mut self.workspaces[ws_idx];
             let session = &mut ws.sessions[tab_idx];
+            restart_status_clock(session, &next, now);
             session.exit = next.exit;
             session.program = next.program;
             session.status = next.status;
@@ -2093,6 +2398,9 @@ impl Hangar {
             session.progress = next.progress;
             session.subtasks = next.subtasks;
             session.claude_session_id = next.claude_session_id;
+            if next.session_name.is_some() {
+                session.former_name.clone_from(&next.session_name);
+            }
             session.session_name = next.session_name;
             session.resume_pending = next.resume_pending;
             session.restored_status_pending = next.restored_status_pending;
@@ -2374,8 +2682,30 @@ pub fn live_app_with_daemon(
     notifier: Arc<dyn notify::Notifier>,
     socket_path: PathBuf,
 ) -> WeaveApp {
-    let client = DaemonClient::connect(&socket_path).ok().map(Arc::new);
     let control_socket = file.as_ref().map(|_| control::default_socket_path());
+    live_app_with_daemon_and_control(
+        wake,
+        launch,
+        clipboard,
+        file,
+        notifier,
+        socket_path,
+        control_socket,
+    )
+}
+
+/// [`live_app_with_daemon`] with the control socket given by the caller, so
+/// that a test can use its own socket and not the one of the user's Hangar.
+pub fn live_app_with_daemon_and_control(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+    socket_path: PathBuf,
+    control_socket: Option<PathBuf>,
+) -> WeaveApp {
+    let client = DaemonClient::connect(&socket_path).ok().map(Arc::new);
     window(
         wake,
         launch,
@@ -2632,6 +2962,70 @@ fn window(
                 set_state.update(|h| h.rush_version = version);
             }
         });
+        let (ticked, ticks) = cx.channel::<()>();
+        let ticker = inspector::Ticker::start(move || {
+            ticked.send(());
+        });
+        let (counted, counts) = cx.channel::<(PathBuf, Option<inspector::Changes>)>();
+        let counter = inspector::ChangesWorker::start(move |folder, changes| {
+            counted.send((folder, changes));
+        });
+        // The lookup wakes the window when an answer is in or has expired.
+        let (woke, wakes) = cx.channel::<()>();
+        let pulls = Rc::new(RefCell::new(pull_line::PullLines::start(
+            pull_line::settings(),
+            Arc::new(move || {
+                let _ = woke.send(());
+            }),
+        )));
+        let asked_key = RefCell::new(None::<(PathBuf, Option<String>)>);
+        let asking = Rc::clone(&pulls);
+        effect(move || {
+            let key = state.with(Hangar::pull_key);
+            if *asked_key.borrow() != key {
+                let line = key.as_ref().and_then(|(folder, branch)| {
+                    asking.borrow_mut().ask(folder, branch.as_deref())
+                });
+                asked_key.replace(key.clone());
+                set_state.update(move |h| pull_line::show_answer(h, key, line));
+            }
+        });
+        let answering = Rc::clone(&pulls);
+        cx.receive(wakes, move |()| {
+            let key = state.with(Hangar::pull_key);
+            let line = key
+                .as_ref()
+                .and_then(|(folder, branch)| answering.borrow_mut().ask(folder, branch.as_deref()));
+            set_state.update(move |h| pull_line::show_answer(h, key, line));
+        });
+        let asked_tick = std::cell::Cell::new(None);
+        let asked_folder = RefCell::new(None::<PathBuf>);
+        effect(move || {
+            let (tick, folder) = state.with(|h| {
+                let folder = h.inspected().and_then(|session| session.path.clone());
+                (h.next_tick(), folder)
+            });
+            if asked_tick.replace(tick) != tick {
+                ticker.at(tick);
+            }
+            if *asked_folder.borrow() != folder {
+                asked_folder.replace(folder.clone());
+                counter.want(folder);
+            }
+        });
+        start_claude_view::watch(cx, state, set_state, &sessions);
+        process_page::watch(state, Rc::clone(&sessions));
+        cx.receive(ticks, move |()| set_state.update(|_| {}));
+        cx.receive(counts, move |(folder, changes)| {
+            set_state.update(|h| match changes {
+                Some(changes) => {
+                    h.changes.insert(folder, changes);
+                }
+                None => {
+                    h.changes.remove(&folder);
+                }
+            });
+        });
         if sessions.is_daemon_connected() {
             // Covers non-focused RPC opens, reattach and background tabs too.
             let nudge_sessions = Rc::clone(&sessions);
@@ -2723,10 +3117,18 @@ fn window(
                 })
             {
                 let mut pending = None;
+                let daemon_lost = woken_sessions.daemon_unreachable();
                 set_state.update(|hangar| {
                     let active = hangar.profile_index;
                     hangar.in_owner(id, |hangar| {
-                        hangar.session_changed(id, exit, report.as_ref(), claude_info.as_ref());
+                        let keep_claude = daemon_lost || hangar.quit_confirmed;
+                        hangar.session_changed(
+                            id,
+                            exit,
+                            report.as_ref(),
+                            claude_info.as_ref(),
+                            keep_claude,
+                        );
                         if let Some(notice) = nudge_notice {
                             if let Some(session) = hangar.live_session(id) {
                                 session.auto_nudge_notice = Some(notice);
@@ -2816,7 +3218,7 @@ fn apply_wake_for_test(hangar: &mut Hangar, id: SessionId, live: &live::Live) {
     let (exit, report) = (live.exit(), live.status());
     let claude_info = live.claude_session();
     if hangar.is_outdated(id, exit, report.as_ref(), claude_info.as_ref()) {
-        hangar.session_changed(id, exit, report.as_ref(), claude_info.as_ref());
+        hangar.session_changed(id, exit, report.as_ref(), claude_info.as_ref(), false);
     }
 }
 
@@ -3318,7 +3720,8 @@ fn create_workspace((state, set_state): Shared, sessions: &Rc<Sessions>, folder:
     else {
         return;
     };
-    let session = sessions.spawn_bound(
+    let session = sessions.start_in(
+        &tab_id::new(),
         Some(folder),
         Some(&ws_name),
         true,
@@ -3369,7 +3772,13 @@ fn new_session(
     binding: Binding,
 ) -> Session {
     if let Some(sessions) = ui {
-        sessions.spawn_bound(folder.as_deref(), workspace_name, true, &binding)
+        sessions.start_in(
+            &tab_id::new(),
+            folder.as_deref(),
+            workspace_name,
+            true,
+            &binding,
+        )
     } else {
         let mut tab = Session::new("~", None, Program::Shell, Status::Idle);
         tab.auth_source = binding.auth_source;
@@ -3593,6 +4002,7 @@ fn snapshot_live_session(session: &mut Session, sessions: &Sessions) {
         report.as_ref(),
         detected_claude.as_ref(),
     );
+    restart_status_clock(session, &next, Instant::now());
     session.exit = next.exit;
     session.program = next.program;
     session.status = next.status;
@@ -3603,6 +4013,9 @@ fn snapshot_live_session(session: &mut Session, sessions: &Sessions) {
     session.progress = next.progress;
     session.subtasks = next.subtasks;
     session.claude_session_id = next.claude_session_id;
+    if next.session_name.is_some() {
+        session.former_name.clone_from(&next.session_name);
+    }
     session.session_name = next.session_name;
     session.resume_pending = next.resume_pending;
     session.restored_status_pending = next.restored_status_pending;
@@ -3793,8 +4206,13 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
         if let Some(sessions) = ui {
             let mut binding = state.with(|h| h.profile.binding());
             binding.auth_source = entry.session.auth_source;
-            let mut s =
-                sessions.spawn_bound(target_folder.as_deref(), Some(&ws_name), true, &binding);
+            let mut s = sessions.start_in(
+                &entry.session.tab_id,
+                target_folder.as_deref(),
+                Some(&ws_name),
+                true,
+                &binding,
+            );
             s.session_name = saved_name;
             s.features = entry.session.features;
             if let Some(cid) = claude_id {
@@ -4251,6 +4669,7 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             }
             _ => state.with(|hangar| (hangar.folder_of(id), hangar.workspace_name_of(id))),
         };
+        let tab = state.with(|hangar| hangar.tab_id_of(id));
         sessions.close(id);
         let binding = state.with(|h| {
             let mut b = h.profile.binding();
@@ -4259,7 +4678,13 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             }
             b
         });
-        let next = sessions.spawn_bound(folder.as_deref(), ws_name.as_deref(), true, &binding);
+        let next = sessions.start_in(
+            &tab.unwrap_or_else(tab_id::new),
+            folder.as_deref(),
+            ws_name.as_deref(),
+            true,
+            &binding,
+        );
         show(set_state, &ui, |hangar| {
             if let Some(session) = hangar.live_session(id) {
                 let pinned = session.pinned;
@@ -4270,6 +4695,32 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             }
         });
     })
+}
+
+/// Opens or closes the Tab Inspector. In a window without room for it, and
+/// so with the button off, it does nothing.
+fn set_inspector((_, set_state): Shared, ui: &Ui, open: Option<bool>) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut shown = None;
+        set_state.update(|hangar| {
+            if hangar.inspector_fits() {
+                hangar.inspector_open = open.unwrap_or(!hangar.inspector_open);
+            }
+            shown = hangar.shown_live();
+        });
+        if let Some(sessions) = &ui {
+            sessions.focus(shown);
+        }
+    })
+}
+
+pub(crate) fn toggle_inspector(shared: Shared, ui: &Ui) -> Action {
+    set_inspector(shared, ui, None)
+}
+
+pub(crate) fn close_inspector(shared: Shared, ui: &Ui) -> Action {
+    set_inspector(shared, ui, Some(false))
 }
 
 /// Toggles the Telemetry & Concurrency Gate Control panel.
@@ -4295,7 +4746,7 @@ fn toggle_telemetry((state, set_state): Shared, ui: &Ui) -> Action {
 }
 
 /// Closes the Telemetry panel and returns keyboard focus to the terminal.
-fn close_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
+pub(crate) fn close_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
@@ -4306,174 +4757,6 @@ fn close_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
         if let Some(sessions) = &ui {
             sessions.set_telemetry_open(false);
             sessions.focus(shown);
-        }
-    })
-}
-
-fn active_folder(hangar: &Hangar, ui: &Ui) -> Option<PathBuf> {
-    let session = hangar.current()?.current()?;
-    if let (Some(sessions), Some(id)) = (ui, session.live) {
-        if let Some(live) = sessions.live(id) {
-            return Some(live.folder());
-        }
-    }
-    session.path.clone()
-}
-
-pub(crate) fn set_session_view((state, set_state): Shared, ui: &Ui, view: SessionView) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let refresh = if view == SessionView::Diff {
-            state.with(|hangar| {
-                let folder = active_folder(hangar, &ui)?;
-                let session = hangar.current()?.current()?;
-                let selected = session.diff.as_ref().and_then(|d| d.selected_file.clone());
-                Some((folder, session.diff_base, selected))
-            })
-        } else {
-            None
-        };
-        let next_diff = refresh.and_then(|(folder, base, selected)| {
-            worktree_diff::inspect(&folder, base, selected.as_deref()).ok()
-        });
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.view = view;
-                if let Some(diff) = next_diff {
-                    session.diff = Some(diff);
-                }
-            }
-        });
-        if view == SessionView::Chat {
-            if let Some(sessions) = &ui {
-                sessions.focus(state.with(Hangar::shown_live));
-            }
-        }
-    })
-}
-
-pub(crate) fn set_diff_base(
-    (state, set_state): Shared,
-    ui: &Ui,
-    base: worktree_diff::DiffBase,
-) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let folder = state.with(|hangar| active_folder(hangar, &ui));
-        let next_diff = folder.and_then(|dir| worktree_diff::inspect(&dir, base, None).ok());
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.diff_base = base;
-                session.diff = next_diff;
-            }
-        });
-    })
-}
-
-pub(crate) fn select_diff_file((state, set_state): Shared, ui: &Ui, path: String) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let info = state.with(|hangar| {
-            let folder = active_folder(hangar, &ui)?;
-            let base = hangar.current()?.current()?.diff_base;
-            Some((folder, base))
-        });
-        let next_diff =
-            info.and_then(|(folder, base)| worktree_diff::inspect(&folder, base, Some(&path)).ok());
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                if let Some(diff) = next_diff {
-                    session.diff = Some(diff);
-                }
-            }
-        });
-    })
-}
-
-pub(crate) fn set_review_agent((_, set_state): Shared, agent: review::ReviewAgent) -> Action {
-    action(move || {
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.review.agent = agent;
-            }
-        });
-    })
-}
-
-pub(crate) fn run_session_review((state, set_state): Shared, ui: &Ui) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let info = state.with(|hangar| {
-            let folder = active_folder(hangar, &ui)?;
-            let session = hangar.current()?.current()?;
-            let mut b = hangar.profile.binding();
-            b.auth_source = session.auth_source;
-            Some((folder, session.review.agent, session.diff_base, b))
-        });
-        let Some((folder, agent, base, binding)) = info else {
-            return;
-        };
-        let summary = worktree_diff::inspect(&folder, base, None)
-            .map(|d| {
-                d.diff_lines
-                    .iter()
-                    .map(|l| l.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        let outcome = review::run_bound(agent, &folder, &summary, &binding);
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                match outcome {
-                    Ok(raw) => {
-                        let mut next_id = session.review.next_id.max(1);
-                        let findings = review::parse_findings(&raw, &mut next_id);
-                        session.review.next_id = next_id;
-                        session.review.replace_round(findings);
-                        session.review.error = None;
-                    }
-                    Err(err) => {
-                        session.review.error = Some(err);
-                    }
-                }
-            }
-        });
-    })
-}
-
-pub(crate) fn archive_finding((_, set_state): Shared, id: u64) -> Action {
-    action(move || {
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.review.archive(id);
-            }
-        });
-    })
-}
-
-pub(crate) fn paste_finding(
-    (state, set_state): Shared,
-    ui: &Ui,
-    finding: review::Finding,
-) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let prompt = review::format_paste_prompt(&finding);
-        if let Some(sessions) = &ui {
-            if let Some(id) = state.with(Hangar::shown_live) {
-                if let Some(live) = sessions.live(id) {
-                    live.paste_text(&prompt);
-                }
-            }
-        }
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
-                session.view = SessionView::Chat;
-            }
-        });
-        if let Some(sessions) = &ui {
-            sessions.focus(state.with(Hangar::shown_live));
         }
     })
 }
@@ -4838,6 +5121,7 @@ fn shortcuts(
         ),
         Shortcut::new(key("k"), command, clear_terminal(shared, ui)),
         Shortcut::new(key(","), command, open_app_settings(shared, ui)),
+        Shortcut::new(key("i"), command, toggle_inspector(shared, ui)),
         Shortcut::new(key("m"), command_shift, toggle_telemetry(shared, ui)),
         Shortcut::new(key("M"), command_shift, toggle_telemetry(shared, ui)),
         Shortcut::new(Key::ArrowLeft, command, to(Hangar::previous_tab)),
@@ -4887,7 +5171,10 @@ fn shortcuts(
     }
     // Fallback when focus is outside a text field. The terminal's own
     // hidden IME field handles clipboard chords in Live::input_view.
-    if state.with(|hangar| !hangar.has_modal_open() && !hangar.search_open) {
+    // Not while the session name field has the chord.
+    if state.with(|hangar| {
+        !hangar.has_modal_open() && !hangar.search_open && !hangar.shell_panel.chord_in_field.take()
+    }) {
         let ui_copy = ui.clone();
         shortcuts.push(Shortcut::new(
             key("c"),
@@ -5071,6 +5358,7 @@ fn dispatch_control(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let params = &resolve_tab_refs(shared, sessions, method, params)?;
     match method {
         "profile.current" => Ok(shared.0.with(|h| describe_profile(h))),
         "profile.list" => Ok(shared.0.with(|h| {
@@ -5129,6 +5417,92 @@ fn dispatch_control(
         "msg.history" => shared.0.with(|h| rpc_msg_history(params, &h.profile.id)),
         other => Err(format!("unknown control method: {other}")),
     }
+}
+
+/// The place of the tab with the stable id `id`.
+fn find_tab(hangar: &Hangar, id: &str) -> Option<(usize, usize)> {
+    hangar
+        .workspaces
+        .iter()
+        .enumerate()
+        .find_map(|(ws_idx, ws)| {
+            let tab_idx = ws.sessions.iter().position(|s| s.tab_id == id)?;
+            Some((ws_idx, tab_idx))
+        })
+}
+
+/// The one place that reads a tab `<id>`: it puts the number of the tab where
+/// `params` name it by its stable id, so that the methods know numbers only.
+/// A restored tab with no shell has no number; all but the status methods
+/// start its shell.
+fn resolve_tab_refs(
+    (state, set_state): Shared,
+    sessions: &Rc<Sessions>,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut params = params.clone();
+    let Some(object) = params.as_object_mut() else {
+        return Ok(params);
+    };
+    for key in ["session_id", "target", "to"] {
+        let Some(raw) = object.get(key).and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let id = match TabRef::parse(raw.trim()) {
+            Some(TabRef::Id(id)) => id,
+            Some(TabRef::Number(number)) if key == "session_id" => {
+                object.insert(key.to_owned(), number.into());
+                continue;
+            }
+            None if key == "session_id" => {
+                return Err(format!(
+                    "'session_id' must be a tab number or a tab id, not {raw:?}"
+                ));
+            }
+            _ => continue,
+        };
+        let (ws_idx, tab_idx, live) = state
+            .with(|hangar| {
+                let (ws_idx, tab_idx) = find_tab(hangar, &id)?;
+                let live = hangar.workspaces[ws_idx].sessions[tab_idx].live;
+                Some((ws_idx, tab_idx, live))
+            })
+            .ok_or_else(|| format!("no tab with id {id}"))?;
+        let number = match live {
+            Some(number) => number,
+            None if matches!(method, "tab.status" | "tab.wait") => continue,
+            // It has no messages, and reading them starts nothing.
+            None if method == "msg.history" => SessionId::MAX,
+            None => {
+                let (path, ws_name, binding) = state.with(|hangar| {
+                    let ws = &hangar.workspaces[ws_idx];
+                    let tab = &ws.sessions[tab_idx];
+                    let mut binding = hangar.profile.binding();
+                    binding.auth_source = tab.auth_source;
+                    (tab.path.clone(), ws.name.clone(), binding)
+                });
+                let started =
+                    sessions.start_in(&id, path.as_deref(), Some(&ws_name), false, &binding);
+                let number = started
+                    .live
+                    .ok_or_else(|| "failed to start the tab".to_owned())?;
+                set_state.update(|hangar| {
+                    let slot = &mut hangar.workspaces[ws_idx].sessions[tab_idx];
+                    apply_started_session(slot, started);
+                });
+                let (global, map) = state.with(Hangar::auto_nudge_sync_payload);
+                sessions.sync_auto_nudge(global, map);
+                number
+            }
+        };
+        let value = match key {
+            "session_id" => number.into(),
+            _ => number.to_string().into(),
+        };
+        object.insert(key.to_owned(), value);
+    }
+    Ok(params)
 }
 
 fn status_str(status: Status) -> &'static str {
@@ -5253,6 +5627,7 @@ fn tab_info_json(
         "session_id": session.live,
         "profile_id":hangar.profile.id,
         "auth_source":session.auth_source,
+        "tab_id": session.tab_id,
         "workspace": ws.name,
         "workspace_index": ws_idx,
         "index": tab_idx,
@@ -5407,7 +5782,8 @@ fn rpc_workspace_create(
             .replace(char::is_control, "?"),
     };
 
-    let session = sessions.spawn_bound(
+    let session = sessions.start_in(
+        &tab_id::new(),
         Some(&folder),
         Some(&name),
         select,
@@ -5862,8 +6238,10 @@ fn rpc_tab_open(
                 let session_id = if let Some(id) = existing_live {
                     id
                 } else {
+                    let tab = state
+                        .with(|hangar| hangar.workspaces[ws_idx].sessions[tab_idx].tab_id.clone());
                     let started =
-                        sessions.spawn_bound(Some(want_cwd), Some(&ws_name), focus, &binding);
+                        sessions.start_in(&tab, Some(want_cwd), Some(&ws_name), focus, &binding);
                     let new_id = started
                         .live
                         .ok_or_else(|| "failed to start reused tab".to_owned())?;
@@ -5938,7 +6316,13 @@ fn rpc_tab_open(
         }
     }
 
-    let session = sessions.spawn_bound(target_cwd.as_deref(), Some(&ws_name), focus, &binding);
+    let session = sessions.start_in(
+        &tab_id::new(),
+        target_cwd.as_deref(),
+        Some(&ws_name),
+        focus,
+        &binding,
+    );
     let session_id = session
         .live
         .ok_or_else(|| "failed to assign session id".to_owned())?;
@@ -6267,7 +6651,8 @@ fn rpc_tab_close(
     }
 
     let replacement = empty.then(|| {
-        sessions.spawn_bound(
+        sessions.start_in(
+            &tab_id::new(),
             ws_folder.as_deref(),
             Some(&ws_name),
             true,
@@ -6649,6 +7034,16 @@ fn rpc_tab_status(
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    // A tab with no shell is still named by its id.
+    let cold = state.with(|hangar| {
+        let raw = params.get("session_id").or_else(|| params.get("target"))?;
+        let id = tab_id::normalized(raw.as_str()?.trim())?;
+        let (ws_idx, tab_idx) = find_tab(hangar, &id)?;
+        tab_info_json(hangar, sessions, ws_idx, tab_idx)
+    });
+    if let Some(info) = cold {
+        return Ok(info);
+    }
     let (ws_idx, tab_idx, session_id) =
         state.with(|hangar| resolve_target_session(hangar, params))?;
     state
@@ -6738,6 +7133,13 @@ mod tests {
         ])
     }
 
+    /// `hangar` with the Inspector open, in a window with room for it.
+    fn inspecting(mut hangar: Hangar) -> Hangar {
+        hangar.window = (1280., 800.);
+        hangar.inspector_open = true;
+        hangar
+    }
+
     #[test]
     fn session_name_is_the_last_folder_part() {
         let at = |folder: &str| Session::new(folder, None, Program::Shell, Status::Idle);
@@ -6770,6 +7172,7 @@ mod tests {
         let saved = Saved {
             inactive: vec![],
             profile_index: 0,
+            inspector_open: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -6785,20 +7188,24 @@ mod tests {
                     tabs: vec![
                         SavedTab {
                             auth_source: Default::default(),
+                            tab_id: Some(tab_id::new()),
                             folder: Some("/x/api".into()),
                             pinned: false,
                             claude_session_id: None,
                             session_name: None,
+                            former_name: None,
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
                             auth_source: Default::default(),
+                            tab_id: Some(tab_id::new()),
                             folder: None,
                             pinned: false,
                             claude_session_id: None,
                             session_name: None,
+                            former_name: None,
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
@@ -7146,7 +7553,9 @@ mod tests {
                 "⌘J",
                 "Next waiting",
                 "⌘F",
-                "Find"
+                "Find",
+                "⌘I",
+                "Inspector"
             ]
         );
     }
@@ -7534,6 +7943,7 @@ mod tests {
         let saved = Saved {
             inactive: vec![],
             profile_index: 0,
+            inspector_open: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -7549,30 +7959,36 @@ mod tests {
                     tabs: vec![
                         SavedTab {
                             auth_source: Default::default(),
+                            tab_id: None,
                             folder: Some("/x/a".into()),
                             pinned: false,
                             claude_session_id: None,
                             session_name: None,
+                            former_name: None,
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
                             auth_source: Default::default(),
+                            tab_id: None,
                             folder: Some("/x/b".into()),
                             pinned: true,
                             claude_session_id: None,
                             session_name: None,
+                            former_name: None,
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
                             auth_source: Default::default(),
+                            tab_id: None,
                             folder: Some("/x/c".into()),
                             pinned: true,
                             claude_session_id: None,
                             session_name: None,
+                            former_name: None,
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
@@ -7597,6 +8013,7 @@ mod tests {
         let saved = Saved {
             inactive: vec![],
             profile_index: 0,
+            inspector_open: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -7612,20 +8029,24 @@ mod tests {
                     tabs: vec![
                         SavedTab {
                             auth_source: Default::default(),
+                            tab_id: None,
                             folder: Some("/x/a".into()),
                             pinned: false,
                             claude_session_id: Some("uuid-1111-aaaa".to_owned()),
                             session_name: Some("  qa:console  ".to_owned()),
+                            former_name: None,
                             last_status: Some("waiting".to_owned()),
                             task_summary: Some("Approve migration".to_owned()),
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
                             auth_source: Default::default(),
+                            tab_id: None,
                             folder: Some("/x/b".into()),
                             pinned: false,
                             claude_session_id: Some("bad; rm -rf /".to_owned()),
                             session_name: Some("   ".to_owned()),
+                            former_name: None,
                             last_status: Some("done".to_owned()),
                             task_summary: None,
                             features: FeatureOverrides::default(),
@@ -7669,7 +8090,7 @@ mod tests {
 
         // 1. Early shell prompt wake before Claude boots: must NOT wipe restored state or session_name.
         assert!(!hangar.is_outdated(7, None, None, None));
-        hangar.session_changed(7, None, None, None);
+        hangar.session_changed(7, None, None, None, false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert_eq!(tab.claude_session_id.as_deref(), Some("uuid-resume-1"));
         assert_eq!(tab.session_name.as_deref(), Some("qa:console"));
@@ -7685,7 +8106,7 @@ mod tests {
             name: None,
         };
         assert!(hangar.is_outdated(7, None, None, Some(&resumed_info)));
-        hangar.session_changed(7, None, None, Some(&resumed_info));
+        hangar.session_changed(7, None, None, Some(&resumed_info), false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert!(!tab.resume_pending);
         assert_eq!(tab.claude_session_id.as_deref(), Some("uuid-resume-1"));
@@ -7698,7 +8119,7 @@ mod tests {
             name: Some("qa:billing".to_owned()),
         };
         assert!(hangar.is_outdated(7, None, None, Some(&renamed_info)));
-        hangar.session_changed(7, None, None, Some(&renamed_info));
+        hangar.session_changed(7, None, None, Some(&renamed_info), false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert_eq!(tab.session_name.as_deref(), Some("qa:billing"));
         assert_eq!(tab.display_name(), "qa:billing");
@@ -7714,7 +8135,7 @@ mod tests {
             subtasks: 0,
         };
         assert!(hangar.is_outdated(7, None, Some(&working), Some(&renamed_info)));
-        hangar.session_changed(7, None, Some(&working), Some(&renamed_info));
+        hangar.session_changed(7, None, Some(&working), Some(&renamed_info), false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert_eq!(tab.program, Program::Claude);
         assert_eq!(tab.status, Status::Running);
@@ -7725,7 +8146,7 @@ mod tests {
         // 4. User exits Claude back to shell prompt (no <pid>.json, no OSC 7501) ->
         //    clears claude_session_id and session_name so next launch will not auto-resume.
         assert!(hangar.is_outdated(7, None, None, None));
-        hangar.session_changed(7, None, None, None);
+        hangar.session_changed(7, None, None, None, false);
         let tab = &hangar.workspaces[0].sessions[0];
         assert_eq!(tab.program, Program::Shell);
         assert_eq!(tab.status, Status::Idle);
@@ -7882,157 +8303,6 @@ mod tests {
     }
 
     #[test]
-    fn review_and_diff_panes_render_findings_archive_paste_and_escape_closes_telemetry() {
-        let mut s = Session::new(
-            "~/dev/repo",
-            Some("feature/cov"),
-            Program::Claude,
-            Status::Waiting,
-        );
-        s.live = Some(0);
-        s.view = SessionView::Review;
-        s.review = review::ReviewState {
-            agent: review::ReviewAgent::Claude,
-            findings: vec![
-                review::Finding {
-                    id: 1,
-                    severity: review::Severity::High,
-                    file: "src/a.rs".into(),
-                    line: Some(12),
-                    title: "Race condition".into(),
-                    rationale: "Unlocked state".into(),
-                    prompt: "Lock it".into(),
-                    archived: false,
-                },
-                review::Finding {
-                    id: 2,
-                    severity: review::Severity::Medium,
-                    file: "src/b.rs".into(),
-                    line: None,
-                    title: "Minor style".into(),
-                    rationale: String::new(),
-                    prompt: "Clean up".into(),
-                    archived: false,
-                },
-                review::Finding {
-                    id: 3,
-                    severity: review::Severity::Low,
-                    file: "src/c.rs".into(),
-                    line: Some(4),
-                    title: "Typo".into(),
-                    rationale: "Spelling".into(),
-                    prompt: "Fix".into(),
-                    archived: false,
-                },
-            ],
-            next_id: 4,
-            running: false,
-            error: Some("runner failed".into()),
-        };
-
-        let mut app_state = Hangar::new(vec![Workspace::new("dev", vec![s])]);
-        app_state.telemetry_open = true;
-
-        let temp_dir = PathBuf::from(format!("/tmp/hg-review-cov-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        // Initialize a real git repo with an uncommitted change so `view-diff` and
-        // `run_session_review` inspect real diff lines before we remove the dir.
-        let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .arg("-C")
-                .arg(&temp_dir)
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success());
-        };
-        run_git(&["init", "-b", "main"]);
-        std::fs::write(temp_dir.join("a.txt"), "one\n").unwrap();
-        run_git(&["add", "a.txt"]);
-        run_git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "init",
-        ]);
-        std::fs::write(temp_dir.join("a.txt"), "one\ntwo\n").unwrap();
-        let spawn_dir = temp_dir.clone();
-
-        let weave_app = WeaveApp::new(
-            || {},
-            move |cx| {
-                let (woken, _) = cx.channel();
-                let (answered, _) = cx.channel();
-                let (telemetry_tx, _) = cx.channel();
-                let (sys_tx, _) = cx.channel();
-                let sessions = Rc::new(Sessions::new(
-                    move || {
-                        let mut opts = SpawnOptions::new("/bin/sh", &spawn_dir)
-                            .args(["-c", "echo ok; read x"])
-                            .env("PATH", "/usr/bin:/bin");
-                        opts.inherit_env = false;
-                        Ok(Launch {
-                            options: opts,
-                            fallback: false,
-                        })
-                    },
-                    Clipboard::memory(),
-                    woken,
-                    answered,
-                    telemetry_tx,
-                    sys_tx,
-                    Arc::new(|_, _| {}),
-                ));
-                let opened = sessions.open(None, Some("dev"));
-                let mut h = app_state;
-                h.workspaces[0].sessions[0].live = opened.live;
-                h.workspaces[0].sessions[0].path = Some(temp_dir.clone());
-                h.workspaces[0].sessions[0].auto_nudge_notice = Some(auto_nudge::AutoNudgeNotice {
-                    reason: "explicit_choice_prompt".into(),
-                    debounce_ms: 1500,
-                });
-                let (st, set_st) = signal(h);
-                view_of(cx, (st, set_st), Some(sessions), opened.live)
-            },
-        );
-
-        let mut rt = Runtime::new(weave_app).unwrap();
-        // Escape closes open telemetry panel.
-        let esc = KeyPress::new(Key::Escape, Modifiers::default());
-        assert!(rt.shortcut(&esc).unwrap());
-        assert!(rt.dom().by_id("telemetry-panel").is_none());
-
-        // Review pane renders findings (High, Medium, Low), error banner, archive & paste buttons.
-        assert!(rt.dom().by_id("worktree-review-pane").is_some());
-        assert!(rt.dom().by_id("finding-1").is_some());
-        assert!(rt.dom().by_id("finding-2").is_some());
-        assert!(rt.dom().by_id("finding-3").is_some());
-        rt.activate("finding-archive-1").unwrap();
-        assert!(rt.dom().by_id("finding-1").is_none());
-        rt.activate("finding-paste-2").unwrap();
-        // Paste switches back to Chat view.
-        assert!(rt.dom().by_id("worktree-review-pane").is_none());
-
-        // Switch to Diff on clean / non-git dir exercises empty diff pane state.
-        rt.activate("view-diff").unwrap();
-        assert!(rt.dom().by_id("worktree-diff-pane").is_some());
-        rt.activate("view-review").unwrap();
-        // Remove the temp working dir before clicking review-run so spawning the
-        // review agent fails deterministically and instantly even when `agy` is installed.
-        let _ = std::fs::remove_dir_all(PathBuf::from(format!(
-            "/tmp/hg-review-cov-{}",
-            std::process::id()
-        )));
-        rt.activate("review-agent-agy").unwrap();
-        rt.activate("review-run").unwrap();
-    }
-
-    #[test]
     fn reattach_from_daemon_without_layout_groups_sessions_by_workspace() {
         let sock = PathBuf::from(format!(
             "/tmp/hg-reattach-nolayout-{}.sock",
@@ -8065,6 +8335,58 @@ mod tests {
 
         client.shutdown().unwrap();
         server.join();
+    }
+
+    /// Every value the file keeps, at each level, comes back from a restore
+    /// and is written back unchanged. A value added to `Saved` must be added
+    /// here too, or this test does not cover it.
+    #[test]
+    fn every_saved_setting_is_restored_and_written_back_unchanged() {
+        let saved: Saved = serde_json::from_value(serde_json::json!({
+            "selected": 0,
+            "font_size": 15.0,
+            "workspace_sort": "name",
+            "inspector_open": true,
+            "features": { "auto_nudge": true },
+            "workspaces": [
+                {
+                    "name": "alpha",
+                    "folder": "/work/alpha",
+                    "selected": 1,
+                    "pinned": true,
+                    "tab_sort": "name",
+                    "features": { "auto_nudge": "on" },
+                    "tabs": [
+                        {
+                            "tab_id": "00000000-0000-4000-8000-00000000000a",
+                            "folder": "/work/alpha",
+                            "pinned": true,
+                            "session_name": "Build room",
+                            "last_status": "waiting",
+                            "task_summary": "Checking the build",
+                            "features": { "auto_nudge": "off" }
+                        },
+                        {
+                            "tab_id": "00000000-0000-4000-8000-00000000000b",
+                            "folder": "/work/beta"
+                        }
+                    ]
+                },
+                {
+                    "name": "beta",
+                    "folder": "/work/beta",
+                    "selected": 0,
+                    "tabs": [
+                        { "tab_id": "00000000-0000-4000-8000-00000000000c", "folder": "/work/beta" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let hangar = Hangar::restored(&saved, |path| path.display().to_string());
+
+        assert_eq!(hangar.saved(), saved);
     }
 
     #[test]
@@ -8120,7 +8442,7 @@ mod tests {
 
     #[test]
     fn app_and_tab_settings_dialogs_open_and_toggle_flags() {
-        let mut rt = Runtime::new(app(|| {}, hangar())).unwrap();
+        let mut rt = Runtime::new(app(|| {}, inspecting(hangar()))).unwrap();
         // Open App Settings via sidebar Settings button.
         rt.activate("app-settings-button").unwrap();
         assert!(rt.dom().by_id("app-settings-dialog").is_some());
@@ -8128,7 +8450,7 @@ mod tests {
         rt.activate("app-settings-close").unwrap();
         assert!(rt.dom().by_id("app-settings-dialog").is_none());
 
-        // Open Tab Settings via Context Row Auto-Ask pill.
+        // Open Tab Settings via the Auto-Ask pill of the Inspector.
         rt.activate("info-auto-nudge").unwrap();
         assert!(rt.dom().by_id("tab-settings-dialog").is_some());
         assert!(rt.dom().by_id("tab-settings-session-title").is_some());
@@ -8296,7 +8618,8 @@ mod tests {
             position: (100., 100.),
         });
         app_badges.tab_list = true;
-        let mut rt = Runtime::new(app(|| {}, app_badges)).unwrap();
+        app_badges.workspaces[0].sessions[0].reported = true;
+        let mut rt = Runtime::new(app(|| {}, inspecting(app_badges))).unwrap();
         assert!(rt.dom().by_id("osc7501-kind").is_some());
         assert!(rt.dom().by_id("osc7501-progress").is_some());
         assert!(rt.dom().by_id("info-active-cmds").is_some());
@@ -8311,5 +8634,169 @@ mod tests {
         .unwrap();
         rt2.activate("workspace-settings-dialog-confirm").unwrap();
         assert!(rt2.dom().by_id("workspace-settings-dialog").is_some());
+    }
+
+    /// A window that loses the daemon, or stops all, must not clear the Claude
+    /// id of a tab: its shell ends with the daemon, and that is not Claude
+    /// ending. A shell that ends for another reason still clears it.
+    #[test]
+    fn a_stop_or_a_lost_daemon_keeps_the_claude_id() {
+        let mut s = Session::new("/x/keep", None, Program::Shell, Status::Idle);
+        s.live = Some(3);
+        s.claude_session_id = Some("uuid-keep-1".to_owned());
+        s.session_name = Some("keep".to_owned());
+        let mut hangar = Hangar::new(vec![Workspace::new("w", vec![s])]);
+
+        // The shell ended and nothing is known, while the window keeps going.
+        hangar.session_changed(3, None, None, None, true);
+        let tab = &hangar.workspaces[0].sessions[0];
+        assert_eq!(tab.claude_session_id.as_deref(), Some("uuid-keep-1"));
+        assert_eq!(tab.session_name.as_deref(), Some("keep"));
+
+        hangar.session_changed(3, Some(ExitStatus::Signal(1)), None, None, true);
+        assert_eq!(
+            hangar.workspaces[0].sessions[0]
+                .claude_session_id
+                .as_deref(),
+            Some("uuid-keep-1")
+        );
+
+        // Without the guard the same update clears the id.
+        hangar.session_changed(3, None, None, None, false);
+        assert_eq!(hangar.workspaces[0].sessions[0].claude_session_id, None);
+    }
+
+    /// The Claude id of a tab goes from detection to `workspaces.json`, stays
+    /// there through a stop of the daemon, and after the restart
+    /// `claude --resume <id>` is written to the tab exactly once.
+    #[test]
+    fn claude_id_is_saved_through_a_daemon_stop_and_resumed_once() {
+        use crate::claude_session;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        const ID: &str = "44444444-aaaa-4bbb-8ccc-000000000004";
+        let base = PathBuf::from(format!("/tmp/hg-e2e-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let claude_dir = base.join("sessions");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        // A fake `claude` that writes its arguments to a log.
+        let log = base.join("claude.log");
+        let fake = bin.join("claude");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = base.join("workspaces.json");
+        let sock = base.join("hangard.sock");
+        claude_session::set_test_sessions_dir(Some(claude_dir.clone()));
+
+        fn shell(bin: PathBuf) -> impl Fn() -> Result<crate::Launch, String> + 'static {
+            move || {
+                let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+                opts.inherit_env = false;
+                Ok(crate::Launch {
+                    options: opts,
+                    fallback: false,
+                })
+            }
+        }
+        let window = |file: &PathBuf, sock: &PathBuf, bin: &PathBuf| {
+            let (file, sock, launch) = (file.clone(), sock.clone(), shell(bin.clone()));
+            move |wake: weave_desktop::testing::TestWake| {
+                live_app_auto_daemon(
+                    move || wake.wake(),
+                    launch,
+                    surface_platform::Clipboard::memory(),
+                    Some(file),
+                    Arc::new(notify::NoopNotifier),
+                    sock,
+                )
+            }
+        };
+
+        // First run: the window starts its tab, and Claude starts in it.
+        let server = daemon::DaemonServer::start(&sock).expect("daemon start");
+        let poke = DaemonClient::connect(&sock).expect("daemon connect");
+        let mut first =
+            weave_desktop::testing::Harness::open(900., 600., window(&file, &sock, &bin));
+        let started = Instant::now();
+        let (tab, pid) = loop {
+            let found = poke.status().ok().and_then(|s| {
+                s.sessions
+                    .into_iter()
+                    .find_map(|i| i.pid.map(|p| (i.id, p)))
+            });
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the window started no tab"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        std::fs::write(
+            claude_dir.join(format!("{pid}.json")),
+            format!(r#"{{"sessionId":"{ID}","name":"e2e"}}"#),
+        )
+        .unwrap();
+        first.wait(
+            "the Claude id in workspaces.json",
+            std::time::Duration::from_secs(10),
+            |_| {
+                // Output makes the window look again: a new prompt is output.
+                let _ = poke.write_user(tab, b"\r");
+                std::fs::read_to_string(&file).is_ok_and(|text| text.contains(ID))
+            },
+        );
+
+        // The daemon stops, and Claude's file goes with its shell.
+        poke.shutdown().expect("daemon shutdown");
+        std::fs::remove_file(claude_dir.join(format!("{pid}.json"))).unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(3);
+        while Instant::now() < until {
+            let _ = first.take_wake(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            std::fs::read_to_string(&file).unwrap().contains(ID),
+            "stopping the daemon cleared the Claude id in workspaces.json"
+        );
+        drop(first);
+        server.join();
+        let _ = std::fs::remove_file(&sock);
+
+        // The restart: the saved tab is started, and resumed once.
+        let server = daemon::DaemonServer::start(&sock).expect("daemon restart");
+        let second = weave_desktop::testing::Harness::open(900., 600., window(&file, &sock, &bin));
+        let resume = format!("--resume {ID}");
+        let mut second = second;
+        second.wait(
+            "the resume of the saved Claude session",
+            std::time::Duration::from_secs(10),
+            |_| std::fs::read_to_string(&log).is_ok_and(|t| t.contains(&resume)),
+        );
+        let until = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < until {
+            let _ = second.take_wake(std::time::Duration::from_millis(100));
+        }
+        let lines = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            vec![resume.as_str()],
+            "claude is not resumed exactly once"
+        );
+        assert!(std::fs::read_to_string(&file).unwrap().contains(ID));
+
+        drop(second);
+        let _ = DaemonClient::connect(&sock).map(|c| c.shutdown());
+        server.join();
+        claude_session::set_test_sessions_dir(None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

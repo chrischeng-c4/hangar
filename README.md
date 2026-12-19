@@ -1,13 +1,14 @@
 # hangar
 
-用來管理多個 AI agent 的終端機。以 Rust 開發：框架是 [Weave](https://github.com/faberline/weave)
-（`weave-desktop`，仍是實驗性質），元件庫是 [Surface](https://github.com/faberline/surface)。
+用來管理多個 AI agent 的終端機。以 Rust 開發：框架是 [Weave](https://github.com/chrischeng-c4/weave)
+（`weave-desktop`，仍是實驗性質），元件庫是 [Surface](https://github.com/chrischeng-c4/surface)。
 
 延伸閱讀：
 - [Hive 本機工作流](docs/hive.md)（試用功能，預設關閉。Agent Profiles、平行派工、交叉審查和本機驗收）
 - [Control Plane, CLI & MCP Server](docs/control-plane.md)（`hangar` CLI、`/tmp/hangar-ctl-<uid>.sock` JSON-RPC、`hangar mcp`）
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
+- [Tab Inspector](docs/inspector.md)（分頁右側 Inspector 的技術文件與設計：狀態、資料來源、後台資料契約、`Start Claude` 命名規則、還原與測試對照）
 
 ## 查看版本
 
@@ -44,6 +45,7 @@ Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不
 - `src/view.rs`：畫主視窗（圖示是 Surface 的 Material Symbols）。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
 - `src/claude_session.rs`：零子行程走訪分頁 shell 程序樹（`libproc`），讀取各 Profile 的 `<claude-dir>/sessions/<pid>.json` 偵測並驗證進行中的 Claude Code `sessionId`。
+- `src/claude_scan.rs`：由 `hangard` 執行的分頁，其 Claude Code `sessionId` 偵測：背景執行緒上一次走訪程序表即服務所有此類分頁（不在 UI 執行緒），只有結果改變時才通知視窗。
 - `src/sort.rs`：共用排序模式（`Manual` / `Status` / `Name` / `Recent`）、狀態緊急度排名與零依賴自然數排序 `natural_cmp`。
 - `src/store.rs`：重新啟動後要保留的內容，寫進檔案與讀回。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、軟關閉（60 秒活體寬限期與背景到期收割）、立即復原、強制關閉、哪一個在畫面上。
@@ -81,7 +83,13 @@ Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不
   四者都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=hangar`；
-  除了 `HANGAR_SESSION_ID`、`HANGAR_WORKSPACE` 之外，control server 啟用時也會自動注入 `HANGAR_SOCKET`。
+  `TERM_PROGRAM_VERSION` 是 Hangar 版本（`hangar --version` 開頭的版本號，例如 `0.6.0`），
+  `LC_TERMINAL=hangar` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
+  每個分頁有 `HANGAR_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
+  重新連上 `hangard`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
+  `HANGAR_SESSION_ID` 仍是小整數，**重新啟動後可能改變**；要保存分頁參照請用 `HANGAR_TAB_ID`。
+  另外有 `HANGAR_WORKSPACE`，control server 啟用時也會自動注入 `HANGAR_SOCKET`。
+  `hangar tab ...` 指令與 MCP 工具的分頁 `<id>` 兩者都接受。
   沒有任何 locale 變數時設 `LC_CTYPE=UTF-8`。
 - 程式查詢前景色與背景色（OSC 10、OSC 11）時，回覆畫面實際使用的顏色。
 
@@ -130,6 +138,7 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Pr
 不讀也不寫它。
 
 - 第一次讀取 v1 會把原本的 Workspace 放入 Default，保留同目錄下的 `workspaces.json.v1.bak` 並寫入 v2。新版使用 `hangard` 協定 2。升級前先在舊版存好工作並停止舊版 daemon。若要降版，先結束新版及其 daemon，另存 v2，再從 v1 備份還原。舊版無法讀取後來新增的 Profile。
+- 重新開啟視窗時，若 `hangard` 仍有執行中的分頁，視窗會連回這些 session，不會開新的 shell。此時分頁的釘選、名稱與 Auto-Ask 覆寫、workspace 的釘選、分頁排序與 workspace 排序、字型大小與全域 Auto-Ask 設定，都從檔案讀回並在視窗建立前套用，檔案內容不會被預設值覆寫。分頁依 `tab_id` 比對；沒有 `tab_id` 的舊版 `hangard` 則依 workspace 名稱、位置與資料夾比對。檔案裡找不到對應的執行中 session（例如用 CLI 開的）仍會顯示，但不釘選。
 - 檔案損壞時開啟預設視窗，原檔改名為 `workspaces.json.damaged-<時間>` 保留。
 - 較新版本的 hangar 寫的檔案、或讀不了的檔案：開啟預設視窗，不覆蓋，這次的變更不保存（訊息印在 stderr）。
 - 寫入失敗（磁碟滿、沒有權限）不影響視窗，下一次變更再試。
@@ -188,7 +197,7 @@ hangar tab open --worktree wt-probe --branch feat/probe --base main
 - `working`、`blocked`、`idle` 在 shell 提示符號（OSC 133 A）、程式結束時移除。zsh 預設不送 OSC 133，
   所以送出回報的 job 消失、或 shell 回到前景時也會移除。
 - 回報是不可信的輸入：超過規格限制、base64 解不開或含控制字元的回報整筆丟棄；寫回 PTY 的只有查詢回覆。
-  `title`、`msg`、`progress` 驗證後會顯示在資訊列。
+  `title`、`msg`、`progress` 驗證後會顯示在 Inspector。
 
 ## 從 Claude Code 執行互動指令
 
@@ -208,10 +217,15 @@ Hangar 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，讓
 
 ## Rush 加速與遙測面板
 
-當分頁使用 `rush` 作為 shell 時，hangar 會自動在 `/tmp/hangar-rush-<uid>`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `HANGAR_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
+當分頁使用 `rush` 作為 shell 時，hangar 會自動在 `~/Library/Application Support/hangar/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `HANGAR_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
+
+- 這些檔案不放在 `/tmp`：啟動分頁前和之後每 2 秒檢查一次，缺少或指向舊執行檔的 shim 會重建，沒回應的 daemon 會重啟。
+- shims 建不起來時，分頁照常啟動但不注入 `CLAUDE_CODE_SHELL_PREFIX` 與 shim `PATH`，原因寫到 stderr。
+- 這個變更之前啟動的分頁仍使用舊的 `/tmp/hangar-rush-<uid>`，重新啟動分頁後才換到新位置。
+- 路徑長度上限、退回行為等細節見 [docs/rush-runtime.md](docs/rush-runtime.md)。
 
 - 頂部列右側的 `sys-capsule`（`CPU · Mem`，GPU ≥ 20% 或可用磁碟 < 60 GB 時動態追加）與 `rush` 膠囊均可點擊或按 `⌘⇧M` 切換遙測面板（按 `Esc` 回到終端機）；主機資源採 2 秒週期與 deadband 節流，不觸發非必要重繪或磁碟寫入。
-- 資訊列會顯示資料夾路徑、git branch、目前分頁執行中的子命令數量、程序樹資源（程序數／CPU%／記憶體），以及 OSC 7501 任務摘要／進度。
+- 資訊列只顯示資料夾路徑、git branch 與 Inspector 按鈕。程式種類、session 名稱、狀態與經過時間、任務與進度、子任務、變更行數、程序樹資源（程序數／CPU%／記憶體）與 Auto-Ask 在右側的 Inspector（`⌘I`，見 [Tab Inspector](docs/inspector.md)）。終端機會少於 60 欄時（預設字型下視窗寬度小於 1116 px），Inspector 自動隱藏。Agent 分頁的 Inspector 另有 Processes 頁：列出分頁中與已離開分頁的程序（指令、執行時間、CPU、記憶體、listening port），指令文字與 port 只在此頁開啟時讀取，秘密值會遮蔽。
 - 遙測面板的 Host Hardware（CPU／Apple GPU／Memory／Disk）、Session Swarm Resources（固定 6 列）、Top Command Forms（固定 10 列）與 Fallback Reasons（固定 5 列）皆採用固定節點槽位虛擬化，捲動或即時更新時不改變 MicroDOM 拓撲。
 
 限制：判斷「哪個 job 送的」用的是讀到回報當下的前景 process group。送完回報立刻結束的程式可能被算成
@@ -233,8 +247,9 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | `⌘1`–`⌘9` | 側欄順序的第 1 到第 9 個 workspace；篩選中也按全部 workspace 計算，沒有那個編號就不動作 |
 | `⌘↑` `⌘↓` | 上一個、下一個 workspace |
 | `⌘⇧↑` `⌘⇧↓` | 將目前 workspace 在側欄上移／下移排序 |
-| `⌘J` | 在目前 Profile 跳到下一個等待中的 session |
+| `⌘J` | 在目前 Profile 跳到下一個等待中（`Waiting`）的 session |
 | `⌘⇧J` | 依序跨 Profile 尋找下一個等待中的 session |
+| `⌘I` | 開啟／關閉分頁右側的 Inspector |
 | `⌘⇧M` | 開啟／關閉系統資源與 Rush 遙測面板（開啟時按 `Esc` 關閉） |
 | `⌘F`、`⌘G`、`⌘⇧G` | 開啟終端機搜尋列、跳到下一個／上一個符合項目（搜尋列內可用 `Enter` / `Shift+Enter` / `Esc`） |
 | `⌘+`（`⌘=`）、`⌘-`、`⌘0` | 放大、縮小、重設終端機字體大小（亦支援觸控板雙指捏合縮放） |
@@ -255,7 +270,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | **浮動 `▷`／`❐` 按鈕** | 只在 `! <cmd>` 指令建議右側顯示。滑鼠移到執行（`▷`）或複製（`❐`）按鈕時，整條指令連同續行會淡淡反白，移開就恢復。按住期間若指令或位置變動，放開時會取消點擊。操作後焦點留在終端機。已送出、執行中及排隊中的指令列不顯示按鈕。 |
 | **雙指捏合** | 動態調整終端機字體大小（`9.0`–`28.0` px） |
 
-設計稿在 `design/main-window.html`（截圖 `design/main-window.png`），來自 Stitch 專案「Hangar Design」。
+設計稿在 Claude Design 畫布「Hangar Design」：https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main （匯出檔為 `design/main-window.html`，截圖 `design/main-window.png`）。此畫面移植自 Stitch 專案「Hangar Design」（`projects/1243902359836146073`），該專案只作參考，不再更新。
 
 ## 字型
 
@@ -374,6 +389,7 @@ CARGO_TARGET_DIR=/tmp/cargo-target/hangar-<worktree 或 main 名稱> cargo doc
 
 `.github/workflows/ci.yml` 在每個 pull request 和 `main` 的每次 push 執行 `lint` → `test-workspace` → `gate`，
 依照 [CI standard](https://github.com/faberline/aw/blob/main/docs/standards/ci.md)。
+`lint` 跑 fmt 和 clippy，`test-workspace` 跑 `cargo test --workspace --locked`；沒有覆蓋率門檻。
 
 - 工具鏈版本固定在 `rust-toolchain.toml`，和 `ci.yml` 裡的 `toolchain:` 要一致。只有 rustup 的 `cargo` 會讀這個檔案；
   `PATH` 上先找到別的 `cargo`（例如 Homebrew）時，版本會不同，而且不會有任何提示。

@@ -185,7 +185,6 @@ fn a_shell_that_cannot_start_is_reported_in_its_tab() {
     assert!(dom.by_id("terminal-grid-0").is_none());
     assert!(window.texts().contains("The shell did not start\n"));
     assert!(window.texts().contains("no rush on PATH\n"));
-    assert!(window.texts().contains("Failed to start\n"));
 
     let missing = SpawnOptions::new("/no/such/shell", "/");
     let window = Window::open(Ok(missing));
@@ -388,7 +387,6 @@ fn an_exit_is_reported_and_start_again_runs_a_new_shell() {
     window.enter();
     window.wait("exit notice", |w| w.has("shell-exit"));
     assert_eq!(window.name("shell-exit"), "The shell ended.");
-    assert!(window.texts().contains("Exited\n"));
     assert!(window.texts().contains("1 done"));
     window.type_text("nothing happens");
     window.enter();
@@ -410,7 +408,6 @@ fn a_code_or_a_signal_is_named() {
         let mut window = Window::sh(script);
         window.wait("exit notice", |w| w.has("shell-exit"));
         assert_eq!(window.name("shell-exit"), message);
-        assert!(window.texts().contains("Exited "));
     }
 }
 
@@ -839,6 +836,7 @@ fn a_report_marks_and_names_the_tab() {
     let mut window = Window::sh(&format!(
         "{working}; read a; {blocked}; read b; {clear}; read c"
     ));
+    window.inspect();
     window.wait("running", |w| w.texts().contains("1 running"));
     assert!(window.texts().lines().any(|line| line == "claude"));
     window.enter();
@@ -906,6 +904,7 @@ fn a_report_that_is_repeated_in_a_hidden_tab_wakes_once() {
 fn done_stays_until_a_key_goes_to_the_terminal() {
     let done = report("state=done:app=claude-code");
     let mut window = Window::tabs(&[&format!("stty -echo; {done}; read a; read b"), "read line"]);
+    window.inspect();
     window.wait("done", |w| w.texts().contains("1 done"));
     window.chord("t");
     window.press("session-0");
@@ -925,6 +924,7 @@ fn a_program_that_is_gone_leaves_no_running_tab() {
         "set -m; /bin/sh -c \"{}; read x\"; echo back; read y",
         working.replace('\\', "\\\\")
     ));
+    window.inspect();
     window.wait("running", |w| w.texts().contains("1 running"));
     window.enter();
     window.wait("shell", |w| w.texts().contains("0 running"));
@@ -951,6 +951,7 @@ fn enter_and_a_paste_see_a_result_too() {
 fn another_program_than_claude_is_named_shell() {
     let working = report("state=working:app=brew");
     let mut window = Window::sh(&format!("{working}; read x"));
+    window.inspect();
     window.wait("running", |w| w.texts().contains("1 running"));
     assert!(window.texts().lines().any(|line| line == "shell"));
     assert!(!window.texts().lines().any(|line| line == "claude"));
@@ -992,6 +993,7 @@ fn claude_code_plain_drag_selects_double_click_words_and_single_click_reports_sg
          printf '\\033[?1002h\\033[?1006hhello beta_two world\\nREADY\\n'; \
          exec cat -v"
     ));
+    window.inspect();
     window.see("READY");
     window.wait("claude app status", |w| {
         w.texts().lines().any(|line| line == "claude")
@@ -1578,6 +1580,7 @@ fn codex_and_agy_reports_have_full_parity_with_claude() {
              {working}; read x; \
              {prompt}; read x"
         ));
+        window.inspect();
         window.see("s1");
         window.wait(label, |w| w.texts().lines().any(|line| line == label));
         assert!(window.texts().contains("0 running"));
@@ -1626,6 +1629,7 @@ fn codex_and_agy_reports_have_full_parity_with_claude() {
             "set -m; /bin/sh -c \"{}; read x\"; echo back; read y",
             job_working.replace('\\', "\\\\")
         ));
+        window.inspect();
         window.wait("job running", |w| w.texts().contains("1 running"));
         assert!(window.texts().lines().any(|line| line == label));
         window.enter();
@@ -1644,6 +1648,7 @@ fn command_j_finds_waiting_codex_and_agy_tabs() {
         &format!("{agy_error}; read x"),
         "read x",
     ]);
+    window.inspect();
     window.wait("codex waiting", |w| w.texts().contains("1 waiting"));
     window.chord("t");
     window.wait("both need attention", |w| {
@@ -1666,7 +1671,7 @@ fn command_j_finds_waiting_codex_and_agy_tabs() {
 }
 
 #[test]
-fn osc7501_context_row_shows_kind_title_msg_progress_and_subtasks() {
+fn osc7501_inspector_shows_kind_title_msg_progress_and_subtasks() {
     use base64::Engine;
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
     let title = b64("Auth migration");
@@ -1681,6 +1686,7 @@ fn osc7501_context_row_shows_kind_title_msg_progress_and_subtasks() {
     let mut window = Window::sh(&format!(
         "stty -echo; {root}; {sub1}; {sub2}; read a; {clear}; read b"
     ));
+    window.inspect();
     window.wait("osc7501 context details", |w| {
         w.has("osc7501-kind") && w.has("osc7501-subtasks")
     });
@@ -1690,8 +1696,8 @@ fn osc7501_context_row_shows_kind_title_msg_progress_and_subtasks() {
     );
     let texts = window.texts();
     assert!(
-        texts.contains("Permission"),
-        "missing Permission pill:\n{texts}"
+        texts.contains("Waiting for permission"),
+        "missing permission state:\n{texts}"
     );
     assert!(texts.contains("Auth migration"), "missing title:\n{texts}");
     assert!(

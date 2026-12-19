@@ -7,7 +7,7 @@ Hangar adopts `weave_surface::desktop` (`weave-surface` with `default-features =
 Hangar depends on `weave-surface` with only the `desktop` feature enabled (pulling in zero `surface-material-html`, `weave-view`, or `axum` dependencies), pinned via `[patch]` / workspace coordinates to the exact same `surface` and `weave` revisions used by `weave-desktop` and `surface-material`:
 
 ```toml
-weave-surface = { git = "https://github.com/faberline/weave", rev = "...", default-features = false, features = ["desktop"] }
+weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "...", default-features = false, features = ["desktop"] }
 ```
 
 ### Desktop MD3 Defaults (`src/dialog.rs`, `DesktopTheme`)
@@ -91,7 +91,6 @@ Replaces the hand-rolled `auto_nudge_strip` and `notice` bars in `src/view.rs` w
 |---|---|---|
 | **Terminal `CellGrid` & `terminal-screen` / `terminal-input` overlay** | `src/live.rs`, `src/cells.rs`, [terminal-input-and-rendering.md](terminal-input-and-rendering.md) | Requires zero-slop raw pointer capture, `ClickOrSelect` heuristics for Claude Code / `?1000h`, `⌘+Click` logical-line link detection, Kitty CSI-u / IME cursor positioning, and `zerowidth()` grapheme/emoji shaping. |
 | **Floating `! <cmd>` Run (`▷`) / Copy (`❐`) overlay** | `Live::bang_overlay_view` (`src/live.rs`) | Anchored directly to live PTY viewport row coordinates above `terminal-screen` with cursor-line exclusion and bash-mode dispatch timing. |
-| **Worktree Diff & Review panes** | `worktree_diff_pane`, `worktree_review_pane` (`src/view.rs`, `src/worktree_diff.rs`, `src/review.rs`) | Git hunk rendering, review finding cards, and code-review state tied directly to Hangar's worktree domain model. |
 | **Rush Telemetry panel** | `src/telemetry_view.rs`, [system-metrics.md](system-metrics.md) | Real-time CPU, memory, process tree, and PTY metrics charts driven by `sys_metrics` snapshots. |
 | **Agent-status Tab Strip & Workspace Sidebar rows** | `tab_strip`, `pinned_tab_strip`, `workspace_row` (`src/view.rs`, `src/strip.rs`) | Dense pin-zone dividers, live agent status glyphs (`Running` / `Waiting` / `Done` / `Failed`), unread badges, and drag/reorder semantics specific to multi-agent terminal sessions. |
 | **Shortcut keycap bar** | `src/view.rs` | Monospace macOS modifier keycap hints (`⌘,`, `⌘J`, `⌘K`, etc.) integrated with Hangar's keyboard-first terminal workflow. |
@@ -102,8 +101,9 @@ Replaces the hand-rolled `auto_nudge_strip` and `notice` bars in `src/view.rs` w
 
 - **Automated checks:** Hangar's unit and UI integration test suite (`cargo test`), strict `clippy --all-targets -- -D warnings`, and release `Hangar.app` bundle (`./scripts/bundle-app.sh`) verify settings segment toggles, menu open/flip/typeahead/dismissal, and banner rendering & dismissal.
 - [Profile switcher, Claude setup and workspace overflow](../design/profiles.md) documents the local changes to these screens.
-- **Stitch design project:** **Hangar Design** (`projects/1243902359836146073`) — Settings Dialogs (MD3 Expressive Compact Segmented Buttons), Context & Sort Menus (MD3 Anchored Menu with Typeahead/Checkmarks), and Auto-Ask MD3 Compact Banner (`hangar/design/`):
+- **Claude Design canvas:** **Hangar Design** (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) — Settings Dialogs (MD3 Expressive Compact Segmented Buttons), Context & Sort Menus (MD3 Anchored Menu with Typeahead/Checkmarks), and Auto-Ask MD3 Compact Banner (`hangar/design/`). The screens were ported from the Stitch project `projects/1243902359836146073`, which is a reference only:
   - **Hangar — MD3 Expressive Compact (Density -2) Adoption via `weave_surface::desktop`**:
-    - Screen ID: `0614cfee88954463b3c10eca5e6eabaf` (`projects/1243902359836146073/screens/0614cfee88954463b3c10eca5e6eabaf`)
+    - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Explorations-MD3-adoption
+    - Ported from Stitch screen: `0614cfee88954463b3c10eca5e6eabaf` (`projects/1243902359836146073/screens/0614cfee88954463b3c10eca5e6eabaf`)
     - HTML resource: `projects/1243902359836146073/files/b221a94cce4f4ab498dd90257f070bd2` ([md3-expressive-adoption.html](../design/md3-expressive-adoption.html))
     - PNG resource: `projects/1243902359836146073/files/6fc7a971f00b480cb6175fd007b4ea99` ([md3-expressive-adoption.png](../design/md3-expressive-adoption.png))

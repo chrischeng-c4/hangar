@@ -19,6 +19,9 @@ When Hangar starts a live window, `src/control.rs` (`ControlServer`) binds a new
   Every tab spawned by Hangar automatically receives:
   - `HANGAR_PROFILE_ID` identifies the owner. `HANGAR_AUTH_SOURCE` is `native`, `oauth` or `api_key`. Neither variable contains credentials.
   - `HANGAR_SESSION_ID`: numeric session ID of that tab.
+  - `HANGAR_TAB_ID`: stable UUID of that tab. It is saved with the tab and survives a restart of Hangar, a GUI re-attach to `hangard`, moving, pinning, sorting and `tab.reopen`. A new tab gets a new one. Tabs saved by an older version get one when first loaded. **Keep this one** to refer to a tab later.
+  - `HANGAR_SESSION_ID`: numeric session ID of that tab. It is kept for compatibility and **can change after a restart**, so a saved number can later name a different tab.
+  - `TERM_PROGRAM=hangar`, `TERM_PROGRAM_VERSION` (the Hangar version, as `hangar --version` shows it first), `LC_TERMINAL=hangar` and `LC_TERMINAL_VERSION` (the same version; ssh can forward these with `SendEnv LC_*`).
   - `HANGAR_WORKSPACE`: display name of the owning workspace (when non-empty).
   - `HANGAR_SOCKET`: active control socket path (when the control server is running).
   - `HANGAR_TAB_SOCKET` and `HANGAR_TAB_PTY_SOCKET`: sockets of the instance that created the tab. Do not override them. When `HANGAR_SOCKET` or `HANGAR_PTY_SOCKET` points to another instance, the CLI acts as an external client and does not send this tab's session, workspace or profile.
@@ -62,9 +65,12 @@ Workspace selectors (`workspace`) accept either an exact workspace `name` (strin
 
 ### Target Selectors (Cross-Session Tab Methods)
 
+Every `session_id` parameter below (and `--session` / `<id>` in the CLI, and `session_id` in the MCP tools) takes the numeric ID or the tab's UUID. An unknown UUID fails with `no tab with id <uuid>`. A restored tab whose shell has not started yet can be named only by its UUID: `tab.status` reports it with `"session_id": null`, and any other method starts its shell first. Tab info objects (`tab.list`, `tab.status`) include `"tab_id"`.
+
 `tab.status`, `tab.read`, `tab.send`, `tab.wait`, `tab.auto_nudge`, and `msg.send` accept **either** a numeric `session_id` (backward-compatible) **or** a flexible `target` selector string (with optional `caller_workspace`):
 
 - `<session_id>`: Numeric session ID (e.g. `19`).
+- `<tab_id>`: The tab's UUID (`HANGAR_TAB_ID`), in any letter case.
 - `<tab-name>`: Tab name in `caller_workspace` (e.g. `ui-platform`).
 - `<workspace>:<tab-name>`: Tab name in a specific workspace (e.g. `test-platform:qa-34`).
 - `@all`: Broadcast to all tabs in `caller_workspace` excluding the sender (`msg.send` only).
@@ -98,7 +104,7 @@ If a selector matches more than one tab, Hangar returns an `ambiguous_target` er
 
 | Method | Parameters | Result | Notes |
 |---|---|---|---|
-| `tab.list` | `workspace` (selector, optional) | `{ "tabs": [ { "session_id", "workspace", "workspace_index", "index", "name", "folder", "path", "branch", "program", "status", "task_summary", "exit", "active", "pinned" } ] }` | Lists all tabs, or filters to `workspace`. `status` is `"running"`, `"waiting"`, `"failed"`, `"done"`, or `"idle"`. |
+| `tab.list` | `workspace` (selector, optional) | `{ "tabs": [ { "session_id", "tab_id", "profile_id", "auth_source", "workspace", "workspace_index", "index", "name", "folder", "path", "branch", "program", "status", "task_summary", "exit", "active", "pinned" } ] }` | Lists all tabs, or filters to `workspace`. `status` is `"running"`, `"waiting"`, `"failed"`, `"done"`, or `"idle"`. |
 | `tab.open` | `auth_source` (optional, defaults to the profile preference), `workspace` (selector, optional), `cwd` (string, optional), `worktree` (string, optional), `branch` (string, optional), `base` (string, optional), `cmd` (string, optional), `focus` (bool, default `true`), `reuse_existing` (bool, default `false`) | `{ "session_id", "workspace", "index", "folder", "path", "branch", "reused", "profile_id", "auth_source" }` | If `worktree` is set, uses the workspace layout to create or reuse the worktree (see below). If `cmd` is set, writes `<cmd>\r` to the PTY. |
 | `tab.focus` | `session_id` (integer, required) | Tab info object | Focuses the tab and switches workspaces if needed. |
 | `tab.pin` | `session_id` (integer, required), `pinned` (bool, optional; omit to toggle) | Updated tab info object | Pins or unpins a tab, moving it into the pinned/unpinned partition while preserving selection. |
@@ -107,7 +113,7 @@ If a selector matches more than one tab, Hangar returns an `ambiguous_target` er
 | `tab.close` | `session_id` (integer, required), `force` (bool, default `false`) | `{ "closed": true, "session_id", "forced", "parked" }` | Refuses pinned tabs until unpinned. By default (`force: false`) soft-closes the tab, keeping its PTY alive in the undo pool for 60s (`parked: true`) for instant `tab.reopen`; `force: true` terminates the PTY immediately. If it was the last tab in its workspace, opens a fresh shell tab so the workspace stays valid. |
 | `tab.reopen` | `{}` | `{ "session_id", "workspace", "workspace_index", "index", "revived_live", "resumed_claude" }` | Reopens the most recently closed tab across workspaces (LIFO). Revives the live PTY instantaneously if still within the 60s grace window (`revived_live: true`), otherwise opens a fresh tab at the original folder and runs `claude --resume <id>` when a Claude session ID was recorded (`resumed_claude: true`). Errors when no closed tabs exist. |
 | `tab.closed` | `{}` | `{ "closed": [ { "index", "workspace", "folder", "path", "session_name", "claude_session_id", "live", "seconds_ago" } ] }` | Lists recently closed tabs (most recent first, up to 20 entries) with live/cold revival status and age in seconds. |
-| `tab.status` | `session_id` OR `target` (required), `caller_workspace` (optional) | Tab info object (`profile_id`, `auth_source`, `session_id`, `workspace`, `index`, `name`, `folder`, `path`, `branch`, `program`, `status`, `session_name`, `task_summary`, `claude_session_id`, `exit`, `active`, `pinned`, `auto_nudge`, `auto_nudge_effective`, `auto_nudge_source`) | Reads live folder, branch, program, OSC 7501 status, and resolved 4-tier Auto-Ask state (`"inherit" \| "on" \| "off"` + effective bool + source `"global" \| "profile" \| "workspace" \| "tab"`). |
+| `tab.status` | `session_id` OR `target` (required), `caller_workspace` (optional) | Tab info object (`profile_id`, `auth_source`, `session_id`, `tab_id`, `workspace`, `index`, `name`, `folder`, `path`, `branch`, `program`, `status`, `session_name`, `task_summary`, `claude_session_id`, `exit`, `active`, `pinned`, `auto_nudge`, `auto_nudge_effective`, `auto_nudge_source`) | Reads live folder, branch, program, OSC 7501 status, and resolved 4-tier Auto-Ask state (`"inherit" \| "on" \| "off"` + effective bool + source `"global" \| "profile" \| "workspace" \| "tab"`). |
 | `tab.read` | `session_id` OR `target` (required), `lines` (integer `1..=2000`, default `80`), `caller_workspace` (optional) | `{ "session_id", "lines": [...], "text": "..." }` | Returns trailing lines from scrollback + visible screen (trailing blank lines trimmed). |
 | `tab.send` | `session_id` OR `target` (required), `text` (string, required), `enter` / `submit` (bool, default `true`), `paste` (bool, default `false`), `caller_workspace` (optional) | `{ "sent": true, "session_id", "bytes" }` | Writes `text` to the PTY (auto-wrapping long/multiline Claude Code messages in bracketed paste when active) and delivers `\r` as a separate delayed PTY write (50–80 ms) for TUI/long/pasted messages so Ink does not swallow Enter as part of the paste burst. |
 | `tab.wait` | `session_id` or `target`, optional `caller_workspace` | Current tab status | Returns a single snapshot. The CLI accepts `--states` and `--timeout` but does not wait. |

@@ -11,6 +11,7 @@ use alacritty_terminal::vte::ansi::{
     self, ClearMode, Color as TermColor, Handler, NamedColor, Rgb,
 };
 
+use super::prompt::Marks;
 use super::snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
     LineSpan, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
@@ -207,6 +208,7 @@ pub(super) struct Screen {
     exit: Option<ExitStatus>,
     pub records: Records,
     pub keyboard: KeyboardStack,
+    marks: Marks,
     /// The status that was last passed on.
     told: Option<ProgramStatus>,
     colors: Option<DefaultColors>,
@@ -232,6 +234,7 @@ impl Screen {
             exit: None,
             records: Records::default(),
             keyboard: KeyboardStack::default(),
+            marks: Marks::default(),
             told: None,
             colors,
             cached: None,
@@ -246,6 +249,7 @@ impl Screen {
         parser: &mut Parser,
         mut bytes: &[u8],
         sender: impl Fn() -> Option<i32>,
+        input: impl Fn() -> (u64, bool),
     ) -> Vec<u8> {
         let mut replies = Vec::new();
         while !bytes.is_empty() {
@@ -260,11 +264,19 @@ impl Screen {
             match signal {
                 Some(Signal::Query) => replies.extend_from_slice(status::REPLY),
                 Some(Signal::Report(report)) => self.records.apply(report, sender()),
+                Some(Signal::PromptEnd) => {
+                    let (seq, ends_line) = input();
+                    let (before, _) = self.cursor_line();
+                    self.marks.prompt_ended(before, seq, ends_line);
+                }
+                Some(Signal::Command) => self.marks.clear(),
                 Some(Signal::Prompt) => {
+                    self.marks.clear();
                     self.records.end_of_work();
                     self.keyboard.reset_main();
                 }
                 Some(Signal::Reset) => {
+                    self.marks.clear();
                     self.records.reset();
                     self.keyboard.reset_all();
                 }
@@ -279,6 +291,55 @@ impl Screen {
             bytes = &bytes[count..];
         }
         replies
+    }
+
+    pub(super) fn marks(&self) -> &Marks {
+        &self.marks
+    }
+
+    pub(super) fn alternate(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// The line of the cursor, with its wrapped rows: the text before the
+    /// cursor, and whether nothing but blanks is at and after it.
+    pub(super) fn cursor_line(&self) -> (String, bool) {
+        let grid = self.term.grid();
+        let columns = grid.columns();
+        let cursor = grid.cursor.point;
+        let wraps = |line: Line| {
+            grid[line][Column(columns - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        };
+        let mut first = cursor.line;
+        while first > grid.topmost_line() && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut before = String::new();
+        let mut blank_after = true;
+        let mut line = first;
+        loop {
+            for column in 0..columns {
+                let cell = &grid[line][Column(column)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                if (line, column) < (cursor.line, cursor.column.0) {
+                    before.push(cell.c);
+                } else if !matches!(cell.c, ' ' | '\t') {
+                    blank_after = false;
+                }
+            }
+            if line >= grid.bottommost_line() || (line >= cursor.line && !wraps(line)) {
+                break;
+            }
+            line += 1;
+        }
+        (before, blank_after)
     }
 
     pub(super) fn status(&self) -> Option<ProgramStatus> {
@@ -792,6 +853,7 @@ mod tests {
             &mut parser,
             b"\x1b]0;my-title\x07e\xcc\x81 hello\r\n",
             || None,
+            || (0, true),
         );
         let snap = screen.snapshot();
         assert_eq!(snap.title.as_deref(), Some("my-title"));

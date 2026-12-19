@@ -1,28 +1,22 @@
-//! Lock-free Git status and diff inspection for a session's working tree.
+//! Lock-free Git status and change counts for a session's working tree.
 //!
-//! Every `git` invocation passes `-c core.fsmonitor=false --no-optional-locks`
-//! with `GIT_OPTIONAL_LOCKS=0` so inspecting diffs never creates or contends on
-//! `.git/index.lock` while an agent runs git commands in the same worktree.
+//! Inspecting never creates or contends on `.git/index.lock` while an agent
+//! runs git commands in the same worktree, and git runs without external
+//! helpers: the folder can be written by others, so nothing that its own
+//! configuration names is started.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-/// Base reference used for diff inspection.
+/// Base reference for the change counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DiffBase {
     #[default]
     Head,
     MergeBase,
-}
-
-impl DiffBase {
-    pub fn label(self) -> &'static str {
-        match self {
-            DiffBase::Head => "HEAD",
-            DiffBase::MergeBase => "main (merge-base)",
-        }
-    }
 }
 
 /// File change classification in the working tree.
@@ -34,18 +28,7 @@ pub enum FileStatus {
     Untracked,
 }
 
-impl FileStatus {
-    pub fn badge(self) -> &'static str {
-        match self {
-            FileStatus::Modified => "M",
-            FileStatus::Added => "A",
-            FileStatus::Deleted => "D",
-            FileStatus::Untracked => "?",
-        }
-    }
-}
-
-/// One changed file in the worktree rail.
+/// One changed file, with its added and deleted line counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangedFile {
     pub path: String,
@@ -54,68 +37,181 @@ pub struct ChangedFile {
     pub deletions: usize,
 }
 
-/// Semantic kind of a unified diff line for syntax tinting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiffLineKind {
-    Header,
-    Hunk,
-    Added,
-    Removed,
-    Context,
-}
-
-/// One line rendered in the diff viewer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiffLine {
-    pub kind: DiffLineKind,
-    pub text: String,
-}
-
-/// Complete lock-free diff snapshot for one session worktree.
+/// Lock-free change counts for one session worktree.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorktreeDiff {
     pub base: DiffBase,
     pub files: Vec<ChangedFile>,
-    pub selected_file: Option<String>,
-    pub diff_lines: Vec<DiffLine>,
     pub total_additions: usize,
     pub total_deletions: usize,
 }
 
-const MAX_DIFF_LINES: usize = 400;
+/// How long [`inspect`] may take, all its `git` calls together.
+pub const TIME_LIMIT: Duration = Duration::from_secs(10);
 
-/// Builds a lock-free `git` command that never creates `.git/index.lock`.
-fn git_lock_free(dir: &Path) -> Command {
-    let mut cmd = Command::new("/usr/bin/git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["-c", "core.fsmonitor=false", "--no-optional-locks"])
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    cmd
+/// The most output of one `git` call that is read.
+const MOST_OUTPUT: u64 = 8 * 1024 * 1024;
+
+/// An untracked file that is larger is counted as a file, not by its lines.
+const MOST_FILE: u64 = 1024 * 1024;
+
+/// A folder to read without any program that its own configuration names.
+struct Repo<'a> {
+    dir: &'a Path,
+    deadline: Instant,
+    /// Configuration that switches the filters of the repository off.
+    overrides: Vec<(String, &'static str)>,
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = git_lock_free(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
-            format!("git {} failed", args.join(" "))
-        } else {
-            err
-        });
+impl<'a> Repo<'a> {
+    fn open(dir: &'a Path, limit: Duration) -> Result<Self, String> {
+        let mut repo = Self {
+            dir,
+            deadline: Instant::now() + limit,
+            overrides: Vec::new(),
+        };
+        repo.overrides = repo.filters_off()?;
+        Ok(repo)
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+
+    /// A filter that the configuration of the repository defines runs when
+    /// `git diff` reads a file, so each one is set to nothing. A filter of
+    /// the user's own configuration stays as it is.
+    fn filters_off(&self) -> Result<Vec<(String, &'static str)>, String> {
+        let args = [
+            "config",
+            "--includes",
+            "--show-scope",
+            "--name-only",
+            "-z",
+            "--get-regexp",
+            "^filter\\.",
+        ];
+        // `git config` ends with 1 when nothing matches.
+        let listed = self.output(&args, &[0, 1])?;
+        let mut names = BTreeSet::new();
+        let mut fields = listed.split('\0');
+        while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+            if !matches!(scope, "local" | "worktree") {
+                continue;
+            }
+            let inner = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.'));
+            if let Some((name, _)) = inner {
+                names.insert(name.to_owned());
+            }
+        }
+        Ok(names
+            .into_iter()
+            .flat_map(|name| {
+                [
+                    ("clean", ""),
+                    ("smudge", ""),
+                    ("process", ""),
+                    ("required", "false"),
+                ]
+                .map(|(key, value)| (format!("filter.{name}.{key}"), value))
+            })
+            .collect())
+    }
+
+    /// `git` with no lock, no pager, no prompt, no hook, no monitor, no
+    /// transport and no input.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new("/usr/bin/git");
+        cmd.arg("-C")
+            .arg(self.dir)
+            .args(["--no-pager", "--no-optional-locks"])
+            .args(["-c", "core.fsmonitor=false"])
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_EXTERNAL_DIFF")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped());
+        // By environment and not by `-c`, so that a `=` in a name is kept.
+        cmd.env("GIT_CONFIG_COUNT", self.overrides.len().to_string());
+        for (index, (key, value)) in self.overrides.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{index}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
+        cmd
+    }
+
+    fn output(&self, args: &[&str], ok: &[i32]) -> Result<String, String> {
+        let failed = || format!("git {} failed", args.join(" "));
+        let mut child = self
+            .command(args)
+            .spawn()
+            .map_err(|e| format!("failed to run git: {e}"))?;
+        let pipe = child.stdout.take().ok_or_else(failed)?;
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut pipe = pipe.take(MOST_OUTPUT);
+            pipe.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < self.deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("git took too long".to_owned());
+                }
+            }
+        };
+        let bytes = reader.join().map_err(|_| failed())?.map_err(|_| failed())?;
+        if !status.code().is_some_and(|code| ok.contains(&code)) {
+            return Err(failed());
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        self.output(args, &[0])
+    }
+
+    fn diff(&self, kind: &str, base: &str) -> Result<String, String> {
+        self.run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            kind,
+            base,
+            "--",
+        ])
+    }
+
+    /// The lines of an untracked file. A link, a pipe and a large file have
+    /// none.
+    fn lines_of(&self, path: &str) -> usize {
+        let file = self.dir.join(path);
+        let small = std::fs::symlink_metadata(&file)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MOST_FILE);
+        if !small || Instant::now() >= self.deadline {
+            return 0;
+        }
+        std::fs::read_to_string(file).map_or(0, |text| text.lines().count())
+    }
 }
 
-fn resolve_base(dir: &Path, base: DiffBase) -> String {
+fn resolve_base(repo: &Repo, base: DiffBase) -> String {
     match base {
         DiffBase::Head => "HEAD".to_owned(),
         DiffBase::MergeBase => {
             for target in ["main", "master"] {
-                if let Ok(sha) = run_git(dir, &["merge-base", "HEAD", target]) {
+                if let Ok(sha) = repo.run(&["merge-base", "HEAD", target]) {
                     let trimmed = sha.trim();
                     if !trimmed.is_empty() {
                         return trimmed.to_owned();
@@ -127,22 +223,25 @@ fn resolve_base(dir: &Path, base: DiffBase) -> String {
     }
 }
 
-/// Inspects the worktree at `dir` without acquiring `.git/index.lock`.
-pub fn inspect(
-    dir: &Path,
-    base: DiffBase,
-    selected_file: Option<&str>,
-) -> Result<WorktreeDiff, String> {
-    let inside = run_git(dir, &["rev-parse", "--is-inside-work-tree"])?;
+/// Counts the changed files and lines of the worktree at `dir` without
+/// acquiring `.git/index.lock`.
+pub fn inspect(dir: &Path, base: DiffBase) -> Result<WorktreeDiff, String> {
+    inspect_within(dir, base, TIME_LIMIT)
+}
+
+/// [`inspect`] that gives up after `limit`.
+pub fn inspect_within(dir: &Path, base: DiffBase, limit: Duration) -> Result<WorktreeDiff, String> {
+    let repo = Repo::open(dir, limit)?;
+    let inside = repo.run(&["rev-parse", "--is-inside-work-tree"])?;
     if inside.trim() != "true" {
         return Err("not a git worktree".to_owned());
     }
 
-    let base_ref = resolve_base(dir, base);
+    let base_ref = resolve_base(&repo, base);
     let mut file_map: BTreeMap<String, ChangedFile> = BTreeMap::new();
 
     // 1. Tracked changes against `base_ref` (works even when index.lock is held).
-    if let Ok(name_status) = run_git(dir, &["diff", "--name-status", &base_ref]) {
+    if let Ok(name_status) = repo.diff("--name-status", &base_ref) {
         for line in name_status.lines() {
             let mut parts = line.split('\t');
             let Some(code) = parts.next() else {
@@ -172,7 +271,7 @@ pub fn inspect(
     }
 
     // 2. Per-file +add/-del counts against `base_ref`.
-    if let Ok(numstat) = run_git(dir, &["diff", "--numstat", &base_ref]) {
+    if let Ok(numstat) = repo.diff("--numstat", &base_ref) {
         for line in numstat.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             if parts.len() < 3 {
@@ -195,11 +294,9 @@ pub fn inspect(
     }
 
     // 3. Untracked files (lock-free `ls-files --others --exclude-standard`).
-    if let Ok(untracked) = run_git(dir, &["ls-files", "--others", "--exclude-standard"]) {
+    if let Ok(untracked) = repo.run(&["ls-files", "--others", "--exclude-standard"]) {
         for path in untracked.lines().filter(|l| !l.is_empty()) {
-            let line_count = std::fs::read_to_string(dir.join(path))
-                .map(|s| s.lines().count())
-                .unwrap_or(0);
+            let line_count = repo.lines_of(path);
             file_map
                 .entry(path.to_owned())
                 .or_insert_with(|| ChangedFile {
@@ -215,84 +312,12 @@ pub fn inspect(
     let total_additions = files.iter().map(|f| f.additions).sum();
     let total_deletions = files.iter().map(|f| f.deletions).sum();
 
-    let chosen = selected_file
-        .filter(|sel| files.iter().any(|f| f.path == *sel))
-        .map(str::to_owned)
-        .or_else(|| files.first().map(|f| f.path.clone()));
-
-    let diff_lines = match chosen.as_deref() {
-        Some(path) => {
-            let is_untracked = files
-                .iter()
-                .any(|f| f.path == path && f.status == FileStatus::Untracked);
-            if is_untracked {
-                untracked_diff_lines(dir, path)
-            } else {
-                let raw = run_git(dir, &["diff", "--no-color", &base_ref, "--", path])
-                    .unwrap_or_default();
-                parse_diff_lines(&raw)
-            }
-        }
-        None => Vec::new(),
-    };
-
     Ok(WorktreeDiff {
         base,
         files,
-        selected_file: chosen,
-        diff_lines,
         total_additions,
         total_deletions,
     })
-}
-
-fn untracked_diff_lines(dir: &Path, path: &str) -> Vec<DiffLine> {
-    let mut lines = vec![
-        DiffLine {
-            kind: DiffLineKind::Header,
-            text: format!("+++ b/{path} (untracked)"),
-        },
-        DiffLine {
-            kind: DiffLineKind::Hunk,
-            text: "@@ -0,0 +1 @@".to_owned(),
-        },
-    ];
-    if let Ok(content) = std::fs::read_to_string(dir.join(path)) {
-        for line in content.lines().take(MAX_DIFF_LINES.saturating_sub(2)) {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Added,
-                text: format!("+{line}"),
-            });
-        }
-    }
-    lines
-}
-
-fn parse_diff_lines(raw: &str) -> Vec<DiffLine> {
-    raw.lines()
-        .take(MAX_DIFF_LINES)
-        .map(|line| {
-            let kind = if line.starts_with("diff ")
-                || line.starts_with("index ")
-                || line.starts_with("--- ")
-                || line.starts_with("+++ ")
-            {
-                DiffLineKind::Header
-            } else if line.starts_with("@@") {
-                DiffLineKind::Hunk
-            } else if line.starts_with('+') {
-                DiffLineKind::Added
-            } else if line.starts_with('-') {
-                DiffLineKind::Removed
-            } else {
-                DiffLineKind::Context
-            };
-            DiffLine {
-                kind,
-                text: line.to_owned(),
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -300,28 +325,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inspect_rejects_non_git_dir_and_handles_untracked_and_rename_status() {
+    fn a_time_limit_that_is_over_ends_the_count() {
+        let dir = std::env::temp_dir();
+        assert!(inspect_within(&dir, DiffBase::Head, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn inspect_rejects_a_non_git_dir_even_with_untracked_files() {
         let dir = std::env::temp_dir().join(format!("hg-wd-cov-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        assert!(inspect(&dir, DiffBase::Head, None).is_err());
+        assert!(inspect(&dir, DiffBase::Head).is_err());
 
-        // `parse_diff_lines` covers header, hunk, added, removed, and context lines.
-        let lines = parse_diff_lines("diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n ctx\n");
-        assert_eq!(lines.len(), 5);
-        assert_eq!(lines[0].kind, DiffLineKind::Header);
-        assert_eq!(lines[1].kind, DiffLineKind::Hunk);
-        assert_eq!(lines[2].kind, DiffLineKind::Removed);
-        assert_eq!(lines[3].kind, DiffLineKind::Added);
-        assert_eq!(lines[4].kind, DiffLineKind::Context);
-
-        // `untracked_diff_lines` reads an untracked file and tolerates a missing one.
+        // An untracked file in a non-git folder is still not a checkout.
         std::fs::write(dir.join("new.txt"), "hello\nworld\n").unwrap();
-        let u = untracked_diff_lines(&dir, "new.txt");
-        assert_eq!(u.len(), 4);
-        let missing = untracked_diff_lines(&dir, "missing.txt");
-        assert_eq!(missing.len(), 2);
+        assert!(inspect(&dir, DiffBase::Head).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

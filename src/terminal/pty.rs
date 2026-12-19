@@ -93,9 +93,15 @@ fn command(options: &SpawnOptions) -> Command {
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("TERM_PROGRAM", "hangar")
-        .env_remove("TERM_PROGRAM_VERSION")
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
+        // `LC_*` can be passed over ssh with `SendEnv`.
+        .env("LC_TERMINAL", "hangar")
+        .env("LC_TERMINAL_VERSION", env!("CARGO_PKG_VERSION"))
         // The inherited one names the folder hangar was started in.
         .env("PWD", &options.cwd);
+    for name in &options.env_remove {
+        command.env_remove(name);
+    }
     // An app started from Finder has no locale, and then programs do not
     // treat the text as UTF-8.
     let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|&name| {
@@ -413,5 +419,22 @@ impl Queue {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[test]
+    fn variables_to_remove_are_not_inherited() {
+        let mut options = SpawnOptions::new("/bin/sh", "/");
+        options.env_remove.push("HOME".into());
+
+        let command = command(&options);
+
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "HOME" && value.is_none()));
     }
 }

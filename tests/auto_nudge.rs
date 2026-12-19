@@ -160,10 +160,12 @@ fn gui_context_row_auto_ask_pill_toggles_and_shows_inline_nudge_notice() {
     let hangar = Hangar::new(vec![Workspace::new("devops", vec![session])]);
     let mut ui = Runtime::new(hangar::app(|| {}, hangar)).expect("valid view");
 
-    // 1. Context Row pill renders and opens Tab Settings dialog.
+    // 1. The pill of the Inspector renders and opens Tab Settings dialog.
+    ui.set_viewport(1280., 800.).unwrap();
+    ui.activate("inspector-toggle-btn").unwrap();
     assert!(
         ui.dom().by_id("info-auto-nudge").is_some(),
-        "Auto-Ask pill in Context Row"
+        "Auto-Ask pill in the Inspector"
     );
 
     // 2. Inline 40px nudge strip renders notice + anti-loop 1/1 + dismiss button.

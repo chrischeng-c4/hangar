@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,11 @@ use crate::terminal::SpawnOptions;
 mod supervisor;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const RPC_TIMEOUT: Duration = Duration::from_millis(500);
+/// The longest socket path macOS takes: `sun_path` holds 104 bytes with the
+/// NUL at the end.
+const SOCKET_PATH_MAX: usize = 103;
+/// How often the shims and the daemon are checked while tabs run.
+pub(crate) const REPAIR_INTERVAL: Duration = Duration::from_secs(2);
 const SHIM_NAMES: [&str; 4] = ["rush-agent", "sh", "bash", "zsh"];
 
 /// Full telemetry & concurrency gate snapshot returned by `rush --daemon`
@@ -182,12 +187,31 @@ pub(crate) fn is_rush_program(program: &Path) -> bool {
         .is_some_and(|name| name == "rush" || name.starts_with("rush-"))
 }
 
-/// Default runtime directory for `rush --daemon`: `/tmp/hangar-rush-<uid>`
-/// (short path to stay well under macOS's 104-byte `sun_path` socket limit).
-pub(crate) fn default_runtime_dir() -> PathBuf {
-    // SAFETY: geteuid has no preconditions and never fails.
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/{}-rush-{uid}", crate::instance_name()))
+/// Whether `exe` is a test program of Cargo (`target/<profile>/deps/<name>`).
+/// Integration tests get the library without `cfg(test)`, so this is how they
+/// are told apart from the app.
+fn is_test_program(exe: &Path) -> bool {
+    exe.parent().is_some_and(|dir| dir.ends_with("deps"))
+}
+
+/// The folders for this user, or `None` without a `HOME`.
+///
+/// Nothing that a running tab depends on is in `/tmp`: a restart empties it,
+/// and macOS removes old files from it.
+///
+/// Each test gets a folder of its own, so that none of them can change the
+/// shims that real tabs run.
+pub(crate) fn default_dirs() -> Option<RushDirs> {
+    if cfg!(test) || std::env::current_exe().is_ok_and(|exe| is_test_program(&exe)) {
+        let thread: String = format!("{:?}", thread::current().id())
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        let name = format!("hgr-{}-{thread}", std::process::id());
+        return Some(RushDirs::under(std::env::temp_dir().join(name)));
+    }
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    Some(RushDirs::for_home(Path::new(&home)))
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
@@ -196,25 +220,151 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Where the bridge keeps what running sessions depend on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RushDirs {
+    /// Holds `shims/`.
+    pub root: PathBuf,
+    /// The `--dir` of `rush --daemon`: sockets, lock and statistics.
+    pub daemon: PathBuf,
+}
+
+impl RushDirs {
+    /// Everything below `root`.
+    pub(crate) fn under(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        Self {
+            daemon: root.clone(),
+            root,
+        }
+    }
+
+    /// The folders of the user with this home folder.
+    ///
+    /// Both are `~/Library/Application Support/hangar/rush`. `rush` takes one
+    /// `--dir` for the daemon, so when the socket path there is too long, the
+    /// daemon folder alone moves to `~/.hangar/rush`. When that is too long as
+    /// well, it stays, and `rush` uses its `rpc.fifo`.
+    pub(crate) fn for_home(home: &Path) -> Self {
+        let mut dirs = Self::under(home.join("Library/Application Support/hangar/rush"));
+        let fits = |dir: &Path| dir.join("rpc.sock").as_os_str().len() <= SOCKET_PATH_MAX;
+        let short = home.join(".hangar/rush");
+        if !fits(&dirs.daemon) && fits(&short) {
+            dirs.daemon = short;
+        }
+        dirs
+    }
+
+    pub(crate) fn shims(&self) -> PathBuf {
+        self.root.join("shims")
+    }
+}
+
+/// A shim folder that hangar made, now or in an earlier version.
+fn is_hangar_shims(path: &Path, shims: &Path) -> bool {
+    let legacy = path.ends_with("shims")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("hangar-rush-"));
+    path == shims || legacy
+}
+
+/// `path` without the hangar shim folders, and whether it had any.
+fn without_shims(path: &OsStr, shims: &Path) -> (OsString, bool) {
+    let all: Vec<PathBuf> = std::env::split_paths(path).collect();
+    let kept: Vec<&PathBuf> = all
+        .iter()
+        .filter(|entry| !is_hangar_shims(entry, shims))
+        .collect();
+    if kept.len() == all.len() {
+        return (path.to_os_string(), false);
+    }
+    // Entries that came out of `split_paths` hold no separator.
+    let joined = std::env::join_paths(kept).unwrap_or_default();
+    (joined, true)
+}
+
+/// Keeps a fallback tab clear of hangar shim settings that `inherited` names,
+/// for example when hangar itself was started from a rush tab. Settings of
+/// the user stay.
+pub(crate) fn fallback_env(
+    options: &mut SpawnOptions,
+    dirs: &RushDirs,
+    inherited: impl Fn(&str) -> Option<OsString>,
+) {
+    let shims = dirs.shims();
+    let ours = |name: &str| {
+        inherited(name).is_some_and(|value| {
+            Path::new(&value)
+                .parent()
+                .is_some_and(|parent| is_hangar_shims(parent, &shims))
+        })
+    };
+    let shim_dir =
+        inherited("RUSH_SHIM_DIR").is_some_and(|value| is_hangar_shims(Path::new(&value), &shims));
+    if ours("CLAUDE_CODE_SHELL_PREFIX") {
+        options.env_remove.push("CLAUDE_CODE_SHELL_PREFIX".into());
+    }
+    if shim_dir {
+        options.env_remove.push("RUSH_SHIM_DIR".into());
+        options.env_remove.push("RUSH_DAEMON_DIR".into());
+    }
+    if let Some(path) = inherited("PATH") {
+        let (path, changed) = without_shims(&path, &shims);
+        if changed {
+            options.env.push(("PATH".into(), path));
+        }
+    }
+}
+
 /// Creates `<runtime_dir>` (`0700`) and `<runtime_dir>/shims` (`0700`) with
-/// symlinks `rush-agent`, `sh`, `bash`, `zsh` -> `rush_program`.
+/// symlinks `rush-agent`, `sh`, `bash`, `zsh` -> `rush_program`. A link that
+/// points elsewhere is replaced in one step, so a running tab always finds it.
 pub(crate) fn setup_shims(runtime_dir: &Path, rush_program: &Path) -> io::Result<PathBuf> {
     ensure_private_dir(runtime_dir)?;
     let shims_dir = runtime_dir.join("shims");
     ensure_private_dir(&shims_dir)?;
     for name in SHIM_NAMES {
         let link = shims_dir.join(name);
-        if let Ok(target) = fs::read_link(&link) {
-            if target == rush_program {
-                continue;
-            }
-            let _ = fs::remove_file(&link);
-        } else if link.exists() {
-            let _ = fs::remove_file(&link);
+        if fs::read_link(&link).is_ok_and(|target| target == rush_program) {
+            continue;
         }
-        symlink(rush_program, &link)?;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let fresh = shims_dir.join(format!(".{name}-{}-{seq}", std::process::id()));
+        symlink(rush_program, &fresh)?;
+        fs::rename(&fresh, &link).inspect_err(|_| {
+            let _ = fs::remove_file(&fresh);
+        })?;
     }
     Ok(shims_dir)
+}
+
+/// Brings the shims and the daemon up to date. An error means that tabs must
+/// not be pointed at the shims.
+fn repair(dirs: &RushDirs, rush_program: &Path, daemon: &Mutex<()>) -> io::Result<()> {
+    let runs = fs::metadata(rush_program)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+    if !runs {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is not an executable file", rush_program.display()),
+        ));
+    }
+    setup_shims(&dirs.root, rush_program)?;
+    // A supervisor that hands the daemon over starts the next one itself, and
+    // one started here would take its place.
+    if matches!(daemon.try_lock(), Err(TryLockError::WouldBlock)) {
+        return Ok(());
+    }
+    // The shims work without a daemon, so this is not an error of the tab.
+    match ensure_private_dir(&dirs.daemon) {
+        Ok(()) => ensure_daemon(&dirs.daemon, rush_program),
+        Err(err) => eprintln!("hangar: cannot make {}: {err}", dirs.daemon.display()),
+    }
+    Ok(())
 }
 
 /// Injects Frozen Contract v1 multi-agent environment variables into `options`.
@@ -231,14 +381,10 @@ pub(crate) fn inject_env(
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| OsStr::new("/bin/zsh"));
     let mut new_path = OsString::from(shims_dir);
-    if let Some(rest) = inherited_path.filter(|v| !v.is_empty()) {
-        // Avoid duplicating `shims_dir` if already prefixed.
-        let already_first = std::env::split_paths(rest)
-            .next()
-            .is_some_and(|first| first == shims_dir);
-        if already_first {
-            new_path = rest.to_os_string();
-        } else {
+    if let Some(rest) = inherited_path {
+        // Shim folders of an outer tab, this one included, are not repeated.
+        let (rest, _) = without_shims(rest, shims_dir);
+        if !rest.is_empty() {
             new_path.push(":");
             new_path.push(rest);
         }
@@ -524,7 +670,7 @@ pub(crate) fn ensure_daemon(runtime_dir: &Path, rush_program: &Path) {
     if UnixStream::connect(&sock).is_ok() || open_fifo_wronly_nonblock(&fifo).is_ok() {
         return;
     }
-    let _ = Command::new(rush_program)
+    let spawned = Command::new(rush_program)
         .arg("--daemon")
         .arg("--dir")
         .arg(runtime_dir)
@@ -532,6 +678,17 @@ pub(crate) fn ensure_daemon(runtime_dir: &Path, rush_program: &Path) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    match spawned {
+        // Wait for it on a thread of its own, so that it leaves no zombie.
+        Ok(mut child) => {
+            let _ = thread::Builder::new()
+                .name("hangar-rush-reap".to_owned())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(err) => eprintln!("hangar: cannot start rush --daemon: {err}"),
+    }
 }
 
 struct PollSignal {
@@ -541,31 +698,54 @@ struct PollSignal {
 
 /// Live bridge between `hangar` and `rush --daemon`.
 pub(crate) struct RushBridge {
-    runtime_dir: PathBuf,
-    shims_dir: PathBuf,
-    rush_program: PathBuf,
+    dirs: RushDirs,
+    /// The `rush` of the newest tab. The lock also keeps a spawn and the
+    /// poller from repairing at the same time.
+    rush_program: Arc<Mutex<PathBuf>>,
+    /// Held while the supervisor may be handing one daemon over to the next.
+    daemon: Arc<Mutex<()>>,
     panel_open: Arc<AtomicBool>,
     signal: Arc<(Mutex<PollSignal>, Condvar)>,
     poller: Option<JoinHandle<()>>,
 }
 
 impl RushBridge {
+    #[cfg(test)]
     pub(crate) fn start(
         rush_program: PathBuf,
         runtime_dir: PathBuf,
         on_update: impl Fn(TelemetrySnapshot) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with(
+            rush_program,
+            RushDirs::under(runtime_dir),
+            REPAIR_INTERVAL,
+            on_update,
+        )
+    }
+
+    /// Starts the bridge even when the shims cannot be made yet: the poller
+    /// and each later spawn try again.
+    pub(crate) fn start_with(
+        rush_program: PathBuf,
+        dirs: RushDirs,
+        repair_interval: Duration,
+        on_update: impl Fn(TelemetrySnapshot) + Send + 'static,
+    ) -> io::Result<Self> {
         // Fail before a test can replace live shims or send RPCs to the user's daemon.
         #[cfg(test)]
-        assert_ne!(
-            runtime_dir,
-            default_runtime_dir(),
-            "use a private Rush runtime in tests"
-        );
-        let shims_dir = setup_shims(&runtime_dir, &rush_program)?;
-        ensure_daemon(&runtime_dir, &rush_program);
-        let poll_dir = runtime_dir.clone();
-        let program = rush_program.clone();
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_ne!(
+                dirs,
+                RushDirs::for_home(Path::new(&home)),
+                "use a private Rush runtime in tests"
+            );
+        }
+        let daemon = Arc::new(Mutex::new(()));
+        if let Err(err) = repair(&dirs, &rush_program, &daemon) {
+            eprintln!("hangar: rush shims unavailable: {err}");
+        }
+        let rush_program = Arc::new(Mutex::new(rush_program));
         let panel_open = Arc::new(AtomicBool::new(false));
         let signal = Arc::new((
             Mutex::new(PollSignal {
@@ -574,35 +754,108 @@ impl RushBridge {
             }),
             Condvar::new(),
         ));
+        let poll_dirs = dirs.clone();
+        let daemon_dir = dirs.daemon.clone();
+        let poll_rush = Arc::clone(&rush_program);
+        let poll_daemon = Arc::clone(&daemon);
+        let check_daemon = Arc::clone(&daemon);
         let poll_panel = Arc::clone(&panel_open);
         let poll_signal = Arc::clone(&signal);
         let poller = thread::Builder::new()
             .name("hangar-rush-telemetry".to_owned())
             .spawn(move || {
-                poll_loop(&program, &poll_dir, &poll_panel, &poll_signal, on_update);
+                let mut last_error = None;
+                let mut supervisor = supervisor::Supervisor::default();
+                let sync_dir = daemon_dir.clone();
+                let sync = |mut snap: TelemetrySnapshot| {
+                    let program = poll_rush
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    // Only a daemon that answers is ever handed over.
+                    let _handover = snap
+                        .ok
+                        .then(|| poll_daemon.lock().unwrap_or_else(PoisonError::into_inner));
+                    snap.sync_state = supervisor.tick(&sync_dir, &program, &snap);
+                    if snap.sync_state == "Synced"
+                        && snap.build["build_id"] != supervisor.active_id.as_str()
+                    {
+                        if let Ok(fresh) = fetch_status(&sync_dir) {
+                            snap = fresh;
+                            snap.sync_state = supervisor.tick(&sync_dir, &program, &snap);
+                        }
+                    }
+                    snap
+                };
+                let check = || {
+                    let rush = poll_rush.lock().unwrap_or_else(PoisonError::into_inner);
+                    let error = repair(&poll_dirs, &rush, &check_daemon)
+                        .err()
+                        .map(|err| err.to_string());
+                    // Say it once, not at every check.
+                    if error != last_error {
+                        if let Some(error) = &error {
+                            eprintln!("hangar: rush shims unavailable: {error}");
+                        }
+                        last_error = error;
+                    }
+                };
+                poll_loop(
+                    &daemon_dir,
+                    sync,
+                    check,
+                    repair_interval,
+                    &poll_panel,
+                    &poll_signal,
+                    on_update,
+                );
             })?;
         Ok(Self {
-            runtime_dir,
-            shims_dir,
+            dirs,
             rush_program,
+            daemon,
             panel_open,
             signal,
             poller: Some(poller),
         })
     }
 
-    pub(crate) fn inject_session_env(&self, session_id: SessionId, options: &mut SpawnOptions) {
+    /// Checks the shims and the daemon, then points the tab at them. When the
+    /// shims cannot be made, the tab gets none of their settings and the
+    /// reason is returned.
+    pub(crate) fn prepare_session(
+        &self,
+        rush_program: &Path,
+        session_id: SessionId,
+        options: &mut SpawnOptions,
+    ) -> io::Result<()> {
+        let repaired = {
+            let mut current = self
+                .rush_program
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let repaired = repair(&self.dirs, rush_program, &self.daemon);
+            if repaired.is_ok() {
+                *current = rush_program.to_path_buf();
+            }
+            repaired
+        };
+        if let Err(err) = repaired {
+            fallback_env(options, &self.dirs, |name| std::env::var_os(name));
+            return Err(err);
+        }
         let inherited_path = std::env::var_os("PATH");
         let login_shell = std::env::var_os("SHELL");
         inject_env(
             options,
             session_id,
-            &self.runtime_dir,
-            &self.shims_dir,
-            &self.rush_program,
+            &self.dirs.daemon,
+            &self.dirs.shims(),
+            rush_program,
             inherited_path.as_deref(),
             login_shell.as_deref(),
         );
+        Ok(())
     }
 
     pub(crate) fn set_panel_open(&self, open: bool) {
@@ -613,19 +866,19 @@ impl RushBridge {
     }
 
     pub(crate) fn set_gate(&self, limit: usize) {
-        if set_gate(&self.runtime_dir, limit).is_ok() {
+        if set_gate(&self.dirs.daemon, limit).is_ok() {
             self.poke();
         }
     }
 
     pub(crate) fn set_debug(&self, session_id: &str, enabled: bool) {
-        if set_debug(&self.runtime_dir, session_id, enabled).is_ok() {
+        if set_debug(&self.dirs.daemon, session_id, enabled).is_ok() {
             self.poke();
         }
     }
 
     pub(crate) fn reset_stats(&self) {
-        if reset_stats(&self.runtime_dir).is_ok() {
+        if reset_stats(&self.dirs.daemon).is_ok() {
             self.poke();
         }
     }
@@ -652,41 +905,39 @@ impl Drop for RushBridge {
     }
 }
 
+/// Polls the daemon in `runtime_dir`. `sync` keeps it at the installed version
+/// and `check` repairs the shims and the daemon at most every
+/// `repair_interval`.
 fn poll_loop(
-    program: &Path,
     runtime_dir: &Path,
+    mut sync: impl FnMut(TelemetrySnapshot) -> TelemetrySnapshot,
+    mut check: impl FnMut(),
+    repair_interval: Duration,
     panel_open: &AtomicBool,
     signal: &(Mutex<PollSignal>, Condvar),
     on_update: impl Fn(TelemetrySnapshot),
 ) {
-    let mut supervisor = supervisor::Supervisor::default();
     let mut last_full: Option<TelemetrySnapshot> = None;
     let mut last_summary: Option<VisibleSummary> = None;
     let mut last_poke = 0u64;
+    let mut checked = Instant::now();
     loop {
-        {
-            let mut snap = fetch_status(runtime_dir).unwrap_or_default();
-            snap.sync_state = supervisor.tick(runtime_dir, program, &snap);
-            if snap.sync_state == "Synced"
-                && snap.build["build_id"] != supervisor.active_id.as_str()
-            {
-                if let Ok(fresh) = fetch_status(runtime_dir) {
-                    snap = fresh;
-                    snap.sync_state = supervisor.tick(runtime_dir, program, &snap);
-                }
-            }
-            let open = panel_open.load(Ordering::SeqCst);
-            let summary = VisibleSummary::of(&snap);
-            let changed = if open {
-                last_full.as_ref() != Some(&snap)
-            } else {
-                last_summary.as_ref() != Some(&summary)
-            };
-            if changed {
-                last_full = Some(snap.clone());
-                last_summary = Some(summary);
-                on_update(snap);
-            }
+        if checked.elapsed() >= repair_interval {
+            check();
+            checked = Instant::now();
+        }
+        let snap = sync(fetch_status(runtime_dir).unwrap_or_default());
+        let open = panel_open.load(Ordering::SeqCst);
+        let summary = VisibleSummary::of(&snap);
+        let changed = if open {
+            last_full.as_ref() != Some(&snap)
+        } else {
+            last_summary.as_ref() != Some(&summary)
+        };
+        if changed {
+            last_full = Some(snap.clone());
+            last_summary = Some(summary);
+            on_update(snap);
         }
         let (lock, cv) = signal;
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -698,7 +949,7 @@ fn poll_loop(
             continue;
         }
         let (next, _) = cv
-            .wait_timeout(guard, POLL_INTERVAL)
+            .wait_timeout(guard, POLL_INTERVAL.min(repair_interval))
             .unwrap_or_else(PoisonError::into_inner);
         guard = next;
         if guard.stop {
@@ -746,6 +997,363 @@ pub(crate) fn history_worker(
             .unwrap_or_default();
             output((n, result));
         }
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    const NEVER: Duration = Duration::from_secs(3600);
+    const SOON: Duration = Duration::from_millis(50);
+
+    /// A folder of its own for one test, removed at the end. Never `/tmp`
+    /// itself and never the real runtime folder.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("hg-rr-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        /// A stub `rush` that writes its arguments to `<name>.log` and ends,
+        /// as a daemon that is gone again at once.
+        fn rush(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            let log = self.0.join(format!("{name}.log"));
+            fs::write(
+                &path,
+                format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", log.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+
+        fn dirs(&self) -> RushDirs {
+            RushDirs::under(self.0.join("rt"))
+        }
+
+        fn starts(&self, name: &str) -> usize {
+            fs::read_to_string(self.0.join(format!("{name}.log")))
+                .map_or(0, |log| log.lines().count())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn bridge(rush: &Path, dirs: &RushDirs, interval: Duration) -> RushBridge {
+        RushBridge::start_with(rush.to_path_buf(), dirs.clone(), interval, |_| {}).unwrap()
+    }
+
+    fn spawn_options(bridge: &RushBridge, rush: &Path) -> (io::Result<()>, SpawnOptions) {
+        let mut options = SpawnOptions::new(rush, "/");
+        let result = bridge.prepare_session(rush, 3, &mut options);
+        (result, options)
+    }
+
+    fn shims_point_at(dirs: &RushDirs, rush: &Path) -> bool {
+        SHIM_NAMES
+            .iter()
+            .all(|name| fs::read_link(dirs.shims().join(name)).is_ok_and(|target| target == rush))
+    }
+
+    fn eventually(what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn has(options: &SpawnOptions, key: &str) -> bool {
+        options.env.iter().any(|(k, _)| k == key)
+    }
+
+    #[test]
+    fn cargo_test_programs_are_told_apart_from_the_app() {
+        assert!(is_test_program(Path::new("/t/debug/deps/tabs-0a1b")));
+        assert!(!is_test_program(Path::new("/t/debug/hangar")));
+        assert!(!is_test_program(Path::new(
+            "/Applications/Hangar.app/Contents/MacOS/hangar"
+        )));
+        assert!(is_test_program(&std::env::current_exe().unwrap()));
+    }
+
+    #[test]
+    fn each_test_has_a_runtime_folder_of_its_own() {
+        let root = || default_dirs().unwrap().root;
+        let here = root();
+        let there = thread::spawn(root).join().unwrap();
+
+        assert!(here.starts_with(std::env::temp_dir()));
+        assert!(there.starts_with(std::env::temp_dir()));
+        assert_ne!(here, there);
+    }
+
+    fn socket_length(dirs: &RushDirs) -> usize {
+        dirs.daemon.join("rpc.sock").as_os_str().len()
+    }
+
+    #[test]
+    fn the_runtime_folder_is_in_application_support() {
+        let dirs = RushDirs::for_home(Path::new("/Users/a"));
+
+        let root = Path::new("/Users/a/Library/Application Support/hangar/rush");
+        assert_eq!(dirs, RushDirs::under(root));
+    }
+
+    #[test]
+    fn only_the_daemon_folder_moves_when_the_socket_path_is_too_long() {
+        // `rpc.sock` below Application Support is 49 bytes longer than home.
+        let fits = PathBuf::from(format!("/{}", "a".repeat(53)));
+        let long = PathBuf::from(format!("/{}", "a".repeat(54)));
+
+        assert_eq!(socket_length(&RushDirs::for_home(&fits)), 103);
+        assert!(RushDirs::for_home(&fits).daemon.starts_with(&fits));
+        assert_eq!(
+            RushDirs::for_home(&fits).daemon,
+            RushDirs::for_home(&fits).root
+        );
+        let dirs = RushDirs::for_home(&long);
+        assert_eq!(
+            dirs.root,
+            long.join("Library/Application Support/hangar/rush")
+        );
+        assert_eq!(dirs.daemon, long.join(".hangar/rush"));
+        assert!(socket_length(&dirs) <= 103);
+    }
+
+    #[test]
+    fn a_home_too_long_for_any_socket_keeps_one_folder() {
+        // rush still has `rpc.fifo` there.
+        let home = PathBuf::from(format!("/{}", "a".repeat(100)));
+
+        let dirs = RushDirs::for_home(&home);
+
+        assert_eq!(dirs.daemon, dirs.root);
+    }
+
+    #[test]
+    fn a_new_tab_gets_no_path_below_tmp() {
+        let dirs = RushDirs::for_home(Path::new("/Users/a"));
+        let mut options = SpawnOptions::new("rush", "/");
+
+        inject_env(
+            &mut options,
+            1,
+            &dirs.daemon,
+            &dirs.shims(),
+            Path::new("/Users/a/.local/bin/rush"),
+            None,
+            None,
+        );
+
+        for key in [
+            "CLAUDE_CODE_SHELL_PREFIX",
+            "RUSH_SHIM_DIR",
+            "RUSH_DAEMON_DIR",
+            "PATH",
+        ] {
+            let (_, value) = options.env.iter().find(|(k, _)| k == key).unwrap();
+            assert!(Path::new(value).starts_with("/Users/a"), "{key}: {value:?}");
+        }
+    }
+
+    #[test]
+    fn the_next_spawn_creates_deleted_shims_again() {
+        let scratch = Scratch::new("respawn");
+        let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
+        let bridge = bridge(&rush, &dirs, NEVER);
+        spawn_options(&bridge, &rush).0.unwrap();
+        fs::remove_dir_all(&dirs.root).unwrap();
+
+        spawn_options(&bridge, &rush).0.unwrap();
+
+        assert!(shims_point_at(&dirs, &rush));
+    }
+
+    #[test]
+    fn running_tabs_get_deleted_shims_back_without_a_spawn() {
+        let scratch = Scratch::new("periodic");
+        let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
+        let _bridge = bridge(&rush, &dirs, SOON);
+        fs::remove_dir_all(&dirs.root).unwrap();
+
+        eventually("shims never came back", || shims_point_at(&dirs, &rush));
+    }
+
+    #[test]
+    fn a_shim_of_another_binary_is_replaced_at_the_next_spawn() {
+        let scratch = Scratch::new("moved");
+        let (old, new) = (scratch.rush("rush-old"), scratch.rush("rush-new"));
+        let dirs = scratch.dirs();
+        let bridge = bridge(&old, &dirs, NEVER);
+
+        spawn_options(&bridge, &new).0.unwrap();
+
+        assert!(shims_point_at(&dirs, &new));
+    }
+
+    #[test]
+    fn a_spawn_starts_a_daemon_that_is_gone() {
+        let scratch = Scratch::new("daemon-spawn");
+        let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
+        let bridge = bridge(&rush, &dirs, NEVER);
+        eventually("first daemon never ran", || scratch.starts("rush") == 1);
+
+        spawn_options(&bridge, &rush).0.unwrap();
+
+        eventually("daemon not started again", || scratch.starts("rush") >= 2);
+    }
+
+    #[test]
+    fn a_daemon_that_is_gone_is_started_again_while_tabs_run() {
+        let scratch = Scratch::new("daemon-poll");
+        let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
+        let _bridge = bridge(&rush, &dirs, SOON);
+
+        eventually("daemon not started again", || scratch.starts("rush") >= 3);
+        let log = fs::read_to_string(scratch.0.join("rush.log")).unwrap();
+        assert_eq!(
+            log.lines().last(),
+            Some(format!("--daemon --dir {}", dirs.daemon.display()).as_str())
+        );
+    }
+
+    #[test]
+    fn a_spawn_leaves_the_daemon_to_a_supervisor_that_holds_it() {
+        let scratch = Scratch::new("handoff");
+        let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
+        let bridge = bridge(&rush, &dirs, NEVER);
+        eventually("first daemon never ran", || scratch.starts("rush") == 1);
+        fs::remove_dir_all(dirs.shims()).unwrap();
+
+        let held = bridge.daemon.lock().unwrap();
+        spawn_options(&bridge, &rush).0.unwrap();
+        // Long enough for a stub that was started to have logged it.
+        thread::sleep(Duration::from_millis(300));
+
+        assert!(shims_point_at(&dirs, &rush), "the shims are still repaired");
+        assert_eq!(scratch.starts("rush"), 1, "no daemon during a handover");
+        drop(held);
+    }
+
+    #[test]
+    fn a_tab_starts_without_the_prefix_when_shims_cannot_be_made() {
+        let scratch = Scratch::new("blocked");
+        let rush = scratch.rush("rush");
+        // A file where the parent folder should be.
+        fs::write(scratch.0.join("file"), "").unwrap();
+        let dirs = RushDirs::under(scratch.0.join("file/rt"));
+        let bridge = bridge(&rush, &dirs, NEVER);
+
+        let (result, options) = spawn_options(&bridge, &rush);
+
+        assert!(result.is_err(), "the reason is returned to be logged");
+        for key in [
+            "CLAUDE_CODE_SHELL_PREFIX",
+            "RUSH_SHIM_DIR",
+            "RUSH_DAEMON_DIR",
+        ] {
+            assert!(!has(&options, key), "{key}");
+        }
+        // Set only to take inherited shim folders out, when there are any.
+        for (_, path) in options.env.iter().filter(|(k, _)| k == "PATH") {
+            assert!(
+                std::env::split_paths(path).all(|entry| !is_hangar_shims(&entry, &dirs.shims()))
+            );
+        }
+    }
+
+    #[test]
+    fn the_poller_makes_the_shims_once_the_folder_can_be_made() {
+        let scratch = Scratch::new("unblocked");
+        let rush = scratch.rush("rush");
+        fs::write(scratch.0.join("file"), "").unwrap();
+        let dirs = RushDirs::under(scratch.0.join("file/rt"));
+        let _bridge = bridge(&rush, &dirs, SOON);
+        // Long enough for checks that fail.
+        thread::sleep(SOON * 3);
+
+        fs::remove_file(scratch.0.join("file")).unwrap();
+
+        eventually("shims never came", || shims_point_at(&dirs, &rush));
+    }
+
+    #[test]
+    fn shims_of_a_missing_rush_are_not_injected() {
+        let scratch = Scratch::new("no-rush");
+        let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
+        let bridge = bridge(&rush, &dirs, NEVER);
+
+        let (result, options) = spawn_options(&bridge, &scratch.0.join("rush-gone"));
+
+        assert!(result.is_err());
+        assert!(!has(&options, "CLAUDE_CODE_SHELL_PREFIX"));
+    }
+
+    #[test]
+    fn a_fallback_tab_drops_inherited_hangar_shim_settings() {
+        let dirs = RushDirs::under("/rt");
+        let mut options = SpawnOptions::new("rush", "/");
+
+        fallback_env(&mut options, &dirs, |name| match name {
+            "CLAUDE_CODE_SHELL_PREFIX" => Some("/rt/shims/rush-agent".into()),
+            "RUSH_SHIM_DIR" => Some("/rt/shims".into()),
+            "RUSH_DAEMON_DIR" => Some("/rt".into()),
+            "PATH" => Some("/rt/shims:/tmp/hangar-rush-501/shims:/usr/bin".into()),
+            _ => None,
+        });
+
+        assert_eq!(
+            options.env_remove,
+            [
+                "CLAUDE_CODE_SHELL_PREFIX",
+                "RUSH_SHIM_DIR",
+                "RUSH_DAEMON_DIR"
+            ]
+        );
+        assert_eq!(options.env, [("PATH".into(), "/usr/bin".into())]);
+    }
+
+    #[test]
+    fn a_fallback_tab_keeps_the_users_own_prefix() {
+        let mut options = SpawnOptions::new("rush", "/");
+
+        fallback_env(&mut options, &RushDirs::under("/rt"), |name| match name {
+            "CLAUDE_CODE_SHELL_PREFIX" => Some("/usr/local/bin/wrap".into()),
+            "PATH" => Some("/usr/bin".into()),
+            _ => None,
+        });
+
+        assert!(options.env_remove.is_empty());
+        assert!(options.env.is_empty());
+    }
+
+    #[test]
+    fn a_new_tab_does_not_inherit_the_old_tmp_shims_in_path() {
+        let mut options = SpawnOptions::new("rush", "/");
+
+        inject_env(
+            &mut options,
+            1,
+            Path::new("/rt"),
+            Path::new("/rt/shims"),
+            Path::new("/usr/bin/rush"),
+            Some(OsStr::new("/tmp/hangar-rush-501/shims:/usr/bin")),
+            None,
+        );
+
+        let path = options.env.iter().find(|(k, _)| k == "PATH").unwrap();
+        assert_eq!(path.1, "/rt/shims:/usr/bin");
     }
 }
 
@@ -976,7 +1584,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. TelemetrySnapshot helper methods + default_runtime_dir + parse_status_line error.
+        // 1. TelemetrySnapshot helper methods + default_dirs + parse_status_line error.
         let mut snap = TelemetrySnapshot::default();
         snap.sessions.push(SessionTelemetry {
             id: "7".into(),
@@ -988,9 +1596,10 @@ mod tests {
         assert_eq!(snap.active_cmds_for("999"), 0);
         assert!(snap.debug_trace_for("7"));
         assert!(!snap.debug_trace_for("999"));
-        assert!(default_runtime_dir()
-            .to_string_lossy()
-            .contains("/tmp/hangar-rush-"));
+        assert!(default_dirs()
+            .unwrap()
+            .root
+            .starts_with(std::env::temp_dir()));
         assert!(parse_status_line("not-json").is_err());
         assert!(path_cstring(Path::new("/tmp/a\0b")).is_err());
 
@@ -1104,7 +1713,9 @@ mod tests {
         .unwrap();
 
         let mut env_opts = SpawnOptions::new("/bin/sh", "/");
-        bridge.inject_session_env(0, &mut env_opts);
+        bridge
+            .prepare_session(Path::new("/bin/sh"), 0, &mut env_opts)
+            .unwrap();
         assert!(env_opts.env.iter().any(|(k, _)| k == "RUSH_DAEMON_DIR"));
 
         let deadline = Instant::now() + Duration::from_secs(5);

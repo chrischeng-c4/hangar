@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hangar::daemon::{
-    resolve_pty_socket_path, DaemonEvent, DaemonServer, DaemonState, SpawnSessionRequest,
-    DAEMON_PROTOCOL_VERSION,
+    resolve_pty_socket_path, DaemonEvent, DaemonLayout, DaemonServer, DaemonState, DaemonTabLayout,
+    DaemonWorkspaceLayout, SpawnSessionRequest, DAEMON_PROTOCOL_VERSION,
 };
 use hangar::daemon_client::{DaemonClient, DaemonSessionTransport};
 use hangar::terminal::{ExitStatus, SpawnOptions, State};
@@ -702,4 +702,458 @@ fn upgraded_cli_can_inspect_and_stop_the_previous_daemon() {
     );
     run("stop");
     old.join().unwrap();
+}
+
+/// A saved file with a value at every level that the file keeps: the app,
+/// two workspaces and their tabs. `alpha-proj` is first and selected, and its
+/// second tab is pinned, so that the shown tab is a live pinned one.
+/// `ops` is pinned, so the window starts with it at the left.
+fn every_setting_file(root: &Path) -> serde_json::Value {
+    let alpha = root.join("alpha");
+    let beta = root.join("beta");
+    let ops = root.join("ops");
+    for dir in [&alpha, &beta, &ops] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let text = |path: &Path| path.to_str().unwrap().to_owned();
+    serde_json::json!({
+        "version": 1,
+        "selected": 0,
+        "font_size": 15.0,
+        "workspace_sort": "name",
+        "inspector_open": true,
+        "features": { "auto_nudge": true },
+        "workspaces": [
+            {
+                "name": "alpha-proj",
+                "folder": text(&alpha),
+                "selected": 1,
+                "tab_sort": "name",
+                "features": { "auto_nudge": "off" },
+                "tabs": [
+                    { "tab_id": "00000000-0000-4000-8000-00000000000a", "folder": text(&beta) },
+                    {
+                        "tab_id": "00000000-0000-4000-8000-00000000000b",
+                        "folder": text(&alpha),
+                        "pinned": true,
+                        "session_name": "Build room",
+                        "features": { "auto_nudge": "on" }
+                    }
+                ]
+            },
+            {
+                "name": "ops",
+                "folder": text(&ops),
+                "selected": 0,
+                "pinned": true,
+                "tabs": [{ "tab_id": "00000000-0000-4000-8000-00000000000c", "folder": text(&ops) }]
+            }
+        ]
+    })
+}
+
+fn dom_has(harness: &Harness, id: &str) -> bool {
+    harness.runtime().dom().by_id(id).is_some()
+}
+
+fn dom_name(harness: &Harness, id: &str) -> String {
+    let dom = harness.runtime().dom();
+    let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
+    dom.get(node).unwrap().name().to_owned()
+}
+
+fn pid_of(harness: &Harness, session_id: u64) -> String {
+    let dom = harness.runtime().dom();
+    let grid = dom
+        .by_id(&format!("terminal-grid-{session_id}"))
+        .and_then(|id| dom.get(id).ok()?.cell_grid_value())
+        .expect("grid of the session")
+        .clone();
+    pid_on(&grid)
+}
+
+fn read_json(file: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(file).expect("the saved file")).expect("valid json")
+}
+
+#[test]
+fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_them() {
+    let scratch = support::Scratch::new("reattach-settings");
+    let root = std::fs::canonicalize(&scratch.0).unwrap();
+    let file = root.join("workspaces.json");
+    let saved = every_setting_file(&root);
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let sock = isolated_socket("settings");
+    let control = root.join("control.sock");
+    let server = DaemonServer::start(&sock).expect("start daemon");
+    let script = "echo settings-scrollback; echo \"pid:$$.\"; read hold";
+
+    // GUI 1 restores the file, shows the pinned live tab, and detaches.
+    let pid = {
+        let (sock1, file1, control1, script1) = (
+            sock.clone(),
+            file.clone(),
+            control.clone(),
+            script.to_owned(),
+        );
+        let mut h1 = Harness::open(1100., 680., move |wake| {
+            hangar::live_app_with_daemon_and_control(
+                move || wake.wake(),
+                move || {
+                    Ok(Launch {
+                        options: support_sh(&script1),
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                Some(file1.clone()),
+                Arc::new(hangar::notify::NoopNotifier),
+                sock1.clone(),
+                Some(control1.clone()),
+            )
+        });
+        wait_harness_sees(&mut h1, 0, "settings-scrollback");
+        let pid = pid_of(&h1, 0);
+        assert!(!h1.runtime_mut().request_close().expect("close 1"));
+        h1.draw();
+        h1.runtime_mut()
+            .activate("quit-detach")
+            .expect("detach button");
+        h1.draw();
+        assert!(h1.runtime_mut().take_close());
+        pid
+    };
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(alive(&pid), "detach must keep the session {pid} running");
+
+    // GUI 2 re-attaches to the same daemon and the same file.
+    let (sock2, file2, control2) = (sock.clone(), file.clone(), control.clone());
+    let mut h2 = Harness::open(1100., 680., move |wake| {
+        hangar::live_app_with_daemon_and_control(
+            move || wake.wake(),
+            move || {
+                Ok(Launch {
+                    options: support_sh("echo unexpected-new-tab; read x"),
+                    fallback: false,
+                })
+            },
+            Clipboard::memory(),
+            Some(file2.clone()),
+            Arc::new(hangar::notify::NoopNotifier),
+            sock2.clone(),
+            Some(control2.clone()),
+        )
+    });
+    wait_harness_sees(&mut h2, 0, "settings-scrollback");
+    assert_eq!(
+        pid_of(&h2, 0),
+        pid,
+        "the re-attached session is the same process"
+    );
+
+    // The window: the pinned tab is at the left and pinned, the other is not.
+    assert_eq!(dom_name(&h2, "workspace-0"), "ops");
+    assert!(dom_has(&h2, "workspace-0-pin"));
+    assert_eq!(dom_name(&h2, "workspace-1"), "alpha-proj");
+    assert!(dom_has(&h2, "session-0-pin"), "the pinned tab stays pinned");
+    assert!(!dom_has(&h2, "session-1-pin"));
+    assert!(dom_has(&h2, "pinned-tabs"));
+    assert!(dom_has(&h2, "tab-count-sort"), "the tab sort is kept");
+    h2.resize(1600., 800.);
+    assert!(dom_has(&h2, "inspector-pane"), "the Inspector stays open");
+
+    // Stop everything through the dialog; the file is written on the way out.
+    assert!(!h2.runtime_mut().request_close().expect("close 2"));
+    h2.draw();
+    h2.runtime_mut()
+        .activate("quit-stop-all")
+        .expect("stop-all button");
+    h2.draw();
+    assert!(h2.runtime_mut().take_close());
+    drop(h2);
+    server.join();
+
+    // The file still holds every value it had before the re-attach.
+    let after = read_json(&file);
+    assert_eq!(after["font_size"], 15.0);
+    assert_eq!(after["workspace_sort"], "name");
+    assert_eq!(after["inspector_open"], true);
+    assert_eq!(after["features"]["auto_nudge"], true);
+    let ws = &after["workspaces"];
+    assert_eq!(ws[0]["name"], "ops");
+    assert_eq!(ws[0]["pinned"], true);
+    assert_eq!(ws[1]["name"], "alpha-proj");
+    assert_eq!(ws[1]["tab_sort"], "name");
+    assert_eq!(ws[1]["features"]["auto_nudge"], "off");
+    let tabs = ws[1]["tabs"].as_array().unwrap();
+    let build = tabs
+        .iter()
+        .find(|t| t["tab_id"] == "00000000-0000-4000-8000-00000000000b")
+        .unwrap();
+    assert_eq!(build["pinned"], true);
+    assert_eq!(build["session_name"], "Build room");
+    assert_eq!(build["features"]["auto_nudge"], "on");
+    let zeta = tabs
+        .iter()
+        .find(|t| t["tab_id"] == "00000000-0000-4000-8000-00000000000a")
+        .unwrap();
+    assert!(zeta.get("pinned").is_none());
+    assert!(zeta.get("session_name").is_none());
+    assert_eq!(
+        ws[0]["tabs"][0]["tab_id"],
+        "00000000-0000-4000-8000-00000000000c"
+    );
+    wait_until_gone(&pid);
+}
+
+#[test]
+fn reattach_to_a_daemon_without_tab_ids_matches_by_position_and_keeps_a_new_session_plain() {
+    let scratch = support::Scratch::new("reattach-noids");
+    let root = std::fs::canonicalize(&scratch.0).unwrap();
+    let file = root.join("workspaces.json");
+    let alpha = root.join("alpha");
+    let beta = root.join("beta");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
+    let text = |path: &Path| path.to_str().unwrap().to_owned();
+    // The second tab is saved with a pin, and the file names it "00000000-0000-4000-8000-0000000000aa".
+    let saved = serde_json::json!({
+        "version": 1,
+        "selected": 0,
+        "workspaces": [{
+            "name": "alpha-proj",
+            "folder": text(&alpha),
+            "selected": 0,
+            "tabs": [
+                { "tab_id": "00000000-0000-4000-8000-0000000000aa", "folder": text(&alpha), "pinned": true, "session_name": "Kept name" },
+                { "tab_id": "00000000-0000-4000-8000-0000000000bb", "folder": text(&beta) }
+            ]
+        }]
+    });
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let sock = isolated_socket("noids");
+    let control = root.join("control.sock");
+    let server = DaemonServer::start(&sock).expect("start daemon");
+    let client = DaemonClient::connect(&sock).expect("connect daemon");
+    let script = "echo noids-scrollback; read hold";
+    // The first is in the layout, as an older daemon keeps it: no tab id.
+    let live = client
+        .spawn_session(sh_spawn_req("alpha-proj", script))
+        .expect("spawn a layout session");
+    // The second one is not in the layout, as a session opened by the CLI.
+    client
+        .spawn_session(sh_spawn_req("alpha-proj", script))
+        .expect("spawn a plain session");
+    client
+        .save_layout(DaemonLayout {
+            snapshot: None,
+            selected: 0,
+            workspaces: vec![DaemonWorkspaceLayout {
+                name: "alpha-proj".to_owned(),
+                folder: Some(alpha.clone()),
+                selected: 0,
+                tabs: vec![
+                    DaemonTabLayout {
+                        tab_id: None,
+                        folder: Some(alpha.clone()),
+                        live: Some(live.id),
+                    },
+                    DaemonTabLayout {
+                        tab_id: None,
+                        folder: Some(beta.clone()),
+                        live: None,
+                    },
+                ],
+            }],
+        })
+        .expect("save the layout");
+
+    let (sock2, file2, control2) = (sock.clone(), file.clone(), control.clone());
+    let mut h = Harness::open(1100., 680., move |wake| {
+        hangar::live_app_with_daemon_and_control(
+            move || wake.wake(),
+            move || {
+                Ok(Launch {
+                    options: support_sh("echo unexpected-new-tab; read x"),
+                    fallback: false,
+                })
+            },
+            Clipboard::memory(),
+            Some(file2.clone()),
+            Arc::new(hangar::notify::NoopNotifier),
+            sock2.clone(),
+            Some(control2.clone()),
+        )
+    });
+    wait_harness_sees(&mut h, live.id, "noids-scrollback");
+
+    // The layout tab with the folder of "00000000-0000-4000-8000-0000000000aa" gets its pin and its name.
+    assert!(dom_has(&h, "session-0-pin"), "tab-a keeps its pin");
+    assert_eq!(dom_name(&h, "session-0"), "Kept name");
+    // The plain session is not pinned and is not given the pin of another tab.
+    assert!(!dom_has(&h, "session-1-pin"));
+    assert!(!dom_has(&h, "session-2-pin"));
+    assert!(dom_has(&h, "session-2"), "the plain session still appears");
+    assert!(!dom_has(&h, "session-3"));
+
+    assert!(!h.runtime_mut().request_close().expect("close"));
+    h.draw();
+    h.runtime_mut()
+        .activate("quit-stop-all")
+        .expect("stop-all button");
+    h.draw();
+    assert!(h.runtime_mut().take_close());
+    drop(h);
+    server.join();
+}
+
+/// The names of the first `count` nodes `prefix0`, `prefix1`, ...
+fn names_of(harness: &Harness, prefix: &str, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| dom_name(harness, &format!("{prefix}{i}")))
+        .collect()
+}
+
+#[test]
+fn gui_reattach_keeps_recent_order_as_saved_and_a_later_use_moves_to_the_front() {
+    let scratch = support::Scratch::new("reattach-recent");
+    let root = std::fs::canonicalize(&scratch.0).unwrap();
+    let file = root.join("workspaces.json");
+    // Names in the saved order that are not alphabetical.
+    let folder = |name: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let saved = serde_json::json!({
+        "version": 1,
+        "selected": 0,
+        "workspace_sort": "recent",
+        "workspaces": [
+            {
+                "name": "zulu",
+                "folder": folder("zulu"),
+                "selected": 0,
+                "tab_sort": "recent",
+                "tabs": [
+                    { "tab_id": "00000000-0000-4000-8000-0000000000e1", "folder": folder("zed") },
+                    { "tab_id": "00000000-0000-4000-8000-0000000000e2", "folder": folder("bravo") },
+                    { "tab_id": "00000000-0000-4000-8000-0000000000e3", "folder": folder("charlie") }
+                ]
+            },
+            {
+                "name": "alpha",
+                "folder": folder("alpha"),
+                "selected": 0,
+                "tabs": [{ "tab_id": "00000000-0000-4000-8000-0000000000e4", "folder": folder("alpha") }]
+            },
+            {
+                "name": "mike",
+                "folder": folder("mike"),
+                "selected": 0,
+                "tabs": [{ "tab_id": "00000000-0000-4000-8000-0000000000e5", "folder": folder("mike") }]
+            }
+        ]
+    });
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let sock = isolated_socket("recent");
+    let control = root.join("control.sock");
+    let server = DaemonServer::start(&sock).expect("start daemon");
+    let script = "echo recent-scrollback; echo \"pid:$$.\"; read hold";
+
+    let pid = {
+        let (sock1, file1, control1, script1) = (
+            sock.clone(),
+            file.clone(),
+            control.clone(),
+            script.to_owned(),
+        );
+        let mut h1 = Harness::open(1100., 680., move |wake| {
+            hangar::live_app_with_daemon_and_control(
+                move || wake.wake(),
+                move || {
+                    Ok(Launch {
+                        options: support_sh(&script1),
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                Some(file1.clone()),
+                Arc::new(hangar::notify::NoopNotifier),
+                sock1.clone(),
+                Some(control1.clone()),
+            )
+        });
+        wait_harness_sees(&mut h1, 0, "recent-scrollback");
+        let pid = pid_of(&h1, 0);
+        assert!(!h1.runtime_mut().request_close().expect("close 1"));
+        h1.draw();
+        h1.runtime_mut()
+            .activate("quit-detach")
+            .expect("detach button");
+        h1.draw();
+        assert!(h1.runtime_mut().take_close());
+        pid
+    };
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(alive(&pid));
+
+    let (sock2, file2, control2) = (sock.clone(), file.clone(), control.clone());
+    let mut h2 = Harness::open(1100., 680., move |wake| {
+        hangar::live_app_with_daemon_and_control(
+            move || wake.wake(),
+            move || {
+                Ok(Launch {
+                    options: support_sh("echo unexpected-new-tab; read x"),
+                    fallback: false,
+                })
+            },
+            Clipboard::memory(),
+            Some(file2.clone()),
+            Arc::new(hangar::notify::NoopNotifier),
+            sock2.clone(),
+            Some(control2.clone()),
+        )
+    });
+    wait_harness_sees(&mut h2, 0, "recent-scrollback");
+
+    // The window keeps the saved order; a sort by name would not.
+    assert_eq!(names_of(&h2, "workspace-", 3), ["zulu", "alpha", "mike"]);
+    assert_eq!(names_of(&h2, "session-", 3), ["zed", "bravo", "charlie"]);
+    // The file is not rewritten in another order.
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = read_json(&file);
+    assert_eq!(after["workspaces"][0]["name"], "zulu");
+    assert_eq!(after["workspaces"][1]["name"], "alpha");
+    assert_eq!(after["workspaces"][2]["name"], "mike");
+    assert_eq!(
+        after["workspaces"][0]["tabs"][0]["folder"],
+        saved["workspaces"][0]["tabs"][0]["folder"]
+    );
+
+    // A use after the re-attach moves the tab to the front of its workspace...
+    h2.runtime_mut()
+        .activate("session-2")
+        .expect("press charlie");
+    h2.draw();
+    h2.draw();
+    assert_eq!(names_of(&h2, "session-", 3), ["charlie", "zed", "bravo"]);
+    // ...and a use of a workspace moves that workspace to the front.
+    h2.runtime_mut()
+        .activate("workspace-2")
+        .expect("press mike");
+    h2.draw();
+    h2.draw();
+    assert_eq!(names_of(&h2, "workspace-", 3), ["mike", "zulu", "alpha"]);
+
+    assert!(!h2.runtime_mut().request_close().expect("close 2"));
+    h2.draw();
+    h2.runtime_mut()
+        .activate("quit-stop-all")
+        .expect("stop-all button");
+    h2.draw();
+    assert!(h2.runtime_mut().take_close());
+    drop(h2);
+    server.join();
 }

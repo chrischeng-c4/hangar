@@ -20,29 +20,26 @@ use weave_surface::desktop::{
     SegmentedControl,
 };
 
+use crate::inspector;
 use crate::live::Live;
 use crate::look::{
     DONE, ERROR, FONT_FAMILY, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE,
     PRIMARY, RUNNING, SECONDARY_CONTAINER, SURFACE, SURFACE_HIGH, SURFACE_LOWEST, UI_FONT_FAMILY,
     WAITING,
 };
-use crate::review::{Finding, ReviewAgent, Severity};
 use crate::sessions::Tab;
 use crate::sort::SortOrder;
 use crate::strip::{FADE, GAP};
-use crate::terminal::{BlockKind, ExitStatus};
-use crate::worktree_diff::{DiffBase, DiffLineKind};
+use crate::terminal::ExitStatus;
 use crate::{
-    archive_finding, close_search, close_tab, close_tab_list, close_tab_menu, close_telemetry,
-    close_workspace_menu, close_workspace_sort_menu, dismiss_auto_nudge_notice,
-    move_selected_workspace, move_tab_at, move_workspace_at, open_app_settings,
-    open_quick_tab_picker, open_tab, open_tab_menu, open_tab_settings, open_workspace_menu,
-    open_workspace_settings, open_workspace_settings_for, paste_finding, reopen_closed_tab,
-    request_close_workspace, request_close_workspace_at, run_session_review, select,
-    select_diff_file, set_current_tab_sort, set_diff_base, set_review_agent, set_session_view,
+    close_search, close_tab, close_tab_list, close_tab_menu, close_workspace_menu,
+    close_workspace_sort_menu, dismiss_auto_nudge_notice, move_selected_workspace, move_tab_at,
+    move_workspace_at, open_app_settings, open_quick_tab_picker, open_tab, open_tab_menu,
+    open_workspace_menu, open_workspace_settings, open_workspace_settings_for, reopen_closed_tab,
+    request_close_workspace, request_close_workspace_at, select, set_current_tab_sort,
     set_workspace_sort_action, start_again, step_search, telemetry_view, toggle_pin_tab,
-    toggle_pin_workspace, toggle_workspace_sort_menu, update_search_query, AutoNudgeSource, Hangar,
-    Program, Session, SessionView, Shared, Status, Ui, Workspace,
+    toggle_pin_workspace, toggle_workspace_sort_menu, update_search_query, Hangar, Program,
+    Session, Shared, Status, Ui, Workspace,
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
@@ -105,7 +102,7 @@ pub(crate) fn agent_look(program: Program) -> (MaterialSymbol, Color) {
 }
 
 /// How a status looks: its icon and color.
-fn status_look(status: Status) -> (&'static VectorIcon, Color) {
+pub(crate) fn status_look(status: Status) -> (&'static VectorIcon, Color) {
     match status {
         Status::Failed => (MaterialSymbol::Error.icon(), ERROR),
         Status::Waiting => (MaterialSymbol::HourglassEmpty.icon(), WAITING),
@@ -146,7 +143,7 @@ fn styled_text(content: &str, style: Style) -> V {
     View::new(Node::new(Role::Text, content).text(content).styled(style))
 }
 
-fn type_style(size: f32, color: Color, family: &str) -> Style {
+pub(crate) fn type_style(size: f32, color: Color, family: &str) -> Style {
     let line = match size {
         size if size >= 14. => 20.,
         size if size >= 13. => 18.,
@@ -272,11 +269,12 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
     if let Some(login) = crate::profile_view::login_view(app, state, ui) {
         return login;
     }
-    let body = group(
-        "",
-        Style::row().grow(1.).clip(true),
-        [sidebar(app, state, ui), main_area(app, state, ui)],
-    );
+    // The body gives up height, so that a tall panel cannot push the
+    // shortcut bar out of a low window.
+    let body = Node::new(Role::Group, "")
+        .styled(Style::row().grow(1.).clip(true))
+        .shrink_to_fit_height();
+    let body = View::new(body).children([sidebar(app, state, ui), main_area(app, state, ui)]);
     View::new(
         Node::new(Role::Window, "hangar").id("window").styled(
             Style::column()
@@ -903,15 +901,20 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
             children.push(tab_bar(app, workspace, state, ui));
             match workspace.current() {
                 Some(session) => {
-                    children.push(context_row(app, session, state, ui));
+                    let mut body = vec![context_row(app, session, state, ui)];
                     if app.telemetry_open {
-                        children.push(telemetry_view::panel(app, state, ui));
-                        children.push(gap(4.));
+                        body.push(telemetry_view::panel(app, state, ui));
+                        body.push(gap(4.));
                     } else {
                         if app.search_open {
-                            children.extend(terminal_search_bar(app, state, ui));
+                            body.extend(terminal_search_bar(app, state, ui));
                         }
-                        children.extend(terminal_area(workspace.selected, session, state, ui));
+                        body.extend(terminal_area(workspace.selected, session, state, ui));
+                    }
+                    if app.inspector_shown() {
+                        children.push(beside_inspector(app, session, body, state, ui));
+                    } else {
+                        children.extend(body);
                     }
                 }
                 None => children.push(text(
@@ -928,12 +931,34 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
     // this, many tabs would widen the terminal beyond the window.
     let column = Node::new(Role::Group, "")
         .styled(Style::column().grow(1.).clip(true))
-        .shrink_to_fit_width();
+        .shrink_to_fit_width()
+        .shrink_to_fit_height();
     let main = Node::new(Role::Group, "Sessions")
         .id("main")
         .styled(Style::row().grow(1.).clip(true))
-        .shrink_to_fit_width();
+        .shrink_to_fit_width()
+        .shrink_to_fit_height();
     View::new(main).children([View::new(column).children(children), pad(MARGIN)])
+}
+
+/// The context row and the terminal with the Inspector at their right. Its
+/// top is at the level of the context row.
+fn beside_inspector(app: &Hangar, session: &Session, body: Vec<V>, state: Shared, ui: &Ui) -> V {
+    let column = Node::new(Role::Group, "")
+        .styled(Style::column().grow(1.).clip(true))
+        .shrink_to_fit_width();
+    let panel = Node::new(Role::Group, "")
+        .styled(Style::column().width(Length::Px(inspector::WIDTH)))
+        .shrink_to_fit_height();
+    let panel = View::new(panel).children([inspector::panel(app, session, state, ui), gap(4.)]);
+    let row = Node::new(Role::Group, "")
+        .styled(Style::row().grow(1.).clip(true))
+        .shrink_to_fit_height();
+    View::new(row).children([
+        View::new(column).children(body),
+        pad(inspector::SPACE),
+        panel,
+    ])
 }
 
 /// A block above the terminal pane or the pane itself, 8px from the sides.
@@ -1109,13 +1134,9 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
             if let Some(strip) = auto_nudge_strip(session, state) {
                 parts.extend(strip);
             }
-            let body = match session.view {
-                SessionView::Chat => Live::view(&live, session.tty_parent.is_none(), move || {
-                    state.0.with(|hangar| hangar.filter_focused.set(false));
-                }),
-                SessionView::Diff => worktree_diff_pane(session, state, ui),
-                SessionView::Review => worktree_review_pane(session, state, ui),
-            };
+            let body = Live::view(&live, session.tty_parent.is_none(), move || {
+                state.0.with(|hangar| hangar.filter_focused.set(false));
+            });
             parts.extend(pane(body));
             parts
         }
@@ -1141,339 +1162,6 @@ fn banner_inset(banner: V) -> [V; 2] {
     )
     .children([banner]);
     [inset(Style::row(), wrap), gap(8.)]
-}
-
-/// `Chat | Diff | Review` segmented control in the session header for git-backed tabs.
-fn view_switcher(active: SessionView, state: Shared, ui: &Ui) -> V {
-    let [chat_btn, diff_btn, review_btn] = [
-        (SessionView::Chat, "view-chat", "Chat"),
-        (SessionView::Diff, "view-diff", "Diff"),
-        (SessionView::Review, "view-review", "Review"),
-    ]
-    .map(|(mode, id, label)| {
-        let selected = active == mode;
-        let (bg, fg) = if selected {
-            (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
-        } else {
-            (Color::TRANSPARENT, ON_SURFACE_VARIANT)
-        };
-        let style = Style::row()
-            .height(Length::Px(24.))
-            .radius(999.)
-            .align(Align::Center)
-            .background(bg)
-            .state_layer(ON_SURFACE);
-        control(
-            id,
-            label,
-            style,
-            [pad(10.), medium(label, 11., fg), pad(10.)],
-        )
-        .on_press(set_session_view(state, ui, mode))
-    });
-    group(
-        "Session views",
-        Style::row()
-            .height(Length::Px(28.))
-            .radius(999.)
-            .gap(2.)
-            .align(Align::Center)
-            .background(SURFACE_HIGH),
-        [pad(2.), chat_btn, diff_btn, review_btn, pad(2.)],
-    )
-}
-
-/// Lock-free Live Diff pane (Stitch screen `20ced9b394b34990808e370208220a66`).
-fn worktree_diff_pane(session: &Session, state: Shared, ui: &Ui) -> V {
-    let [head_btn, merge_btn] = [
-        (DiffBase::Head, "diff-base-head", "Base: HEAD"),
-        (DiffBase::MergeBase, "diff-base-merge", "main (merge-base)"),
-    ]
-    .map(|(base, id, label)| {
-        let selected = session.diff_base == base;
-        let (bg, fg) = if selected {
-            (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
-        } else {
-            (SURFACE_HIGH, ON_SURFACE_VARIANT)
-        };
-        text_button(id, label, bg, fg).on_press(set_diff_base(state, ui, base))
-    });
-
-    let summary_text = match &session.diff {
-        Some(diff) => format!(
-            "+{} −{} across {} files",
-            diff.total_additions,
-            diff.total_deletions,
-            diff.files.len()
-        ),
-        None => "No diff loaded".to_owned(),
-    };
-    let refresh = text_button("diff-refresh", "Refresh", SURFACE_HIGH, ON_SURFACE)
-        .on_press(set_session_view(state, ui, SessionView::Diff));
-    let toolbar = group(
-        "Diff toolbar",
-        Style::row()
-            .height(Length::Px(40.))
-            .gap(8.)
-            .align(Align::Center),
-        [
-            head_btn,
-            merge_btn,
-            mono("Lock-free · GIT_OPTIONAL_LOCKS=0", 11., OUTLINE),
-            spacer(),
-            mono(&summary_text, 12., ON_SURFACE_VARIANT),
-            refresh,
-        ],
-    );
-
-    let (file_rows, diff_rows) = match &session.diff {
-        Some(diff) if !diff.files.is_empty() => {
-            let files: Vec<V> = diff
-                .files
-                .iter()
-                .enumerate()
-                .map(|(i, file)| {
-                    let selected = diff.selected_file.as_deref() == Some(file.path.as_str());
-                    let bg = if selected {
-                        SECONDARY_CONTAINER
-                    } else {
-                        Color::TRANSPARENT
-                    };
-                    let fg = if selected {
-                        ON_SECONDARY_CONTAINER
-                    } else {
-                        ON_SURFACE
-                    };
-                    let stats = format!("+{} -{}", file.additions, file.deletions);
-                    control(
-                        &format!("diff-file-{i}"),
-                        &file.path,
-                        Style::row()
-                            .height(Length::Px(32.))
-                            .radius(8.)
-                            .gap(6.)
-                            .align(Align::Center)
-                            .background(bg)
-                            .state_layer(ON_SURFACE),
-                        [
-                            pad(8.),
-                            mono(file.status.badge(), 11., WAITING),
-                            mono(&file.path, 12., fg),
-                            spacer(),
-                            mono(&stats, 11., ON_SURFACE_VARIANT),
-                            pad(8.),
-                        ],
-                    )
-                    .on_press(select_diff_file(state, ui, file.path.clone()))
-                })
-                .collect();
-            let lines: Vec<V> = diff
-                .diff_lines
-                .iter()
-                .map(|line| {
-                    let (fg, bg) = match line.kind {
-                        DiffLineKind::Added => (DONE, Color(18, 51, 33, 255)),
-                        DiffLineKind::Removed => (ERROR, Color(59, 22, 27, 255)),
-                        DiffLineKind::Hunk => (PRIMARY, Color(30, 58, 74, 255)),
-                        DiffLineKind::Header => (ON_SURFACE_VARIANT, Color::TRANSPARENT),
-                        DiffLineKind::Context => (ON_SURFACE, Color::TRANSPARENT),
-                    };
-                    group(
-                        "",
-                        Style::row()
-                            .height(Length::Px(20.))
-                            .align(Align::Center)
-                            .background(bg),
-                        [pad(8.), mono(&line.text, 12., fg)],
-                    )
-                })
-                .collect();
-            (files, lines)
-        }
-        _ => (
-            vec![text("Working tree is clean.", 12., ON_SURFACE_VARIANT)],
-            vec![text(
-                "No changes against selected base.",
-                12.,
-                ON_SURFACE_VARIANT,
-            )],
-        ),
-    };
-
-    let rail = View::new(
-        Node::new(Role::Group, "Changed files")
-            .id("diff-file-rail")
-            .styled(
-                Style::column()
-                    .width(Length::Px(248.))
-                    .gap(4.)
-                    .padding(8.)
-                    .radius(12.)
-                    .clip(true)
-                    .background(SURFACE_HIGH),
-            ),
-    )
-    .children(file_rows);
-    let viewer = View::new(
-        Node::new(Role::Group, "Diff content")
-            .id("diff-content")
-            .styled(
-                Style::column()
-                    .grow(1.)
-                    .gap(1.)
-                    .padding(8.)
-                    .radius(12.)
-                    .clip(true)
-                    .background(SURFACE_LOWEST),
-            ),
-    )
-    .children(diff_rows);
-    let split = group(
-        "",
-        Style::row().grow(1.).gap(12.).clip(true),
-        [rail, viewer],
-    );
-
-    View::new(
-        Node::new(Role::Group, "Worktree Diff")
-            .id("worktree-diff-pane")
-            .styled(pane_style().padding(16.).gap(12.)),
-    )
-    .children([toolbar, split])
-}
-
-/// Agent-agnostic Code Review pane (Stitch screen `5ceed44fb5d34ff791f6e8ff953f9d92`).
-fn worktree_review_pane(session: &Session, state: Shared, ui: &Ui) -> V {
-    let [claude_btn, codex_btn, agy_btn] = [
-        (ReviewAgent::Claude, "review-agent-claude"),
-        (ReviewAgent::Codex, "review-agent-codex"),
-        (ReviewAgent::Agy, "review-agent-agy"),
-    ]
-    .map(|(agent, id)| {
-        let selected = session.review.agent == agent;
-        let (bg, fg) = if selected {
-            (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
-        } else {
-            (SURFACE_HIGH, ON_SURFACE_VARIANT)
-        };
-        text_button(id, agent.label(), bg, fg).on_press(set_review_agent(state, agent))
-    });
-
-    let archived_label = format!("Archived ({})", session.review.archived_count());
-    let run_btn = text_button("review-run", "Run Review", PRIMARY, SURFACE_LOWEST)
-        .on_press(run_session_review(state, ui));
-    let toolbar = group(
-        "Review toolbar",
-        Style::row()
-            .height(Length::Px(40.))
-            .gap(8.)
-            .align(Align::Center),
-        [
-            claude_btn,
-            codex_btn,
-            agy_btn,
-            mono(session.review.agent.badge(), 11., OUTLINE),
-            spacer(),
-            text(&archived_label, 12., ON_SURFACE_VARIANT),
-            run_btn,
-        ],
-    );
-
-    let mut body_items: Vec<V> = Vec::new();
-    if let Some(err) = &session.review.error {
-        body_items.push(
-            BannerView::new("review-error", err)
-                .severity(BannerSeverity::Error)
-                .symbol(MaterialSymbol::Error)
-                .build(dialog_theme()),
-        );
-    }
-    let active = session.review.active_findings();
-    if active.is_empty() {
-        body_items.push(text(
-            "No active review findings. Click Run Review to analyze this worktree read-only.",
-            13.,
-            ON_SURFACE_VARIANT,
-        ));
-    } else {
-        for finding in active {
-            body_items.push(finding_card(finding, state, ui));
-        }
-    }
-
-    let list = group("", Style::column().grow(1.).gap(10.).clip(true), body_items);
-    View::new(
-        Node::new(Role::Group, "Code Review")
-            .id("worktree-review-pane")
-            .styled(pane_style().padding(16.).gap(12.)),
-    )
-    .children([toolbar, list])
-}
-
-fn finding_card(finding: &Finding, state: Shared, ui: &Ui) -> V {
-    let (sev_fg, sev_bg) = match finding.severity {
-        Severity::High => (ERROR, Color(147, 0, 10, 255)),
-        Severity::Medium => (WAITING, Color(72, 48, 16, 255)),
-        Severity::Low => (PRIMARY, Color(18, 52, 72, 255)),
-    };
-    let sev_pill = group(
-        "",
-        Style::row()
-            .height(Length::Px(20.))
-            .radius(999.)
-            .align(Align::Center)
-            .background(sev_bg),
-        [
-            pad(8.),
-            medium(finding.severity.label(), 11., sev_fg),
-            pad(8.),
-        ],
-    );
-    let loc = finding.location();
-    let header = group(
-        "",
-        Style::row().gap(8.).align(Align::Center),
-        [
-            sev_pill,
-            mono(&loc, 12., ON_SURFACE_VARIANT),
-            medium(&finding.title, 13., ON_SURFACE),
-        ],
-    );
-    let archive_btn = text_button(
-        &format!("finding-archive-{}", finding.id),
-        "Archive",
-        Color::TRANSPARENT,
-        ON_SURFACE_VARIANT,
-    )
-    .on_press(archive_finding(state, finding.id));
-    let paste_btn = text_button(
-        &format!("finding-paste-{}", finding.id),
-        "Paste to Chat",
-        SECONDARY_CONTAINER,
-        ON_SECONDARY_CONTAINER,
-    )
-    .on_press(paste_finding(state, ui, finding.clone()));
-    let actions = group(
-        "",
-        Style::row().gap(8.).align(Align::Center),
-        [spacer(), archive_btn, paste_btn],
-    );
-    View::new(
-        Node::new(Role::Group, &finding.title)
-            .id(format!("finding-{}", finding.id))
-            .styled(
-                Style::column()
-                    .padding(12.)
-                    .radius(12.)
-                    .gap(6.)
-                    .background(SURFACE_HIGH),
-            ),
-    )
-    .children([
-        header,
-        text(&finding.rationale, 12., ON_SURFACE_VARIANT),
-        actions,
-    ])
 }
 
 /// MD3 Compact inline auto-nudge banner (Stitch Screen `8aa7466daae548b5a076f6df17113f1a`):
@@ -2152,8 +1840,36 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
 }
 
 fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
-    let mut parts = vec![mono(&session.folder, 12., ON_SURFACE_VARIANT)];
-    if let Some(branch) = &session.branch {
+    // What the window, the sidebar, the margin and the panel leave.
+    let panel = if app.inspector_shown() {
+        inspector::WIDTH + inspector::SPACE
+    } else {
+        0.
+    };
+    let width = app.window.0 - SIDEBAR_WIDTH - MARGIN - panel;
+    // A column of the two texts is 8px or less; the rest is for the button,
+    // the sides and the branch chip.
+    let columns = ((width - 24. - 40. - 24.) / 8.).max(16.) as usize;
+    let branch = session
+        .branch
+        .as_deref()
+        .map(|branch| (branch, inspector::one_line(branch, (columns / 3).min(30))));
+    let profile = (!app.profile.native()).then(|| {
+        format!(
+            "{} · {}",
+            crate::hive_view::short(&app.profile.name, 14),
+            session.auth_source.label()
+        )
+    });
+    let taken = branch.as_ref().map_or(0, |(_, shown)| shown.width() + 1)
+        + profile.as_ref().map_or(0, |label| label.width() + 1);
+    let folder = inspector::path_end(&session.folder, columns.saturating_sub(taken));
+    let mut parts = vec![View::new(
+        Node::new(Role::Text, &session.folder)
+            .text(folder.as_str())
+            .styled(type_style(12., ON_SURFACE_VARIANT, FONT_FAMILY)),
+    )];
+    if let Some((branch, shown)) = branch {
         let style = Style::row()
             .height(Length::Px(24.))
             .radius(8.)
@@ -2166,17 +1882,10 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
                     .id("info-branch")
                     .styled(style),
             )
-            .children([pad(10.), medium(branch, 11., ON_SURFACE), pad(10.)]),
+            .children([pad(10.), medium(&shown, 11., ON_SURFACE), pad(10.)]),
         );
-        parts.push(pad(8.));
-        parts.push(view_switcher(session.view, state, ui));
     }
-    if !app.profile.native() {
-        let label = format!(
-            "{} · {}",
-            crate::hive_view::short(&app.profile.name, 14),
-            session.auth_source.label()
-        );
+    if let Some(label) = profile {
         parts.push(pad(6.));
         parts.push(
             control(
@@ -2199,248 +1908,21 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
             )),
         );
     }
-    let (agent_sym, agent_color) = agent_look(session.program);
-    let agent_style = Style::row()
-        .height(Length::Px(24.))
-        .radius(8.)
-        .gap(4.)
-        .align(Align::Center)
-        .background(SURFACE_HIGH);
-    parts.push(pad(4.));
-    parts.push(
-        View::new(
-            Node::new(Role::Group, session.program.label())
-                .id("info-agent")
-                .styled(agent_style),
-        )
-        .children([
-            pad(6.),
-            symbol("info-agent-icon", agent_sym, agent_color),
-            medium(session.program.label(), 11., agent_color),
-            pad(8.),
-        ]),
-    );
-    if let Some(session_name) = session
-        .session_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let name_style = Style::row()
-            .height(Length::Px(24.))
-            .radius(8.)
-            .gap(4.)
-            .align(Align::Center)
-            .background(SECONDARY_CONTAINER);
-        parts.push(pad(4.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, session_name)
-                    .id("info-session-name")
-                    .styled(name_style),
-            )
-            .children([
-                pad(6.),
-                symbol("info-session-name-icon", MaterialSymbol::Label, PRIMARY),
-                medium(session_name, 11., ON_SECONDARY_CONTAINER),
-                pad(8.),
-            ]),
-        );
-    }
-    let session_id = session
-        .live
-        .map_or_else(|| "0".to_owned(), |id| id.to_string());
-    let active_cmds = app
-        .telemetry
-        .as_ref()
-        .map_or(0, |snap| snap.active_cmds_for(&session_id));
-    if active_cmds > 0 {
-        let cmds_label = if active_cmds == 1 {
-            "1 active cmd".to_owned()
-        } else {
-            format!("{active_cmds} active cmds")
-        };
-        let style = Style::row()
-            .height(Length::Px(24.))
-            .radius(8.)
-            .align(Align::Center)
-            .background(SECONDARY_CONTAINER);
-        parts.push(pad(4.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &cmds_label)
-                    .id("info-active-cmds")
-                    .styled(style),
-            )
-            .children([
-                pad(8.),
-                medium(&cmds_label, 11., ON_SECONDARY_CONTAINER),
-                pad(8.),
-            ]),
-        );
-    }
-    let live_id = session.live.unwrap_or(0);
-    if let Some(tree_badge) = app
-        .sys_metrics
-        .as_ref()
-        .and_then(|sys| sys.session(live_id))
-        .and_then(crate::sys_metrics::format_session_badge)
-    {
-        let style = Style::row()
-            .height(Length::Px(24.))
-            .radius(8.)
-            .align(Align::Center)
-            .background(SURFACE_HIGH);
-        parts.push(pad(4.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &tree_badge)
-                    .id("info-sys-tree")
-                    .styled(style),
-            )
-            .children([pad(8.), mono(&tree_badge, 11., ON_SURFACE_VARIANT), pad(8.)]),
-        );
-    }
-    if let Some(kind) = session.block_kind {
-        let (fg, bg) = match kind {
-            BlockKind::Permission => (Color(255, 185, 95, 255), Color(72, 48, 16, 255)),
-            BlockKind::Question => (Color(56, 189, 248, 255), Color(18, 52, 72, 255)),
-            BlockKind::Auth => (Color(221, 184, 255, 255), Color(58, 34, 82, 255)),
-        };
-        parts.push(pad(6.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, kind.label())
-                    .id("osc7501-kind")
-                    .styled(
-                        Style::row()
-                            .height(Length::Px(22.))
-                            .radius(999.)
-                            .align(Align::Center)
-                            .background(bg),
-                    ),
-            )
-            .children([pad(8.), medium(kind.label(), 11., fg), pad(8.)]),
-        );
-    }
-    if let Some(summary) = &session.task_summary {
-        let label = match session.progress {
-            Some(pct) => format!("{summary} ({}%)", pct.min(100)),
-            None => summary.clone(),
-        };
-        parts.push(pad(8.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &label)
-                    .id("info-task-summary")
-                    .styled(Style::row().align(Align::Center).clip(true)),
-            )
-            .children([text(&label, 12., ON_SURFACE)]),
-        );
-    } else if let Some(pct) = session.progress {
-        let label = format!("{}%", pct.min(100));
-        parts.push(pad(8.));
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &label)
-                    .id("osc7501-progress")
-                    .styled(Style::row().align(Align::Center)),
-            )
-            .children([mono(&label, 11., ON_SURFACE_VARIANT)]),
-        );
-    }
-    let (art, color, label) = state_of(session, tab_of(session, ui).as_ref());
-    let label_color = if color == ERROR {
-        ERROR
-    } else {
-        ON_SURFACE_VARIANT
-    };
     parts.push(spacer());
-    if session.subtasks > 0 {
-        let subtasks_label = if session.subtasks == 1 {
-            "1 sub-task".to_owned()
-        } else {
-            format!("{} sub-tasks", session.subtasks)
-        };
-        parts.push(
-            View::new(
-                Node::new(Role::Group, &subtasks_label)
-                    .id("osc7501-subtasks")
-                    .styled(
-                        Style::row()
-                            .height(Length::Px(22.))
-                            .radius(999.)
-                            .align(Align::Center)
-                            .background(SECONDARY_CONTAINER),
-                    ),
-            )
-            .children([
-                pad(8.),
-                text(&subtasks_label, 11., ON_SECONDARY_CONTAINER),
-                pad(8.),
-            ]),
-        );
-        parts.push(pad(8.));
-    }
-    let tab_idx = app.current().map_or(0, |ws| ws.selected);
-    let (auto_eff, auto_src) = app.resolve_auto_nudge(app.selected, tab_idx);
-    let auto_label = match (auto_eff, auto_src) {
-        (true, AutoNudgeSource::Tab) => "Auto-Ask · ON",
-        (false, AutoNudgeSource::Tab) => "Auto-Ask · OFF",
-        (true, AutoNudgeSource::Profile) => "Auto-Ask · Profile (ON)",
-        (false, AutoNudgeSource::Profile) => "Auto-Ask · Profile (OFF)",
-        (true, _) => "Auto-Ask · Inherit (ON)",
-        (false, _) => "Auto-Ask · Inherit (OFF)",
-    };
-    let (auto_bg, auto_fg, bolt_color) = if auto_eff {
-        (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER, PRIMARY)
-    } else {
-        (SURFACE_HIGH, ON_SURFACE_VARIANT, ON_SURFACE_VARIANT)
-    };
-    let auto_pill = control(
-        "info-auto-nudge",
-        "Tab settings",
-        Style::row()
-            .height(Length::Px(26.))
-            .radius(13.)
-            .gap(4.)
-            .align(Align::Center)
-            .background(auto_bg)
-            .foreground(auto_fg)
-            .state_layer(auto_fg),
-        [
-            pad(8.),
-            symbol("info-auto-nudge-icon", MaterialSymbol::Bolt, bolt_color),
-            medium(auto_label, 11., auto_fg),
-            pad(8.),
-        ],
-    )
-    .on_press(open_tab_settings(state, ui));
-    if session.tty_parent.is_none() {
-        parts.push(auto_pill);
-        parts.push(pad(8.));
-    }
-    parts.push(inline(
-        6.,
-        [
-            icon("info-status", art, color),
-            text(&label, 12., label_color),
-        ],
-    ));
-    if app.telemetry_open {
-        parts.push(pad(8.));
-        parts.push(
-            text_button(
-                "telemetry-close",
-                "Back to Terminal",
-                SECONDARY_CONTAINER,
-                ON_SECONDARY_CONTAINER,
-            )
-            .on_press(close_telemetry(state, ui)),
-        );
-    }
-    bar("Session", "info", 36., 12., parts)
+    parts.push(inspector::toggle_button(app, state, ui));
+    let style = Style::row()
+        .height(Length::Px(36.))
+        .align(Align::Center)
+        .clip(true);
+    let row = Node::new(Role::Group, "Session")
+        .id("info")
+        .styled(style)
+        .shrink_to_fit_width();
+    View::new(row).children([pad(12.)].into_iter().chain(parts).chain([pad(12.)]))
 }
+
+/// Below this width the shortcut bar shows the short list.
+const NARROW: f32 = 1000.;
 
 fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
     let mut hint_pairs = vec![
@@ -2450,7 +1932,12 @@ fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
         ("⌘1-9", "Workspace"),
         ("⌘J", "Next waiting"),
         ("⌘F", "Find"),
+        ("⌘I", "Inspector"),
     ];
+    // A narrow window has no room for all of them beside the size.
+    if app.window.0 < NARROW {
+        hint_pairs.retain(|(keys, _)| ["⌘T", "⌘P", "⌘J", "⌘I"].contains(keys));
+    }
     if app.telemetry_open {
         hint_pairs.push(("Esc", "Terminal"));
     } else if app.search_open {

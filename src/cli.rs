@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::sort::SortOrder;
+use crate::tab_id::TabRef;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1199,7 +1200,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
 }
 
 fn parse_tab_id_only(args: &[String], method: &'static str, verb: &str) -> Result<Command, String> {
-    let mut session_id: Option<u64> = None;
+    let mut session_id: Option<Value> = None;
     let mut json_out = false;
 
     for arg in args {
@@ -1235,7 +1236,7 @@ fn parse_tab_id_only(args: &[String], method: &'static str, verb: &str) -> Resul
 
 fn parse_tab_close(args: &[String]) -> Result<Command, String> {
     const USAGE: &str = "hangar tab close <id> [--force] [--json]";
-    let mut session_id: Option<u64> = None;
+    let mut session_id: Option<Value> = None;
     let mut force = false;
     let mut json_out = false;
 
@@ -1263,7 +1264,7 @@ fn parse_tab_close(args: &[String]) -> Result<Command, String> {
     let session_id =
         session_id.ok_or_else(|| format!("missing required argument <id>. Usage: {USAGE}"))?;
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), Value::from(session_id));
+    params.insert("session_id".to_owned(), session_id);
     if force {
         params.insert("force".to_owned(), Value::Bool(true));
     }
@@ -1297,7 +1298,7 @@ fn parse_tab_no_args(args: &[String], method: &'static str, verb: &str) -> Resul
 
 fn parse_tab_pin(args: &[String], unpin_default: bool) -> Result<Command, String> {
     let verb = if unpin_default { "unpin" } else { "pin" };
-    let mut session_id: Option<u64> = None;
+    let mut session_id: Option<Value> = None;
     let mut pinned: Option<bool> = Some(!unpin_default);
     let mut json_out = false;
 
@@ -1343,7 +1344,7 @@ fn parse_tab_pin(args: &[String], unpin_default: bool) -> Result<Command, String
     })?;
 
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), Value::from(session_id));
+    params.insert("session_id".to_owned(), session_id);
     if let Some(pinned) = pinned {
         params.insert("pinned".to_owned(), Value::Bool(pinned));
     }
@@ -1357,7 +1358,7 @@ fn parse_tab_pin(args: &[String], unpin_default: bool) -> Result<Command, String
 
 fn parse_tab_move(args: &[String]) -> Result<Command, String> {
     const USAGE: &str = "hangar tab move <id> (--left | --right | --to <index>) [--json]";
-    let mut session_id: Option<u64> = None;
+    let mut session_id: Option<Value> = None;
     let mut delta: Option<isize> = None;
     let mut target: Option<usize> = None;
     let mut json_out = false;
@@ -1427,7 +1428,7 @@ fn parse_tab_move(args: &[String]) -> Result<Command, String> {
     let session_id =
         session_id.ok_or_else(|| format!("missing required argument <id>. Usage: {USAGE}"))?;
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), Value::from(session_id));
+    params.insert("session_id".to_owned(), session_id);
     match (delta, target) {
         (Some(d), None) => {
             params.insert("delta".to_owned(), Value::from(d));
@@ -1512,7 +1513,7 @@ fn parse_tab_sort(args: &[String], default_ws: Option<&str>) -> Result<Command, 
 }
 
 fn parse_tab_read(args: &[String]) -> Result<Command, String> {
-    let mut session_id: Option<u64> = None;
+    let mut session_id: Option<Value> = None;
     let mut lines: Option<usize> = None;
     let mut json_out = false;
     let mut i = 0;
@@ -1556,7 +1557,7 @@ fn parse_tab_read(args: &[String]) -> Result<Command, String> {
     })?;
 
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), Value::from(session_id));
+    params.insert("session_id".to_owned(), session_id);
     if let Some(lines) = lines {
         params.insert("lines".to_owned(), Value::from(lines));
     }
@@ -1569,7 +1570,7 @@ fn parse_tab_read(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_tab_send(args: &[String]) -> Result<Command, String> {
-    let mut session_id: Option<u64> = None;
+    let mut session_id: Option<Value> = None;
     let mut text: Option<String> = None;
     let mut no_enter = false;
     let mut paste = false;
@@ -1625,7 +1626,7 @@ fn parse_tab_send(args: &[String]) -> Result<Command, String> {
     })?;
 
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), Value::from(session_id));
+    params.insert("session_id".to_owned(), session_id);
     params.insert("text".to_owned(), Value::String(text));
     if no_enter {
         params.insert("enter".to_owned(), Value::Bool(false));
@@ -1667,9 +1668,19 @@ fn set_workspace_once(
     Ok(())
 }
 
-fn parse_session_id(raw: &str, verb: &str) -> Result<u64, String> {
-    raw.parse::<u64>().map_err(|_| {
-        format!("invalid session id '{raw}' for 'hangar tab {verb}': expected a positive integer.")
+fn parse_session_id(raw: &str, verb: &str) -> Result<Value, String> {
+    tab_value(raw).ok_or_else(|| {
+        format!(
+            "invalid session id '{raw}' for 'hangar tab {verb}': expected a positive integer or a tab id."
+        )
+    })
+}
+
+/// A tab `<id>` as the control plane takes it: a number or a tab id.
+fn tab_value(raw: &str) -> Option<Value> {
+    Some(match TabRef::parse(raw)? {
+        TabRef::Number(number) => Value::from(number),
+        TabRef::Id(id) => Value::from(id),
     })
 }
 
@@ -1850,7 +1861,7 @@ fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
         }
         "history" => {
             let mut ws: Option<String> = None;
-            let mut session_id: Option<u64> = None;
+            let mut session_id: Option<Value> = None;
             let mut limit: Option<u64> = None;
             let mut json_out = false;
             let mut i = 0;
@@ -1867,8 +1878,7 @@ fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
                     "--session" => {
                         let raw = take_value(rest, &mut i, "--session")?;
                         session_id = Some(
-                            raw.parse::<u64>()
-                                .map_err(|_| format!("invalid --session '{raw}'"))?,
+                            tab_value(&raw).ok_or_else(|| format!("invalid --session '{raw}'"))?,
                         );
                     }
                     "--limit" => {
@@ -1888,7 +1898,7 @@ fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
                 params.insert("workspace".to_owned(), Value::String(w));
             }
             if let Some(id) = session_id {
-                params.insert("session_id".to_owned(), Value::from(id));
+                params.insert("session_id".to_owned(), id);
             }
             if let Some(lim) = limit {
                 params.insert("limit".to_owned(), Value::from(lim));
@@ -2376,6 +2386,7 @@ fn format_tab_status<W: Write>(result: &Value, out: &mut W) {
         "session_id",
         "profile_id",
         "auth_source",
+        "tab_id",
         "workspace",
         "index",
         "name",
@@ -2487,6 +2498,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  hangar msg send <to> <message> [--json]\n",
             "  hangar msg history [--ws <ws>] [--session <id>] [--limit <n>] [--json]\n\n",
             "ENVIRONMENT:\n",
+            "  HANGAR_TAB_ID     Stable UUID of the calling tab\n",
             "  HANGAR_SESSION_ID Numeric ID of the calling tab, independent of focus\n",
             "  HANGAR_SOCKET     Control socket path (default: /tmp/hangar-ctl-<uid>.sock)\n",
             "  HANGAR_WORKSPACE  Default workspace for 'ws update', 'ws discover', 'tab open', and 'tab sort'\n",

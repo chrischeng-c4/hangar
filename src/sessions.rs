@@ -14,6 +14,7 @@ use surface_platform::Clipboard;
 use weave_desktop::{Action, Sender};
 
 use crate::auto_nudge::AutoNudgeNotice;
+use crate::claude_scan::{ScanLoop, Shells};
 use crate::control::ControlServer;
 use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
 use crate::daemon_client::{DaemonClient, DaemonSessionTransport, SubscriptionHandle};
@@ -21,6 +22,7 @@ use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest};
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
+use crate::tab_id;
 use crate::transport::{self, SessionTransport};
 use crate::{
     folder, git_head, look, shown_state, shown_summary, Launch, Program, Reading, Session, Status,
@@ -173,13 +175,15 @@ pub(crate) struct Sessions {
     /// The size of the window, for the dialog.
     viewport: Cell<(f32, f32)>,
     queue: RefCell<Option<Queue<Action>>>,
-    rush_runtime_dir: PathBuf,
+    rush_dirs: Option<rush_bridge::RushDirs>,
     /// Automatic `rush --daemon` supervision & telemetry bridge (initialized on
     /// first non-fallback `rush` shell launch).
     rush: RefCell<Option<RushBridge>>,
     telemetry: Sender<TelemetrySnapshot>,
     /// Native macOS host + per-session process-tree metrics sampler.
     sys_metrics: Option<SysMetricsSampler>,
+    /// The `HANGAR_TAB_ID` of each session, for the process rows of its tab.
+    tab_ids: RefCell<BTreeMap<SessionId, String>>,
     /// Terminal font size applied to newly opened and live sessions.
     font_size: Cell<f32>,
     /// Local Unix-domain-socket control plane server, when active.
@@ -188,6 +192,28 @@ pub(crate) struct Sessions {
     daemon: Option<DaemonRuntime>,
     /// Pending inline Auto-Ask notices pushed by `hangard` awaiting GUI pickup.
     auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>>,
+    /// Finds the Claude session of the daemon-backed tabs.
+    claude_scan: Option<ScanLoop>,
+    /// Set while the last question to `hangard` failed because it is gone.
+    daemon_lost: Cell<bool>,
+}
+
+/// Whether an error means that `hangard` is gone, and not one answer of it.
+fn daemon_gone(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected, NotFound,
+        UnexpectedEof,
+    };
+    matches!(
+        error.kind(),
+        BrokenPipe
+            | ConnectionAborted
+            | ConnectionRefused
+            | ConnectionReset
+            | NotConnected
+            | NotFound
+            | UnexpectedEof
+    )
 }
 
 impl Sessions {
@@ -300,6 +326,24 @@ impl Sessions {
                 daemon_pid,
             })
         });
+        let claude_scan = daemon.as_ref().and_then(|runtime| {
+            let client = Arc::clone(&runtime.client);
+            let shells: Shells = Arc::new(move || {
+                let status = client.status().ok()?;
+                Some(
+                    status
+                        .sessions
+                        .iter()
+                        .filter_map(|info| info.pid.map(|pid| (info.id, pid)))
+                        .collect(),
+                )
+            });
+            let woken = woken.clone();
+            ScanLoop::start(shells, move |id| {
+                let _ = woken.send(id);
+            })
+            .ok()
+        });
         Self {
             background_request: Cell::new(false),
             tabs: RefCell::default(),
@@ -321,14 +365,17 @@ impl Sessions {
             // The daemon assigns increasing IDs from zero. Temporary PTYs
             // are GUI-local even in daemon mode. Keep IDs exact in JSON.
             next_tty: Cell::new((1 << 53) - 1),
-            rush_runtime_dir: rush_bridge::default_runtime_dir(),
+            rush_dirs: rush_bridge::default_dirs(),
             rush: RefCell::new(None),
             telemetry,
             sys_metrics,
+            tab_ids: RefCell::new(BTreeMap::new()),
             font_size: Cell::new(look::FONT_SIZE),
             control_server: None,
             daemon,
             auto_nudge_notices,
+            claude_scan,
+            daemon_lost: Cell::new(false),
         }
     }
 
@@ -337,8 +384,12 @@ impl Sessions {
         self.auto_nudge_notices.lock().ok()?.remove(&id)
     }
 
+    /// The `--dir` of the `rush --daemon` these tabs talk to. Without a
+    /// `HOME` there is none, and the path leads nowhere.
     pub(crate) fn rush_runtime_dir(&self) -> PathBuf {
-        self.rush_runtime_dir.clone()
+        self.rush_dirs
+            .as_ref()
+            .map_or_else(|| PathBuf::from("/dev/null"), |dirs| dirs.daemon.clone())
     }
 
     pub fn is_daemon_connected(&self) -> bool {
@@ -385,12 +436,16 @@ impl Sessions {
     /// Re-attaches an already-running daemon session to a local [`Live`] view.
     pub fn attach_existing(&self, info: &SessionInfo) -> Session {
         let Some(daemon) = &self.daemon else {
-            return Session::new(
+            let mut session = Session::new(
                 &self.shown_folder(&info.folder),
                 info.branch.as_deref(),
                 Program::Shell,
                 Status::Idle,
             );
+            if let Some(id) = &info.tab_id {
+                session.tab_id.clone_from(id);
+            }
+            return session;
         };
         let next = self.next.get().max(info.id + 1);
         self.next.set(next);
@@ -407,6 +462,7 @@ impl Sessions {
             transport,
             self.clipboard.clone(),
         );
+        self.watch_claude(info.id, &live);
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
@@ -416,12 +472,18 @@ impl Sessions {
             fallback: info.fallback.clone(),
         };
         self.tabs.borrow_mut().insert(info.id, tab);
+        if let Some(id) = &info.tab_id {
+            self.tab_ids.borrow_mut().insert(info.id, id.clone());
+        }
         self.sync_sys_roots();
 
         let shown = self.shown_folder(&info.folder);
         let (program, status) = shown_state(info.exit, info.status.as_ref());
         let (task_summary, progress) = shown_summary(info.status.as_ref());
         let mut session = Session::new(&shown, info.branch.as_deref(), program, status);
+        if let Some(id) = &info.tab_id {
+            session.tab_id.clone_from(id);
+        }
         session.live = Some(info.id);
         session.path = Some(info.folder.clone());
         session.exit = info.exit;
@@ -432,6 +494,9 @@ impl Sessions {
         session.task_summary = task_summary;
         session.progress = progress;
         session.subtasks = info.status.as_ref().map_or(0, |r| r.subtasks);
+        session.reported = info.status.is_some();
+        // The daemon keeps no time of the change, so it counts from here.
+        session.status_since = session.reported.then(Instant::now);
         session
     }
 
@@ -443,9 +508,16 @@ impl Sessions {
         let Some(live) = self.live(id) else {
             return;
         };
-        if let Ok(reply) = daemon.client.program_status(id) {
-            live.update_location(reply.folder, reply.branch);
-            live.update_claude(reply.claude);
+        match daemon.client.program_status(id) {
+            Ok(reply) => {
+                self.daemon_lost.set(false);
+                live.update_location(reply.folder, reply.branch);
+            }
+            Err(error) => self.daemon_lost.set(daemon_gone(&error)),
+        }
+        // Output and status of the tab are the moments its Claude session changes.
+        if let Some(scan) = &self.claude_scan {
+            scan.request();
         }
     }
 
@@ -529,6 +601,7 @@ impl Sessions {
         session.session_name = Some("Interactive TTY".into());
         let mut options = options.env("HANGAR_SESSION_ID", id.to_string());
         crate::record_tab_owner(&mut options.env);
+        tab_id::set_in(&mut options.env, &session.tab_id);
         let live = self.start_local(id, options, true)?;
         self.tabs.borrow_mut().insert(
             id,
@@ -545,26 +618,34 @@ impl Sessions {
     /// and `HANGAR_SOCKET` (when the control server is active).
     #[cfg(test)]
     pub fn open(&self, folder: Option<&Path>, workspace_name: Option<&str>) -> Session {
-        self.spawn_bound(folder, workspace_name, true, &Default::default())
+        self.start_in(
+            &tab_id::new(),
+            folder,
+            workspace_name,
+            true,
+            &Default::default(),
+        )
     }
 
     /// Starts a shell in `folder` with explicit initial visibility (`visible =
     /// false` keeps background tabs silent until switched into view).
-    pub fn spawn_bound(
+    pub(crate) fn start_in(
         &self,
+        tab_id: &str,
         folder: Option<&Path>,
         workspace_name: Option<&str>,
         visible: bool,
         binding: &crate::profiles::Binding,
     ) -> Session {
         if self.daemon.is_some() {
-            let mut session = self.open_in_daemon(folder, workspace_name.unwrap_or(""), binding);
+            let mut session =
+                self.open_in_daemon(tab_id, folder, workspace_name.unwrap_or(""), binding);
             session.auth_source = binding.auth_source;
             return session;
         }
         let id = self.next.get();
         self.next.set(id + 1);
-        let tab = match self.start(id, folder, workspace_name, visible, binding) {
+        let tab = match self.start(id, tab_id, folder, workspace_name, visible, binding) {
             Ok(tab) => tab,
             Err(error) => Tab::Failed(error.into()),
         };
@@ -580,8 +661,10 @@ impl Sessions {
             .as_deref()
             .map_or_else(|| "~".to_owned(), |path| self.shown_folder(path));
         self.tabs.borrow_mut().insert(id, tab);
+        self.tab_ids.borrow_mut().insert(id, tab_id.to_owned());
         self.sync_sys_roots();
         let mut session = Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
+        session.tab_id = tab_id.to_owned();
         session.live = Some(id);
         session.path = path;
         session.auth_source = binding.auth_source;
@@ -590,6 +673,7 @@ impl Sessions {
 
     fn open_in_daemon(
         &self,
+        tab_id: &str,
         folder: Option<&Path>,
         workspace: &str,
         binding: &crate::profiles::Binding,
@@ -602,6 +686,7 @@ impl Sessions {
                 launch.options.cwd = folder.to_path_buf();
             }
             crate::ensure_rush_login_arg(&mut launch);
+            tab_id::set_in(&mut launch.options.env, tab_id);
             let mut req = SpawnSessionRequest::from_options(
                 workspace.to_owned(),
                 launch.options,
@@ -614,7 +699,13 @@ impl Sessions {
                 .map_err(|err| err.to_string())
         });
         match result {
-            Ok(info) => self.attach_existing(&info),
+            Ok(info) => {
+                let mut session = self.attach_existing(&info);
+                // Also with an older daemon, which does not send the id back.
+                session.tab_id = tab_id.to_owned();
+                self.tab_ids.borrow_mut().insert(info.id, tab_id.to_owned());
+                session
+            }
             Err(error) => {
                 let id = self.next.get();
                 self.next.set(id + 1);
@@ -626,6 +717,7 @@ impl Sessions {
                 self.tabs.borrow_mut().insert(id, Tab::Failed(error.into()));
                 let mut session =
                     Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
+                session.tab_id = tab_id.to_owned();
                 session.live = Some(id);
                 session.path = path;
                 session
@@ -641,6 +733,7 @@ impl Sessions {
     fn start(
         &self,
         id: SessionId,
+        tab_id: &str,
         folder: Option<&Path>,
         workspace_name: Option<&str>,
         visible: bool,
@@ -670,6 +763,7 @@ impl Sessions {
             .options
             .env
             .push(("HANGAR_SESSION_ID".into(), id.to_string().into()));
+        tab_id::set_in(&mut launch.options.env, tab_id);
         if let Some(ws) = workspace_name.filter(|s| !s.is_empty()) {
             launch
                 .options
@@ -680,7 +774,10 @@ impl Sessions {
         if !launch.fallback && rush_bridge::is_rush_program(&launch.options.program) {
             self.ensure_rush_bridge(&launch.options.program);
             if let Some(bridge) = self.rush.borrow().as_ref() {
-                bridge.inject_session_env(id, &mut launch.options);
+                let rush = launch.options.program.clone();
+                if let Err(err) = bridge.prepare_session(&rush, id, &mut launch.options) {
+                    eprintln!("hangar: rush shims unavailable: {err}");
+                }
             }
         }
         binding.prepare_shell(&mut launch.options)?;
@@ -712,14 +809,46 @@ impl Sessions {
             return;
         }
         let tx = self.telemetry.clone();
-        let runtime_dir = self.rush_runtime_dir.clone();
-        if let Ok(bridge) =
-            RushBridge::start(rush_program.to_path_buf(), runtime_dir, move |snap| {
+        let Some(dirs) = self.rush_dirs.clone() else {
+            eprintln!("hangar: rush shims unavailable: HOME is not set");
+            return;
+        };
+        if let Ok(bridge) = RushBridge::start_with(
+            rush_program.to_path_buf(),
+            dirs,
+            rush_bridge::REPAIR_INTERVAL,
+            move |snap| {
                 tx.send(snap);
-            })
-        {
+            },
+        ) {
             *self.rush.borrow_mut() = Some(bridge);
         }
+    }
+
+    /// Test seam: reads the Claude session files of this folder.
+    #[cfg(test)]
+    pub(crate) fn set_claude_sessions_dir(&self, dir: PathBuf) {
+        if let Some(scan) = &self.claude_scan {
+            scan.scanner().set_dir(dir);
+        }
+    }
+
+    /// Puts a daemon-backed tab under the Claude scanner, and asks for a pass.
+    fn watch_claude(&self, id: SessionId, live: &Live) {
+        if let Some(scan) = &self.claude_scan {
+            scan.scanner().register(id, live.claude_slot());
+            scan.request();
+        }
+    }
+
+    /// Whether the daemon could not be asked lately. While it is so, the
+    /// window keeps the Claude ids of its tabs: the shells end with the daemon.
+    pub fn daemon_unreachable(&self) -> bool {
+        self.daemon_lost.get()
+            || self
+                .claude_scan
+                .as_ref()
+                .is_some_and(|scan| scan.scanner().unreachable())
     }
 
     pub fn set_telemetry_open(&self, open: bool) {
@@ -737,16 +866,46 @@ impl Sessions {
         let Some(sampler) = &self.sys_metrics else {
             return;
         };
-        let roots: Vec<(SessionId, u32)> = self
-            .tabs
-            .borrow()
+        let tabs = self.tabs.borrow();
+        let tab_ids = self.tab_ids.borrow();
+        let roots: Vec<(SessionId, u32)> = tabs
             .iter()
             .filter_map(|(&id, tab)| match tab {
                 Tab::Running { live, .. } => live.pid().map(|pid| (id, pid)),
                 Tab::Failed(_) => None,
             })
             .collect();
+        let process_roots: Vec<crate::processes::TabRoot> = tabs
+            .iter()
+            .filter_map(|(id, tab)| match tab {
+                Tab::Running { live, .. } => Some((id, live.pid()?)),
+                Tab::Failed(_) => None,
+            })
+            .filter_map(|(id, pid)| {
+                Some(crate::processes::TabRoot {
+                    tab_id: tab_ids.get(id)?.clone(),
+                    pid,
+                })
+            })
+            .collect();
         sampler.set_roots(roots);
+        sampler.set_process_roots(process_roots);
+    }
+
+    /// Whether the Processes page is open: command text and ports are read
+    /// only then.
+    pub fn set_process_detail(&self, tab: Option<String>) {
+        if let Some(sampler) = &self.sys_metrics {
+            sampler.set_process_detail(tab);
+        }
+    }
+
+    /// The process rows of each tab at the last sampler tick.
+    pub fn processes(&self) -> Vec<crate::processes::TabProcesses> {
+        self.sys_metrics
+            .as_ref()
+            .map(SysMetricsSampler::processes)
+            .unwrap_or_default()
     }
 
     pub fn set_gate(&self, limit: usize) {
@@ -967,6 +1126,7 @@ impl Sessions {
     /// the soft-close pool.
     pub fn hard_close(&self, id: SessionId) {
         self.tty_jobs.borrow_mut().remove(&id);
+        self.tab_ids.borrow_mut().remove(&id);
         let active = self.tabs.borrow_mut().remove(&id);
         let parked = self.parked.borrow_mut().remove(&id).map(|(tab, _)| tab);
         self.sync_sys_roots();
@@ -1110,6 +1270,53 @@ mod tests {
         assert_eq!(parse_picked_path(""), None);
     }
 
+    /// Item 13: closing a tab forgets its tab id, so the map does not grow.
+    #[test]
+    fn closing_a_tab_forgets_its_tab_id() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in = Arc::clone(&ran);
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel::<()>();
+        let _app = weave_desktop::WeaveApp::new(
+            move || {
+                let _ = wake_tx.send(());
+            },
+            move |cx| {
+                let (woken_tx, _woken_rx) = cx.channel::<SessionId>();
+                let (answered_tx, _answered_rx) = cx.channel::<Answer>();
+                let (telem_tx, _telem_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let before_read: BeforeRead = Arc::new(|_, _| {});
+                let sessions = Sessions::new(
+                    || {
+                        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                            .env("PATH", "/usr/bin:/bin");
+                        opts.inherit_env = false;
+                        Ok(Launch {
+                            options: opts,
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    before_read,
+                );
+                let session = sessions.open(Some(Path::new("/tmp")), Some("ws"));
+                let id = session.live.expect("live id");
+                assert!(sessions.tab_ids.borrow().contains_key(&id));
+                sessions.close(id);
+                assert!(!sessions.tab_ids.borrow().contains_key(&id));
+                ran_in.store(true, Ordering::SeqCst);
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+        assert!(ran.load(Ordering::SeqCst), "the window closure did not run");
+    }
+
     #[test]
     fn daemon_backed_sessions_handles_pushes_controls_park_and_reveal() {
         let sock = PathBuf::from(format!("/tmp/hg-sess-cov-{}.sock", std::process::id()));
@@ -1211,7 +1418,8 @@ mod tests {
                     s2,
                     Arc::new(|_, _| {}),
                 );
-                local_sessions.rush_runtime_dir = fake_dir.join("runtime");
+                local_sessions.rush_dirs =
+                    Some(rush_bridge::RushDirs::under(fake_dir.join("runtime")));
                 let rush_tab = local_sessions.open(Some(Path::new("/tmp")), Some("ws-local"));
                 rush_bridge::assert_test_shims(&fake_dir.join("runtime"), &fake_dir.join("rush"));
                 local_sessions.set_telemetry_open(true);
@@ -1231,5 +1439,264 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_file(&sock);
+    }
+
+    /// Polls the tab until its Claude session is `want`, asking the window's
+    /// way: each look is a sync on wake. Gives up after five seconds.
+    fn wait_for_claude(
+        sessions: &Sessions,
+        id: SessionId,
+        want: Option<crate::claude_session::ClaudeSessionInfo>,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            sessions.sync_remote_location(id);
+            let got = sessions.live(id).and_then(|live| live.claude_session());
+            if got == want {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn daemon_tabs_detect_their_claude_session_under_the_shell() {
+        use crate::claude_session::ClaudeSessionInfo;
+
+        let base = PathBuf::from(format!("/tmp/hg-sess-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let claude_dir = base.join("sessions");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let sock = base.join("hangard.sock");
+        let state = Arc::new(crate::daemon::DaemonState::new());
+        let server = crate::daemon::DaemonServer::start_with_state(&sock, Arc::clone(&state))
+            .expect("daemon start");
+        let client = DaemonClient::connect(&sock).expect("daemon connect");
+        let sock_again = sock.clone();
+
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel::<()>();
+        let _app = weave_desktop::WeaveApp::new(
+            move || {
+                let _ = wake_tx.send(());
+            },
+            move |cx| {
+                let (woken_tx, _woken_rx) = cx.channel::<SessionId>();
+                let (answered_tx, _answered_rx) = cx.channel::<Answer>();
+                let (telem_tx, _telem_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let before_read: BeforeRead = Arc::new(|_, _| {});
+                let sessions = Sessions::new_with_daemon(
+                    || {
+                        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                            .env("PATH", "/usr/bin:/bin");
+                        opts.inherit_env = false;
+                        Ok(Launch {
+                            options: opts,
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    Arc::clone(&before_read),
+                    Some(Arc::new(client)),
+                );
+                sessions.set_claude_sessions_dir(claude_dir.clone());
+
+                // Two tabs in the same folder, one of them hidden.
+                let first = sessions
+                    .open(Some(Path::new("/tmp")), Some("ws"))
+                    .live
+                    .expect("first id");
+                let second = sessions
+                    .open(Some(Path::new("/tmp")), Some("ws"))
+                    .live
+                    .expect("second id");
+                sessions.live(first).expect("first live").set_visible(false);
+                let shell = |id: SessionId| {
+                    sessions
+                        .live(id)
+                        .and_then(|live| live.pid())
+                        .expect("shell pid")
+                };
+                let (first_pid, second_pid) = (shell(first), shell(second));
+
+                // Claude starts in each shell: its session file is under the shell.
+                let first_claude = ClaudeSessionInfo {
+                    id: "11111111-aaaa-4bbb-8ccc-000000000001".to_owned(),
+                    name: Some("first".to_owned()),
+                };
+                let second_claude = ClaudeSessionInfo {
+                    id: "22222222-aaaa-4bbb-8ccc-000000000002".to_owned(),
+                    name: None,
+                };
+                std::fs::write(
+                    claude_dir.join(format!("{first_pid}.json")),
+                    br#"{"sessionId":"11111111-aaaa-4bbb-8ccc-000000000001","name":"first"}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    claude_dir.join(format!("{second_pid}.json")),
+                    br#"{"sessionId":"22222222-aaaa-4bbb-8ccc-000000000002"}"#,
+                )
+                .unwrap();
+                assert!(
+                    wait_for_claude(&sessions, first, Some(first_claude.clone())),
+                    "the hidden tab does not know its Claude session"
+                );
+                assert!(
+                    wait_for_claude(&sessions, second, Some(second_claude.clone())),
+                    "the second tab does not know its own Claude session"
+                );
+
+                // Ending Claude in the first tab clears its id; the other stays.
+                std::fs::remove_file(claude_dir.join(format!("{first_pid}.json"))).unwrap();
+                assert!(
+                    wait_for_claude(&sessions, first, None),
+                    "the id of an ended Claude session is kept"
+                );
+                assert_eq!(
+                    sessions.live(second).and_then(|l| l.claude_session()),
+                    Some(second_claude.clone())
+                );
+
+                // The window starts again and attaches the tab that is still running.
+                let again_client = DaemonClient::connect(&sock_again).expect("second connect");
+                let status = again_client.status().expect("daemon status");
+                let info = status
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == second)
+                    .expect("the open tab is listed by the daemon");
+                let (w2, _) = cx.channel::<SessionId>();
+                let (a2, _) = cx.channel::<Answer>();
+                let (t2, _) = cx.channel::<TelemetrySnapshot>();
+                let (s2, _) = cx.channel::<SystemMetrics>();
+                let again = Sessions::new_with_daemon(
+                    || Err("no new session".to_owned()),
+                    Clipboard::memory(),
+                    w2,
+                    a2,
+                    t2,
+                    s2,
+                    before_read,
+                    Some(Arc::new(again_client)),
+                );
+                again.set_claude_sessions_dir(claude_dir.clone());
+                let _attached = again.attach_existing(info);
+                assert!(
+                    wait_for_claude(&again, second, Some(second_claude)),
+                    "an attached tab does not know its Claude session"
+                );
+
+                sessions.close(first);
+                sessions.close(second);
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn stopping_the_daemon_keeps_the_claude_ids_of_its_tabs() {
+        let base = PathBuf::from(format!("/tmp/hg-sess-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let claude_dir = base.join("sessions");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let sock = base.join("hangard.sock");
+        let state = Arc::new(crate::daemon::DaemonState::new());
+        let server = crate::daemon::DaemonServer::start_with_state(&sock, Arc::clone(&state))
+            .expect("daemon start");
+        let client = DaemonClient::connect(&sock).expect("daemon connect");
+
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel::<()>();
+        let _app = weave_desktop::WeaveApp::new(
+            move || {
+                let _ = wake_tx.send(());
+            },
+            move |cx| {
+                let (woken_tx, _woken_rx) = cx.channel::<SessionId>();
+                let (answered_tx, _answered_rx) = cx.channel::<Answer>();
+                let (telem_tx, _telem_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let before_read: BeforeRead = Arc::new(|_, _| {});
+                let sessions = Sessions::new_with_daemon(
+                    || {
+                        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                            .env("PATH", "/usr/bin:/bin");
+                        opts.inherit_env = false;
+                        Ok(Launch {
+                            options: opts,
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    before_read,
+                    Some(Arc::new(client)),
+                );
+                sessions.set_claude_sessions_dir(claude_dir.clone());
+                let id = sessions
+                    .open(Some(Path::new("/tmp")), Some("ws"))
+                    .live
+                    .expect("live id");
+                let pid = sessions.live(id).and_then(|l| l.pid()).expect("shell pid");
+                let file = claude_dir.join(format!("{pid}.json"));
+                std::fs::write(
+                    &file,
+                    br#"{"sessionId":"33333333-aaaa-4bbb-8ccc-000000000003"}"#,
+                )
+                .unwrap();
+                assert!(
+                    wait_for_claude(
+                        &sessions,
+                        id,
+                        Some(crate::claude_session::ClaudeSessionInfo {
+                            id: "33333333-aaaa-4bbb-8ccc-000000000003".to_owned(),
+                            name: None,
+                        }),
+                    ),
+                    "the tab does not know its Claude session"
+                );
+
+                // Stop all: the daemon goes, and Claude's file goes with its shell.
+                sessions.shutdown_all();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let daemon = sessions.daemon.as_ref().expect("daemon");
+                while daemon.client.status().is_ok() {
+                    assert!(Instant::now() < deadline, "the daemon did not stop");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::fs::remove_file(&file).unwrap();
+                // Several passes and wakes later, the id is still there.
+                let until = Instant::now() + Duration::from_millis(2500);
+                while Instant::now() < until {
+                    sessions.sync_remote_location(id);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                assert!(
+                    sessions.daemon_unreachable(),
+                    "the window does not know the daemon is gone"
+                );
+                assert!(
+                    sessions.live(id).and_then(|l| l.claude_session()).is_some(),
+                    "stopping the daemon cleared the Claude id"
+                );
+
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

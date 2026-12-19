@@ -58,6 +58,19 @@ fn read(file: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
+/// `value` without the tab ids, which a file of an older version gets when it
+/// is loaded. Every tab must have one.
+#[track_caller]
+fn without_ids(mut value: Value) -> Value {
+    for workspace in value["workspaces"].as_array_mut().unwrap() {
+        for tab in workspace["tabs"].as_array_mut().unwrap() {
+            let id = tab.as_object_mut().unwrap().remove("tab_id");
+            assert!(id.is_some(), "a tab without an id: {tab}");
+        }
+    }
+    value
+}
+
 /// Waits until the file says what `done` asks for.
 #[track_caller]
 fn saved(file: &Path, what: &str, done: impl Fn(&Value) -> bool) -> Value {
@@ -167,6 +180,39 @@ fn a_restart_brings_back_workspaces_tabs_folders_and_selections() {
     assert_eq!(workspace["selected"], 3);
     assert_eq!(workspace["tabs"].as_array().unwrap().len(), 4);
     assert_eq!(workspace["tabs"][3]["folder"], text(&root.join("api")));
+}
+
+#[test]
+fn a_file_with_view_state_from_an_older_version_still_loads_the_same_windows_and_tabs() {
+    // Older versions could keep the Chat, Diff and Review view of a tab in the
+    // file. Such a file must still load, with the same workspaces and tabs.
+    let (_scratch, root) = scratch("older-views");
+    let file = root.join("workspaces.json");
+    let mut older = two(&root);
+    older["workspaces"][1]["view"] = json!("review");
+    for workspace in older["workspaces"].as_array_mut().unwrap() {
+        for tab in workspace["tabs"].as_array_mut().unwrap() {
+            tab["view"] = json!("diff");
+            tab["diff_base"] = json!("merge-base");
+            tab["review_agent"] = json!("codex");
+        }
+    }
+    put(&file, &older);
+
+    let kept = open(&file);
+    assert_eq!(kept.window.name("workspace-0"), "home");
+    assert_eq!(kept.window.name("workspace-1"), "退款 流程 🚀");
+    assert_eq!(kept.window.name("session-0"), "api");
+    assert_eq!(kept.window.name("session-2"), "web");
+    assert!(kept.window.has("session-2") && !kept.window.has("session-3"));
+    // The tabs show their terminal, not a view that was saved.
+    assert!(!kept.window.has("worktree-diff-pane"));
+    assert!(!kept.window.has("worktree-review-pane"));
+    drop(kept);
+    let after = read(&file).unwrap();
+    assert_eq!(after["workspaces"][0]["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(after["workspaces"][1]["tabs"].as_array().unwrap().len(), 3);
+    assert_eq!(after["workspaces"][1]["name"], "退款 流程 🚀");
 }
 
 #[test]
@@ -388,7 +434,7 @@ fn a_folder_that_is_gone_keeps_its_tab_and_can_be_tried_again() {
     kept.window.press("session-1");
     see(&mut kept.window, 1, &format!("at:{}", text(&root)));
     drop(kept);
-    let value = read(&file).unwrap();
+    let value = without_ids(read(&file).unwrap());
     assert_eq!(value["workspaces"][0]["folder"], text(&gone));
     assert_eq!(value["workspaces"][0]["tabs"], tabs);
 
@@ -437,7 +483,7 @@ fn a_folder_name_that_is_not_utf8_comes_back_unchanged() {
 }
 
 fn assert_migrated(file: &Path, legacy: &Value) {
-    let v2 = read(file).unwrap();
+    let v2 = read(file).map(without_ids).unwrap();
     assert_eq!(v2["version"], 2);
     assert_eq!(v2["profile"]["id"], "default");
     assert_eq!(v2["selected"], legacy["selected"]);
@@ -604,11 +650,10 @@ fn claude_tabs_auto_resume_in_background_and_restore_status_while_plain_shell_st
 
     // Visible Claude tab received `claude --resume <vis_id>` and shows restored status/summary/session_name.
     see(&mut window, 0, &format!("got:claude --resume {vis_id}"));
+    window.inspect();
     let visible_texts = window.texts();
-    assert!(
-        visible_texts.contains("Waiting for reply"),
-        "restored status shown before OSC 7501:\n{visible_texts}"
-    );
+    // Without a report the Inspector shows no state; the tab keeps its own.
+    assert!(!window.has("inspector-status"), "{visible_texts}");
     assert!(
         visible_texts.contains("Approve schema change"),
         "restored task_summary shown before OSC 7501:\n{visible_texts}"
@@ -712,6 +757,7 @@ fn live_status_and_task_summary_persist_and_restore_across_restart() {
         },
         file.clone(),
     );
+    window.inspect();
     window.see("emitted");
     window.wait("waiting status", |w| {
         w.texts().contains("Waiting for reply")
@@ -725,8 +771,10 @@ fn live_status_and_task_summary_persist_and_restore_across_restart() {
     // Reopen with a quiet shell (no OSC 7501 yet): UI immediately restores Waiting + Need review.
     let mut reopened = open(&file);
     reopened.window.see("at:");
+    reopened.window.resize(1280., 800.);
     let texts = reopened.window.texts();
-    assert!(texts.contains("Waiting for reply"), "{texts}");
+    // Without a report there is no state line; the task is kept.
+    assert!(!reopened.window.has("inspector-status"), "{texts}");
     assert!(texts.contains("Need review"), "{texts}");
 }
 

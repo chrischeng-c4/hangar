@@ -11,7 +11,7 @@
 mod support;
 
 use hangar::auto_nudge::AutoNudgeNotice;
-use hangar::{Hangar, Launch, Program, Session, SessionView, Status, Workspace};
+use hangar::{Hangar, Launch, Program, Session, Status, Workspace};
 use surface::{Color, Rect, Role};
 use surface_app::{EditKey, Event, Key, KeyPress, Modifiers, Runtime};
 use surface_wgpu::TextSystem;
@@ -127,6 +127,9 @@ fn settings_segmented_controls_use_compact_md3_with_roving_keyboard_and_checked_
     assert!(h.runtime().dom().by_id("app-settings-dialog").is_none());
 
     // 2. Tab Settings: 3-state Compact SegmentedControl (Inherit | On | Off)
+    h.resize(1280., 680.);
+    h.runtime_mut().activate("inspector-toggle-btn").unwrap();
+    h.draw();
     h.runtime_mut().activate("info-auto-nudge").unwrap();
     h.draw();
     h.draw();
@@ -293,10 +296,8 @@ fn context_menus_flip_within_viewport_near_right_and_bottom_edges_and_support_ty
 }
 
 #[test]
-fn md3_banners_render_auto_nudge_and_review_error_and_dismiss_cleanly() {
+fn md3_banners_render_auto_nudge_and_dismiss_cleanly() {
     let mut session = Session::new("~/dev/hangar", Some("main"), Program::Claude, Status::Done);
-    session.view = SessionView::Review;
-    session.review.error = Some("git worktree review failed".into());
     session.auto_nudge_notice = Some(AutoNudgeNotice {
         reason: "explicit_choice_prompt".into(),
         debounce_ms: 1500,
@@ -483,6 +484,8 @@ fn real_font_segmented_controls_stay_single_line_across_all_dialogs_and_sort_bar
 
     // 3. Tab Settings dialog (Inherit | On | Off) at both desktop 1024px and narrow 400px
     //    (hits 360dp minimum dialog width).
+    runtime.set_viewport(1280., 800.).unwrap();
+    runtime.activate("inspector-toggle-btn").unwrap();
     runtime.activate("info-auto-nudge").unwrap();
     for (win_w, label) in [(1024., "desktop-1024"), (400., "narrow-400")] {
         render_with_fonts(&mut runtime, win_w, 680., &mut ts);

@@ -24,7 +24,7 @@ use crate::daemon::{
 use crate::live::SessionId;
 use crate::rush_bridge::TelemetrySnapshot;
 use crate::terminal::{
-    ExitStatus, KeyboardFlags, MouseMode, Position, ProgramStatus, Size, Snapshot,
+    ExitStatus, KeyboardFlags, MouseMode, Position, ProgramStatus, Prompt, Size, Snapshot,
 };
 use crate::transport::SessionTransport;
 
@@ -183,10 +183,14 @@ impl DaemonClient {
         match conn.call(&req) {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
-                // Never replay shutdown or a possibly accepted pipeline action.
+                // Retry once on transient broken-pipe / reconnect, except for what
+                // may have arrived the first time: Shutdown, a line for the shell
+                // and a pipeline action.
                 if matches!(
                     req,
-                    DaemonRequest::Shutdown | DaemonRequest::Pipeline { .. }
+                    DaemonRequest::Shutdown
+                        | DaemonRequest::TypeAtPrompt { .. }
+                        | DaemonRequest::Pipeline { .. }
                 ) {
                     return Err(first_err);
                 }
@@ -364,6 +368,21 @@ impl DaemonClient {
         }
     }
 
+    /// Whether the shell of the session shows an empty prompt. A daemon of
+    /// an older version does not know the question.
+    pub fn prompt(&self, id: SessionId) -> io::Result<Prompt> {
+        expect_prompt(self.request(DaemonRequest::PromptState { id })?)
+    }
+
+    /// [`crate::terminal::Terminal::type_at_prompt`] in the daemon. It is
+    /// sent once.
+    pub fn type_at_prompt(&self, id: SessionId, line: &str) -> io::Result<Prompt> {
+        expect_prompt(self.request(DaemonRequest::TypeAtPrompt {
+            id,
+            line: line.to_owned(),
+        })?)
+    }
+
     pub fn program_status(&self, id: SessionId) -> io::Result<ProgramStatusReply> {
         match self.request(DaemonRequest::ProgramStatus { id })? {
             DaemonResponse::ProgramStatus(reply) => Ok(reply),
@@ -500,6 +519,20 @@ fn expect_ok(resp: DaemonResponse) -> io::Result<()> {
     }
 }
 
+fn expect_prompt(response: DaemonResponse) -> io::Result<Prompt> {
+    match response {
+        DaemonResponse::Prompt { prompt } => Ok(prompt),
+        DaemonResponse::Error { message } if message.starts_with("invalid request") => {
+            Ok(Prompt::Unsupported)
+        }
+        DaemonResponse::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected prompt response: {other:?}"),
+        )),
+    }
+}
+
 fn empty_snapshot() -> Snapshot {
     Snapshot {
         size: Size {
@@ -553,6 +586,14 @@ impl DaemonSessionTransport {
 }
 
 impl SessionTransport for DaemonSessionTransport {
+    fn prompt(&self) -> Prompt {
+        self.client.prompt(self.id).unwrap_or(Prompt::Unsure)
+    }
+
+    fn type_at_prompt(&self, line: &str) -> io::Result<Prompt> {
+        self.client.type_at_prompt(self.id, line)
+    }
+
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
         self.client.write_user(self.id, bytes)
     }

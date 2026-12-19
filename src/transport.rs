@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::input;
 use crate::terminal::{
-    ExitStatus, LogicalLine, Position, ProgramStatus, SearchMatch, Snapshot, Terminal,
+    ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot, Terminal,
 };
 
 /// Delay between pasting control-plane input and sending the trailing `\r`
@@ -84,6 +84,18 @@ pub trait SessionTransport: Send + Sync {
 
     /// Marks terminal `Done` / `Error` OSC 7501 results as seen by the user.
     fn acknowledge_status(&self);
+
+    /// Whether the shell shows an empty prompt.
+    fn prompt(&self) -> Prompt {
+        Prompt::Unsupported
+    }
+
+    /// Types `line` and one Enter when the prompt is empty
+    /// ([`Terminal::type_at_prompt`]). An error says that it is not known
+    /// whether the line was typed: it must not be sent again.
+    fn type_at_prompt(&self, _line: &str) -> io::Result<Prompt> {
+        Ok(Prompt::Unsupported)
+    }
 
     /// Returns the OS PID of the root shell/program, if known.
     fn pid(&self) -> Option<u32>;
@@ -202,6 +214,18 @@ impl SessionTransport for InProcessTransport {
 
     fn acknowledge_status(&self) {
         self.terminal.acknowledge_status();
+    }
+
+    fn prompt(&self) -> Prompt {
+        self.terminal.prompt()
+    }
+
+    fn type_at_prompt(&self, line: &str) -> io::Result<Prompt> {
+        let typed = self.terminal.type_at_prompt(line);
+        if typed == Prompt::Ready {
+            self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(typed)
     }
 
     fn pid(&self) -> Option<u32> {
