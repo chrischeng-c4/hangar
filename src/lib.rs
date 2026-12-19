@@ -13,6 +13,7 @@ use crate::strip::StripController;
 use crate::tab_id::TabRef;
 pub mod auto_nudge;
 mod build_info;
+mod claude_scan;
 mod cells;
 pub mod claude_session;
 pub mod cli;

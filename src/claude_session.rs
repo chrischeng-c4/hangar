@@ -77,6 +77,32 @@ pub fn for_process_tree_in(shell_pid: u32, sessions_dir: &Path) -> Option<Claude
     read_session_in(sessions_dir, &matching)
 }
 
+/// What one process walk found under one shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Detection {
+    /// A Claude Code session runs under the shell.
+    Found(ClaudeSessionInfo),
+    /// No Claude Code session runs under the shell.
+    Gone,
+    /// A session file of the shell's tree exists but cannot be read, so
+    /// nothing is known: whatever was known before still holds.
+    Unknown,
+}
+
+/// Detects the session under each shell in `shell_pids` with one process
+/// walk: `table` lists the `(pid, ppid)` pairs and is called at most once.
+/// Without any session file in `sessions_dir` no walk happens and every shell
+/// is `Gone`. `None` when the table is empty, which means it was not read.
+#[allow(dead_code)]
+pub(crate) fn detect_trees_with(
+    shell_pids: &[u32],
+    sessions_dir: &Path,
+    table: impl FnOnce() -> Vec<(u32, u32)>,
+) -> Option<Vec<Detection>> {
+    let _ = (shell_pids, sessions_dir, table);
+    None
+}
+
 /// Reads `<sessions_dir>/<pid>.json` for each PID in `pids` (ordered shallowest
 /// to deepest) and returns the best valid Claude Code session (`sessionId` and
 /// optional trimmed `name`), preferring the highest `startedAt` timestamp and
@@ -179,7 +205,7 @@ fn descendants_bfs(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
 }
 
 /// Enumerates `(pid, ppid)` for live processes on macOS via `libproc`.
-fn list_pid_ppid() -> Vec<(u32, u32)> {
+pub(crate) fn list_pid_ppid() -> Vec<(u32, u32)> {
     // SAFETY: Standard macOS libproc `proc_listpids` + `proc_pidinfo` calls.
     unsafe {
         let bytes = libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0);
@@ -628,6 +654,80 @@ mod tests {
         );
         assert_eq!(for_process_tree_in(0, &dir), None);
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detect_trees_one_walk_gives_each_shell_its_own_session() {
+        let dir = scratch("trees-own");
+        fs::write(
+            dir.join("101.json"),
+            br#"{"sessionId":"sess-a","name":"alpha"}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("201.json"), br#"{"sessionId":"sess-b"}"#).unwrap();
+        let walks = std::cell::Cell::new(0);
+        let table = || {
+            walks.set(walks.get() + 1);
+            vec![(100, 1), (101, 100), (200, 1), (201, 200)]
+        };
+        assert_eq!(
+            detect_trees_with(&[100, 200], &dir, table),
+            Some(vec![
+                Detection::Found(info("sess-a", Some("alpha"))),
+                Detection::Found(info("sess-b", None)),
+            ])
+        );
+        assert_eq!(walks.get(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detect_trees_without_session_files_walks_nothing() {
+        let dir = scratch("trees-none");
+        let walks = std::cell::Cell::new(0);
+        let table = || {
+            walks.set(walks.get() + 1);
+            vec![(100, 1)]
+        };
+        assert_eq!(
+            detect_trees_with(&[100], &dir, table),
+            Some(vec![Detection::Gone])
+        );
+        assert_eq!(walks.get(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detect_trees_reports_gone_for_a_bare_shell_and_unknown_for_an_unreadable_file() {
+        let dir = scratch("trees-states");
+        fs::write(dir.join("301.json"), b"{not json").unwrap();
+        let table = || vec![(250, 1), (301, 250), (260, 1)];
+        assert_eq!(
+            detect_trees_with(&[250, 260], &dir, table),
+            Some(vec![Detection::Unknown, Detection::Gone])
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detect_trees_treats_an_unknown_shell_pid_as_unknown() {
+        let dir = scratch("trees-zero");
+        fs::write(dir.join("100.json"), br#"{"sessionId":"sess-z"}"#).unwrap();
+        let table = || vec![(100, 1)];
+        assert_eq!(
+            detect_trees_with(&[0], &dir, table),
+            Some(vec![Detection::Unknown])
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detect_trees_with_an_empty_process_table_knows_nothing() {
+        let dir = scratch("trees-empty-table");
+        fs::write(dir.join("100.json"), br#"{"sessionId":"sess-e"}"#).unwrap();
+        let table = Vec::new;
+        assert_eq!(detect_trees_with(&[100], &dir, table), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 

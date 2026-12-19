@@ -741,6 +741,12 @@ impl Sessions {
         }
     }
 
+    /// Test seam: reads the Claude session files of this folder.
+    #[cfg(test)]
+    pub(crate) fn set_claude_sessions_dir(&self, dir: PathBuf) {
+        let _ = dir;
+    }
+
     pub fn set_telemetry_open(&self, open: bool) {
         if let Some(daemon) = &self.daemon {
             let _ = daemon.client.set_telemetry_open(open);
@@ -1323,5 +1329,138 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_file(&sock);
+    }
+
+    /// Polls the tab until its Claude session is `want`, asking the window's
+    /// way: each look is a sync on wake. Gives up after five seconds.
+    fn wait_for_claude(
+        sessions: &Sessions,
+        id: SessionId,
+        want: Option<crate::claude_session::ClaudeSessionInfo>,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            sessions.sync_remote_location(id);
+            let got = sessions.live(id).and_then(|live| live.claude_session());
+            if got == want {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn daemon_tabs_detect_their_claude_session_under_the_shell() {
+        use crate::claude_session::ClaudeSessionInfo;
+
+        let base = PathBuf::from(format!("/tmp/hg-sess-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let claude_dir = base.join("sessions");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let sock = base.join("hangard.sock");
+        let state = Arc::new(crate::daemon::DaemonState::new());
+        let server = crate::daemon::DaemonServer::start_with_state(&sock, Arc::clone(&state))
+            .expect("daemon start");
+        let client = DaemonClient::connect(&sock).expect("daemon connect");
+
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel::<()>();
+        let _app = weave_desktop::WeaveApp::new(
+            move || {
+                let _ = wake_tx.send(());
+            },
+            move |cx| {
+                let (woken_tx, _woken_rx) = cx.channel::<SessionId>();
+                let (answered_tx, _answered_rx) = cx.channel::<Answer>();
+                let (telem_tx, _telem_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let before_read: BeforeRead = Arc::new(|_, _| {});
+                let sessions = Sessions::new_with_daemon(
+                    || {
+                        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                            .env("PATH", "/usr/bin:/bin");
+                        opts.inherit_env = false;
+                        Ok(Launch {
+                            options: opts,
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    before_read,
+                    Some(Arc::new(client)),
+                );
+                sessions.set_claude_sessions_dir(claude_dir.clone());
+
+                // Two tabs in the same folder, one of them hidden.
+                let first = sessions
+                    .open(Some(Path::new("/tmp")), Some("ws"))
+                    .live
+                    .expect("first id");
+                let second = sessions
+                    .open(Some(Path::new("/tmp")), Some("ws"))
+                    .live
+                    .expect("second id");
+                sessions.live(first).expect("first live").set_visible(false);
+                let shell = |id: SessionId| {
+                    sessions
+                        .live(id)
+                        .and_then(|live| live.pid())
+                        .expect("shell pid")
+                };
+                let (first_pid, second_pid) = (shell(first), shell(second));
+
+                // Claude starts in each shell: its session file is under the shell.
+                let first_claude = ClaudeSessionInfo {
+                    id: "11111111-aaaa-4bbb-8ccc-000000000001".to_owned(),
+                    name: Some("first".to_owned()),
+                };
+                let second_claude = ClaudeSessionInfo {
+                    id: "22222222-aaaa-4bbb-8ccc-000000000002".to_owned(),
+                    name: None,
+                };
+                std::fs::write(
+                    claude_dir.join(format!("{first_pid}.json")),
+                    br#"{"sessionId":"11111111-aaaa-4bbb-8ccc-000000000001","name":"first"}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    claude_dir.join(format!("{second_pid}.json")),
+                    br#"{"sessionId":"22222222-aaaa-4bbb-8ccc-000000000002"}"#,
+                )
+                .unwrap();
+                assert!(
+                    wait_for_claude(&sessions, first, Some(first_claude.clone())),
+                    "the hidden tab does not know its Claude session"
+                );
+                assert!(
+                    wait_for_claude(&sessions, second, Some(second_claude.clone())),
+                    "the second tab does not know its own Claude session"
+                );
+
+                // Ending Claude in the first tab clears its id; the other stays.
+                std::fs::remove_file(claude_dir.join(format!("{first_pid}.json"))).unwrap();
+                assert!(
+                    wait_for_claude(&sessions, first, None),
+                    "the id of an ended Claude session is kept"
+                );
+                assert_eq!(
+                    sessions.live(second).and_then(|l| l.claude_session()),
+                    Some(second_claude)
+                );
+
+                sessions.close(first);
+                sessions.close(second);
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
