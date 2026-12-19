@@ -654,6 +654,8 @@ fn auto_ask(app: &Hangar, state: Shared, ui: &Ui) -> V {
     let label = match (on, source) {
         (true, AutoNudgeSource::Tab) => "Auto-Ask · ON",
         (false, AutoNudgeSource::Tab) => "Auto-Ask · OFF",
+        (true, AutoNudgeSource::Profile) => "Auto-Ask · Profile (ON)",
+        (false, AutoNudgeSource::Profile) => "Auto-Ask · Profile (OFF)",
         (true, _) => "Auto-Ask · Inherit (ON)",
         (false, _) => "Auto-Ask · Inherit (OFF)",
     };
