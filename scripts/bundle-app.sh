@@ -212,6 +212,48 @@ if [[ "$CARGO_OFFLINE" == "1" ]]; then
     CARGO_FLAGS+=(--offline)
 fi
 
+# The script runs and installs what it finds in its build folders, and the default ones are below
+# /tmp, where every account can create files. Each folder on the way to $1 must be one that no other
+# account can write or replace, and $1 itself must belong to this user. Creates what is missing.
+require_own_dir() {
+    local wanted="$1" path="" part owner mode me
+    local -a parts
+    me="$(id -u)"
+    [[ "$wanted" == /* ]] || wanted="$PWD/$wanted"
+    IFS=/ read -r -a parts <<< "${wanted#/}"
+    for part in "${parts[@]}"; do
+        [[ -n "$part" ]] || continue
+        path="$path/$part"
+        # Fails when another process was first. The owner check below decides.
+        [[ -e "$path" || -L "$path" ]] || mkdir -m 755 "$path" 2>/dev/null || true
+        read -r owner mode < <(/usr/bin/stat -f '%u %p' "$path") || unsafe_dir "$1" "$path cannot be read"
+        [[ "$owner" == "$me" || "$owner" == 0 ]] || unsafe_dir "$1" "$path belongs to another user"
+        if [[ -L "$path" ]]; then
+            path="$(cd "$path" && pwd -P)" || unsafe_dir "$1" "$path leads nowhere"
+            read -r owner mode < <(/usr/bin/stat -f '%u %p' "$path")
+            [[ "$owner" == "$me" || "$owner" == 0 ]] || unsafe_dir "$1" "$path belongs to another user"
+        fi
+        # In a sticky folder such as /tmp, others cannot rename or remove what is not theirs.
+        if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then
+            unsafe_dir "$1" "others can write $path"
+        fi
+    done
+    [[ "$owner" == "$me" ]] || unsafe_dir "$1" "$path belongs to another user"
+    (( (8#$mode & 8#022) == 0 )) || unsafe_dir "$1" "others can write $path"
+}
+
+unsafe_dir() {
+    echo "error: not building in $1: $2" >&2
+    exit 1
+}
+
+if [[ -z "$ICON_ONLY_OUT" ]]; then
+    require_own_dir "$HANGAR_TARGET_DIR"
+    if [[ "$APP_ONLY" -eq 0 ]]; then
+        require_own_dir "$RUSH_TARGET_DIR"
+    fi
+fi
+
 WORK_TMP="$(mktemp -d /tmp/hangar-bundle.XXXXXX)"
 cleanup() {
     rm -rf "$WORK_TMP"
@@ -482,7 +524,7 @@ for (name, px) in specs {
 SWIFT
 
     echo "==> Generating Hangar AppIcon.icns..."
-    /usr/bin/swift -module-cache-path /tmp/swift-module-cache "$swift_src" "$iconset_dir"
+    /usr/bin/swift -module-cache-path "$WORK_TMP/swift-module-cache" "$swift_src" "$iconset_dir"
     if ! /usr/bin/iconutil -c icns "$iconset_dir" -o "$out_icns" 2>/dev/null; then
         echo "==> iconutil -c icns unavailable in current environment; packing standard .icns container directly..."
         local pack_swift="$WORK_TMP/pack_icns.swift"
@@ -527,7 +569,7 @@ out.append(body)
 
 try out.write(to: outURL, options: .atomic)
 PACK_SWIFT
-        /usr/bin/swift -module-cache-path /tmp/swift-module-cache "$pack_swift" "$iconset_dir" "$out_icns"
+        /usr/bin/swift -module-cache-path "$WORK_TMP/swift-module-cache" "$pack_swift" "$iconset_dir" "$out_icns"
     fi
 }
 
