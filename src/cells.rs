@@ -345,6 +345,9 @@ mod tests {
             scroll_offset: 3,
             exit: None,
             links: Vec::new(),
+            above: Default::default(),
+            above_cut: false,
+            below: Default::default(),
         }
     }
 

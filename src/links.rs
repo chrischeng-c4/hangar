@@ -4,12 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::input;
-use crate::terminal::{Cell, Color, LinkRun, LogicalLine, Position, Snapshot};
+use crate::terminal::{Cell, CellFlags, Color, LinkRun, Position, Snapshot};
 use crate::transport::SessionTransport;
-
-/// Maximum logical lines to scan above or below the clicked row when extracting
-/// a multi-line `! <shell command>` block.
-const MAX_BANG_BLOCK_SCAN: usize = 30;
 
 /// A link found under a terminal cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,66 +32,213 @@ pub(crate) fn detect_at(
     detect_shown_at(transport, &transport.snapshot(), cwd, pos)
 }
 
-/// [`detect_at`] for a `pos` on the screen as `shown` has it. An OSC 8 link is
-/// read from `shown`: output since then cannot put another one under `pos`. A
-/// command block is taken only while `shown` has it as the terminal does.
+/// [`detect_at`] for a `pos` on the screen as `shown` has it. What is opened or
+/// sent is read from `shown`, the frame the user saw, and from nothing newer. A
+/// command is taken only while the terminal still has it there.
 pub(crate) fn detect_shown_at(
     transport: &dyn SessionTransport,
     shown: &Snapshot,
     cwd: &Path,
     pos: Position,
 ) -> Option<LinkTarget> {
+    let top = shown.history.saturating_sub(shown.scroll_offset);
+    let row = u16::try_from(pos.line.checked_sub(top)?).ok()?;
+    if row >= shown.size.rows {
+        return None;
+    }
     // A link of the program's own goes where it says, not where its text
     // does: it is decided here, with no fall back to the text.
-    let top = shown.history.saturating_sub(shown.scroll_offset);
-    if let Some(row) = pos.line.checked_sub(top) {
-        if let Some(index) = shown.links.iter().position(|run| {
-            usize::from(run.row) == row && (run.start..=run.end).contains(&pos.column)
-        }) {
-            return linked_url(shown, index).map(LinkTarget::Url);
-        }
-    }
-    let logical = transport.logical_line(pos.line)?;
-    if let Some(char_index) = logical
-        .cells
+    if let Some(index) = shown
+        .links
         .iter()
-        .position(|&(start, end)| start <= pos && pos <= end)
+        .position(|run| run.row == row && (run.start..=run.end).contains(&pos.column))
     {
-        if let Some(target) = detect_in_line(&logical.text, char_index, cwd) {
-            match &target {
-                LinkTarget::Url(url) if cut_by_program(transport, &logical, url, char_index) => {}
-                _ => return Some(target),
+        return linked_url(shown, index).map(LinkTarget::Url);
+    }
+    if let Some(target) = address_at(shown, cwd, row, pos.column) {
+        return Some(target);
+    }
+    let block = visible_bang_blocks(shown)
+        .into_iter()
+        .find(|block| block.runnable && (block.start_row..=block.end_row).contains(&row))?;
+    still_shown(&transport.snapshot(), shown, &block)
+        .then_some(LinkTarget::BangCommand(block.command))
+}
+
+/// Whether the terminal, as `now` has it, still shows `block` where `drawn` had
+/// it. It only decides whether to send: the command is the one drawn.
+pub(crate) fn still_shown(now: &Snapshot, drawn: &Snapshot, block: &VisibleBangBlock) -> bool {
+    now.size == drawn.size
+        && now.history == drawn.history
+        && now.scroll_offset == drawn.scroll_offset
+        && visible_bang_blocks(now).contains(block)
+}
+
+/// A character of a line as drawn, and where it is.
+struct Glyph<'a> {
+    /// The row of the view, or `None` for a row outside it.
+    row: Option<u16>,
+    column: u16,
+    wide: bool,
+    cell: &'a Cell,
+}
+
+/// One line as a frame draws it, over all the rows it wraps to. Everything that
+/// is run, copied or opened is read from the cells through this.
+struct DrawnLine<'a> {
+    /// The first and last row of the view that the line is on.
+    rows: Option<(u16, u16)>,
+    text: String,
+    /// One for each `char` of `text`.
+    glyphs: Vec<Glyph<'a>>,
+    /// Half of a wide character is gone, so the picture does not say what the
+    /// cells hold. `text` has a blank there.
+    broken: bool,
+    /// The line goes on further than the frame holds.
+    cut_start: bool,
+    cut_end: bool,
+}
+
+impl DrawnLine<'_> {
+    /// The part of the line that is in view.
+    fn view_text(&self) -> String {
+        let text: String = self
+            .text
+            .chars()
+            .zip(&self.glyphs)
+            .filter(|(_, glyph)| glyph.row.is_some())
+            .map(|(c, _)| c)
+            .collect();
+        text.trim_end().to_owned()
+    }
+
+    fn starts_above(&self) -> bool {
+        self.cut_start || self.glyphs.first().is_some_and(|glyph| glyph.row.is_none())
+    }
+}
+
+fn drawn_lines(snapshot: &Snapshot) -> Vec<DrawnLine<'_>> {
+    let columns = usize::from(snapshot.size.columns);
+    if columns == 0 {
+        return Vec::new();
+    }
+    let outside = |cells| <[Cell]>::chunks_exact(cells, columns).map(|row| (None, row));
+    let rows: Vec<(Option<u16>, &[Cell])> = outside(&snapshot.above)
+        .chain((0..snapshot.size.rows).map(|row| (Some(row), snapshot.row(row))))
+        .chain(outside(&snapshot.below))
+        .collect();
+    let wraps = |cells: &[Cell]| {
+        cells
+            .last()
+            .is_some_and(|cell| cell.flags.contains(CellFlags::WRAPLINE))
+    };
+    let wide = |cell: &Cell| cell.flags.contains(CellFlags::WIDE);
+
+    let mut lines: Vec<DrawnLine> = Vec::new();
+    let mut goes_on = false;
+    for (index, &(row, cells)) in rows.iter().enumerate() {
+        if !goes_on {
+            lines.push(DrawnLine {
+                rows: None,
+                text: String::new(),
+                glyphs: Vec::new(),
+                broken: false,
+                cut_start: index == 0 && snapshot.above_cut,
+                cut_end: false,
+            });
+        }
+        goes_on = wraps(cells);
+        let line = lines.last_mut().expect("a line was started");
+        if let Some(row) = row {
+            line.rows = Some((line.rows.map_or(row, |(first, _)| first), row));
+        }
+        for (column, cell) in cells.iter().enumerate() {
+            let second_half = column > 0 && wide(&cells[column - 1]);
+            let (character, extra) = if cell.character == '\0' {
+                // The blank left where a wide character did not fit.
+                let filler = column + 1 == columns
+                    && goes_on
+                    && rows.get(index + 1).is_some_and(|(_, next)| wide(&next[0]));
+                if second_half || filler {
+                    continue;
+                }
+                line.broken = true;
+                (' ', None)
+            } else if second_half {
+                line.broken = true;
+                (' ', None)
+            } else {
+                (cell.character, cell.extra.as_deref())
+            };
+            let whole = wide(cell) && cells.get(column + 1).is_some_and(|c| c.character == '\0');
+            line.broken |= wide(cell) && !whole;
+            for c in std::iter::once(character).chain(extra.unwrap_or_default().chars()) {
+                line.text.push(c);
+                line.glyphs.push(Glyph {
+                    row,
+                    column: column as u16,
+                    wide: whole,
+                    cell,
+                });
             }
         }
     }
-    let now = transport.snapshot();
-    let block = shown_bang_block(transport, &now, &logical)?;
-    // ⌘+Click sends what the user saw. The row below counts too: the command on
-    // `shown` may have gone on there.
-    let last = block.end_row.saturating_add(1).min(now.size.rows - 1);
-    (shown.size == now.size
-        && shown.scroll_offset == now.scroll_offset
-        && (block.start_row..=last).all(|row| shown.row(row) == now.row(row)))
-    .then_some(LinkTarget::BangCommand(block.command))
+    if let Some(line) = lines.last_mut() {
+        line.cut_end = goes_on;
+    }
+    lines
 }
 
-/// The `! <cmd>` block of `logical` when `snapshot` shows all of its command.
-fn shown_bang_block(
-    transport: &dyn SessionTransport,
-    snapshot: &Snapshot,
-    logical: &LogicalLine,
-) -> Option<VisibleBangBlock> {
-    let (first_line, last_line, command) = detect_bang_block(transport, logical)?;
-    let top = snapshot.history.saturating_sub(snapshot.scroll_offset);
-    let start_row = u16::try_from(first_line.checked_sub(top)?).ok()?;
-    let end_row = u16::try_from(last_line.checked_sub(top)?).ok()?;
-    (end_row < snapshot.size.rows && shows_all_of(snapshot, start_row, end_row, &command))
-        .then_some(VisibleBangBlock {
-            start_row,
-            end_row,
-            command,
-            runnable: true,
-        })
+/// The URL or file path under a cell of the view, when the frame shows all of
+/// it as it is.
+fn address_at(snapshot: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<LinkTarget> {
+    let lines = drawn_lines(snapshot);
+    let (at, index) = lines.iter().enumerate().find_map(|(at, line)| {
+        let index = line.glyphs.iter().position(|glyph| {
+            glyph.row == Some(row)
+                && (glyph.column == column || (glyph.wide && glyph.column + 1 == column))
+        })?;
+        Some((at, index))
+    })?;
+    let line = &lines[at];
+    if line.broken {
+        return None;
+    }
+    let target = detect_in_line(&line.text, index, cwd)?;
+
+    // The word under the pointer, which holds the whole target.
+    let characters: Vec<char> = line.text.chars().collect();
+    let start = characters[..index]
+        .iter()
+        .rposition(|&c| c == ' ')
+        .map_or(0, |i| i + 1);
+    let end = characters[index..]
+        .iter()
+        .position(|&c| c == ' ')
+        .map_or(characters.len(), |i| index + i);
+    if (start == 0 && line.cut_start)
+        || (end == characters.len() && line.cut_end)
+        || !line.glyphs[start..end]
+            .iter()
+            .all(|glyph| crate::cells::readable(glyph.cell))
+    {
+        return None;
+    }
+    match &target {
+        LinkTarget::Url(url) => {
+            if url.chars().any(|c| c.is_control() || is_invisible(c))
+                || cut_by_program(snapshot, line, lines.get(at + 1), url, index)
+            {
+                return None;
+            }
+        }
+        _ => {
+            if has_unseen_character(&characters[start..end].iter().collect::<String>()) {
+                return None;
+            }
+        }
+    }
+    Some(target)
 }
 
 /// The address of the OSC 8 link whose run is `index`, when the window may
@@ -104,7 +247,11 @@ fn shown_bang_block(
 fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
     let runs = &snapshot.links;
     let uri = runs[index].uri.as_str();
-    if !(uri.starts_with("https://") || uri.starts_with("http://")) || uri.chars().any(hidden) {
+    if !(uri.starts_with("https://") || uri.starts_with("http://"))
+        || uri
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_invisible(c))
+    {
         return None;
     }
     let goes_on = |first: &LinkRun, next: &LinkRun| {
@@ -126,6 +273,16 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
         };
         wrapped |= soft;
         to += 1;
+    }
+    let (top, bottom) = (runs[from].row, runs[to].row);
+    let broken = drawn_lines(snapshot).iter().any(|line| {
+        line.broken
+            && line
+                .rows
+                .is_some_and(|(first, last)| first <= bottom && top <= last)
+    });
+    if broken {
+        return None;
     }
     let text = |run: &LinkRun| {
         let mut text = String::new();
@@ -150,7 +307,11 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
 /// wrapped the row, or the program broke it near the right edge and indented
 /// the rest. `Some(true)` for a wrap.
 fn broken_between(snapshot: &Snapshot, first: &LinkRun, next: &LinkRun) -> Option<bool> {
-    let blank = |cells: &[Cell]| cells.iter().all(|cell| cell.character == ' ');
+    let blank = |cells: &[Cell]| {
+        cells
+            .iter()
+            .all(|cell| matches!(cell.character, ' ' | '\0'))
+    };
     if next.row != first.row + 1
         || !blank(&snapshot.row(first.row)[usize::from(first.end) + 1..])
         || !blank(&snapshot.row(next.row)[..usize::from(next.start)])
@@ -230,18 +391,6 @@ fn ends_address(c: char) -> bool {
     c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
 }
 
-/// A character that a reader cannot see, or that changes the order in which
-/// the others are read.
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || c.is_whitespace()
-        || matches!(c,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-            | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
-}
-
 /// How far from the right edge an address can end when the program broke it:
 /// a program leaves a margin of its own.
 const BREAK_MARGIN: u16 = 4;
@@ -251,39 +400,21 @@ const BREAK_MARGIN: u16 = 4;
 /// rows. The sign is an address that ends its row near the right edge, above
 /// an indented row that goes on like an address.
 fn cut_by_program(
-    transport: &dyn SessionTransport,
-    logical: &LogicalLine,
+    snapshot: &Snapshot,
+    line: &DrawnLine,
+    next: Option<&DrawnLine>,
     url: &str,
     char_index: usize,
 ) -> bool {
-    let Some(before) = logical.text.trim_end().strip_suffix(url) else {
+    let Some(before) = line.text.trim_end().strip_suffix(url) else {
         return false;
     };
     if char_index < before.chars().count() {
         return false;
     }
-    let snapshot = transport.snapshot();
-    let columns = snapshot.size.columns;
-    let next = logical.end_line + 1;
-    let last_column = logical.cells[before.chars().count() + url.chars().count() - 1]
-        .1
-        .column;
-    if next >= snapshot.history + usize::from(snapshot.size.rows)
-        || !near_the_edge(last_column, columns)
-    {
-        return false;
-    }
-    let row = transport.text_between(
-        Position {
-            line: next,
-            column: 0,
-        },
-        Position {
-            line: next,
-            column: columns - 1,
-        },
-    );
-    reads_as_more_of_an_address(&row)
+    let last = &line.glyphs[before.chars().count() + url.chars().count() - 1];
+    near_the_edge(last.column + u16::from(last.wide), snapshot.size.columns)
+        && next.is_some_and(|next| reads_as_more_of_an_address(next.text.trim_end()))
 }
 
 /// Detects a URL or existing file path at `char_index` within a logical line.
@@ -528,70 +659,6 @@ fn has_extension_shape(candidate: &str) -> bool {
     !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-fn detect_bang_block(
-    transport: &dyn SessionTransport,
-    clicked: &crate::terminal::LogicalLine,
-) -> Option<(usize, usize, String)> {
-    if clicked.text.trim().is_empty() {
-        return None;
-    }
-    let mut above: Vec<String> = Vec::new();
-    let mut starts: Vec<(usize, usize)> = Vec::new();
-    let mut cursor = clicked.start_line;
-    for _ in 0..MAX_BANG_BLOCK_SCAN {
-        if cursor == 0 {
-            break;
-        }
-        let Some(prev) = transport.logical_line(cursor - 1) else {
-            break;
-        };
-        if prev.text.trim().is_empty() {
-            break;
-        }
-        let is_header = is_bang_header(&prev.text);
-        above.push(prev.text);
-        starts.push((prev.start_line, prev.end_line));
-        cursor = prev.start_line;
-        if is_header {
-            break;
-        }
-    }
-    above.reverse();
-    starts.reverse();
-    starts.push((clicked.start_line, clicked.end_line));
-    let clicked_idx = above.len();
-    let mut lines = above;
-    lines.push(clicked.text.clone());
-
-    let mut next_line = clicked.end_line + 1;
-    for _ in 0..MAX_BANG_BLOCK_SCAN {
-        let Some(next) = transport.logical_line(next_line) else {
-            break;
-        };
-        if next.text.trim().is_empty() {
-            break;
-        }
-        lines.push(next.text);
-        starts.push((next.start_line, next.end_line));
-        next_line = next.end_line + 1;
-    }
-
-    // A scan that stopped at its limit may have cut the command.
-    if lines.len() - clicked_idx > MAX_BANG_BLOCK_SCAN
-        && transport
-            .logical_line(next_line)
-            .is_some_and(|l| !l.text.trim().is_empty())
-    {
-        return None;
-    }
-    let command = detect_bang_block_in_lines(&lines, clicked_idx)?;
-    let header = (0..=clicked_idx)
-        .rev()
-        .find(|&i| is_bang_header(&lines[i]))?;
-    let (end, _) = extract_bang_block_from_header(&lines, header)?;
-    Some((starts[header].0, starts[end].1, command))
-}
-
 /// Whether the screen rows `start..=end` show all of `command`: no character
 /// without a picture, no text in the color of its background, and no part
 /// below the screen.
@@ -687,15 +754,21 @@ pub fn visible_bang_blocks(snapshot: &Snapshot) -> Vec<VisibleBangBlock> {
     if snapshot.size.rows == 0 || snapshot.size.columns == 0 {
         return Vec::new();
     }
-    let logical = visible_logical_lines(snapshot);
-    let texts: Vec<String> = logical.iter().map(|line| line.text.clone()).collect();
+    let logical: Vec<DrawnLine> = drawn_lines(snapshot)
+        .into_iter()
+        .filter(|line| line.rows.is_some())
+        .collect();
+    let texts: Vec<String> = logical.iter().map(DrawnLine::view_text).collect();
     let cursor_row = snapshot.cursor_cell.map(|(_, row)| row);
 
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < logical.len() {
+        let (start_row, _) = logical[i].rows.expect("a line of the view");
+        // A line that started above the view is not a line of its own here.
         if !is_bang_header(&texts[i])
-            || is_submitted_bang_row(snapshot, logical[i].start_row, leading_spaces(&texts[i]))
+            || logical[i].starts_above()
+            || is_submitted_bang_row(snapshot, start_row, leading_spaces(&texts[i]))
         {
             i += 1;
             continue;
@@ -704,12 +777,12 @@ pub fn visible_bang_blocks(snapshot: &Snapshot) -> Vec<VisibleBangBlock> {
             i += 1;
             continue;
         };
-        let start_row = logical[i].start_row;
-        let end_row = logical[end_idx].end_row;
+        let (_, end_row) = logical[end_idx].rows.expect("a line of the view");
 
         let overlaps_cursor = cursor_row.is_some_and(|cr| start_row <= cr && cr <= end_row);
         if !overlaps_cursor && !is_interactive_prompt_bang(&texts, i, end_idx) {
-            let runnable = shows_all_of(snapshot, start_row, end_row, &command);
+            let runnable = logical[i..=end_idx].iter().all(|line| !line.broken)
+                && shows_all_of(snapshot, start_row, end_row, &command);
             blocks.push(VisibleBangBlock {
                 start_row,
                 end_row,
@@ -743,46 +816,9 @@ fn is_submitted_bang_row(snapshot: &Snapshot, row: u16, indent: usize) -> bool {
         && (marker.foreground != command.foreground || tail.iter().all(|c| c.background == fill))
 }
 
-struct VisibleLogicalLine {
-    start_row: u16,
-    end_row: u16,
-    text: String,
-}
-
-fn visible_logical_lines(snapshot: &Snapshot) -> Vec<VisibleLogicalLine> {
-    let rows = snapshot.size.rows;
-    let mut lines = Vec::new();
-    let mut row = 0u16;
-    while row < rows {
-        let start_row = row;
-        let mut text = String::new();
-        loop {
-            for cell in snapshot.row(row) {
-                if cell.character != '\0' {
-                    text.push(cell.character);
-                    if let Some(extra) = &cell.extra {
-                        text.push_str(extra);
-                    }
-                }
-            }
-            if !snapshot.row_wrapped(row) || row + 1 >= rows {
-                break;
-            }
-            row += 1;
-        }
-        let end_row = row;
-        lines.push(VisibleLogicalLine {
-            start_row,
-            end_row,
-            text: text.trim_end().to_owned(),
-        });
-        row += 1;
-    }
-    lines
-}
-
 /// Extracts and unwraps a `! <shell command>` block containing `lines[clicked_idx]`.
-pub(crate) fn detect_bang_block_in_lines(lines: &[String], clicked_idx: usize) -> Option<String> {
+#[cfg(test)]
+fn detect_bang_block_in_lines(lines: &[String], clicked_idx: usize) -> Option<String> {
     if clicked_idx >= lines.len() || lines[clicked_idx].trim().is_empty() {
         return None;
     }
@@ -973,10 +1009,14 @@ mod tests {
     }
 
     #[test]
-    fn cmd_click_does_not_type_a_block_that_is_longer_than_the_scan() {
-        let limit = MAX_BANG_BLOCK_SCAN as u16 + 1;
-        assert!(clicked_block_of(limit).is_some());
-        assert_eq!(clicked_block_of(limit + 1), None);
+    fn cmd_click_types_a_long_block_whole_or_not_at_all() {
+        let Some(LinkTarget::BangCommand(command)) = clicked_block_of(40) else {
+            panic!("a block of 40 rows is all in view");
+        };
+        assert_eq!(command.matches("&&").count(), 39, "{command}");
+        assert!(command.ends_with("echo end"), "{command}");
+        // Its first row is above the view.
+        assert_eq!(clicked_block_of(70), None);
     }
 
     fn scratch_dir(name: &str) -> PathBuf {
@@ -1348,6 +1388,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_of_hangard_sends_and_opens_nothing_from_half_a_wide_character() {
+        let tab = DaemonTab::start(
+            "half",
+            60,
+            8,
+            "stty -echo; printf '  ! echo a中#;echo hid\x1b[11G\x1b[P\r\n\r\n'; \
+             printf 'https://good.example中.evil.example/\x1b[21G\x1b[P\r\n\r\nREADY'; \
+             read x",
+        );
+        tab.wait("READY");
+        let blocks = visible_bang_blocks(&tab.transport.snapshot());
+        assert_eq!(blocks[0].command, "echo a #;echo hid");
+        assert!(!blocks[0].runnable);
+        assert_eq!(tab.at(0, 6), None);
+        assert_eq!(tab.at(2, 3), None);
+    }
+
+    #[test]
     fn a_click_on_a_screen_that_has_scrolled_since_sends_nothing() {
         // Rows above the screen, so that it has a history to move in.
         let screen = format!(
@@ -1404,6 +1462,11 @@ mod tests {
         let tab = still(40, 8, &osc(address, address));
         assert_eq!(click(&tab, 0, 3), url(address));
         tab.resize(19, 8, 8, 16).unwrap();
+        // The reflow moved the first row of the link out of the view.
+        tab.scroll(1);
+        let narrow = tab.snapshot();
+        assert!(narrow.row_wrapped(0), "{}", narrow.text());
+        assert_eq!(narrow.row_text(1), "中");
         assert_eq!(click(&tab, 0, 3), url(address));
     }
 

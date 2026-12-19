@@ -122,11 +122,13 @@ impl CommandActions {
             let expected = Rc::clone(&expected);
             AccessibilityPress::new(action(move || {
                 let Some(live) = live.upgrade() else { return };
-                let current = live.shown.borrow().bang_blocks.get(index) == Some(expected.as_ref());
-                if current
-                    && links::visible_bang_blocks(&live.transport.snapshot()).get(index)
-                        == Some(expected.as_ref())
-                {
+                let now = live.transport.snapshot();
+                let current = {
+                    let shown = live.shown.borrow();
+                    shown.bang_blocks.get(index) == Some(expected.as_ref())
+                        && links::still_shown(&now, &shown.snapshot, &expected)
+                };
+                if current {
                     invoke(&live, &expected.command);
                 }
             }))

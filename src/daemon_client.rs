@@ -558,6 +558,9 @@ fn empty_snapshot() -> Snapshot {
         scroll_offset: 0,
         exit: None,
         links: Vec::new(),
+        above: Default::default(),
+        above_cut: false,
+        below: Default::default(),
     }
 }
 
