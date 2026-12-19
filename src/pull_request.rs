@@ -1168,6 +1168,14 @@ impl Lookups {
         Status::Pending
     }
 
+    /// The clock time at which the cached answer for `folder` was stored, when
+    /// the cache holds one. That answer expires `ttl` after this time.
+    pub fn fetched_at(&self, folder: &Path) -> Option<Duration> {
+        let checkout = checkout_for(folder)?;
+        let state = lock(&self.shared);
+        state.cache.get(&key_of(&checkout)).map(|(at, _)| *at)
+    }
+
     /// Waits until the started requests have finished, and the waiting request,
     /// if any, has been started and has finished.
     pub fn settle(&self) {
