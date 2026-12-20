@@ -5,8 +5,11 @@
 //! client connection and NEVER sends `SIGHUP` or terminates daemon-owned PTYs.
 
 use crate::names::{CLI, DAEMON};
+use std::collections::HashSet;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -24,6 +27,7 @@ use crate::daemon::{
     ProgramStatusReply, SessionInfo, SpawnSessionRequest, DAEMON_PROTOCOL_VERSION,
 };
 use crate::live::SessionId;
+use crate::old_install::{MacProcesses, Process, Processes};
 use crate::rush_bridge::TelemetrySnapshot;
 use crate::terminal::{
     Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
@@ -34,6 +38,125 @@ use crate::transport::{SearchDone, SessionTransport};
 pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
+
+/// The connect error of [`DaemonClient::connect_or_spawn`] while the previous
+/// hangard is stopping.
+const STILL_STOPPING: &str = concat!(crate::names::daemon!(), " is still stopping");
+
+// A hangard that is stopping accepts no connection, so from outside it looks
+// like one that hangs. The client that stops it therefore leaves a record
+// beside the socket of what has to end: hangard, the programs of its tabs and
+// each `claude` below them, one `pid start-time` line each.
+
+fn record_path(socket: &Path) -> PathBuf {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(".stopping");
+    path.into()
+}
+
+/// What a stop of the hangard with this status has to end. hangard is first.
+fn to_end(status: &DaemonStatus) -> Vec<Process> {
+    // An in-process server of a test ends nothing but itself.
+    if status.daemon_pid == std::process::id() {
+        return Vec::new();
+    }
+    let all = MacProcesses.list().unwrap_or_default();
+    let tabs: HashSet<u32> = status
+        .sessions
+        .iter()
+        .filter(|session| session.exit.is_none())
+        .filter_map(|session| session.pid)
+        .collect();
+    let mut below = tabs.clone();
+    loop {
+        let found = below.len();
+        for process in &all {
+            if below.contains(&process.ppid) {
+                below.insert(process.pid);
+            }
+        }
+        if below.len() == found {
+            break;
+        }
+    }
+    let is_claude = |pid| {
+        let args = MacProcesses.args(pid).unwrap_or_default();
+        // The program itself, or the script that an interpreter runs.
+        args.iter()
+            .take(2)
+            .any(|arg| Path::new(arg).file_name().is_some_and(|n| n == "claude"))
+    };
+    let hangard = MacProcesses.one(status.daemon_pid);
+    let others = all.into_iter().filter(|process| {
+        tabs.contains(&process.pid) || (below.contains(&process.pid) && is_claude(process.pid))
+    });
+    hangard.into_iter().chain(others).collect()
+}
+
+fn write_record(socket: &Path, processes: &[Process]) -> io::Result<()> {
+    if processes.is_empty() {
+        return Ok(());
+    }
+    let path = record_path(socket);
+    let _ = fs::remove_file(&path);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    for process in processes {
+        writeln!(file, "{} {}", process.pid, process.started_us)?;
+    }
+    Ok(())
+}
+
+/// Whether a hangard at `socket` was told to stop and it, or a program of its
+/// tabs, has not ended. No other hangard may start and no tab may open then.
+pub(crate) fn still_ending(socket: &Path) -> bool {
+    let path = record_path(socket);
+    // Only a file that this user wrote counts.
+    let own = fs::symlink_metadata(&path)
+        .is_ok_and(|found| found.is_file() && found.uid() == crate::peer::own_uid());
+    let Some(text) = own.then(|| fs::read_to_string(&path).ok()).flatten() else {
+        return false;
+    };
+    let lives = |line: &str| {
+        let (pid, started) = line.split_once(' ')?;
+        let process = MacProcesses.one(pid.parse().ok()?)?;
+        Some(process.started_us == started.parse::<u64>().ok()?)
+    };
+    let mut lines = text.lines().map(|line| lives(line) == Some(true));
+    let hangard = lines.next() == Some(true);
+    if hangard {
+        return true;
+    }
+    if !lines.any(|alive| alive) {
+        let _ = fs::remove_file(&path);
+        return false;
+    }
+    // A hangard that someone else started meanwhile is used as usual.
+    UnixStream::connect(socket).is_err()
+}
+
+/// Waits up to `moment` for a stop to end. `true` when it has not.
+pub(crate) fn still_ending_after(socket: &Path, moment: Duration) -> bool {
+    let deadline = Instant::now() + moment;
+    while still_ending(socket) {
+        if Instant::now() >= deadline {
+            return true;
+        }
+        thread::sleep(AUTO_SPAWN_POLL);
+    }
+    false
+}
+
+/// The other end went away in the middle of a request.
+fn closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
+}
 
 struct RpcConn {
     reader: BufReader<UnixStream>,
@@ -139,8 +262,13 @@ impl DaemonClient {
     /// `hangar daemon serve --socket <socket_path>` process if none is running.
     pub fn connect_or_spawn(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref();
+        if still_ending(socket_path) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, STILL_STOPPING));
+        }
         match Self::connect(socket_path) {
             Ok(client) => return Ok(client),
+            // It ended while it was asked, and nothing listens now.
+            Err(e) if closed(&e) && UnixStream::connect(socket_path).is_err() => {}
             Err(e)
                 if !matches!(
                     e.kind(),
@@ -557,8 +685,21 @@ impl DaemonClient {
     /// Requests a full daemon shutdown: terminates all session process groups
     /// and removes the UDS socket.
     pub fn shutdown(&self) -> io::Result<()> {
+        // Asked first, because a hangard that stops answers nothing. It has
+        // its own connection, so a late answer cannot be taken for the ack.
+        let status = RpcConn::connect(&self.socket_path)
+            .and_then(|mut conn| conn.call(&DaemonRequest::Status));
+        let ends = match status {
+            Ok(DaemonResponse::Status(status)) => to_end(&status),
+            _ => Vec::new(),
+        };
         match self.request(DaemonRequest::Shutdown)? {
-            DaemonResponse::ShutdownAck | DaemonResponse::Ok => Ok(()),
+            DaemonResponse::ShutdownAck | DaemonResponse::Ok => {
+                if let Err(err) = write_record(&self.socket_path, &ends) {
+                    eprintln!("{CLI}: the stop of {DAEMON} is not recorded: {err}");
+                }
+                Ok(())
+            }
             DaemonResponse::Error { message } => Err(io::Error::other(message)),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1200,7 +1341,10 @@ mod replay_tests {
                                 "uptime_secs":1,"session_count":0});
                             writeln!(stream, "{hello}").unwrap();
                         } else {
-                            count.fetch_add(1, Ordering::SeqCst);
+                            // The look before a stop only reads.
+                            if !line.contains("\"status\"") {
+                                count.fetch_add(1, Ordering::SeqCst);
+                            }
                             return;
                         }
                     }
@@ -1254,5 +1398,98 @@ mod replay_tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         std::fs::remove_file(socket).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stop_record_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn socket(tag: &str) -> PathBuf {
+        let path = PathBuf::from(format!("/tmp/hg-rec-{}-{tag}.sock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(record_path(&path));
+        path
+    }
+
+    fn living() -> (std::process::Child, Process) {
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let process = MacProcesses.one(child.id()).unwrap();
+        (child, process)
+    }
+
+    #[test]
+    fn no_hangard_is_started_while_a_recorded_process_lives() {
+        let socket = socket("lives");
+        let (mut child, process) = living();
+        write_record(&socket, std::slice::from_ref(&process)).unwrap();
+        let refused = DaemonClient::connect_or_spawn(&socket)
+            .map(drop)
+            .unwrap_err();
+        assert_eq!(refused.to_string(), STILL_STOPPING);
+        assert!(!socket.exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!still_ending(&socket));
+        assert!(!record_path(&socket).exists(), "the record is left");
+    }
+
+    #[test]
+    fn a_reused_process_id_and_a_link_are_no_record() {
+        let socket = socket("reused");
+        let (mut child, mut process) = living();
+        process.started_us += 1;
+        write_record(&socket, std::slice::from_ref(&process)).unwrap();
+        assert!(!still_ending(&socket));
+        // A record that is a link was not written by `write_record`.
+        process.started_us -= 1;
+        let real = socket.with_extension("real");
+        write_record(&real, std::slice::from_ref(&process)).unwrap();
+        std::os::unix::fs::symlink(record_path(&real), record_path(&socket)).unwrap();
+        assert!(!still_ending(&socket));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = fs::remove_file(record_path(&socket));
+        let _ = fs::remove_file(record_path(&real));
+    }
+
+    #[test]
+    fn a_new_hangard_is_used_although_an_old_program_lives() {
+        let socket = socket("new");
+        let (mut child, process) = living();
+        // The first line is the old hangard, which has ended.
+        let mut ended = process.clone();
+        ended.started_us += 1;
+        write_record(&socket, &[ended, process]).unwrap();
+        assert!(still_ending(&socket));
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(!still_ending(&socket));
+        drop(listener);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_file(record_path(&socket));
+    }
+
+    /// A hangard that ends while it is asked is not an answer: the client goes
+    /// on and starts one. Here the "program" it starts is this test binary,
+    /// which cannot serve, so the error is that nothing is there.
+    #[test]
+    fn a_hangard_that_ends_while_asked_is_replaced() {
+        let socket = socket("closes");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let path = socket.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            fs::remove_file(path).unwrap();
+        });
+        let error = DaemonClient::connect_or_spawn(&socket)
+            .map(drop)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        server.join().unwrap();
     }
 }

@@ -236,3 +236,84 @@ fn a_reopen_while_a_claude_of_a_tab_lives_opens_no_tabs() {
     assert!(alive(pid), "the stand-in ended too early to show anything");
     assert_waits(&window, &launched);
 }
+
+/// The waiting window with a time limit of its own, and how often it asked to
+/// open Hangar again.
+fn waiting(socket: &Path, limit: Duration) -> (Harness, Arc<AtomicUsize>) {
+    let relaunched = Arc::new(AtomicUsize::new(0));
+    let (count, socket) = (Arc::clone(&relaunched), socket.to_path_buf());
+    let mut window = Harness::open(1280., 800., move |wake| {
+        let count = Arc::clone(&count);
+        hangar::still_stopping_app(
+            move || wake.wake(),
+            socket.clone(),
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            },
+            limit,
+        )
+    });
+    window.draw();
+    window.draw();
+    (window, relaunched)
+}
+
+#[track_caller]
+fn wait_for(window: &mut Harness, mut done: impl FnMut(&Harness) -> bool) {
+    let until = Instant::now() + PATIENCE;
+    while !done(window) {
+        assert!(Instant::now() < until, "timed out: {}", texts(window));
+        window.take_wake(Duration::from_millis(20));
+        window.draw();
+    }
+}
+
+#[test]
+fn it_goes_on_by_itself_once_after_the_old_programs_have_ended() {
+    let daemon = Daemon::start();
+    let claude = daemon.dir.join("claude");
+    fs::write(&claude, CLAUDE).unwrap();
+    let pid = daemon.open(
+        "/bin/bash",
+        &[
+            "-c",
+            "set -m; /bin/sh \"$0\" \"$1\" </dev/null >/dev/null 2>&1 & wait",
+            claude.to_str().unwrap(),
+        ],
+    );
+    daemon.stop();
+    let (mut window, relaunched) = waiting(&daemon.socket, Duration::from_secs(1));
+    let shown = texts(&window);
+    assert!(shown.contains("This can take up to 30 seconds."), "{shown}");
+    assert!(!shown.contains("Check again"), "{shown}");
+
+    // After the time limit, with the program still there.
+    wait_for(&mut window, |w| texts(w).contains("Check again"));
+    let shown = texts(&window);
+    assert!(
+        shown.contains("If it stays like this, restart your Mac and open Hangar again."),
+        "{shown}"
+    );
+    assert!(!shown.contains("This can take"), "{shown}");
+    window.runtime_mut().activate("stopping-again").unwrap();
+    window.draw();
+    assert!(alive(pid));
+    assert_eq!(relaunched.load(Ordering::SeqCst), 0);
+
+    wait_for(&mut window, |_| relaunched.load(Ordering::SeqCst) == 1);
+    assert!(!alive(pid), "it went on while the program lived");
+    assert!(window.runtime_mut().take_close());
+}
+
+#[test]
+fn close_window_stops_and_opens_nothing() {
+    let daemon = Daemon::start();
+    let pid = daemon.open("/bin/sh", &["-c", STUBBORN, "sh"]);
+    daemon.stop();
+    let (mut window, relaunched) = waiting(&daemon.socket, PATIENCE);
+    window.runtime_mut().activate("stopping-close").unwrap();
+    window.draw();
+    assert!(window.runtime_mut().take_close());
+    assert!(alive(pid));
+    assert_eq!(relaunched.load(Ordering::SeqCst), 0);
+}

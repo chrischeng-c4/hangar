@@ -3038,6 +3038,18 @@ pub fn live_app_auto_daemon(
             path
         }
     });
+    // An old hangard may still be ending its tabs; a short stop is waited out.
+    let waiting = |wake, socket| {
+        daemon_upgrade::still_stopping(
+            wake,
+            socket,
+            daemon_upgrade::relaunch,
+            daemon_upgrade::STOP_TIMEOUT,
+        )
+    };
+    if daemon_client::still_ending_after(&socket_path, Duration::from_secs(1)) {
+        return waiting(wake, socket_path);
+    }
     let mut connected = DaemonClient::connect_or_spawn(&socket_path);
     // A busy hangard may answer the second time.
     if connected
@@ -3049,6 +3061,8 @@ pub fn live_app_auto_daemon(
     }
     let client = match connected {
         Ok(client) => Some(Arc::new(client)),
+        // The stop was sent while this window was asking.
+        Err(_) if daemon_client::still_ending(&socket_path) => return waiting(wake, socket_path),
         Err(err) if err.to_string().contains("protocol version mismatch") => {
             eprintln!("{CLI}: {err}. The old {DAEMON} keeps its tabs until you stop it.");
             return daemon_upgrade::app(wake, socket_path, file, daemon_upgrade::relaunch);
@@ -3113,6 +3127,18 @@ pub fn daemon_upgrade_app(
     relaunch: impl Fn() + 'static,
 ) -> WeaveApp {
     daemon_upgrade::app(wake, socket_path, file, relaunch)
+}
+
+/// The window that [`live_app_auto_daemon`] shows while the previous hangard is
+/// still stopping, with the step that reopens Hangar and the time limit given
+/// by the caller.
+pub fn still_stopping_app(
+    wake: impl Fn() + Send + Sync + 'static,
+    socket_path: PathBuf,
+    relaunch: impl Fn() + 'static,
+    limit: Duration,
+) -> WeaveApp {
+    daemon_upgrade::still_stopping(wake, socket_path, relaunch, limit)
 }
 
 /// [`live_app`] that calls `before_read` with the typed text, on the thread

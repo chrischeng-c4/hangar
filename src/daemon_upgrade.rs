@@ -17,7 +17,7 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
 
-use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
+use crate::daemon_client::{still_ending, DaemonClient, CLIENT_IO_TIMEOUT};
 use crate::look::*;
 use crate::stop_check::{Check, Missing};
 use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
@@ -25,7 +25,7 @@ use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
 const WIDTH: f32 = 600.;
 
 /// How long the old hangard may take to stop all its tabs.
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What can be known about the tabs. `None` is a number that nothing gave.
 #[derive(Clone)]
@@ -642,6 +642,153 @@ fn view(
             ),
     )
     .children(children)
+}
+
+/// The window while the previous hangard, or a program of its tabs, is still
+/// ending. It opens no tab; when they have ended it opens Hangar again. After
+/// `limit` it says what to do.
+pub(crate) fn still_stopping(
+    wake: impl Fn() + Send + Sync + 'static,
+    socket: PathBuf,
+    relaunch: impl Fn() + 'static,
+    limit: Duration,
+) -> WeaveApp {
+    WeaveApp::new(wake, move |cx| {
+        cx.title(crate::names::APP);
+        let close: Close = Rc::default();
+        let attached = Rc::clone(&close);
+        cx.attach_queue(move |queue: Queue<Action>| {
+            *attached.borrow_mut() = Some(Box::new(move || queue.close()));
+        });
+        let late = signal(false);
+        let (told, results) = cx.channel::<Waited>();
+        let watched = socket.clone();
+        std::thread::spawn(move || {
+            let mut deadline = Some(Instant::now() + limit);
+            while still_ending(&watched) {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    deadline = None;
+                    told.send(Waited::Late);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            told.send(Waited::Gone);
+        });
+        let close_window = {
+            let close = Rc::clone(&close);
+            action(move || {
+                if let Some(close) = &*close.borrow() {
+                    close();
+                }
+            })
+        };
+        // The watching thread and "Check again" may both see the end.
+        let opened = Cell::new(false);
+        let go_on = Rc::new(move || {
+            if !opened.replace(true) {
+                relaunch();
+                if let Some(close) = &*close.borrow() {
+                    close();
+                }
+            }
+        });
+        let again = {
+            let go_on = Rc::clone(&go_on);
+            action(move || {
+                if !still_ending(&socket) {
+                    go_on();
+                }
+            })
+        };
+        cx.receive(results, move |waited| match waited {
+            Waited::Late => late.1.set(true),
+            Waited::Gone => go_on(),
+        });
+        move || waiting_view(late.0.get(), &close_window, &again)
+    })
+}
+
+/// What the watching thread of [`still_stopping`] reports.
+enum Waited {
+    Late,
+    Gone,
+}
+
+fn waiting_view(late: bool, close_window: &Action, again: &Action) -> V {
+    let explanation = |words: &str| text(words, 14., ON_SURFACE_VARIANT);
+    let buttons = std::iter::once(pill(
+        "stopping-close",
+        "Close window",
+        SECONDARY_CONTAINER,
+        ON_SECONDARY_CONTAINER,
+        close_window.clone(),
+    ))
+    .chain(late.then(|| {
+        pill(
+            "stopping-again",
+            "Check again",
+            PRIMARY,
+            SURFACE_LOWEST,
+            again.clone(),
+        )
+    }));
+    let below = if late {
+        concat!(
+            "If it stays like this, restart your Mac and open ",
+            crate::names::app!(),
+            " again."
+        )
+        .to_owned()
+    } else {
+        format!("This can take up to {} seconds.", STOP_TIMEOUT.as_secs())
+    };
+    let body = [
+        group(
+            "",
+            Style::row().height(Length::Px(56.)),
+            [group(
+                "",
+                Style::row()
+                    .width(Length::Px(56.))
+                    .height(Length::Px(56.))
+                    .radius(20.)
+                    .align(Align::Center)
+                    .justify(Align::Center)
+                    .background(SECONDARY_CONTAINER),
+                [symbol(
+                    "stopping-icon",
+                    MaterialSymbol::HourglassEmpty,
+                    ON_SECONDARY_CONTAINER,
+                )],
+            )],
+        ),
+        medium("Your tabs are still ending", 22., ON_SURFACE),
+        explanation(concat!(
+            crate::names::app!(),
+            " was told to stop all tabs, and not all of their programs have ended yet."
+        )),
+        explanation(concat!(
+            crate::names::app!(),
+            " opens your tabs by itself when they have ended."
+        )),
+        inline(10., buttons),
+        text(&below, 12., ON_SURFACE_VARIANT),
+    ];
+    View::new(
+        Node::new(Role::Window, crate::names::APP)
+            .id("window")
+            .styled(
+                Style::column()
+                    .background(SURFACE)
+                    .align(Align::Center)
+                    .justify(Align::Center),
+            ),
+    )
+    .children([group(
+        "",
+        Style::column().width(Length::Px(WIDTH)).gap(18.),
+        body,
+    )])
 }
 
 /// Why the window has no connection to hangard.
