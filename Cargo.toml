@@ -10,10 +10,10 @@ base64 = "0.22"
 security-framework = "3.7"
 zeroize = "1.9"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "NSURL", "NSBundle"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSAlert", "NSButton", "NSControl", "NSWindow", "NSView",
-    "NSSecureTextField", "NSTextField", "NSResponder",
+    "NSSecureTextField", "NSTextField", "NSResponder", "NSWorkspace",
 ] }
 # VT parser and screen state. Its PTY layer is not used, see src/terminal/mod.rs.
 alacritty_terminal = { version = "=0.26.0", default-features = false }
@@ -23,19 +23,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.40.2", default-features = false }
 sha2 = "0.11"
-surface = { git = "https://github.com/chrischeng-c4/surface", rev = "ddadc53b9b9495cde28863d1cdc6e32dd843715f" }
-surface-app = { git = "https://github.com/chrischeng-c4/surface", rev = "ddadc53b9b9495cde28863d1cdc6e32dd843715f" }
-surface-material = { git = "https://github.com/chrischeng-c4/surface", rev = "ddadc53b9b9495cde28863d1cdc6e32dd843715f" }
-surface-platform = { git = "https://github.com/chrischeng-c4/surface", rev = "ddadc53b9b9495cde28863d1cdc6e32dd843715f" }
-surface-wgpu = { git = "https://github.com/chrischeng-c4/surface", rev = "ddadc53b9b9495cde28863d1cdc6e32dd843715f" }
+surface = { git = "https://github.com/chrischeng-c4/surface", rev = "905d876d4531fa86897ed37e33eb602aadc3a5f5" }
+surface-app = { git = "https://github.com/chrischeng-c4/surface", rev = "905d876d4531fa86897ed37e33eb602aadc3a5f5" }
+surface-material = { git = "https://github.com/chrischeng-c4/surface", rev = "905d876d4531fa86897ed37e33eb602aadc3a5f5" }
+surface-platform = { git = "https://github.com/chrischeng-c4/surface", rev = "905d876d4531fa86897ed37e33eb602aadc3a5f5" }
+surface-wgpu = { git = "https://github.com/chrischeng-c4/surface", rev = "905d876d4531fa86897ed37e33eb602aadc3a5f5" }
 # The width of a tab name. Surface and alacritty_terminal build both already.
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # Weave names the same Surface URL and revision as above. Keep them equal, or
 # Cargo builds two copies of Surface and their types do not match.
-weave-desktop = { git = "https://github.com/chrischeng-c4/weave", rev = "743e7d4f1c781f700864450b2eaa207a5d115909" }
-weave-reactive = { git = "https://github.com/chrischeng-c4/weave", rev = "743e7d4f1c781f700864450b2eaa207a5d115909" }
-weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "743e7d4f1c781f700864450b2eaa207a5d115909", default-features = false, features = ["desktop"] }
+weave-desktop = { git = "https://github.com/chrischeng-c4/weave", rev = "2565f7f19c298f04aa9904b86474681ea99013ef" }
+weave-reactive = { git = "https://github.com/chrischeng-c4/weave", rev = "2565f7f19c298f04aa9904b86474681ea99013ef" }
+weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "2565f7f19c298f04aa9904b86474681ea99013ef", default-features = false, features = ["desktop"] }
 
 [build-dependencies]
 # Parse the lockfile at build time with the same parser already in Cargo.lock.

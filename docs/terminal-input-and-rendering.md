@@ -11,7 +11,7 @@ Hangar renders a transparent `terminal-screen` overlay (`Role::Group`, `tab_inde
 - **Immediate `Down` capture (0px slop)**: primary button `Down` is captured immediately on `terminal-screen` rather than waiting for Surface's default drag threshold. Middle/secondary buttons are captured when TUI mouse reporting is active (`mouse_mode != MouseMode::None`) and not bypassed.
 - **`⌘+Click` link precedence**: holding `Command` (`Modifiers.meta`) on primary `Down` runs `links::detect_shown_at` on the frame drawn in the window (joining `WRAPLINE`-wrapped rows) before TUI mouse reporting. Releasing within `6.0 px` of `origin` acts on what was under the pointer on `Down`, also when the output changed in between. A plain click never opens a link. It opens:
   - `http://` / `https://` URLs (trimming trailing sentence punctuation while keeping balanced `()` / `[]`) via non-blocking `/usr/bin/open` (reaped on a background thread).
-  - Existing file paths (`path`, `path:line`, `path:line:col`, `file://`, or `KEY=path`, resolved relative to the live tab's `cwd`) via `/usr/bin/open`.
+  - Existing file paths (`path`, `path:line`, `path:line:col`, `file://`, or `KEY=path`, resolved relative to the live tab's `cwd`) via `/usr/bin/open`, or only revealed in Finder when opening could run something (see "⌘+Click on a file").
   - Claude Code `! <cmd>` blocks (the same blocks that have Run buttons: the whole command is in view), unwrapping and pasting them directly into the active terminal.
   - An address that the program broke over two rows itself (not a `WRAPLINE` wrap) is not opened, because the first row is only a part of it. The sign: the address ends its row within 4 columns of the right edge, and the next row is indented and goes on with one of `/ ? & = % #`. A broken address without these signs cannot be told apart from a whole one.
   - **OSC 8 links** (a program names the destination itself). ⌘+Click on one opens it only when the text of the link *is* the destination, character for character: the link's own row, or its rows joined. There is no normalizing. Rows are joined only across a broken line: a wrap of the terminal, or a row that ends within 4 columns of the right edge above an indented one. Parts on one row are never joined. The same address listed on lines of its own opens from each. It is not opened when what stands right against it reads as more of the address (text before or after it, also after a wrap, or an indented next row that goes on like an address), when its text has the color of its background, or when it goes on below the view. The link is the one on the screen as drawn, not one written since. Only `http` and `https` are opened, and nothing with control, space, invisible or direction-changing characters. A link that is not opened does not fall back to the address found in the text, because that is not where the link goes. Links whose text differs wait until the window can show the destination while ⌘ is held, which needs Surface to report the ⌘ key.
@@ -91,7 +91,7 @@ When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
 - The rule prefers a missing button to a wrong one. A command with a CJK full width space, a joined emoji, or a selector that is alone or repeated has no Run button. The user can still copy it.
 - Copy writes an invisible or control character as `<U+XXXX>`. So is every space but U+0020 and U+3000. `U+FE0E` or `U+FE0F` right after an emoji, a joiner between two emoji, and U+3000 are copied as they are. Text in the color of its background is copied as the text it is. Concealed text (SGR 8) is copied as blanks: the screen does not keep its characters.
 - ⌘+Click takes the command from the frame drawn in the window at the press and sends it only while the terminal still shows that block. The release sends what was seen at the press. An address or a link of a program's own is not opened when a part of it cannot be read (`cells::readable`).
-- Concealed text and the blank before a wrapped wide character are marked by `hangard`. A `hangard` of an earlier version does not mark them until it is replaced, which the next release does. It does not send `above` and `below` either: there an address whose path goes on below the view does not open, and Hangar cannot tell that the top row of the view continues a line above it.
+- Concealed text, the blank before a wrapped wide character and the rows outside the view come from `hangard`. A released `hangard` of an earlier version speaks protocol 1, and the window does not connect to it, so its frames are never read. Only a `hangard` built from `main` between protocol 2 and pull request 130 is connected and lacks them: replace it.
 - The list covers the characters known to draw nothing; it depends on the font and cannot be complete.
 - The buttons never cover the text of a command. They sit on the command when its text ends left of them; else on the free row below, else on the free row above, else they are not shown.
 - Each group of buttons sits at the right edge, centered vertically within its block or row. Adjacent blocks keep separate hit areas even at minimum zoom.
@@ -124,3 +124,21 @@ When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
 - `screen::snapshot_cell` reads `cell.zerowidth()` and stores non-empty sequences in `Cell.extra: Option<Arc<str>>` (skipping `WIDE_CHAR_SPACER`, `HIDDEN`, and `\t`).
 - `line_span` also appends `cell.zerowidth()` codepoints with the owning cell's `(start, end)` span so logical line reconstruction, text copying, and link detection preserve emoji and combining marks accurately.
 - `cells::convert` forwards `cell.extra` via `surface::Cell::with_extra(Arc::clone(extra))` so `surface-wgpu` shapes the full `VS16`/ZWJ/flag emoji cluster (e.g. `⚠️`, `⏸️`, `👨‍💻`, `🇹🇼`) as a single color emoji run.
+
+## ⌘+Click on a file
+
+The path comes from the text on the screen, so a click must not run anything. Only what is known to be a document is opened; everything else is revealed in Finder (`open -R`). `opening::only_shows` decides, from the file and from what macOS says about it (its default application, its type, whether a folder is a package).
+
+Opened:
+
+- a folder that is no package and that Finder opens;
+- text: plain text, source code, JSON, CSV, XML, YAML, TOML, RTF and HTML, and a file of a type macOS does not know that reads as text, when its default application is a known editor;
+- pictures (SVG included), PDF, audio and video;
+- Office documents without macros (`.docx`, `.xlsx`, `.pptx`) and iWork documents;
+- archives that Archive Utility unpacks.
+
+HTML and SVG open in the browser and run there, as a web address does.
+
+A second check comes first and cannot be passed by the type: apps, commands, installers, disk images, location files and other extensions on the list; Mach-O programs, installer packages and Finder aliases by their content; a link that leads to any of these; a file with no default application, or whose application runs it. A text file or script that can run (execute permission, `#!`, or a script type) opens only in a known editor (`EDITORS` in `src/opening.rs`). The execute bit does not matter for pictures, PDF, audio and video.
+
+Limits: the lists cannot name every program that runs the documents it owns. The file can change between the look and the opening. An iWork or RTFD document that is saved as a folder, and the old Office formats, are revealed.
