@@ -380,8 +380,6 @@ fn a_running_command_leaves_it_running() {
     }
 }
 
-const PYTHON_WAITS: [&str; 3] = ["-I", "-c", "import sys; sys.stdin.read()"];
-
 #[test]
 fn a_program_that_still_uses_the_folder_leaves_it_running() {
     let mut daemon = Daemon::start(json!({}));
