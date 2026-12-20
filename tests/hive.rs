@@ -198,6 +198,29 @@ impl Fixture {
         }
     }
 
+    /// Waits until the attempt of `task` is saved as `status`. The engine drops
+    /// the worker from its list before it saves the end, so after this a
+    /// resume is allowed. A fixed sleep here would only be a guess.
+    fn wait_attempt(&self, id: &str, task: &str, status: &str) -> Value {
+        let start = Instant::now();
+        loop {
+            let run = self.request(&["status", id]);
+            let saved = run["attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["task"] == task && a["status"] == status);
+            if saved {
+                return run;
+            }
+            assert!(
+                start.elapsed().as_secs() < 20,
+                "the attempt of {task} did not reach {status}: {run:#}"
+            );
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    }
+
     /// Waits until a resume that the window sends on a thread of its own has
     /// arrived. Until then the run is paused as before, which [`Self::wait`]
     /// takes for the end. A request that is lost fails here.
@@ -372,7 +395,7 @@ fn cancel_reaps_groups_and_restart_requires_explicit_retry() {
     );
     f.wait(&next, "running");
     f.request(&["pause", &next]);
-    std::thread::sleep(Duration::from_millis(900));
+    f.wait_attempt(&next, "slow", "passed");
     let paused = f.wait(&next, "paused");
     assert_eq!(paused["states"]["after"], "queued");
     f.request(&["resume", &next]);
