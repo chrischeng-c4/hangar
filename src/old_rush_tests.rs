@@ -1005,3 +1005,13 @@ fn real_old_rush_is_stopped_and_its_state_imported() {
     assert_eq!(got, Some(Import::Ok));
     assert_eq!(status.unwrap().unwrap().1["gate_limit"], 3);
 }
+
+#[test]
+fn a_saved_result_of_a_stop_starts_the_new_daemon_as_before() {
+    let old = OldRush::restore(Stopped::Stopped, Some("/a/state".into()));
+    assert_eq!(old.stopped, Stopped::Stopped);
+    assert_eq!(old.source(), Some(Path::new("/a/state")));
+    let none = OldRush::restore(Stopped::LeftRunning("why".into()), None);
+    assert_eq!(left(none.stopped.clone()), "why");
+    assert_eq!(none.source(), None);
+}
