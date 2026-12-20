@@ -238,3 +238,120 @@ fn a_clone_of_a_given_address_is_used() {
     assert!(usable("https://example.invalid/r.git"));
     assert!(!usable("https://example.invalid/other.git"));
 }
+
+/// What runs under `sandbox.sb` below: terminals of its own are fine, the one
+/// named by the argument is not.
+const TERMINALS: &str = r#"
+import os, pty, sys
+
+def refused(flags):
+    try:
+        os.close(os.open(sys.argv[1], flags | os.O_NOCTTY))
+    except PermissionError:
+        return True
+    return False
+
+master, slave = os.openpty()
+os.close(os.open(os.ttyname(slave), os.O_RDWR | os.O_NOCTTY))
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/sh", ["sh", "-c", ": > /dev/tty && : > $(tty)"])
+own = os.waitpid(pid, 0)[1] == 0
+print(own, refused(os.O_WRONLY), refused(os.O_RDONLY))
+"#;
+
+#[test]
+fn the_sandbox_reaches_no_terminal_from_outside_the_trial() {
+    let scratch = Scratch::new("tty");
+    // A terminal of the test stands for one of the user.
+    let outside = r#"
+import os, subprocess, sys
+master, slave = os.openpty()
+sys.exit(subprocess.run(sys.argv[1:] + [os.ttyname(slave)],
+                        start_new_session=True, timeout=30).returncode)
+"#;
+    let define = |name: &str, value: &Path| format!("{name}={}", value.display());
+    let output = Command::new("/usr/bin/python3")
+        .args(["-I", "-B", "-c", outside, "/usr/bin/sandbox-exec", "-D"])
+        .arg(define("ROOT", &scratch.0))
+        .arg("-D")
+        .arg(define("HOME", &scratch.0.join("home")))
+        .arg("-f")
+        .arg(fixture("sandbox.sb"))
+        .args(["/usr/bin/python3", "-I", "-B", "-c", TERMINALS])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "True True True",
+        "{output:?}"
+    );
+}
+
+#[test]
+fn the_probe_of_the_real_home_creates_nothing_and_stops_at_once() {
+    let scratch = Scratch::new("home");
+    for name in [".claude", "Library/Application Support/hangar"] {
+        fs::create_dir_all(scratch.0.join(name)).unwrap();
+    }
+    // Without a sandbox, so the first look already fails.
+    let output = Command::new("/usr/bin/python3")
+        .args(["-I", "-B"])
+        .arg(fixture("probe.py"))
+        .arg("real")
+        .arg(&scratch.0)
+        .arg("t")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(said.matches("FAIL ").count(), 1, "{said}");
+    assert!(
+        !said.contains("rt-probe"),
+        "it tried to make a file: {said}"
+    );
+}
+
+#[test]
+fn a_name_that_is_already_there_is_not_taken_and_not_removed() {
+    let scratch = Scratch::new("claim");
+    let there = scratch.0.join("there");
+    let new = scratch.0.join("new");
+    fs::create_dir(&there).unwrap();
+    fs::write(there.join("kept"), "x").unwrap();
+    let claim = |path: &Path| guards("cleanup_on_exit\nclaim_new \"$1\"\nmkdir \"$1\"", &[path]);
+    assert!(!claim(&there).status.success());
+    assert!(there.join("kept").exists());
+    assert!(claim(&new).status.success());
+    assert!(!new.exists(), "its own folder stayed");
+}
+
+#[test]
+fn a_clone_with_changes_is_left_as_it_is() {
+    let scratch = Scratch::new("dirty");
+    let ours = scratch.0.join("ours");
+    fs::create_dir(&ours).unwrap();
+    git(&ours, &["init", "-q"]);
+    for text in ["one", "two"] {
+        fs::write(ours.join("file"), text).unwrap();
+        git(&ours, &["add", "file"]);
+        git(&ours, &["commit", "-q", "-m", text]);
+    }
+    let clone = scratch.0.join("clone");
+    let at = |ref_: &str| guards(&format!("clone_at \"$1\" \"$2\" {ref_}"), &[&ours, &clone]);
+    assert!(at("HEAD~1").status.success());
+    assert_eq!(fs::read_to_string(clone.join("file")).unwrap(), "one");
+    fs::write(clone.join("file"), "changed").unwrap();
+    // git would carry the change over to a ref with the same file.
+    assert!(!at("HEAD").status.success());
+    let head = |folder: &Path| {
+        let output = Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(folder)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_ne!(head(&clone), head(&ours), "it was checked out");
+}

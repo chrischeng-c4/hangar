@@ -39,6 +39,7 @@ fn moved() -> Value {
 }
 
 struct Run {
+    code: Option<i32>,
     status: bool,
     said: String,
 }
@@ -77,6 +78,7 @@ fn compare(before: &Value, after: &Value, more: &[(&str, Value)]) -> Run {
         "{said}"
     );
     Run {
+        code: output.status.code(),
         status: output.status.success(),
         said,
     }
@@ -196,6 +198,96 @@ fn a_tab_without_an_id_of_its_own_is_matched_by_its_place() {
     new["workspaces"][0]["tabs"][2]["tab_id"] = json!("made-by-the-new-app");
     let run = compare(&old, &new, &[]);
     assert!(run.status, "{}", run.said);
+}
+
+#[test]
+fn a_waiting_id_has_to_be_kept() {
+    let mut old = before();
+    old["workspaces"][0]["tabs"][2]["waiting_claude_session_id"] = json!("w3");
+    let mut new = moved();
+    new["workspaces"][0]["tabs"][2]["waiting_claude_session_id"] = json!("w3");
+    assert!(compare(&old, &new, &[]).status);
+    for other in [json!(null), json!("another")] {
+        new["workspaces"][0]["tabs"][2]["waiting_claude_session_id"] = other;
+        let run = compare(&old, &new, &[]);
+        assert!(!run.status && run.said.contains("w3"), "{}", run.said);
+    }
+    // A waiting id that no saved id explains.
+    differs(
+        |a| a["workspaces"][0]["tabs"][2]["waiting_claude_session_id"] = json!("z9"),
+        &["t3", "z9"],
+    );
+}
+
+#[test]
+fn a_field_that_nobody_listed_is_a_difference() {
+    differs(|a| a["window_width"] = json!(900), &["window_width"]);
+    differs(
+        |a| a["workspaces"][0]["color"] = json!("red"),
+        &["atlas", "color"],
+    );
+    differs(
+        |a| a["workspaces"][0]["tabs"][1]["zoomed"] = json!(false),
+        &["t2", "zoomed"],
+    );
+    differs(
+        |a| a["profile"]["compact"] = json!(true),
+        &["profile", "compact"],
+    );
+    let mut new = moved();
+    new["workspaces"][0]["tabs"][1]["last_status"] = json!("idle");
+    new["workspaces"][0]["tabs"][1]["resume_pending"] = json!(true);
+    let run = compare(&before(), &new, &[]);
+    assert!(run.status, "state of the run may differ: {}", run.said);
+}
+
+#[test]
+fn two_tabs_with_one_id_are_a_difference() {
+    differs(
+        |a| a["workspaces"][1]["tabs"][0]["tab_id"] = json!("t1"),
+        &["duplicate", "t1"],
+    );
+}
+
+#[test]
+fn tabs_without_ids_that_changed_places_are_seen_by_any_field() {
+    let (mut old, mut new) = (before(), moved());
+    for file in [&mut old, &mut new] {
+        let tabs = file["workspaces"][0]["tabs"].as_array_mut().unwrap();
+        for tab in tabs.iter_mut() {
+            tab.as_object_mut().unwrap().remove("tab_id");
+        }
+        tabs[1] = json!({"folder": "/w/s", "zoomed": 1});
+        tabs[2] = json!({"folder": "/w/s", "zoomed": 2});
+    }
+    new["workspaces"][0]["tabs"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    let run = compare(&old, &new, &[]);
+    assert!(!run.status && run.said.contains("zoomed"), "{}", run.said);
+}
+
+#[test]
+fn a_log_that_says_nothing_is_an_error_and_no_difference() {
+    let run = |log: Value| compare(&before(), &moved(), &[("--starts", log)]);
+    for log in [
+        json!([{"pid": 9, "session": "x1", "open": []}]),
+        json!([{"pid": 9, "resume": "x1", "session": "x1"}]),
+        json!([]),
+    ] {
+        let said = run(log.clone());
+        assert_eq!(said.code, Some(2), "{log}: {}", said.said);
+    }
+    let folder = std::env::temp_dir();
+    let missing = Command::new("/usr/bin/python3")
+        .args(["-I", "-B"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rename/compare.py"))
+        .args([folder.join("rt-none-a.json"), folder.join("rt-none-b.json")])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    assert!(!String::from_utf8_lossy(&missing.stderr).contains("Traceback"));
 }
 
 fn start(resume: &str, open: &[u32]) -> Value {
