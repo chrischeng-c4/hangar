@@ -265,13 +265,11 @@ mod restart_probe_tests {
         let path = stub(
             "no-rush",
             &format!(
-                r#"if [ -z "$HANGAR_VERSION_SKIP_RUSH" ]; then sleep 5; fi; echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'"#
+                r#"if [ -z "$HANGAR_VERSION_SKIP_RUSH" ]; then exit 1; fi; echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'"#
             ),
         );
-        let started = std::time::Instant::now();
-        let built = probe_installed(&path).expect("a build within the time limit");
+        let built = probe_installed(&path).expect("a build: the probe set the variable");
         assert_eq!(built.protocol, Some(2));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
