@@ -688,7 +688,7 @@ Approved by the user on 2026-12-20, for [#175](https://github.com/chrischeng-c4/
 | [Start-still-stopping](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Start-still-stopping) | The old background program or a program of its tabs is still ending. Not for a wait of a moment | "Your tabs are still ending" "Rusterm was told to stop all tabs, and not all of their programs have ended yet." "Rusterm opens your tabs by itself when they have ended." "This can take up to 30 seconds." "Close window" |
 | [Start-still-stopping-late](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Start-still-stopping-late) | The same, after the time limit | The first three lines, then "If it stays like this, restart your Mac and open Rusterm again." "Close window" "Check again" |
 
-The 30 seconds in the text and the time limit in the code are one value. If the app cannot tell that the service is stopping, and it only does not answer, the screen "Cannot reach" stays. No tab is opened and no second background program is started while either screen is shown.
+The 30 seconds in the text and the time limit in the code are one value. The limit and the second screen are for the background program. When it is gone and 30 seconds have passed since the stop, the window opens, also when a program of a tab or a `claude` still lives: the check before a resume (5.1) holds that one conversation back. What Claude Code runs in the background is not waited for. If the app cannot tell that the service is stopping, and it only does not answer, the screen "Cannot reach" stays. No tab is opened and no second background program is started while either screen is shown.
 
 ## 6. What is changed by hand
 

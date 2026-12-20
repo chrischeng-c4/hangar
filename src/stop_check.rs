@@ -4,6 +4,7 @@
 //! one tab.
 
 use crate::names::APP;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,6 +66,10 @@ pub(crate) struct Ask {
     pub(crate) seq: u64,
     /// Why the tabs could not be written, once the user has to be told.
     pub unsaved: Option<String>,
+    /// "Stop all and quit" waits for hangard.
+    pub(crate) stopping: bool,
+    /// Why it could not stop.
+    pub(crate) failed: Option<String>,
 }
 
 impl Ask {
@@ -75,6 +80,8 @@ impl Ask {
             then: None,
             seq: 0,
             unsaved: None,
+            stopping: false,
+            failed: None,
         }
     }
 }
@@ -329,7 +336,7 @@ pub(crate) fn confirm(state: Shared, sessions: &Rc<Sessions>) {
     let idle = state.0.with(|h| {
         h.restart_ask
             .as_ref()
-            .is_some_and(|ask| ask.check != Check::Checking)
+            .is_some_and(|ask| ask.check != Check::Checking && !ask.stopping)
     });
     if !idle {
         return;
@@ -346,6 +353,10 @@ pub(crate) fn confirm(state: Shared, sessions: &Rc<Sessions>) {
 
 /// The question was cancelled.
 pub(crate) fn cancel((state, set_state): Shared, sessions: &Rc<Sessions>) {
+    // The request to stop is out; nothing takes it back.
+    if state.with(|h| h.restart_ask.as_ref().is_some_and(|ask| ask.stopping)) {
+        return;
+    }
     set_state.update(|h| h.restart_ask = None);
     sessions.focus(state.with(|h| h.shown_live()));
 }
@@ -425,17 +436,71 @@ pub(crate) fn unsaved_zh(reason: &str) -> String {
 
 fn proceed(state: Shared, sessions: &Rc<Sessions>, stop: Stop) {
     match stop {
-        Stop::Quit => {
+        Stop::Quit => quit(state, sessions),
+        Stop::Update { .. } => crate::restart_window::confirm_stop_all(state, sessions),
+        Stop::WouldEnd(_) => crate::restart_window::confirm_would_end(state),
+    }
+}
+
+thread_local! {
+    static STOPPED: RefCell<Option<weave_desktop::Sender<Result<(), String>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Called by the window setup: the way the end of a stop comes back.
+pub(crate) fn hear_stops(stopped: weave_desktop::Sender<Result<(), String>>) {
+    STOPPED.with(|s| *s.borrow_mut() = Some(stopped));
+}
+
+/// Stops everything and closes the window. A hangard is waited for on another
+/// thread, and the window closes only after it has stopped.
+fn quit(state: Shared, sessions: &Rc<Sessions>) {
+    let waits = state
+        .0
+        .with(|h| h.restart_ask.as_ref().is_some_and(|ask| ask.stopping));
+    if waits {
+        return;
+    }
+    // The shells end now; their Claude ids stay saved.
+    state.1.update(|h| h.quit_confirmed = true);
+    let answer = STOPPED.with(|s| s.borrow().clone());
+    match (sessions.daemon_socket(), answer) {
+        (Some(socket), Some(answer)) => {
             state.1.update(|h| {
-                h.restart_ask = None;
-                // The shells end now; their Claude ids stay saved.
-                h.quit_confirmed = true;
+                if let Some(ask) = &mut h.restart_ask {
+                    ask.stopping = true;
+                    ask.failed = None;
+                    if let Some(shown) = ask.then.take() {
+                        ask.check = shown;
+                    }
+                }
             });
+            std::thread::spawn(move || {
+                answer.send(crate::daemon_upgrade::stop(&socket));
+            });
+        }
+        // The window's own shells.
+        _ => {
+            state.1.update(|h| h.restart_ask = None);
             sessions.shutdown_all();
             sessions.close_window();
         }
-        Stop::Update { .. } => crate::restart_window::confirm_stop_all(state, sessions),
-        Stop::WouldEnd(_) => crate::restart_window::confirm_would_end(state),
+    }
+}
+
+/// The stop of "stop all and quit" ended.
+pub(crate) fn stopped(state: Shared, sessions: &Rc<Sessions>, result: Result<(), String>) {
+    match result {
+        Ok(()) => {
+            state.1.update(|h| h.restart_ask = None);
+            sessions.close_window();
+        }
+        Err(reason) => state.1.update(|h| {
+            h.quit_confirmed = false;
+            if let Some(ask) = &mut h.restart_ask {
+                (ask.stopping, ask.failed) = (false, Some(reason));
+            }
+        }),
     }
 }
 
