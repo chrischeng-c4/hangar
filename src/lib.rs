@@ -444,6 +444,7 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
     session.auth_source = saved.auth_source;
     apply_saved_tab_settings(&mut session, saved);
     session.task_summary.clone_from(&saved.task_summary);
+    session.resume_pending = saved.resume_pending && claude_session_id.is_some();
     session.claude_session_id = claude_session_id;
     session.restored_status_pending = session.status != Status::Idle
         || session.task_summary.is_some()
@@ -1877,6 +1878,7 @@ impl Hangar {
                 attached.pinned = tab.pinned;
                 attached.features = tab.features;
                 attached.claude_session_id = tab.claude_session_id.take();
+                attached.resume_pending = tab.resume_pending;
                 attached.session_name = tab.session_name.take();
                 attached.former_name = tab.former_name.take();
                 *tab = attached;
@@ -2095,6 +2097,7 @@ impl Hangar {
             folder: session.path.clone(),
             pinned: session.pinned,
             claude_session_id: session.claude_session_id.clone(),
+            resume_pending: session.resume_pending,
             session_name: session.session_name.clone(),
             // Only when it says more than the name does.
             former_name: session
@@ -2164,6 +2167,7 @@ impl Hangar {
                     folder: saved.folder.clone(),
                     pinned: false,
                     claude_session_id: None,
+                    resume_pending: false,
                     session_name: None,
                     former_name: None,
                     last_status: None,
@@ -2248,6 +2252,9 @@ impl Hangar {
                     if session.live.is_some() {
                         continue;
                     }
+                    // Also when its shell cannot start now: a shell that
+                    // starts later has had no resume command either.
+                    session.resume_pending = true;
                     binding.auth_source = session.auth_source;
                     let is_shown = pi == self.profile_index
                         && ws_idx == selected_ws
@@ -2264,7 +2271,6 @@ impl Hangar {
                         live.set_visible(is_shown);
                         let cmd = Self::resume_command(&binding, &claude_id);
                         let _ = live.write_bytes(cmd.as_bytes());
-                        session.resume_pending = true;
                     }
                 }
             }
@@ -7407,6 +7413,7 @@ mod tests {
                             folder: Some("/x/api".into()),
                             pinned: false,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -7419,6 +7426,7 @@ mod tests {
                             folder: None,
                             pinned: false,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -8178,6 +8186,7 @@ mod tests {
                             folder: Some("/x/a".into()),
                             pinned: false,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -8190,6 +8199,7 @@ mod tests {
                             folder: Some("/x/b".into()),
                             pinned: true,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -8202,6 +8212,7 @@ mod tests {
                             folder: Some("/x/c".into()),
                             pinned: true,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -8248,6 +8259,7 @@ mod tests {
                             folder: Some("/x/a".into()),
                             pinned: false,
                             claude_session_id: Some("uuid-1111-aaaa".to_owned()),
+                            resume_pending: false,
                             session_name: Some("  qa:console  ".to_owned()),
                             former_name: None,
                             last_status: Some("waiting".to_owned()),
@@ -8260,6 +8272,7 @@ mod tests {
                             folder: Some("/x/b".into()),
                             pinned: false,
                             claude_session_id: Some("bad; rm -rf /".to_owned()),
+                            resume_pending: false,
                             session_name: Some("   ".to_owned()),
                             former_name: None,
                             last_status: Some("done".to_owned()),

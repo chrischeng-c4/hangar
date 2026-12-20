@@ -211,6 +211,11 @@ pub(crate) struct SavedTab {
     /// Active Claude Code session ID running in this tab, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_session_id: Option<String>,
+    /// `--resume` was asked for the conversation and no Claude has been seen
+    /// since: a window that attaches meanwhile must not take its absence for an
+    /// end of the conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_pending: bool,
     /// Optional Claude Code / user session name (e.g. from `/rename`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
@@ -537,6 +542,7 @@ mod tests {
                         folder: Some("/tmp".into()),
                         pinned: false,
                         claude_session_id: None,
+                        resume_pending: false,
                         session_name: None,
                         former_name: None,
                         last_status: None,

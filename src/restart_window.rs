@@ -639,13 +639,41 @@ type Checked = Option<(Stamp, restart::InstalledBuild)>;
 /// The build of a finished install at `bundle`. The program is run only after
 /// no file of an install is left and its signature holds.
 fn inspect(
-    _bundle: &Path,
-    _exe: &str,
-    _checked: &mut Checked,
-    _codesign: impl FnOnce() -> bool,
-    _probe: impl FnOnce() -> Option<restart::InstalledBuild>,
+    bundle: &Path,
+    exe: &str,
+    checked: &mut Checked,
+    codesign: impl FnOnce() -> bool,
+    probe: impl FnOnce() -> Option<restart::InstalledBuild>,
 ) -> Option<restart::InstalledBuild> {
-    None
+    use std::os::unix::fs::MetadataExt;
+    let macos = bundle.join("Contents/MacOS");
+    let unfinished = std::fs::read_dir(&macos).map_or(true, |mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|e| e.file_name().to_string_lossy().starts_with(".hangar.tmp."))
+        })
+    });
+    if unfinished {
+        return None;
+    }
+    let stamp_of = |file: PathBuf| {
+        let file = std::fs::metadata(file).ok()?;
+        Some((file.ino(), file.size(), file.mtime(), file.mtime_nsec()))
+    };
+    let stamp = [
+        stamp_of(bundle.join("Contents/Info.plist"))?,
+        stamp_of(macos.join(exe))?,
+    ];
+    if let Some((of, built)) = checked {
+        if *of == stamp {
+            return Some(built.clone());
+        }
+    }
+    if !codesign() {
+        return None;
+    }
+    let built = probe()?;
+    *checked = Some((stamp, built.clone()));
+    Some(built)
 }
 
 /// How often the window looks for an installed build.
@@ -659,8 +687,9 @@ pub(crate) fn check_update(tx: weave_desktop::Sender<Option<Offer>>) {
         return;
     }
     std::thread::spawn(move || {
+        let mut checked = None;
         watch(
-            installed_offer,
+            move || installed_offer(&mut checked),
             |offer| {
                 tx.send(offer);
                 true
@@ -673,7 +702,7 @@ pub(crate) fn check_update(tx: weave_desktop::Sender<Option<Offer>>) {
     });
 }
 
-fn installed_offer() -> Option<(String, bool)> {
+fn installed_offer(checked: &mut Checked) -> Option<(String, bool)> {
     let bundle = current_bundle()?;
     if !of_this_channel(&bundle) {
         return None;
@@ -685,25 +714,32 @@ fn installed_offer() -> Option<(String, bool)> {
     }
     // The executable of a channel has its name.
     let exe = crate::instance_name();
-    let probed = crate::build_info::probe_installed(&bundle.join("Contents/MacOS").join(exe));
-    let codesign_ok = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(&bundle)
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
+    let built = inspect(
+        &bundle,
+        exe,
+        checked,
+        || {
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&bundle)
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        },
+        || crate::build_info::probe_installed(&bundle.join("Contents/MacOS").join(exe)),
+    )?;
     let facts = restart::gather_install_facts(
         &bundle,
         exe,
         &plist_build,
-        probed.as_ref(),
-        codesign_ok,
+        Some(&built),
+        true,
         SystemTime::now(),
     );
     if !restart::install_complete(&facts) {
         return None;
     }
-    let installed = probed?;
+    let installed = built;
     let dismissed = data_dir()
         .and_then(|dir| std::fs::read_to_string(dir.join(restart::DISMISSED_FILE)).ok())
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())

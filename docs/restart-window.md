@@ -211,3 +211,11 @@ New sentences, approved by the user on 2026-12-20, as was stopping on the second
 - *The tabs were stopped. Open Hangar again to resume them.* (after *This window stays open.* when hangard was stopped and the restart did not go on)
 - *Hangar cannot read when its own process started, so it does not restart. Try again.*
 - *The installed app is not this Hangar.*
+
+## Conversations while tabs resume
+
+A tab is *resuming* from the moment `--resume` is asked for its conversation until a Claude is seen in it (by a look or by its own status report) or its shell ends. A resuming tab keeps its id and name, also when the command is missing or fails and when its shell could not start. The state is saved (`resume_pending`), so a window that is closed or restarted meanwhile does not take the absence of Claude for an end of the conversation.
+
+What else removes an id or a name: the shell of the tab ends (not by a stop); a look or a wake finds a plain shell, not resuming, without a status report; another tab is seen to run the same conversation; the upgrade screen, for the same reason; closing the tab (reopening brings it back); an id that is not well formed, on load.
+
+The update check runs the installed program only after no staging file is left and the signature holds, and it keeps the answer while `Info.plist` and the executable stay as they are.

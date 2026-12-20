@@ -220,22 +220,27 @@ mod restart_probe_tests {
         path
     }
 
+    /// A probe that has to answer. A fork of another test can still hold the
+    /// script open for writing (ETXTBSY), and a loaded machine can take longer
+    /// than the probe waits. Try again.
+    fn probed(path: &std::path::Path) -> crate::restart::InstalledBuild {
+        (0..20)
+            .find_map(|_| {
+                probe_installed(path).or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    None
+                })
+            })
+            .expect("a build")
+    }
+
     #[test]
     fn the_probe_reads_the_build_and_the_protocol_of_a_stub() {
         let path = stub(
             "reads",
             &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'"#),
         );
-        // A fork of another test can still hold the script open for writing
-        // (ETXTBSY), which makes this one spawn fail once. Try again.
-        let built = (0..5)
-            .find_map(|_| {
-                probe_installed(&path).or_else(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    None
-                })
-            })
-            .expect("a build");
+        let built = probed(&path);
         assert_eq!(built.version, "0.6.3");
         assert_eq!(built.git_sha, SHA);
         assert_eq!(built.protocol, Some(2));
@@ -268,7 +273,7 @@ mod restart_probe_tests {
                 r#"if [ -z "$HANGAR_VERSION_SKIP_RUSH" ]; then exit 1; fi; echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'"#
             ),
         );
-        let built = probe_installed(&path).expect("a build: the probe set the variable");
+        let built = probed(&path);
         assert_eq!(built.protocol, Some(2));
     }
 
@@ -278,7 +283,7 @@ mod restart_probe_tests {
             "old-proto",
             &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}"}}'"#),
         );
-        let built = probe_installed(&old).expect("version and sha are still reported");
+        let built = probed(&old);
         assert_eq!(built.protocol, None);
     }
 
