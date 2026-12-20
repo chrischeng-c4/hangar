@@ -893,9 +893,14 @@ fn tab_close_soft_vs_force_closed_list_and_reopen_roundtrip() {
         .iter()
         .filter_map(Value::as_str)
         .find_map(|line| {
-            let rest = line.strip_prefix("START:")?;
-            let pid = rest.split(':').next()?;
-            (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then(|| pid.to_owned())
+            // The typed command shows `START:$$`, which is no pid.
+            line.split("START:").skip(1).find_map(|rest| {
+                let (pid, after) = rest.split_once(':')?;
+                let printed = !pid.is_empty()
+                    && pid.bytes().all(|b| b.is_ascii_digit())
+                    && after.starts_with("still_here_99");
+                printed.then(|| pid.to_owned())
+            })
         })
         .expect("START:<pid>:still_here_99 line present");
 
