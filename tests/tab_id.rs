@@ -571,13 +571,15 @@ fn a_layout_without_ids_takes_them_from_the_file() {
     client.save_layout(layout).expect("save layout");
 
     let gui = Harness::open(1000., 600., move |wake| {
-        hangar::live_app_with_daemon(
+        let control = socket.with_extension("ctl");
+        hangar::live_app_with_daemon_and_control(
             move || wake.wake(),
             || Ok(shell()),
             Clipboard::memory(),
             Some(file),
             Arc::new(hangar::notify::NoopNotifier),
             socket,
+            Some(control),
         )
     });
     let status = serde_json::to_value(client.status().expect("status")).unwrap();

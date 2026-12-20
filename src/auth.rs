@@ -17,6 +17,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, PoisonError,
+    },
 };
 use zeroize::Zeroizing;
 
@@ -136,13 +140,39 @@ fn link_cli(bin: &Path, name: &str) -> Result<PathBuf, String> {
         .and_then(fs::canonicalize)
         .map_err(|e| e.to_string())?;
     let link = bin.join(name);
-    if fs::read_link(&link).ok().as_ref() != Some(&exe) {
-        if link.is_symlink() {
-            fs::remove_file(&link).map_err(|e| e.to_string())?;
-        }
-        symlink(exe, &link).map_err(|e| e.to_string())?;
-    }
+    put_link(&exe, &link).map_err(|e| e.to_string())?;
     Ok(link)
+}
+
+/// Makes `link` point to `target`. Never replaces anything but a symlink.
+///
+/// Shells of one profile can start at the same time, also in two processes, so
+/// the link is made under a name of this call alone and renamed into place: it
+/// is there at all times.
+fn put_link(target: &Path, link: &Path) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // One writer at a time in this process, so that a link that is right stays:
+    // on macOS, reading one while it is replaced can answer with `EINVAL`.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    if fs::read_link(link).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
+    if fs::symlink_metadata(link).is_ok_and(|found| !found.is_symlink()) {
+        return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    let mut name = std::ffi::OsString::from(".");
+    name.push(link.file_name().unwrap_or_default());
+    name.push(format!(
+        ".{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let fresh = link.with_file_name(name);
+    symlink(target, &fresh)?;
+    fs::rename(&fresh, link).inspect_err(|_| {
+        let _ = fs::remove_file(&fresh);
+    })
 }
 
 /// Other shells have no shim directory. Without this, `hangar` in a Preview
@@ -272,13 +302,7 @@ impl Binding {
             if let Some((_, dir)) = opts.env.iter_mut().find(|(k, _)| k == "RUSH_SHIM_DIR") {
                 rush_dir = Some(PathBuf::from(&*dir));
                 for name in ["sh", "bash", "zsh", "rush-agent"] {
-                    let dest = bin.join(name);
-                    if fs::read_link(&dest).ok().as_ref() != Some(&opts.program) {
-                        if dest.is_symlink() {
-                            fs::remove_file(&dest).map_err(|e| e.to_string())?;
-                        }
-                        symlink(&opts.program, dest).map_err(|e| e.to_string())?;
-                    }
+                    put_link(&opts.program, &bin.join(name)).map_err(|e| e.to_string())?;
                 }
                 *dir = bin.clone().into_os_string();
             } else {
@@ -991,5 +1015,81 @@ esac"#,
         fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
         assert!(Job::Check.execute(&oauth).is_err());
         assert!(Job::Logout.execute(&oauth).is_err());
+    }
+}
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hangar-link-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    /// Two shells of one profile can start at the same time: each of them
+    /// makes the same links.
+    #[test]
+    fn shells_that_start_together_all_get_the_link() {
+        let dir = scratch("together");
+        let exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        for round in 0..200 {
+            let bin = dir.join(round.to_string());
+            fs::create_dir(&bin).unwrap();
+            // Every second round starts with the link of an older Hangar.
+            if round % 2 == 1 {
+                symlink("/old/hangar", bin.join("claude")).unwrap();
+            }
+            let gate = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                let started: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            gate.wait();
+                            let link = link_cli(&bin, "claude")?;
+                            // The link that this shell is about to use.
+                            let found = fs::symlink_metadata(&link).map_err(|e| e.to_string())?;
+                            Ok::<_, String>((link, found.ino()))
+                        })
+                    })
+                    .collect();
+                let seen: Vec<_> = started
+                    .into_iter()
+                    .map(|shell| {
+                        shell.join().unwrap().unwrap_or_else(|e| {
+                            panic!("round {round}: the shell did not start: {e}")
+                        })
+                    })
+                    .collect();
+                for (link, ino) in seen {
+                    assert_eq!(fs::read_link(&link).unwrap(), exe);
+                    // On macOS a link that is replaced while it is read can
+                    // answer with `EINVAL`, so a right one must stay.
+                    let last = fs::symlink_metadata(&link).unwrap().ino();
+                    assert_eq!(ino, last, "round {round}: a right link was replaced");
+                }
+            });
+            assert_eq!(fs::read_dir(&bin).unwrap().count(), 1, "left a temporary");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_the_place_of_a_link_is_kept_and_a_right_link_is_not_written_again() {
+        let dir = scratch("kept");
+        fs::write(dir.join("claude"), "a program of the user").unwrap();
+        assert!(link_cli(&dir, "claude").is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("claude")).unwrap(),
+            "a program of the user"
+        );
+        let link = link_cli(&dir, "hangar").unwrap();
+        let first = fs::symlink_metadata(&link).unwrap().ino();
+        link_cli(&dir, "hangar").unwrap();
+        assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), first);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
