@@ -127,6 +127,7 @@ fn listen(socket: &Path, reply: Option<Value>) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             if let Some(reply) = &reply {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let mut line = String::new();
                 let _ = BufReader::new(&stream).read_line(&mut line);
                 // Only a question for the status is answered.
@@ -397,6 +398,7 @@ fn an_answer_is_kept_when_the_daemon_closes_at_once() {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let mut line = String::new();
             let _ = BufReader::new(&stream).read_line(&mut line);
             let _ = writeln!(stream, "{reply}");
@@ -529,6 +531,48 @@ fn the_first_argument_says_what_a_process_is() {
             (15, Role::Command),
         ]
     );
+}
+
+/// Up to 0.6.2 every argument that is not one of its commands opened a window.
+#[test]
+fn only_a_command_of_the_old_version_is_no_window() {
+    let window: &[&[&str]] = &[
+        &["--list"],
+        &["--sample"],
+        &["--smoke"],
+        &["-psn_0_1"],
+        &["-NSDocumentRevisionsDebugMode", "YES"],
+        &["--restart"],
+        &["restart"],
+        &["serve"],
+    ];
+    let command: &[&[&str]] = &[
+        &["mcp"],
+        &["tab", "list"],
+        &["ws", "list"],
+        &["workspace", "list"],
+        &["msg", "a"],
+        &["config"],
+        &["tty", "--", "true"],
+        &["help"],
+        &["--help"],
+        &["-h"],
+        &["version"],
+        &["--version"],
+        &["-V"],
+        &["daemon", "status"],
+        &["daemon", "stop"],
+        &["daemon"],
+    ];
+    for (list, role) in [(window, Role::Window), (command, Role::Command)] {
+        for args in list {
+            let mut table = Table::default();
+            let mut all = vec!["/x/hangar"];
+            all.extend_from_slice(args);
+            table.add(20, 1, &all);
+            assert_eq!(roles(&table), [(20, role)], "{args:?}");
+        }
+    }
 }
 
 #[test]
