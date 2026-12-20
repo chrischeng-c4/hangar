@@ -8,7 +8,8 @@
 //! another session, after that would never be seen. So a pass is also made
 //! every [`PERIOD`], which walks only when a session file, a transcript that
 //! was read or the list of tabs changed. A wake walks too when none did and the
-//! last walk is [`PERIOD`] old: `claude attach` writes no file.
+//! last walk is [`PERIOD`] old: `claude attach` writes no file. A wake that is
+//! skipped for that is tried once more when the walk is that old.
 //!
 //! A pass only changes a tab's value when the walk says something new. A value
 //! that cannot be read is kept, and so is every value while the daemon cannot
@@ -104,6 +105,8 @@ pub(crate) struct Scanner {
     unreachable: AtomicBool,
     /// Held over a pass, so that an older one cannot win.
     state: Mutex<State>,
+    /// How old a walk must be for a wake to walk with nothing changed.
+    rewalk: Duration,
 }
 
 impl Scanner {
@@ -118,6 +121,7 @@ impl Scanner {
             pass_threads: Mutex::default(),
             unreachable: AtomicBool::new(false),
             state: Mutex::default(),
+            rewalk: PERIOD,
         }
     }
 
@@ -212,14 +216,21 @@ impl Scanner {
 
     /// A pass that a wake asks for: as [`Self::periodic`], but it also walks
     /// when the last walk is [`PERIOD`] old. Returns the tabs that changed.
+    #[cfg(test)]
     pub(crate) fn scan(&self) -> Vec<SessionId> {
+        self.wake_scan().0
+    }
+
+    /// As [`Self::scan`]. A pass that is not made because the last walk is too
+    /// new also gives the time to try again.
+    fn wake_scan(&self) -> (Vec<SessionId>, Option<Instant>) {
         let state = self.state();
-        let fresh = state.walked.is_some_and(|at| at.elapsed() < PERIOD);
-        if fresh && self.unchanged(&state) {
-            return Vec::new();
+        let due = state.walked.map(|at| at + self.rewalk);
+        if due.is_some_and(|due| Instant::now() < due) && self.unchanged(&state) {
+            return (Vec::new(), due);
         }
-        self.pass(state, None)
-            .map_or_else(Vec::new, |pass| pass.changed)
+        let pass = self.pass(state, None);
+        (pass.map_or_else(Vec::new, |pass| pass.changed), None)
     }
 
     /// Makes a pass on a thread of its own and returns at once. `done` is
@@ -330,12 +341,17 @@ impl Scanner {
                 }
             };
             let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
-            if *value != next {
+            let differs = *value != next;
+            if differs {
                 *value = next;
-                pass.changed.push(session);
             }
             // After the value: who reads "known" reads what it is known as.
-            known.store(true, Ordering::SeqCst);
+            let first = !known.swap(true, Ordering::SeqCst);
+            // A tab first known to have none is told too: it may hold the id of
+            // a Claude that ended.
+            if differs || first && value.is_none() {
+                pass.changed.push(session);
+            }
         }
         state.complete = all.then_some(stamp);
         asked.then_some(pass)
@@ -640,25 +656,38 @@ impl ScanLoop {
         table: Table,
         on_change: impl Fn(SessionId) + Send + 'static,
     ) -> std::io::Result<Self> {
-        let scanner = Arc::new(Scanner::new(shells, table));
+        let mut scanner = Scanner::new(shells, table);
+        scanner.rewalk = period;
+        let scanner = Arc::new(scanner);
         let (ask, asked) = mpsc::channel::<()>();
         let held: Weak<Scanner> = Arc::downgrade(&scanner);
         std::thread::Builder::new()
             .name("claude scan".to_owned())
-            .spawn(move || loop {
-                let wake = asked.recv_timeout(period);
-                if wake == Err(RecvTimeoutError::Disconnected) {
-                    break;
-                }
-                let Some(scanner) = held.upgrade() else {
-                    break;
-                };
-                let changed = match wake {
-                    Ok(()) => scanner.scan(),
-                    Err(_) => scanner.periodic(),
-                };
-                for session in changed {
-                    on_change(session);
+            .spawn(move || {
+                // When a skipped wake is to be tried again.
+                let mut due: Option<Instant> = None;
+                loop {
+                    let wait = due.map_or(period, |due| {
+                        period.min(due.saturating_duration_since(Instant::now()))
+                    });
+                    let wake = asked.recv_timeout(wait);
+                    if wake == Err(RecvTimeoutError::Disconnected) {
+                        break;
+                    }
+                    let Some(scanner) = held.upgrade() else {
+                        break;
+                    };
+                    let again = due.is_some_and(|due| Instant::now() >= due);
+                    let changed = if wake.is_ok() || again {
+                        let (changed, later) = scanner.wake_scan();
+                        due = later;
+                        changed
+                    } else {
+                        scanner.periodic()
+                    };
+                    for session in changed {
+                        on_change(session);
+                    }
                 }
             })?;
         // The limiter may call this on the caller's thread, so it only asks.
