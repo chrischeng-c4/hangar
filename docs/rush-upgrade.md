@@ -42,7 +42,7 @@ Hangar 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
     hangar --version --json
     rush --version --json
 
-確認 expected_rush_sha 與 Rush git_sha 相同。expected_rush_tag 去掉開頭的 `v` 後，與 Rush 的 version 相同。App Settings 顯示執行檔及 daemon 版本。星號表示工作區有修改。若出現「Restart required · hangard」，舊的服務無法協調更新。待所有 PTY 工作結束後，依原本的服務管理流程更新 hangard。只重開 GUI 可能會連回原本的服務。
+確認 expected_rush_sha 與 Rush git_sha 相同。expected_rush_tag 去掉開頭的 `v` 後，與 Rush 的 version 相同。App Settings 顯示執行檔及 daemon 版本。星號表示工作區有修改。若出現「Restart required · hangard」，舊的服務無法協調更新。待所有 PTY 工作結束後，依原本的服務管理流程更新 hangard。只重開 GUI 可能會連回原本的服務。從 0.6.2 升到 0.7.0 時，替換 `hangard` 會結束所有分頁，因此升級前先保存進行中的工作。
 
 ## 首次從舊版升級
 
