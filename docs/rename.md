@@ -1,6 +1,6 @@
 # Rename: Hangar becomes Rusterm
 
-Epic: #145. Status: draft, waiting for the review. No code is written before it has passed. The user approved twelve screens and the decisions of section 9 on 2026-12-20. Six more screens with new texts came out of the first review and wait for the user (section 5).
+Epic: #145. Status: draft, waiting for the review. No code is written before it has passed. The user approved twelve screens and the decisions of section 9 on 2026-12-20. Eight more screens with new texts came out of the review and wait for the user (section 5).
 
 The app becomes **Rusterm**, the command **`rusterm`**, the background program **`rustermd`**. The old command gets no alias. The first version is 0.7.1, together with rush 0.7.1. "v0.7.0" below always means the released **rush** v0.7.0; there is no release of Hangar 0.7.0.
 
@@ -188,7 +188,7 @@ Starting point: app 0.6.2 and its hangard (protocol 1) with many tabs, some pinn
 
 1. Before the user confirms, nothing of the old installation changes and nothing stops.
 2. Everything that can fail without stopping a tab happens before the stop.
-3. Data is copied, not moved. The content of an old file never changes. Nothing is overwritten: each rename uses `renamex_np` with `RENAME_EXCL`, and takes the next free number (`….2`, `….3`) when the name exists. `fs::rename` would replace a file without a word.
+3. Data is copied, not moved. The content of an old file never changes. Nothing is overwritten: each rename uses `renamex_np` with `RENAME_EXCL`, and a set-aside name that exists gets the next free number (`….2`, `….3`). The final name `workspaces.json` never gets a number: if it exists, the step fails (step 11). `fs::rename` would replace a file without a word.
 4. Rusterm does not start rustermd, open a normal window or offer "Open Hangar" before the old hangard is gone.
 5. A conversation is resumed only when it is certain that no other process has it. In doubt it is not resumed, its id is kept, and the user is told.
 6. Sending `Shutdown` is the point of no return. hangard answers first and then signals **all** its tabs together (`src/daemon.rs` of 0.3.0 and 0.6.2). There is no state in which some tabs go on.
@@ -205,21 +205,35 @@ Starting point: app 0.6.2 and its hangard (protocol 1) with many tabs, some pinn
 | 5 | Check the conversations | The existing check (`save_claude_ids`) runs against the old hangard and writes to the **copy**. It looks in the **old** profile folders (4.6). The copy is synced and read back. The result is in the dialog |
 | 6 | Confirm | The user presses "Stop 9 tabs and move". What the dialog said is kept: the number of tabs, the ids, the names of the unsure ones |
 | 7 | Copy profiles | Only profiles that the old file names, and only their `claude` folder: `bin` holds links to absolute old paths and is made again at each start of a tab. Copied, synced, read back, compared. A clone needs almost no space on the same APFS volume; on another volume the size is checked first. Rusterm also keeps free space for a second copy of the files that can still change |
-| 8 | Set the old file aside | Only when all copies are on the disk and compared. `workspaces.json` gets the name `workspaces.json.moved-to-rusterm`, with the same content. `move.json` records the exact name and a checksum |
-| 9a | **Last check** | Directly before the stop, again: no old window process, the same hangard (process id and start time), the same sessions, the same ids. Any difference: the old file gets its name back, nothing was stopped, and the dialog comes again with "Something changed since the last check. Nothing was stopped." If a window was opened, the first screen comes again |
-| 9b | Stop the old hangard | `Shutdown` over its socket. The process ids and start times of hangard and of the tabs' programs are taken from `status` and the process table before. Then Rusterm waits up to 30 s until the socket is gone **and** these processes are gone. Background conversations are not among them (4.6) |
+| 8 | Set the old file aside | Only when all copies are on the disk and compared. First a byte copy of the old file goes to `original/workspaces.json` in Rusterm's own folder, synced and read back; its checksum and the exact set-aside name go to `move.json`. Then `workspaces.json` gets the name `workspaces.json.moved-to-rusterm`. `original/` is not part of `incoming/`; the move never deletes it |
+| 9a | **Last check** | Directly before the stop, again: no old window process, the same hangard (process id and start time), the same sessions, the same ids. Any difference: nothing is stopped. The table below says for each one when the old file gets its name back |
+| 9b | Stop the old hangard | First the process id and the start time of hangard and of the program of **each** tab go to `move.json`, with "stop sent", in one synced write. If that write fails, nothing is sent. Then `Shutdown` over the socket. Rusterm waits up to 30 s until **all these processes** are gone. Background conversations are not among them (4.6) |
 | 10 | Stop the old rush daemon | Section 4.5. A failure here does not stop the move |
-| 11 | Commit | Profile files that changed since step 7 are copied again. Last look for an old window or a new hangard. Then `incoming/workspaces.json` is renamed to `workspaces.json`. From here on, the data of Rusterm counts |
+| 11 | Commit | Profile files that changed since step 7 are copied again. Last look for an old window or a new hangard. Then `incoming/workspaces.json` is renamed to `workspaces.json`. If that name exists, the step **fails**: nothing is overwritten and no number is added ([Rename-own-file-appeared](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-own-file-appeared)). From here on, the data of Rusterm counts |
 | 12 | Start | rustermd starts, the new rush daemon imports the records, the tabs open with the same order and pins, and `claude --resume` runs where it is certain (section 4.6) |
 | 13 | Report | "Your tabs are now in Rusterm", with what was not resumed |
 
 Steps 4 to 11 each write their name to `move.json` (atomic, synced) **before** they begin. Step 9b writes "stop sent" before it sends.
 
+**What step 9a does with a difference.** The window is looked for first, and again directly before each restore. 0.6.2 that is opened between 8 and 9a attaches to the running tabs and keeps writing `workspaces.json`. If the old file got its name back then, the next write would replace it.
+
+| Found | Old file | Then |
+|---|---|---|
+| An old window process, or a process that may be one | **Stays set aside** until the process is gone, then it is restored (4.3) | First screen, "Hangar is still open…", the button off |
+| No window; another hangard, or none | Restored at once | First screen, counted again |
+| No window; other sessions: one more, one less, one that ended | Restored at once | The dialog again, "Something changed since the last check. Nothing was stopped." |
+| No window; another id, or one that is no longer certain | Restored at once | The same dialog |
+| No window; no answer, or the process table cannot be read | Restored only if the process table can be read; otherwise it stays set aside, because a window cannot be ruled out | "Your tabs were not moved" |
+
+If Rusterm ends while it waits for the window, its next start waits again: "after 8" in 4.3.
+
+**Why Rusterm waits for processes and not for the socket.** The old hangard removes its socket within about 15 ms: its accept loop sees the stop and removes the file (`src/daemon.rs:1150-1175` of 0.6.2) while another thread still ends the tabs. A program that ignores `SIGHUP` gets 500 ms before `SIGKILL`. "The socket is gone" does not say that a tab has ended. The start time is compared to the microsecond, because process ids are used again.
+
 Between 9a and the moment when hangard takes the request, a few milliseconds remain. The window is closed, so nobody can type `/clear` in a tab; a conversation could change only by itself. The guard of 4.6 checks again before each resume.
 
 **The lock.** `move.lock` in Rusterm's data folder is a `flock` on an open file (`File::try_lock`), as `restart.lock` is today. It ends with the process, also after a crash, so it can never stay behind. The file is opened with close-on-exec: neither rustermd nor a program in a tab inherits it. Rusterm releases it before it starts itself again with `open -n` (4.4). Each start of Rusterm tries the lock first. It writes its process id into the file. `incoming/` is deleted only by the holder. **A second Rusterm** that does not get the lock brings the window of the first one to the front, by that process id, and ends. It shows no window of its own. After step 13 the lock is released and a start works as today.
 
-**Finding the old processes.** The socket alone is not enough: a second Hangar window runs without a control socket (`src/control.rs` of 0.6.2: "already active"; `src/lib.rs` only prints it), and a socket file can be deleted while hangard runs. So Rusterm also reads the process table, for processes of the same user whose program is `hangar` in a `Hangar.app`. The same program is used for other things, so the first argument decides:
+**Finding the old processes.** The socket alone is not enough: a second Hangar window runs without a control socket (`src/control.rs` of 0.6.2: "already active"; `src/lib.rs` only prints it), and a socket file can be deleted while hangard runs. So Rusterm also reads the process table, for processes of the same user whose program file is named `hangar`, in a `Hangar.app` **or anywhere else**: a build from the source uses the same data folder. (`hangar-preview` counts for the Preview channel.) The same program is used for other things, so the first argument decides:
 
 | Arguments | What it is | Effect |
 |---|---|---|
@@ -233,8 +247,10 @@ Between 9a and the moment when hangard takes the request, a few milliseconds rem
 **Matching tabs with sessions.** A hangard of version 0.3.0 keeps no `tab_id` and no `snapshot`, only the folder and the live session of each place (`DaemonTabLayout`). It can still be the running one after the app was updated to 0.6.2, so this is a **main path**. The window is closed, so file and layout are both its last state. In this order:
 
 1. By `tab_id`, where the daemon has one.
-2. By place: same workspace name, same number of tabs, same position, and the folder in the **layout** equals the folder in the **file**. Both were written by the window. Today's `places()` compares the folder of the live shell instead, which differs after a `cd`; the move needs its own rule.
-3. A workspace whose counts differ, or a place whose folders differ: no match.
+2. By place: same workspace name, same number of tabs, same position, and the folder in the **layout** equals the folder in the **file**. Both were written by the window. Today's `places()` compares the folder of the live shell instead, which differs after a `cd`; the move needs its own rule. All places of the workspace must agree. If one does not, only those count whose folder appears once in the file and once in the layout.
+3. Anything else: no match. `SessionInfo.workspace` is the name at the start of the session. It only says where an unmatched session is added, and is never a reason for a match.
+
+**The layout can be older than the file.** The window ignores an error when it sends the layout (`src/sessions.rs:407` of 0.6.2). If two tabs with the same folder were swapped since then, rule 2 cannot see it, and their names and pins can be swapped. No conversation is lost: the id that the check finds in a session replaces the id of the file, and an id that was replaced and runs nowhere else is kept as a waiting id.
 
 | Not matched | What happens | In the dialog |
 |---|---|---|
@@ -249,7 +265,7 @@ The two can be the same tab twice. An extra shell is harmless, a lost tab is not
 - **The old window runs its tabs itself**, because it got no hangard: closing it ends the tabs, and the screen says so. Then it is the case above.
 - **The old socket is not the user's:** nothing is copied, started or stopped.
 - **The old file is damaged or has an unknown version:** it is not changed. The user can start with an empty Rusterm; the old tabs go on.
-- **The old file is missing or damaged, and hangard runs tabs:** by hand, open Hangar 0.6.2 once and quit it with the tabs running. It sets a damaged file aside itself, attaches to the tabs and writes a new file, without pins and tab settings. Then Rusterm is opened again. Rusterm does not build a file from hangard alone.
+- **The old file is missing or damaged, and hangard runs tabs:** by hand, open Hangar 0.6.2 once, then quit it and choose “僅關閉視窗（保留 Sessions）”. The other choice, “全部停止並離開”, stops all tabs. It sets a damaged file aside itself, attaches to the tabs and writes a new file, without pins and tab settings. Then Rusterm is opened again. Rusterm does not build a file from hangard alone.
 - **Rusterm has its own `workspaces.json`:** normal start. It does not ask, and it does not merge. This is also so after "Start without them". Section 4.10 says how to move later.
 
 **Why the old file is set aside.** 0.6.2 is released and cannot be changed. From its code (`src/lib.rs`, `src/store.rs`, read, not run):
@@ -269,8 +285,8 @@ Loss of power, a crash or a forced quit of Rusterm. A loss of power ends all tab
 |---|---|---|---|
 | Steps 1 to 3 | Old data complete, nothing new | First screen | As before |
 | Steps 4 to 7 | Old data complete; `incoming/` may be incomplete | Takes the lock, deletes `incoming/`, first screen | As before. Tabs still run |
-| After 8, "stop sent" not written | Old file under the other name; `incoming/` complete | Hangard runs: **restores** the old file (below), first screen. Hangard is gone, for example after a loss of power: goes on with step 10 | Hangard runs: attaches to the tabs without pins and writes a new file. Gone: one empty tab and a new file. No conversation is resumed in either case |
-| "Stop sent" written | The same | Hangard is gone: goes on with step 10. It still lives and `status` shows **all** sessions: the request did not arrive, so it restores the old file, first screen. It lives and shows none, or does not answer: all tabs are ending, "Hangar was told to stop…" | Hangard may still be ending. One empty tab and a new file |
+| After 8, "stop sent" not written | Old file under the other name; `incoming/` and `original/` complete | A window lives: waits for its end, first screen. Then, if hangard runs: **restores** the old file (below), first screen. Hangard is gone, for example after a loss of power: goes on with step 10 | Hangard runs: attaches to the tabs without pins and writes a new file. Gone: one empty tab and a new file. No conversation is resumed in either case |
+| "Stop sent" written | The same; `move.json` has the processes | Compares **only the recorded processes**. None lives: goes on with step 10; a hangard that runs now is a new one, and step 11 handles it. The recorded hangard lives, answers, and has **all** recorded sessions: the request did not arrive, so it restores the old file, first screen. Any other case with a living recorded process: "The move did not finish", tabs are ending | The old hangard may still be ending, with its socket already gone: Hangar then starts a second one. One empty tab and a new file |
 | Steps 10 and 11, before the rename | The same, no hangard | Goes on with step 10 | One empty tab and a new file |
 | Step 11, the rename | Atomic: the line above or the line below | | |
 | Step 12 | New data complete | Normal start: attaches to rustermd, or opens the saved tabs | One empty tab and a new file |
@@ -278,19 +294,24 @@ Loss of power, a crash or a forced quit of Rusterm. A loss of power ends all tab
 
 "Goes on" needs no new confirmation: the user confirmed the stop, and the tabs are gone. Rusterm decides by what it finds (files, sockets, processes) and uses `move.json` only to know where to look.
 
-**hangard does not end within 30 s.** The stop was accepted; it cannot be taken back, and no tab goes on. The screen [Rename-still-stopping](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-still-stopping) says so and offers "Check again" and "Close window". Nothing is restored, rustermd is not started, and there is no "Open Hangar" until the **process** is gone: an old app that is opened now would find no sessions and no file, or with a restored file would resume everything. After that, "Check again" or the next start goes on with step 10. A restart of the Mac ends hangard in any case.
+**A recorded process does not end within 30 s.** The stop was accepted; it cannot be taken back, and no tab goes on. The screen [Rename-still-stopping](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-still-stopping) says so and offers "Check again" and "Close window". It is the same when hangard is gone and the program of a tab still lives. Nothing is restored, rustermd is not started, and there is no "Open Hangar" until all recorded processes are gone: an old app that is opened now would find no sessions and no file, or with a restored file would resume everything. After that, "Check again" or the next start goes on with step 10. A restart of the Mac ends them in any case.
 
 If the request was **refused or could not be sent** (no connection, another owner), nothing was stopped: the old file gets its name back, and "Your tabs were not moved" shows the reason.
 
 **Restoring the old file**, the same code for every case:
 
-1. No Hangar window process may live; it would write over the restored file.
+1. No Hangar window process may live; it would write over the restored file. If one lives, Rusterm waits and restores nothing.
 2. If a `workspaces.json` is in the way, it was written by 0.6.2 in the meantime. It gets the name `workspaces.json.hangar-<time>`. It is never overwritten and never deleted, and it does not stop the restore.
-3. The set-aside file, by the name and the checksum in `move.json`, gets the name `workspaces.json`. The folder is synced.
+3. The set-aside file, by the name and the checksum in `move.json`, gets the name `workspaces.json`. If it is missing or its checksum is wrong, the copy in `original/` is written to a new file, synced and renamed instead. The folder is synced.
 
 An interruption between 2 and 3 leaves no `workspaces.json`, and the next start does 3.
 
-**If the user opens Hangar after step 9a:** it has one empty tab and starts a new hangard. Rusterm looks again right before the rename of step 11. If it finds a window or a hangard, it does not commit, and the screen [Rename-hangar-opened](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-hangar-opened) asks the user to quit Hangar. "Try again" counts the tabs of the new hangard: none, and it goes on; some, and the confirmation comes again for them, because the user may have started work there. They become new tabs at the end.
+**If the user opens Hangar after step 9a:** it has one empty tab and starts a new hangard. Rusterm looks again right before the rename of step 11. If it finds a window or a hangard, it does not commit, and the screen [Rename-hangar-opened](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-hangar-opened) asks the user to quit Hangar. The text depends on the tabs, as the quit dialog of 0.6.2 does:
+
+- **The new hangard runs tabs:** "Quit it and choose “僅關閉視窗（保留 Sessions）”, then try again." and "Rusterm asks again before it stops the tabs that run there now." The user may have started work there.
+- **No tab runs:** 0.6.2 closes without a question, so the text is only "Quit it, then try again."
+
+"Try again" counts the tabs of the new hangard. None: it goes on. Some: the confirmation comes again for them, with the steps 5, 6, 9a and 9b and a new list of processes, and they become new tabs at the end. Cancel stops nothing, and the screen stays. If the user chose “全部停止並離開”, the tabs are gone and it goes on.
 
 ### 4.4 Where Rusterm was opened
 
@@ -322,15 +343,15 @@ The service and its jobs lead their own process groups. hangard signals only the
 
 The guard is therefore a new question to the code that follows conversations today (`Folder`, `Transcripts::moves`, `resumed_from`, `attached_to` in `src/claude_session.rs`), not a second implementation. For a saved id X:
 
-1. `chain(X)`: X and every session after it, by `moves()`.
+1. `chain(X)`: X and every session after it, by `moves()`, in **each** folder of the list below, then joined. A conversation can begin in the old profile folder and go on in the new one. Two folders that give two different ends: unknown. The guard calls `moves()` with `parked = true`. Then a transcript whose last part says nothing (`Tail::Beyond`) gives no answer; with `false` the code would take X itself as the end.
 2. For each living session file (process id and start time are checked as today) of each folder: its id, its own chain, and the id that its process was started with (`--resume`).
 3. The answer:
 
 | Answer | When | What happens |
 |---|---|---|
 | **Held** | A living process is in the chain of X, or X is in its chain, or a job was started from a member of the chain, or a terminal is attached to such a job | Not resumed, id kept |
-| **Unknown** | The chain cannot be followed (`moves()` gives nothing, a broken record, more than 8 moves), a session file or folder cannot be read, the process table is empty, or a transcript of the chain was written in the last 60 s although no process is found | Not resumed, id kept |
-| **Free** | Everything was read, and nothing of the above | The **end** of the chain is resumed, not X |
+| **Unknown** | The chain cannot be followed (`moves()` gives nothing, a broken record, more than 8 moves), a session file or folder cannot be read, the process table is empty, **a living `claude` in the same project shows a conversation that cannot be told (`Detection::Unsure`)**, or a transcript of the chain was written in the last 60 s although no process is found | Not resumed, id kept |
+| **Free** | Everything was read, and nothing of the above | The **end** of the chain is resumed, not X. The saved id and the waiting id of the tab become that end before the command is typed, so the next start does not begin at X again |
 
 A recent write only turns "free" into "unknown". No recent write proves nothing and is never used as a reason to resume.
 
@@ -387,7 +408,7 @@ An older build from `main` does not know the field and drops it when it saves. I
 
 Since Claude Code 2.1.285, `claude --resume` on a conversation that runs in the background opens the running session and no second copy ([resume a running background session](https://code.claude.com/docs/en/sessions#resume-a-running-background-session)). That is a second safety net, for an id that is itself running. The guard stays, because Rusterm does not know which version runs.
 
-**How the user gets it back earlier:** `claude agents` lists all background sessions, or `claude --resume <id>` in the tab. The README says it.
+**How the user gets it back earlier:** `claude agents` lists the background sessions, or `claude --resume <id>` in the tab. Sessions of a custom profile are not in that list. They need the folder in which they run, which is the old one for a conversation that went to the background before the move: `CLAUDE_CONFIG_DIR=~/.hangar/profiles/<id>/claude claude agents`. The README says both.
 
 ### 4.7 The way back to 0.6.2
 
@@ -395,7 +416,7 @@ Possible as long as the old app and the old folder are there. The button "Open H
 
 1. The tabs in Rusterm must be stopped ("Quit", "Stop all"), and rustermd gone.
 2. No old window and no old hangard may run. If one runs, Rusterm names its tabs and stops nothing.
-3. The guard asks for each id in the old file. 0.6.2 has no guard and resumes all of them at its start. While one is held or unknown, "Open Hangar" is off and the screen names it ([Rename-failed-after-background](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-failed-after-background)); `move-back` refuses with the same text.
+3. The guard asks for each id in the old file. 0.6.2 has no guard and resumes all of them at its start. While one is held or unknown, "Open Hangar" is off and the screen names it ([Rename-failed-after-background](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-failed-after-background)). For a conversation of a custom profile, one more line gives the command with its folder ([Rename-failed-after-profile](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-failed-after-profile)); `move-back` refuses with the same text.
 4. Rusterm's file becomes `workspaces.json.returned-to-hangar`, or the next free number.
 5. The old file is restored (4.3).
 6. The user opens Hangar. It opens the tabs of the moment of the move.
@@ -411,17 +432,18 @@ After a return, the next start of Rusterm shows the first screen and copies anew
 
 **By hand, when Rusterm does not open at all.** For the stable channel. Each step has its check; if the check gives another answer, stop there.
 
-1. Quit both windows. Check that no line without `daemon`, `mcp` or another command is left:
+1. Quit both windows, and choose “僅關閉視窗（保留 Sessions）” in each, so that no tab stops. Check that no line without `daemon`, `mcp` or another command is left:
 
-       ps -axo pid=,lstart=,args= | grep -E 'MacOS/(hangar|rusterm)( |$)' | grep -v grep
+       ps -axo pid=,lstart=,args= | grep -E '/(hangar|rusterm)( |$)' | grep -v grep
 
 2. Look at an old hangard. This stops nothing:
 
        ~/Applications/Hangar.app/Contents/MacOS/hangar daemon status
 
    - "not running": go on with 3.
-   - It runs, and its start time in step 1 is **before** the move: it is the original one, and **your tabs are still in it. Do not stop it.** Do 4 and 5, then open Hangar; it attaches to them.
-   - It runs and started **after** the move: it has only tabs that were opened since then. Open Hangar, look at them, and close them yourself. Then quit Hangar with "stop all", and begin again with 1.
+   - It runs, its start time in step 1 is **before** the move, **and it shows `sessions=` with more than 0**: it is the original one, and **your tabs are still in it. Do not stop it.** Do 4 and 5, then open Hangar; it attaches to them.
+   - It runs, started before the move and shows `sessions=0`: it is ending. Wait, and look again. If it stays, restart the Mac.
+   - It runs and started **after** the move: it has only tabs that were opened since then. Open Hangar, look at them, and close them yourself. Then quit Hangar with “全部停止並離開”, and begin again with 1.
 3. Look at rustermd: `~/Applications/Rusterm.app/Contents/MacOS/rusterm daemon status`. If it runs with tabs, they are still working. `rusterm daemon stop` ends **all** of them; do it only when their work is saved. If the program does not run at all, a restart of the Mac ends rustermd.
 4. In the old folder, look first, then rename. `mv -n` never overwrites:
 
@@ -430,14 +452,18 @@ After a return, the next start of Rusterm shows the first screen and copies anew
        mv -n workspaces.json.moved-to-rusterm workspaces.json
        ls -l
 
-   The second command is only for a `workspaces.json` that is there. If `….moved-to-rusterm.2` exists, the newest one counts. Check: `workspaces.json` is there, and has the size that the set-aside file had.
+   The first `mv` is only for a `workspaces.json` that is there. If `ls` shows `….moved-to-rusterm.2`, there was more than one move. The highest number is the last one; use it in place of the second `mv`:
+
+       mv -n workspaces.json.moved-to-rusterm.2 workspaces.json
+
+   Check: `workspaces.json` is there, and has the size that the set-aside file had. If no set-aside file is there, the copy is in Rusterm's folder: `cp -n ~/Library/Application\ Support/rusterm/original/workspaces.json workspaces.json`.
 5. Take Rusterm's own file away, so that a later start of Rusterm does not resume the same conversations:
 
        cd ~/Library/Application\ Support/rusterm && ls -l
        mv -n workspaces.json workspaces.json.by-hand
        ls -l
 
-6. `claude agents` shows which conversations still run in the background. End those first that are in the tabs; Hangar would open them a second time. Then open Hangar.
+6. `claude agents` shows which conversations still run in the background; for a custom profile, use it with `CLAUDE_CONFIG_DIR` (4.6). End those first that are in the tabs; Hangar would open them a second time. Then open Hangar.
 
 ### 4.8 Removing the old installation
 
@@ -462,7 +488,7 @@ Then, in this order:
 4. `~/Library/Caches/hangar` and what is left of `/tmp/hangar-*` are removed.
 5. The old entry in the macOS privacy settings is removed by the user, if they want.
 
-Kept until the user decides about each: the old data folder with the set-aside file, `~/.hangar`, Keychain items, Hive storage with its refs. Never touched: `~/Library/Application Support/Rush`, which can hold files of other origin.
+Kept until the user decides about each: the old data folder with the set-aside file, `original/` in Rusterm's folder, `~/.hangar`, Keychain items, Hive storage with its refs. Never touched: `~/Library/Application Support/Rush`, which can hold files of other origin.
 
 The way back ends with step 2. Before that, the epic's criterion "one app in Spotlight, no command `hangar`" is not met, and that is intended.
 
@@ -489,7 +515,7 @@ The same command serves a user who comes back from Hangar with data in both plac
 
 ## 5. Screens
 
-Canvas "Hangar Design", page "Rename to Rusterm". The user approved twelve screens on 2026-12-20; the six at the end wait for approval. The screens are in English like the upgrade screens of today.
+Canvas "Hangar Design", page "Rename to Rusterm". The user approved twelve screens on 2026-12-20; the eight at the end wait for approval. The screens are in English like the upgrade screens of today.
 
 | Artboard | When it appears |
 |---|---|
@@ -522,12 +548,14 @@ Waiting for approval:
 
 | Artboard | When it appears | New texts |
 |---|---|---|
-| [Rename-still-stopping](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-still-stopping) | The stop was sent, and hangard has not ended after 30 s | "Hangar was told to stop, but the service that runs its tabs (hangard) has not ended yet." "**All tabs in Hangar are ending.** This can no longer be cancelled." "Check again" "“Check again” goes on with the move when hangard has ended. Do not open Hangar yet." "If it stays like this, restart your Mac and open Rusterm again." |
+| [Rename-still-stopping](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-still-stopping) | The stop was sent, and hangard or the program of a tab has not ended after 30 s | "Hangar was told to stop, but not all of its programs have ended yet." "**All tabs in Hangar are ending.** This can no longer be cancelled." "Check again" "“Check again” goes on with the move when they have ended. Do not open Hangar yet." "If it stays like this, restart your Mac and open Rusterm again." |
 | [Rename-confirm-changed](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-confirm-changed) | Step 9a found a difference | "Something changed since the last check. Nothing was stopped." |
-| [Rename-hangar-opened](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-hangar-opened) | Step 11 found a Hangar that was opened during the move | "Your tabs were stopped, but Rusterm did not open them yet." "**Hangar was opened during the move.** Quit it, then try again." "If tabs are running in Hangar, Rusterm asks again before it stops them." |
+| [Rename-hangar-opened](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-hangar-opened) | Step 11 found a Hangar that was opened during the move | "Your tabs were stopped, but Rusterm did not open them yet." With tabs: "**Hangar was opened during the move.** Quit it and choose “僅關閉視窗（保留 Sessions）”, then try again." "Rusterm asks again before it stops the tabs that run there now." Without tabs: "… Quit it, then try again." and no last line |
 | [Rename-failed-after-background](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-failed-after-background) | Going back would open a conversation twice | "1 Claude conversation still runs in the background: a. Hangar would open it a second time." "To use Hangar again, first end this conversation with claude agents." |
 | [Rename-done-not-resumed](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-done-not-resumed) | The guard answered "unknown" | "1 Claude conversation was not resumed, because Rusterm could not tell whether it still runs: a. Rusterm keeps its ID and checks again at the next start." |
-| [Rename-file-missing](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-file-missing) | hangard runs tabs, and there is no old file | "The file with your workspaces and settings is missing." "Open Hangar once and quit it again. It writes the file from the tabs that are running. Then open Rusterm again." |
+| [Rename-file-missing](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-file-missing) | hangard runs tabs, and there is no old file | "The file with your workspaces and settings is missing." "Open Hangar once. Then quit it and choose “僅關閉視窗（保留 Sessions）”. Hangar writes the file from the tabs that are running. Then open Rusterm again." |
+| [Rename-failed-after-profile](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-failed-after-profile) | The same as Rename-failed-after-background, and the conversation belongs to a custom profile | One more line: "It belongs to the profile a. To see it there, run: CLAUDE_CONFIG_DIR=… claude agents", with the whole path |
+| [Rename-own-file-appeared](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-own-file-appeared) | The last rename of step 11 found a file in its place | "**Rusterm found workspaces that were not there before.** They were not overwritten." "Move the file workspaces.json out of the folder ~/Library/Application Support/rusterm, then try again." |
 
 The reason in the second line of "Your tabs were not moved" can also be, waiting for approval too: "Rusterm could not copy your workspaces and settings: a file could not be read." and "… the copy is different from the original."
 
@@ -558,21 +586,47 @@ Tests come first in each one. New logic and mechanical renaming are never in the
 | 2 | Refactor | The scripts take program name, app name and folders from one block at their top, old values | `scripts/`, `tests/bundle_*.rs`, `tests/rush_pair.rs` | none; with 1 |
 | 3 | New logic | Find the old installation: files, sockets, processes by argument; matching of tabs (4.2). Reads only | new `src/old_install.rs`, `tests/old_install.rs` | 1 |
 | 4 | New logic | The guard and the waiting id, at all three places (4.6) | new `src/resume_guard.rs`; `claude_session.rs`, `claude_scan.rs`, `resume_once.rs`, `stop_check.rs`, `start_claude.rs`, `daemon_upgrade.rs`, `store.rs`, `lib.rs`, `mcp.rs`, `cli.rs` | 1 |
-| 5 | New logic | The move without a window: lock, steps 4 to 11, restore, `move-in`, `move-back` | new `src/move_in.rs`, `tests/move_in.rs`; `src/cli.rs` | 3, 4 |
-| 6 | New logic | The old rush daemon (4.5) and `--import-state` | new `src/old_rush.rs`; `src/rush_supervisor.rs` | 3 |
-| 7 | New logic | The screens, written with the values of `names.rs`, and the start from an old tab (4.4). A build with the old names never shows them: there is no older installation to find | new `src/move_view.rs`, `src/move_view_tests.rs`; `src/lib.rs`, `src/main.rs` | 5, 6, approved screens |
+| 5 | New logic | The move without a window: lock, steps 4 to 11, restore, `move-in`, `move-back`. Step 10 calls a small interface, `stop_old_rush(dirs) -> Stopped / LeftRunning(reason)`, whose signature comes in 1 | new `src/move_in.rs`, `tests/move_in.rs`; `src/cli.rs` | 3, 4 |
+| 6 | New logic | The old rush daemon (4.5) behind that interface, and `--import-state` | new `src/old_rush.rs`; `src/rush_supervisor.rs` | 3 |
+| 7 | New logic | The screens, written with the values of `names.rs`, and the start from an old tab (4.4). A build with the old names never shows them (below) | new `src/move_view.rs`, `src/move_view_tests.rs`; `src/lib.rs`, `src/main.rs` | 5, 6, approved screens |
 | 8 | Mechanical | Library, types, modules, comments, test names. The program keeps its name: `[[bin]] name = "hangar"`. **No value, no visible text, no file name of the program changes** | nearly all of `src/` and `tests/`, `Cargo.toml`, `Cargo.lock`, `build.rs` | 1 to 7, **alone** |
 | 9 | **The switch** | New values in `names.rs` and in the scripts, name of the program, MCP names, protocol fields, version 0.7.1, `rush.pair` v0.7.1, CI. The list of allowed old names as a test, for `src/`, `tests/`, `scripts/` | `src/names.rs`, `Cargo.toml`, `Cargo.lock`, `rush.pair`, `scripts/`, `.github/workflows/`, `src/mcp.rs`, `src/build_info.rs`, the tests that name a value or `CARGO_BIN_EXE_hangar` | 8, **rush v0.7.1 released**, the trial on this branch passed; **alone** |
 | 10 | Documents | README, AGENTS, skill folder, other documents. The test for old names then covers all tracked files | `README.md`, `AGENTS.md`, `docs/`, `skills/`, `design/`, the list of the test | 9 |
-| T | Trial | Section 8 as a script. Its first part, the behavior of the real 0.6.2, comes early | new `scripts/try-rename.sh`, new `tests/fixtures/` | first part: none. Second part: 7 |
+| T | Trial | Section 8 as a script. Its first part, the behavior of the real 0.6.2, comes early | new `scripts/try-rename.sh`, new `tests/fixtures/` | first part: none. Second part: 7, and rush v0.7.1 or a candidate of it by commit |
 
 **At the same time:** 1, 2 and the first part of T. Then 3 and 4. Then 5 and 6. Then 7 with the second part of T. 8, 9 and 10 one after the other. Within each group no file appears twice.
+
+**A build that still has the old names must not find itself.** Between 3 and 9 the program is called `hangar` and uses the old folder. When the current names equal the old-installation names, the search returns "nothing" before it looks at a file, a socket or a process, and `move-in` and `move-back` refuse. Test in 3, 5 and 7: `with_old_values_nothing_is_found`.
 
 **While 8 is open, nothing else is merged**, also no fix. If a fix cannot wait, it is merged first, and 8 is made again: its replacements are a script in the pull request, so it is run again on the new `main` and not merged by hand. 9 is small after 1, 2 and 8, and has the same freeze. The branch of 9 is prepared before rush v0.7.1 is out; it is merged only after it.
 
 **The old app's behavior is pinned early.** The first part of T builds 0.6.2 from its tag and the hangard of 0.3.0 from its commit, and records each line of the table "Why the old file is set aside" and the answers to `Status` and `Shutdown`. These recordings are the fixtures of 3 and 5. So the dangerous assumptions are tested before code depends on them.
 
-What the tests must show:
+What the tests must show. Some have a name here, because the review asked for exactly these:
+
+| Pull request | Test | Shows |
+|---|---|---|
+| 3 | `a_hangar_outside_an_app_counts_as_a_window` | A build from the source is found |
+| 3 | `an_older_layout_with_two_tabs_in_one_folder_loses_no_tab_and_no_id` | The layout is older than the file, two tabs with one folder were swapped |
+| 3 | `the_workspace_name_of_a_session_is_no_match` | `SessionInfo.workspace` only helps |
+| 4 | `a_cold_start_does_not_resume_a_held_conversation`, `…_an_unknown_one` | First place that resumes |
+| 4 | `a_reopened_tab_does_not_resume_a_held_conversation`, `…_an_unknown_one` | Second place |
+| 4 | `the_resume_button_does_not_type_a_held_conversation`, `…_an_unknown_one` | Third place |
+| 4 | `the_end_of_the_chain_is_resumed_and_saved` | The saved id becomes the end |
+| 4 | `a_chain_across_the_old_and_the_new_folder_is_joined`, `two_ends_are_unknown` | Chain for all folders |
+| 4 | `a_transcript_whose_end_says_nothing_is_unknown` | `Tail::Beyond` |
+| 4 | `an_unsure_claude_in_the_same_project_makes_it_unknown` | `Detection::Unsure` |
+| 5 | `a_window_at_the_last_check_keeps_the_file_aside_until_it_ends` | 9a, window |
+| 5 | `another_hangard_at_the_last_check_restores_the_file`, `a_changed_session_…`, `a_changed_id_…`, `no_answer_…` | 9a, each other line |
+| 5 | `an_unreadable_process_table_restores_nothing` | 9a, last line |
+| 5 | `a_lost_set_aside_file_is_restored_from_the_copy` | `original/` |
+| 5 | `the_processes_are_on_the_disk_before_the_stop_is_sent`, `a_failed_write_sends_no_stop` | 9b |
+| 5 | `after_a_crash_a_new_hangard_is_not_taken_for_the_old_one` | 9b, recovery |
+| 5 | `a_gone_socket_is_not_the_end_of_the_tabs`, `a_tab_that_ignores_sighup_is_waited_for` | 9b, waiting; also in the trial |
+| 5 | `the_commit_fails_when_the_file_exists` | Step 11 |
+| 3, 5, 7 | `with_old_values_nothing_is_found` | Not its own old installation |
+
+All others:
 
 - **1, 2:** the existing tests stay green, and no value is written outside the module or the block.
 - **3:** the files of a 0.6.2 installation; version 1 and 2; damaged, missing and newer files; a silent socket; a deleted socket with a living hangard; another owner; a window without a control socket; `hangar mcp` is no window. Matching: a hangard of 0.3.0 without `tab_id`, after a `cd`, with a tab more and a tab less, with two tabs in one folder. No tab of the file is ever lost.
@@ -604,7 +658,7 @@ Until 9 is merged, `main` builds a complete app with the old name.
 Everything runs in temporary folders with its own `HOME`, sockets and runtime folders, without a window, and never against the real app, hangard, rush daemon or Claude. The programs take the base folder and the sockets as settings for this; a guard in the script ends the trial if a path is not below the temporary folder.
 
 1. Build 0.6.2 from its tag and the hangard of 0.3.0 from its commit. Start one of them, and in a second run the other, in the temporary home with a copy of a `workspaces.json` with about 40 tabs, 8 pins and several workspaces. Names and paths are replaced.
-2. A stand-in for `claude` writes session files and transcripts with `continued-in` records, accepts `--resume`, notes each start, and can leave a background process in its own process group, without a terminal.
+2. One tab runs a program that ignores `SIGHUP`. A stand-in for `claude` writes session files and transcripts with `continued-in` records, accepts `--resume`, notes each start, and can leave a background process in its own process group, without a terminal.
    Measured for both results: the process **lives on** (not opened again, named on the last screen) and the process **ends with the stop or during the wait** (resumed as usual, not named). Also: it ends after the last screen.
 3. Run the move. Compare tabs, pins, order, workspaces, settings and ids. Each id was resumed at most once, and never while the first process lived.
 4. Repeat with an interruption at each step of 4.3, and start both apps afterwards.
