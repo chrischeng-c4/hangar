@@ -1399,11 +1399,11 @@ fn a_full_disk_at_the_commit_keeps_the_move_to_be_finished() {
     let config = with_profile(&sim);
     let transcript = sim.transcript_path(&config, &conversation(8));
     sim.at(Step::Commit, Edge::Before, move |sim| {
-        fs::write(
-            &transcript,
-            "{\"type\":\"user\"}\nlonger than before, and changed\n",
-        )
-        .unwrap();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(file, "{{\"type\":\"user\"}}").unwrap();
         sim.world().free = 0;
         true
     });
@@ -1648,4 +1648,220 @@ fn the_trial_stops_are_in_no_release_build() {
         assert!(!text.contains("trial-stops"), "{:?}", entry.path());
         assert!(!text.contains("--all-features"), "{:?}", entry.path());
     }
+}
+
+// ----- the points of the review of the state machine -------------------------
+
+/// Hangar is opened before the commit, and its new hangard runs one tab.
+fn opened_with_a_tab() -> (Sim, Vec<u8>) {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    sim.at(Step::Commit, Edge::Before, |sim| {
+        {
+            let mut world = sim.world();
+            let program = sim.hangar_program();
+            world
+                .add(hangard_pid(), 1, &[&program, "daemon", "serve"])
+                .started_us = 7;
+            world.sessions.clear();
+            world.layout.clear();
+        }
+        sim.run_tab(6, "first", "late", Some(6));
+        sim.listen();
+        sim.open_hangar();
+        true
+    });
+    assert!(matches!(
+        drive(&mut sim.mover()),
+        Screen::HangarOpened { tabs: 1 }
+    ));
+    sim.close_hangar();
+    sim.hooks.lock().unwrap().clear();
+    (sim, before)
+}
+
+#[test]
+fn the_second_round_adds_the_new_tabs() {
+    let (sim, before) = opened_with_a_tab();
+    let mut mover = sim.mover();
+    let screen = mover.start(&mut silent);
+    assert!(
+        matches!(&screen, Screen::Confirm(c) if c.tabs == 1),
+        "{screen:?}"
+    );
+    moved(&mover.confirm(&mut silent));
+    assert_all_kept(&sim, &before);
+    let new = read_json(&sim.new_file());
+    assert_eq!(new["workspaces"][0]["tabs"][3]["tab_id"], "late");
+    assert_eq!(sim.world().stops_received, 2);
+}
+
+#[test]
+fn an_interruption_in_the_second_round_keeps_the_moved_tabs() {
+    for step in [
+        Step::Check,
+        Step::Confirm,
+        Step::LastCheck,
+        Step::StopSend,
+        Step::StopWait,
+    ] {
+        for edge in [Edge::Before, Edge::After] {
+            let what = format!("{} {edge:?}", step.name());
+            let (sim, before) = opened_with_a_tab();
+            sim.at(step, edge, |_| false);
+            let mut mover = sim.mover();
+            mover.start(&mut silent);
+            mover.confirm(&mut silent);
+            drop(mover);
+            sim.hooks.lock().unwrap().clear();
+            assert!(
+                sim.data().join("incoming/workspaces.json").exists(),
+                "{what}"
+            );
+            moved(&drive(&mut sim.mover()));
+            assert_all_kept(&sim, &before);
+            let new = read_json(&sim.new_file());
+            let tabs = new["workspaces"][0]["tabs"].as_array().unwrap();
+            assert_eq!(tabs.len(), 4, "{what}");
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_move_json_deletes_and_restores_nothing() {
+    for text in ["{", r#"{"format":2,"step":"idle"}"#] {
+        let sim = Sim::new();
+        sim.at(Step::LastCheck, Edge::Before, |_| false);
+        drive(&mut sim.mover());
+        sim.hooks.lock().unwrap().clear();
+        fs::write(sim.data().join("move.json"), text).unwrap();
+        let screen = sim.mover().start(&mut silent);
+        assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+        assert!(sim.aside().exists());
+        assert!(sim.data().join("incoming/workspaces.json").exists());
+        assert_eq!(sim.world().stops_received, 0);
+    }
+}
+
+#[test]
+fn a_missing_move_json_beside_a_move_is_no_first_start() {
+    let sim = Sim::new();
+    sim.at(Step::LastCheck, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    fs::remove_file(sim.data().join("move.json")).unwrap();
+    let screen = sim.mover().start(&mut silent);
+    assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    assert!(sim.data().join("incoming/workspaces.json").exists());
+}
+
+#[test]
+fn a_commit_without_either_file_or_with_a_changed_one_does_not_finish() {
+    for remove in [true, false] {
+        let sim = Sim::new();
+        sim.at(Step::Commit, Edge::Before, move |sim| {
+            let incoming = sim.data().join("incoming/workspaces.json");
+            if remove {
+                fs::remove_file(&incoming).unwrap();
+            } else {
+                fs::write(&incoming, "{}").unwrap();
+            }
+            true
+        });
+        let screen = drive(&mut sim.mover());
+        assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+        assert!(!sim.new_file().exists());
+    }
+}
+
+#[test]
+fn the_names_are_on_the_disk_before_the_old_file_is_renamed() {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    sim.at(Step::SetAside, Edge::Noted, |sim| {
+        let state = sim.state();
+        assert!(state["original"]["copy"].is_string());
+        assert!(state["original"]["set_aside"].is_string());
+        assert!(state["original"]["sha256"].is_string());
+        assert!(sim.old_file().exists());
+        false
+    });
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    assert_eq!(fs::read(sim.old_file()).unwrap(), before);
+    moved(&drive(&mut sim.mover()));
+}
+
+#[test]
+fn an_interrupted_move_back_is_finished_and_shows_no_empty_rusterm() {
+    for edge in [Edge::Before, Edge::Noted, Edge::After] {
+        let sim = Sim::new();
+        let before = fs::read(sim.old_file()).unwrap();
+        moved(&drive(&mut sim.mover()));
+        sim.at(Step::MoveBack, edge, |_| false);
+        let _ = sim.mover().move_back();
+        sim.hooks.lock().unwrap().clear();
+        let screen = sim.mover().start(&mut silent);
+        if edge == Edge::Before {
+            assert_eq!(screen, Screen::Normal);
+            assert!(sim.new_file().exists());
+        } else {
+            assert!(matches!(screen, Screen::FoundNoTabs { .. }), "{screen:?}");
+            assert_eq!(fs::read(sim.old_file()).unwrap(), before, "{edge:?}");
+        }
+    }
+}
+
+#[test]
+fn a_tab_that_cannot_be_checked_goes_to_the_dialog() {
+    let sim = Sim::new();
+    fs::write(sim.session_file(claude(1)), "{").unwrap();
+    let mut mover = sim.mover();
+    mover.start(&mut silent);
+    let screen = mover.check(&mut silent);
+    assert!(matches!(screen, Screen::Confirm(_)), "{screen:?}");
+}
+
+#[test]
+fn going_back_to_idle_leaves_no_marks() {
+    let sim = Sim::new();
+    sim.world().on_stop = Some(OnStop::Refuse);
+    drive(&mut sim.mover());
+    let state = sim.state();
+    assert_eq!(state["step"], "idle");
+    for key in ["processes", "stop_accepted", "original"] {
+        assert!(state.get(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn the_files_of_the_move_are_private_and_hold_no_arguments() {
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(sim.data().join("move.json")), 0o600);
+    assert_eq!(mode(sim.data().join("incoming")), 0o700);
+    assert_eq!(mode(sim.data().join("original")), 0o700);
+    assert_eq!(mode(sim.new_file()), 0o600);
+    assert!(!sim.state().to_string().contains("/bin/zsh"));
+}
+
+#[test]
+fn a_file_that_this_move_copied_is_replaced_without_a_second_name() {
+    let sim = Sim::new();
+    let config = with_profile(&sim);
+    let settings = config.join("settings.json");
+    sim.at(Step::Commit, Edge::Before, move |_| {
+        fs::write(&settings, "{\"a\":1}").unwrap();
+        true
+    });
+    moved(&drive(&mut sim.mover()));
+    let copy = sim
+        .home()
+        .join(format!(".rusterm/profiles/{PROFILE}/claude"));
+    assert_eq!(
+        fs::read_to_string(copy.join("settings.json")).unwrap(),
+        "{\"a\":1}"
+    );
+    assert!(!copy.join("settings.json.before-move").exists());
 }

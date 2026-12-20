@@ -53,6 +53,8 @@ pub enum Step {
     Commit,
     Restore,
     Done,
+    MoveBack,
+    MoveIn,
 }
 
 impl Step {
@@ -72,6 +74,8 @@ impl Step {
             Self::Commit => "commit",
             Self::Restore => "restore",
             Self::Done => "done",
+            Self::MoveBack => "move_back",
+            Self::MoveIn => "move_in",
         }
     }
 }
@@ -83,6 +87,9 @@ pub enum Edge {
     Before,
     /// The action is done, the next state is not written.
     After,
+    /// Inside `set_aside` and `move_back`, between their two writes. The trial
+    /// has no name for it.
+    Noted,
 }
 
 /// Called at each point. `false` ends the call there, as a crash would: nothing
