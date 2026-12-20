@@ -18,6 +18,9 @@ pub(crate) const SEARCH_CURRENT: Color = Color::rgb(0xe8, 0xa8, 0x28);
 pub(crate) struct SearchHighlight<'a> {
     pub matches: &'a [SearchMatch],
     pub current: Option<usize>,
+    /// What was searched for. A match whose cells no longer spell it is not
+    /// highlighted: its line has moved. Empty checks nothing.
+    pub query: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +62,57 @@ pub(crate) fn position(snapshot: &Snapshot, row: u16, column: u16) -> Position {
         line: snapshot.history - snapshot.scroll_offset + usize::from(row),
         column,
     }
+}
+
+/// Whether the cells of `found` that are in view still read as `needle`.
+fn spells(snapshot: &Snapshot, found: SearchMatch, needle: &[char], case_sensitive: bool) -> bool {
+    let first = position(snapshot, 0, 0);
+    let last = position(snapshot, snapshot.size.rows - 1, snapshot.size.columns - 1);
+    let (from, to) = (found.start.max(first), found.end.min(last));
+    let mut text = Vec::new();
+    // How many characters the first and the last cell with any give.
+    let (mut head, mut tail) = (0, 0);
+    for line in from.line..=to.line {
+        let row = (line - first.line) as u16;
+        if line < to.line && !snapshot.row_wrapped(row) {
+            return false;
+        }
+        for (column, cell) in snapshot.row(row).iter().enumerate() {
+            let at = Position {
+                line,
+                column: column as u16,
+            };
+            if at < from || at > to || cell.character == '\0' {
+                continue;
+            }
+            let before = text.len();
+            terminal::fold(cell.character, case_sensitive, &mut text);
+            for character in cell.extra.iter().flat_map(|extra| extra.chars()) {
+                terminal::fold(character, case_sensitive, &mut text);
+            }
+            tail = text.len() - before;
+            if before == 0 {
+                head = tail;
+            }
+        }
+    }
+    let starts = found.start >= first;
+    let ends = found.end <= last;
+    // A match can begin or end inside a cell that has combining marks.
+    let slack = |seen: bool, count: usize| if seen { count.max(1) } else { 1 };
+    (0..slack(starts, head)).any(|skip| {
+        (0..slack(ends, tail)).any(|trim| {
+            let Some(part) = text.get(skip..text.len().saturating_sub(trim)) else {
+                return false;
+            };
+            match (starts, ends) {
+                (true, true) => part == needle,
+                (true, false) => needle.starts_with(part),
+                (false, true) => needle.ends_with(part),
+                (false, false) => needle.windows(part.len().max(1)).any(|w| w == part),
+            }
+        })
+    })
 }
 
 /// The row and column under a point, which is relative to the top left of
@@ -213,6 +267,11 @@ pub(crate) fn grid_with_options(
 ) -> Option<CellGrid> {
     let columns = snapshot.size.columns;
     let rows = snapshot.size.rows;
+    let needle = terminal::search_needle(search.query);
+    let spelled = |m: SearchMatch| match &needle {
+        Some((needle, case_sensitive)) => spells(snapshot, m, needle, *case_sensitive),
+        None => true,
+    };
     let visible_matches: Vec<(usize, SearchMatch)> =
         if rows > 0 && columns > 0 && !search.matches.is_empty() {
             let first = position(snapshot, 0, 0);
@@ -223,6 +282,7 @@ pub(crate) fn grid_with_options(
                 .enumerate()
                 .take_while(|(_, m)| m.start <= last)
                 .map(|(offset, &m)| (start_idx + offset, m))
+                .filter(|&(_, m)| spelled(m))
                 .collect()
         } else {
             Vec::new()
@@ -474,6 +534,7 @@ mod tests {
         let search = SearchHighlight {
             matches: &matches,
             current: Some(1),
+            query: "",
         };
         // Overlap selection on line 7 col 1..=2 (`中`) and line 8 col 0 (`c`).
         let sel = Some(selection((7, 1), (7, 1)));

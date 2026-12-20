@@ -179,6 +179,7 @@ pub(crate) fn version_json(rush: Option<&str>, hangard_protocol: u32) -> serde_j
         "version": HANGAR.version,
         "git_sha": HANGAR.git_sha,
         "expected_rush_sha": option_env!("HANGAR_RUSH_SHA"),
+        "expected_rush_tag": option_env!("HANGAR_RUSH_TAG"),
         "hangard_protocol": hangard_protocol,
     });
     for (name, version) in components(rush) {

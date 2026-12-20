@@ -132,11 +132,14 @@ fn find_and_clear_work_on_a_tab_of_hangard() {
 }
 
 /// Starts a search and returns where its answer arrives.
-fn search(transport: &dyn SessionTransport, query: &str) -> mpsc::Receiver<Vec<SearchMatch>> {
+fn search(
+    transport: &dyn SessionTransport,
+    query: &str,
+) -> mpsc::Receiver<Option<Vec<SearchMatch>>> {
     let (send, receive) = mpsc::channel();
     transport.search(
         query,
-        Box::new(move |matches| {
+        Box::new(move |matches: Option<Vec<SearchMatch>>| {
             let _ = send.send(matches);
         }),
     );
@@ -147,6 +150,7 @@ fn found(transport: &dyn SessionTransport, query: &str) -> Vec<SearchMatch> {
     search(transport, query)
         .recv_timeout(PATIENCE)
         .expect("an answer")
+        .expect("no failure")
 }
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -195,8 +199,8 @@ fn a_tab_of_hangard_finds_what_a_tab_of_the_window_finds() {
     }
 
     let first = found(&remote, "Alpha")[0];
-    remote.scroll_to_position(first.start);
-    local.scroll_to_position(first.start);
+    assert_eq!(remote.scroll_to_match("Alpha", first), Some(first));
+    assert_eq!(local.scroll_to_match("Alpha", first), Some(first));
     assert!(remote.snapshot().text().contains("Alpha"));
     assert_eq!(remote.snapshot().text(), local.snapshot().text());
 
@@ -277,7 +281,9 @@ fn a_hangard_that_does_not_know_the_requests_finds_nothing_and_goes_on() {
     for _ in 0..3 {
         assert!(found(&tab, "needle").is_empty());
     }
-    tab.scroll_to_position(Position { line: 0, column: 0 });
+    let at = Position { line: 0, column: 0 };
+    let gone = SearchMatch { start: at, end: at };
+    assert_eq!(tab.scroll_to_match("needle", gone), None);
     assert!(!tab.clear_scrollback());
     client
         .acknowledge_status(0)
@@ -313,7 +319,7 @@ fn a_search_is_not_waited_for_and_a_newer_query_replaces_an_older_one() {
 }
 
 #[test]
-fn a_search_that_is_never_answered_ends_with_no_match() {
+fn a_search_that_is_never_answered_ends_as_a_failure() {
     let (socket, _) = fake("never", Fake::Never);
     let (client, tab) = fake_tab(&socket);
     let start = Instant::now();
@@ -324,9 +330,12 @@ fn a_search_that_is_never_answered_ends_with_no_match() {
         start.elapsed()
     );
     client.acknowledge_status(0).expect("other requests go on");
-    assert!(answer
-        .recv_timeout(Duration::from_secs(20))
-        .expect("an end")
-        .is_empty());
+    assert_eq!(
+        answer
+            .recv_timeout(Duration::from_secs(20))
+            .expect("an end"),
+        None,
+        "a failure is not an empty result"
+    );
     let _ = std::fs::remove_file(socket);
 }

@@ -97,6 +97,49 @@ fn dependency_versions_match_the_resolved_packages() {
     }
 }
 
+/// The versions of issue 133. Surface corrects how text is drawn from here on.
+#[test]
+fn weave_and_surface_are_at_least_the_versions_of_hangar_0_7() {
+    let info: Value = serde_json::from_str(&run(&["version", "--json"])).unwrap();
+    for (key, at_least) in [("weave", (0, 10, 0)), ("surface", (0, 1, 139))] {
+        let version = info[key]["version"].as_str().unwrap();
+        let mut parts = version.split('.').map(|part| part.parse::<u64>().unwrap());
+        let mut next = || parts.next().unwrap();
+        assert!((next(), next(), next()) >= at_least, "{key} {version}");
+    }
+}
+
+/// Two revisions of Surface would give two copies of its types.
+#[test]
+fn every_surface_crate_is_locked_once_from_one_revision() {
+    let lock = include_str!("../Cargo.lock");
+    let mut names = Vec::new();
+    let mut sources = Vec::new();
+    for entry in lock.split("[[package]]") {
+        let value = |key: &str| {
+            entry
+                .lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix(" = \""))
+                .map(|rest| rest.trim_end_matches('"'))
+        };
+        let Some(source) = value("source") else {
+            continue;
+        };
+        if source.contains("/chrischeng-c4/surface?") {
+            names.push(value("name").unwrap());
+            sources.push(source);
+        }
+    }
+    assert!(names.contains(&"surface"));
+    let count = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), count, "a Surface crate is locked twice");
+    sources.sort_unstable();
+    sources.dedup();
+    assert_eq!(sources.len(), 1, "{sources:?}");
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -197,4 +240,5 @@ fn reports_expected_rush_revision() {
         .unwrap();
     let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(info.get("expected_rush_sha").is_some());
+    assert!(info.get("expected_rush_tag").is_some());
 }

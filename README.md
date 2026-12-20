@@ -9,6 +9,7 @@
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 - [Tab Inspector](docs/inspector.md)（分頁右側 Inspector 的技術文件與設計：狀態、資料來源、後台資料契約、`Start Claude` 命名規則、還原與測試對照）
+- [Ember bridge](docs/ember-bridge.md)（本機 agent session 透過 Ember 接任務的設計；2026-12-20 核准，排在 0.7.0 之後實作）
 
 ## 查看版本
 
@@ -16,7 +17,7 @@
 
 每次開啟設定或查詢 CLI 版本時，Hangar 依新分頁的 shell 優先順序（`HANGAR_SHELL`、`~/.local/bin/rush`、`PATH`）查詢 `rush --version --json`，舊版則讀取 `rush --version`。更新 Rush 後重開設定即可查看新版本。已經在執行的 shell 仍使用原版本。設定頁在背景查詢，找不到 Rush、指定其他 shell 或查詢失敗時顯示 `unavailable`。範例模式不啟動 Rush。
 
-Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本取自 `Cargo.lock`。更新 App 後，CLI 會顯示磁碟上的版本，已開啟的視窗則保留原版本直到重啟。`hangar --version --json` 提供 `rush`、`weave`、`surface` 各自的 `version` 和 `git_sha`。`expected_rush_sha` 是打包時指定的 Rush 版本。舊版 Rush 缺少 SHA 時顯示 `null`。設定頁另列出執行中的 daemon 版本和同步狀態。參閱[版本同步、首次遷移及回復流程](docs/rush-upgrade.md)。
+Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本取自 `Cargo.lock`。更新 App 後，CLI 會顯示磁碟上的版本，已開啟的視窗則保留原版本直到重啟。`hangar --version --json` 提供 `rush`、`weave`、`surface` 各自的 `version` 和 `git_sha`。`expected_rush_sha` 與 `expected_rush_tag` 是打包時配對的 Rush commit 與標籤（見根目錄的 `rush.pair`）。舊版 Rush 缺少 SHA 時顯示 `null`。設定頁另列出執行中的 daemon 版本和同步狀態。參閱[版本同步、首次遷移及回復流程](docs/rush-upgrade.md)。
 
 ## 模型
 
@@ -55,7 +56,7 @@ Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不
 - `src/control.rs`：`0600` 本地 Unix domain socket 控制面（`/tmp/hangar-ctl-<uid>.sock`）。
 - `src/cli.rs`、`src/mcp.rs`：`hangar` CLI（`profile`、`ws`、`tab`、`pipeline`）與 MCP stdio server（`hangar mcp`，27 個工具，啟用 Hive 時另有 7 個）。
 - `src/hive/`、`src/hive_view.rs`：由 `hangard` 持有的 SQLite 工作流、Claude Code／Codex／agy 背景任務，以及側欄 Pipelines 和 Settings → Agent profiles。需以 `HANGAR_HIVE=1` 啟動，預設關閉。
-- `src/links.rs`：`⌘+Click` 偵測（`http(s)://` URL、`path:line:col`、`! <cmd>` 區塊）、可視 `! <cmd>` 浮動按鈕掃描與非阻塞 `/usr/bin/open`。
+- `src/links.rs`：`⌘+Click` 偵測（`http(s)://` URL、`path:line:col`、`! <cmd>` 區塊）、可視 `! <cmd>` 浮動按鈕掃描與非阻塞 `/usr/bin/open`。可能執行程式的檔案只用 `open -R` 在 Finder 顯示（`src/opening.rs`）。
 - `src/notify.rs`：背景 macOS Notification Center 通知與 Dock 提醒（純 Obj-C runtime FFI）。
 - `src/wake.rs`：以單一共用背景計時器（`SharedWaker`）限制終端機喚醒視窗的頻率，避免每個分頁各自開啟睡眠執行緒。
 - `src/git_head.rs`：不啟動子行程、直接讀取 `.git/HEAD`（含 worktree `gitdir:`）並以 `(dev, ino, mtime)` 快取偵測 git branch。
@@ -322,11 +323,11 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 ```
 
 它會依序完成：
-1. 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」），並以簽章身分簽章（見下方「簽章身分」）。
+1. 依根目錄的 `rush.pair` 把配對的 Rush commit 保存到 `~/Library/Caches/hangar/rush/rush.git`，在 `~/Library/Caches/hangar/rush/work/rush` 建立新的工作目錄，核對標籤、commit 與乾淨狀態後，以 `--locked` 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」），並以簽章身分簽章（見下方「簽章身分」）。不需要另外準備 Rush checkout。細節見[配對的 Rush 版本](docs/rush-upgrade.md)。
 2. 編譯 `hangar`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Hangar.app`（`com.faberline.hangar`，向 LaunchServices 註冊），並以同一個簽章身分簽章。
 3. 建立 CLI symlink：`~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar`。
 
-常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`--print-sign-identity`（只印出將使用的簽章身分，或 `adhoc`，不編譯）、`--sign-only <path> [--identifier <id>]`（只以目前的簽章身分簽章指定的 app 或 binary，不編譯；`--identifier` 固定 code identifier）、`HANGAR_SIGN_IDENTITY`（覆寫簽章身分名稱）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
+常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`--prepare-rush`（只抓取並核對配對的 Rush 原始碼，印出資料夾，不編譯）、`RUSH_DIR` / `RUSH_SHA`（開發用覆寫，輸出會說明配對已被覆寫）、`--print-sign-identity`（只印出將使用的簽章身分，或 `adhoc`，不編譯）、`--sign-only <path> [--identifier <id>]`（只以目前的簽章身分簽章指定的 app 或 binary，不編譯；`--identifier` 固定 code identifier）、`HANGAR_SIGN_IDENTITY`（覆寫簽章身分名稱）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
 
 #### 簽章身分（保留 macOS 權限）
 
