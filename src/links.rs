@@ -532,49 +532,74 @@ pub(crate) fn open_with(
 }
 
 fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
-    let mut offset = 0;
-    while offset < line.len() {
-        let rest = &line[offset..];
-        let next = [rest.find("https://"), rest.find("http://")]
-            .into_iter()
-            .flatten()
-            .min()?;
-        let start = offset + next;
+    // One pass over the line: an address starting after the click cannot hold
+    // it, so the search stops there. Each address is read once.
+    let mut resume = 0;
+    for (start, _) in line.match_indices("http") {
+        if start > target_byte {
+            break;
+        }
+        if start < resume {
+            continue;
+        }
         let scheme_len = if line[start..].starts_with("https://") {
             "https://".len()
-        } else {
+        } else if line[start..].starts_with("http://") {
             "http://".len()
+        } else {
+            continue;
         };
         let preceded_by_word = line[..start]
             .chars()
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric());
         if preceded_by_word {
-            offset = start + scheme_len;
             continue;
         }
         let Some(raw_end) = url_end(line, start, scheme_len) else {
-            offset = start + scheme_len;
             continue;
         };
         let candidate = trim_url_trailing(&line[start..raw_end]);
         let end = start + candidate.len();
         if candidate.len() > scheme_len
             && !candidate[scheme_len..].starts_with('/')
-            && start <= target_byte
             && target_byte < end
         {
             return Some(candidate.to_owned());
         }
-        offset = raw_end.max(start + scheme_len);
+        resume = raw_end.max(start + scheme_len);
     }
     None
+}
+
+/// Full stops and separators that read as a dot or a slash, and so cut a host
+/// only when no host part follows them (issue #129).
+const HOST_SEPARATOR_CUTS: &[char] = &[
+    '\u{3002}', '\u{FF0E}', '\u{FF61}', '\u{FF0F}', '\u{FF1A}', '\u{FF20}',
+];
+
+/// Characters that a browser reads as a dot or an at sign in a host: never opened
+/// in a host (issue #129).
+fn is_host_lookalike(c: char) -> bool {
+    matches!(c, '\u{FE52}' | '\u{FE6B}' | '\u{2024}')
+}
+
+/// Whether `closer` is a closing bracket with no opening one before it in `prefix`,
+/// which ends with `closer`.
+fn closer_is_unmatched(prefix: &str, closer: char) -> bool {
+    let open = match closer {
+        ')' => '(',
+        ']' => '[',
+        '}' => '{',
+        _ => return false,
+    };
+    prefix.matches(open).count() < prefix.matches(closer).count()
 }
 
 /// Where the address that starts at `start` ends in `line`, before trailing
 /// punctuation is trimmed (issue #129). The first character that ends it cuts
 /// it. `None` when the cut would leave a host that may be another host: see
-/// [`is_complete_host`] and [`cut_run_reads_as_host`].
+/// [`is_complete_host`], [`cut_run_reads_as_host`] and [`HOST_SEPARATOR_CUTS`].
 fn url_end(line: &str, start: usize, scheme_len: usize) -> Option<usize> {
     let host_start = start + scheme_len;
     let mut in_host = true;
@@ -584,26 +609,39 @@ fn url_end(line: &str, start: usize, scheme_len: usize) -> Option<usize> {
         if in_host && matches!(c, '/' | '?' | '#') {
             in_host = false;
         }
-        if in_host && is_fullwidth_alnum(c) {
+        if in_host && (is_fullwidth_alnum(c) || is_host_lookalike(c)) {
             return None;
         }
         if ends_address(c) {
-            let host_cut = in_host && !c.is_ascii() && !c.is_whitespace();
-            if host_cut && !is_complete_host(&line[host_start..at]) {
-                return None;
+            if in_host && !c.is_ascii() && !c.is_whitespace() {
+                let after = &line[at + c.len_utf8()..];
+                let separator_reads_as_host =
+                    HOST_SEPARATOR_CUTS.contains(&c) && cut_run_reads_as_host(after);
+                if !is_complete_host(&line[host_start..at]) || separator_reads_as_host {
+                    return None;
+                }
             }
             return Some(at);
         }
         if is_cjk_letter(c) || is_fullwidth_alnum(c) {
-            if in_host {
-                if !is_complete_host(&line[host_start..at]) || cut_run_reads_as_host(&line[at..]) {
-                    return None;
-                }
-                return Some(at);
+            // A closing bracket with no opening one, or a lone `%`, right before
+            // CJK text ends the address before it. Otherwise CJK text ends it in
+            // a host, or after an ASCII letter or digit in the path.
+            let unmatched = prev.is_some_and(|p| closer_is_unmatched(&line[host_start..at], p));
+            let cut = if unmatched || prev == Some('%') {
+                at - 1
+            } else if in_host || prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
+                at
+            } else {
+                prev = Some(c);
+                continue;
+            };
+            if in_host
+                && (!is_complete_host(&line[host_start..cut]) || cut_run_reads_as_host(&line[at..]))
+            {
+                return None;
             }
-            if prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
-                return Some(at);
-            }
+            return Some(cut);
         }
         prev = Some(c);
     }
