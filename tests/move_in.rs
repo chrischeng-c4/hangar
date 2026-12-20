@@ -82,6 +82,8 @@ struct World {
     silent: usize,
     free: u64,
     rush_stops: usize,
+    /// Why the old rush daemon stays.
+    rush_left: Option<String>,
     /// Run at each sleep of the clock.
     on_sleep: Option<Box<dyn FnMut() + Send>>,
 }
@@ -258,6 +260,8 @@ impl Sim {
         {
             let mut world = sim.world();
             world.free = u64::MAX;
+            // The table of a Mac is never empty.
+            world.add(1, 0, &["/sbin/launchd"]).uid = 0;
             let program = sim.hangar_program();
             world.add(hangard_pid(), 1, &[&program, "daemon", "serve"]);
         }
@@ -503,9 +507,13 @@ impl Sim {
             signals: machine.clone(),
             clock: machine.clone(),
             disk: machine,
-            stop_rush: Arc::new(move |_| {
-                rush.lock().unwrap().rush_stops += 1;
-                Stopped::Stopped
+            stop_rush: Arc::new(move || {
+                let mut world = rush.lock().unwrap();
+                world.rush_stops += 1;
+                world
+                    .rush_left
+                    .clone()
+                    .map_or(Stopped::Stopped, Stopped::LeftRunning)
             }),
             stops: Arc::new(move |step, edge| {
                 let mut hooks = std::mem::take(&mut *sim.hooks.lock().unwrap());
@@ -662,6 +670,16 @@ fn the_move_keeps_everything_and_stops_nothing_before_the_confirmation() {
     assert!(world.killed.is_empty());
     drop(world);
     assert_eq!(sim.state()["step"], "done");
+}
+
+#[test]
+fn an_old_rush_daemon_that_stays_is_said_and_does_not_stop_the_move() {
+    let sim = Sim::new();
+    sim.world().rush_left = Some("busy".into());
+    let Screen::Moved(report) = drive(&mut sim.mover()) else {
+        panic!("not moved");
+    };
+    assert_eq!(report.rush_left.as_deref(), Some("busy"));
 }
 
 #[test]
@@ -1280,6 +1298,7 @@ fn the_commit_fails_when_the_file_exists() {
     assert_eq!(fs::read_to_string(sim.new_file()).unwrap(), "not ours");
     assert!(sim.data().join("incoming/workspaces.json").exists());
     fs::remove_file(sim.new_file()).unwrap();
+    sim.hooks.lock().unwrap().clear();
     moved(&sim.mover().start(&mut silent));
 }
 
@@ -1485,7 +1504,7 @@ fn a_child_of_a_tab_program_that_ended_before_the_list_holds_its_conversation() 
     let sim = Sim::new();
     {
         let mut world = sim.world();
-        world.sessions[0]["exit"] = json!({ "code": 0 });
+        world.sessions[0]["exit"] = json!({ "Code": 0 });
         world.end(shell(1));
         let id = conversation(1);
         world.add(made(902), 1, &["/usr/local/bin/claude", "--resume", &id]);
@@ -1710,8 +1729,10 @@ fn an_interruption_in_the_second_round_keeps_the_moved_tabs() {
             let (sim, before) = opened_with_a_tab();
             sim.at(step, edge, |_| false);
             let mut mover = sim.mover();
-            mover.start(&mut silent);
-            mover.confirm(&mut silent);
+            // A crash ends the process: nothing is pressed after it.
+            if matches!(mover.start(&mut silent), Screen::Confirm(_)) {
+                mover.confirm(&mut silent);
+            }
             drop(mover);
             sim.hooks.lock().unwrap().clear();
             assert!(
@@ -1864,4 +1885,150 @@ fn a_file_that_this_move_copied_is_replaced_without_a_second_name() {
         "{\"a\":1}"
     );
     assert!(!copy.join("settings.json.before-move").exists());
+}
+
+// ----- what a reading of the code added --------------------------------------
+
+#[test]
+fn a_restore_without_a_process_table_leaves_the_file_aside() {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    sim.at(Step::StopSend, Edge::Before, |sim| {
+        sim.world().unreadable = true;
+        true
+    });
+    let screen = drive(&mut sim.mover());
+    assert!(matches!(screen, Screen::FailedBefore { .. }), "{screen:?}");
+    assert_eq!(sim.world().stops_received, 0);
+    assert!(!sim.old_file().exists());
+    assert_eq!(fs::read(sim.aside()).unwrap(), before);
+}
+
+#[test]
+fn move_back_and_move_in_refuse_while_old_programs_live() {
+    let sim = Sim::new();
+    sim.world().ends.insert(shell(2), Ends::Never);
+    assert_eq!(drive(&mut sim.mover()), Screen::StillStopping);
+    assert!(matches!(sim.mover().move_back(), Err(Refusal::Failed(_))));
+    assert!(!sim.old_file().exists());
+    // A file that Hangar wrote meanwhile does not let `move-in` forget the move.
+    sim.open_hangar();
+    sim.close_hangar();
+    assert!(matches!(sim.mover().move_in(true), Err(Refusal::Failed(_))));
+    assert_eq!(sim.state()["step"], "stop_wait");
+}
+
+#[test]
+fn another_hangard_at_the_stop_gets_no_request() {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    sim.at(Step::StopSend, Edge::Before, |sim| {
+        sim.world().of(hangard_pid()).started_us += 1;
+        true
+    });
+    let screen = drive(&mut sim.mover());
+    assert!(matches!(screen, Screen::FailedBefore { .. }), "{screen:?}");
+    assert_eq!(sim.world().stops_received, 0);
+    assert_eq!(fs::read(sim.old_file()).unwrap(), before);
+}
+
+#[test]
+fn a_move_without_running_tabs_names_none_as_unsure() {
+    let sim = Sim::new();
+    sim.hang_up();
+    sim.world().end(hangard_pid());
+    let mut mover = sim.mover();
+    assert_eq!(
+        mover.start(&mut silent),
+        Screen::FoundNoTabs { window_open: false }
+    );
+    let screen = mover.check(&mut silent);
+    assert!(
+        matches!(&screen, Screen::Confirm(c) if c.unsure.is_empty() && c.tabs == 0),
+        "{screen:?}"
+    );
+    let before = fs::read(sim.old_file()).unwrap();
+    moved(&mover.confirm(&mut silent));
+    assert_all_kept(&sim, &before);
+}
+
+#[test]
+fn every_step_but_idle_and_done_has_both_stop_points() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = |sim: &Sim| {
+        for &step in Step::ALL {
+            for edge in [Edge::Before, Edge::After] {
+                let seen = seen.clone();
+                sim.at(step, edge, move |_| {
+                    seen.lock()
+                        .unwrap()
+                        .push((step.name(), edge == Edge::After));
+                    true
+                });
+            }
+        }
+    };
+    // A move, the way back, and `move-in`.
+    let sim = Sim::new();
+    record(&sim);
+    moved(&drive(&mut sim.mover()));
+    sim.mover().move_back().expect("back");
+    write(&sim.new_file(), "{}");
+    sim.mover().move_in(true).expect("set aside");
+    // A stop that is refused: the restore.
+    let sim = Sim::new();
+    record(&sim);
+    sim.world().on_stop = Some(OnStop::Refuse);
+    drive(&mut sim.mover());
+
+    let seen: BTreeSet<(&str, bool)> = seen.lock().unwrap().iter().copied().collect();
+    let wanted: BTreeSet<(&str, bool)> = Step::ALL
+        .iter()
+        .filter(|step| !matches!(step, Step::Idle | Step::Done))
+        .flat_map(|step| [(step.name(), false), (step.name(), true)])
+        .collect();
+    assert_eq!(wanted.len(), 26);
+    assert_eq!(seen, wanted);
+}
+
+#[test]
+fn an_interrupted_move_in_is_a_normal_start_or_the_first_screen() {
+    for edge in [Edge::Before, Edge::After] {
+        let sim = Sim::new();
+        write(&sim.new_file(), "{}");
+        sim.at(Step::MoveIn, edge, |_| false);
+        sim.mover().move_in(true).expect("interrupted");
+        sim.hooks.lock().unwrap().clear();
+        let screen = sim.mover().start(&mut silent);
+        if edge == Edge::Before {
+            assert_eq!(screen, Screen::Normal);
+            assert!(sim.new_file().exists());
+        } else {
+            assert!(matches!(screen, Screen::Found { .. }), "{screen:?}");
+        }
+    }
+}
+
+#[test]
+fn a_hangard_that_accepts_the_stop_and_stays_is_ended_after_the_tabs() {
+    let sim = Sim::new();
+    sim.world().ends.insert(hangard_pid(), Ends::OnKill);
+    sim.world().ends.insert(shell(2), Ends::OnKill);
+    moved(&drive(&mut sim.mover()));
+    assert_eq!(sim.world().killed, [shell(2), hangard_pid()]);
+}
+
+#[test]
+fn a_program_started_while_the_lock_is_held_does_not_keep_it() {
+    let sim = Sim::new();
+    let mover = sim.mover();
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    drop(mover);
+    let again = Mover::open(sim.env());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(again.is_ok());
 }

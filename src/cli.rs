@@ -156,10 +156,18 @@ pub enum Command {
     Help(HelpTopic),
     Pipeline(Vec<String>),
     Tty(Vec<String>),
-    Version { json: bool },
+    Version {
+        json: bool,
+    },
     Restart,
     Mcp,
     Rpc(RpcCall),
+    /// Move again from the old installation (docs/rename.md, 4.10).
+    MoveIn {
+        yes: bool,
+    },
+    /// The way back to the old installation (4.7).
+    MoveBack,
 }
 
 /// Dispatches CLI subcommands when present.
@@ -265,10 +273,135 @@ fn execute_parsed<W: Write, E: Write>(
             }
         },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
+        Ok(Command::MoveIn { yes }) => move_in(yes, stdout, stderr),
+        Ok(Command::MoveBack) => move_back(stdout, stderr),
         Ok(Command::Rpc(call)) => execute_rpc(&call, socket, stdout, stderr),
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
             2
+        }
+    }
+}
+
+/// The move of this installation, when there is an old one to move from.
+fn mover(command: &str) -> Result<crate::move_in::Mover, String> {
+    use crate::move_in::{Env, Mover, OpenError};
+    let refused = |why: &str| format!("{CLI} {command}: {why}");
+    let preview = crate::instance_name() == crate::names::CLI_PREVIEW;
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .ok_or_else(|| refused("HOME is not set"))?;
+    let env = Env::of_this_mac(
+        &crate::names::CURRENT,
+        &crate::names::OLD,
+        preview,
+        Path::new(&home),
+        Path::new("/tmp"),
+        crate::peer::own_uid(),
+    )
+    .ok_or_else(|| refused("there is no old installation to move from."))?;
+    Mover::open(env).map_err(|error| match error {
+        OpenError::Busy { .. } => refused(&format!("{APP} is open. Quit it first.")),
+        OpenError::Failed(why) => refused(&why),
+    })
+}
+
+/// Why `move-in` or `move-back` changed nothing.
+fn refusal(why: &crate::move_in::Refusal) -> String {
+    use crate::move_in::Refusal;
+    let old = crate::names::OLD.app;
+    match why {
+        Refusal::OldNames => "there is no old installation to move from.".to_owned(),
+        Refusal::RustermRuns => format!("{APP} is still running. Quit it first."),
+        Refusal::HangarRuns { tabs } if tabs.is_empty() => {
+            format!("{old} is still open. Quit it first.")
+        }
+        Refusal::HangarRuns { tabs } => {
+            format!("{old} is still running these tabs: {}.", tabs.join(", "))
+        }
+        Refusal::Conversations { held } => {
+            let names: Vec<&str> = held.iter().map(|c| c.name.as_str()).collect();
+            let mut text = format!(
+                "{} Claude conversation(s) still run in the background: {}. {old} would open them a second time.\nTo use {old} again, first end them with claude agents.",
+                held.len(),
+                names.join(", "),
+            );
+            for one in held
+                .iter()
+                .filter(|c| c.profile != crate::profiles::DEFAULT)
+            {
+                text.push_str(&format!(
+                    "\n{} belongs to a profile. To see it there, run: CLAUDE_CONFIG_DIR=~/.{}/profiles/{}/claude claude agents",
+                    one.name,
+                    crate::names::OLD.cli,
+                    one.profile,
+                ));
+            }
+            text
+        }
+        Refusal::OldFile(why) => format!("the file of {old} cannot be used: {why}."),
+        Refusal::NotConfirmed => "nothing was changed.".to_owned(),
+        Refusal::Failed(why) => why.clone(),
+    }
+}
+
+fn move_in<W: Write, E: Write>(yes: bool, stdout: &mut W, stderr: &mut E) -> i32 {
+    use crate::move_in::Refusal;
+    let mut mover = match mover("move-in") {
+        Ok(mover) => mover,
+        Err(why) => {
+            let _ = writeln!(stderr, "{why}");
+            return 1;
+        }
+    };
+    let mut result = mover.move_in(yes);
+    if result == Err(Refusal::NotConfirmed) {
+        let _ = write!(
+            stdout,
+            "The tabs that were made in {APP} are not merged. Its file is set aside, not deleted.\nMove in again? [y/N] "
+        );
+        let _ = stdout.flush();
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_ok() && answer.trim().eq_ignore_ascii_case("y") {
+            result = mover.move_in(true);
+        }
+    }
+    match result {
+        Ok(()) => {
+            let _ = writeln!(stdout, "Open {APP} to move your tabs.");
+            0
+        }
+        Err(why) => {
+            let _ = writeln!(stderr, "{CLI} move-in: {}", refusal(&why));
+            1
+        }
+    }
+}
+
+fn move_back<W: Write, E: Write>(stdout: &mut W, stderr: &mut E) -> i32 {
+    let done = mover("move-back").and_then(|mut mover| {
+        mover
+            .move_back()
+            .map_err(|why| format!("{CLI} move-back: {}", refusal(&why)))
+    });
+    let old = crate::names::OLD.app;
+    match done {
+        Ok(returned) => {
+            let _ = writeln!(stdout, "Open {old} to get your tabs back.");
+            if !returned.newer.is_empty() {
+                let _ = writeln!(
+                    stdout,
+                    "These conversations are newer than the ones {old} knows. To resume one by hand:"
+                );
+                for (name, id) in returned.newer {
+                    let _ = writeln!(stdout, "  {name}: claude --resume {id}");
+                }
+            }
+            0
+        }
+        Err(why) => {
+            let _ = writeln!(stderr, "{why}");
+            1
         }
     }
 }
@@ -288,6 +421,15 @@ pub fn parse_command(
         "help" | "--help" | "-h" => Some(parse_help(rest)),
         "version" | "--version" | "-V" => Some(parse_version(rest)),
         "restart" => Some(Ok(Command::Restart)),
+        "move-in" => Some(match rest {
+            [] => Ok(Command::MoveIn { yes: false }),
+            [yes] if yes == "--yes" => Ok(Command::MoveIn { yes: true }),
+            _ => Err(format!("Usage: {CLI} move-in [--yes]")),
+        }),
+        "move-back" => Some(match rest {
+            [] => Ok(Command::MoveBack),
+            _ => Err(format!("Usage: {CLI} move-back")),
+        }),
         "pipeline" => Some(Ok(match rest.first().map(String::as_str) {
             None | Some("help" | "-h" | "--help") => Command::Help(HelpTopic::Pipeline),
             _ => Command::Pipeline(rest.to_vec()),
