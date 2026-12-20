@@ -182,11 +182,16 @@ impl Env {
         write_executable(
             &self.home.join(".cargo/bin/cargo"),
             r##"#!/bin/bash
+fd9_is_lock() {
+  lock_ino="$(stat -f %i "$TEST_LOCK_FILE" 2>/dev/null)"
+  fd_ino="$(stat -L -f %i /dev/fd/9 2>/dev/null)"
+  [ -n "$lock_ino" ] && [ "$lock_ino" = "$fd_ino" ]
+}
 case "$1" in
   metadata) echo '{}'; exit 0 ;;
   build)
     echo "$PWD $*" >> "$HOME/cargo.log"
-    if [ -e /dev/fd/9 ]; then echo "cargo fd9 open" >> "$HOME/cargo.log"; fi ;;
+    if fd9_is_lock; then echo "cargo fd9 open" >> "$HOME/cargo.log"; fi ;;
   *) exit 0 ;;
 esac
 target=""
@@ -227,6 +232,7 @@ exit 0
             .env("HANGAR_DIR", &self.hangar)
             .env("RUSH_REMOTE", &self.rush)
             .env("HANGAR_RUSH_CACHE", &self.cache)
+            .env("TEST_LOCK_FILE", self.cache.join(".lock"))
             .env("HANGAR_TARGET_DIR", self.scratch.0.join("target-hangar"))
             .env("RUSH_TARGET_DIR", self.scratch.0.join("target-rush"))
             .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test");
@@ -1090,13 +1096,16 @@ fn an_interrupted_clone_does_not_block_the_next_install() {
     );
 }
 
-/// Makes the `git` stub that logs each call made while descriptor 9 is open,
-/// then runs the real git.
+/// Makes the `git` stub that logs each call made while descriptor 9 is the
+/// lock file, then runs the real git. Another file on descriptor 9 is not the lock.
+/// The lock path is written into the stub: the Rush git calls run under `env -i`,
+/// which drops the variables of the script.
 fn write_git_probe(env: &Env, log: &Path) {
     write_executable(
         &env.stub_bin().join("git"),
         &format!(
-            "#!/bin/sh\nif [ -e /dev/fd/9 ]; then echo \"open: $*\" >> '{}'; fi\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nlock_ino=\"$(stat -f %i '{}' 2>/dev/null)\"\nfd_ino=\"$(stat -L -f %i /dev/fd/9 2>/dev/null)\"\nif [ -n \"$lock_ino\" ] && [ \"$lock_ino\" = \"$fd_ino\" ]; then echo \"open: $*\" >> '{}'; fi\nexec '{}' \"$@\"\n",
+            env.cache.join(".lock").display(),
             log.display(),
             real_git().display()
         ),
