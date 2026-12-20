@@ -880,7 +880,9 @@ fn tab_close_soft_vs_force_closed_list_and_reopen_roundtrip() {
         json!({
             "workspace": "proj-a",
             "cwd": proj_dir.to_string_lossy(),
-            "cmd": "KEEP_RPC=still_here_99; echo \"START:$$:$KEEP_RPC\"",
+            // Output need not start a line: a shell that was resized while it
+            // started draws its input again and leaves out the line break.
+            "cmd": "KEEP_RPC=still_here_99; printf 'joined '; echo \"START:$$:$KEEP_RPC\"",
         }),
     );
     let sid = tab["session_id"].as_u64().unwrap();
