@@ -216,3 +216,25 @@ fn only_a_clone_of_this_repository_is_used() {
         assert!(!usable(folder), "{}", folder.display());
     }
 }
+
+#[test]
+fn a_clone_of_a_given_address_is_used() {
+    let scratch = Scratch::new("address");
+    let folder = scratch.0.join("rush");
+    fs::create_dir(&folder).unwrap();
+    git(&folder, &["init", "-q"]);
+    git(
+        &folder,
+        &["remote", "add", "origin", "https://example.invalid/r.git"],
+    );
+    let usable = |address: &str| {
+        guards(
+            "require_clone_of \"$1\" \"$2\"",
+            &[Path::new(address), &folder],
+        )
+        .status
+        .success()
+    };
+    assert!(usable("https://example.invalid/r.git"));
+    assert!(!usable("https://example.invalid/other.git"));
+}
