@@ -27,6 +27,8 @@ use crate::{names, peer};
 /// How long an answer and the end of the daemon are waited for.
 const WAITS: Waits = Waits {
     answer: Duration::from_secs(30),
+    // It wants 10 s without work.
+    idle: Duration::from_secs(15),
     end: Duration::from_secs(30),
 };
 /// The longest answer that is read.
@@ -59,6 +61,9 @@ pub enum Import {
 #[derive(Clone, Copy)]
 struct Waits {
     answer: Duration,
+    /// How long a daemon of protocol 2 is asked again while it is not idle
+    /// enough to stop.
+    idle: Duration,
     end: Duration,
 }
 

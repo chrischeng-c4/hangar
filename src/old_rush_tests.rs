@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 const WAITS: Waits = Waits {
     answer: Duration::from_secs(20),
+    idle: Duration::from_secs(8),
     end: Duration::from_secs(10),
 };
 const STAND_IN: &str = include_str!("../tests/fixtures/old_rush_daemon.py");
@@ -202,9 +203,11 @@ fn stop_with(daemon: &Daemon, table: &dyn Table) -> Stopped {
     stop(&daemon.dirs(), table, WAITS).stopped
 }
 
+// Protocol 1 is what runs on the Macs that are moved: the stand-in is one
+// unless a test says otherwise.
 #[test]
 fn protocol_1_gets_sigterm_and_only_that() {
-    let mut daemon = Daemon::start(json!({"protocol": 1}));
+    let mut daemon = Daemon::start(json!({}));
     assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
     assert!(!daemon.lives());
     assert_eq!(daemon.requests(), ["status", "sigterm"]);
@@ -212,7 +215,7 @@ fn protocol_1_gets_sigterm_and_only_that() {
 
 #[test]
 fn protocol_2_is_asked_to_stop_first() {
-    let mut daemon = Daemon::start(json!({}));
+    let mut daemon = Daemon::start(json!({"protocol": 2}));
     assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
     assert!(!daemon.lives());
     assert_eq!(
@@ -227,16 +230,71 @@ fn protocol_2_is_asked_to_stop_first() {
 }
 
 #[test]
-fn protocol_2_that_refuses_gets_sigterm() {
-    let mut daemon = Daemon::start(json!({"busy_for_upgrade": true}));
+fn protocol_2_that_is_not_idle_yet_is_asked_again() {
+    let mut daemon = Daemon::start(json!({"protocol": 2, "busy": 2}));
     assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
     assert!(!daemon.lives());
-    assert_eq!(daemon.requests(), ["status", "prepare_upgrade", "sigterm"]);
+    assert_eq!(
+        daemon.requests(),
+        [
+            "status",
+            "prepare_upgrade",
+            "prepare_upgrade",
+            "prepare_upgrade",
+            "shutdown_for_upgrade",
+            "shutdown"
+        ]
+    );
+}
+
+#[test]
+fn protocol_2_that_stays_busy_gets_sigterm_after_the_wait() {
+    let mut daemon = Daemon::start(json!({"protocol": 2, "busy": -1}));
+    let waits = Waits {
+        idle: Duration::from_secs(2),
+        ..WAITS
+    };
+    let begun = Instant::now();
+    assert_eq!(stop(&daemon.dirs(), &Mac, waits).stopped, Stopped::Stopped);
+    assert!(begun.elapsed() >= waits.idle);
+    assert!(!daemon.lives());
+    let requests = daemon.requests();
+    assert!(
+        requests.iter().filter(|r| *r == "prepare_upgrade").count() > 1,
+        "{requests:?}"
+    );
+    // Asked once more whether it is idle, directly before the signal.
+    assert_eq!(requests[requests.len() - 2..], ["status", "sigterm"]);
+}
+
+#[test]
+fn a_command_that_starts_during_the_wait_leaves_it_running() {
+    let mut daemon = Daemon::start(json!({
+        "protocol": 2, "busy": -1, "status_after_refusal": {"gate_active": 1}
+    }));
+    let waits = Waits {
+        idle: Duration::from_secs(1),
+        ..WAITS
+    };
+    left(stop(&daemon.dirs(), &Mac, waits).stopped);
+    assert!(daemon.lives());
+    assert!(!daemon.log().contains("sigterm"));
+}
+
+#[test]
+fn protocol_2_that_refuses_for_another_reason_gets_sigterm_at_once() {
+    let mut daemon = Daemon::start(json!({"protocol": 2, "refusal": "checkpoint"}));
+    assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
+    assert!(!daemon.lives());
+    assert_eq!(
+        daemon.requests(),
+        ["status", "prepare_upgrade", "status", "sigterm"]
+    );
 }
 
 #[test]
 fn a_daemon_that_ignores_sigterm_is_never_killed() {
-    let mut daemon = Daemon::start(json!({"protocol": 1, "ignore_term": true}));
+    let mut daemon = Daemon::start(json!({"ignore_term": true}));
     let waits = Waits {
         end: Duration::from_secs(1),
         ..WAITS
@@ -248,7 +306,7 @@ fn a_daemon_that_ignores_sigterm_is_never_killed() {
 
 #[test]
 fn a_pid_file_that_differs_gets_no_signal() {
-    let mut daemon = Daemon::start(json!({"protocol": 1, "pid_file": 1}));
+    let mut daemon = Daemon::start(json!({"pid_file": 1}));
     left(stop_old_rush(&daemon.dirs()));
     daemon.untouched();
 }
@@ -256,14 +314,14 @@ fn a_pid_file_that_differs_gets_no_signal() {
 #[test]
 fn a_status_that_names_another_process_gets_no_signal() {
     // Status and daemon.pid agree, the other end of the socket does not.
-    let mut daemon = Daemon::start(json!({"protocol": 1, "claim_pid": 1}));
+    let mut daemon = Daemon::start(json!({"claim_pid": 1}));
     left(stop_old_rush(&daemon.dirs()));
     daemon.untouched();
 }
 
 #[test]
 fn a_process_of_another_user_gets_no_signal() {
-    let mut daemon = Daemon::start(json!({"protocol": 1}));
+    let mut daemon = Daemon::start(json!({}));
     let fake = Fake {
         uid_of_all: Some(peer::own_uid() + 1),
         ..Fake::default()
@@ -426,14 +484,14 @@ fn a_process_list_that_cannot_be_read_counts_as_used() {
 
 #[test]
 fn a_late_answer_is_waited_for() {
-    let mut daemon = Daemon::start(json!({"protocol": 1, "delay": 3}));
+    let mut daemon = Daemon::start(json!({"delay": 3}));
     assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
     assert!(!daemon.lives());
 }
 
 #[test]
 fn an_answer_that_does_not_come_is_not_no_daemon() {
-    let mut daemon = Daemon::start(json!({"protocol": 1, "delay": 30}));
+    let mut daemon = Daemon::start(json!({"delay": 30}));
     let waits = Waits {
         answer: Duration::from_secs(1),
         ..WAITS
@@ -662,4 +720,68 @@ fn without_a_source_there_is_nothing_to_import() {
     let program = rush(&places, "0.7.1");
     assert_eq!(start_importing(&dir, &program, None), Some(Import::None));
     assert!(!places.scratch.0.join("rush.args").exists());
+}
+
+/// With a real rush of protocol 1 as the old daemon and rush 0.7.1 as the new
+/// one, both with a HOME and folders of this test:
+/// `TEST_RUSH_OLD=… TEST_RUSH_NEW=… cargo test --lib real_old_rush -- --ignored`
+#[test]
+#[ignore = "needs two rush programs"]
+fn real_old_rush_is_stopped_and_its_state_imported() {
+    let old = PathBuf::from(std::env::var_os("TEST_RUSH_OLD").unwrap());
+    let new = PathBuf::from(std::env::var_os("TEST_RUSH_NEW").unwrap());
+    let places = Places::new();
+    let dirs = RushDirs::under(places.support().join("hangar/rush"));
+    fs::create_dir_all(places.support()).unwrap();
+    let mut daemon = Command::new(&old)
+        .args(["--daemon", "--dir"])
+        .arg(&dirs.daemon)
+        .env_clear()
+        .env("HOME", &places.home)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ask(&dirs.daemon, &json!({"op": "status"}), deadline)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "the old daemon did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    ask(
+        &dirs.daemon,
+        &json!({"op": "set_gate", "limit": 3}),
+        deadline,
+    )
+    .unwrap();
+    let stopped = stop_old_rush(&dirs);
+    if stopped != Stopped::Stopped {
+        let _ = daemon.kill();
+    }
+    let _ = daemon.wait();
+    assert_eq!(stopped, Stopped::Stopped);
+
+    let source = import_source(&places.home, &places.tmp, "hangar", peer::own_uid());
+    assert_eq!(
+        source.as_deref().map(|s| s.starts_with(&dirs.daemon)),
+        Some(true)
+    );
+    let fresh = places.support().join("rusterm/rush");
+    let program = places.scratch.0.join("rush");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nHOME='{}' exec '{}' \"$@\"\n",
+            places.home.display(),
+            new.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let got = start_importing(&fresh, &program, source.as_deref());
+    let status = ask(&fresh, &json!({"op": "status"}), deadline);
+    end_new(&fresh);
+    assert_eq!(got, Some(Import::Ok));
+    assert_eq!(status.unwrap().unwrap().1["gate_limit"], 3);
 }

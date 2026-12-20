@@ -59,6 +59,7 @@ server.listen()
 server.settimeout(60)
 note("started")
 prepared = False
+refusals = 0
 while True:
     client, _ = server.accept()
     with client:
@@ -70,20 +71,33 @@ while True:
         op = request["op"]
         note(op)
         reply = {"ok": True}
+        protocol = config.get("protocol", 1)
         if op == "status":
             time.sleep(config.get("delay", 0))
-            reply.update(daemon_pid=claimed, gate_active=0, gate_queued=0, sessions=[])
-            if config.get("protocol", 2) == 2:
+            # The fields of a daemon of protocol 1: no build, no active_commands.
+            reply.update(daemon_pid=claimed, uptime_secs=1, total_calls=3,
+                         gate_limit=6, gate_active=0, gate_queued=0,
+                         total_gate_wait_us=0, top_forms=[], top_fallbacks=[],
+                         sessions=[{"id": "1", "active_cmds": 0, "total_calls": 3,
+                                    "debug_trace": False}])
+            if protocol == 2:
                 reply.update(build={"build_id": "x", "protocol_version": 2},
                              active_commands=0)
             if "import" in config:
                 reply["import"] = config["import"]
             reply.update(config.get("status", {}))
-        elif config.get("protocol", 2) != 2 or request.get("pid") != pid:
+            if refusals:
+                reply.update(config.get("status_after_refusal", {}))
+        elif protocol != 2 or request.get("pid") != pid:
             reply["ok"] = False
         elif op == "prepare_upgrade":
-            prepared = not config.get("busy_for_upgrade")
-            reply["ok"] = prepared
+            # "busy" is how many times it is not idle yet; -1 is for ever.
+            busy = config.get("busy", 0)
+            if "refusal" in config or busy < 0 or refusals < busy:
+                reply = {"ok": False, "error": config.get("refusal", "busy")}
+                refusals += 1
+            else:
+                prepared = True
         elif op == "shutdown_for_upgrade" and prepared:
             client.sendall(b'{"ok":true}\n')
             end("shutdown")
