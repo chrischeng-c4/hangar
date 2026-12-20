@@ -557,6 +557,20 @@ fn a_deleted_socket_with_a_living_hangard_cannot_be_reached() {
 }
 
 #[test]
+fn a_second_hangard_beside_the_one_that_answers_cannot_be_reached() {
+    let scratch = Scratch::new();
+    let old = scratch.old();
+    let me = std::process::id();
+    listen(&old.daemon_socket, Some(status_json(me, vec![], vec![])));
+    let mut table = Table::default();
+    table.add(me, 1, &["/x/hangar", "daemon", "serve"]);
+    assert!(!find(&old, &table, Duration::from_secs(5)).cannot_reach_daemon());
+    // Started with its own socket, which this build does not know.
+    table.add(me + 1, 1, &["/x/hangar", "daemon", "serve"]);
+    assert!(find(&old, &table, Duration::from_secs(5)).cannot_reach_daemon());
+}
+
+#[test]
 fn an_unreadable_process_table_rules_out_nothing() {
     let scratch = Scratch::new();
     let table = Table {
@@ -812,7 +826,7 @@ fn a_tab_of_one_profile_is_not_given_a_session_of_another() {
         "workspaces": [saved_workspace("home", &["/a"])]
     }]);
     let mut work = session(2, "home", "/a");
-    work["binding"] = json!({ "profile_id": id, "source": "oauth" });
+    work["binding"] = json!({ "profile_id": id, "auth_source": "oauth" });
     let status = status(
         vec![session(1, "home", "/a"), work],
         vec![
@@ -982,6 +996,24 @@ fn what_cannot_be_read_and_another_user_are_only_waited_for() {
     table.of(2001).started_us = 0;
     let list = list_of(&table, &status);
     assert_eq!(listed(&list)[3], (2001, Kind::ForegroundJob, true));
+}
+
+#[test]
+fn a_parent_between_the_job_and_the_tab_program_counts() {
+    // A shell in a shell: the service started the inner one, which has its own
+    // group, and the helper is in front.
+    let (mut table, status) = one_tab();
+    let helper = table.add(2002, 2500, &["helper"]);
+    (helper.pgid, helper.sid) = (2000, 1001);
+    table.add(2500, 1001, &["/x/claude", "daemon", "run"]).sid = 1001;
+    let list = list_of(&table, &status);
+    assert_eq!(
+        list.excluded.iter().map(|e| e.pid).collect::<Vec<_>>(),
+        [2002]
+    );
+    // A parent that is gone from the table: what it was cannot be told.
+    table.processes.retain(|p| p.pid != 2500);
+    assert!(listed(&list_of(&table, &status)).contains(&(2002, Kind::ForegroundJob, true)));
 }
 
 #[test]
