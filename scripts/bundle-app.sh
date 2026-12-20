@@ -80,7 +80,7 @@ RUSH_REMOTE="${RUSH_REMOTE:-https://github.com/chrischeng-c4/rush.git}"
 RUSH_CACHE_DIR="${HANGAR_RUSH_CACHE:-$HOME/Library/Caches/hangar/rush}"
 PAIR_FILE="$HANGAR_DIR/rush.pair"
 RUSH_STAGE_DIR=""
-RUSH_LOCK_DIR=""
+RUSH_LOCK_FILE=""
 RUSH_LOCK_HELD=0
 RUSH_LOCK_WAIT="${HANGAR_RUSH_LOCK_WAIT:-60}"
 RUSH_BARE=""
@@ -302,7 +302,7 @@ require_target_dir() {
 # in the target folder.
 require_build_dir() {
     local report dir
-    report="$(cd "$1" && CARGO_TARGET_DIR="$2" cargo metadata --no-deps --format-version 1)"
+    report="$(cd "$1" && CARGO_TARGET_DIR="$2" cargo metadata --no-deps --format-version 1 9>&-)"
     dir="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("build_directory") or "")' <<<"$report")"
     if [[ -n "$dir" ]]; then
         require_target_dir "$dir"
@@ -326,7 +326,7 @@ cleanup() {
         rm -rf "$RUSH_STAGE_DIR"
     fi
     if [[ "$RUSH_LOCK_HELD" -eq 1 ]]; then
-        rm -rf "$RUSH_LOCK_DIR"
+        exec 9>&-
     fi
 }
 trap cleanup EXIT
@@ -703,7 +703,7 @@ rgit() {
     done
     env -i PATH="$PATH" LANG=C ${pass[@]+"${pass[@]}"} \
         GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
-        git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@" 9>&-
 }
 
 # Fails unless the checkout $1 has no changed, untracked or ignored files. A git that cannot report
@@ -748,44 +748,22 @@ check_remote_tag() {
     esac
 }
 
-# Moves the stale lock of process $1 aside with a rename, and removes it only when it still names that
-# process. A lock that another install took meanwhile is put back; when that is not possible the
-# install stops, so that no lock is removed by mistake.
-take_over_stale_lock() {
-    local pid="$1" aside="$RUSH_CACHE_DIR/.lock-stale.$$"
-    mv "$RUSH_LOCK_DIR" "$aside" 2>/dev/null || return 1
-    if [[ "$(cat "$aside/pid" 2>/dev/null || true)" == "$pid" ]]; then
-        rm -rf "$aside"
-    elif [[ ! -e "$RUSH_LOCK_DIR" ]] && mv "$aside" "$RUSH_LOCK_DIR" 2>/dev/null; then
-        :
-    else
-        fail "the Rush cache lock changed while it was taken over; wait and try again"
-    fi
-}
-
-# Takes the lock of the Rush cache. A second install waits up to RUSH_LOCK_WAIT seconds, then stops with
-# a message. A lock whose process is gone is taken over. ps decides whether a process is gone: kill -0
-# fails for a process of another account too, so it cannot tell the two apart. ps exits 1 only when
-# no such process exists; any other failure counts as alive.
+# Takes the lock of the Rush cache: lockf holds the file .lock for the whole run. A second install waits up to
+# RUSH_LOCK_WAIT seconds, then stops with a message. The system releases the lock when the process ends, also
+# after a crash, so no lock can be left behind. The file is kept; it is never removed.
 acquire_rush_lock() {
-    local waited=0 pid ps_status
-    RUSH_LOCK_DIR="$RUSH_CACHE_DIR/.lock"
-    while ! mkdir "$RUSH_LOCK_DIR" 2>/dev/null; do
-        pid="$(cat "$RUSH_LOCK_DIR/pid" 2>/dev/null || true)"
-        ps_status=0
-        if [[ -n "$pid" ]]; then
-            ps -p "$pid" >/dev/null 2>&1 || ps_status=$?
-        fi
-        if [[ -n "$pid" && "$ps_status" -eq 1 ]] && take_over_stale_lock "$pid"; then
-            continue
-        fi
-        if (( waited >= RUSH_LOCK_WAIT )); then
-            fail "another install is using the Rush cache ($RUSH_LOCK_DIR); wait for it to finish"
-        fi
-        sleep 1
-        waited=$((waited + 1))
-    done
-    echo "$$" > "$RUSH_LOCK_DIR/pid"
+    local status=0
+    RUSH_LOCK_FILE="$RUSH_CACHE_DIR/.lock"
+    if [[ -L "$RUSH_LOCK_FILE" || ( -e "$RUSH_LOCK_FILE" && ! -f "$RUSH_LOCK_FILE" ) ]]; then
+        fail "$RUSH_LOCK_FILE is not a file; remove it and try again"
+    fi
+    exec 9>>"$RUSH_LOCK_FILE" || fail "cannot open $RUSH_LOCK_FILE"
+    /usr/bin/lockf -s -t "$RUSH_LOCK_WAIT" 9 || status=$?
+    case "$status" in
+        0) ;;
+        75) fail "another install is using the Rush cache ($RUSH_LOCK_FILE); wait for it to finish" ;;
+        *) fail "cannot take the Rush cache lock ($RUSH_LOCK_FILE): lockf exited $status" ;;
+    esac
     RUSH_LOCK_HELD=1
 }
 
@@ -814,17 +792,34 @@ check_no_cargo_config() {
     done
 }
 
+# Removes the .new.* folders that an interrupted install left in the folder $1. Only folders of this user that
+# are not links are removed. Called with the lock held.
+clear_new_folders() {
+    local entry
+    for entry in "$1"/.new.*; do
+        if [[ -L "$entry" || ! -d "$entry" ]]; then
+            continue
+        fi
+        if [[ "$(/usr/bin/stat -f '%u' "$entry")" == "$(id -u)" ]]; then
+            rm -rf "$entry"
+        fi
+    done
+}
+
 # Makes a new build folder at $RUSH_CACHE_DIR/work/rush from the cache and checks that its HEAD is commit $1.
-# The folder that an earlier run made is removed first. The folder is marked by .git/hangar-made, which git
-# status does not report. A folder without that mark, or a link in its place, is refused, and nothing is removed.
+# The folder is made beside its final name, under work/.new.*, and is put in place only after all checks have
+# passed, so an interrupted install never leaves a folder at work/rush. The folder that an earlier run made is
+# removed first. The folder is marked by .git/hangar-made, which git status does not report. A folder without
+# that mark, or a link in its place, is refused, and nothing is removed.
 make_work_folder() {
-    local commit="$1" work folder head
+    local commit="$1" work folder tmp clone head
     work="$RUSH_CACHE_DIR/work"
     folder="$work/rush"
     if [[ -L "$work" ]]; then
         fail "$work is a link; remove it and try again"
     fi
     require_own_dir "$work"
+    clear_new_folders "$work"
     if [[ -L "$folder" ]]; then
         fail "$folder is a link; remove it and try again"
     fi
@@ -834,12 +829,16 @@ make_work_folder() {
         rm -rf "$folder"
     fi
     check_no_cargo_config "$folder"
-    rgit clone -q --no-local --no-checkout --template= "$RUSH_BARE" "$folder" || fail "cannot make the build folder $folder"
-    : > "$folder/.git/hangar-made"
-    rgit -C "$folder" checkout -q --detach "$commit" || fail "cannot check out $commit in $folder"
-    head="$(rgit -C "$folder" rev-parse HEAD)" || fail "git rev-parse failed in $folder"
-    [[ "$head" == "$commit" ]] || fail "$folder is at $head, not $commit"
-    git_clean "$folder"
+    tmp="$(mktemp -d "$work/.new.XXXXXX")" || fail "cannot make a build folder in $work"
+    clone="$tmp/rush"
+    rgit clone -q --no-local --no-checkout --template= "$RUSH_BARE" "$clone" || fail "cannot make the build folder $clone"
+    : > "$clone/.git/hangar-made"
+    rgit -C "$clone" checkout -q --detach "$commit" || fail "cannot check out $commit in $clone"
+    head="$(rgit -C "$clone" rev-parse HEAD)" || fail "git rev-parse failed in $clone"
+    [[ "$head" == "$commit" ]] || fail "$clone is at $head, not $commit"
+    git_clean "$clone"
+    mv "$clone" "$folder" || fail "cannot put the build folder at $folder"
+    rm -rf "$tmp"
     require_own_dir "$folder"
     RUSH_SRC="$folder"
 }
@@ -939,7 +938,7 @@ if [[ "$APP_ONLY" -eq 0 ]]; then
         [[ -f "$RUSH_SRC/Cargo.toml" ]] || fail "Rush Cargo.toml not found at $RUSH_SRC/Cargo.toml"
         require_build_dir "$RUSH_SRC" "$RUSH_TARGET_DIR"
         echo "==> Building rush ${RUSH_TAG_EXPECT:-overridden} at $RUSH_COMMIT_EXPECT (release, target-dir: $RUSH_TARGET_DIR)..."
-        (cd "$RUSH_SRC" && cargo build "${CARGO_FLAGS[@]}" --locked --target-dir "$RUSH_TARGET_DIR")
+        (cd "$RUSH_SRC" && cargo build "${CARGO_FLAGS[@]}" --locked --target-dir "$RUSH_TARGET_DIR" 9>&-)
     fi
 
     RUSH_BIN="$RUSH_TARGET_DIR/release/rush"
@@ -965,7 +964,7 @@ fi
 # The report is read whole first: a reader that stops early would end the program with SIGPIPE.
 validate_rush() {
     local report
-    report="$("$1" --version --json)"
+    report="$("$1" --version --json 9>&-)"
     python3 -c 'import json,os,sys
 b=json.load(sys.stdin)
 want=os.environ["HANGAR_RUSH_SHA"]
@@ -991,7 +990,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     fi
     require_build_dir "$HANGAR_DIR" "$HANGAR_TARGET_DIR"
     echo "==> Building hangar (release, target-dir: $HANGAR_TARGET_DIR)..."
-    (cd "$HANGAR_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$HANGAR_TARGET_DIR")
+    (cd "$HANGAR_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$HANGAR_TARGET_DIR" 9>&-)
 fi
 
 HANGAR_BIN="$HANGAR_TARGET_DIR/release/hangar"
@@ -1000,7 +999,7 @@ if [[ ! -x "$HANGAR_BIN" ]]; then
     exit 1
 fi
 
-HANGAR_REPORT="$("$HANGAR_BIN" --version --json)"
+HANGAR_REPORT="$("$HANGAR_BIN" --version --json 9>&-)"
 python3 -c 'import json,os,sys
 report=json.load(sys.stdin)
 want=os.environ.get("HANGAR_RUSH_SHA")

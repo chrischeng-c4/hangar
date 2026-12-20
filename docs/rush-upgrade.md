@@ -19,9 +19,9 @@ Hangar 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
 `scripts/bundle-app.sh` 不需要使用者準備 Rush checkout。所有 git 呼叫都在不讀取系統與使用者設定、不執行 hook 與 fsmonitor 的環境下進行。
 
 1. 讀取 `rush.pair`。若 Hangar 版本 ≥ 0.7.0，確認 `tag` 等於 `v<Hangar 版本>`。
-2. 取得同一個 Lock，防止兩個安裝同時使用快取。另一個安裝仍在執行時等待，超過時間就停止並說明。已不存在的程序留下的 Lock 會被接手。
+2. 取得快取的 Lock：`~/Library/Caches/hangar/rush/.lock` 這個檔案由 macOS 的 `lockf` 持有，防止兩個安裝同時使用快取。另一個安裝仍在執行時等待，超過時間就停止並說明。程序結束或當機時系統會自動釋放，不會留下過期的 Lock；這個檔案保留，不會被刪除。
 3. 在 `~/Library/Caches/hangar/rush/rush.git` 保存 bare repository，裡面只有 git 物件。每次執行都重寫它的設定。`commit` 缺少時才抓取，抓取後向遠端查詢 `tag` 指向的 commit（以 commit 比對，不比對標籤物件）。不一致就拒絕。
-4. 每次安裝都在 `~/Library/Caches/hangar/rush/work/rush` 建立新的工作目錄：從 bare repository 複製（不借用硬連結），再 checkout 記錄的完整 commit，確認 HEAD 相同，且沒有任何已修改、未追蹤或被忽略的檔案。上一次建立的工作目錄會先被移除；由 hangar 以外建立的目錄會被拒絕。
+4. 每次安裝都在 `~/Library/Caches/hangar/rush/work/` 底下的 `.new.*` 暫存資料夾建立新的工作目錄：從 bare repository 複製（不借用硬連結），再 checkout 記錄的完整 commit，確認 HEAD 相同，且沒有任何已修改、未追蹤或被忽略的檔案。全部通過後才改名為 `work/rush`，所以中斷的安裝不會留下 `work/rush`；上次中斷留下的 `.new.*` 會在拿到 Lock 後清除。上一次建立的 `work/rush` 會先被移除；由 hangar 以外建立的目錄會被拒絕。
 5. 工作目錄的上層不可有 `.cargo/config.toml` 或 `.cargo/config`，否則停止（使用者自己的 `~/.cargo` 不在此限）。
 6. 用 `cargo build --locked` 建置，安裝前再以 `rush --version --json` 核對版本、commit、乾淨狀態與通訊協定版本。
 
