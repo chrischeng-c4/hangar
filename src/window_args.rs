@@ -35,9 +35,25 @@ pub struct WindowArgs {
 }
 
 /// Decides from the arguments after the program name what to do.
-pub fn classify(_args: &[String]) -> Launch {
-    // STUB for the first commit: always opens the window.
-    Launch::Window(WindowArgs::default())
+pub fn classify(args: &[String]) -> Launch {
+    let mut window = WindowArgs::default();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if WINDOW_FLAGS.contains(&arg.as_str()) {
+            window.sample |= arg == "--sample";
+            window.smoke |= arg == "--smoke";
+        } else if arg == RESTART_FLAG {
+            window.restart = rest.next().cloned();
+        } else if arg.starts_with("-psn_") {
+            // The process serial number macOS passes to an app bundle.
+            continue;
+        } else if MACOS_VALUE_FLAG_PREFIXES.iter().any(|p| arg.starts_with(p)) {
+            rest.next();
+        } else {
+            return Launch::Unknown(arg.clone());
+        }
+    }
+    Launch::Window(window)
 }
 
 #[cfg(test)]
@@ -65,7 +81,10 @@ mod tests {
     fn sample_and_smoke_open_the_window_with_their_option() {
         assert_eq!(classify(&s(&["--sample"])), window(true, false, None));
         assert_eq!(classify(&s(&["--smoke"])), window(false, true, None));
-        assert_eq!(classify(&s(&["--sample", "--smoke"])), window(true, true, None));
+        assert_eq!(
+            classify(&s(&["--sample", "--smoke"])),
+            window(true, true, None)
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::time::Duration;
 use hangar::auto_nudge::{attach_auto_nudge, AutoNudgeConfig};
 use hangar::daemon::{default_pty_socket_path, DaemonServer};
 use hangar::daemon_client::DaemonClient;
+use hangar::window_args::{classify, Launch, WindowArgs};
 use surface_app::Runtime;
 use surface_platform::{Clipboard, HostConfig, HostError, Options};
 
@@ -36,7 +37,18 @@ fn main() -> ExitCode {
         return ExitCode::from(code as u8);
     }
 
-    match run_gui(&args) {
+    // Decided before anything is read, written or opened.
+    let window = match classify(&args[1..]) {
+        Launch::Window(window) => window,
+        Launch::Unknown(arg) => {
+            eprintln!("{CLI}: unknown argument '{arg}'");
+            eprintln!("Usage: {CLI} [--sample | --smoke] [--restart <token>]");
+            eprintln!("Run '{CLI} --help' for the commands.");
+            return ExitCode::from(2);
+        }
+    };
+
+    match run_gui(&window) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{CLI}: {err}");
@@ -178,26 +190,23 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_gui(args: &[String]) -> Result<(), HostError> {
+fn run_gui(window: &WindowArgs) -> Result<(), HostError> {
     let mut options = Options {
         width: 1280,
         height: 800,
         ..Default::default()
     };
     // `--sample`：顯示範例資料，不啟動任何程式。
-    let sample = args.iter().any(|arg| arg == "--sample");
+    let sample = window.sample;
     // `--smoke`：畫兩個 frame 就關閉，用來確認視窗開得起來。
-    let smoke = args.iter().any(|arg| arg == "--smoke");
+    let smoke = window.smoke;
     if smoke {
         options.close_after_frames = Some(2);
     }
-    let file = kept_file(args, std::env::var_os("HOME"));
+    let file = kept_file(window, std::env::var_os("HOME"));
     // `--restart <token>`: this window waits for the old one before it reads a file.
-    let token = args
-        .windows(2)
-        .find(|pair| pair[0] == "--restart")
-        .map(|pair| pair[1].as_str());
-    let arrival_failed = hangar::prepare_restart(token, std::env::var_os("HOME")).err();
+    let arrival_failed =
+        hangar::prepare_restart(window.restart.as_deref(), std::env::var_os("HOME")).err();
     if let Some(reason) = &arrival_failed {
         eprintln!("{CLI}: {reason}");
     }
@@ -244,9 +253,8 @@ fn run_gui(args: &[String]) -> Result<(), HostError> {
 
 /// Where the window keeps its workspaces. `None` for `--sample` and
 /// `--smoke`, which neither read nor write it.
-fn kept_file(args: &[String], home: Option<OsString>) -> Option<PathBuf> {
-    let flag = |flag: &str| args.iter().any(|arg| arg == flag);
-    if flag("--sample") || flag("--smoke") {
+fn kept_file(window: &WindowArgs, home: Option<OsString>) -> Option<PathBuf> {
+    if window.sample || window.smoke {
         return None;
     }
     let home = home.filter(|home| !home.is_empty())?;
@@ -264,20 +272,24 @@ mod tests {
 
     #[test]
     fn only_a_real_window_has_a_file() {
-        let at = |args: &[&str], home: Option<&str>| {
-            let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
-            kept_file(&args, home.map(OsString::from))
+        let at = |flags: &[&str], home: Option<&str>| {
+            let window = WindowArgs {
+                sample: flags.contains(&"--sample"),
+                smoke: flags.contains(&"--smoke"),
+                restart: None,
+            };
+            kept_file(&window, home.map(OsString::from))
         };
         assert_eq!(
-            at(&["hangar"], Some("/Users/a")),
+            at(&[], Some("/Users/a")),
             Some(PathBuf::from(
                 "/Users/a/Library/Application Support/hangar/workspaces.json"
             ))
         );
-        assert_eq!(at(&["hangar", "--sample"], Some("/Users/a")), None);
-        assert_eq!(at(&["hangar", "--smoke"], Some("/Users/a")), None);
-        assert_eq!(at(&["hangar"], None), None);
-        assert_eq!(at(&["hangar"], Some("")), None);
+        assert_eq!(at(&["--sample"], Some("/Users/a")), None);
+        assert_eq!(at(&["--smoke"], Some("/Users/a")), None);
+        assert_eq!(at(&[], None), None);
+        assert_eq!(at(&[], Some("")), None);
     }
 
     #[test]
