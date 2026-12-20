@@ -716,7 +716,7 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     };
 
     let stop_sessions = Rc::clone(sessions);
-    let stop_action = action(move || crate::quit_stop_all(state, &stop_sessions));
+    let stop_action = action(move || crate::stop_check::open_quit(state, &stop_sessions));
 
     let detach_sessions = Rc::clone(sessions);
     let detach_action = action(move || crate::quit_detach(state, &detach_sessions));
@@ -846,12 +846,57 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
             bottom: Length::Auto,
         });
 
+    let restart_sessions = Rc::clone(sessions);
+    let restart_action = action(move || {
+        crate::restart_window::press(state, Some(&restart_sessions));
+    });
+    let restart_hint = text(
+        "重新啟動會關閉視窗並重新開啟 Hangar。所有分頁留在 hangard 中，不會停止，也不會重新啟動。",
+        12.,
+        ON_SURFACE_VARIANT,
+    );
+    let restart_btn = View::new(
+        Node::new(Role::Button, "重新啟動 Hangar")
+            .id("quit-restart")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .justify(Align::Center)
+                    .background(PRIMARY_CONTAINER)
+                    .foreground(ON_SECONDARY_CONTAINER)
+                    .state_layer(ON_SECONDARY_CONTAINER),
+            ),
+    )
+    .children([
+        pad(16.),
+        medium("重新啟動 Hangar", 13., ON_SECONDARY_CONTAINER),
+        pad(16.),
+    ])
+    .cursor(CursorStyle::Pointer)
+    .on_press(restart_action);
+
     let panel = View::new(
         Node::new(Role::Dialog, "離開 Hangar？")
             .id("quit-dialog")
             .styled(panel_style),
     )
-    .children([headline, supporting, status_chip, gap(4.), actions]);
+    .children([
+        headline,
+        supporting,
+        status_chip,
+        gap(4.),
+        actions,
+        gap(2.),
+        group(
+            "",
+            Style::default().height(Length::Px(1.)).background(OUTLINE),
+            [],
+        ),
+        restart_hint,
+        restart_btn,
+    ]);
 
     let backdrop = Node::new(Role::Group, "")
         .id("quit-dialog-backdrop")
@@ -1093,7 +1138,22 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     .children([pad(14.), medium("Agent profiles", 13., PRIMARY), pad(14.)])
     .cursor(CursorStyle::Pointer)
     .on_press(crate::hive_view::open(state, true));
-    let mut footer = vec![spacer(), close_btn];
+    let restart_settings = View::new(
+        Node::new(Role::Button, "Restart Hangar")
+            .id("app-restart")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .background(SURFACE_HIGH)
+                    .state_layer(ON_SURFACE),
+            ),
+    )
+    .children([pad(14.), medium("Restart Hangar", 13., PRIMARY), pad(14.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(restart_press(state, ui));
+    let mut footer = vec![restart_settings, spacer(), close_btn];
     if crate::hive::enabled() {
         footer.insert(0, profiles);
     }
@@ -1292,5 +1352,403 @@ pub(crate) fn tab_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
             .modal_with_backdrop(backdrop, close())
             .modal_dismissal(ModalDismissal::Escape)
             .modal_initial_focus("tab-settings-close"),
+    )
+}
+
+/// The press of a "Restart Hangar" button.
+fn restart_press(state: Shared, ui: &Ui) -> weave_desktop::Action {
+    let sessions = ui.clone();
+    action(move || {
+        crate::restart_window::press(state, sessions.as_ref());
+    })
+}
+
+/// The update notice: one line under the tab strip, above the terminal. It is
+/// shown when a newer build is installed and was not dismissed with "Later".
+pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    let build = app.update_build.clone()?;
+    let needs_stop = app.update_needs_stop;
+    let version = build.split('+').next().unwrap_or_default().to_owned();
+    let tabs = ui
+        .as_ref()
+        .map_or(0, |sessions| sessions.live_session_count());
+    let (_, set_state) = state;
+    let later_build = build.clone();
+    let later = action(move || {
+        crate::restart_window::dismiss_update(&later_build);
+        set_state.update(|h| h.update_build = None);
+    });
+    let later_btn = View::new(
+        Node::new(Role::Button, "Later").id("update-later").styled(
+            Style::row()
+                .height(Length::Px(30.))
+                .radius(15.)
+                .align(Align::Center)
+                .state_layer(ON_SURFACE),
+        ),
+    )
+    .children([pad(12.), medium("Later", 13., ON_SURFACE), pad(12.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(later);
+    let (label, fill, ink) = if needs_stop {
+        ("Stop all and update…", ERROR, SURFACE_LOWEST)
+    } else {
+        ("Restart Hangar", PRIMARY, SURFACE_LOWEST)
+    };
+    let press = match (needs_stop, ui) {
+        (true, Some(sessions)) => {
+            let sessions = Rc::clone(sessions);
+            action(move || crate::stop_check::ask_update(state, &sessions))
+        }
+        _ => restart_press(state, ui),
+    };
+    let restart_btn = View::new(
+        Node::new(Role::Button, label).id("update-restart").styled(
+            Style::row()
+                .height(Length::Px(30.))
+                .radius(15.)
+                .align(Align::Center)
+                .background(fill)
+                .state_layer(ink),
+        ),
+    )
+    .children([pad(12.), medium(label, 13., ink), pad(12.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(press);
+    let (head, rest) = if needs_stop {
+        (
+            format!("Hangar {version} needs a newer hangard."),
+            format!(
+                "All {tabs} tabs must stop before it can update. Nothing stops until you confirm."
+            ),
+        )
+    } else {
+        (
+            format!("Hangar {version} is installed."),
+            format!("Restart to use it. Your {tabs} tabs keep running."),
+        )
+    };
+    let (glyph, tint) = if needs_stop {
+        (MaterialSymbol::Warning, ERROR)
+    } else {
+        (MaterialSymbol::Download, ON_SURFACE)
+    };
+    let message = inline(
+        6.,
+        [
+            symbol("update-icon", glyph, tint),
+            medium(&head, 13., ON_SURFACE),
+            text(&rest, 13., ON_SURFACE_VARIANT),
+        ],
+    );
+    let background = if needs_stop {
+        ERROR_CONTAINER
+    } else {
+        SECONDARY_CONTAINER
+    };
+    let bar = View::new(
+        Node::new(Role::Group, "Update notice")
+            .id("update-notice")
+            .styled(
+                Style::row()
+                    .height(Length::Px(40.))
+                    .align(Align::Center)
+                    .padding(12.)
+                    .background(background)
+                    .foreground(ON_SECONDARY_CONTAINER)
+                    .radius(12.),
+            ),
+    )
+    .children([message, spacer(), later_btn, restart_btn]);
+    Some(bar)
+}
+
+/// Why the last restart did not finish, with a way to close the line.
+pub(crate) fn restart_error(app: &Hangar, state: Shared) -> Option<V> {
+    let reason = app.restart_error.clone()?;
+    let (_, set_state) = state;
+    let dismiss = View::new(
+        Node::new(Role::Button, "Dismiss")
+            .id("restart-error-dismiss")
+            .styled(
+                Style::row()
+                    .height(Length::Px(30.))
+                    .radius(15.)
+                    .align(Align::Center)
+                    .state_layer(ON_SURFACE),
+            ),
+    )
+    .children([pad(12.), medium("Dismiss", 13., ON_SURFACE), pad(12.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(action(move || set_state.update(|h| h.restart_error = None)));
+    let bar = View::new(
+        Node::new(Role::Group, "Restart error")
+            .id("restart-error")
+            .styled(
+                Style::row()
+                    .height(Length::Px(40.))
+                    .align(Align::Center)
+                    .padding(12.)
+                    .background(ERROR_CONTAINER)
+                    .radius(12.),
+            ),
+    )
+    .children([
+        medium(
+            &format!("Restart did not finish: {reason}"),
+            13.,
+            ON_SURFACE,
+        ),
+        spacer(),
+        dismiss,
+    ]);
+    Some(bar)
+}
+
+/// The question of a restart: tabs would end, or every tab has to stop.
+pub(crate) fn restart_ask(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    use crate::stop_check::{self, Check, Stop};
+    let sessions = ui.as_ref()?;
+    let ask = app.restart_ask.as_ref()?;
+    let cancel = || {
+        let sessions = Rc::clone(sessions);
+        action(move || stop_check::cancel(state, &sessions))
+    };
+    // No press while it checks.
+    let confirm = (ask.check != Check::Checking).then(|| {
+        let sessions = Rc::clone(sessions);
+        action(move || stop_check::confirm(state, &sessions))
+    });
+    let unsaved = ask.unsaved.as_deref();
+    Some(match ask.stop {
+        Stop::Quit => quit_check_dialog(app, &ask.check, unsaved, &cancel, confirm),
+        Stop::Update { tabs } => crate::daemon_upgrade::stop_dialog(
+            Some(tabs),
+            Some(app.saved_counts()),
+            match (stop_check::line_en(&ask.check), unsaved) {
+                (line, None) => line,
+                (line, Some(reason)) => {
+                    let said = stop_check::unsaved_en(reason);
+                    Some(match line {
+                        Some((line, color)) => (format!("{line} {said}"), color),
+                        None => (said, WAITING),
+                    })
+                }
+            },
+            (app.window.0, app.window.1),
+            cancel(),
+            confirm,
+        ),
+        Stop::WouldEnd(ending) => would_end_dialog(app, ending, &ask.check, &cancel, confirm),
+    })
+}
+
+/// A filled stop button. Without a press it is greyed and does nothing.
+fn stop_button(id: &str, label: &str, press: Option<weave_desktop::Action>) -> V {
+    let (fill, ink) = if press.is_some() {
+        (ERROR, SURFACE_LOWEST)
+    } else {
+        (SURFACE_HIGH, ON_SURFACE_VARIANT)
+    };
+    let button = View::new(
+        Node::new(Role::Button, label).id(id).styled(
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(fill)
+                .state_layer(ink),
+        ),
+    )
+    .children([pad(16.), medium(label, 13., ink), pad(16.)]);
+    match press {
+        Some(press) => button.cursor(CursorStyle::Pointer).on_press(press),
+        None => button,
+    }
+}
+
+fn cancel_button(id: &str, press: weave_desktop::Action) -> V {
+    View::new(
+        Node::new(Role::Button, "取消").id(id).styled(
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .state_layer(ON_SURFACE),
+        ),
+    )
+    .children([pad(14.), medium("取消", 13., ON_SURFACE_VARIANT), pad(14.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(press)
+}
+
+/// A centred question of the window, with its backdrop.
+fn question(
+    app: &Hangar,
+    id: &str,
+    title: &str,
+    children: Vec<V>,
+    cancel: weave_desktop::Action,
+    initial: &str,
+) -> V {
+    let width = 540_f32.min((app.window.0 - 32.).max(360.));
+    let panel = View::new(
+        Node::new(Role::Dialog, title).id(id).styled(
+            Style::column()
+                .width(Length::Px(width))
+                .padding(24.)
+                .gap(14.)
+                .radius(28.)
+                .background(DIALOG)
+                .foreground(ON_SURFACE)
+                .absolute(Insets {
+                    left: Length::Px(((app.window.0 - width) / 2.).max(16.)),
+                    top: Length::Px(((app.window.1 - 320.) / 2.).max(48.)),
+                    right: Length::Auto,
+                    bottom: Length::Auto,
+                }),
+        ),
+    )
+    .children(children);
+    let backdrop = Node::new(Role::Group, "")
+        .id(format!("{id}-backdrop"))
+        .styled(
+            Style::default()
+                .background(Color(0, 0, 0, 153))
+                .absolute(Insets::all(0.)),
+        );
+    panel
+        .modal_with_backdrop(backdrop, cancel)
+        .modal_dismissal(ModalDismissal::Escape)
+        .modal_initial_focus(initial)
+}
+
+/// ⌘Q "stop all and quit" while it checks, or with what it found.
+fn quit_check_dialog(
+    app: &Hangar,
+    check: &crate::stop_check::Check,
+    unsaved: Option<&str>,
+    cancel: &dyn Fn() -> weave_desktop::Action,
+    confirm: Option<weave_desktop::Action>,
+) -> V {
+    let label = if confirm.is_some() {
+        "仍要全部停止"
+    } else {
+        "全部停止並離開"
+    };
+    let mut children = vec![
+        medium("全部停止並離開", 20., ON_SURFACE),
+        text(
+            "所有執行中的 session 都會停止，程式中未儲存的內容會遺失。",
+            13.,
+            ON_SURFACE_VARIANT,
+        ),
+    ];
+    if let Some((line, color)) = crate::stop_check::line_zh(check) {
+        children.push(medium(&line, 13., color));
+    }
+    if let Some(reason) = unsaved {
+        children.push(medium(&crate::stop_check::unsaved_zh(reason), 13., WAITING));
+    }
+    children.push(inline(
+        8.,
+        [
+            spacer(),
+            cancel_button("stop-cancel", cancel()),
+            stop_button("stop-confirm", label, confirm),
+        ],
+    ));
+    question(
+        app,
+        "stop-dialog",
+        "全部停止並離開",
+        children,
+        cancel(),
+        "stop-cancel",
+    )
+}
+
+fn would_end_dialog(
+    app: &Hangar,
+    ending: crate::restart_claude::WouldEnd,
+    check: &crate::stop_check::Check,
+    cancel: &dyn Fn() -> weave_desktop::Action,
+    confirm: Option<weave_desktop::Action>,
+) -> V {
+    let total = ending.total();
+    let headline = medium("重新啟動 Hangar？", 20., ON_SURFACE);
+    let supporting = text(
+        "視窗會關閉並重新開啟。分頁留在 hangard 中，不會停止。",
+        13.,
+        ON_SURFACE_VARIANT,
+    );
+    let mut lines = vec![medium(
+        &format!("以下 {total} 個分頁不在 hangard 中，重新啟動時會結束："),
+        13.,
+        ERROR,
+    )];
+    let dotted = |words: String| {
+        inline(
+            10.,
+            [
+                group(
+                    "",
+                    Style::default()
+                        .width(Length::Px(8.))
+                        .height(Length::Px(8.))
+                        .radius(4.)
+                        .background(WAITING),
+                    [],
+                ),
+                text(&words, 13., ON_SURFACE),
+            ],
+        )
+    };
+    if ending.private > 0 {
+        lines.push(dotted(format!(
+            "{} 個私人終端分頁（hangar tty，登入用）",
+            ending.private
+        )));
+    }
+    if ending.in_window > 0 {
+        lines.push(dotted(format!(
+            "{} 個分頁在視窗內執行（hangard 無法連線時）",
+            ending.in_window
+        )));
+    }
+    let list = group(
+        "",
+        Style::column()
+            .gap(10.)
+            .padding(16.)
+            .radius(16.)
+            .background(SURFACE_HIGH),
+        lines,
+    );
+    let note = text(
+        "取消不會改變任何東西：分頁、視窗和程式都維持原樣。",
+        12.,
+        ON_SURFACE_VARIANT,
+    );
+    let label = format!("結束 {total} 個分頁並重新啟動");
+    let mut children = vec![headline, supporting, list, note];
+    if let Some((line, color)) = crate::stop_check::line_zh(check) {
+        children.push(medium(&line, 13., color));
+    }
+    children.push(inline(
+        8.,
+        [
+            spacer(),
+            cancel_button("would-end-cancel", cancel()),
+            stop_button("would-end-confirm", &label, confirm),
+        ],
+    ));
+    question(
+        app,
+        "would-end-dialog",
+        "重新啟動 Hangar？",
+        children,
+        cancel(),
+        "would-end-cancel",
     )
 }

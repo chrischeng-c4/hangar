@@ -42,6 +42,9 @@ pub mod peer;
 mod picker;
 mod profile_view;
 pub mod profiles;
+mod restart;
+mod restart_claude;
+mod restart_window;
 use profiles::{AuthSource, Binding, ProfileState};
 mod process_page;
 #[cfg(test)]
@@ -49,6 +52,8 @@ mod process_page_tests;
 mod processes;
 pub mod pull_line;
 pub mod pull_request;
+#[cfg(test)]
+mod restart_ui_tests;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
@@ -57,6 +62,7 @@ pub mod start_claude;
 #[cfg(test)]
 mod start_claude_tests;
 mod start_claude_view;
+mod stop_check;
 mod store;
 mod strip;
 pub mod sys_metrics;
@@ -438,6 +444,7 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
     session.auth_source = saved.auth_source;
     apply_saved_tab_settings(&mut session, saved);
     session.task_summary.clone_from(&saved.task_summary);
+    session.resume_pending = saved.resume_pending && claude_session_id.is_some();
     session.claude_session_id = claude_session_id;
     session.restored_status_pending = session.status != Status::Idle
         || session.task_summary.is_some()
@@ -575,7 +582,12 @@ fn resolved_session_update(
                 None
             } else if resume_pending {
                 session.session_name.clone()
-            } else if program == Program::Shell && report.is_none() {
+            // Only a conversation that the tab held can have ended: a look
+            // also tells a tab that never had one that no Claude runs there.
+            } else if program == Program::Shell
+                && report.is_none()
+                && session.claude_session_id.is_some()
+            {
                 None
             } else {
                 session.session_name.clone()
@@ -1067,6 +1079,14 @@ pub struct Hangar {
     pub tab_settings_open: bool,
     /// The Material 3 Quit Choice Dialog, while it is open.
     pub(crate) quit_dialog: Option<QuitDialog>,
+    /// The installed build the update notice offers, while it is open.
+    pub(crate) update_build: Option<String>,
+    /// Whether that build needs every tab in hangard to stop first.
+    pub(crate) update_needs_stop: bool,
+    /// The question a restart asks, while it is open.
+    pub(crate) restart_ask: Option<stop_check::Ask>,
+    /// Why the last restart did not finish, until the user dismisses it.
+    pub(crate) restart_error: Option<String>,
     /// True once the user confirmed quitting via the Quit Choice Dialog.
     quit_confirmed: bool,
     /// Whether this window is connected to a live `hangard` background daemon.
@@ -1164,6 +1184,10 @@ impl Hangar {
             rush_results: None,
             tab_settings_open: false,
             quit_dialog: None,
+            update_build: None,
+            update_needs_stop: false,
+            restart_ask: None,
+            restart_error: None,
             quit_confirmed: false,
             daemon_connected: false,
             daemon_pid: None,
@@ -1854,6 +1878,7 @@ impl Hangar {
                 attached.pinned = tab.pinned;
                 attached.features = tab.features;
                 attached.claude_session_id = tab.claude_session_id.take();
+                attached.resume_pending = tab.resume_pending;
                 attached.session_name = tab.session_name.take();
                 attached.former_name = tab.former_name.take();
                 *tab = attached;
@@ -2072,6 +2097,7 @@ impl Hangar {
             folder: session.path.clone(),
             pinned: session.pinned,
             claude_session_id: session.claude_session_id.clone(),
+            resume_pending: session.resume_pending,
             session_name: session.session_name.clone(),
             // Only when it says more than the name does.
             former_name: session
@@ -2141,6 +2167,7 @@ impl Hangar {
                     folder: saved.folder.clone(),
                     pinned: false,
                     claude_session_id: None,
+                    resume_pending: false,
                     session_name: None,
                     former_name: None,
                     last_status: None,
@@ -2225,6 +2252,9 @@ impl Hangar {
                     if session.live.is_some() {
                         continue;
                     }
+                    // Also when its shell cannot start now: a shell that
+                    // starts later has had no resume command either.
+                    session.resume_pending = true;
                     binding.auth_source = session.auth_source;
                     let is_shown = pi == self.profile_index
                         && ws_idx == selected_ws
@@ -2241,7 +2271,6 @@ impl Hangar {
                         live.set_visible(is_shown);
                         let cmd = Self::resume_command(&binding, &claude_id);
                         let _ = live.write_bytes(cmd.as_bytes());
-                        session.resume_pending = true;
                     }
                 }
             }
@@ -2515,6 +2544,26 @@ fn focus_node(focus: &FocusQueue, id: &str) {
 
 /// The application with sample data: no tab runs a program. `wake` must ask
 /// the event loop of the window host to call `Application::wake`.
+/// Called by `main` before the window opens. A window that a restart started
+/// waits here, before it reads any file, until the old one is gone.
+pub fn prepare_restart(
+    token: Option<&str>,
+    home: Option<std::ffi::OsString>,
+) -> Result<(), String> {
+    restart_window::prepare(token, restart_window::channel_dir(home.as_deref()))
+}
+
+/// The window of a new Hangar that could not finish a restart: it says why and
+/// starts nothing.
+pub fn restart_failed_app(wake: impl Fn() + Send + Sync + 'static, reason: String) -> WeaveApp {
+    daemon_upgrade::unreachable(
+        wake,
+        daemon_upgrade::Unreachable::RestartFailed,
+        reason,
+        || {},
+    )
+}
+
 pub fn app(wake: impl Fn() + Send + Sync + 'static, hangar: Hangar) -> WeaveApp {
     WeaveApp::new(wake, |cx| view_of(cx, signal(hangar), None, None))
 }
@@ -2913,6 +2962,11 @@ fn window(
         let (answered, answers) = cx.channel::<Answer>();
         let (telemetry_tx, telemetry_rx) = cx.channel::<TelemetrySnapshot>();
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
+        let (restart_tx, restart_rx) = cx.channel::<restart_window::Done>();
+        let (update_tx, update_rx) = cx.channel::<Option<(String, bool)>>();
+        let (checked_tx, checked_rx) = cx.channel::<(u64, claude_scan::ScanOutcome)>();
+        restart_window::install(restart_tx, checked_tx);
+        restart_window::check_update(update_tx);
         let (profile_tx, profile_rx) = cx.channel::<profile_view::Reply>();
         let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
         let hive_link = daemon_client.as_ref().map(|client| hive_view::Link {
@@ -2949,10 +3003,21 @@ fn window(
             .with_undo_grace(undo_grace),
         );
         // Read before the window is there, so it holds up no use of it.
+        let has_file = file.is_some();
         let (kept, saver) = match file {
             Some(file) => keeper(file),
             None => (None, None),
         };
+        let saver = saver.map(Rc::new);
+        restart_window::keep(match (&saver, has_file) {
+            (Some(saver), _) => restart_window::Keep::Saver(Rc::downgrade(saver)),
+            (None, true) => restart_window::Keep::Broken("changes are not saved".to_owned()),
+            (None, false) => restart_window::Keep::Nothing,
+        });
+        let kept_tabs = kept
+            .as_ref()
+            .map(restart_window::tab_ids)
+            .unwrap_or_default();
         let kept_for_dedupe = kept.clone();
         let daemon_status = sessions.daemon_status();
         let mut hangar = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
@@ -2980,7 +3045,19 @@ fn window(
         }
         let (rush_results, versions) = cx.channel();
         hangar.rush_results = Some(rush_results);
+        hangar.restart_error =
+            restart_window::attach_on_arrival(&kept_tabs, restart_window::tab_ids(&hangar.saved()));
         let (state, set_state) = signal(hangar);
+        let restart_sessions = Rc::clone(&sessions);
+        cx.receive(restart_rx, move |done| {
+            restart_window::finish(done, (state, set_state), &restart_sessions)
+        });
+        cx.receive(update_rx, move |offer: Option<(String, bool)>| {
+            set_state.update(|h| {
+                h.update_needs_stop = offer.as_ref().is_some_and(|o| o.1);
+                h.update_build = offer.map(|o| o.0);
+            })
+        });
         let (history_tx, history_rx) = cx.channel();
         let (select, requests) = std::sync::mpsc::channel();
         let history_dir = sessions.rush_runtime_dir();
@@ -3211,6 +3288,11 @@ fn window(
                     notify_sink.send(&notification);
                 }
             }
+            stop_check::settle((state, set_state), &woken_sessions, id);
+        });
+        let checking = Rc::clone(&sessions);
+        cx.receive(checked_rx, move |(seq, outcome)| {
+            stop_check::checked((state, set_state), &checking, seq, outcome);
         });
         let asked = Rc::clone(&sessions);
         cx.receive(answers, move |answer| {
@@ -3305,6 +3387,14 @@ fn view_of(
     ui: Ui,
     first: Option<SessionId>,
 ) -> impl Fn() -> view::V {
+    if let Some(sessions) = &ui {
+        let (flushed, answers) = cx.channel::<restart_window::Flushed>();
+        restart_window::hear_flushes(flushed);
+        let writing = Rc::clone(sessions);
+        cx.receive(answers, move |answer| {
+            stop_check::flushed((state, set_state), &writing, answer);
+        });
+    }
     cx.title(if instance_name() == "hangar-preview" {
         "Hangar Preview"
     } else {
@@ -3379,6 +3469,11 @@ fn view_of(
             profile_view::finish_login((state, set_state), sessions, false);
             return CloseDecision::Cancel;
         }
+        // The stop that is being checked has the window.
+        if state.with(|h| matches!(&h.restart_ask, Some(ask) if ask.stop == stop_check::Stop::Quit))
+        {
+            return CloseDecision::Cancel;
+        }
         let live_sessions = sessions.live_session_count();
         if live_sessions == 0 {
             return CloseDecision::Allow;
@@ -3417,16 +3512,25 @@ pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
         hangar.quit_dialog = None;
         hangar.quit_confirmed = true;
     });
+    // The tabs run on in hangard, so nothing is lost by closing at once.
     sessions.close_window();
 }
 
-pub(crate) fn quit_stop_all((_, set_state): Shared, sessions: &Rc<Sessions>) {
+/// Applies what is known of the Claude of one tab, as its wake does.
+pub(crate) fn apply_claude((state, set_state): Shared, sessions: &Rc<Sessions>, id: SessionId) {
+    let Some(live) = sessions.live(id) else {
+        return;
+    };
+    let (exit, report) = live.program_status();
+    let claude = live.claude_session();
+    let keep = sessions.daemon_unreachable()
+        || state.with(|h| h.quit_confirmed)
+        || sessions.claude_unknown(id);
     set_state.update(|hangar| {
-        hangar.quit_dialog = None;
-        hangar.quit_confirmed = true;
+        hangar.in_owner(id, |h| {
+            h.session_changed(id, exit, report.as_ref(), claude.as_ref(), keep);
+        });
     });
-    sessions.shutdown_all();
-    sessions.close_window();
 }
 
 /// An action that applies one change to the state.
@@ -5317,6 +5421,23 @@ fn handle_control_request(
         .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
     {
         tty::handle(shared, sessions, envelope);
+        return;
+    }
+    if envelope.request.method == "app.restart" {
+        let id = envelope.request.id.clone();
+        let ending = restart_window::ending(shared, sessions);
+        if ending.total() > 0 {
+            shared.1.update(|h| {
+                // A question already on screen keeps its place.
+                h.restart_ask.get_or_insert_with(|| {
+                    stop_check::Ask::new(stop_check::Stop::WouldEnd(ending))
+                });
+            });
+            let body = serde_json::json!({ "needs_confirm": ending.total() });
+            let _ = envelope.reply.send(control::ControlResponse::ok(id, body));
+        } else {
+            restart_window::start(Some((envelope.reply.clone(), id)));
+        }
         return;
     }
     if shared.0.with(|h| h.panel.login.is_some()) {
@@ -7292,6 +7413,7 @@ mod tests {
                             folder: Some("/x/api".into()),
                             pinned: false,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -7304,6 +7426,7 @@ mod tests {
                             folder: None,
                             pinned: false,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -8063,6 +8186,7 @@ mod tests {
                             folder: Some("/x/a".into()),
                             pinned: false,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -8075,6 +8199,7 @@ mod tests {
                             folder: Some("/x/b".into()),
                             pinned: true,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -8087,6 +8212,7 @@ mod tests {
                             folder: Some("/x/c".into()),
                             pinned: true,
                             claude_session_id: None,
+                            resume_pending: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -8133,6 +8259,7 @@ mod tests {
                             folder: Some("/x/a".into()),
                             pinned: false,
                             claude_session_id: Some("uuid-1111-aaaa".to_owned()),
+                            resume_pending: false,
                             session_name: Some("  qa:console  ".to_owned()),
                             former_name: None,
                             last_status: Some("waiting".to_owned()),
@@ -8145,6 +8272,7 @@ mod tests {
                             folder: Some("/x/b".into()),
                             pinned: false,
                             claude_session_id: Some("bad; rm -rf /".to_owned()),
+                            resume_pending: false,
                             session_name: Some("   ".to_owned()),
                             former_name: None,
                             last_status: Some("done".to_owned()),
@@ -8900,5 +9028,33 @@ mod tests {
         server.join();
         claude_session::set_test_sessions_dir(None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod no_claude_tests {
+    use super::*;
+
+    fn after_a_look_that_finds_no_claude(id: Option<&str>) -> Session {
+        let mut session = Session::new("~", None, Program::Shell, Status::Idle);
+        session.live = Some(1);
+        session.claude_session_id = id.map(str::to_owned);
+        session.session_name = Some("Build room".to_owned());
+        let mut hangar = Hangar::new(vec![Workspace::new("home", vec![session])]);
+        hangar.session_changed(1, None, None, None, false);
+        hangar.workspaces[0].sessions[0].clone()
+    }
+
+    /// A first look tells every tab without Claude, also one that had none.
+    #[test]
+    fn a_tab_that_holds_no_conversation_keeps_its_name() {
+        let tab = after_a_look_that_finds_no_claude(None);
+        assert_eq!(tab.session_name.as_deref(), Some("Build room"));
+    }
+
+    #[test]
+    fn a_tab_whose_conversation_ended_loses_id_and_name() {
+        let tab = after_a_look_that_finds_no_claude(Some("conversation-1"));
+        assert_eq!((tab.claude_session_id, tab.session_name), (None, None));
     }
 }

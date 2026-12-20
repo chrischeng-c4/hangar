@@ -127,7 +127,7 @@ Differences from the first proposal: the start time is a `u64` of Unix microseco
 
 - A pass is requested when a daemon tab wakes (output or status), and when a tab is created or attached.
 - A pass with no session file in `~/.claude/sessions` walks nothing.
-- Every 5 s a pass is also made without a wake, only when a session file, a transcript that was read or the list of tabs changed. A wake within 5 s of the last walk with none of those changed walks nothing.
+- Every 5 s a pass is also made without a wake, only when a session file, a transcript that was read or the list of tabs changed. A wake within 5 s of the last walk with none of those changed walks nothing; a skipped wake is tried once more when that time is up.
 - A conversation that was moved to a background session is followed by the `continued-in` record at the end of its transcript (at most 4 MiB from the end, 8 moves). The module doc of `src/claude_session.rs` lists what was checked.
 - The session folder that cannot be listed, and a session file that is not a regular file of at most 1 MiB, count as unreadable.
 - A tab whose session file cannot be read keeps the id it has (`Detection::Unknown`).

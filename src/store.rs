@@ -211,6 +211,11 @@ pub(crate) struct SavedTab {
     /// Active Claude Code session ID running in this tab, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_session_id: Option<String>,
+    /// `--resume` was asked for the conversation and no Claude has been seen
+    /// since: a window that attaches meanwhile must not take its absence for an
+    /// end of the conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_pending: bool,
     /// Optional Claude Code / user session name (e.g. from `/rename`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
@@ -379,10 +384,17 @@ fn fill(file: &Path, bytes: &[u8]) -> io::Result<()> {
     to.sync_all()
 }
 
+/// What the thread of a [`Saver`] is asked to write.
+enum Change {
+    Save(Saved),
+    /// Write it now and say how it went.
+    Flush(Saved, mpsc::Sender<Result<(), String>>),
+}
+
 /// Writes the newest state on a thread of its own: once for many changes in a
 /// short time, and always the last one, also when it is dropped.
 pub(crate) struct Saver {
-    changes: Option<mpsc::Sender<Saved>>,
+    changes: Option<mpsc::Sender<Change>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -414,48 +426,60 @@ impl Saver {
         Self::writing(QUIET, LONGEST, known, move |saved| write(&file, saved))
     }
 
-    fn writing(
+    pub(crate) fn writing(
         quiet: Duration,
         longest: Duration,
         mut known: Option<Saved>,
         mut write: impl FnMut(&Saved) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
-        let (changes, inbox) = mpsc::channel::<Saved>();
+        let (changes, inbox) = mpsc::channel::<Change>();
         let thread = std::thread::Builder::new()
             .name("hangar-store".to_owned())
             .spawn(move || {
                 let mut failed = None;
-                while let Ok(mut newest) = inbox.recv() {
+                while let Ok(change) = inbox.recv() {
+                    let (mut newest, mut asked) = match change {
+                        Change::Save(saved) => (saved, None),
+                        Change::Flush(saved, done) => (saved, Some(done)),
+                    };
                     let latest = Instant::now() + longest;
-                    loop {
+                    while asked.is_none() {
                         let left = latest.saturating_duration_since(Instant::now());
                         match inbox.recv_timeout(quiet.min(left)) {
-                            Ok(next) if !left.is_zero() => newest = next,
-                            Ok(next) => {
-                                newest = next;
-                                break;
+                            Ok(Change::Save(next)) => newest = next,
+                            Ok(Change::Flush(next, done)) => {
+                                (newest, asked) = (next, Some(done));
                             }
                             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
                                 break
                             }
                         }
+                        if left.is_zero() {
+                            break;
+                        }
                     }
-                    if known.as_ref() == Some(&newest) {
+                    // A flush writes also what is written already: it answers
+                    // for the file as it is now.
+                    if asked.is_none() && known.as_ref() == Some(&newest) {
                         continue;
                     }
-                    match write(&newest) {
+                    let result = write(&newest).map_err(|error| error.to_string());
+                    match &result {
                         Ok(()) => {
                             known = Some(newest);
                             failed = None;
                         }
                         // The next change tries again. Each reason is said once.
                         Err(error) => {
-                            let error = error.to_string();
-                            if failed.as_ref() != Some(&error) {
+                            known = None;
+                            if failed.as_ref() != Some(error) {
                                 eprintln!("hangar: cannot save the workspaces: {error}");
                             }
-                            failed = Some(error);
+                            failed = Some(error.clone());
                         }
+                    }
+                    if let Some(done) = asked {
+                        let _ = done.send(result);
                     }
                 }
             })?;
@@ -465,10 +489,17 @@ impl Saver {
         })
     }
 
+    /// Writes `saved` now and says how it went.
+    pub fn flush(&self, saved: Saved, done: mpsc::Sender<Result<(), String>>) {
+        if let Some(changes) = &self.changes {
+            let _ = changes.send(Change::Flush(saved, done));
+        }
+    }
+
     pub fn save(&self, saved: Saved) {
         if let Some(changes) = &self.changes {
             // The thread ends only when this sender is gone.
-            let _ = changes.send(saved);
+            let _ = changes.send(Change::Save(saved));
         }
     }
 }
@@ -511,6 +542,7 @@ mod tests {
                         folder: Some("/tmp".into()),
                         pinned: false,
                         claude_session_id: None,
+                        resume_pending: false,
                         session_name: None,
                         former_name: None,
                         last_status: None,
@@ -902,6 +934,40 @@ mod tests {
         assert!(text.contains("\"tab_sort\": \"name\""), "{text}");
         assert_eq!(load(&file), Loaded::Saved(custom));
 
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The handoff (#125): the old window keeps its saver while the new one
+    /// starts, so a change made during the wait is written.
+    #[test]
+    fn a_change_made_while_a_restart_waits_is_written() {
+        let folder = scratch("handoff-wait");
+        let file = folder.join("workspaces.json");
+        let saver = Saver::new(file.clone(), None).unwrap();
+        saver.save(saved(1));
+        // The restart is requested; the window does not drop the saver.
+        saver.save(saved(2));
+        // The new window never starts: the old window keeps running and keeps saving.
+        saver.save(saved(3));
+        drop(saver);
+        assert_eq!(load(&file), Loaded::Saved(saved(3)));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The saver was dropped for the handoff, and the new window then failed:
+    /// a saver made again from the state last written keeps the later changes.
+    #[test]
+    fn a_saver_made_again_after_a_failed_handoff_writes_later_changes() {
+        let folder = scratch("handoff-again");
+        let file = folder.join("workspaces.json");
+        let saver = Saver::new(file.clone(), None).unwrap();
+        saver.save(saved(1));
+        drop(saver);
+        assert_eq!(load(&file), Loaded::Saved(saved(1)));
+        let again = Saver::new(file.clone(), Some(saved(1))).unwrap();
+        again.save(saved(4));
+        drop(again);
+        assert_eq!(load(&file), Loaded::Saved(saved(4)));
         fs::remove_dir_all(folder).unwrap();
     }
 }

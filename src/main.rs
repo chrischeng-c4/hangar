@@ -162,6 +162,15 @@ fn run_gui(args: &[String]) -> Result<(), HostError> {
         options.close_after_frames = Some(2);
     }
     let file = kept_file(args, std::env::var_os("HOME"));
+    // `--restart <token>`: this window waits for the old one before it reads a file.
+    let token = args
+        .windows(2)
+        .find(|pair| pair[0] == "--restart")
+        .map(|pair| pair[1].as_str());
+    let arrival_failed = hangar::prepare_restart(token, std::env::var_os("HOME")).err();
+    if let Some(reason) = &arrival_failed {
+        eprintln!("hangar: {reason}");
+    }
     let pty_socket = default_pty_socket_path();
     let mut config = HostConfig::new(options).with_left_option_as_meta();
     for font in hangar::fonts() {
@@ -176,7 +185,9 @@ fn run_gui(args: &[String]) -> Result<(), HostError> {
         if !sample && !smoke {
             hangar::notify::enable_os_notifications();
         }
-        let app = if sample {
+        let app = if let Some(reason) = &arrival_failed {
+            hangar::restart_failed_app(wake, reason.clone())
+        } else if sample {
             hangar::app(wake, hangar::Hangar::default())
         } else if smoke {
             hangar::live_app_with_notifier(

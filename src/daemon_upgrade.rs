@@ -18,6 +18,7 @@ use weave_reactive::{signal, ReadSignal, WriteSignal};
 
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
 use crate::look::*;
+use crate::stop_check::{Check, Missing};
 use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
 
 const WIDTH: f32 = 600.;
@@ -26,27 +27,42 @@ const WIDTH: f32 = 600.;
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What can be known about the tabs. `None` is a number that nothing gave.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Counts {
     running: Option<usize>,
     saved: Option<Saved>,
 }
 
 /// The saved tabs of every profile.
-#[derive(Clone, Copy)]
-struct Saved {
-    resumable: usize,
-    others: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Saved {
+    pub resumable: usize,
+    pub others: usize,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Upgrade {
     confirm: bool,
     stopping: bool,
     error: Option<String>,
+    /// The look for the Claude sessions that the confirmation shows.
+    check: Check,
+    /// The answer on screen when the user confirmed.
+    then: Option<Check>,
+    seq: u64,
+    /// Why the ids could not be written, once the user has to be told.
+    unsaved: Option<String>,
+    /// The saved tabs as the last look left them.
+    saved: Option<Saved>,
 }
 
 type Shared = (ReadSignal<Upgrade>, WriteSignal<Upgrade>);
+
+/// What the other threads of this window report.
+enum Told {
+    Looked(u64, Result<Vec<String>, String>, Option<Saved>),
+    Stopped(Result<(), String>),
+}
 type Close = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 
 fn running_tabs(socket: &Path) -> Option<usize> {
@@ -76,7 +92,7 @@ fn gone(socket: &Path) -> bool {
 }
 
 /// Stops the old daemon and waits until its socket is gone.
-fn stop(socket: &Path) -> Result<(), String> {
+pub(crate) fn stop(socket: &Path) -> Result<(), String> {
     if gone(socket) {
         return Ok(());
     }
@@ -124,6 +140,25 @@ pub(crate) fn app(
     file: Option<PathBuf>,
     relaunch: impl Fn() + 'static,
 ) -> WeaveApp {
+    app_with(wake, socket, file, relaunch, std::sync::Arc::new(save_ids))
+}
+
+/// Saves the Claude ids of the tabs, and names those that have none.
+type SaveIds =
+    std::sync::Arc<dyn Fn(&Path, Option<&Path>) -> Result<Vec<String>, String> + Send + Sync>;
+
+fn save_ids(socket: &Path, file: Option<&Path>) -> Result<Vec<String>, String> {
+    let file = file.ok_or("Hangar cannot find its saved tabs")?;
+    crate::claude_scan::save_claude_ids(socket, file, crate::stop_check::MAX_WAIT)
+}
+
+fn app_with(
+    wake: impl Fn() + Send + Sync + 'static,
+    socket: PathBuf,
+    file: Option<PathBuf>,
+    relaunch: impl Fn() + 'static,
+    check: SaveIds,
+) -> WeaveApp {
     let counts = Counts {
         running: running_tabs(&socket),
         saved: file.as_deref().and_then(saved_tabs),
@@ -135,41 +170,129 @@ pub(crate) fn app(
         cx.attach_queue(move |queue: Queue<Action>| {
             *attached.borrow_mut() = Some(Box::new(move || queue.close()));
         });
-        let state: Shared = signal(Upgrade::default());
+        let state: Shared = signal(Upgrade {
+            confirm: false,
+            stopping: false,
+            error: None,
+            check: Check::Clean,
+            then: None,
+            seq: 0,
+            unsaved: None,
+            saved: None,
+        });
         let window = Rc::new(Cell::new((1280., 800.)));
         let sized = Rc::clone(&window);
         cx.viewport_changed(move |width, height| sized.replace((width, height)) != (width, height));
-        let (done, results) = cx.channel::<Result<(), String>>();
+        let (told, results) = cx.channel::<Told>();
         let closing = Rc::clone(&close);
-        cx.receive(results, move |result| match result {
-            Ok(()) => {
-                relaunch();
-                if let Some(close) = &*closing.borrow() {
-                    close();
-                }
-            }
-            Err(err) => state.1.update(|s| {
-                s.stopping = false;
-                s.error = Some(err);
-            }),
-        });
-        let update = action(move || {
+        let stopping = (socket.clone(), told.clone());
+        let stop_now = move || {
             state.1.update(|s| {
                 s.confirm = false;
                 s.stopping = true;
                 s.error = None;
             });
-            let (socket, done) = (socket.clone(), done.clone());
+            let (socket, told) = stopping.clone();
             std::thread::spawn(move || {
-                let _ = done.send(stop(&socket));
+                told.send(Told::Stopped(stop(&socket)));
             });
+        };
+        cx.receive(results, move |told| match told {
+            Told::Stopped(Ok(())) => {
+                relaunch();
+                if let Some(close) = &*closing.borrow() {
+                    close();
+                }
+            }
+            Told::Stopped(Err(err)) => state.1.update(|s| {
+                s.stopping = false;
+                s.error = Some(err);
+            }),
+            Told::Looked(seq, found, saved) => {
+                let asking = state
+                    .0
+                    .with(|s| s.confirm && s.seq == seq && s.check == Check::Checking);
+                if !asking {
+                    return;
+                }
+                // The look names the file when it cannot write it.
+                let unwritten = found
+                    .as_ref()
+                    .err()
+                    .filter(|err| err.starts_with("cannot use "))
+                    .cloned();
+                let told = state.0.with(|s| s.unsaved.is_some());
+                let check = match found {
+                    Ok(names) if names.is_empty() => Check::Clean,
+                    Ok(names) => Check::Missing(Missing {
+                        names,
+                        // The file cannot say why a tab is listed, and
+                        // a listed tab may have an id.
+                        doubt: true,
+                    }),
+                    Err(err) => {
+                        eprintln!("hangar: could not check the Claude sessions: {err}");
+                        Check::Failed
+                    }
+                };
+                let then = state.0.with(|s| s.then.clone());
+                state
+                    .1
+                    .update(|s| (s.saved, s.unsaved) = (saved, unwritten.clone()));
+                // Nothing stops before the user was told of ids not written.
+                let go = unwritten.is_none() || told;
+                if go && then.is_some_and(|then| check == Check::Clean || check == then) {
+                    stop_now();
+                } else {
+                    state
+                        .1
+                        .update(|s| (s.check, s.then) = (check.clone(), None));
+                }
+            }
+        });
+        // Each look writes the ids it finds into the saved file.
+        let look = move |confirmed: bool| {
+            let seq = state.0.with(|s| s.seq) + 1;
+            state.1.update(|s| {
+                let shown = std::mem::replace(&mut s.check, Check::Checking);
+                s.then = confirmed.then_some(shown);
+                s.confirm = true;
+                s.seq = seq;
+            });
+            let (socket, file) = (socket.clone(), file.clone());
+            let (check, told) = (check.clone(), told.clone());
+            std::thread::spawn(move || {
+                let found = check(&socket, file.as_deref());
+                let saved = file.as_deref().and_then(saved_tabs);
+                told.send(Told::Looked(seq, found, saved));
+            });
+        };
+        let looking = look.clone();
+        let open = action(move || {
+            if !state.0.with(|s| s.stopping) {
+                looking(false);
+            }
+        });
+        let update = action(move || {
+            if state.0.with(|s| !s.stopping && s.check != Check::Checking) {
+                look(true);
+            }
         });
         let close_window = action(move || {
             if let Some(close) = &*close.borrow() {
                 close();
             }
         });
-        move || view(counts, state, window.get(), &close_window, &update)
+        move || {
+            view(
+                counts.clone(),
+                state,
+                window.get(),
+                &close_window,
+                &open,
+                &update,
+            )
+        }
     })
 }
 
@@ -216,8 +339,31 @@ fn pill(id: &str, label: &str, fill: Color, ink: Color, press: Action) -> V {
     .on_press(press)
 }
 
-fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V {
-    let (heading, confirm, first) = match counts.running {
+/// A button that cannot be pressed now.
+fn greyed(id: &str, label: &str) -> V {
+    View::new(
+        Node::new(Role::Button, label).id(id).styled(
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(SURFACE_HIGH),
+        ),
+    )
+    .children([pad(18.), medium(label, 12., ON_SURFACE_VARIANT), pad(18.)])
+}
+
+/// The confirmation before hangard is stopped, shared by this window and the
+/// update notice of a running window.
+pub(crate) fn stop_dialog(
+    running: Option<usize>,
+    saved: Option<Saved>,
+    status: Option<(String, Color)>,
+    size: (f32, f32),
+    cancel: Action,
+    update: Option<Action>,
+) -> V {
+    let (heading, confirm, first) = match running {
         Some(n) => (
             format!("Stop all {} and update?", tabs(n)),
             format!("Stop {} and update", tabs(n)),
@@ -233,7 +379,7 @@ fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V
         format!("{first} Unsaved work in running programs is lost. This cannot be undone.");
     let mut lines = vec![medium(&heading, 19., ON_SURFACE)];
     lines.push(text(&message, 13., ON_SURFACE_VARIANT));
-    match counts.saved {
+    match saved {
         Some(saved) => {
             lines.push(text(
                 &match saved.resumable {
@@ -266,7 +412,10 @@ fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V
             ON_SURFACE_VARIANT,
         )),
     }
-    let cancel = || action(move || state.1.update(|s| s.confirm = false));
+    if let Some((line, color)) = status {
+        lines.push(medium(&line, 13., color));
+    }
+    let cancel = || cancel.clone();
     lines.push(inline(
         8.,
         [
@@ -278,13 +427,16 @@ fn dialog(counts: Counts, state: Shared, size: (f32, f32), update: &Action) -> V
                 ON_SECONDARY_CONTAINER,
                 cancel(),
             ),
-            pill(
-                "upgrade-dialog-confirm",
-                &confirm,
-                ERROR,
-                SURFACE_LOWEST,
-                update.clone(),
-            ),
+            match update {
+                Some(update) => pill(
+                    "upgrade-dialog-confirm",
+                    &confirm,
+                    ERROR,
+                    SURFACE_LOWEST,
+                    update,
+                ),
+                None => greyed("upgrade-dialog-confirm", &confirm),
+            },
         ],
     ));
     let width = (size.0 - 24.).clamp(280., 480.);
@@ -323,6 +475,7 @@ fn view(
     state: Shared,
     size: (f32, f32),
     close_window: &Action,
+    open: &Action,
     update: &Action,
 ) -> V {
     let now = state.0.get();
@@ -402,7 +555,7 @@ fn view(
                         "Stop all and update…",
                         PRIMARY,
                         SURFACE_LOWEST,
-                        action(move || state.1.update(|s| s.confirm = true)),
+                        open.clone(),
                     ),
                 ],
             )
@@ -434,7 +587,17 @@ fn view(
         body,
     )];
     if now.confirm {
-        children.push(dialog(counts, state, size, update));
+        children.push(stop_dialog(
+            counts.running,
+            now.saved.or(counts.saved),
+            match (&now.unsaved, crate::stop_check::line_en(&now.check)) {
+                (Some(reason), _) => Some((crate::stop_check::unsaved_en(reason), WAITING)),
+                (None, line) => line,
+            },
+            size,
+            action(move || state.1.update(|s| s.confirm = false)),
+            (now.check != Check::Checking).then(|| update.clone()),
+        ));
     }
     View::new(
         Node::new(Role::Window, "Hangar update")
@@ -456,6 +619,8 @@ pub(crate) enum Unreachable {
     Silent,
     /// The socket is not one of this user.
     Refused,
+    /// The window that asked for a restart did not close.
+    RestartFailed,
 }
 
 /// The error line for a hangard that does not answer. A read that ran out of
@@ -471,11 +636,19 @@ pub(crate) fn silence(error: &io::Error) -> String {
 }
 
 impl Unreachable {
+    fn heading(self) -> &'static str {
+        match self {
+            Self::RestartFailed => "Hangar did not restart",
+            _ => "Hangar cannot reach hangard",
+        }
+    }
+
     /// The title of the window.
     fn title(self) -> &'static str {
         match self {
             Self::Silent => "Hangar · hangard does not answer",
             Self::Refused => "Hangar · cannot reach hangard",
+            Self::RestartFailed => "Hangar · restart did not finish",
         }
     }
 
@@ -490,6 +663,10 @@ impl Unreachable {
                 "Something else uses the address of the service that runs your tabs (hangard), \
                  so Hangar did not connect.",
                 "Nothing was started or stopped.",
+            ],
+            Self::RestartFailed => &[
+                "The previous Hangar window did not close, so this window did not open your tabs.",
+                "Nothing was started or stopped. Your tabs are still running.",
             ],
         }
     }
@@ -526,28 +703,29 @@ pub(crate) fn unreachable(
         });
         move || {
             let body = [
-                medium("Hangar cannot reach hangard", 22., ON_SURFACE),
+                medium(why.heading(), 22., ON_SURFACE),
                 text(why.explanation()[0], 14., ON_SURFACE_VARIANT),
                 text(why.explanation()[1], 14., ON_SURFACE_VARIANT),
                 text(&error, 13., ERROR),
                 inline(
                     10.,
-                    [
-                        pill(
-                            "unreachable-close",
-                            "Close window",
-                            SECONDARY_CONTAINER,
-                            ON_SECONDARY_CONTAINER,
-                            close_window.clone(),
-                        ),
+                    std::iter::once(pill(
+                        "unreachable-close",
+                        "Close window",
+                        SECONDARY_CONTAINER,
+                        ON_SECONDARY_CONTAINER,
+                        close_window.clone(),
+                    ))
+                    // Opening again would skip the wait for the old window.
+                    .chain((!matches!(why, Unreachable::RestartFailed)).then(|| {
                         pill(
                             "unreachable-again",
                             "Try again",
                             PRIMARY,
                             SURFACE_LOWEST,
                             again.clone(),
-                        ),
-                    ],
+                        )
+                    })),
                 ),
             ];
             View::new(
@@ -565,4 +743,132 @@ pub(crate) fn unreachable(
             )])
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use weave_desktop::testing::Harness;
+
+    use super::*;
+
+    type Answers = Arc<Mutex<Vec<Result<Vec<String>, String>>>>;
+
+    /// The screen over a hangard that is not there, so a stop succeeds at once.
+    /// Each look takes the next answer; the last one stays.
+    fn screen(answers: Vec<Result<Vec<String>, String>>) -> (Harness, Rc<Cell<bool>>) {
+        let reopened = Rc::new(Cell::new(false));
+        let seen = Rc::clone(&reopened);
+        let answers: Answers = Arc::new(Mutex::new(answers));
+        let check: SaveIds = Arc::new(move |_, _| {
+            let mut left = answers.lock().unwrap();
+            if left.len() > 1 {
+                left.remove(0)
+            } else {
+                left[0].clone()
+            }
+        });
+        let socket = std::env::temp_dir().join("hangar-no-such-hangard.sock");
+        let harness = Harness::open(1280., 800., move |wake| {
+            app_with(
+                move || wake.wake(),
+                socket,
+                None,
+                move || seen.set(true),
+                check,
+            )
+        });
+        (harness, reopened)
+    }
+
+    fn text_of(harness: &Harness) -> String {
+        let dom = harness.runtime().dom();
+        let mut stack = vec![dom.by_id("window").expect("window node")];
+        let mut all = String::new();
+        while let Some(node) = stack.pop() {
+            all.push_str(dom.get(node).unwrap().name());
+            all.push('\n');
+            stack.extend(dom.children(node));
+        }
+        all
+    }
+
+    /// Draws until `done`, for what comes from another thread.
+    fn until(harness: &mut Harness, mut done: impl FnMut(&Harness) -> bool) {
+        for _ in 0..200 {
+            harness.draw();
+            if done(harness) {
+                return;
+            }
+            harness.take_wake(Duration::from_millis(10));
+        }
+        panic!("never happened: {}", text_of(harness));
+    }
+
+    fn press(harness: &mut Harness, id: &str) {
+        harness.draw();
+        harness.runtime_mut().activate(id).expect(id);
+        harness.draw();
+    }
+
+    #[test]
+    fn a_look_that_finds_nothing_lets_the_confirmed_stop_go_on() {
+        let (mut harness, reopened) = screen(vec![Ok(Vec::new())]);
+        press(&mut harness, "upgrade-stop");
+        until(&mut harness, |h| !text_of(h).contains("Checking Claude"));
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |_| reopened.get());
+    }
+
+    #[test]
+    fn the_confirmation_names_what_cannot_be_resumed_and_looks_again() {
+        let (mut harness, reopened) = screen(vec![
+            Ok(vec!["a".to_owned()]),
+            Ok(vec!["a".to_owned(), "b".to_owned()]),
+        ]);
+        press(&mut harness, "upgrade-stop");
+        until(&mut harness, |h| {
+            text_of(h).contains("may not be resumed automatically: a.")
+        });
+        press(&mut harness, "upgrade-dialog-confirm");
+        // The answer changed: it is shown, and nothing stops.
+        until(&mut harness, |h| {
+            text_of(h).contains("may not be resumed automatically: a, b.")
+        });
+        assert!(!reopened.get());
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |_| reopened.get());
+    }
+
+    #[test]
+    fn ids_that_could_not_be_written_are_said_before_anything_stops() {
+        let (mut harness, reopened) = screen(vec![
+            Ok(Vec::new()),
+            Err("cannot use /x/workspaces.json: no space left".to_owned()),
+        ]);
+        press(&mut harness, "upgrade-stop");
+        until(&mut harness, |h| !text_of(h).contains("Checking Claude"));
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |h| {
+            text_of(h).contains("Hangar could not save the tabs")
+        });
+        assert!(!reopened.get());
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |_| reopened.get());
+    }
+
+    #[test]
+    fn a_look_that_fails_is_said_and_the_user_decides() {
+        let (mut harness, reopened) = screen(vec![Err("no".to_owned())]);
+        press(&mut harness, "upgrade-stop");
+        until(&mut harness, |h| {
+            text_of(h).contains("Hangar could not check the Claude conversations.")
+        });
+        assert!(!reopened.get());
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |_| reopened.get());
+    }
 }

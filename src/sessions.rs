@@ -399,6 +399,12 @@ impl Sessions {
         self.daemon.is_some()
     }
 
+    pub(crate) fn daemon_socket(&self) -> Option<std::path::PathBuf> {
+        self.daemon
+            .as_ref()
+            .map(|d| d.client.socket_path().to_owned())
+    }
+
     pub fn daemon_pid(&self) -> Option<u32> {
         self.daemon.as_ref().map(|d| d.daemon_pid)
     }
@@ -551,7 +557,6 @@ impl Sessions {
     /// after `max`. The window applies each changed tab as after a wake before
     /// it saves or ends the shells; `TimedOut` and `Unavailable` do not say
     /// that the saved ids are right.
-    #[allow(dead_code)] // Closing and updating call it in a change of its own.
     pub(crate) fn begin_claude_scan(
         &self,
         max: Duration,

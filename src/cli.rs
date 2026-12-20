@@ -152,6 +152,7 @@ pub enum Command {
     Pipeline(Vec<String>),
     Tty(Vec<String>),
     Version { json: bool },
+    Restart,
     Mcp,
     Rpc(RpcCall),
 }
@@ -214,27 +215,10 @@ fn execute_parsed<W: Write, E: Write>(
             0
         }
         Ok(Command::Version { json }) => {
-            use crate::build_info::{components, rush_version, HANGAR};
-            let rush = rush_version();
-            let versions = components(rush.as_deref());
+            use crate::build_info::{components, rush_for_query, version_json, HANGAR};
+            let rush = rush_for_query();
             if json {
-                let mut info = json!({
-                    "name": "hangar",
-                    "version": HANGAR.version,
-                    "git_sha": HANGAR.git_sha,
-                    "expected_rush_sha":option_env!("HANGAR_RUSH_SHA"),
-                    "expected_rush_tag":option_env!("HANGAR_RUSH_TAG"),
-                });
-                for (name, version) in versions {
-                    info[name.to_ascii_lowercase()] = json!(version);
-                }
-                if crate::instance_name() != "hangar" {
-                    info["instance"] = json!(crate::instance_name());
-                }
-                if let Some(sha) = versions[0].1.git_sha {
-                    info["rush"]["git_sha"] = json!(sha.trim_end_matches("-dirty"));
-                    info["rush"]["dirty"] = json!(sha.ends_with("-dirty"));
-                }
+                let info = version_json(rush.as_deref(), crate::daemon::DAEMON_PROTOCOL_VERSION);
                 let _ = writeln!(stdout, "{info}");
             } else {
                 let _ = writeln!(stdout, "hangar {HANGAR}");
@@ -244,12 +228,13 @@ fn execute_parsed<W: Write, E: Write>(
                 ) {
                     let _ = writeln!(stdout, "Rush pair {tag}@{sha}");
                 }
-                for (name, version) in versions {
+                for (name, version) in components(rush.as_deref()) {
                     let _ = writeln!(stdout, "{name} {version}");
                 }
             }
             0
         }
+        Ok(Command::Restart) => restart_from_cli(socket, stdout, stderr),
         Ok(Command::Tty(argv)) => match crate::tty::run(socket, argv) {
             Ok((status, code)) => {
                 let _ = writeln!(stdout, "hangar tty {status} (exit {code})");
@@ -297,6 +282,7 @@ pub fn parse_command(
     match sub {
         "help" | "--help" | "-h" => Some(parse_help(rest)),
         "version" | "--version" | "-V" => Some(parse_version(rest)),
+        "restart" => Some(Ok(Command::Restart)),
         "pipeline" => Some(Ok(match rest.first().map(String::as_str) {
             None | Some("help" | "-h" | "--help") => Command::Help(HelpTopic::Pipeline),
             _ => Command::Pipeline(rest.to_vec()),
@@ -2558,5 +2544,190 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "using the control socket in HANGAR_SOCKET\n",
             "(default: /tmp/hangar-ctl-<uid>.sock).\n",
         ),
+    }
+}
+
+/// `hangar restart`: asks the running window to restart, then waits for the
+/// answer of the new window in `restart.json`.
+fn restart_from_cli(socket: &Path, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let dir = crate::restart_window::data_dir();
+    let wait = std::time::Duration::from_secs(60);
+    restart_from_cli_in(socket, dir, wait, stdout, stderr)
+}
+
+fn restart_from_cli_in(
+    socket: &Path,
+    dir: Option<PathBuf>,
+    wait: std::time::Duration,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    use crate::restart::{exit_code, outcome, read_marker, State};
+    let reply = match crate::control::send_request(socket, "app.restart", serde_json::json!({})) {
+        Ok(reply) => reply,
+        Err(err) => {
+            let _ = writeln!(stderr, "hangar restart: {err}");
+            return 2;
+        }
+    };
+    if let Some(tabs) = reply["needs_confirm"].as_u64() {
+        let _ = writeln!(
+            stderr,
+            "hangar restart: {tabs} tabs would end; confirm in the Hangar window"
+        );
+        return 1;
+    }
+    let Some(token) = reply["token"].as_str().map(str::to_owned) else {
+        let _ = writeln!(
+            stderr,
+            "hangar restart: the window did not give a restart token"
+        );
+        return 3;
+    };
+    let Some(dir) = dir else {
+        let _ = writeln!(stderr, "hangar restart: cannot find the Hangar folder");
+        return 3;
+    };
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if let Some(marker) = read_marker(&dir).filter(|m| m.token == token) {
+            if matches!(
+                marker.state,
+                State::Attached | State::Failed | State::NotStarted
+            ) {
+                let code = exit_code(outcome(&marker));
+                let _ = match code {
+                    0 => writeln!(stdout, "hangar restart: attached"),
+                    _ => writeln!(
+                        stderr,
+                        "hangar restart: {}",
+                        marker.reason.as_deref().unwrap_or("failed")
+                    ),
+                };
+                return code;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = writeln!(
+                stderr,
+                "hangar restart: no answer after {} s",
+                wait.as_secs()
+            );
+            return 3;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod restart_command_tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    /// A control socket that answers one request with `result`, and keeps what
+    /// was asked.
+    fn server(name: &str, result: serde_json::Value) -> (PathBuf, std::thread::JoinHandle<String>) {
+        let socket = PathBuf::from(format!("/tmp/hg-rc-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let asked = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let mut writer = stream;
+            let body = serde_json::json!({ "id": request["id"], "ok": true, "result": result });
+            writeln!(writer, "{body}").unwrap();
+            request["method"].as_str().unwrap_or_default().to_owned()
+        });
+        (socket, asked)
+    }
+
+    fn marker_dir(name: &str, state: &str, reason: Option<&str>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hg-rc-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = serde_json::json!({
+            "token": "tok", "old": { "pid": 1, "started": 1 }, "build": "0+a",
+            "state": state, "reason": reason, "tabs": 2, "created": 1,
+        });
+        std::fs::write(dir.join("restart.json"), marker.to_string()).unwrap();
+        dir
+    }
+
+    fn run(name: &str, state: &str, reason: Option<&str>) -> (i32, String, String, String) {
+        let (socket, asked) = server(name, serde_json::json!({ "token": "tok" }));
+        let dir = marker_dir(name, state, reason);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = restart_from_cli_in(
+            &socket,
+            Some(dir.clone()),
+            Duration::from_millis(600),
+            &mut out,
+            &mut err,
+        );
+        let method = asked.join().unwrap();
+        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_dir_all(&dir);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+            method,
+        )
+    }
+
+    #[test]
+    fn restart_asks_app_restart_and_exits_0_when_the_tabs_are_attached() {
+        let (code, out, _, method) = run("ok", "attached", None);
+        assert_eq!((code, method.as_str()), (0, "app.restart"));
+        assert!(out.contains("attached"), "{out}");
+    }
+
+    #[test]
+    fn a_failed_restart_exits_3_with_the_reason() {
+        let (code, _, err, _) = run("fail", "failed", Some("tabs differ"));
+        assert_eq!(code, 3);
+        assert!(err.contains("tabs differ"), "{err}");
+    }
+
+    #[test]
+    fn a_new_window_that_never_started_exits_2() {
+        assert_eq!(run("ns", "not_started", Some("no window")).0, 2);
+    }
+
+    #[test]
+    fn no_final_answer_exits_3_after_the_wait() {
+        let (code, _, err, _) = run("wait", "started", None);
+        assert_eq!(code, 3);
+        assert!(err.contains("no answer"), "{err}");
+    }
+
+    #[test]
+    fn no_running_window_exits_2() {
+        let socket = PathBuf::from(format!("/tmp/hg-rc-{}-none.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = restart_from_cli_in(&socket, None, Duration::ZERO, &mut out, &mut err);
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn a_restart_that_needs_a_yes_in_the_window_exits_1() {
+        let (socket, asked) = server("confirm", serde_json::json!({ "needs_confirm": 3 }));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = restart_from_cli_in(&socket, None, Duration::ZERO, &mut out, &mut err);
+        asked.join().unwrap();
+        let _ = std::fs::remove_file(&socket);
+        assert_eq!(code, 1);
+        assert!(String::from_utf8(err).unwrap().contains("3 tabs would end"));
+    }
+
+    #[test]
+    fn restart_is_a_command_of_the_cli() {
+        let args = ["hangar".to_owned(), "restart".to_owned()];
+        assert_eq!(parse_command(&args, None), Some(Ok(Command::Restart)));
     }
 }

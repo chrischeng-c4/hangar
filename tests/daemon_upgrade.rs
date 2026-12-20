@@ -102,6 +102,18 @@ fn click(window: &mut Harness, id: &str) {
     window.draw();
 }
 
+/// Presses the stop button of the confirmation, which waits for the look for
+/// Claude sessions.
+fn confirm_stop(window: &mut Harness) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while texts(window).contains("Checking Claude conversations") {
+        assert!(Instant::now() < until, "timed out: {}", texts(window));
+        window.take_wake(Duration::from_millis(20));
+        window.draw();
+    }
+    click(window, "upgrade-dialog-confirm");
+}
+
 #[test]
 fn it_counts_the_tabs_and_stops_them_only_after_a_confirmation() {
     let (socket, stopped) = old_daemon("stop", 9);
@@ -131,7 +143,7 @@ fn it_counts_the_tabs_and_stops_them_only_after_a_confirmation() {
     assert_eq!(stopped.load(Ordering::SeqCst), 0);
 
     click(&mut window, "upgrade-stop");
-    click(&mut window, "upgrade-dialog-confirm");
+    confirm_stop(&mut window);
     wait_for(&mut window, || relaunched.load(Ordering::SeqCst) == 1);
     assert_eq!(stopped.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -204,9 +216,13 @@ fn it_waits_for_a_daemon_that_is_slow_to_stop_and_says_so() {
     let relaunched = Arc::new(AtomicUsize::new(0));
     let mut window = open(socket, saved("slow"), &relaunched);
     click(&mut window, "upgrade-stop");
-    click(&mut window, "upgrade-dialog-confirm");
-    let shown = texts(&window);
-    assert!(shown.contains("Stopping hangard"), "{shown}");
+    confirm_stop(&mut window);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !texts(&window).contains("Stopping hangard") {
+        assert!(Instant::now() < until, "{}", texts(&window));
+        window.take_wake(Duration::from_millis(20));
+        window.draw();
+    }
     assert_eq!(relaunched.load(Ordering::SeqCst), 0);
     wait_for(&mut window, || relaunched.load(Ordering::SeqCst) == 1);
 }
@@ -218,7 +234,7 @@ fn a_daemon_that_already_stopped_is_not_an_error() {
     let mut window = open(socket.clone(), saved("gone"), &relaunched);
     std::fs::remove_file(socket).unwrap();
     click(&mut window, "upgrade-stop");
-    click(&mut window, "upgrade-dialog-confirm");
+    confirm_stop(&mut window);
     wait_for(&mut window, || relaunched.load(Ordering::SeqCst) == 1);
     assert!(!texts(&window).contains("Could not stop"));
 }
@@ -266,7 +282,7 @@ fn it_invents_no_number_that_the_old_daemon_did_not_give() {
     assert!(shown.contains("Stop all tabs and update?"), "{shown}");
     assert!(shown.contains("could not read the saved tabs"), "{shown}");
     // The stop fails: it says so and does not reopen.
-    click(&mut window, "upgrade-dialog-confirm");
+    confirm_stop(&mut window);
     let until = Instant::now() + Duration::from_secs(20);
     while !texts(&window).contains("Could not stop hangard") {
         assert!(Instant::now() < until, "{}", texts(&window));
@@ -286,7 +302,7 @@ fn a_socket_that_turns_into_a_link_is_reported_at_once() {
     std::fs::rename(&socket, &real).unwrap();
     std::os::unix::fs::symlink(&real, &socket).unwrap();
     click(&mut window, "upgrade-stop");
-    click(&mut window, "upgrade-dialog-confirm");
+    confirm_stop(&mut window);
     let started = Instant::now();
     while !texts(&window).contains("Could not stop hangard") {
         assert!(

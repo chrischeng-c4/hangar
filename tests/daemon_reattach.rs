@@ -76,6 +76,20 @@ fn dom_texts(harness: &Harness) -> String {
     out
 }
 
+/// "Stop all" closes the window after it looked for the Claude sessions.
+fn wait_for_close(harness: &mut Harness) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        harness.draw();
+        if harness.runtime_mut().take_close() {
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "no close: {}", dom_texts(harness));
+        let _ = harness.take_wake(left.min(Duration::from_millis(50)));
+    }
+}
+
 fn harness_grid_text(harness: &Harness, session_id: u64) -> Option<String> {
     let dom = harness.runtime().dom();
     let id = dom.by_id(&format!("terminal-grid-{session_id}"))?;
@@ -543,10 +557,7 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
         .activate("quit-stop-all")
         .expect("stop-all button");
     h2.draw();
-    assert!(
-        h2.runtime_mut().take_close(),
-        "stop-all choice must request window close"
-    );
+    wait_for_close(&mut h2);
     drop(h2);
 
     server.join();
@@ -869,7 +880,7 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
         .activate("quit-stop-all")
         .expect("stop-all button");
     h2.draw();
-    assert!(h2.runtime_mut().take_close());
+    wait_for_close(&mut h2);
     drop(h2);
     server.join();
 
@@ -1003,7 +1014,7 @@ fn reattach_to_a_daemon_without_tab_ids_matches_by_position_and_keeps_a_new_sess
         .activate("quit-stop-all")
         .expect("stop-all button");
     h.draw();
-    assert!(h.runtime_mut().take_close());
+    wait_for_close(&mut h);
     drop(h);
     server.join();
 }
@@ -1153,7 +1164,7 @@ fn gui_reattach_keeps_recent_order_as_saved_and_a_later_use_moves_to_the_front()
         .activate("quit-stop-all")
         .expect("stop-all button");
     h2.draw();
-    assert!(h2.runtime_mut().take_close());
+    wait_for_close(&mut h2);
     drop(h2);
     server.join();
 }
