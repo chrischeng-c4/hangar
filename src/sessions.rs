@@ -14,7 +14,7 @@ use surface_platform::Clipboard;
 use weave_desktop::{Action, Sender};
 
 use crate::auto_nudge::AutoNudgeNotice;
-use crate::claude_scan::{ScanLoop, Shells};
+use crate::claude_scan::{ScanLoop, ScanOutcome, Shells};
 use crate::control::ControlServer;
 use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
 use crate::daemon_client::{DaemonClient, DaemonSessionTransport, SubscriptionHandle};
@@ -527,7 +527,42 @@ impl Sessions {
         }
         // Output and status of the tab are the moments its Claude session changes.
         if let Some(scan) = &self.claude_scan {
+            // The window reads the value of this tab next. Before the first
+            // pass over it that is empty, which would read as a Claude that
+            // ended, and the saved id would be dropped.
+            if scan.scanner().unseen(id) {
+                for changed in scan.scanner().scan_if_free() {
+                    if changed != id {
+                        self.woken.send(changed);
+                    }
+                }
+            }
             scan.request();
+        }
+    }
+
+    /// Whether no pass could say yet what runs in this tab, for example while
+    /// its session file is half written. The window keeps its saved id then.
+    pub(crate) fn claude_unknown(&self, id: SessionId) -> bool {
+        self.claude_scan
+            .as_ref()
+            .is_some_and(|scan| scan.scanner().unknown(id))
+    }
+
+    /// Looks for the Claude sessions of all tabs now and returns at once.
+    /// `done` is called once, on a background thread, when that is done or
+    /// after `max`. The window applies each changed tab as after a wake before
+    /// it saves or ends the shells; `TimedOut` and `Unavailable` do not say
+    /// that the saved ids are right.
+    #[allow(dead_code)] // Closing and updating call it in a change of its own.
+    pub(crate) fn begin_claude_scan(
+        &self,
+        max: Duration,
+        done: impl FnOnce(ScanOutcome) + Send + 'static,
+    ) {
+        match &self.claude_scan {
+            Some(scan) => scan.scanner().scan_within(max, done),
+            None => drop(std::thread::spawn(move || done(ScanOutcome::Unavailable))),
         }
     }
 
