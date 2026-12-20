@@ -105,6 +105,18 @@ Hangar renders a transparent `terminal-screen` overlay (`Role::Group`, `tab_inde
 - **Edge auto-scroll**:
   - Dragging local selection above `bounds.y` or below `bounds.y + bounds.height` scrolls proportionally to overshoot (`((overshoot / cell_height).ceil() as i32).clamp(1, 5)` lines per move event) and extends selection continuously into scrollback.
 
+### Find (`⌘F`) and Clear (`⌘K`)
+
+A tab that the window runs and a tab of `hangard` behave the same.
+
+- **Where a search runs**: with the scrollback, so in a tab of `hangard` it runs in the daemon (`search`). Both use the same function, so wide characters, wrapped lines and scrollback give the same matches.
+- **Limits**: a search keeps the newest 1000 matches, so the count stops at 1000. A query of more than 1000 characters matches nothing. The scrollback itself has at most 100,000 lines (10,000 by default).
+- **The window does not wait**: in a tab of `hangard` a search has a thread and a connection of its own, so keys, output and drawing go on over the other connection. At most one search of a tab is on its way. A newer query replaces one that is still waiting, and the answer for an older query is dropped. Until the answer arrives, the highlights of the query before it stay. The screen of the daemon is locked while it searches, so a picture of that tab can wait for as long as one search takes.
+- **Clear**: removes the scrollback (`clear_scrollback`) and keeps the running program. The selection and the matches are dropped, and an open search runs again on what is left.
+- **A `hangard` that does not know these requests** (`search`, `scroll_to_position`, `clear_scrollback`) answers `invalid request`. Find then shows no match, Clear changes nothing, and Hangar writes one line to its log for each connection. There is no message in the window: no released `hangard` can reach this, because one that speaks protocol 1 gets "Daemon update required" first.
+- **Why the protocol version stays 2**: protocol 2 is not released yet, so the requests are part of it. After 0.7.0, a new request needs either a higher version or this kind of detection.
+- **Every transport implements every function**: `SessionTransport` has no default methods, so a missing one is a build error. An empty default is what made Find and Clear do nothing.
+
 ## 2. Keyboard, IME & Claude Code `!` Smart Paste
 
 ### Key Encoding (`src/input.rs`)
