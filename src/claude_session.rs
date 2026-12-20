@@ -1426,6 +1426,56 @@ mod tests {
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
+    /// As [`terminal`], where the job 111 was started with `of_job`.
+    fn terminal_with(dir: &Path, of_job: &[&str]) -> Detection {
+        let of_job: Vec<String> = of_job.iter().map(|a| (*a).to_owned()).collect();
+        let args = |pid| {
+            if pid == 111 {
+                of_job.clone()
+            } else {
+                Vec::new()
+            }
+        };
+        detect_trees_in(
+            &[100],
+            &Folder::load(dir),
+            daemon_under_the_first_tab,
+            args,
+            &mut Transcripts::default(),
+        )
+        .and_then(|mut found| found.pop())
+        .unwrap()
+    }
+
+    #[test]
+    fn a_job_resumed_from_here_without_a_move_record_is_not_guessed() {
+        // As if Claude gave the record of a move another name.
+        let dir = claude_folder("renamed", &[(101, PARKED), (111, JOB_A)], &["bg-a"]);
+        transcript(
+            &dir,
+            "fg",
+            &[said("user"), r#"{"type":"gone-to"}"#.to_owned()],
+        );
+        let path = dir.parent().unwrap().join("projects/-p/fg.jsonl");
+        let joined = format!("--resume={}", path.display());
+        for args in [
+            &["claude", "--resume", "fg"][..],
+            &["claude", "--resume=fg"],
+            &["claude", "-r", path.to_str().unwrap()],
+            &["claude", "bg-spare", &joined],
+        ] {
+            assert!(unsure(terminal_with(&dir, args)), "{args:?}");
+        }
+        // Made from another conversation: `parkedJobId` is an old one.
+        for args in [&["claude", "--resume", "older"][..], &["claude", "fg"], &[]] {
+            assert!(is(terminal_with(&dir, args), "fg"), "{args:?}");
+        }
+        // The record is there and the person went on here after it.
+        transcript(&dir, "fg", &[moved("fg", "bg-a"), said("assistant")]);
+        assert!(is(terminal_with(&dir, &["claude", "--resume", "fg"]), "fg"));
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn a_session_folder_that_cannot_be_read_says_nothing() {
         let dir = scratch("folder");

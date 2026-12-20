@@ -629,10 +629,18 @@ impl ScanLoop {
         shells: Shells,
         on_change: impl Fn(SessionId) + Send + 'static,
     ) -> std::io::Result<Self> {
-        let scanner = Arc::new(Scanner::new(
-            shells,
-            Arc::new(claude_session::list_pid_ppid),
-        ));
+        let table = Arc::new(claude_session::list_pid_ppid);
+        Self::start_with(period, shells, table, on_change)
+    }
+
+    /// As [`Self::start_every`], with its own process table.
+    fn start_with(
+        period: Duration,
+        shells: Shells,
+        table: Table,
+        on_change: impl Fn(SessionId) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let scanner = Arc::new(Scanner::new(shells, table));
         let (ask, asked) = mpsc::channel::<()>();
         let held: Weak<Scanner> = Arc::downgrade(&scanner);
         std::thread::Builder::new()
@@ -748,7 +756,8 @@ mod tests {
         scanner.register(2, Arc::clone(&b));
         scanner.register(3, Arc::clone(&c));
 
-        assert_eq!(scanner.scan(), vec![1, 2]);
+        // The third is told too: now it is known to have none.
+        assert_eq!(scanner.scan(), vec![1, 2, 3]);
         assert_eq!(value(&a), Some(info("sess-a", Some("alpha"))));
         assert_eq!(value(&b), Some(info("sess-b", None)));
         assert_eq!(value(&c), None);
@@ -792,7 +801,8 @@ mod tests {
         let a = slot(None);
         scanner.register(1, Arc::clone(&a));
 
-        assert!(scanner.scan().is_empty());
+        assert_eq!(scanner.scan(), vec![1]);
+        assert!(scanner.scan().is_empty(), "once");
         assert_eq!(value(&a), None);
         assert_eq!(scanner.walks(), 0);
         fs::remove_dir_all(&dir).unwrap();
@@ -1054,6 +1064,44 @@ mod tests {
         .unwrap();
         assert_eq!(scanner.periodic(), vec![1]);
         assert_eq!(value(&a), Some(info("job", None)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_skipped_wake_is_tried_again_once() {
+        let dir = scratch("retry");
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let table: Table = {
+            let alive = Arc::clone(&alive);
+            Arc::new(move || {
+                let mut edges = vec![(100, 1)];
+                if alive.load(Ordering::SeqCst) {
+                    edges.push((101, 100));
+                }
+                edges
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        let period = Duration::from_secs(3);
+        let lp = ScanLoop::start_with(period, daemon(&[(1, 100)]), table, move |id| {
+            let _ = tx.send(id);
+        })
+        .unwrap();
+        lp.scanner().set_dir(dir.clone());
+        let a = slot(None);
+        lp.scanner().register(1, Arc::clone(&a));
+        lp.request();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(1));
+        // Claude crashes and its file stays. The one wake of that comes too
+        // soon after the last walk.
+        alive.store(false, Ordering::SeqCst);
+        lp.request();
+        assert_eq!(rx.recv_timeout(period * 2), Ok(1), "not tried again");
+        assert_eq!(value(&a), None);
+        // Tried again once, and not on and on.
+        std::thread::sleep(period * 2);
+        assert_eq!(lp.scanner().walks(), 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 
