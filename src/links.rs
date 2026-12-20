@@ -1726,6 +1726,112 @@ mod tests {
         "example",
         Some("https://example.com/a%b")
     );
+    address_row!(
+        row_60_full_width_letters_after_full_stop_open_nothing,
+        "https://good.com。ｅvil。ｃｏｍ",
+        "good",
+        None
+    );
+    address_row!(
+        row_61_full_width_digits_after_full_stop_open_nothing,
+        "https://example.com。１２３",
+        "example",
+        None
+    );
+    address_row!(
+        row_62_percent_after_full_stop_opens_nothing,
+        "https://example.com。%65vil",
+        "example",
+        None
+    );
+    address_row!(
+        row_63_hyphen_after_full_stop_opens_nothing,
+        "https://example.com。-evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_64_underscore_after_full_stop_opens_nothing,
+        "https://example.com。_evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_65_tilde_after_full_stop_opens_nothing,
+        "https://example.com。~evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_66_soft_hyphen_after_full_stop_opens_nothing,
+        "https://example.com。\u{AD}evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_67_zero_width_space_after_full_stop_opens_nothing,
+        "https://example.com。\u{200B}evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_68_combining_mark_after_full_stop_opens_nothing,
+        "https://example.com。\u{301}evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_69_closing_punctuation_after_full_stop_ends_the_host,
+        "https://example.com。」evil.com",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_70_cjk_text_after_full_stop_accepted_limit,
+        "https://example.com。公司",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_71_ascii_words_after_full_stop_known_limit,
+        "https://example.com。API 文件",
+        "example",
+        None
+    );
+    address_row!(
+        row_72_latin_letter_after_full_stop_known_limit,
+        "https://example.com。évil",
+        "example",
+        None
+    );
+
+    #[test]
+    fn after_a_host_separator_only_cjk_text_or_punctuation_may_follow() {
+        // Each separator, the cut one included, followed by every visible ASCII
+        // character and every full-width character from U+FF01 to U+FF5E, then `vil`.
+        // Only the punctuation that ends an address, and `<`, `>`, `"` and a
+        // backquote, may come next; a separator after a separator is judged by its
+        // own next character, so it is never the one that opens.
+        let mut next_chars: Vec<char> = (0x21u8..=0x7E).map(char::from).collect();
+        next_chars.extend((0xFF01u32..=0xFF5E).filter_map(char::from_u32));
+        for &separator in HOST_SEPARATOR_CUTS {
+            for &next in &next_chars {
+                let line = format!("https://good.com{separator}{next}vil");
+                let opens = if separator == '\u{FF20}' || HOST_SEPARATOR_CUTS.contains(&next) {
+                    false
+                } else if next.is_ascii() {
+                    matches!(next, '<' | '>' | '"' | '`')
+                } else {
+                    !matches!(
+                        next as u32,
+                        0xFF10..=0xFF19 | 0xFF21..=0xFF3A | 0xFF41..=0xFF5A
+                    )
+                };
+                let expected = opens.then(|| "https://good.com".to_owned());
+                assert_eq!(opened(&line, "good"), expected, "{line:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_click_on_cjk_text_after_a_url_opens_nothing() {
