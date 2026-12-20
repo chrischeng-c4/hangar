@@ -197,6 +197,9 @@ struct Shown {
     search_query: String,
     search_matches: Vec<SearchMatch>,
     search_current: Option<usize>,
+    /// The next answer is the first for its query: it moves to the latest
+    /// match.
+    search_jump: bool,
     /// Accumulated trackpad pinch delta toward the next font size step.
     pinch_delta: f64,
     /// Wheel movement that did not add up to a line yet, in pixels.
@@ -227,6 +230,7 @@ impl Shown {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_current: None,
+            search_jump: false,
             pinch_delta: 0.0,
             wheel: 0.,
             bang_actions: (0..bang_blocks.len()).map(|_| OnceCell::new()).collect(),
@@ -254,6 +258,14 @@ impl Shown {
     }
 }
 
+/// Where the answer of a search waits for the UI thread.
+#[derive(Default)]
+struct SearchSlot {
+    /// Counts the queries. An answer for an earlier one is dropped.
+    query: u64,
+    answer: Option<Vec<SearchMatch>>,
+}
+
 pub(crate) struct Live {
     session_id: SessionId,
     ids: NodeIds,
@@ -272,6 +284,7 @@ pub(crate) struct Live {
     clipboard: Clipboard,
     queue: RefCell<Option<Queue<Action>>>,
     open_failure: Arc<Mutex<OpenFailure>>,
+    search_slot: Arc<Mutex<SearchSlot>>,
     waker: RefCell<Option<Waker>>,
 }
 
@@ -430,6 +443,7 @@ impl Live {
             clipboard,
             queue: RefCell::new(None),
             open_failure: Arc::default(),
+            search_slot: Arc::default(),
             waker: RefCell::new(None),
         })
     }
@@ -679,33 +693,98 @@ impl Live {
         &self.ids.grid
     }
 
-    /// Takes the screen as it is now.
+    /// Takes the screen as it is now, and the answer of a search that has
+    /// arrived.
     pub fn refresh(&self) {
+        self.take_answer();
         let snapshot = self.transport.snapshot();
         let query = {
-            let shown = self.shown.borrow();
+            let mut shown = self.shown.borrow_mut();
             if Arc::ptr_eq(&snapshot, &shown.snapshot) {
                 return;
             }
-            (!shown.search_query.is_empty()).then(|| shown.search_query.clone())
+            shown.snapshot = snapshot;
+            shown.search_query.clone()
         };
-        let refreshed_matches = query.as_deref().map(|q| self.transport.search(q));
-        let mut shown = self.shown.borrow_mut();
-        shown.snapshot = snapshot;
-        if let Some(matches) = refreshed_matches {
-            shown.search_current = if matches.is_empty() {
-                None
-            } else {
-                Some(
-                    shown
-                        .search_current
-                        .unwrap_or(matches.len() - 1)
-                        .min(matches.len() - 1),
-                )
-            };
-            shown.search_matches = matches;
+        if !query.is_empty() {
+            self.ask(&query);
+            if self.take_answer() {
+                return;
+            }
         }
+        self.shown.borrow_mut().redraw();
+    }
+
+    /// Asks for the matches of `query`. An answer that comes later, from
+    /// another thread, wakes the window.
+    fn ask(&self, query: &str) {
+        let slot = Arc::clone(&self.search_slot);
+        let number = slot.lock().unwrap_or_else(PoisonError::into_inner).query;
+        let waker = self.waker.borrow().clone();
+        let asker = std::thread::current().id();
+        self.transport.search(
+            query,
+            Box::new(move |matches| {
+                {
+                    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    if slot.query != number {
+                        return;
+                    }
+                    slot.answer = Some(matches);
+                }
+                if std::thread::current().id() != asker {
+                    waker.iter().for_each(|wake| wake());
+                }
+            }),
+        );
+    }
+
+    /// Shows the matches that have arrived. False when there are none.
+    fn take_answer(&self) -> bool {
+        let answer = self
+            .search_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .answer
+            .take();
+        let Some(matches) = answer else {
+            return false;
+        };
+        let jump = std::mem::take(&mut self.shown.borrow_mut().search_jump);
+        let last = matches.len().checked_sub(1);
+        let target = last.filter(|_| jump).map(|index| matches[index].start);
+        let snapshot = target.map(|target| {
+            self.transport.scroll_to_position(target);
+            self.transport.snapshot()
+        });
+        let mut shown = self.shown.borrow_mut();
+        if let Some(snapshot) = snapshot {
+            shown.snapshot = snapshot;
+        }
+        shown.search_current = match (jump, shown.search_current) {
+            (false, Some(current)) => last.map(|last| current.min(last)),
+            _ => last,
+        };
+        shown.search_matches = matches;
         shown.redraw();
+        true
+    }
+
+    /// What was asked for and not yet shown is no longer wanted.
+    fn drop_answers(&self) {
+        let mut slot = self
+            .search_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.query += 1;
+        slot.answer = None;
+    }
+
+    /// `(current_1based, total)` of the matches that are shown.
+    pub fn search_count(&self) -> (usize, usize) {
+        let shown = self.shown.borrow();
+        let current = shown.search_current.map_or(0, |current| current + 1);
+        (current, shown.search_matches.len())
     }
 
     /// Sets the terminal font size (clamped to `9.0..=28.0`) and redraws.
@@ -733,33 +812,23 @@ impl Live {
     }
 
     /// Searches scrollback and screen for `query`, scrolls to the latest match,
-    /// highlights all matches, and returns `(current_1based, total)`.
+    /// highlights all matches, and returns `(current_1based, total)`. For a
+    /// tab of `hangard` the answer comes later: until then this is what was
+    /// shown before.
     pub fn set_search(&self, query: &str) -> (usize, usize) {
         if query.is_empty() {
             self.clear_search();
             return (0, 0);
         }
-        let matches = self.transport.search(query);
-        let total = matches.len();
-        if total == 0 {
+        self.drop_answers();
+        {
             let mut shown = self.shown.borrow_mut();
             shown.search_query = query.to_owned();
-            shown.search_matches = Vec::new();
-            shown.search_current = None;
-            shown.redraw();
-            return (0, 0);
+            shown.search_jump = true;
         }
-        let idx = total - 1;
-        let target = matches[idx].start;
-        self.transport.scroll_to_position(target);
-        let snapshot = self.transport.snapshot();
-        let mut shown = self.shown.borrow_mut();
-        shown.snapshot = snapshot;
-        shown.search_query = query.to_owned();
-        shown.search_matches = matches;
-        shown.search_current = Some(idx);
-        shown.redraw();
-        (idx + 1, total)
+        self.ask(query);
+        self.take_answer();
+        self.search_count()
     }
 
     /// Moves to the next (`forward = true`) or previous (`forward = false`)
@@ -792,6 +861,7 @@ impl Live {
 
     /// Clears active search highlights and query.
     pub fn clear_search(&self) {
+        self.drop_answers();
         let mut shown = self.shown.borrow_mut();
         if shown.search_query.is_empty()
             && shown.search_matches.is_empty()
@@ -806,23 +876,31 @@ impl Live {
     }
 
     /// Clears saved scrollback history and redraws at the bottom of the screen.
+    /// The selection and the matches name lines that are gone.
     pub fn clear_scrollback(&self) {
-        self.transport.clear_scrollback();
+        if !self.transport.clear_scrollback() {
+            return;
+        }
+        self.drop_answers();
         let snapshot = self.transport.snapshot();
         let query = {
-            let shown = self.shown.borrow();
-            (!shown.search_query.is_empty()).then(|| shown.search_query.clone())
+            let mut shown = self.shown.borrow_mut();
+            shown.snapshot = snapshot;
+            shown.selection = None;
+            shown.gesture = None;
+            shown.pressed_link = None;
+            shown.search_matches.clear();
+            shown.search_current = None;
+            shown.search_jump = true;
+            shown.search_query.clone()
         };
-        let refreshed = query.as_deref().map(|q| self.transport.search(q));
-        let mut shown = self.shown.borrow_mut();
-        shown.snapshot = snapshot;
-        shown.selection = None;
-        shown.gesture = None;
-        if let Some(matches) = refreshed {
-            shown.search_current = (!matches.is_empty()).then_some(matches.len().saturating_sub(1));
-            shown.search_matches = matches;
+        if !query.is_empty() {
+            self.ask(&query);
+            if self.take_answer() {
+                return;
+            }
         }
-        shown.redraw();
+        self.shown.borrow_mut().redraw();
     }
 
     fn is_claude_code(&self) -> bool {
@@ -2746,6 +2824,136 @@ mod tests {
         live.clear_scrollback();
         assert_eq!(live.shown.borrow().snapshot.history, 0);
         assert_eq!(live.shown.borrow().snapshot.scroll_offset, 0);
+    }
+
+    use crate::terminal::{LogicalLine, Prompt};
+    use crate::transport::SearchDone;
+
+    /// A local terminal whose searches are answered when the test says so.
+    struct Held {
+        inner: InProcessTransport,
+        asked: Mutex<Vec<(String, SearchDone)>>,
+    }
+
+    impl SessionTransport for Held {
+        fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.write_user(bytes)
+        }
+        fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
+            self.inner.send_control_input(text, submit)
+        }
+        fn resize(&self, c: u16, r: u16, w: u16, h: u16) -> std::io::Result<()> {
+            self.inner.resize(c, r, w, h)
+        }
+        fn scroll(&self, lines: i32) {
+            self.inner.scroll(lines);
+        }
+        fn scroll_to_bottom(&self) {
+            self.inner.scroll_to_bottom();
+        }
+        fn snapshot(&self) -> Arc<Snapshot> {
+            self.inner.snapshot()
+        }
+        fn tail_lines(&self, max: usize) -> Vec<String> {
+            self.inner.tail_lines(max)
+        }
+        fn text_between(&self, start: Position, end: Position) -> String {
+            self.inner.text_between(start, end)
+        }
+        fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+            self.inner.program_status()
+        }
+        fn acknowledge_status(&self) {
+            self.inner.acknowledge_status();
+        }
+        fn prompt(&self) -> Prompt {
+            self.inner.prompt()
+        }
+        fn type_at_prompt(&self, line: &str) -> std::io::Result<Prompt> {
+            self.inner.type_at_prompt(line)
+        }
+        fn pid(&self) -> Option<u32> {
+            self.inner.pid()
+        }
+        fn terminate(&self) {
+            self.inner.terminate();
+        }
+        fn wait(&self) {
+            self.inner.wait();
+        }
+        fn user_input_seq(&self) -> u64 {
+            self.inner.user_input_seq()
+        }
+        fn search(&self, query: &str, done: SearchDone) {
+            self.asked.lock().unwrap().push((query.to_owned(), done));
+        }
+        fn scroll_to_position(&self, pos: Position) {
+            self.inner.scroll_to_position(pos);
+        }
+        fn clear_scrollback(&self) -> bool {
+            self.inner.clear_scrollback()
+        }
+        fn logical_line(&self, line: usize) -> Option<LogicalLine> {
+            self.inner.logical_line(line)
+        }
+    }
+
+    #[test]
+    fn a_late_answer_is_shown_after_a_wake_and_one_for_an_older_query_is_dropped() {
+        let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", "echo ab ab; read x"]);
+        options.inherit_env = false;
+        let terminal = Terminal::spawn(options, || {}).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !terminal.snapshot().text().contains("ab ab") {
+            assert!(Instant::now() < deadline, "no output");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let held = Arc::new(Held {
+            inner: InProcessTransport::new(terminal),
+            asked: Mutex::new(Vec::new()),
+        });
+        let live = Live::from_transport(
+            0,
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&held) as Arc<dyn SessionTransport>,
+            Clipboard::memory(),
+        );
+        let (wake, woken) = mpsc::channel();
+        live.set_waker(move || {
+            let _ = wake.send(());
+        });
+        let answer = |index: usize| {
+            let (query, done) = held.asked.lock().unwrap().remove(index);
+            let matches = held.inner.terminal().search(&query);
+            std::thread::spawn(move || done(matches)).join().unwrap();
+        };
+
+        assert_eq!(live.set_search("a"), (0, 0));
+        assert_eq!(live.set_search("ab"), (0, 0));
+        answer(0);
+        live.refresh();
+        assert_eq!(live.search_count(), (0, 0), "the answer for `a` is old");
+        answer(0);
+        woken.recv_timeout(Duration::from_secs(5)).expect("a wake");
+        live.refresh();
+        assert_eq!(live.search_count(), (2, 2));
+
+        // Clear drops the matches and asks again; what was on its way is old.
+        live.set_search("b");
+        live.clear_scrollback();
+        assert_eq!(live.search_count(), (0, 0));
+        answer(0);
+        live.refresh();
+        assert_eq!(live.search_count(), (0, 0));
+        answer(0);
+        live.refresh();
+        assert_eq!(live.search_count(), (2, 2));
+
+        live.clear_search();
+        live.end();
     }
 
     #[test]

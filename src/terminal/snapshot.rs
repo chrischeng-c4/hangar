@@ -178,7 +178,7 @@ pub enum MouseMode {
 }
 
 /// One match of a search query across history and screen cells (inclusive).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchMatch {
     pub start: Position,
     pub end: Position,
