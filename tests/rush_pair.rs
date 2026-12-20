@@ -752,3 +752,155 @@ fn rush_is_built_with_locked() {
         "{log}"
     );
 }
+
+// ---- Round 2 of the review: links, the lock's liveness check, and the git environment ----
+
+/// The real `git` on the test's own PATH, for the stubs that call it.
+fn real_git() -> PathBuf {
+    std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("git"))
+                .find(|candidate| candidate.is_file())
+        })
+        .expect("git on PATH")
+}
+
+#[test]
+fn a_link_in_place_of_the_work_folder_is_refused_and_nothing_is_removed() {
+    let env = Env::new("work-link");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let elsewhere = env.scratch.0.join("elsewhere");
+    fs::create_dir_all(elsewhere.join("rush/.git")).unwrap();
+    fs::write(elsewhere.join(".made-by-hangar"), "").unwrap();
+    fs::write(elsewhere.join("rush/keep.txt"), "keep").unwrap();
+    fs::create_dir_all(&env.cache).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, env.cache.join("work")).unwrap();
+    let output = env.prepare(&[]);
+    assert!(!output.status.success(), "{}", text(&output.stdout));
+    assert_eq!(
+        fs::read_to_string(elsewhere.join("rush/keep.txt")).unwrap(),
+        "keep",
+        "a folder outside the cache was removed"
+    );
+}
+
+#[test]
+fn a_link_in_place_of_the_build_folder_is_refused_and_nothing_is_removed() {
+    let env = Env::new("folder-link");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let elsewhere = env.scratch.0.join("elsewhere/rush");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("keep.txt"), "keep").unwrap();
+    fs::create_dir_all(env.cache.join("work")).unwrap();
+    fs::write(env.cache.join("work/.made-by-hangar"), "").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, env.work_folder()).unwrap();
+    let output = env.prepare(&[]);
+    assert!(!output.status.success());
+    assert_eq!(
+        fs::read_to_string(elsewhere.join("keep.txt")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn the_build_folder_has_no_changed_or_ignored_files_after_install() {
+    let env = Env::new("clean-after");
+    let output = installed_then(&env, |_| {});
+    assert_ok(&output);
+    let folder = printed_folder(&output);
+    assert_eq!(git(&folder, &["status", "--porcelain", "--ignored"]), "");
+}
+
+#[test]
+fn git_gets_the_proxy_and_certificate_variables_and_no_others() {
+    let env = Env::new("git-env");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let log = env.scratch.0.join("ls-remote-env.txt");
+    // A git that records its environment for ls-remote and fails it, so the install stops
+    // there. Other calls go to the real git.
+    write_executable(
+        &env.stub_bin().join("git"),
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" ls-remote \"*) env > '{}'; exit 128 ;;\nesac\nexec '{}' \"$@\"\n",
+            log.display(),
+            real_git().display()
+        ),
+    );
+    let output = env.run(
+        &["--prepare-rush"],
+        &[
+            ("http_proxy", "http://proxy.invalid:3128"),
+            ("HTTPS_PROXY", "http://proxy.invalid:3129"),
+            ("all_proxy", "socks5://proxy.invalid:1080"),
+            ("no_proxy", "localhost"),
+            ("SSL_CERT_FILE", "/example/ca.pem"),
+            ("SSL_CERT_DIR", "/example/certs"),
+            ("GIT_SSL_CAINFO", "/example/git-ca.pem"),
+            ("SSH_AUTH_SOCK", "/example/ssh-agent.sock"),
+            ("GIT_FOO", "not-for-git"),
+        ],
+    );
+    assert!(!output.status.success());
+    let seen = fs::read_to_string(&log).expect("git was asked for ls-remote");
+    for wanted in [
+        "http_proxy=http://proxy.invalid:3128",
+        "HTTPS_PROXY=http://proxy.invalid:3129",
+        "all_proxy=socks5://proxy.invalid:1080",
+        "no_proxy=localhost",
+        "SSL_CERT_FILE=/example/ca.pem",
+        "SSL_CERT_DIR=/example/certs",
+        "GIT_SSL_CAINFO=/example/git-ca.pem",
+    ] {
+        assert!(
+            seen.lines().any(|line| line == wanted),
+            "missing {wanted}\n{seen}"
+        );
+    }
+    for unwanted in ["SSH_AUTH_SOCK=", "GIT_FOO=", "HOME="] {
+        assert!(
+            !seen.lines().any(|line| line.starts_with(unwanted)),
+            "{unwanted} reached git\n{seen}"
+        );
+    }
+}
+
+#[test]
+fn a_lock_of_a_process_that_ps_lists_is_not_taken_over() {
+    // kill -0 fails for a process of another account, so the lock is judged with ps.
+    // The stub ps lists pid 999999 as alive, as it would for another account's process.
+    let env = Env::new("ps-lock");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    write_executable(
+        &env.stub_bin().join("ps"),
+        "#!/bin/sh\ncase \" $* \" in *\" 999999 \"*) exit 0 ;; esac\nexit 1\n",
+    );
+    fs::create_dir_all(env.cache.join(".lock")).unwrap();
+    fs::write(env.cache.join(".lock/pid"), "999999").unwrap();
+    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("another install"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(
+        env.cache.join(".lock/pid").exists(),
+        "the live lock was removed"
+    );
+}
+
+#[test]
+fn a_stale_lock_is_taken_over_without_leftovers() {
+    let env = Env::new("stale-clean");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    fs::create_dir_all(env.cache.join(".lock")).unwrap();
+    fs::write(env.cache.join(".lock/pid"), "999999").unwrap();
+    assert_ok(&env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]));
+    let leftovers: Vec<_> = fs::read_dir(&env.cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".lock"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
