@@ -52,14 +52,7 @@ cargo_in() {
 
 # clone <folder name> <ref> [<repository>], this one unless one is given.
 clone() {
-    local from=${3:-$repo}
-    require_clone_of "$from" "$work/$1"
-    [ -d "$work/$1" ] || git clone -q "$from" "$work/$1"
-    git -C "$work/$1" checkout -q "$2"
-    if [ -n "$(git -C "$work/$1" status --porcelain --untracked-files=no)" ]; then
-        echo "guard: $work/$1 has changes" >&2
-        exit 1
-    fi
+    clone_at "${3:-$repo}" "$work/$1" "$2"
 }
 
 # The processes of a real installation, by ps only. Nothing connects to them.
@@ -74,7 +67,11 @@ boxed_for() {
     local protected=$1
     shift
     below_root "$root/box"
-    (cd "$root/box" && exec env -i PATH=/usr/bin:/bin HOME="$root/box" TMPDIR="$root/box" \
+    # A new session has no controlling terminal: /dev/tty in the sandbox can
+    # only be a terminal that the trial makes.
+    (cd "$root/box" && exec "$python" -I -B -c \
+        'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+        /usr/bin/env -i PATH=/usr/bin:/bin HOME="$root/box" TMPDIR="$root/box" \
         /usr/bin/sandbox-exec -D ROOT="$root" -D HOME="$protected" -f "$fixtures/sandbox.sb" "$@")
 }
 
@@ -82,14 +79,14 @@ probe() {
     local id=rt$$ fake=$work/probe-home outside=$work/probe-outside listener victim
     local user_tmp
     user_tmp=$(cd "$(getconf DARWIN_USER_TEMP_DIR)" && pwd -P)
-    cleanup_add "$fake"
-    cleanup_add "$outside"
-    cleanup_add "/tmp/hangar-probe-$id"
-    cleanup_add "/tmp/hangar-probe-$id.sock"
-    cleanup_add "/tmp/rt-probe-$id.sock"
-    cleanup_add "$user_tmp/hangar-probe-$id"
-    cleanup_add "$user_tmp/hangar-probe-$id.sock"
-    mkdir -p "$fake" "$outside"
+    claim_new "$fake"
+    claim_new "$outside"
+    claim_new "/tmp/hangar-probe-$id"
+    claim_new "/tmp/hangar-probe-$id.sock"
+    claim_new "/tmp/rt-probe-$id.sock"
+    claim_new "$user_tmp/hangar-probe-$id"
+    claim_new "$user_tmp/hangar-probe-$id.sock"
+    mkdir "$fake" "$outside"
     cp "$fixtures/probe.py" "$root/box/probe.py"
     "$python" -I -B "$fixtures/probe.py" prepare "$fake" "$outside" "$id" "$user_tmp"
     "$python" -I -B "$fixtures/probe-outside.py" "$id" >"$work/listen.log" 2>&1 &
@@ -101,10 +98,12 @@ probe() {
         /bin/sleep 0.05
     done
     grep -q ready "$work/listen.log"
+    local tty
+    tty=$(awk '/^ready/ { print $2 }' "$work/listen.log")
     # The rules for the home folder are tried on a made-up one first, then,
     # without reading or writing it, on the real one.
     boxed_for "$fake" "$python" -I -B "$root/box/probe.py" \
-        check "$fake" "$outside" "$id" "$victim" "$root" "$user_tmp" &&
+        check "$fake" "$outside" "$id" "$victim" "$root" "$user_tmp" "$tty" &&
         boxed_for "$home" "$python" -I -B "$root/box/probe.py" real "$home" "$id" || {
         echo "the sandbox does not hold: nothing is started" >&2
         exit 1

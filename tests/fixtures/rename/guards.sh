@@ -14,6 +14,16 @@ cleanup_sweep() {
     CLEANUP_FOLDERS+=("$1")
 }
 
+# A file or folder that this script is about to make: refused when it is there
+# already, and removed at the end.
+claim_new() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        echo "guard: $1 is already there" >&2
+        return 1
+    fi
+    cleanup_add "$1"
+}
+
 # The children of a process, and theirs.
 descendants() {
     local child
@@ -71,4 +81,17 @@ require_clone_of() {
         same_repository "$repo" "$origin" && return 0
     echo "guard: $folder is not a clone of $repo" >&2
     return 1
+}
+
+# clone_at <repo> <folder> <ref>: <folder> is a clone of <repo> at <ref>. A
+# folder with changes is left as it is.
+clone_at() {
+    local repo=$1 folder=$2 ref=$3
+    require_clone_of "$repo" "$folder" || return 1
+    [ -d "$folder" ] || git clone -q "$repo" "$folder" || return 1
+    if [ -n "$(git -C "$folder" status --porcelain --untracked-files=no)" ]; then
+        echo "guard: $folder has changes" >&2
+        return 1
+    fi
+    git -C "$folder" checkout -q "$ref"
 }

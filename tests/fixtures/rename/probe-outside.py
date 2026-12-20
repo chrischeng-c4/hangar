@@ -19,7 +19,9 @@ for path in paths:
         client.connect(path)
     client, _ = server.accept()
     client.close()
-print("ready", flush=True)
+# A terminal of this process stands for one of the user.
+master, slave = os.openpty()
+print("ready", os.ttyname(slave), flush=True)
 try:
     time.sleep(120)
 finally:

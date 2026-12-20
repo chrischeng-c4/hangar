@@ -1,5 +1,6 @@
 """What a move changed: `compare.py <before> <after> [--starts log] [--resumed
-ids] [--chains map]`. One line for each difference; exit 1 when there is one.
+ids] [--chains map]`. One line for each difference; exit 1 when there is one,
+2 when an input cannot be used.
 
 The two files are `workspaces.json` before and after. --starts is the log of the
 stand-in for `claude` (JSON lines or a list), with the conversations each start
@@ -10,30 +11,47 @@ import argparse
 import json
 import sys
 
-# A key that is absent means the same as these.
-DEFAULTS = (None, False, "", {}, [], "manual", "grouped")
-FILE = ["font_size", "features", "inspector_open", "profile_index"]
-DESK = ["selected", "filter", "workspace_sort"]
-WORKSPACE = ["folder", "selected", "pinned", "tab_sort", "features",
-             "worktree_layout"]
-TAB = ["folder", "pinned", "features", "auth_source"]
+# What an absent key means. For every other key, absent is only null.
+DEFAULTS = {
+    "pinned": False, "features": {}, "tab_sort": "manual",
+    "workspace_sort": "manual", "worktree_layout": "grouped", "filter": "",
+    "inspector_open": False, "profile_index": 0, "auth_source": "native",
+    "compact": False, "configured": False, "source": "native",
+}
+
+# Every field is compared. These may differ, each for its reason.
+MAY_DIFFER = {
+    "file": {"version": "the new app writes its own version of the file"},
+    "tab": {
+        "last_status": "state of the run, not of the tab",
+        "task_summary": "state of the run, not of the tab",
+        "resume_pending": "set by the resume after the move",
+    },
+}
+# Compared by rules of their own, below.
+FILE_PARTS = {"profile", "filter", "selected", "workspaces", "workspace_sort"}
+TAB_PARTS = {"tab_id", "claude_session_id", "waiting_claude_session_id",
+             "session_name", "former_name"}
+DEFAULT_PROFILE = {"id": "default", "name": "Default"}
 
 differences = []
+
+
+class Unusable(Exception):
+    """An input that says nothing; this is no difference."""
 
 
 def differ(*words):
     differences.append(" ".join(str(word) for word in words))
 
 
-def value(item, key):
-    found = item.get(key)
-    return None if found in DEFAULTS else found
-
-
-def fields(where, keys, old, new):
-    for key in keys:
-        if value(old, key) != value(new, key):
-            differ(where, key, value(old, key), "->", value(new, key))
+def fields(where, old, new, handled=()):
+    for key in sorted(set(old) | set(new)):
+        if key in handled:
+            continue
+        a, b = (item.get(key, DEFAULTS.get(key)) for item in (old, new))
+        if a != b:
+            differ(where, key, a, "->", b)
 
 
 def named(items, name):
@@ -54,18 +72,44 @@ def order(where, old, new):
 
 
 def tab(where, old, new, chains):
-    fields(where, TAB, old, new)
-    for key in ("session_name", "former_name"):
-        # A name of a claude that ended becomes the former name.
-        if old.get(key) and old[key] not in (new.get("session_name"),
-                                             new.get("former_name")):
-            differ(where, key, old[key], "->", new.get(key))
-    ident = old.get("claude_session_id")
-    kept = {new.get("claude_session_id"), new.get("waiting_claude_session_id")}
-    if ident and ident not in kept and chains.get(ident, ident) not in kept:
-        differ(where, "lost the conversation", ident)
-    if not ident and new.get("claude_session_id"):
-        differ(where, "got a conversation", new["claude_session_id"])
+    fields(where, old, new, TAB_PARTS | set(MAY_DIFFER["tab"]))
+    # A name of a claude that ended becomes the former name.
+    names = [(t.get("session_name"), t.get("former_name")) for t in (old, new)]
+    for key, name in zip(("session_name", "former_name"), names[0]):
+        if name and name not in names[1]:
+            differ(where, key, name, "->", new.get(key))
+    for key, name in zip(("session_name", "former_name"), names[1]):
+        if name and name not in names[0]:
+            differ(where, key, "is new:", name)
+    saved = old.get("claude_session_id")
+    waiting = old.get("waiting_claude_session_id")
+    now = new.get("claude_session_id")
+    now_waiting = new.get("waiting_claude_session_id")
+
+    def forms(ident):
+        return {ident, chains.get(ident, ident)}
+
+    for ident in (saved, waiting):
+        if ident and not forms(ident) & {now, now_waiting}:
+            differ(where, "lost the conversation", ident)
+    known = {form for ident in (saved, waiting) if ident
+             for form in forms(ident)}
+    for key, ident in (("claude_session_id", now),
+                       ("waiting_claude_session_id", now_waiting)):
+        if ident and ident not in known:
+            differ(where, key, "is new:", ident)
+
+
+def unique(label, saved):
+    seen = set()
+    for desk in [saved] + saved.get("inactive", []):
+        for workspace in desk["workspaces"]:
+            for t in workspace["tabs"]:
+                ident = t.get("tab_id")
+                if ident in seen:
+                    differ(label, "has a duplicate tab_id", ident)
+                if ident:
+                    seen.add(ident)
 
 
 def tabs(where, old, new, chains):
@@ -91,12 +135,16 @@ def tabs(where, old, new, chains):
 
 
 def desks(saved):
-    every = [saved] + saved.get("inactive", [])
-    return named(every, lambda d: d.get("profile", {}).get("name", "Default"))
+    active = {k: v for k, v in saved.items() if k in FILE_PARTS}
+    every = [active] + saved.get("inactive", [])
+    return named(every, lambda d: d.get("profile", DEFAULT_PROFILE)["name"])
 
 
 def compare(before, after, chains):
-    fields("file", FILE, before, after)
+    fields("file", before, after,
+           FILE_PARTS | {"inactive"} | set(MAY_DIFFER["file"]))
+    unique("before:", before)
+    unique("after:", after)
     old_desks, new_desks = desks(before), desks(after)
     for key in sorted(set(old_desks) | set(new_desks)):
         where = f"profile {key[0]}:"
@@ -104,7 +152,10 @@ def compare(before, after, chains):
         if old is None or new is None:
             differ(where, "lost" if new is None else "added")
             continue
-        fields(where, DESK, old, new)
+        fields(where, old, new, {"profile", "workspaces"})
+        # A file without profiles is the Default profile.
+        fields(f"{where} profile", old.get("profile", DEFAULT_PROFILE),
+               new.get("profile", DEFAULT_PROFILE))
         a = named(old["workspaces"], lambda w: w["name"])
         b = named(new["workspaces"], lambda w: w["name"])
         for name in a:
@@ -116,7 +167,7 @@ def compare(before, after, chains):
         order(f"{where} workspaces", list(a), list(b))
         for name in a:
             if name in b:
-                fields(f"{where} {name[0]}", WORKSPACE, a[name], b[name])
+                fields(f"{where} {name[0]}", a[name], b[name], {"tabs"})
                 tabs(f"{where} {name[0]}", a[name]["tabs"], b[name]["tabs"],
                      chains)
 
@@ -124,13 +175,13 @@ def compare(before, after, chains):
 def resumes(starts, required, chains):
     seen = set()
     for start in starts:
-        ident = start.get("resume")
+        ident = start["resume"]
         if not ident:
             continue
         end = chains.get(ident, ident)
         if end in seen:
             differ("resumed twice:", ident)
-        if start.get("open"):
+        if start["open"]:
             differ("resumed while it was open:", ident, start["open"])
         seen.add(end)
     for ident in required:
@@ -141,10 +192,21 @@ def resumes(starts, required, chains):
 def read(path):
     with open(path) as file:
         text = file.read()
+    if not text.strip():
+        raise Unusable(f"{path} is empty")
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def read_starts(path):
+    starts = read(path)
+    if isinstance(starts, dict):
+        starts = [starts]
+    if not starts or not all("resume" in s and "open" in s for s in starts):
+        raise Unusable(f"{path} is no log of starts")
+    return starts
 
 
 def main():
@@ -154,12 +216,14 @@ def main():
     for option in ("--starts", "--resumed", "--chains"):
         parser.add_argument(option)
     args = parser.parse_args()
-    chains = read(args.chains) if args.chains else {}
-    compare(read(args.before), read(args.after), chains)
-    starts = read(args.starts) if args.starts else []
-    if isinstance(starts, dict):
-        starts = [starts]
-    resumes(starts, read(args.resumed) if args.resumed else [], chains)
+    try:
+        chains = read(args.chains) if args.chains else {}
+        compare(read(args.before), read(args.after), chains)
+        starts = read_starts(args.starts) if args.starts else []
+        resumes(starts, read(args.resumed) if args.resumed else [], chains)
+    except (Unusable, OSError, ValueError, KeyError, TypeError) as error:
+        print(f"cannot compare: {error!r}", file=sys.stderr)
+        return 2
     for line in differences:
         print(line)
     return 1 if differences else 0

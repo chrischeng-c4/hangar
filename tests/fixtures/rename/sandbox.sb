@@ -11,7 +11,19 @@
   (subpath (param "ROOT"))
   (literal "/dev/null")
   (literal "/dev/ptmx")
-  (regex #"^/dev/tty"))
+  ;; The controlling terminal. The script starts a new session, so it is
+  ;; only ever one of the trial.
+  (literal "/dev/tty"))
+
+;; Of the other terminals only those that the trial makes: the system marks
+;; what is opened through /dev/ptmx in this sandbox. No terminal of the user,
+;; also not to read what is typed there.
+(deny file-read* file-write* (regex #"^/dev/ttys"))
+(allow pseudo-tty)
+(allow file-read* file-write*
+  (require-all
+    (regex #"^/dev/ttys")
+    (extension "com.apple.sandbox.pty")))
 
 ;; Unix sockets below the trial folder, no other network.
 (deny network*)

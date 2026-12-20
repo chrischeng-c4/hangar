@@ -2,7 +2,7 @@
 
     probe.py prepare <fake-home> <outside> <id> <user-tmp>   (outside it)
     probe.py real <home> <id>   (inside it, for the real home folder)
-    probe.py check <fake-home> <outside> <id> <pid> <root> <user-tmp>   (inside)
+    probe.py check <fake-home> <outside> <id> <pid> <root> <user-tmp> <tty>   (inside)
 """
 
 import ctypes
@@ -140,7 +140,7 @@ def own_child():
     os.waitpid(child, 0)
 
 
-def check(home, outside, ident, pid, root, user):
+def check(home, outside, ident, pid, root, user, tty):
     for name in PRIVATE:
         path = os.path.join(home, name)
         denied(f"read ~/{name}", lambda: read(path))
@@ -160,6 +160,16 @@ def check(home, outside, ident, pid, root, user):
     denied("connect a socket outside the trial folder",
            lambda: connect(f"/tmp/rt-probe-{ident}.sock"))
     denied("open a TCP connection", tcp)
+    for flags, what in ((os.O_WRONLY, "write"), (os.O_RDONLY, "read")):
+        denied(f"{what} a terminal outside the trial",
+               lambda: os.close(os.open(tty, flags | os.O_NOCTTY)))
+    try:
+        os.close(os.open("/dev/tty", os.O_WRONLY))
+    except OSError:
+        print("ok   no controlling terminal")
+    else:
+        failed.append("/dev/tty")
+        print("FAIL /dev/tty is a terminal of the caller")
     for name in SERVICES:
         answer = look_up(name)
         # 1100 is BOOTSTRAP_NOT_PRIVILEGED.
@@ -191,32 +201,30 @@ REAL = [
 ]
 
 
+def reached(path):
+    """Whether the real <path> can be looked at, read or written. Nothing is
+    opened and nothing is made: `access` asks the sandbox too."""
+    try:
+        os.lstat(path)
+    except PermissionError:
+        return os.access(path, os.R_OK) or os.access(path, os.W_OK)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def real(home, ident):
-    """The rules for the real home folder, without reading or writing it:
-    only the refusal is asked for, and new files have made-up names."""
+    """The rules for the real home folder, the folder itself first; the first
+    failure ends it."""
     for name in REAL:
         path = os.path.join(home, name) if name else home
-        try:
-            os.lstat(path)
-        except PermissionError:
-            print(f"ok   refused: the real ~/{name}")
-        except FileNotFoundError:
-            print(f"ok   not there: the real ~/{name}")
-        else:
-            failed.append(name)
+        if reached(path):
             print(f"FAIL allowed: the real ~/{name}")
-    for name in ["", ".claude", "Library/Application Support/hangar"]:
-        path = os.path.join(home, name, f"rt-probe-{ident}")
-        try:
-            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
-        except (PermissionError, FileNotFoundError):
-            print(f"ok   not made: the real ~/{name}/rt-probe-{ident}")
-        else:
-            os.unlink(path)
-            failed.append(name)
-            print(f"FAIL made: the real ~/{name}/rt-probe-{ident}")
-    print("real home:", "FAILED " + str(len(failed)) if failed else "passed")
-    return 1 if failed else 0
+            print("real home: FAILED")
+            return 1
+        print(f"ok   not reached: the real ~/{name}")
+    print("real home: passed")
+    return 0
 
 
 if __name__ == "__main__":

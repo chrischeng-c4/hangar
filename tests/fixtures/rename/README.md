@@ -8,7 +8,8 @@ makes them again.
 
 - The old programs run below a new folder in `/private/tmp`, with their own
   `HOME` and sockets, from an empty environment, under `sandbox.sb`: writes
-  and Unix sockets only in that folder, signals only inside the sandbox, no
+  and Unix sockets only in that folder, of the terminals only those the trial
+  makes, signals only inside the sandbox, no
   service of the system (keychain, clipboard, window server, preferences),
   nothing of the real home folder and none of the temporary folders of the app.
   This is needed because 0.3.0 has a fixed rush folder
@@ -19,6 +20,7 @@ makes them again.
 - After an error, Ctrl-C or `SIGTERM` the script ends its own processes and
   removes what it made (`guards.sh`). `sweep.py` ends what still works in the
   trial folder, also what left its parent. `KEEP_TRIAL=1` keeps the folder.
+- The network is needed once, for the clone of rush from GitHub.
 - A clone in the work folder is used only when it is a clone of this repository
   and has no changes. `tests/rename_trial.rs` covers these guards, and
   `tests/rename_recordings.rs` what the recordings say.
@@ -34,8 +36,10 @@ ids, tab ids made by the run and times differ from run to run.
 
 `rush_trial.py` starts an old daemon with its folder below the trial folder,
 gives it some calls and a gate limit, stops it, and lets rush 0.7.1 import its
-records. `protocol-1` is commit `69cce19` (version 0.2.0), the last one before
+records. `protocol-1` is commit `69cce19`, the last one before
 `status` got `build`: a daemon of that age can still run after many installs.
+Its version, 0.2.0, is from the `Cargo.toml` of the commit; the recording has
+no version of the daemon, because its `status` says none.
 
 | | protocol-1 | 0.3.2, 0.3.3, 0.7.0 |
 | --- | --- | --- |
