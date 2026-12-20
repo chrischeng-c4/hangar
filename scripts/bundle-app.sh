@@ -13,6 +13,7 @@ set -euo pipefail
 #   bundle-app.sh --print-target-dirs Print HANGAR_TARGET_DIR and RUSH_TARGET_DIR for this checkout, then exit (no build)
 #   bundle-app.sh --print-sign-identity Print the signing identity that would be used, or "adhoc", then exit (no build)
 #   bundle-app.sh --sign-only <path> [--identifier <id>] Sign <path> (an app bundle or binary) with the signing identity, then exit (no build)
+#   bundle-app.sh --prepare-rush     Fetch and check the Rush source of rush.pair, print its folder, then exit (no build)
 #
 # Signing: Hangar.app and rush are signed with a stable code-signing identity, so macOS keeps the
 # privacy grants (TCC) across rebuilds. The default identity is "Hangar Local Signing". Create it once
@@ -30,8 +31,10 @@ set -euo pipefail
 #
 # Environment overrides:
 #   HANGAR_DIR        Path to hangar repo (auto-detected when run from hangar/scripts/)
-#   RUSH_SHA          Required Rush revision (default: Rush checkout HEAD)
-#   RUSH_DIR          Path to rush repo (defaults to sibling of HANGAR_DIR)
+#   RUSH_DIR          Build this Rush checkout instead of the paired one (development; the pair is said to be overridden)
+#   RUSH_SHA          Build this Rush commit instead of the paired one (development; the tag is not checked)
+#   RUSH_REMOTE       Rush repository to fetch from (default: https://github.com/chrischeng-c4/rush.git)
+#   HANGAR_RUSH_CACHE Folder of the fetched Rush copies (default: ~/Library/Caches/hangar/rush)
 #   HANGAR_TARGET_DIR Cargo target dir for hangar (default: per checkout, see above)
 #   RUSH_TARGET_DIR   Cargo target dir for rush (default: per hangar checkout, see above)
 #   CARGO_BUILD_JOBS  Parallel rustc jobs (default: 2)
@@ -71,7 +74,21 @@ checkout_id() {
     printf '%s-%s\n' "$repo" "$name"
 }
 
-RUSH_DIR="${RUSH_DIR:-$(dirname "$HANGAR_DIR")/rush}"
+# Rush comes from the pair in rush.pair (see docs/rush-upgrade.md). RUSH_DIR is only set for development.
+RUSH_DIR="${RUSH_DIR:-}"
+RUSH_REMOTE="${RUSH_REMOTE:-https://github.com/chrischeng-c4/rush.git}"
+RUSH_CACHE_DIR="${HANGAR_RUSH_CACHE:-$HOME/Library/Caches/hangar/rush}"
+PAIR_FILE="$HANGAR_DIR/rush.pair"
+RUSH_STAGE_DIR=""
+RUSH_LOCK_FILE=""
+RUSH_LOCK_HELD=0
+RUSH_LOCK_WAIT="${HANGAR_RUSH_LOCK_WAIT:-60}"
+RUSH_BARE=""
+RUSH_SRC=""
+PREPARE_RUSH=0
+# The Hangar version, from its Cargo.toml. From 0.7.0 on it is also the Rush version.
+APP_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$HANGAR_DIR/Cargo.toml" 2>/dev/null | head -n 1 || true)"
+APP_VERSION="${APP_VERSION:-0.2.0}"
 CHECKOUT_ID="$(checkout_id "$HANGAR_DIR")"
 HANGAR_TARGET_DIR="${HANGAR_TARGET_DIR:-/tmp/cargo-target/$CHECKOUT_ID}"
 RUSH_TARGET_DIR="${RUSH_TARGET_DIR:-/tmp/cargo-target/rush-for-$CHECKOUT_ID}"
@@ -128,6 +145,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --print-sign-identity)
             PRINT_SIGN_IDENTITY=1
+            shift
+            ;;
+        --prepare-rush)
+            PREPARE_RUSH=1
             shift
             ;;
         --sign-only)
@@ -281,7 +302,7 @@ require_target_dir() {
 # in the target folder.
 require_build_dir() {
     local report dir
-    report="$(cd "$1" && CARGO_TARGET_DIR="$2" cargo metadata --no-deps --format-version 1)"
+    report="$(cd "$1" && CARGO_TARGET_DIR="$2" cargo metadata --no-deps --format-version 1 9>&-)"
     dir="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("build_directory") or "")' <<<"$report")"
     if [[ -n "$dir" ]]; then
         require_target_dir "$dir"
@@ -301,6 +322,12 @@ fi
 WORK_TMP="$(mktemp -d /tmp/hangar-bundle.XXXXXX)"
 cleanup() {
     rm -rf "$WORK_TMP"
+    if [[ -n "$RUSH_STAGE_DIR" ]]; then
+        rm -rf "$RUSH_STAGE_DIR"
+    fi
+    if [[ "$RUSH_LOCK_HELD" -eq 1 ]]; then
+        exec 9>&-
+    fi
 }
 trap cleanup EXIT
 
@@ -623,36 +650,311 @@ if [[ -n "$ICON_ONLY_OUT" ]]; then
     exit 0
 fi
 
+fail() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+# Succeeds when version $1 is at least version $2. Both are X.Y.Z.
+version_at_least() {
+    local a b c x y z
+    IFS=. read -r a b c <<<"$1"
+    IFS=. read -r x y z <<<"$2"
+    if (( a != x )); then
+        if (( a > x )); then return 0; else return 1; fi
+    fi
+    if (( b != y )); then
+        if (( b > y )); then return 0; else return 1; fi
+    fi
+    if (( c >= z )); then return 0; else return 1; fi
+}
+
+# Reads PAIR_TAG and PAIR_COMMIT from rush.pair.
+read_pair_file() {
+    local key value
+    PAIR_TAG=""
+    PAIR_COMMIT=""
+    [[ -f "$PAIR_FILE" ]] || fail "rush.pair not found at $PAIR_FILE"
+    while IFS='=' read -r key value || [[ -n "$key" ]]; do
+        case "$key" in
+            "" | \#*) ;;
+            tag) PAIR_TAG="$value" ;;
+            commit) PAIR_COMMIT="$value" ;;
+            *) fail "unknown line in rush.pair: $key" ;;
+        esac
+    done < "$PAIR_FILE"
+    [[ "$PAIR_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "rush.pair has no valid tag"
+    [[ "$PAIR_COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "rush.pair has no full commit id"
+}
+
+# The proxy and certificate settings that git needs behind a proxy. These are the only variables from the
+# caller's environment that reach git.
+RGIT_PASS=(http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY \
+    SSL_CERT_FILE SSL_CERT_DIR GIT_SSL_CAINFO)
+
+# Every git call of the Rush cache goes through here. The system and user configuration are not read,
+# and neither are the programs that a repository names: no hooks, no fsmonitor. No prompts.
+rgit() {
+    local pass=() name
+    for name in "${RGIT_PASS[@]}"; do
+        if [[ -n "${!name+x}" ]]; then
+            pass+=("$name=${!name}")
+        fi
+    done
+    env -i PATH="$PATH" LANG=C ${pass[@]+"${pass[@]}"} \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@" 9>&-
+}
+
+# Fails unless the checkout $1 has no changed, untracked or ignored files. A git that cannot report
+# its status fails the check; it is never taken for a clean tree.
+git_clean() {
+    local changed
+    changed="$(rgit -C "$1" status --porcelain --ignored)" || fail "git status failed in $1"
+    [[ -z "$changed" ]] || fail "$1 has changed or ignored files"
+}
+
+# Prints the commit that tag $1 points to on the remote: the peeled commit of an annotated tag, or
+# the tag itself. Returns 1 when the remote has no such tag and 2 when the remote cannot be reached.
+remote_tag_commit() {
+    local tag="$1" listing sha ref peeled="" plain=""
+    listing="$(rgit ls-remote --tags "$RUSH_REMOTE" "refs/tags/$tag*" 2>/dev/null)" || return 2
+    # The trailing * also lists the peeled line of an annotated tag. Only the exact names are used.
+    while IFS=$'\t' read -r sha ref; do
+        case "$ref" in
+            "refs/tags/$tag^{}") peeled="$sha" ;;
+            "refs/tags/$tag") plain="$sha" ;;
+        esac
+    done <<<"$listing"
+    if [[ -n "$peeled" ]]; then
+        echo "$peeled"
+    elif [[ -n "$plain" ]]; then
+        echo "$plain"
+    else
+        return 1
+    fi
+}
+
+# Fails when the remote's tag $1 does not point to commit $2. Returns 2 when the remote cannot be reached.
+check_remote_tag() {
+    local tag="$1" commit="$2" found status=0
+    found="$(remote_tag_commit "$tag")" || status=$?
+    case "$status" in
+        0)
+            [[ "$found" == "$commit" ]] || fail "tag $tag points to $found, not $commit: the Rush tag was moved"
+            ;;
+        1) fail "tag $tag is not on $RUSH_REMOTE" ;;
+        *) return 2 ;;
+    esac
+}
+
+# Takes the lock of the Rush cache: lockf holds the file .lock for the whole run. A second install waits up to
+# RUSH_LOCK_WAIT seconds, then stops with a message. The system releases the lock when the process ends, also
+# after a crash, so no lock can be left behind. The file is kept; it is never removed.
+acquire_rush_lock() {
+    local status=0
+    RUSH_LOCK_FILE="$RUSH_CACHE_DIR/.lock"
+    if [[ -L "$RUSH_LOCK_FILE" || ( -e "$RUSH_LOCK_FILE" && ! -f "$RUSH_LOCK_FILE" ) ]]; then
+        fail "$RUSH_LOCK_FILE is not a file; remove it and try again"
+    fi
+    exec 9>>"$RUSH_LOCK_FILE" || fail "cannot open $RUSH_LOCK_FILE"
+    /usr/bin/lockf -s -t "$RUSH_LOCK_WAIT" 9 || status=$?
+    case "$status" in
+        0) ;;
+        75) fail "another install is using the Rush cache ($RUSH_LOCK_FILE); wait for it to finish" ;;
+        *) fail "cannot take the Rush cache lock ($RUSH_LOCK_FILE): lockf exited $status" ;;
+    esac
+    RUSH_LOCK_HELD=1
+}
+
+# The bare repository holds the objects only. Its configuration is written again on every run, so no
+# setting left by an earlier run is used.
+prepare_bare_repo() {
+    if [[ ! -f "$RUSH_BARE/HEAD" ]]; then
+        rm -rf "$RUSH_BARE"
+        rgit init -q --bare --template= "$RUSH_BARE" || fail "cannot create the Rush cache at $RUSH_BARE"
+    fi
+    require_own_dir "$RUSH_BARE"
+    rm -rf "$RUSH_BARE/hooks"
+    printf '[core]\n\trepositoryformatversion = 0\n\tbare = true\n' > "$RUSH_BARE/config"
+}
+
+# Fails when a Cargo configuration file above the build folder $1 would change the build. The home folder
+# is not checked: its configuration belongs to the user.
+check_no_cargo_config() {
+    local dir
+    dir="$(dirname "$1")"
+    while [[ "$dir" != "/" && "$dir" != "." && "$dir" != "$HOME" ]]; do
+        if [[ -e "$dir/.cargo/config.toml" || -e "$dir/.cargo/config" ]]; then
+            fail "$dir/.cargo would change the Rush build; move it away and try again"
+        fi
+        dir="$(dirname "$dir")"
+    done
+}
+
+# Removes the .new.* folders that an interrupted install left in the folder $1. Only folders of this user that
+# are not links are removed. Called with the lock held.
+clear_new_folders() {
+    local entry
+    for entry in "$1"/.new.*; do
+        if [[ -L "$entry" || ! -d "$entry" ]]; then
+            continue
+        fi
+        if [[ "$(/usr/bin/stat -f '%u' "$entry")" == "$(id -u)" ]]; then
+            rm -rf "$entry"
+        fi
+    done
+}
+
+# Makes a new build folder at $RUSH_CACHE_DIR/work/rush from the cache and checks that its HEAD is commit $1.
+# The folder is made beside its final name, under work/.new.*, and is put in place only after all checks have
+# passed, so an interrupted install never leaves a folder at work/rush. The folder that an earlier run made is
+# removed first. The folder is marked by .git/hangar-made, which git status does not report. A folder without
+# that mark, or a link in its place, is refused, and nothing is removed.
+make_work_folder() {
+    local commit="$1" work folder tmp clone head
+    work="$RUSH_CACHE_DIR/work"
+    folder="$work/rush"
+    if [[ -L "$work" ]]; then
+        fail "$work is a link; remove it and try again"
+    fi
+    require_own_dir "$work"
+    clear_new_folders "$work"
+    if [[ -L "$folder" ]]; then
+        fail "$folder is a link; remove it and try again"
+    fi
+    if [[ -e "$folder" ]]; then
+        [[ -f "$folder/.git/hangar-made" && ! -L "$folder/.git/hangar-made" ]] \
+            || fail "$folder was not made by hangar; remove it and try again"
+        rm -rf "$folder"
+    fi
+    check_no_cargo_config "$folder"
+    tmp="$(mktemp -d "$work/.new.XXXXXX")" || fail "cannot make a build folder in $work"
+    clone="$tmp/rush"
+    rgit clone -q --no-local --no-checkout --template= "$RUSH_BARE" "$clone" || fail "cannot make the build folder $clone"
+    : > "$clone/.git/hangar-made"
+    rgit -C "$clone" checkout -q --detach "$commit" || fail "cannot check out $commit in $clone"
+    head="$(rgit -C "$clone" rev-parse HEAD)" || fail "git rev-parse failed in $clone"
+    [[ "$head" == "$commit" ]] || fail "$clone is at $head, not $commit"
+    git_clean "$clone"
+    mv "$clone" "$folder" || fail "cannot put the build folder at $folder"
+    rm -rf "$tmp"
+    require_own_dir "$folder"
+    RUSH_SRC="$folder"
+}
+
+# Makes the cache hold commit $1 as checked, and makes a fresh build folder of it. The tag $2 is checked
+# against the remote when it is given. A commit that was checked before is used without a network.
+prepare_rush_source() {
+    local commit="$1" tag="$2" have=0 status=0
+    require_own_dir "$RUSH_CACHE_DIR"
+    RUSH_BARE="$RUSH_CACHE_DIR/rush.git"
+    acquire_rush_lock
+    prepare_bare_repo
+    if rgit -C "$RUSH_BARE" show-ref --verify --quiet "refs/hangar/$commit" \
+        && rgit -C "$RUSH_BARE" cat-file -e "$commit^{commit}" 2>/dev/null; then
+        have=1
+    fi
+    if [[ "$have" -eq 0 ]]; then
+        echo "==> Fetching Rush commit $commit from $RUSH_REMOTE..." >&2
+        rgit -C "$RUSH_BARE" fetch -q --depth 1 "$RUSH_REMOTE" "$commit" \
+            || fail "cannot fetch commit $commit from $RUSH_REMOTE; nothing was replaced"
+        rgit -C "$RUSH_BARE" cat-file -e "$commit^{commit}" || fail "the fetched commit $commit is missing"
+    fi
+    if [[ -n "$tag" ]]; then
+        check_remote_tag "$tag" "$commit" || status=$?
+        if [[ "$status" -eq 2 ]]; then
+            if [[ "$have" -eq 0 ]]; then
+                fail "cannot reach $RUSH_REMOTE to check tag $tag; nothing was replaced"
+            fi
+            echo "==> Rush remote not reached; using the commit checked before" >&2
+        fi
+    fi
+    rgit -C "$RUSH_BARE" update-ref "refs/hangar/$commit" "$commit" || fail "cannot record commit $commit"
+    rgit -C "$RUSH_BARE" update-ref refs/heads/rush-pair "$commit" || fail "cannot record commit $commit"
+    rgit -C "$RUSH_BARE" symbolic-ref HEAD refs/heads/rush-pair || fail "cannot set HEAD of the Rush cache"
+    make_work_folder "$commit"
+}
+
+# Sets RUSH_COMMIT_EXPECT and RUSH_TAG_EXPECT (empty when the tag is not checked), and says when the
+# pair is overridden for development.
+plan_rush() {
+    local head dirty
+    if [[ -n "$RUSH_DIR" ]]; then
+        [[ -f "$RUSH_DIR/Cargo.toml" ]] || fail "Rush Cargo.toml not found at $RUSH_DIR/Cargo.toml"
+        dirty="$(rgit -C "$RUSH_DIR" status --porcelain)" || fail "git status failed in $RUSH_DIR"
+        [[ -z "$dirty" ]] || fail "commit or isolate Rush changes before release"
+        if [[ -n "${RUSH_SHA:-}" ]]; then
+            RUSH_COMMIT_EXPECT="$RUSH_SHA"
+        else
+            head="$(rgit -C "$RUSH_DIR" rev-parse HEAD)" || fail "git rev-parse failed in $RUSH_DIR"
+            RUSH_COMMIT_EXPECT="$head"
+        fi
+        RUSH_TAG_EXPECT=""
+        echo "==> Rush pair overridden by RUSH_DIR=$RUSH_DIR: commit $RUSH_COMMIT_EXPECT, the tag is not checked" >&2
+        return
+    fi
+    read_pair_file
+    RUSH_COMMIT_EXPECT="$PAIR_COMMIT"
+    RUSH_TAG_EXPECT="$PAIR_TAG"
+    if version_at_least "$APP_VERSION" 0.7.0 && [[ "$PAIR_TAG" != "v$APP_VERSION" ]]; then
+        fail "rush.pair names $PAIR_TAG, but from Hangar 0.7.0 on the Rush tag is v$APP_VERSION"
+    fi
+    if [[ -n "${RUSH_SHA:-}" ]]; then
+        RUSH_COMMIT_EXPECT="$RUSH_SHA"
+        RUSH_TAG_EXPECT=""
+        echo "==> Rush pair overridden by RUSH_SHA=$RUSH_SHA: the tag is not checked" >&2
+    fi
+    [[ "$RUSH_COMMIT_EXPECT" =~ ^[0-9a-f]{40}$ ]] || fail "RUSH_SHA is not a full commit id"
+}
+
+# Which Rush revision and tag the build must have. The fetch happens only when Rush is built.
+RUSH_COMMIT_EXPECT=""
+RUSH_TAG_EXPECT=""
+if [[ "$APP_ONLY" -eq 0 || "$PREPARE_RUSH" -eq 1 ]]; then
+    plan_rush
+fi
+if [[ "$PREPARE_RUSH" -eq 1 ]]; then
+    if [[ -n "$RUSH_DIR" ]]; then
+        echo "$RUSH_DIR"
+    else
+        prepare_rush_source "$RUSH_COMMIT_EXPECT" "$RUSH_TAG_EXPECT"
+        echo "$RUSH_SRC"
+    fi
+    exit 0
+fi
+
 # Decide the signing identity once, before the long build, so a missing identity warns early.
 resolve_sign_identity
 
 # 1. Build Rush (unless --skip-build or an app-only channel)
 if [[ "$APP_ONLY" -eq 0 ]]; then
     if [[ "$SKIP_BUILD" -eq 0 ]]; then
-        if [[ ! -f "$RUSH_DIR/Cargo.toml" ]]; then
-            echo "error: Rush Cargo.toml not found at $RUSH_DIR/Cargo.toml" >&2
-            exit 1
+        if [[ -n "$RUSH_DIR" ]]; then
+            RUSH_SRC="$RUSH_DIR"
+        else
+            prepare_rush_source "$RUSH_COMMIT_EXPECT" "$RUSH_TAG_EXPECT"
         fi
-        require_build_dir "$RUSH_DIR" "$RUSH_TARGET_DIR"
-        echo "==> Building rush (release, target-dir: $RUSH_TARGET_DIR)..."
-        (cd "$RUSH_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSH_TARGET_DIR")
+        [[ -f "$RUSH_SRC/Cargo.toml" ]] || fail "Rush Cargo.toml not found at $RUSH_SRC/Cargo.toml"
+        require_build_dir "$RUSH_SRC" "$RUSH_TARGET_DIR"
+        echo "==> Building rush ${RUSH_TAG_EXPECT:-overridden} at $RUSH_COMMIT_EXPECT (release, target-dir: $RUSH_TARGET_DIR)..."
+        (cd "$RUSH_SRC" && cargo build "${CARGO_FLAGS[@]}" --locked --target-dir "$RUSH_TARGET_DIR" 9>&-)
     fi
 
     RUSH_BIN="$RUSH_TARGET_DIR/release/rush"
     if [[ ! -x "$RUSH_BIN" ]]; then
-        echo "error: built rush binary missing at $RUSH_BIN" >&2
-        exit 1
+        fail "built rush binary missing at $RUSH_BIN"
     fi
 fi
 
 # Validate Rush, but install it only after the app has been built and signed. The channels that
 # leave Rush alone use the revision that is already installed.
 if [[ "$APP_ONLY" -eq 0 ]]; then
-    export HANGAR_RUSH_SHA="${RUSH_SHA:-$(git -C "$RUSH_DIR" rev-parse HEAD)}"
-    if [[ -d "$RUSH_DIR" && -n "$(git -C "$RUSH_DIR" status --porcelain)" ]]; then
-        echo "error: commit or isolate Rush changes before release" >&2
-        exit 1
-    fi
+    export HANGAR_RUSH_SHA="$RUSH_COMMIT_EXPECT"
+    export HANGAR_RUSH_TAG="$RUSH_TAG_EXPECT"
+    RUSH_EXPECT_VERSION=""
+    if [[ -n "$RUSH_TAG_EXPECT" ]]; then RUSH_EXPECT_VERSION="${RUSH_TAG_EXPECT#v}"; fi
+    export RUSH_EXPECT_VERSION
 elif [[ -n "${RUSH_SHA:-}" ]]; then
     export HANGAR_RUSH_SHA="$RUSH_SHA"
 elif [[ -s "$HOME/.local/bin/rush.sha" ]]; then
@@ -662,11 +964,19 @@ fi
 # The report is read whole first: a reader that stops early would end the program with SIGPIPE.
 validate_rush() {
     local report
-    report="$("$1" --version --json)"
+    report="$("$1" --version --json 9>&-)"
     python3 -c 'import json,os,sys
 b=json.load(sys.stdin)
-if b.get("git_sha")!=os.environ["HANGAR_RUSH_SHA"] or b.get("dirty") is not False or b.get("protocol_version")!=2:
-    sys.exit("Rush build mismatch or dirty tree")' <<<"$report"
+want=os.environ["HANGAR_RUSH_SHA"]
+version=os.environ.get("RUSH_EXPECT_VERSION","")
+if b.get("git_sha")!=want:
+    sys.exit("Rush revision mismatch: expected %s, built %s" % (want, b.get("git_sha")))
+if version and b.get("version")!=version:
+    sys.exit("Rush version mismatch: expected %s, built %s" % (version, b.get("version")))
+if b.get("dirty") is not False:
+    sys.exit("Rush build is dirty: commit or remove the changes first")
+if b.get("protocol_version")!=2:
+    sys.exit("Rush protocol version mismatch")' <<<"$report"
 }
 if [[ "$APP_ONLY" -eq 0 ]]; then
     validate_rush "$RUSH_BIN"
@@ -680,7 +990,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     fi
     require_build_dir "$HANGAR_DIR" "$HANGAR_TARGET_DIR"
     echo "==> Building hangar (release, target-dir: $HANGAR_TARGET_DIR)..."
-    (cd "$HANGAR_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$HANGAR_TARGET_DIR")
+    (cd "$HANGAR_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$HANGAR_TARGET_DIR" 9>&-)
 fi
 
 HANGAR_BIN="$HANGAR_TARGET_DIR/release/hangar"
@@ -689,11 +999,15 @@ if [[ ! -x "$HANGAR_BIN" ]]; then
     exit 1
 fi
 
-HANGAR_REPORT="$("$HANGAR_BIN" --version --json)"
+HANGAR_REPORT="$("$HANGAR_BIN" --version --json 9>&-)"
 python3 -c 'import json,os,sys
+report=json.load(sys.stdin)
 want=os.environ.get("HANGAR_RUSH_SHA")
-if want and json.load(sys.stdin).get("expected_rush_sha")!=want:
-    sys.exit("Hangar does not match the requested Rush build")' <<<"$HANGAR_REPORT"
+tag=os.environ.get("HANGAR_RUSH_TAG")
+if want and report.get("expected_rush_sha")!=want:
+    sys.exit("Hangar does not match the requested Rush build")
+if tag and report.get("expected_rush_tag")!=tag:
+    sys.exit("Hangar does not match the requested Rush tag")' <<<"$HANGAR_REPORT"
 
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"
@@ -706,8 +1020,6 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 # Write Info.plist
-APP_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$HANGAR_DIR/Cargo.toml" | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.2.0}"
 APP_SHA="$(GIT_CONFIG_GLOBAL=/dev/null git -C "$HANGAR_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cat > "$CONTENTS_DIR/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>

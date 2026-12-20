@@ -266,6 +266,29 @@ fn the_build_folder_of_rush_is_looked_at_too() {
     let scratch = Scratch::new("build-rush");
     scratch.folder("rush-source", 0o755);
     fs::write(scratch.0.join("rush-source/Cargo.toml"), "").unwrap();
+    // RUSH_DIR must be a clean git checkout, as the script requires.
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(scratch.0.join("rush-source"))
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap()
+            .success())
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&[
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+    ]);
     let open = scratch.folder("intermediate", 0o777);
     scratch.folder(".cargo", 0o755);
     scratch.folder(".cargo/bin", 0o755);

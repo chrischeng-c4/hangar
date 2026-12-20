@@ -39,7 +39,7 @@ pub fn default_control_socket_path() -> PathBuf {
 
 /// Takes the answer of a search. It is dropped without a call when a newer
 /// search of the same transport replaces it before it starts.
-pub type SearchDone = Box<dyn FnOnce(Vec<SearchMatch>) + Send>;
+pub type SearchDone = Box<dyn FnOnce(Option<Vec<SearchMatch>>) + Send>;
 
 /// Abstract transport to a single running terminal session.
 ///
@@ -119,7 +119,7 @@ pub trait SessionTransport: Send + Sync {
     fn search(&self, query: &str, done: SearchDone);
 
     /// Scrolls the viewport so `pos` is visible.
-    fn scroll_to_position(&self, pos: Position);
+    fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch>;
 
     /// Clears scrollback history. False when it was not cleared.
     fn clear_scrollback(&self) -> bool;
@@ -245,11 +245,11 @@ impl SessionTransport for InProcessTransport {
     }
 
     fn search(&self, query: &str, done: SearchDone) {
-        done(self.terminal.search(query));
+        done(Some(self.terminal.search(query)));
     }
 
-    fn scroll_to_position(&self, pos: Position) {
-        self.terminal.scroll_to_position(pos);
+    fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
+        self.terminal.scroll_to_match(query, found)
     }
 
     fn clear_scrollback(&self) -> bool {

@@ -13,8 +13,9 @@ use alacritty_terminal::vte::ansi::{
 
 use super::prompt::Marks;
 use super::snapshot::{
-    Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
-    LineSpan, LinkRun, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
+    fold, search_needle, Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus,
+    KeyboardFlags, LineSpan, LinkRun, LogicalLine, MouseMode, Position, SearchMatch, Size,
+    Snapshot,
 };
 use super::status::{self, ProgramStatus, Records, Signal};
 
@@ -203,6 +204,37 @@ impl KeyboardStack {
 pub(super) const MAX_MATCHES: usize = 1000;
 /// A longer query matches nothing. It bounds the work of one search.
 pub(super) const MAX_QUERY_CHARS: usize = 1000;
+
+fn bounded_needle(query: &str) -> Option<(Vec<char>, bool)> {
+    if query.chars().nth(MAX_QUERY_CHARS).is_some() {
+        return None;
+    }
+    search_needle(query)
+}
+
+/// The matches in one line, from its start.
+fn matches_in(logical: &LogicalLine, needle: &[char], case_sensitive: bool) -> Vec<SearchMatch> {
+    let mut haystack = Vec::new();
+    let mut char_to_cell = Vec::new();
+    for (cell_idx, character) in logical.text.chars().enumerate() {
+        fold(character, case_sensitive, &mut haystack);
+        char_to_cell.resize(haystack.len(), cell_idx);
+    }
+    let mut matches = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        if haystack[i..i + needle.len()] == *needle {
+            matches.push(SearchMatch {
+                start: logical.cells[char_to_cell[i]].0,
+                end: logical.cells[char_to_cell[i + needle.len() - 1]].1,
+            });
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
 
 pub(super) struct Screen {
     term: Term<Events>,
@@ -615,24 +647,12 @@ impl Screen {
     /// (case-insensitive unless `query` contains an uppercase character).
     /// Keeps the newest [`MAX_MATCHES`], in the order of the screen.
     pub(super) fn search(&self, query: &str) -> Vec<SearchMatch> {
-        if query.is_empty() || query.chars().nth(MAX_QUERY_CHARS).is_some() {
+        let Some((needle, case_sensitive)) = bounded_needle(query) else {
             return Vec::new();
-        }
-        let case_sensitive = query.chars().any(char::is_uppercase);
-        let needle: Vec<char> = if case_sensitive {
-            query.chars().collect()
-        } else {
-            query.chars().flat_map(char::to_lowercase).collect()
         };
-        if needle.is_empty() {
-            return Vec::new();
-        }
         let grid = self.term.grid();
         let total = grid.history_size() + self.size.screen_lines();
         let mut matches = Vec::new();
-        let mut haystack = Vec::new();
-        let mut char_to_cell = Vec::new();
-        let mut in_line = Vec::new();
         // From the newest line, so the work ends when there are enough.
         let mut line = total;
         while line > 0 && matches.len() < MAX_MATCHES {
@@ -640,46 +660,41 @@ impl Screen {
                 break;
             };
             line = logical.start_line;
-            if logical.cells.is_empty() {
-                continue;
-            }
-            haystack.clear();
-            char_to_cell.clear();
-            for (cell_idx, ch) in logical.text.chars().enumerate() {
-                if case_sensitive {
-                    haystack.push(ch);
-                    char_to_cell.push(cell_idx);
-                } else {
-                    for lc in ch.to_lowercase() {
-                        haystack.push(lc);
-                        char_to_cell.push(cell_idx);
-                    }
-                }
-            }
-            let nlen = needle.len();
-            if haystack.len() < nlen {
-                continue;
-            }
-            let mut i = 0;
-            while i + nlen <= haystack.len() {
-                if haystack[i..i + nlen] == needle[..] {
-                    let first_cell = char_to_cell[i];
-                    let last_cell = char_to_cell[i + nlen - 1];
-                    in_line.push(SearchMatch {
-                        start: logical.cells[first_cell].0,
-                        end: logical.cells[last_cell].1,
-                    });
-                    i += nlen;
-                } else {
-                    i += 1;
-                }
-            }
             let room = MAX_MATCHES - matches.len();
-            matches.extend(in_line.drain(..).rev().take(room));
-            in_line.clear();
+            let in_line = matches_in(&logical, &needle, case_sensitive);
+            matches.extend(in_line.into_iter().rev().take(room));
         }
         matches.reverse();
         matches
+    }
+
+    /// See [`super::Terminal::scroll_to_match`].
+    pub(super) fn scroll_to_match(
+        &mut self,
+        query: &str,
+        found: SearchMatch,
+    ) -> Option<SearchMatch> {
+        let (needle, case_sensitive) = bounded_needle(query)?;
+        let total = self.term.grid().history_size() + self.size.screen_lines();
+        // The same columns over the same number of rows.
+        let shape = |m: &SearchMatch| {
+            let rows = m.end.line.checked_sub(m.start.line);
+            (rows, m.start.column, m.end.column)
+        };
+        let mut line = total.min(found.start.line.saturating_add(1));
+        while line > 0 {
+            let logical = self.logical_line(line - 1)?;
+            line = logical.start_line;
+            let now = matches_in(&logical, &needle, case_sensitive)
+                .into_iter()
+                .rev()
+                .find(|m| m.start.line <= found.start.line && shape(m) == shape(&found));
+            if let Some(now) = now {
+                self.scroll_to_position(now.start);
+                return Some(now);
+            }
+        }
+        None
     }
 
     pub(super) fn invalidate(&mut self) {

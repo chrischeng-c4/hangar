@@ -223,6 +223,7 @@ fn execute_parsed<W: Write, E: Write>(
                     "version": HANGAR.version,
                     "git_sha": HANGAR.git_sha,
                     "expected_rush_sha":option_env!("HANGAR_RUSH_SHA"),
+                    "expected_rush_tag":option_env!("HANGAR_RUSH_TAG"),
                 });
                 for (name, version) in versions {
                     info[name.to_ascii_lowercase()] = json!(version);
@@ -237,6 +238,12 @@ fn execute_parsed<W: Write, E: Write>(
                 let _ = writeln!(stdout, "{info}");
             } else {
                 let _ = writeln!(stdout, "hangar {HANGAR}");
+                if let (Some(tag), Some(sha)) = (
+                    option_env!("HANGAR_RUSH_TAG"),
+                    option_env!("HANGAR_RUSH_SHA"),
+                ) {
+                    let _ = writeln!(stdout, "Rush pair {tag}@{sha}");
+                }
                 for (name, version) in versions {
                     let _ = writeln!(stdout, "{name} {version}");
                 }
