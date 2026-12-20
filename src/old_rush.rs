@@ -796,8 +796,11 @@ fn imported(status: &Value) -> Option<Import> {
     }
 }
 
-/// The version of `rush`. A busy Mac starts a program late, so this waits
-/// longer than the version in the settings does.
+/// The version of `rush`, or `None` when it is not known. A busy Mac starts a
+/// program late, so this waits longer than the version in the settings does,
+/// but never longer than until `deadline`: a program that does not end is
+/// killed and not waited for, and a child of it that holds the pipe does not
+/// hold this.
 fn version(rush: &Path, deadline: Instant) -> Option<[u64; 3]> {
     let mut child = Command::new(rush)
         .args(["--version", "--json"])
@@ -806,22 +809,53 @@ fn version(rush: &Path, deadline: Instant) -> Option<[u64; 3]> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    // The answer is one short line, which fits in the pipe.
-    while matches!(child.try_wait(), Ok(None)) {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(Duration::from_millis(10));
+    let mut out = child.stdout.take()?;
+    let fd = out.as_raw_fd();
+    // SAFETY: `fd` is the open pipe that `out` owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    let nonblocking =
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0;
+    let mut bytes = Vec::new();
+    let mut ended = false;
+    let finished = nonblocking
+        && loop {
+            let mut chunk = [0u8; 512];
+            match out.read(&mut chunk) {
+                // The end of its output.
+                Ok(0) => break true,
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // The program has ended and what it wrote is read: a
+                    // child of it may still hold the pipe.
+                    if ended {
+                        break true;
+                    }
+                    ended = !matches!(child.try_wait(), Ok(None));
+                    if !ended {
+                        if Instant::now() >= deadline {
+                            break false;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break false,
+            }
+            if bytes.len() > 4096 {
+                break false;
+            }
+        };
+    // The program is reaped by a thread of its own: when the system holds it,
+    // the wait never ends.
+    let _ = child.kill();
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    if !finished {
+        return None;
     }
-    let mut line = String::new();
-    child
-        .stdout
-        .take()?
-        .take(4096)
-        .read_to_string(&mut line)
-        .ok()?;
+    let line = String::from_utf8(bytes).ok()?;
     let answer: Value = serde_json::from_str(&line).ok()?;
     let mut parts = answer["version"]
         .as_str()?
