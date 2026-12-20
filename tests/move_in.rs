@@ -2353,23 +2353,27 @@ fn items(document: &Value) -> BTreeSet<String> {
             for tab in space["tabs"].as_array().into_iter().flatten() {
                 let ids = ["claude_session_id", "waiting_claude_session_id"];
                 let ids: Vec<&str> = ids.iter().filter_map(|key| tab[*key].as_str()).collect();
-                let key = ids
-                    .first()
-                    .map_or_else(|| tab["tab_id"].as_str().unwrap_or("?"), |id| *id);
+                let keys: Vec<String> = if ids.is_empty() {
+                    vec![tab["tab_id"].as_str().unwrap_or("?").to_owned()]
+                } else {
+                    ids.iter().map(|id| (*id).to_owned()).collect()
+                };
                 let pinned = tab["pinned"].as_bool() == Some(true);
                 let named = tab["session_name"].is_string();
                 all.extend(ids.iter().map(|id| format!("id {id}")));
-                if pinned {
-                    all.insert(format!("pin {key}"));
-                }
-                if named {
-                    all.insert(format!("named {key}"));
-                }
-                if tab["auth_source"].is_string() {
-                    all.insert(format!("setting {key}"));
-                }
-                if pinned || !ids.is_empty() || named {
-                    all.insert(format!("tab {key}"));
+                for key in &keys {
+                    if pinned {
+                        all.insert(format!("pin {key}"));
+                    }
+                    if named {
+                        all.insert(format!("named {key}"));
+                    }
+                    if tab["auth_source"].is_string() {
+                        all.insert(format!("setting {key}"));
+                    }
+                    if pinned || !ids.is_empty() || named {
+                        all.insert(format!("tab {key}"));
+                    }
                 }
             }
         }
@@ -2553,6 +2557,7 @@ fn settle(sim: &Sim, universe: &BTreeSet<String>, what: &str) {
                 | Screen::Confirm(_)
                 | Screen::StillStopping
                 | Screen::HangarOpened { .. }
+                | Screen::FailedBefore { .. }
         ),
         "{what}: {screen:?} is a dead end"
     );
@@ -2610,8 +2615,19 @@ fn one_run(
         if sim.new_file().exists() {
             return;
         }
+        let nothing_aside = !sim.aside().exists();
+        // A hangard that runs knows its tabs by their ids: new ids in the file
+        // come only with a hangard that is not the one that runs.
+        if nothing_aside && alive && how == Use::NewIds {
+            return;
+        }
         use_hangar_as(&sim, how);
-        universe.extend(items_of(&sim.old_file()));
+        if nothing_aside {
+            // Nothing was set aside yet: what the user changes is the file.
+            universe = items_of(&sim.old_file());
+        } else {
+            universe.extend(items_of(&sim.old_file()));
+        }
     }
     if let Some((step, edge)) = second {
         sim.at(step, edge, |_| false);
@@ -2656,8 +2672,13 @@ fn a_refused_stop_and_a_crash_in_the_restore_lose_nothing() {
             sim.at(Step::Restore, edge, |_| false);
             drive(&mut sim.mover());
             sim.hooks.lock().unwrap().clear();
+            let nothing_aside = !sim.aside().exists();
             use_hangar_as(&sim, how);
-            universe.extend(items_of(&sim.old_file()));
+            if nothing_aside {
+                universe = items_of(&sim.old_file());
+            } else {
+                universe.extend(items_of(&sim.old_file()));
+            }
             settle(&sim, &universe, &format!("restore {edge:?} {how:?}"));
         }
     }
@@ -2999,7 +3020,7 @@ fn a_second_round_whose_hangard_ends_keeps_its_tabs() {
     sim.hooks.lock().unwrap().clear();
     sim.hang_up();
     moved(&drive(&mut sim.mover()));
-    assert!(items_of(&sim.new_file()).contains("tab late"));
+    assert!(items_of(&sim.new_file()).contains(&format!("tab {}", conversation(6))));
 }
 
 #[test]

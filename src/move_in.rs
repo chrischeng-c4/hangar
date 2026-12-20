@@ -639,9 +639,51 @@ impl Mover {
         self.first_screen()
     }
 
-    /// What a start shows now.
+    /// What a start shows now. It only works out the screen: a move goes on
+    /// from an explicit press or from the start of the app, never from here.
     fn show(&mut self) -> Screen {
-        self.resume(&mut |_| {}).unwrap_or(Screen::Normal)
+        let state = match self.load() {
+            Loaded::Broken => return failed_after("move.json cannot be read"),
+            Loaded::Missing => {
+                if self.file().exists() {
+                    return Screen::Normal;
+                }
+                if self.leftovers() {
+                    return failed_after("move.json is missing");
+                }
+                return self.first_screen();
+            }
+            Loaded::State(state) => *state,
+        };
+        match state.step {
+            Step::Idle | Step::Done if self.file().exists() => Screen::Normal,
+            Step::Idle | Step::Done => self.first_screen(),
+            Step::CopyFile | Step::Check | Step::Confirm | Step::CopyProfiles if !state.again => {
+                self.first_screen()
+            }
+            _ => self.unfinished(&state),
+        }
+    }
+
+    /// The screen of a move that is under way and is not asked to go on.
+    fn unfinished(&self, state: &State) -> Screen {
+        let found = self.find();
+        if found.processes.is_none() {
+            return failed_after("cannot list the processes");
+        }
+        let table = self.env.machine.list();
+        if state
+            .processes
+            .iter()
+            .any(|entry| self.alive(entry, table.as_deref()))
+        {
+            return Screen::StillStopping;
+        }
+        if found.window_may_run() || daemon_lives(&found) {
+            let tabs = status_of(&found).map_or(0, |(_, status)| live(status).count());
+            return Screen::HangarOpened { tabs };
+        }
+        failed_after("the move did not finish")
     }
 
     /// The conversations of the moved tabs, after [`Screen::Moved`].
@@ -693,8 +735,18 @@ impl Mover {
         let old = read_checked(&original.set_aside, &original.sha256)
             .or_else(|| read_checked(&original.copy, &original.sha256))
             .ok_or_else(|| Refusal::OldFile("the file that was set aside is lost".into()))?;
-        let held: Vec<Conversation> = self
-            .ask(&old, None)
+        // The file that 0.6.2 wrote since is merged in: its ids are asked too.
+        let mut asked = self.ask(&old, None);
+        if let Ok(extra) = fs::read(&self.env.old.file) {
+            if sha(&extra) != original.sha256 {
+                for one in self.ask(&extra, None) {
+                    if !asked.iter().any(|c| c.id == one.id) {
+                        asked.push(one);
+                    }
+                }
+            }
+        }
+        let held: Vec<Conversation> = asked
             .into_iter()
             .filter(|c| !matches!(c.answer, Resume::Free { .. }))
             .collect();
@@ -748,10 +800,18 @@ impl Mover {
     /// Rusterm's file and the files of a move that did not end get a name that
     /// says where they went. A file that is not there is not an error.
     fn put_own_files_aside(&self) -> io::Result<()> {
-        let name = format!("{FILE}.returned-to-{}", self.env.old_cli());
-        for place in [self.file(), self.incoming_file(), self.next_file()] {
+        let cli = self.env.old_cli();
+        let places = [
+            (self.file(), format!("{FILE}.returned-to-{cli}")),
+            (
+                self.incoming_file(),
+                format!("{FILE}.incoming-returned-to-{cli}"),
+            ),
+            (self.next_file(), format!("{FILE}.next-returned-to-{cli}")),
+        ];
+        for (place, name) in places {
             if fs::symlink_metadata(&place).is_ok() {
-                self.rename(&place, &free_name(&self.env.data.join(&name)))?;
+                self.rename(&place, &free_name(&self.env.data.join(name)))?;
             }
         }
         Ok(())
@@ -956,8 +1016,9 @@ impl Mover {
             Loaded::Missing => {
                 aside || self.incoming().exists() || self.env.data.join("original").exists()
             }
-            Loaded::State(state) => matches!(state.step, Step::Idle | Step::Done) && aside,
-            Loaded::Broken => false,
+            // After `done` or `idle` a file of Rusterm that was deleted by hand
+            // is an ordinary start.
+            Loaded::State(_) | Loaded::Broken => false,
         }
     }
 
@@ -1136,23 +1197,37 @@ impl Mover {
         self.save(state)
     }
 
-    /// A file at the old place that `incoming/` does not hold.
-    fn newer_at_old_place(&self, incoming: &[u8]) -> Option<Saved> {
-        let theirs = parse(&fs::read(&self.env.old.file).ok()?)?;
-        let ours = parse(incoming)?;
-        (!holds(&ours, &theirs)).then_some(theirs)
+    /// What a file at the old place adds to `incoming/`: the merged file, or
+    /// `None` when there is nothing to add.
+    fn merged_with_old_place(&self, incoming: &[u8]) -> Result<Option<Saved>, String> {
+        let Some(theirs) = fs::read(&self.env.old.file)
+            .ok()
+            .and_then(|bytes| parse(&bytes))
+        else {
+            return Ok(None);
+        };
+        let Some(ours) = parse(incoming) else {
+            return Ok(None);
+        };
+        let mut both = ours.clone();
+        merge(&mut both, &theirs, true);
+        if both == ours {
+            return Ok(None);
+        }
+        if ours.valid() && !both.valid() {
+            return Err("the files cannot be merged".into());
+        }
+        Ok(Some(both))
     }
 
     /// What the second round starts from: `incoming/workspaces.json`, with what
     /// a file at the old place has more.
     fn round_source(&self) -> Result<Vec<u8>, String> {
         let bytes = fs::read(self.incoming_file()).map_err(|e| e.to_string())?;
-        let Some(theirs) = self.newer_at_old_place(&bytes) else {
-            return Ok(bytes);
-        };
-        let mut ours = parse(&bytes).ok_or("the new file cannot be read")?;
-        merge(&mut ours, &theirs);
-        serde_json::to_vec_pretty(&ours).map_err(|e| e.to_string())
+        match self.merged_with_old_place(&bytes)? {
+            Some(merged) => serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string()),
+            None => Ok(bytes),
+        }
     }
 
     /// Interrupted before "stop sent" was written.
@@ -2025,7 +2100,7 @@ impl Mover {
             }
         }
         // A file at the old place with something that `incoming/` lacks.
-        if let Some(screen) = self.second_round_for_file(state, progress)? {
+        if let Some(screen) = self.merge_old_place(state)? {
             return Ok(screen);
         }
         let sum = sha_file(&self.incoming_file());
@@ -2063,38 +2138,28 @@ impl Mover {
         Ok(report(state))
     }
 
-    /// The old place holds a file with a tab, a pin or a conversation that the
-    /// new file lacks: a second round adds it, and the user confirms.
-    fn second_round_for_file(
-        &mut self,
-        state: &mut State,
-        progress: &mut Listener,
-    ) -> Result<Option<Screen>, Halt> {
+    /// The old place holds a file that adds something to `incoming/`: the
+    /// merged file takes its place and the commit goes on. Nothing runs at this
+    /// point, so nothing is stopped and there is nothing to confirm.
+    fn merge_old_place(&mut self, state: &mut State) -> Result<Option<Screen>, Halt> {
         let Ok(bytes) = fs::read(self.incoming_file()) else {
             return Ok(None);
         };
-        let Some(theirs) = self.newer_at_old_place(&bytes) else {
-            return Ok(None);
+        let merged = match self.merged_with_old_place(&bytes) {
+            Ok(Some(merged)) => merged,
+            Ok(None) => return Ok(None),
+            Err(error) => return Ok(Some(failed_after(error))),
         };
-        let Some(mut ours) = parse(&bytes) else {
-            return Ok(None);
-        };
-        merge(&mut ours, &theirs);
-        let written = (self.env.fault)()
-            .and_then(|()| crate::store::write(&self.next_file(), &ours).map_err(io::Error::other));
+        let written =
+            (self.env.fault)().and_then(|()| crate::store::write(&self.next_file(), &merged));
         if let Err(error) = written {
             return Ok(Some(failed_after(error)));
         }
-        state.again = true;
-        state.hangard = None;
-        state.sessions.clear();
-        state.unsure.clear();
-        state.processes.clear();
-        state.stop_accepted = false;
-        state.stop_unanswered = false;
         state.next_sha256 = sha_file(&self.next_file());
-        let checked = Checked::default();
-        Ok(Some(self.ask_to_confirm(state, checked, false, progress)?))
+        if let Err(error) = self.save(state).and_then(|()| self.take_next(state)) {
+            return Ok(Some(failed_after(error)));
+        }
+        Ok(None)
     }
 
     fn hangard_gone(&self, pid: u32) -> bool {
@@ -2132,14 +2197,16 @@ impl Mover {
             }
         }
         self.point(Step::Restore, Edge::After)?;
+        // The file is back; only the note that nothing was moved is missing.
         if let Err(error) = self.reset() {
-            return Ok(Some(failed_after(error)));
+            return Ok(Some(failed_before(error)));
         }
         Ok(None)
     }
 
-    /// The old file is to come back, and a file may stand in its place now. A
-    /// newer one is never put aside for an older one.
+    /// The old file is to come back, and a file may stand in its place now: one
+    /// that 0.6.2 wrote in the meantime. What it has more is added to the old
+    /// file, nothing is taken away, and both originals keep a name.
     fn put_back(&self, original: &Original) -> io::Result<()> {
         let file = &self.env.old.file;
         if read_checked(file, &original.sha256).is_some() {
@@ -2147,30 +2214,40 @@ impl Mover {
         }
         let folder = file.parent().unwrap_or(Path::new("."));
         let aside = read_checked(&original.set_aside, &original.sha256);
+        let mut merged = None;
         if let Some(theirs) = fs::read(file).ok().and_then(|bytes| parse(&bytes)) {
             // The restore was done before: the file is the one that Hangar uses.
             if aside.is_none() && !original.set_aside.exists() {
                 return Ok(());
             }
-            let old = aside
+            let base = aside
                 .clone()
                 .or_else(|| read_checked(&original.copy, &original.sha256))
                 .and_then(|bytes| parse(&bytes))
                 .ok_or_else(|| io::Error::other("the copy of the old file is lost"))?;
-            if holds(&theirs, &old) {
+            let mut both = base.clone();
+            merge(&mut both, &theirs, true);
+            if both == theirs {
+                // It is newer and has everything: it stays.
                 return Ok(());
             }
-            if !holds(&old, &theirs) {
-                return Err(io::Error::other(
-                    "the file at the old place and the one that was set aside each have something that the other lacks",
-                ));
+            if base.valid() && !both.valid() {
+                return Err(io::Error::other("the files cannot be merged"));
+            }
+            if both != base {
+                merged = Some(both);
             }
         }
         if fs::symlink_metadata(file).is_ok() {
             let name = format!("{FILE}.{}-{}", self.env.old_cli(), self.millis() / 1000);
             self.rename(file, &free_name(&folder.join(name)))?;
         }
-        if aside.is_some() {
+        if let Some(merged) = merged {
+            let part = free_name(&folder.join(format!("{FILE}.restoring")));
+            (self.env.fault)()?;
+            crate::store::write(&part, &merged)?;
+            self.rename(&part, file)?;
+        } else if aside.is_some() {
             self.rename(&original.set_aside, file)?;
         } else {
             let bytes = read_checked(&original.copy, &original.sha256)
@@ -2403,51 +2480,22 @@ fn parse(bytes: &[u8]) -> Option<Saved> {
     serde_json::from_slice(bytes).ok()
 }
 
-fn tab_key(tab: &SavedTab) -> String {
-    tab.tab_id.clone().unwrap_or_else(|| {
-        format!(
-            "folder:{}",
-            tab.folder.clone().unwrap_or_default().display()
-        )
-    })
-}
-
-/// What a file says that is worth keeping: the conversations, the tabs that
-/// have one or a name or a pin, and the pins. A blank tab says nothing.
-fn items(saved: &Saved) -> HashSet<String> {
-    let mut all = HashSet::new();
-    for (_, tab) in tabs(saved) {
-        let key = tab_key(tab);
-        let ids = [&tab.claude_session_id, &tab.waiting_claude_session_id];
-        let ids: Vec<&String> = ids.into_iter().flatten().collect();
-        all.extend(ids.iter().map(|id| format!("id {id}")));
-        if tab.pinned {
-            all.insert(format!("pin {key}"));
-        }
-        if tab.pinned || !ids.is_empty() || tab.session_name.is_some() {
-            all.insert(format!("tab {key}"));
-        }
-        if let Some(name) = &tab.session_name {
-            all.insert(format!("name {key} {name}"));
-        }
-    }
-    all
-}
-
-/// `a` has everything that `b` says.
-fn holds(a: &Saved, b: &Saved) -> bool {
-    items(b).is_subset(&items(a))
-}
-
-/// An id that has no place in its tab: a tab of its own, with the same folder,
-/// at the end of the same workspace.
-fn push_displaced(saved: &mut Saved, at: TabRef, id: &str, proto: SavedTab) {
-    let mut tab = proto;
+/// The tab of an id that has no place in its tab: the same folder and name,
+/// with the id waiting.
+fn displaced_tab(proto: &SavedTab, id: &str) -> SavedTab {
+    let mut tab = proto.clone();
     tab.tab_id = None;
     tab.pinned = false;
     tab.resume_pending = false;
     tab.claude_session_id = None;
     tab.waiting_claude_session_id = Some(id.to_owned());
+    tab
+}
+
+/// An id that has no place in its tab: a tab of its own, with the same folder,
+/// at the end of the same workspace.
+fn push_displaced(saved: &mut Saved, at: TabRef, id: &str, proto: SavedTab) {
+    let tab = displaced_tab(&proto, id);
     let desk = match at.desk {
         0 => &mut saved.active,
         n => &mut saved.inactive[n - 1],
@@ -2455,81 +2503,318 @@ fn push_displaced(saved: &mut Saved, at: TabRef, id: &str, proto: SavedTab) {
     desk.workspaces[at.workspace].tabs.push(tab);
 }
 
-/// Adds to `target` what `newer` says that it lacks: its tabs, its pins, its
-/// names and its conversations. Nothing of `target` is dropped.
-fn merge(target: &mut Saved, newer: &Saved) {
-    let mut displaced: Vec<(TabRef, String, SavedTab)> = Vec::new();
-    for (at, tab) in tabs(newer) {
-        let key = tab_key(tab);
-        let ids = [&tab.claude_session_id, &tab.waiting_claude_session_id];
-        if !tab.pinned && tab.session_name.is_none() && ids.iter().all(|id| id.is_none()) {
-            continue;
-        }
-        if let Some((place, mine)) = tabs_mut(target).find(|(_, mine)| tab_key(mine) == key) {
-            mine.pinned |= tab.pinned;
-            if tab.session_name.is_some() {
-                mine.session_name.clone_from(&tab.session_name);
-            }
-            let theirs = [&tab.claude_session_id, &tab.waiting_claude_session_id];
-            let lacks = theirs.iter().flat_map(|id| id.iter()).any(|id| {
-                ![&mine.claude_session_id, &mine.waiting_claude_session_id]
-                    .contains(&&Some(id.clone()))
-            });
-            if lacks {
-                let first = tab
-                    .claude_session_id
-                    .clone()
-                    .or(tab.waiting_claude_session_id.clone());
-                let second = tab
-                    .waiting_claude_session_id
-                    .clone()
-                    .or(tab.claude_session_id.clone());
-                let mut gone: Vec<String> =
-                    [&mine.claude_session_id, &mine.waiting_claude_session_id]
-                        .into_iter()
-                        .flatten()
-                        .filter(|id| Some(*id) != first.as_ref() && Some(*id) != second.as_ref())
-                        .cloned()
-                        .collect();
-                gone.dedup();
-                mine.claude_session_id = first;
-                mine.waiting_claude_session_id = second;
-                for id in gone {
-                    displaced.push((place, id, mine.clone()));
-                }
-            }
-            continue;
-        }
-        let desk = if at.desk <= target.inactive.len() {
-            at.desk
-        } else {
-            0
+fn blank_like(proto: &SavedTab) -> SavedTab {
+    let mut tab = proto.clone();
+    tab.tab_id = None;
+    tab.pinned = false;
+    tab.resume_pending = false;
+    tab.claude_session_id = None;
+    tab.waiting_claude_session_id = None;
+    tab.session_name = None;
+    tab.former_name = None;
+    tab.last_status = None;
+    tab.task_summary = None;
+    tab.features = crate::store::FeatureOverrides::default();
+    tab
+}
+
+fn ids_in(tab: &SavedTab) -> impl Iterator<Item = &String> {
+    [&tab.claude_session_id, &tab.waiting_claude_session_id]
+        .into_iter()
+        .flatten()
+}
+
+fn says_something(tab: &SavedTab) -> bool {
+    tab.pinned || tab.session_name.is_some() || ids_in(tab).next().is_some()
+}
+
+/// A tab with its place in the other file, which the order may follow.
+struct Slot {
+    tab: SavedTab,
+    rank: Option<(String, usize)>,
+}
+
+/// Adds to `base` what `other` has and `base` lacks, and takes nothing away:
+/// tabs, conversation ids, pins, names, settings, workspaces with their name,
+/// pin and folder, and the tabs that moved into them. Tabs are matched by
+/// conversation id, then `tab_id`, then place. `other_newer` says that its
+/// names and its order win.
+fn merge(base: &mut Saved, other: &Saved, other_newer: bool) {
+    for at in 0..=other.inactive.len() {
+        let theirs = match at {
+            0 => &other.active,
+            n => &other.inactive[n - 1],
         };
-        let name = newer_workspace(newer, at).name.clone();
-        let into = match desk {
-            0 => &mut target.active,
-            n => &mut target.inactive[n - 1],
+        let place = if at <= base.inactive.len() { at } else { 0 };
+        let mine = match place {
+            0 => &mut base.active,
+            n => &mut base.inactive[n - 1],
         };
-        let space = into.workspaces.iter().position(|w| w.name == name);
-        let space = space.unwrap_or_else(|| {
-            let mut made = newer_workspace(newer, at).clone();
-            made.tabs.clear();
-            into.workspaces.push(made);
-            into.workspaces.len() - 1
-        });
-        into.workspaces[space].tabs.push(tab.clone());
-    }
-    for (at, id, proto) in displaced {
-        push_displaced(target, at, &id, proto);
+        merge_desk(mine, theirs, other_newer);
     }
 }
 
-fn newer_workspace(saved: &Saved, at: TabRef) -> &SavedWorkspace {
-    let desk = match at.desk {
-        0 => &saved.active,
-        n => &saved.inactive[n - 1],
+fn merge_desk(mine: &mut SavedDesk, theirs: &SavedDesk, newer: bool) {
+    let mut created: HashSet<String> = HashSet::new();
+    for space in &theirs.workspaces {
+        if !mine.workspaces.iter().any(|w| w.name == space.name) {
+            let mut made = space.clone();
+            made.tabs.clear();
+            mine.workspaces.push(made);
+            created.insert(space.name.clone());
+        }
+    }
+    let had: Vec<bool> = mine.workspaces.iter().map(|w| !w.tabs.is_empty()).collect();
+    let names: Vec<String> = mine.workspaces.iter().map(|w| w.name.clone()).collect();
+    let index_of = |name: &str| names.iter().position(|n| n == name);
+    let mut slots: Vec<Vec<Slot>> = mine
+        .workspaces
+        .iter_mut()
+        .map(|w| {
+            std::mem::take(&mut w.tabs)
+                .into_iter()
+                .map(|tab| Slot { tab, rank: None })
+                .collect()
+        })
+        .collect();
+    let proto = slots
+        .iter()
+        .flatten()
+        .map(|slot| slot.tab.clone())
+        .chain(
+            theirs
+                .workspaces
+                .iter()
+                .flat_map(|w| w.tabs.iter().cloned()),
+        )
+        .next();
+
+    // Match: by conversation id, then by `tab_id`, then by place.
+    let others: Vec<(usize, usize, &SavedTab)> = theirs
+        .workspaces
+        .iter()
+        .enumerate()
+        .flat_map(|(w, space)| {
+            space
+                .tabs
+                .iter()
+                .enumerate()
+                .map(move |(t, tab)| (w, t, tab))
+        })
+        .collect();
+    let mut taken: HashSet<(usize, usize)> = HashSet::new();
+    let mut matched: Vec<Option<(usize, usize)>> = vec![None; others.len()];
+    let all_slots = |slots: &Vec<Vec<Slot>>| -> Vec<(usize, usize)> {
+        slots
+            .iter()
+            .enumerate()
+            .flat_map(|(w, list)| (0..list.len()).map(move |t| (w, t)))
+            .collect()
     };
-    &desk.workspaces[at.workspace]
+    let positions = all_slots(&slots);
+    for (n, (_, _, tab)) in others.iter().enumerate() {
+        matched[n] = positions.iter().copied().find(|at| {
+            !taken.contains(at)
+                && ids_in(tab).any(|id| ids_in(&slots[at.0][at.1].tab).any(|mine| mine == id))
+        });
+        if let Some(at) = matched[n] {
+            taken.insert(at);
+        }
+    }
+    for (n, (_, _, tab)) in others.iter().enumerate() {
+        if matched[n].is_some() {
+            continue;
+        }
+        matched[n] = positions.iter().copied().find(|at| {
+            !taken.contains(at)
+                && tab.tab_id.is_some()
+                && slots[at.0][at.1].tab.tab_id == tab.tab_id
+        });
+        if let Some(at) = matched[n] {
+            taken.insert(at);
+        }
+    }
+    for (n, (w, t, tab)) in others.iter().enumerate() {
+        if matched[n].is_some() {
+            continue;
+        }
+        let Some(mine_w) = index_of(&theirs.workspaces[*w].name) else {
+            continue;
+        };
+        let at = (mine_w, *t);
+        let free = !taken.contains(&at) && slots[mine_w].get(*t).is_some();
+        matched[n] = free
+            .then(|| &slots[mine_w][*t].tab)
+            .filter(|mine| {
+                mine.folder == tab.folder
+                    && (ids_in(tab).next().is_none() || ids_in(mine).next().is_none())
+            })
+            .map(|_| at);
+        if let Some(at) = matched[n] {
+            taken.insert(at);
+        }
+    }
+
+    // Merge what the matched tabs say, and note where they go.
+    let mut displaced: Vec<(usize, String, SavedTab)> = Vec::new();
+    let mut moves: Vec<((usize, usize), String)> = Vec::new();
+    for (n, (w, t, tab)) in others.iter().enumerate() {
+        let Some(at) = matched[n] else { continue };
+        let name = theirs.workspaces[*w].name.clone();
+        let slot = &mut slots[at.0][at.1];
+        for gone in merge_tab(&mut slot.tab, tab, newer) {
+            displaced.push((at.0, gone, slot.tab.clone()));
+        }
+        slot.rank = Some((name.clone(), *t));
+        if names[at.0] != name {
+            moves.push((at, name));
+        }
+    }
+    // Moves, from the back so that places stay valid.
+    moves.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut moved: Vec<(usize, Slot)> = Vec::new();
+    for ((w, t), name) in moves {
+        let slot = slots[w].remove(t);
+        if let Some(to) = index_of(&name) {
+            moved.push((to, slot));
+        }
+    }
+    moved.sort_by_key(|(_, slot)| slot.rank.as_ref().map(|(_, t)| *t));
+    for (to, slot) in moved {
+        slots[to].push(slot);
+    }
+    // Tabs that only the other file has.
+    let known: HashSet<String> = slots
+        .iter()
+        .flatten()
+        .flat_map(|slot| ids_in(&slot.tab).cloned())
+        .collect();
+    for (n, (w, t, tab)) in others.iter().enumerate() {
+        if matched[n].is_some() {
+            continue;
+        }
+        let name = &theirs.workspaces[*w].name;
+        let Some(to) = index_of(name) else { continue };
+        let ids: Vec<&String> = ids_in(tab).collect();
+        let wanted = if says_something(tab) {
+            ids.is_empty() || ids.iter().any(|id| !known.contains(*id))
+        } else {
+            created.contains(name)
+        };
+        if wanted {
+            slots[to].push(Slot {
+                tab: (*tab).clone(),
+                rank: Some((name.clone(), *t)),
+            });
+        }
+    }
+    // A workspace that lost its last tab to a move keeps a blank one.
+    for (w, list) in slots.iter_mut().enumerate() {
+        if list.is_empty() && (had[w] || created.contains(&names[w])) {
+            if let Some(proto) = &proto {
+                list.push(Slot {
+                    tab: blank_like(proto),
+                    rank: None,
+                });
+            }
+        }
+    }
+    // Workspaces: pin, folder and settings.
+    for space in &theirs.workspaces {
+        let Some(w) = index_of(&space.name) else {
+            continue;
+        };
+        let mine_space = &mut mine.workspaces[w];
+        mine_space.pinned |= space.pinned;
+        if mine_space.folder.is_none() {
+            mine_space.folder.clone_from(&space.folder);
+        }
+        if mine_space.features.is_default() {
+            mine_space.features = space.features;
+        }
+    }
+    // When both have the same tabs, the order of the newer file.
+    for (w, list) in slots.iter_mut().enumerate() {
+        let same = !list.is_empty()
+            && list.iter().all(|slot| {
+                slot.rank
+                    .as_ref()
+                    .is_some_and(|(name, _)| *name == names[w])
+            });
+        if newer && same {
+            list.sort_by_key(|slot| slot.rank.as_ref().map(|(_, t)| *t));
+            if let Some(space) = theirs.workspaces.iter().find(|t| t.name == names[w]) {
+                mine.workspaces[w].selected = space.selected;
+            }
+        }
+    }
+    for (w, id, proto) in displaced {
+        slots[w].push(Slot {
+            tab: displaced_tab(&proto, &id),
+            rank: None,
+        });
+    }
+    for (w, list) in slots.into_iter().enumerate() {
+        mine.workspaces[w].tabs = list.into_iter().map(|slot| slot.tab).collect();
+    }
+    // The same workspaces: the order of the newer file. The selection follows
+    // its workspace.
+    let same = mine
+        .workspaces
+        .iter()
+        .all(|w| theirs.workspaces.iter().any(|t| t.name == w.name))
+        && mine.workspaces.len() == theirs.workspaces.len();
+    if newer && same {
+        let position = |name: &str| theirs.workspaces.iter().position(|t| t.name == name);
+        mine.workspaces.sort_by_key(|w| position(&w.name));
+        mine.selected = theirs.selected;
+    }
+}
+
+/// What a tab of the other file adds to the matched tab. The result is the
+/// ids that the tab had and no longer holds: each gets a tab of its own.
+fn merge_tab(mine: &mut SavedTab, theirs: &SavedTab, newer: bool) -> Vec<String> {
+    mine.pinned |= theirs.pinned;
+    match (&mine.session_name, &theirs.session_name) {
+        (None, Some(_)) => mine.session_name.clone_from(&theirs.session_name),
+        (Some(_), Some(_)) if newer => mine.session_name.clone_from(&theirs.session_name),
+        _ => {}
+    }
+    if mine.former_name.is_none() {
+        mine.former_name.clone_from(&theirs.former_name);
+    }
+    if mine.last_status.is_none() {
+        mine.last_status.clone_from(&theirs.last_status);
+    }
+    if mine.task_summary.is_none() {
+        mine.task_summary.clone_from(&theirs.task_summary);
+    }
+    if mine.features.is_default() {
+        mine.features = theirs.features;
+    }
+    if mine.auth_source.native() && !theirs.auth_source.native() {
+        mine.auth_source = theirs.auth_source;
+    }
+    let lacks = ids_in(theirs).any(|id| !ids_in(mine).any(|have| have == id));
+    if !lacks {
+        return Vec::new();
+    }
+    let first = theirs
+        .claude_session_id
+        .clone()
+        .or(theirs.waiting_claude_session_id.clone());
+    let second = theirs
+        .waiting_claude_session_id
+        .clone()
+        .or(theirs.claude_session_id.clone());
+    let mut gone: Vec<String> = ids_in(mine)
+        .filter(|id| Some(*id) != first.as_ref() && Some(*id) != second.as_ref())
+        .cloned()
+        .collect();
+    gone.dedup();
+    mine.claude_session_id = first;
+    mine.waiting_claude_session_id = second;
+    gone
 }
 
 /// Every tab, numbered as `old_install` numbers them.
