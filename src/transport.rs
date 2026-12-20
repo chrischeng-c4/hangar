@@ -152,6 +152,14 @@ impl InProcessTransport {
     }
 }
 
+impl InProcessTransport {
+    /// Ends the program for a stop of all tabs, see
+    /// [`Terminal::terminate_within`].
+    pub(crate) fn terminate_within(&self, grace: std::time::Duration) {
+        self.terminal.terminate_within(grace);
+    }
+}
+
 impl SessionTransport for InProcessTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
         self.terminal.write(bytes)?;

@@ -1,6 +1,7 @@
 use hangar::names::{CLI, DAEMON};
 use std::cell::RefCell;
 use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -85,6 +86,28 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let stopping = server.state().clone();
+            let left = socket.clone();
+            // Only the socket of this daemon is removed, never a newer one.
+            let bound = std::fs::symlink_metadata(&socket).map(|m| m.ino()).ok();
+            let limit = hangar::daemon::STOP_LIMIT;
+            let watched = hangar::daemon::watch_stop(
+                move || stopping.is_shutting_down(),
+                limit,
+                move || {
+                    eprintln!(
+                        "{DAEMON}: the stop did not finish in {}s, ending now",
+                        limit.as_secs()
+                    );
+                    if std::fs::symlink_metadata(&left).map(|m| m.ino()).ok() == bound {
+                        let _ = std::fs::remove_file(&left);
+                    }
+                    std::process::exit(1);
+                },
+            );
+            if let Err(err) = watched {
+                eprintln!("{DAEMON}: the stop has no time limit: {err}");
+            }
             let _auto_nudge = attach_auto_nudge(server.state().clone(), AutoNudgeConfig::default());
             let state = server.state().clone();
             let watch_socket = socket.clone();
@@ -126,9 +149,15 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
         },
         "stop" => match DaemonClient::connect_any_version(&socket).and_then(|c| c.shutdown()) {
             Ok(()) => {
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                // The daemon removes the socket after the programs of all tabs
+                // have ended, which may take ten seconds.
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 while socket.exists() && std::time::Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(25));
+                }
+                if socket.exists() {
+                    eprintln!("{DAEMON} is still stopping ({})", socket.display());
+                    return ExitCode::FAILURE;
                 }
                 println!("{DAEMON} stopped ({})", socket.display());
                 ExitCode::SUCCESS

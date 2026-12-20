@@ -1,0 +1,187 @@
+{
+  "at_the_prompt": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "bash",
+        "pgid": 92548,
+        "pid": 92548,
+        "ppid": 92542,
+        "sid": 92548,
+        "tpgid": 92548,
+        "tty": 268435486
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 92548,
+      "pid": 92548,
+      "ppid": 92542,
+      "sid": 92548,
+      "tpgid": 92548,
+      "tty": 268435486
+    },
+    "tpgid_is_the_tab_group": true,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      92548
+    ],
+    "typed": ""
+  },
+  "background_job_only": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "bash",
+        "pgid": 92930,
+        "pid": 92930,
+        "ppid": 92542,
+        "sid": 92930,
+        "tpgid": 92930,
+        "tty": 268435498
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 92930,
+      "pid": 92930,
+      "ppid": 92542,
+      "sid": 92930,
+      "tpgid": 92930,
+      "tty": 268435498
+    },
+    "tpgid_is_the_tab_group": true,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      92930
+    ],
+    "typed": "/bin/sleep 600 &"
+  },
+  "claude": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "Python",
+        "pgid": 92624,
+        "pid": 92624,
+        "ppid": 92619,
+        "sid": 92619,
+        "tpgid": 92624,
+        "tty": 268435490
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 92619,
+      "pid": 92619,
+      "ppid": 92542,
+      "sid": 92619,
+      "tpgid": 92624,
+      "tty": 268435490
+    },
+    "tpgid_is_the_tab_group": false,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      92624
+    ],
+    "typed": "claude --resume 22222222-0000-4000-8000-000000000001"
+  },
+  "daemon": "0.6.2",
+  "pipeline": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "sleep",
+        "pgid": 92673,
+        "pid": 92673,
+        "ppid": 92667,
+        "sid": 92667,
+        "tpgid": 92673,
+        "tty": 268435491
+      },
+      {
+        "comm": "cat",
+        "pgid": 92673,
+        "pid": 92674,
+        "ppid": 92667,
+        "sid": 92667,
+        "tpgid": 92673,
+        "tty": 268435491
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 92667,
+      "pid": 92667,
+      "ppid": 92542,
+      "sid": 92667,
+      "tpgid": 92673,
+      "tty": 268435491
+    },
+    "tpgid_is_the_tab_group": false,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      92673
+    ],
+    "typed": "/bin/sleep 600 | /bin/cat"
+  },
+  "program_without_shell": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "sleep",
+        "pgid": 93027,
+        "pid": 93027,
+        "ppid": 92542,
+        "sid": 93027,
+        "tpgid": 93027,
+        "tty": 268435499
+      }
+    ],
+    "tab_program": {
+      "comm": "sleep",
+      "pgid": 93027,
+      "pid": 93027,
+      "ppid": 92542,
+      "sid": 93027,
+      "tpgid": 93027,
+      "tty": 268435499
+    },
+    "tpgid_is_the_tab_group": true,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      93027
+    ],
+    "typed": ""
+  },
+  "shell_in_shell": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "bash",
+        "pgid": 92826,
+        "pid": 92826,
+        "ppid": 92818,
+        "sid": 92818,
+        "tpgid": 92826,
+        "tty": 268435496
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 92818,
+      "pid": 92818,
+      "ppid": 92542,
+      "sid": 92818,
+      "tpgid": 92826,
+      "tty": 268435496
+    },
+    "tpgid_is_the_tab_group": false,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      92826
+    ],
+    "typed": "/bin/sh -i"
+  },
+  "status_pid_is_the_tab_program": true
+}

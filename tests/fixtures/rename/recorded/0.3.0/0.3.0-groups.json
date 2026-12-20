@@ -1,0 +1,187 @@
+{
+  "at_the_prompt": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "bash",
+        "pgid": 80700,
+        "pid": 80700,
+        "ppid": 80696,
+        "sid": 80700,
+        "tpgid": 80700,
+        "tty": 268435478
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 80700,
+      "pid": 80700,
+      "ppid": 80696,
+      "sid": 80700,
+      "tpgid": 80700,
+      "tty": 268435478
+    },
+    "tpgid_is_the_tab_group": true,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      80700
+    ],
+    "typed": ""
+  },
+  "background_job_only": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "bash",
+        "pgid": 80848,
+        "pid": 80848,
+        "ppid": 80696,
+        "sid": 80848,
+        "tpgid": 80848,
+        "tty": 268435496
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 80848,
+      "pid": 80848,
+      "ppid": 80696,
+      "sid": 80848,
+      "tpgid": 80848,
+      "tty": 268435496
+    },
+    "tpgid_is_the_tab_group": true,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      80848
+    ],
+    "typed": "/bin/sleep 600 &"
+  },
+  "claude": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "Python",
+        "pgid": 80751,
+        "pid": 80751,
+        "ppid": 80749,
+        "sid": 80749,
+        "tpgid": 80751,
+        "tty": 268435486
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 80749,
+      "pid": 80749,
+      "ppid": 80696,
+      "sid": 80749,
+      "tpgid": 80751,
+      "tty": 268435486
+    },
+    "tpgid_is_the_tab_group": false,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      80751
+    ],
+    "typed": "claude --resume 22222222-0000-4000-8000-000000000001"
+  },
+  "daemon": "0.3.0",
+  "pipeline": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "sleep",
+        "pgid": 80784,
+        "pid": 80784,
+        "ppid": 80780,
+        "sid": 80780,
+        "tpgid": 80784,
+        "tty": 268435490
+      },
+      {
+        "comm": "cat",
+        "pgid": 80784,
+        "pid": 80785,
+        "ppid": 80780,
+        "sid": 80780,
+        "tpgid": 80784,
+        "tty": 268435490
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 80780,
+      "pid": 80780,
+      "ppid": 80696,
+      "sid": 80780,
+      "tpgid": 80784,
+      "tty": 268435490
+    },
+    "tpgid_is_the_tab_group": false,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      80784
+    ],
+    "typed": "/bin/sleep 600 | /bin/cat"
+  },
+  "program_without_shell": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "sleep",
+        "pgid": 80862,
+        "pid": 80862,
+        "ppid": 80696,
+        "sid": 80862,
+        "tpgid": 80862,
+        "tty": 268435498
+      }
+    ],
+    "tab_program": {
+      "comm": "sleep",
+      "pgid": 80862,
+      "pid": 80862,
+      "ppid": 80696,
+      "sid": 80862,
+      "tpgid": 80862,
+      "tty": 268435498
+    },
+    "tpgid_is_the_tab_group": true,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      80862
+    ],
+    "typed": ""
+  },
+  "shell_in_shell": {
+    "all_on_the_tab_terminal": true,
+    "foreground_group": [
+      {
+        "comm": "bash",
+        "pgid": 80816,
+        "pid": 80816,
+        "ppid": 80814,
+        "sid": 80814,
+        "tpgid": 80816,
+        "tty": 268435491
+      }
+    ],
+    "tab_program": {
+      "comm": "bash",
+      "pgid": 80814,
+      "pid": 80814,
+      "ppid": 80696,
+      "sid": 80814,
+      "tpgid": 80816,
+      "tty": 268435491
+    },
+    "tpgid_is_the_tab_group": false,
+    "tpgid_reads": 1000,
+    "tpgid_values": [
+      80816
+    ],
+    "typed": "/bin/sh -i"
+  },
+  "status_pid_is_the_tab_program": true
+}

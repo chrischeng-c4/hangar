@@ -1,0 +1,45 @@
+;; The old programs run under this profile (sandbox-exec), so that they cannot
+;; reach an installation of the Mac even when a path is fixed in their code.
+;; Parameters: ROOT, the temporary folder of the trial; HOME, the real home.
+(version 1)
+(allow default)
+
+;; Writes go to the trial folder and to terminals, nowhere else.
+(deny file-write*)
+(allow file-write*
+  (subpath (param "ROOT"))
+  (literal "/dev/null")
+  (literal "/dev/ptmx")
+  (regex #"^/dev/tty"))
+
+;; Unix sockets below the trial folder, no other network.
+(deny network*)
+(allow network-bind (local unix-socket (subpath (param "ROOT"))))
+(allow network-inbound (local unix-socket (subpath (param "ROOT"))))
+(allow network-outbound (remote unix-socket (subpath (param "ROOT"))))
+
+;; Signals stay inside this sandbox.
+(deny signal)
+(allow signal (target self))
+(allow signal (target same-sandbox))
+
+;; Never read, list or write what belongs to the installation or the user.
+(deny file-read* file-write*
+  (subpath (string-append (param "HOME") "/.claude"))
+  (literal (string-append (param "HOME") "/.claude.json"))
+  (subpath (string-append (param "HOME") "/.hangar"))
+  (subpath (string-append (param "HOME") "/Library/Application Support/hangar"))
+  (subpath (string-append (param "HOME") "/Library/Application Support/hangar-preview"))
+  (subpath (string-append (param "HOME") "/Library/Application Support/Rush"))
+  (subpath (string-append (param "HOME") "/Library/Keychains"))
+  (subpath (string-append (param "HOME") "/.local/bin"))
+  (subpath (string-append (param "HOME") "/Applications"))
+  (regex #"^/private/tmp/hangar-")
+  (regex #"^/tmp/hangar-"))
+
+;; Nothing that could reach the desktop, the keychain or the login items.
+(deny process-exec
+  (literal "/usr/bin/open")
+  (literal "/usr/bin/osascript")
+  (literal "/usr/bin/security")
+  (literal "/bin/launchctl"))

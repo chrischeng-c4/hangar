@@ -1199,3 +1199,47 @@ fn a_worktree_that_git_cannot_add_pauses_the_run_with_gits_own_words() {
         "{paused}"
     );
 }
+
+#[test]
+fn a_stop_while_hive_works_ends_the_worker_and_a_stubborn_tab() {
+    let mut f = Fixture::new();
+    f.init("claude", "true");
+    f.submit(json!([{"id":"dwell","role":"sa"}]), "dwell");
+    let tab = f.root.join("tab-pid");
+    let mut options = hangar::terminal::SpawnOptions::new("/bin/sh", &f.repo)
+        .args([
+            "-c",
+            "trap '' HUP; echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; exec /bin/sleep 60",
+            "sh",
+            tab.to_str().unwrap(),
+        ])
+        .env("PATH", "/usr/bin:/bin");
+    options.inherit_env = false;
+    hangar::daemon_client::DaemonClient::connect(f.root.join("socket"))
+        .unwrap()
+        .spawn_session(hangar::daemon::SpawnSessionRequest::from_options(
+            "stop".into(),
+            options,
+            false,
+        ))
+        .unwrap();
+    let worker = f.root.join("worker-pid");
+    let start = Instant::now();
+    while !(worker.exists() && tab.exists()) {
+        assert!(start.elapsed().as_secs() < 8);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let pids: Vec<i32> = [worker, tab]
+        .iter()
+        .map(|file| fs::read_to_string(file).unwrap().trim().parse().unwrap())
+        .collect();
+    f.stop();
+    for pid in pids {
+        let start = Instant::now();
+        // SAFETY: signal zero tests existence without sending a signal.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(start.elapsed().as_secs() < 2, "{pid} still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

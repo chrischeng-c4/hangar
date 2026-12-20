@@ -20,7 +20,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,15 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 /// Write timeout for subscriber push sockets so a stalled GUI never blocks `hangard`.
 const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the programs get to end when all tabs are stopped, before they
+/// are killed. Claude needs about two seconds to save. A tab that is closed
+/// alone keeps the shorter time of its terminal. The window that waits for a
+/// stop gives up after 30 seconds.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+/// The longest a stop of all tabs may take. A program that cannot be reaped,
+/// for example one in an uninterruptible wait, would keep the daemon and its
+/// socket for ever.
+pub const STOP_LIMIT: Duration = STOP_GRACE.saturating_add(Duration::from_secs(10));
 /// Read/write timeout for synchronous RPC connections.
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -549,6 +558,15 @@ pub struct DaemonState {
     rush: Mutex<Option<RushBridge>>,
     latest_telemetry: Mutex<Option<TelemetrySnapshot>>,
     shutting_down: AtomicBool,
+    /// Held while the sessions are ended, so that every caller of
+    /// [`DaemonState::shutdown`] returns only after they are gone. The value
+    /// says whether `ShuttingDown` was emitted.
+    stopping: Mutex<bool>,
+    /// Read while a session is opened. A stop writes it once, to wait for the
+    /// sessions that are not in the map yet.
+    opening: RwLock<()>,
+    /// The threads that wait for closed sessions to end.
+    closing: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Default for DaemonState {
@@ -573,6 +591,9 @@ impl DaemonState {
             rush: Mutex::new(None),
             latest_telemetry: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+            stopping: Mutex::new(false),
+            opening: RwLock::new(()),
+            closing: Mutex::new(Vec::new()),
         }
     }
 
@@ -744,6 +765,7 @@ impl DaemonState {
         self: &Arc<Self>,
         req: SpawnSessionRequest,
     ) -> Result<SessionInfo, String> {
+        let opening = self.opening.read().unwrap_or_else(PoisonError::into_inner);
         if self.is_shutting_down() {
             return Err(concat!(crate::names::daemon!(), " is shutting down").to_owned());
         }
@@ -946,6 +968,7 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, managed);
+        drop(opening);
         self.bump_status_notifier();
         self.emit_event(DaemonEvent::SessionOpened {
             id,
@@ -982,6 +1005,9 @@ impl DaemonState {
 
     /// Terminates and removes a single session.
     pub fn close_session(&self, id: SessionId) {
+        // Held from before the removal: a stop that no longer finds the
+        // session in the map finds its thread here.
+        let mut closing = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
         let removed = self
             .sessions
             .lock()
@@ -989,6 +1015,16 @@ impl DaemonState {
             .remove(&id);
         if let Some(session) = removed {
             session.transport.terminate();
+            closing.retain(|thread| !thread.is_finished());
+            let ending = Arc::clone(&session);
+            match thread::Builder::new()
+                .name("hangard-close".into())
+                .spawn(move || ending.transport.wait())
+            {
+                Ok(thread) => closing.push(thread),
+                Err(_) => session.transport.wait(),
+            }
+            drop(closing);
             self.bump_status_notifier();
             self.emit_event(DaemonEvent::SessionClosed { id });
         }
@@ -1076,21 +1112,31 @@ impl DaemonState {
     /// Cleanly terminates all owned session process groups (concurrently,
     /// waiting for reaping so zero orphans/zombies remain), stops `RushBridge`,
     /// and notifies all subscribers & listeners.
+    ///
+    /// The connection threads, the signal thread and the accept loop call
+    /// this. Each call returns only after all sessions are reaped, because
+    /// the process ends when the accept loop returns.
     pub fn shutdown(&self) {
-        let first = !self.shutting_down.swap(true, Ordering::AcqRel);
-        // The RPC thread and the accept loop race here. Both must wait for
-        // worker reaping before the daemon's main thread can exit.
+        self.shutting_down.store(true, Ordering::Release);
+        // A caller that panicked leaves the rest to the next one.
+        let mut announced = self.stopping.lock().unwrap_or_else(PoisonError::into_inner);
         self.hive.shutdown();
+        drop(self.opening.write().unwrap_or_else(PoisonError::into_inner));
         let drained: Vec<Arc<ManagedSession>> = {
             let mut map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *map).into_values().collect()
         };
         // Signal all sessions first so stubborn ones share one hangup grace window.
         for session in &drained {
-            session.transport.terminate();
+            session.transport.terminate_within(STOP_GRACE);
         }
         for session in &drained {
             session.transport.wait();
+        }
+        let closing =
+            std::mem::take(&mut *self.closing.lock().unwrap_or_else(PoisonError::into_inner));
+        for thread in closing {
+            let _ = thread.join();
         }
         let _ = self
             .rush
@@ -1107,7 +1153,10 @@ impl DaemonState {
             }
         }
         self.bump_status_notifier();
-        if first {
+        let announce = !std::mem::replace(&mut *announced, true);
+        // A listener may call `shutdown` again.
+        drop(announced);
+        if announce {
             self.emit_event(DaemonEvent::ShuttingDown);
         }
     }
@@ -1120,6 +1169,25 @@ impl DaemonState {
             .push(Arc::clone(&sub));
         sub
     }
+}
+
+/// Calls `overdue` when this process is still there `limit` after `stopping`
+/// first says that a stop has begun. A stop that finishes ends the process,
+/// and this thread with it.
+pub fn watch_stop(
+    stopping: impl Fn() -> bool + Send + 'static,
+    limit: Duration,
+    overdue: impl FnOnce() + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("hangard-stop-limit".into())
+        .spawn(move || {
+            while !stopping() {
+                thread::sleep(Duration::from_millis(50));
+            }
+            thread::sleep(limit);
+            overdue();
+        })
 }
 
 /// Running `hangard` Unix domain socket server.
@@ -2018,5 +2086,71 @@ mod tests {
         state.close_session(spawned.id);
         state.shutdown();
         let _ = fs::remove_dir_all(&fake_dir);
+    }
+
+    #[test]
+    fn shutdown_ends_a_session_that_is_being_opened() {
+        let dir = tmp_dir("open-at-stop");
+        let rush = dir.join("rush");
+        std::os::unix::fs::symlink("/bin/sh", &rush).unwrap();
+        let mut state = DaemonState::new();
+        // No bridge: nothing outside the test folder is read or written.
+        state.rush_dirs = None;
+        let state = Arc::new(state);
+
+        // Holds the spawn after it has seen that no stop was asked for.
+        let held = state.rush.lock().unwrap_or_else(PoisonError::into_inner);
+        let spawning = {
+            let state = Arc::clone(&state);
+            let mut options = SpawnOptions::new(&rush, "/").args(["-c", "sleep 30"]);
+            options.inherit_env = false;
+            thread::spawn(move || {
+                state.spawn_session(SpawnSessionRequest::from_options(
+                    "ws".into(),
+                    options,
+                    false,
+                ))
+            })
+        };
+        while state.next_id.load(Ordering::Acquire) == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let stopping = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || state.shutdown())
+        };
+        thread::sleep(Duration::from_millis(200));
+        drop(held);
+        let _ = spawning.join().unwrap();
+        stopping.join().unwrap();
+        let left = state.sessions.lock().unwrap().len();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(left, 0, "a session outlived the stop");
+    }
+
+    #[test]
+    fn a_stop_of_all_tabs_waits_ten_seconds_before_it_kills() {
+        assert_eq!(STOP_GRACE, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_stop_that_does_not_finish_is_given_up_after_the_limit() {
+        assert_eq!(STOP_LIMIT, Duration::from_secs(20));
+        let limit = Duration::from_millis(200);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (told, overdue) = std::sync::mpsc::channel();
+        let seen = Arc::clone(&stopping);
+        watch_stop(
+            move || seen.load(Ordering::Acquire),
+            limit,
+            move || told.send(Instant::now()).unwrap(),
+        )
+        .unwrap();
+        // Nothing happens while no stop is asked for.
+        assert!(overdue.recv_timeout(limit * 2).is_err());
+        let asked = Instant::now();
+        stopping.store(true, Ordering::Release);
+        let given_up = overdue.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(given_up - asked >= limit);
     }
 }
