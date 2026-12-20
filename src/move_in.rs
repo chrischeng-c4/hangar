@@ -2162,7 +2162,7 @@ impl Mover {
             }
             if !holds(&old, &theirs) {
                 return Err(io::Error::other(
-                    "the file of Hangar and the one that was set aside each have something that the other lacks",
+                    "the file at the old place and the one that was set aside each have something that the other lacks",
                 ));
             }
         }
