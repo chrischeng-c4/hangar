@@ -45,6 +45,7 @@ pub mod profiles;
 mod restart;
 mod restart_claude;
 mod restart_window;
+mod resume_once;
 use profiles::{AuthSource, Binding, ProfileState};
 mod process_page;
 #[cfg(test)]
@@ -2236,6 +2237,7 @@ impl Hangar {
     /// writes `claude --resume <id>` to its PTY so all Claude sessions resume
     /// immediately on launch while hidden background tabs stay silent.
     fn resume_saved_claude_tabs(&mut self, sessions: &Sessions) {
+        let also = self.also_holding();
         for (pi, desk) in self.profiles.iter_mut().enumerate() {
             let selected_ws = desk.selected;
             let mut binding = desk.profile.binding();
@@ -2252,9 +2254,14 @@ impl Hangar {
                     if session.live.is_some() {
                         continue;
                     }
+                    // Another tab resumes it; this one gets its shell alone.
+                    let taken = also.contains(&(pi, ws_idx, tab_idx));
+                    if taken {
+                        resume_once::leave_the_conversation(session);
+                    }
                     // Also when its shell cannot start now: a shell that
                     // starts later has had no resume command either.
-                    session.resume_pending = true;
+                    session.resume_pending = !taken;
                     binding.auth_source = session.auth_source;
                     let is_shown = pi == self.profile_index
                         && ws_idx == selected_ws
@@ -2269,8 +2276,10 @@ impl Hangar {
                     apply_started_session(session, started);
                     if let Some(live) = session.live.and_then(|id| sessions.live(id)) {
                         live.set_visible(is_shown);
-                        let cmd = Self::resume_command(&binding, &claude_id);
-                        let _ = live.write_bytes(cmd.as_bytes());
+                        if !taken {
+                            let cmd = Self::resume_command(&binding, &claude_id);
+                            let _ = live.write_bytes(cmd.as_bytes());
+                        }
                     }
                 }
             }
@@ -4258,13 +4267,13 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
 
 /// Outcome of reopening the most recently closed tab.
 #[derive(Clone, Debug)]
-struct ReopenedTab {
+pub(crate) struct ReopenedTab {
     session_id: Option<SessionId>,
     workspace: String,
     workspace_index: usize,
     index: usize,
     revived_live: bool,
-    resumed_claude: bool,
+    pub(crate) resumed_claude: bool,
 }
 
 fn resolve_closed_tab_workspace(hangar: &Hangar, entry: &ClosedTab) -> usize {
@@ -4351,6 +4360,13 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
             .claude_session_id
             .as_deref()
             .filter(|id| claude_session::is_valid_session_id(id))
+            .filter(|id| {
+                let open = state.with(|h| h.holds(id));
+                if open {
+                    eprintln!("hangar: not resuming {id}: an open tab has that conversation");
+                }
+                !open
+            })
             .map(str::to_owned);
         let saved_name = entry
             .session

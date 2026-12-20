@@ -136,6 +136,12 @@ impl Hangar {
             names: Vec::new(),
             doubt: false,
         };
+        // What another tab gets at the resume is not resumed here.
+        let also: Vec<&str> = self
+            .also_holding()
+            .into_iter()
+            .map(|place| self.tab_at(place).tab_id.as_str())
+            .collect();
         for (workspace, s) in sessions_of(self).filter(|(_, s)| s.exit.is_none()) {
             let Some(live) = s.live else {
                 continue;
@@ -143,7 +149,8 @@ impl Hangar {
             let unsure = unsure.contains(&live);
             let without = s.claude_session_id.is_none();
             let claude = s.program == Program::Claude;
-            if (claude && (without || unsure)) || (unsure && without) {
+            let taken = also.contains(&s.tab_id.as_str());
+            if (claude && (without || unsure)) || (unsure && without) || taken {
                 missing.doubt |= !without;
                 let name = s.session_name.clone();
                 missing

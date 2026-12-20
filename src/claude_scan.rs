@@ -486,6 +486,37 @@ fn places(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> 
     found
 }
 
+fn saved_name(tab: &Value) -> String {
+    let folder = || Path::new(tab["folder"].as_str()?).file_name()?.to_str();
+    tab["session_name"]
+        .as_str()
+        .or_else(folder)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Names every tab but one of those that still hold one id: only one of them
+/// will resume it.
+fn name_the_doubles(saved: &Value, missing: &mut Vec<String>) {
+    let desks = std::iter::once(saved).chain(saved["inactive"].as_array().into_iter().flatten());
+    let mut tabs: Vec<&Value> = desks
+        .flat_map(|desk| desk["workspaces"].as_array().into_iter().flatten())
+        .flat_map(|workspace| workspace["tabs"].as_array().into_iter().flatten())
+        .collect();
+    // As the resume chooses: one that was not resuming comes first.
+    tabs.sort_by_key(|tab| tab["resume_pending"] == true);
+    let mut held = HashSet::new();
+    for tab in tabs {
+        let Some(id) = tab["claude_session_id"].as_str() else {
+            continue;
+        };
+        let name = saved_name(tab);
+        if !held.insert(id) && !missing.contains(&name) {
+            missing.push(name);
+        }
+    }
+}
+
 fn save_ids(
     status: &DaemonStatus,
     file: &Path,
@@ -509,6 +540,7 @@ fn save_ids(
     let mut folders: HashMap<PathBuf, Folder> = HashMap::new();
     let mut transcripts = Transcripts::default();
     let mut changes: Vec<(Place, ClaudeSessionInfo, String)> = Vec::new();
+    let mut unread: HashSet<Place> = HashSet::new();
     for info in &status.sessions {
         let dir = if info.binding.profile_id == crate::profiles::DEFAULT {
             Some(default_dir.to_owned())
@@ -544,6 +576,9 @@ fn save_ids(
                 .or_else(|| folder.map(std::borrow::Cow::into_owned))
                 .unwrap_or_default()
         };
+        if let (Detection::Unknown, Some(&place)) = (&detection, place) {
+            unread.insert(place);
+        }
         match detection {
             Detection::Found(claude) => match place {
                 Some(&place) => {
@@ -588,6 +623,10 @@ fn save_ids(
                     .is_some_and(|&shown| shown != place);
                 if elsewhere && !writes.iter().any(|(p, _)| *p == place) {
                     writes.push((place, None));
+                    // Nothing says that its own conversation is another one.
+                    if unread.contains(&place) {
+                        missing.push(saved_name(tab));
+                    }
                 }
             }
         }
@@ -614,6 +653,7 @@ fn save_ids(
             changed = true;
         }
     }
+    name_the_doubles(&saved, &mut missing);
     if changed {
         let bytes = serde_json::to_vec_pretty(&saved).map_err(|e| failed(&e))?;
         crate::store::replace(&real, &bytes).map_err(|e| failed(&e))?;
@@ -1305,6 +1345,45 @@ mod tests {
             assert_eq!(tabs(&file)[0]["claude_session_id"], "sess-kept");
             // Only ids are added or changed; none is taken away.
             assert_eq!(tabs(&file)[2]["claude_session_id"], "sess-ended");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_tab_that_cannot_be_read_and_loses_the_shown_id_is_named() {
+            let dir = scratch("save-lost");
+            claude(&dir, 101, "sess-b");
+            fs::write(dir.join("201.json"), b"{").unwrap();
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p" },
+                       { "folder": "/q", "claude_session_id": "sess-b", "session_name": "a" }]),
+            );
+            let status = status(
+                vec![session(1, 100, "/p"), session(2, 200, "/q")],
+                Some(layout(&[("/p", 1), ("/q", 2)])),
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            assert_eq!(missing, ["a"]);
+            assert!(tabs(&file)[1]["claude_session_id"].is_null());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn two_tabs_that_keep_one_id_without_proof_are_not_silent() {
+            let dir = scratch("save-both");
+            fs::write(dir.join("101.json"), b"{").unwrap();
+            fs::write(dir.join("201.json"), b"{").unwrap();
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "sess-x", "session_name": "a" },
+                       { "folder": "/q", "claude_session_id": "sess-x", "session_name": "b" }]),
+            );
+            let status = status(
+                vec![session(1, 100, "/p"), session(2, 200, "/q")],
+                Some(layout(&[("/p", 1), ("/q", 2)])),
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            assert_eq!(missing, ["b"]);
             fs::remove_dir_all(&dir).unwrap();
         }
 
