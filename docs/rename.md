@@ -411,6 +411,8 @@ With no old tabs, `check` has nothing to ask. A hangard without tabs is still st
 
 "Goes on" needs no new confirmation.
 
+While a move is under way, `move-in` refuses. `move-back` refuses while a process of the list lives.
+
 **`move.json`** (format 1):
 
 ```json
