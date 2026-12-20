@@ -1090,11 +1090,9 @@ fn an_interrupted_clone_does_not_block_the_next_install() {
     );
 }
 
-#[test]
-fn git_does_not_inherit_the_lock() {
-    let env = Env::new("git-fd");
-    env.write_pair("v0.3.3", &env.commits[0]);
-    let log = env.scratch.0.join("git-fd.log");
+/// Makes the `git` stub that logs each call made while descriptor 9 is open,
+/// then runs the real git.
+fn write_git_probe(env: &Env, log: &Path) {
     write_executable(
         &env.stub_bin().join("git"),
         &format!(
@@ -1103,7 +1101,51 @@ fn git_does_not_inherit_the_lock() {
             real_git().display()
         ),
     );
+}
+
+/// Runs `cmd` by a shell that opens `file` as descriptor 9 first, so the
+/// program starts with that descriptor, as a process of the caller might.
+fn with_open_descriptor_9(cmd: Command, file: &Path) -> Command {
+    let mut wrapped = Command::new("/bin/sh");
+    wrapped
+        .arg("-c")
+        .arg("exec 9>\"$1\"; shift; exec \"$@\"")
+        .arg("sh")
+        .arg(file)
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => wrapped.env(key, value),
+            None => wrapped.env_remove(key),
+        };
+    }
+    wrapped
+}
+
+#[test]
+fn git_does_not_inherit_the_lock() {
+    let env = Env::new("git-fd");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let log = env.scratch.0.join("git-fd.log");
+    write_git_probe(&env, &log);
     assert_ok(&env.prepare(&[]));
+    let seen = fs::read_to_string(&log).unwrap_or_default();
+    assert!(!seen.contains("open:"), "git inherited the lock:\n{seen}");
+}
+
+#[test]
+fn the_script_started_with_an_unrelated_descriptor_9_is_not_taken_for_the_lock() {
+    let env = Env::new("fd9-unrelated");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let log = env.scratch.0.join("fd9-unrelated.log");
+    write_git_probe(&env, &log);
+    let unrelated = env.scratch.0.join("unrelated");
+    fs::write(&unrelated, "not the lock\n").expect("write unrelated file");
+    let output = with_open_descriptor_9(env.command(&["--prepare-rush"], &[]), &unrelated)
+        .output()
+        .expect("run bundle-app.sh");
+    assert_ok(&output);
     let seen = fs::read_to_string(&log).unwrap_or_default();
     assert!(!seen.contains("open:"), "git inherited the lock:\n{seen}");
 }
