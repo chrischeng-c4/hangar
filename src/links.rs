@@ -1494,10 +1494,10 @@ mod tests {
         Some("https://example.com")
     );
     address_row!(
-        row_29_lone_percent_after_partial_escape,
+        row_29_percent_before_ascii_stays_whole,
         "https://example.com/x%2",
         "example",
-        Some("https://example.com/x")
+        Some("https://example.com/x%2")
     );
     address_row!(
         row_30_full_width_letter_in_host_opens_nothing,
@@ -1620,6 +1620,67 @@ mod tests {
         Some("https://example.com/x")
     );
 
+    address_row!(
+        row_50_full_stop_then_host_then_full_stop_opens_nothing,
+        "https://good.com。evil。com",
+        "good",
+        None
+    );
+    address_row!(
+        row_51_full_stop_then_full_width_dot_opens_nothing,
+        "https://good.com。evil．com/x",
+        "good",
+        None
+    );
+    address_row!(
+        row_52_two_full_width_dots_then_host_opens_nothing,
+        "https://good.com．．evil.com",
+        "good",
+        None
+    );
+    address_row!(
+        row_53_full_width_at_cut_then_full_stop_opens_nothing,
+        "https://good.com＠evil。com",
+        "good",
+        None
+    );
+    address_row!(
+        row_54_full_width_at_before_cjk_opens_nothing,
+        "https://example.com＠請看",
+        "example",
+        None
+    );
+    address_row!(
+        row_55_full_stops_around_cjk_text_open_the_host,
+        "https://example.com。請看。謝謝",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_56_full_stop_then_cjk_text_with_ascii_letters_opens_the_host,
+        "https://example.com。支援API。謝謝",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_57_full_width_colon_then_cjk_text_opens_the_host,
+        "https://example.com：請看",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_58_percent_before_ascii_in_path_stays_whole,
+        "https://example.com/users/%d",
+        "example",
+        Some("https://example.com/users/%d")
+    );
+    address_row!(
+        row_59_percent_between_ascii_letters_stays_whole,
+        "https://example.com/a%b",
+        "example",
+        Some("https://example.com/a%b")
+    );
+
     #[test]
     fn a_click_on_cjk_text_after_a_url_opens_nothing() {
         let line = "https://example.com/x。請看";
@@ -1638,6 +1699,19 @@ mod tests {
         let started = std::time::Instant::now();
         let target = detect_in_line(&line, char_index, Path::new("/"));
         assert_eq!(target, url("https://a.example/x"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_line_of_many_closing_brackets_before_cjk_text_is_read_in_one_pass() {
+        // Each closing bracket counted the whole address again, so the time grew
+        // with the square of its length. A click on the last character must take
+        // well under a second; the bound is loose on purpose.
+        let line = format!("https://a.example/{}", "(a)中".repeat(80_000));
+        let char_index = line.chars().count() - 1;
+        let started = std::time::Instant::now();
+        let target = detect_in_line(&line, char_index, Path::new("/"));
+        assert_eq!(target, url(&line));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
