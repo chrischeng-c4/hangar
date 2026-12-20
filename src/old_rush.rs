@@ -61,6 +61,20 @@ pub struct OldRush {
     source: Option<PathBuf>,
 }
 
+impl OldRush {
+    /// The folder to import from. The caller saves it with `stopped` before
+    /// anything else: once the daemon is gone, a second stop cannot see which
+    /// folder it used.
+    pub fn source(&self) -> Option<&Path> {
+        self.source.as_deref()
+    }
+
+    /// What a stop returned, from the values that were saved.
+    pub fn restore(stopped: Stopped, source: Option<PathBuf>) -> Self {
+        Self { stopped, source }
+    }
+}
+
 /// What the new daemon says that it did with the old state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Import {
