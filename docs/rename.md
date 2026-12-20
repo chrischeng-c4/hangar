@@ -54,7 +54,7 @@ rush 0.7.0 ends with code 2 on an unknown option. The app passes `--import-state
 
 ### 1.4 While both exist
 
-- The old rush daemon **does not end with the old hangard**. Nothing in 0.6.2 stops it, and a daemon without `build` and `protocol_version` in `status` (older than 0.7.0, "old", not an error) knows no request to stop. Section 4 says who stops it.
+- The old rush daemon **does not end with the old hangard**. Nothing in 0.6.2 stops it, and a daemon without `build` and `protocol_version` in `status` (protocol 1, "old", not an error; v0.3.3 and later have protocol 2) knows no request to stop. Section 4 says who stops it.
 - Old and new daemon may run at the same time in different runtime folders. They never share a state folder. The limit for heavy commands then counts twice, so the time is kept short.
 - The shims of old tabs are links to `~/.local/bin/rush`. After the install they run the new rush with the old set and the old daemon. This must keep working, from `/tmp/hangar-rush-<uid>` too.
 - Nobody removes `/tmp/hangar-rush-<uid>` while an old tab runs.
