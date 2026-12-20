@@ -18,7 +18,8 @@ use weave_desktop::{action, Action, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
 
 use crate::daemon_client::{
-    claim_reopen, still_ending_within, DaemonClient, CLIENT_IO_TIMEOUT, STOP_TIMEOUT,
+    claim_reopen, release_reopen, still_ending_within, DaemonClient, CLIENT_IO_TIMEOUT,
+    STOP_TIMEOUT,
 };
 use crate::look::*;
 use crate::stop_check::{Check, Missing};
@@ -693,10 +694,16 @@ pub(crate) fn still_stopping(
         // may another waiting window.
         let opened = Cell::new(false);
         let claimed = socket.clone();
+        let failed = late.1;
         let go_on = Rc::new(move || {
             if !opened.replace(true) {
-                if claim_reopen(&claimed) {
-                    let _ = relaunch();
+                // Another window reopens it, or nothing could.
+                if claim_reopen(&claimed) && !relaunch() {
+                    // This one stays, so that it can be tried again.
+                    release_reopen(&claimed);
+                    opened.set(false);
+                    failed.set(true);
+                    return;
                 }
                 if let Some(close) = &*close.borrow() {
                     close();

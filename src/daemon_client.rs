@@ -175,6 +175,20 @@ fn answers(socket: &Path) -> bool {
     greeted().is_ok()
 }
 
+/// How long ago a file was written. A time ahead of the clock, which is what
+/// a clock that was set back leaves, is an old one: it must not hold a window
+/// for ever. A small step ahead is the clock moving by itself.
+fn age(found: &fs::Metadata) -> Duration {
+    found
+        .modified()
+        .ok()
+        .map_or(Duration::MAX, |at| match at.elapsed() {
+            Ok(age) => age,
+            Err(ahead) if ahead.duration() < Duration::from_secs(1) => Duration::ZERO,
+            Err(_) => Duration::MAX,
+        })
+}
+
 /// Whether a hangard at `socket` was told to stop and has not ended, or ended
 /// and a program of its tabs has not, less than `limit` after the stop. No
 /// other hangard may start and no tab may open then.
@@ -190,11 +204,7 @@ pub(crate) fn still_ending_within(socket: &Path, limit: Duration) -> bool {
     let Ok(text) = fs::read_to_string(&path) else {
         return false;
     };
-    let age = found
-        .modified()
-        .ok()
-        .and_then(|at| at.elapsed().ok())
-        .unwrap_or_default();
+    let age = age(&found);
     let lives = |line: &str| {
         let (pid, started) = line.split_once(' ')?;
         let process = MacProcesses.one(pid.parse().ok()?)?;
@@ -236,12 +246,15 @@ pub(crate) fn still_ending_after(socket: &Path, moment: Duration) -> bool {
     false
 }
 
+/// A window that could not open Hangar gives its claim up.
+pub(crate) fn release_reopen(socket: &Path) {
+    let _ = fs::remove_file(beside(socket, ".reopen"));
+}
+
 /// Of the windows that waited for one stop, only the first may open Hangar.
 pub(crate) fn claim_reopen(socket: &Path) -> bool {
     let path = beside(socket, ".reopen");
-    let old = fs::symlink_metadata(&path)
-        .and_then(|found| found.modified())
-        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > CLAIM));
+    let old = fs::symlink_metadata(&path).is_ok_and(|found| age(&found) > CLAIM);
     if old {
         let _ = fs::remove_file(&path);
     }
@@ -1690,7 +1703,11 @@ mod stop_record_tests {
         server.join().unwrap();
         let _ = fs::remove_file(&socket);
         // A program that outlived its hangard.
-        write_record(&socket, &record(&ended(&process), &[process.clone()])).unwrap();
+        write_record(
+            &socket,
+            &record(&ended(&process), std::slice::from_ref(&process)),
+        )
+        .unwrap();
         ahead(&record_path(&socket));
         assert!(!still_ending(&socket), "it is waited for without an end");
         child.kill().unwrap();
