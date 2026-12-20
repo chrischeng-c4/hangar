@@ -851,7 +851,7 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
         crate::restart_window::press(state, Some(&restart_sessions));
     });
     let restart_hint = text(
-        "重新啟動會關閉視窗並重新開啟 Hangar。所有分頁留在 hangar 中，不會停止，也不會重新啟動。",
+        "重新啟動會關閉視窗並重新開啟 Hangar。所有分頁留在 hangard 中，不會停止，也不會重新啟動。",
         12.,
         ON_SURFACE_VARIANT,
     );

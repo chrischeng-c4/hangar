@@ -189,7 +189,7 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
   - Some conversations cannot be resumed: the dialog names at most three and waits, with the button 「仍要全部停止」 (⌘Q, would end). *M* is the number of names left out.
     - All listed tabs have no saved id: *N Claude conversations have no saved id and cannot be resumed automatically: a, b, c and M more.* (approved) / 「N 個 Claude 對話沒有存到 id，無法自動接回：A、B、C，另外還有 M 個。」
     - A listed tab has a saved id that the scan is unsure of, and always on the upgrade screen, which gets only the names: *N Claude conversations may not be resumed automatically: a.* / 「N 個 Claude 對話可能無法自動接回：A。」
-    - The second pair and the Chinese「另外還有 M 個」ending are **not yet approved by the user**; to be confirmed before the release is installed.
+    - The second pair and the Chinese「，另外還有 M 個」ending were approved by the user on 2026-12-20.
   - The check timed out or could not ask: *Hangar could not check the Claude conversations. Some may not be resumed automatically.* / 「無法確認 Claude 對話，有些可能無法自動接回。」. The user decides.
   - A click on the button checks again. It goes on when nothing is wrong or the answer is the one already shown; otherwise it shows the new answer.
   - In the running window this is `Sessions::begin_claude_scan`; each changed tab is applied as after a wake before anything is saved or stopped. A tab counts as not resumable when it runs Claude and has no saved id, or the scan is unsure of it.
