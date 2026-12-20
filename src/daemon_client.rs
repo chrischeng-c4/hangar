@@ -95,6 +95,7 @@ pub struct DaemonClient {
     conn: Mutex<RpcConn>,
     /// It was said in the log that this `hangard` misses a request.
     unsupported_noted: AtomicBool,
+    search_failure_noted: AtomicBool,
 }
 
 impl DaemonClient {
@@ -107,6 +108,7 @@ impl DaemonClient {
             socket_path,
             conn: Mutex::new(conn),
             unsupported_noted: AtomicBool::new(false),
+            search_failure_noted: AtomicBool::new(false),
         };
         let hello = client.hello(DAEMON_PROTOCOL_VERSION)?;
         if hello.protocol_version != DAEMON_PROTOCOL_VERSION {
@@ -128,6 +130,7 @@ impl DaemonClient {
             socket_path,
             conn,
             unsupported_noted: AtomicBool::new(false),
+            search_failure_noted: AtomicBool::new(false),
         })
     }
 
@@ -475,6 +478,17 @@ impl DaemonClient {
     }
 
     /// Writes to the log once for each connection. True when it wrote.
+    fn note_search_failure(&self, error: &io::Error) -> bool {
+        let first = !self
+            .search_failure_noted
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        if first {
+            eprintln!("hangar: a search in hangard failed: {error}");
+        }
+        first
+    }
+
+    /// Writes to the log once for each connection. True when it wrote.
     fn note_unsupported(&self) -> bool {
         let first = !self
             .unsupported_noted
@@ -679,7 +693,11 @@ fn run_searches(client: &DaemonClient, id: SessionId, searches: &Mutex<Searches>
             };
             next
         };
-        done(client.search(id, &query).ok());
+        let found = client.search(id, &query);
+        if let Err(error) = &found {
+            client.note_search_failure(error);
+        }
+        done(found.ok());
     }
 }
 
@@ -1201,6 +1219,9 @@ mod replay_tests {
         let client = DaemonClient::connect(&socket).unwrap();
         assert!(client.note_unsupported());
         assert!(!client.note_unsupported());
+        let failure = std::io::Error::other("gone");
+        assert!(client.note_search_failure(&failure));
+        assert!(!client.note_search_failure(&failure));
         std::fs::remove_file(socket).unwrap();
     }
 

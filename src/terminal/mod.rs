@@ -46,6 +46,7 @@ use alacritty_terminal::sync::FairMutex;
 
 pub use prompt::Prompt;
 pub use shell::{default_shell, resolve_shell, Shell, ShellError, SHELL_VARIABLE};
+pub(crate) use snapshot::{fold, search_needle};
 pub use snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
     LineSpan, LinkRun, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
@@ -459,11 +460,12 @@ impl Terminal {
         self.shared.screen.lock().scroll_to_position(pos);
     }
 
-    /// Scrolls to `found`, a match of `query`, where it is now.
+    /// Finds `found`, a match of `query`, where it is now and scrolls to it,
+    /// with the screen locked for both. It is where it was, or in an older
+    /// line: that is where new output moves it once the scrollback is full.
+    /// `None`, and no scrolling, when it is gone.
     pub fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
-        let _ = query;
-        self.scroll_to_position(found.start);
-        Some(found)
+        self.shared.screen.lock().scroll_to_match(query, found)
     }
 
     /// Reads one physical row (0 = oldest line of history) with wide-char
