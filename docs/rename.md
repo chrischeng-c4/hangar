@@ -358,7 +358,12 @@ An interruption between 2 and 3 leaves no `workspaces.json`, and the next start 
 It does not end with hangard. Rusterm stops it in step 10, after hangard is gone and before the commit:
 
 1. The old hangard is gone, so it cannot start the daemon again. All old tabs are gone, because a write in progress is not waited for.
-2. No other program uses it: `status` shows no running command, and no process outside the old tabs has the old runtime folder as `RUSH_DAEMON_DIR`. If that cannot be read, it counts as used.
+2. No other program uses it: `status` shows no running command, and no process outside the old tabs has the old runtime folder as `RUSH_DAEMON_DIR`. A field of `status` that is missing counts as a running command. Only processes of this user are looked at, not the daemon itself and what it started.
+   - "Cannot be read" means that the read fails for a process that **still lives** (it is tried five times, because a process that changes its program fails for a moment), or that the list of processes cannot be read. Then the daemon counts as used.
+   - macOS **hides the environment of its own programs** (`/bin/zsh`, `/bin/sleep` and others), without an error. Measured on 2026-12-20: about 600 of 1000 processes of the user. Were that "cannot be read", the daemon would never be stopped and nothing would ever be imported. A hidden environment therefore says nothing, and the processes are counted. The count is in the reason when the daemon stays, and in the log in every case.
+   - A process with a hidden environment still counts when its arguments hold the old folder. One that hangs below a program with the old folder is covered, because that program counts.
+   - Of an environment only `RUSH_DAEMON_DIR` is kept. Nothing else is recorded or printed, because it can hold secrets.
+   - What can slip through: a system program without a readable parent that only has the folder in its environment. Its later commands run without the daemon: they work, without telemetry and without the limit.
 3. Rusterm connects to the old `rpc.sock` and reads the process id of the other side (`LOCAL_PEERPID`). It must be equal to `daemon_pid` in `status` and to `daemon.pid`, and the process must belong to the same user.
 4. Protocol 2 (v0.3.3 and later): `prepare_upgrade` and `shutdown_for_upgrade` with the process id. They need 10 s without work. If they fail, and always for protocol 1: `SIGTERM`. Never `SIGKILL`. The program file is not compared.
 5. Rusterm waits until the process is gone and `daemon.lock` is free. Then the new daemon starts and imports.

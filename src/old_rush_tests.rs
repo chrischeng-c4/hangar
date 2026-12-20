@@ -168,13 +168,15 @@ impl Other {
         Self(child)
     }
 
-    /// Waits until the system shows its arguments.
-    fn started(self, word: &str) -> Self {
+    /// Waits until the system shows its arguments with `word`, and its
+    /// environment as `shown` says: `/usr/bin/python3` is a program of macOS
+    /// that starts the real one.
+    fn started(self, word: &str, shown: bool) -> Self {
         let until = Instant::now() + Duration::from_secs(20);
-        while !Mac
-            .launch(self.0.id())
-            .is_some_and(|l| l.args.iter().any(|a| a.to_string_lossy().contains(word)))
-        {
+        while !Mac.launch(self.0.id()).is_some_and(|l| {
+            l.args.iter().any(|a| a.to_string_lossy().contains(word))
+                && (l.rush_dir != Environment::Hidden) == shown
+        }) {
             assert!(Instant::now() < until, "it did not start");
             thread::sleep(Duration::from_millis(10));
         }
@@ -297,7 +299,7 @@ fn a_program_that_still_uses_the_folder_leaves_it_running() {
             .args(PYTHON_WAITS)
             .env("RUSH_DAEMON_DIR", daemon.dir.join(".")),
     )
-    .started("sys.stdin");
+    .started("sys.stdin", true);
     let why = left(stop_old_rush(&daemon.dirs()));
     assert!(why.contains(&user.0.id().to_string()), "{why}");
     daemon.untouched();
@@ -312,7 +314,7 @@ fn a_hidden_environment_is_counted_and_says_nothing() {
             .arg("60")
             .env("RUSH_DAEMON_DIR", &daemon.dir),
     )
-    .started("60");
+    .started("60", false);
     assert_eq!(
         Mac.launch(system.0.id()).unwrap().rush_dir,
         Environment::Hidden
@@ -335,7 +337,7 @@ fn a_hidden_program_below_one_with_the_old_folder_leaves_it_running() {
             ])
             .env("RUSH_DAEMON_DIR", &daemon.dir),
     )
-    .started("subprocess");
+    .started("subprocess", true);
     let report = stop(&daemon.dirs(), &Mac, WAITS);
     let why = left(report.stopped);
     assert!(why.contains(&parent.0.id().to_string()), "{why}");
@@ -356,11 +358,11 @@ fn a_hidden_program_that_names_the_old_folder_leaves_it_running() {
             .arg(&shim)
             .env_clear(),
     )
-    .started("shims/sh");
+    .started("shims/sh", false);
     let why = left(stop_old_rush(&daemon.dirs()));
     assert!(why.contains(&system.0.id().to_string()), "{why}");
     // The reason says how many could not be asked.
-    assert!(why.contains("hidden"), "{why}");
+    assert!(why.contains("hid the environment"), "{why}");
     daemon.untouched();
 }
 
