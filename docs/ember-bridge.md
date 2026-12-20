@@ -332,7 +332,7 @@ A run can end for Ember, or for the bridge, while the session on this Mac still 
 - the tab is closed, its terminal ends, and that process and its child processes have ended with it;
 - a person presses **"It has stopped"** in the window. It asks for a confirmation first, and shows why the tab waits, for example "Waiting for the cancelled task to stop". As with the confirmation of a tab, **no `hangar` command and no control-socket request can press it**.
 
-The stop wait belongs to the tab, also if a new agent is registered for it. The record is saved before anything else. A turn that the program itself reports as ended without a report, with no cause to stop, is not held (section 11).
+The stop wait belongs to the tab, also if a new agent is registered for it. The record is saved before anything else. A turn that the program itself reports as ended without a report, with no cause to stop, does not start a stop wait (section 11).
 
 **One rule for `release`.** Hangar sends `release` with `started: true`, for any reason, **only after the session has stopped**. Until then it renews the claim where the protocol allows that (the table below lists where it does not), so that no other agent takes the task while this one may still work on it. (`release` with `started: false` is for a run whose content the session never got, so nothing works on it; it is sent at once.)
 
@@ -379,7 +379,7 @@ This agent claims nothing while its tab waits, so a retry that keeps the agent w
 - **A background job** is outside the process tree of the tab. By the reading in PR #136, closing the tab or stopping `hangard` does not end it (not tried), so the tab goes on waiting, also when closed, and the hub status in the window lists it with "It has stopped". Its `hangar task` commands are refused, because the caller cannot be traced to a tab (section 10), so it cannot confirm by itself.
 - **Limits.** A tab in a stop wait still counts as a running task, for the workspace and for the Mac, because it may use the machine and the user's account. The daily count counted it at delivery; it is not counted again or given back.
 - **A session that does not stop.** The notice stays. The user presses Interrupt, ends the program, or, after checking, presses "It has stopped". The agent is never stuck without a way out. A busy poll counts as activity, so the agent does not become dormant while the bridge runs. After 7 days without the bridge the agent can become dormant; after the resume the stop record still applies.
-- **Only a person confirms.** No text that a session can read mentions "It has stopped": not the output of `hangar task`, not the help of a command, not a tool description, not a message to a session (protocol 7.4). Hangar offers it in the window only, which the protocol allows for a connector with a screen.
+- **The window button is for a person only.** "It has stopped" is never mentioned to a session: not in the output of `hangar task`, not in the help of a command, not in a tool description, not in a message to a session (protocol 7.4). Hangar offers it in the window only, which the protocol allows for a connector with a screen. It asks for a second confirmation, and while the window is closed it cannot be pressed until the window is opened again. `hangar task stopped` is something else: the session's own confirmation, another of the ways above. It is the session's claim, with the known risk of section 12.1.
 - **Not measured:** whether Claude Code reports the end of its turn after an interrupt; the boot id and process checks after a real reboot; a background job with a running Hangar. These are measured before the limited version.
 
 ### 7.5 Lost or copied data
@@ -685,9 +685,9 @@ This document now follows Ember in rows 1 to 13, for what Ember owns. **Row 14 c
 | 11 | A task reaches an idle agent within 30 s | Enrollment 12.3; protocol 6.1 | Up to 75 s after 10 idle minutes |
 | 12 | Access to a second project can be given to one agent (#88) | Projects 4.4 | Not in version 1 |
 | 13 | Closing a workspace turns its agents off (#88) | Projects 12.1; enrollment 10 | The connector stops them by retiring them |
-| 14 | Hangar does not interrupt or end a program by itself. A person presses "Interrupt" (sections 7.3, 7.4). | Protocol 7.4: a connector stops its own part at once, tells the session to stop and lets the person interrupt it; one that can stop a session itself does so | Hangar treats itself as one that cannot do so safely: a key sent into a terminal by itself can hit a dialog or a person's text, and ending the program loses the user's work. **This reading is ours, not confirmed by Ember.** |
+| 14 | Hangar does not interrupt or end a program by itself. A person presses "Interrupt" (sections 7.3, 7.4). | Protocol 7.4: a connector stops its own part at once, tells the session to stop and lets the person interrupt it; one that can stop a session itself does so | Hangar treats itself as one that cannot do so safely: a key sent into a terminal by itself can hit a dialog or a person's text, and ending the program loses the user's work. The Ember side confirmed on 2026-12-20 that this rule means a connector that can stop a session safely, so it does not apply to Hangar; the protocol text will be amended later. |
 
-Hangar is stricter than protocol 7.4 in two points: after "Interrupt" the program must really stop, and an interrupt that the person types in the terminal does not end the wait by itself. It also keeps renewing where the stop is its own (work time limit, closed tab), so that no other agent takes the task.
+Hangar is stricter than protocol 7.4 in three points: after "Interrupt" the program must really stop; an interrupt that the person types in the terminal does not end the wait by itself; and where the protocol counts a closed session as stopped, Hangar also requires that the process and the noted child processes have ended. It also keeps renewing where the stop is its own (work time limit, closed tab), so that no other agent takes the task.
 
 ### 14.2 Section by section
 
@@ -732,13 +732,15 @@ The limited version must show at least:
 - Lease expired and not taken over: renew, complete, fail and release still work. `STALE_CLAIM`: stop, result kept, not run again.
 - `CLAIM_NOT_PERMITTED`, on time or late: no more renewals; no `release` while the session works; the lease expires; after it stopped, one of complete, fail or release ends the claim; the task is not started again.
 - The id of a cancelled or stale task leaves `held` while the session still runs, and a result of a cancelled task is not sent.
-- **Stop wait** (section 7.4), for each cause: the notice appears without a `hangar` command; `state=busy`, `slots=0`, no claim; the stop record survives a restart of the bridge; with a session that does not stop, no renewal, result or release is sent; each of the five ways lifts it, and nothing else does (not a new task, not time, not a new agent).
+- **Stop wait** (section 7.4), for each cause: the notice appears without a `hangar` command; `state=busy`, `slots=0`, no claim; the stop record survives a restart of the bridge; each of the five ways lifts it, and nothing else does (not a new task, not time, not a new agent).
 - After a restart of the bridge with the process gone, after a reboot, and after a press of "It has stopped", the agent takes tasks again.
 - A conversation that is resumed, or runs as a background job, stays in its stop wait; it is told to stop first. A check that cannot be made leaves it waiting.
 - A process with the same process id and another start time is not the session. While a child process runs, also one that detached after it was noted, or after another process resumed the session, nothing is claimed.
 - No output of `hangar task`, command help, tool description or message to a session mentions how a person confirms.
 - No `hangar` command or control-socket request presses "It has stopped".
-- No `release` with `started: true` before the session stopped, for the work time limit and a closed tab; the claim is renewed until then, also for a background job.
+- A session that does not stop, where **the protocol** says to stop (cancel, `STALE_CLAIM`, `CLAIM_NOT_PERMITTED`, archived project, revoked agent): no renewal, and no result or `release` before the protocol allows it. For `CLAIM_NOT_PERMITTED` that is after the session stopped; for the others it is never.
+- A session that does not stop, where **Hangar** has its own reason (work time limit, closed tab, conversation in the background) and the protocol says nothing: the claim is renewed until the session stopped, and no `release` with `started: true` is sent before.
+- The C6a criterion "a connector that can stop a session does so" does not apply (section 14.1, row 14).
 - Disconnect, closed workspace, deleted profile: the stop record stays and can be lifted.
 - A tab whose conversation is in the background takes no new task.
 - Stop waits and limits: two waiting tabs stop further claims in that workspace; the daily count does not change; ending the program or closing the tab frees the limit.
