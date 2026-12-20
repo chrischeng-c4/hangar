@@ -199,6 +199,11 @@ impl KeyboardStack {
     }
 }
 
+/// The most matches that a search keeps.
+pub(super) const MAX_MATCHES: usize = 1000;
+/// A longer query matches nothing. It bounds the work of one search.
+pub(super) const MAX_QUERY_CHARS: usize = 1000;
+
 pub(super) struct Screen {
     term: Term<Events>,
     events: Events,
@@ -608,8 +613,9 @@ impl Screen {
 
     /// Searches across history and screen lines using smart-case matching
     /// (case-insensitive unless `query` contains an uppercase character).
+    /// Keeps the newest [`MAX_MATCHES`], in the order of the screen.
     pub(super) fn search(&self, query: &str) -> Vec<SearchMatch> {
-        if query.is_empty() {
+        if query.is_empty() || query.chars().nth(MAX_QUERY_CHARS).is_some() {
             return Vec::new();
         }
         let case_sensitive = query.chars().any(char::is_uppercase);
@@ -626,12 +632,14 @@ impl Screen {
         let mut matches = Vec::new();
         let mut haystack = Vec::new();
         let mut char_to_cell = Vec::new();
-        let mut line = 0;
-        while line < total {
-            let Some(logical) = self.logical_line(line) else {
+        let mut in_line = Vec::new();
+        // From the newest line, so the work ends when there are enough.
+        let mut line = total;
+        while line > 0 && matches.len() < MAX_MATCHES {
+            let Some(logical) = self.logical_line(line - 1) else {
                 break;
             };
-            line = logical.end_line + 1;
+            line = logical.start_line;
             if logical.cells.is_empty() {
                 continue;
             }
@@ -657,7 +665,7 @@ impl Screen {
                 if haystack[i..i + nlen] == needle[..] {
                     let first_cell = char_to_cell[i];
                     let last_cell = char_to_cell[i + nlen - 1];
-                    matches.push(SearchMatch {
+                    in_line.push(SearchMatch {
                         start: logical.cells[first_cell].0,
                         end: logical.cells[last_cell].1,
                     });
@@ -666,7 +674,11 @@ impl Screen {
                     i += 1;
                 }
             }
+            let room = MAX_MATCHES - matches.len();
+            matches.extend(in_line.drain(..).rev().take(room));
+            in_line.clear();
         }
+        matches.reverse();
         matches
     }
 

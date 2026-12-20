@@ -539,6 +539,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    use super::screen::{MAX_MATCHES, MAX_QUERY_CHARS};
     use super::*;
 
     fn spawn_sh(script: &str, cols: u16, rows: u16) -> (Terminal, mpsc::Receiver<()>) {
@@ -601,6 +602,32 @@ mod tests {
         let snap = wait_for(&term, &rx, |s| s.text().contains("READY3"));
         assert_eq!(snap.mouse_mode, MouseMode::Motion);
         assert!(!snap.alternate_scroll);
+    }
+
+    #[test]
+    fn search_keeps_the_newest_matches_and_refuses_a_very_long_query() {
+        let script = "i=0; while [ $i -lt 1500 ]; do echo hit hit; i=$((i+1)); done; \
+                      echo END; read x";
+        let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", script]);
+        options.inherit_env = false;
+        let term = Terminal::spawn(options, || {}).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !term.tail_lines(3).iter().any(|line| line == "END") {
+            assert!(std::time::Instant::now() < deadline, "no output");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let matches = term.search("hit");
+        assert_eq!(matches.len(), MAX_MATCHES);
+        assert!(matches.windows(2).all(|pair| pair[0].end < pair[1].start));
+        // The newest are kept: 500 rows of two, up to the row above `END`.
+        let snapshot = term.snapshot();
+        let last_row = snapshot.history + usize::from(snapshot.size.rows) - 1;
+        assert!(matches[MAX_MATCHES - 1].start.line >= last_row - 2);
+        assert_eq!(
+            matches[MAX_MATCHES - 1].start.line - matches[0].start.line,
+            499
+        );
+        assert!(term.search(&"h".repeat(MAX_QUERY_CHARS + 1)).is_empty());
     }
 
     #[test]
