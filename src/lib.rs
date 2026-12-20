@@ -45,6 +45,7 @@ pub mod profiles;
 mod restart;
 mod restart_claude;
 mod restart_window;
+mod resume_once;
 use profiles::{AuthSource, Binding, ProfileState};
 mod process_page;
 #[cfg(test)]
@@ -4258,13 +4259,13 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
 
 /// Outcome of reopening the most recently closed tab.
 #[derive(Clone, Debug)]
-struct ReopenedTab {
+pub(crate) struct ReopenedTab {
     session_id: Option<SessionId>,
     workspace: String,
     workspace_index: usize,
     index: usize,
     revived_live: bool,
-    resumed_claude: bool,
+    pub(crate) resumed_claude: bool,
 }
 
 fn resolve_closed_tab_workspace(hangar: &Hangar, entry: &ClosedTab) -> usize {

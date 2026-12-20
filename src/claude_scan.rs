@@ -1308,6 +1308,45 @@ mod tests {
             fs::remove_dir_all(&dir).unwrap();
         }
 
+        #[test]
+        fn a_tab_that_cannot_be_read_and_loses_the_shown_id_is_named() {
+            let dir = scratch("save-lost");
+            claude(&dir, 101, "sess-b");
+            fs::write(dir.join("201.json"), b"{").unwrap();
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p" },
+                       { "folder": "/q", "claude_session_id": "sess-b", "session_name": "a" }]),
+            );
+            let status = status(
+                vec![session(1, 100, "/p"), session(2, 200, "/q")],
+                Some(layout(&[("/p", 1), ("/q", 2)])),
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            assert_eq!(missing, ["a"]);
+            assert!(tabs(&file)[1]["claude_session_id"].is_null());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn two_tabs_that_keep_one_id_without_proof_are_not_silent() {
+            let dir = scratch("save-both");
+            fs::write(dir.join("101.json"), b"{").unwrap();
+            fs::write(dir.join("201.json"), b"{").unwrap();
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "sess-x", "session_name": "a" },
+                       { "folder": "/q", "claude_session_id": "sess-x", "session_name": "b" }]),
+            );
+            let status = status(
+                vec![session(1, 100, "/p"), session(2, 200, "/q")],
+                Some(layout(&[("/p", 1), ("/q", 2)])),
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            assert_eq!(missing, ["b"]);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
         fn helper(dir: &Path, pid: u32, id: &str) {
             fs::write(
                 dir.join(format!("{pid}.json")),
