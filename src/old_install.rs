@@ -363,7 +363,12 @@ fn status_of(stream: &UnixStream, wait: Duration) -> io::Result<(u32, DaemonStat
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        stream.set_read_timeout(Some(left))?;
+        // EINVAL says that the other end is closed. What it sent is still
+        // there, and a read returns at once.
+        match stream.set_read_timeout(Some(left)) {
+            Err(error) if error.kind() != io::ErrorKind::InvalidInput => return Err(error),
+            _ => {}
+        }
         let buffer = from.fill_buf()?;
         if buffer.is_empty() {
             return Err(io::ErrorKind::UnexpectedEof.into());
