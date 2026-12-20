@@ -13,7 +13,9 @@ use crate::claude_session::ClaudeSessionInfo;
 use crate::live::SessionId;
 use crate::look::{ON_SURFACE_VARIANT, WAITING};
 use crate::restart_claude::WouldEnd;
+use crate::restart_window::{Flush, Flushed};
 use crate::sessions::Sessions;
+use crate::store::Saved;
 use crate::{Hangar, Program, Session, Shared};
 
 /// How long a look for the Claude sessions may take.
@@ -60,6 +62,8 @@ pub(crate) struct Ask {
     pub(crate) then: Option<Check>,
     /// The look that this question waits for.
     pub(crate) seq: u64,
+    /// Why the tabs could not be written, once the user has to be told.
+    pub unsaved: Option<String>,
 }
 
 impl Ask {
@@ -69,6 +73,7 @@ impl Ask {
             check: Check::Clean,
             then: None,
             seq: 0,
+            unsaved: None,
         }
     }
 }
@@ -239,10 +244,10 @@ fn next_seq() -> u64 {
 
 /// Looks for the Claude sessions, and answers [`checked`] on the UI thread.
 fn look(state: Shared, sessions: &Rc<Sessions>, seq: u64) {
-    if !sessions.is_daemon_connected() {
-        // The window watches its own shells, so nothing is left to look for.
-        checked(state, sessions, seq, ScanOutcome::Done(Pass::default()));
-    } else if let Some(answer) = crate::restart_window::check_sender() {
+    let answer = crate::restart_window::check_sender();
+    if let Some(outcome) = unheard(sessions.is_daemon_connected(), answer.is_some()) {
+        checked(state, sessions, seq, outcome);
+    } else if let Some(answer) = answer {
         sessions.begin_claude_scan(MAX_WAIT, move |outcome| {
             answer.send((seq, outcome));
         });
@@ -250,8 +255,13 @@ fn look(state: Shared, sessions: &Rc<Sessions>, seq: u64) {
 }
 
 /// The answer of a look that no scan can give: `None` asks for a scan.
-pub(crate) fn unheard(_connected: bool, _heard: bool) -> Option<ScanOutcome> {
-    None
+pub(crate) fn unheard(connected: bool, heard: bool) -> Option<ScanOutcome> {
+    match (connected, heard) {
+        // The window watches its own shells, so nothing is left to look for.
+        (false, _) => Some(ScanOutcome::Done(Pass::default())),
+        (true, false) => Some(ScanOutcome::Unavailable),
+        (true, true) => None,
+    }
 }
 
 /// Puts a new question on screen, unless one is already there.
@@ -314,6 +324,79 @@ pub(crate) fn cancel((state, set_state): Shared, sessions: &Rc<Sessions>) {
     sessions.focus(state.with(|h| h.shown_live()));
 }
 
+/// The saved state without what output changes all the time, which the writer
+/// brings up to date by itself.
+fn kept(mut saved: Saved) -> Saved {
+    let desks = std::iter::once(&mut saved.active).chain(saved.inactive.iter_mut());
+    for tab in desks
+        .flat_map(|desk| &mut desk.workspaces)
+        .flat_map(|workspace| &mut workspace.tabs)
+    {
+        (tab.last_status, tab.task_summary) = (None, None);
+    }
+    saved
+}
+
+/// Stops after the tabs are written: what ends with hangard can only come back
+/// from the file.
+fn persist(state: Shared, sessions: &Rc<Sessions>, seq: u64, then: Check) {
+    let Some(stop) = state.0.with(|h| h.restart_ask.as_ref().map(|ask| ask.stop)) else {
+        return;
+    };
+    // A restart that ends tabs leaves hangard and the window's file alone.
+    if matches!(stop, Stop::WouldEnd(_)) {
+        return proceed(state, sessions, stop);
+    }
+    state.1.update(|h| {
+        if let Some(ask) = &mut h.restart_ask {
+            (ask.check, ask.then) = (Check::Checking, Some(then));
+        }
+    });
+    let saved = state.0.with(Hangar::saved);
+    match crate::restart_window::flush(seq, &saved) {
+        Flush::Nothing => proceed(state, sessions, stop),
+        Flush::Failed(reason) => flushed(state, sessions, (seq, Box::new(saved), Err(reason))),
+        Flush::Asked => {}
+    }
+}
+
+/// The write of the look `seq` ended.
+pub(crate) fn flushed(state: Shared, sessions: &Rc<Sessions>, answer: Flushed) {
+    let (seq, saved, result) = answer;
+    let Some(ask) = state.0.with(|h| h.restart_ask.clone()) else {
+        return;
+    };
+    if ask.seq != seq || ask.check != Check::Checking {
+        return;
+    }
+    let then = ask.then.unwrap_or(Check::Clean);
+    match result {
+        // The tabs changed while they were written: write them again.
+        Ok(()) if kept(state.0.with(Hangar::saved)) != kept(*saved) => {
+            persist(state, sessions, seq, then);
+        }
+        Ok(()) => proceed(state, sessions, ask.stop),
+        // Said already, and the user presses on.
+        Err(_) if ask.unsaved.is_some() => proceed(state, sessions, ask.stop),
+        Err(reason) => state.1.update(|h| {
+            if let Some(ask) = &mut h.restart_ask {
+                (ask.check, ask.then, ask.unsaved) = (then, None, Some(reason));
+            }
+        }),
+    }
+}
+
+/// That the tabs are not in the file, in English and in Chinese.
+pub(crate) fn unsaved_en(reason: &str) -> String {
+    format!(
+        "Hangar could not save the tabs ({reason}). Tabs and Claude conversations may not come back."
+    )
+}
+
+pub(crate) fn unsaved_zh(reason: &str) -> String {
+    format!("分頁資料沒有存到（{reason}）。停止後，分頁和 Claude 對話可能無法接回。")
+}
+
 fn proceed(state: Shared, sessions: &Rc<Sessions>, stop: Stop) {
     match stop {
         Stop::Quit => {
@@ -359,7 +442,9 @@ pub(crate) fn checked(state: Shared, sessions: &Rc<Sessions>, seq: u64, outcome:
         },
     };
     match &ask.then {
-        Some(then) if check == Check::Clean || check == *then => proceed(state, sessions, ask.stop),
+        Some(then) if check == Check::Clean || check == *then => {
+            persist(state, sessions, seq, check.clone());
+        }
         _ => state.1.update(|h| {
             if let Some(ask) = &mut h.restart_ask {
                 (ask.check, ask.then) = (check.clone(), None);

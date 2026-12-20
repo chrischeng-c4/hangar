@@ -50,6 +50,8 @@ struct Upgrade {
     /// The answer on screen when the user confirmed.
     then: Option<Check>,
     seq: u64,
+    /// Why the ids could not be written, once the user has to be told.
+    unsaved: Option<String>,
     /// The saved tabs as the last look left them.
     saved: Option<Saved>,
 }
@@ -175,6 +177,7 @@ fn app_with(
             check: Check::Clean,
             then: None,
             seq: 0,
+            unsaved: None,
             saved: None,
         });
         let window = Rc::new(Cell::new((1280., 800.)));
@@ -212,6 +215,13 @@ fn app_with(
                 if !asking {
                     return;
                 }
+                // The look names the file when it cannot write it.
+                let unwritten = found
+                    .as_ref()
+                    .err()
+                    .filter(|err| err.starts_with("cannot use "))
+                    .cloned();
+                let told = state.0.with(|s| s.unsaved.is_some());
                 let check = match found {
                     Ok(names) if names.is_empty() => Check::Clean,
                     Ok(names) => Check::Missing(Missing {
@@ -226,8 +236,12 @@ fn app_with(
                     }
                 };
                 let then = state.0.with(|s| s.then.clone());
-                state.1.update(|s| s.saved = saved);
-                if then.is_some_and(|then| check == Check::Clean || check == then) {
+                state
+                    .1
+                    .update(|s| (s.saved, s.unsaved) = (saved, unwritten.clone()));
+                // Nothing stops before the user was told of ids not written.
+                let go = unwritten.is_none() || told;
+                if go && then.is_some_and(|then| check == Check::Clean || check == then) {
                     stop_now();
                 } else {
                     state
@@ -254,9 +268,13 @@ fn app_with(
             });
         };
         let looking = look.clone();
-        let open = action(move || looking(false));
+        let open = action(move || {
+            if !state.0.with(|s| s.stopping) {
+                looking(false);
+            }
+        });
         let update = action(move || {
-            if state.0.with(|s| s.check != Check::Checking) {
+            if state.0.with(|s| !s.stopping && s.check != Check::Checking) {
                 look(true);
             }
         });
@@ -572,7 +590,10 @@ fn view(
         children.push(stop_dialog(
             counts.running,
             now.saved.or(counts.saved),
-            crate::stop_check::line_en(&now.check),
+            match (&now.unsaved, crate::stop_check::line_en(&now.check)) {
+                (Some(reason), _) => Some((crate::stop_check::unsaved_en(reason), WAITING)),
+                (None, line) => line,
+            },
             size,
             action(move || state.1.update(|s| s.confirm = false)),
             (now.check != Check::Checking).then(|| update.clone()),

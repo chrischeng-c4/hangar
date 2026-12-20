@@ -35,7 +35,7 @@ If step 2 does not happen within 12 s, the old window stays open and says why (*
 
 **Failed start after a dropped Saver.** If the old window has already dropped its `Saver` (for example after `started`, and the new window then fails before it attaches) the tabs stay in hangard and the old window is gone. If the handoff is abandoned in any other way after a `Saver` was dropped, the old window recreates it with `store::Saver::new(file, known)`, where `known` is the state last written, and saves the current state again. Changes made after the recreation are written as usual. Test: a failed start leaves every change made during the wait in the file, and a later change is still written.
 
-A marker whose `state` is `attached` or `failed` is removed by the new window after it has been read once. A marker older than 5 minutes is ignored.
+A marker whose `state` is `attached`, `failed` or `not_started` stays until the next restart overwrites it, so that `hangar restart` can read the answer; it blocks nothing. A marker older than 5 minutes is ignored.
 
 Pid and start time together identify the old process; the token identifies this restart. Two restarts at once: the second `requested` is refused while a marker is in state `requested` or `started`.
 
@@ -198,3 +198,16 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
 - **Closing the window.** ⌘Q *僅關閉視窗* closes at once: the tabs keep running in hangard, and the periodic scan of the next window saves what is missing.
 - **Failures.** A restart that does not start, or a new window whose tabs differ from the saved ones, says why in a line under the tab strip, with *Dismiss*.
 
+## One restart, and tabs that are written before a stop
+
+- **One at a time.** The old window takes an exclusive lock on `restart.lock` in the channel folder before the handoff and keeps it until its process ends. A second restart is refused while it is held; the kernel releases it after a crash. The new window goes on only when the old process is gone *and* the lock is free, as `ps` can also fail. A window that cannot read its own start time does not restart.
+- **Only this app.** The restart and the update check accept only `<bundle>.app/Contents/MacOS/<exe>`, whose `CFBundleIdentifier` is the one of the channel.
+- **Written before hangard stops.** After the look and before ⌘Q stop-all or the update stop-all, the writer of the window writes the newest tabs (file synced, then renamed) off the window thread, waits at most 5 s, and writes again if tabs or ids changed meanwhile. A failed or late write, or a writer that has ended, stops nothing: the dialog says why. The next press tries again and then stops. On the upgrade screen a look that cannot use the saved file is said the same way.
+
+New sentences, **not yet approved by the user**:
+
+- 「分頁資料沒有存到（<原因>）。停止後，分頁和 Claude 對話可能無法接回。」
+- *Hangar could not save the tabs (<reason>). Tabs and Claude conversations may not come back.*
+- *The tabs were stopped. Open Hangar again to resume them.* (after *This window stays open.* when hangard was stopped and the restart did not go on)
+- *Hangar cannot read when its own process started, so it does not restart. Try again.*
+- *The installed app is not this Hangar.*

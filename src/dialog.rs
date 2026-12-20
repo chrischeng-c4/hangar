@@ -1519,12 +1519,22 @@ pub(crate) fn restart_ask(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
         let sessions = Rc::clone(sessions);
         action(move || stop_check::confirm(state, &sessions))
     });
+    let unsaved = ask.unsaved.as_deref();
     Some(match ask.stop {
-        Stop::Quit => quit_check_dialog(app, &ask.check, &cancel, confirm),
+        Stop::Quit => quit_check_dialog(app, &ask.check, unsaved, &cancel, confirm),
         Stop::Update { tabs } => crate::daemon_upgrade::stop_dialog(
             Some(tabs),
             Some(app.saved_counts()),
-            stop_check::line_en(&ask.check),
+            match (stop_check::line_en(&ask.check), unsaved) {
+                (line, None) => line,
+                (line, Some(reason)) => {
+                    let said = stop_check::unsaved_en(reason);
+                    Some(match line {
+                        Some((line, color)) => (format!("{line} {said}"), color),
+                        None => (said, WAITING),
+                    })
+                }
+            },
             (app.window.0, app.window.1),
             cancel(),
             confirm,
@@ -1617,6 +1627,7 @@ fn question(
 fn quit_check_dialog(
     app: &Hangar,
     check: &crate::stop_check::Check,
+    unsaved: Option<&str>,
     cancel: &dyn Fn() -> weave_desktop::Action,
     confirm: Option<weave_desktop::Action>,
 ) -> V {
@@ -1635,6 +1646,9 @@ fn quit_check_dialog(
     ];
     if let Some((line, color)) = crate::stop_check::line_zh(check) {
         children.push(medium(&line, 13., color));
+    }
+    if let Some(reason) = unsaved {
+        children.push(medium(&crate::stop_check::unsaved_zh(reason), 13., WAITING));
     }
     children.push(inline(
         8.,

@@ -29,11 +29,7 @@ pub(crate) fn channel_dir(home: Option<&OsStr>) -> Option<PathBuf> {
 
 /// The installed bundle this process runs from, if it runs from one.
 pub(crate) fn current_bundle() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()?
-        .ancestors()
-        .find(|path| path.extension().is_some_and(|e| e == "app"))
-        .map(Path::to_path_buf)
+    bundle_of(&std::env::current_exe().ok()?)
 }
 
 /// The build as the plist names it: `<version>+<short sha>`.
@@ -70,43 +66,66 @@ pub(crate) fn start_time_of(pid: u32) -> Option<u64> {
 }
 
 /// The bundle that `exe` runs from: `<bundle>.app/Contents/MacOS/<exe>`.
-pub(crate) fn bundle_of(_exe: &Path) -> Option<PathBuf> {
-    None
+pub(crate) fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app")
+        .then(|| bundle.to_path_buf())
 }
 
 /// The bundle id of this channel.
 pub(crate) fn bundle_id() -> &'static str {
-    ""
+    if crate::instance_name() == "hangar-preview" {
+        "com.faberline.hangar.preview"
+    } else {
+        "com.faberline.hangar"
+    }
 }
 
 /// Whether `bundle` is the app of this channel, by its own `Info.plist`.
-pub(crate) fn of_this_channel(_bundle: &Path) -> bool {
-    false
+pub(crate) fn of_this_channel(bundle: &Path) -> bool {
+    plist_value(bundle, "CFBundleIdentifier").is_some_and(|id| id == bundle_id())
+}
+
+fn plist_value(bundle: &Path, key: &str) -> Option<String> {
+    let out = Command::new("/usr/bin/plutil")
+        .args(["-extract", key, "raw", "-o", "-"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 /// Takes the one restart of this window. False while one runs.
 pub(crate) fn claim() -> bool {
-    true
+    !RESTARTING.with(|r| r.replace(true))
 }
 
 /// The restart of this window ended without closing it.
-pub(crate) fn release() {}
+pub(crate) fn release() {
+    RESTARTING.with(|r| r.set(false));
+}
 
 /// The process `pid`, as the marker names the old window.
 pub(crate) fn process_identity(
-    _pid: u32,
-    _start_time_of: impl Fn(u32) -> Option<u64>,
+    pid: u32,
+    start_time_of: impl Fn(u32) -> Option<u64>,
 ) -> Result<OldProcess, String> {
-    Err(String::new())
+    let started = start_time_of(pid).ok_or(
+        "Hangar cannot read when its own process started, so it does not restart. Try again.",
+    )?;
+    Ok(OldProcess { pid, started })
 }
 
 /// This process, as the marker names the old window.
-pub(crate) fn this_process() -> OldProcess {
-    let pid = std::process::id();
-    OldProcess {
-        pid,
-        started: start_time_of(pid).unwrap_or(0),
-    }
+pub(crate) fn this_process() -> Result<OldProcess, String> {
+    process_identity(std::process::id(), start_time_of)
 }
 
 /// Starts the new window from `bundle` with `open`, and returns at once.
@@ -156,6 +175,8 @@ pub(crate) type Pending = (
 /// The result of a restart that runs on a worker thread.
 pub(crate) struct Done {
     pub result: Result<String, String>,
+    /// hangard was stopped, whether the restart went on or not.
+    stopped: bool,
     pending: Option<Pending>,
 }
 
@@ -182,7 +203,64 @@ pub(crate) enum Keep {
 pub(crate) const FLUSH_WAIT: Duration = Duration::from_secs(5);
 
 /// Sets where this window keeps its tabs.
-pub(crate) fn keep(_keep: Keep) {}
+pub(crate) fn keep(keep: Keep) {
+    KEEP.with(|k| *k.borrow_mut() = keep);
+}
+
+thread_local! {
+    static KEEP: std::cell::RefCell<Keep> = const { std::cell::RefCell::new(Keep::Nothing) };
+    static FLUSHED: std::cell::RefCell<Option<weave_desktop::Sender<Flushed>>> =
+        const { std::cell::RefCell::new(None) };
+    static RESTARTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The answer of a write: the look it belongs to, what was written and how it
+/// went.
+pub(crate) type Flushed = (u64, Box<crate::store::Saved>, Result<(), String>);
+
+/// Called by the window setup: the way the answer of a write comes back.
+pub(crate) fn hear_flushes(flushed: weave_desktop::Sender<Flushed>) {
+    FLUSHED.with(|f| *f.borrow_mut() = Some(flushed));
+}
+
+/// What happens to a write that is asked for.
+pub(crate) enum Flush {
+    /// Nothing is kept, so there is nothing to wait for.
+    Nothing,
+    Failed(String),
+    /// The answer comes to the window.
+    Asked,
+}
+
+/// Writes `saved` now, off the UI thread, for the look `seq`.
+pub(crate) fn flush(seq: u64, saved: &crate::store::Saved) -> Flush {
+    KEEP.with(|keep| match &*keep.borrow() {
+        Keep::Nothing => Flush::Nothing,
+        Keep::Broken(reason) => Flush::Failed(reason.clone()),
+        Keep::Saver(saver) => {
+            let (Some(saver), Some(answer)) =
+                (saver.upgrade(), FLUSHED.with(|f| f.borrow().clone()))
+            else {
+                return Flush::Failed("the writer of the tabs has ended".to_owned());
+            };
+            let (done, result) = std::sync::mpsc::channel();
+            saver.flush(saved.clone(), done);
+            let saved = Box::new(saved.clone());
+            std::thread::spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError;
+                let result = result.recv_timeout(FLUSH_WAIT).unwrap_or_else(|error| {
+                    Err(match error {
+                        RecvTimeoutError::Timeout => "writing them took too long",
+                        RecvTimeoutError::Disconnected => "the writer of the tabs has ended",
+                    }
+                    .to_owned())
+                });
+                answer.send((seq, saved, result));
+            });
+            Flush::Asked
+        }
+    })
+}
 
 /// Called once by the window setup, on the UI thread.
 pub(crate) fn install(
@@ -242,15 +320,20 @@ fn check_attach(
     }
 }
 
-fn describe(refusal: restart::Refusal, _stopped: bool) -> String {
+fn describe(refusal: restart::Refusal, stopped: bool) -> String {
     use restart::Refusal;
-    match refusal {
+    let said = match refusal {
         Refusal::AlreadyWaiting => "Hangar is already restarting.".to_owned(),
         Refusal::Cancelled => "The restart was cancelled.".to_owned(),
         Refusal::StopFailed(reason) | Refusal::OpenFailed(reason) => reason,
         Refusal::NotStarted => {
             "The new Hangar window did not start. This window stays open.".to_owned()
         }
+    };
+    if stopped {
+        format!("{said} The tabs were stopped. Open Hangar again to resume them.")
+    } else {
+        said
     }
 }
 
@@ -308,10 +391,23 @@ pub(crate) fn run_restart_as(
     open: impl FnOnce(&str) -> Result<(), String>,
     reply: Option<Pending>,
 ) -> Done {
+    let failed = |reason: String, pending| Done {
+        result: Err(reason),
+        stopped: false,
+        pending,
+    };
+    let old = match this_process() {
+        Ok(old) => old,
+        Err(reason) => return failed(reason, reply),
+    };
+    // Held until this process ends when the restart goes on.
+    let Some(lock) = restart::lock(dir) else {
+        return failed(describe(restart::Refusal::AlreadyWaiting, false), reply);
+    };
     let build = current_build();
     let window = restart::OldWindow {
         dir,
-        old: this_process(),
+        old,
         build: &build,
         token,
         now_secs: SystemTime::now()
@@ -323,15 +419,24 @@ pub(crate) fn run_restart_as(
         start_timeout,
     };
     let confirm = || plan.confirmed;
+    let stopped = std::cell::Cell::new(false);
     let stop = || match &plan.stop {
-        Some(socket) => crate::daemon_upgrade::stop(socket),
+        Some(socket) => {
+            crate::daemon_upgrade::stop(socket)?;
+            stopped.set(true);
+            Ok(())
+        }
         None => Ok(()),
     };
     let result = restart::request_restart(window, confirm, stop, open)
         .map(|marker| marker.token)
-        .map_err(|refusal| describe(refusal, false));
+        .map_err(|refusal| describe(refusal, stopped.get()));
+    if result.is_ok() {
+        std::mem::forget(lock);
+    }
     Done {
         result,
+        stopped: stopped.get(),
         pending: reply,
     }
 }
@@ -359,8 +464,19 @@ fn start_as(plan: Plan, reply: Option<Pending>) -> bool {
     let Some(done) = HANDLE.with(|h| h.borrow().as_ref().map(|h| h.done.clone())) else {
         return fail(reply, "Hangar is not ready to restart.".to_owned());
     };
+    if !claim() {
+        return fail(reply, "Hangar is already restarting.".to_owned());
+    }
     let token = new_token();
     std::thread::spawn(move || {
+        if !of_this_channel(&bundle) {
+            done.send(Done {
+                result: Err("The installed app is not this Hangar.".to_owned()),
+                stopped: false,
+                pending: reply,
+            });
+            return;
+        }
         done.send(run_restart_as(
             &dir,
             &token,
@@ -421,6 +537,11 @@ pub(crate) fn confirm_stop_all(
     (_, set_state): crate::Shared,
     sessions: &std::rc::Rc<crate::sessions::Sessions>,
 ) {
+    // A second press must not undo what the first one set.
+    if RESTARTING.with(std::cell::Cell::get) {
+        set_state.update(|h| h.restart_ask = None);
+        return;
+    }
     set_state.update(|h| {
         h.restart_ask = None;
         // The tabs end now; their Claude ids stay in the saved file.
@@ -445,12 +566,14 @@ pub(crate) fn finish(
     sessions: &std::rc::Rc<crate::sessions::Sessions>,
 ) {
     let failed = done.result.as_ref().err().cloned();
+    let stopped = done.stopped;
     if answer(done) {
         crate::quit_detach(shared, sessions);
     } else {
-        // A stop that did not restart leaves the window as it was.
+        release();
+        // Stopped tabs keep their saved ids; else the window is as it was.
         shared.1.update(|h| {
-            h.quit_confirmed = false;
+            h.quit_confirmed = stopped;
             h.restart_error = failed;
         });
     }
@@ -487,19 +610,16 @@ pub(crate) fn check_update(tx: weave_desktop::Sender<Option<(String, bool)>>) {
 
 fn installed_offer() -> Option<(String, bool)> {
     let bundle = current_bundle()?;
-    let plist = bundle.join("Contents/Info.plist");
-    let out = Command::new("/usr/bin/plutil")
-        .args(["-extract", "CFBundleVersion", "raw", "-o", "-"])
-        .arg(&plist)
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let plist_build = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !of_this_channel(&bundle) {
+        return None;
+    }
+    let plist_build = plist_value(&bundle, "CFBundleVersion")?;
     let running = current_build();
     if !restart::needs_probe(&plist_build, &running) {
         return None;
     }
-    let exe = "hangar";
+    // The executable of a channel has its name.
+    let exe = crate::instance_name();
     let probed = crate::build_info::probe_installed(&bundle.join("Contents/MacOS").join(exe));
     let codesign_ok = Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict"])
@@ -642,10 +762,10 @@ mod tests {
 
     #[test]
     fn this_process_has_a_start_stamp_and_a_missing_pid_has_none() {
-        assert_ne!(this_process().started, 0);
+        assert_ne!(this_process().unwrap().started, 0);
         assert_eq!(
-            start_time_of(this_process().pid),
-            Some(this_process().started)
+            start_time_of(this_process().unwrap().pid),
+            Some(this_process().unwrap().started)
         );
         assert_eq!(start_time_of(4_000_000_000), None);
     }
@@ -763,7 +883,7 @@ mod tests {
     #[test]
     fn a_failed_attach_gives_the_window_its_reason() {
         let dir = scratch("attach");
-        let old = this_process();
+        let old = this_process().unwrap();
         restart::begin(&dir, old, "0+a", "tok", 1_700_000_000).unwrap();
         let saved = BTreeSet::from(["1".to_owned()]);
         let running = BTreeSet::from(["2".to_owned()]);

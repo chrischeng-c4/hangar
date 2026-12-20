@@ -42,7 +42,6 @@ pub mod peer;
 mod picker;
 mod profile_view;
 pub mod profiles;
-#[cfg_attr(not(test), allow(dead_code))]
 mod restart;
 mod restart_claude;
 mod restart_window;
@@ -2993,10 +2992,17 @@ fn window(
             .with_undo_grace(undo_grace),
         );
         // Read before the window is there, so it holds up no use of it.
+        let has_file = file.is_some();
         let (kept, saver) = match file {
             Some(file) => keeper(file),
             None => (None, None),
         };
+        let saver = saver.map(Rc::new);
+        restart_window::keep(match (&saver, has_file) {
+            (Some(saver), _) => restart_window::Keep::Saver(Rc::downgrade(saver)),
+            (None, true) => restart_window::Keep::Broken("changes are not saved".to_owned()),
+            (None, false) => restart_window::Keep::Nothing,
+        });
         let kept_tabs = kept
             .as_ref()
             .map(restart_window::tab_ids)
@@ -3370,6 +3376,14 @@ fn view_of(
     ui: Ui,
     first: Option<SessionId>,
 ) -> impl Fn() -> view::V {
+    if let Some(sessions) = &ui {
+        let (flushed, answers) = cx.channel::<restart_window::Flushed>();
+        restart_window::hear_flushes(flushed);
+        let writing = Rc::clone(sessions);
+        cx.receive(answers, move |answer| {
+            stop_check::flushed((state, set_state), &writing, answer);
+        });
+    }
     cx.title(if instance_name() == "hangar-preview" {
         "Hangar Preview"
     } else {

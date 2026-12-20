@@ -379,10 +379,17 @@ fn fill(file: &Path, bytes: &[u8]) -> io::Result<()> {
     to.sync_all()
 }
 
+/// What the thread of a [`Saver`] is asked to write.
+enum Change {
+    Save(Saved),
+    /// Write it now and say how it went.
+    Flush(Saved, mpsc::Sender<Result<(), String>>),
+}
+
 /// Writes the newest state on a thread of its own: once for many changes in a
 /// short time, and always the last one, also when it is dropped.
 pub(crate) struct Saver {
-    changes: Option<mpsc::Sender<Saved>>,
+    changes: Option<mpsc::Sender<Change>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -420,42 +427,54 @@ impl Saver {
         mut known: Option<Saved>,
         mut write: impl FnMut(&Saved) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
-        let (changes, inbox) = mpsc::channel::<Saved>();
+        let (changes, inbox) = mpsc::channel::<Change>();
         let thread = std::thread::Builder::new()
             .name("hangar-store".to_owned())
             .spawn(move || {
                 let mut failed = None;
-                while let Ok(mut newest) = inbox.recv() {
+                while let Ok(change) = inbox.recv() {
+                    let (mut newest, mut asked) = match change {
+                        Change::Save(saved) => (saved, None),
+                        Change::Flush(saved, done) => (saved, Some(done)),
+                    };
                     let latest = Instant::now() + longest;
-                    loop {
+                    while asked.is_none() {
                         let left = latest.saturating_duration_since(Instant::now());
                         match inbox.recv_timeout(quiet.min(left)) {
-                            Ok(next) if !left.is_zero() => newest = next,
-                            Ok(next) => {
-                                newest = next;
-                                break;
+                            Ok(Change::Save(next)) => newest = next,
+                            Ok(Change::Flush(next, done)) => {
+                                (newest, asked) = (next, Some(done));
                             }
                             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
                                 break
                             }
                         }
+                        if left.is_zero() {
+                            break;
+                        }
                     }
-                    if known.as_ref() == Some(&newest) {
+                    // A flush writes also what is written already: it answers
+                    // for the file as it is now.
+                    if asked.is_none() && known.as_ref() == Some(&newest) {
                         continue;
                     }
-                    match write(&newest) {
+                    let result = write(&newest).map_err(|error| error.to_string());
+                    match &result {
                         Ok(()) => {
                             known = Some(newest);
                             failed = None;
                         }
                         // The next change tries again. Each reason is said once.
                         Err(error) => {
-                            let error = error.to_string();
-                            if failed.as_ref() != Some(&error) {
+                            known = None;
+                            if failed.as_ref() != Some(error) {
                                 eprintln!("hangar: cannot save the workspaces: {error}");
                             }
-                            failed = Some(error);
+                            failed = Some(error.clone());
                         }
+                    }
+                    if let Some(done) = asked {
+                        let _ = done.send(result);
                     }
                 }
             })?;
@@ -466,12 +485,16 @@ impl Saver {
     }
 
     /// Writes `saved` now and says how it went.
-    pub fn flush(&self, _saved: Saved, _done: mpsc::Sender<Result<(), String>>) {}
+    pub fn flush(&self, saved: Saved, done: mpsc::Sender<Result<(), String>>) {
+        if let Some(changes) = &self.changes {
+            let _ = changes.send(Change::Flush(saved, done));
+        }
+    }
 
     pub fn save(&self, saved: Saved) {
         if let Some(changes) = &self.changes {
             // The thread ends only when this sender is gone.
-            let _ = changes.send(saved);
+            let _ = changes.send(Change::Save(saved));
         }
     }
 }

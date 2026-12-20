@@ -181,6 +181,7 @@ fn asked(stop: Stop, check: Check, then: Option<Check>) -> Hangar {
         check,
         then,
         seq: 7,
+        unsaved: None,
     });
     shown
 }
@@ -389,12 +390,10 @@ mod flush {
 
     #[test]
     fn a_failed_write_stops_nothing_until_the_user_was_told() {
-        let (mut harness, state, sessions) = open(quitting());
+        // By the button, so the window draws what follows.
+        let (mut harness, state, _) = open(asked(Stop::Quit, Check::Failed, None));
         keep(Keep::Broken("the disk is full".to_owned()));
-        checked(state, &sessions, 7, done(&[]));
-        wait(&mut harness, || {
-            ask_of(state).is_some_and(|ask| ask.check != Check::Checking)
-        });
+        assert!(can_press(&mut harness, "stop-confirm"));
         assert!(!state.0.with(|h| h.quit_confirmed));
         let text = text_of(&harness);
         assert!(
@@ -403,8 +402,8 @@ mod flush {
         );
         assert!(text.contains("仍要全部停止"), "{text}");
         // The second press tries to write again, and then does as the user says.
-        confirm(state, &sessions);
-        wait(&mut harness, || state.0.with(|h| h.quit_confirmed));
+        assert!(can_press(&mut harness, "stop-confirm"));
+        assert!(state.0.with(|h| h.quit_confirmed));
         keep(Keep::Nothing);
     }
 

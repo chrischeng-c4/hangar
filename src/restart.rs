@@ -13,6 +13,8 @@ use std::time::Duration;
 #[cfg(test)]
 use std::time::SystemTime;
 
+/// The lock that one restart at a time holds, next to the handoff file.
+pub(crate) const LOCK_FILE: &str = "restart.lock";
 /// The handoff file, next to `workspaces.json` in the channel folder.
 pub(crate) const MARKER_FILE: &str = "restart.json";
 /// The build the user chose to dismiss with "Later".
@@ -114,8 +116,16 @@ pub(crate) fn write_marker(dir: &Path, marker: &Marker) -> io::Result<()> {
 
 /// The lock of a handoff. The old window holds it until its process ends, so
 /// the kernel releases it also after a crash.
-pub(crate) fn lock(_dir: &Path) -> Option<std::fs::File> {
-    None
+pub(crate) fn lock(dir: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(dir).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK_FILE))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
 }
 
 /// True when a restart is already waiting: `requested` or `started`, and not
@@ -447,7 +457,8 @@ pub(crate) fn wait_for_old_window(
         return Err("no restart waits for this window".to_owned());
     };
     loop {
-        if old_is_gone(&start_time_of, &marker.old) {
+        // The lock says it for certain: `ps` can also fail.
+        if old_is_gone(&start_time_of, &marker.old) && lock(dir).is_some() {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
