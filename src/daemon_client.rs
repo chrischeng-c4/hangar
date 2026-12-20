@@ -1659,6 +1659,57 @@ mod stop_record_tests {
         child.wait().unwrap();
     }
 
+    /// Sets the time of `path` to one ahead of the clock, as after the clock
+    /// was set back.
+    fn ahead(path: &Path) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_record_from_ahead_of_the_clock_is_an_old_one() {
+        let socket = socket("ahead");
+        let (mut child, process) = living();
+        // A hangard that serves.
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let hello = serde_json::json!({"kind":"hello","protocol_version":1,
+                "daemon_pid":1,"uptime_secs":1,"session_count":0});
+            writeln!(stream, "{hello}").unwrap();
+        });
+        write_record(&socket, &record(&process, &[])).unwrap();
+        ahead(&record_path(&socket));
+        assert!(!still_ending(&socket), "a serving hangard is shut out");
+        server.join().unwrap();
+        let _ = fs::remove_file(&socket);
+        // A program that outlived its hangard.
+        write_record(&socket, &record(&ended(&process), &[process.clone()])).unwrap();
+        ahead(&record_path(&socket));
+        assert!(!still_ending(&socket), "it is waited for without an end");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = fs::remove_file(record_path(&socket));
+    }
+
+    #[test]
+    fn a_claim_from_ahead_of_the_clock_is_an_old_one() {
+        let socket = socket("claim");
+        let claim = beside(&socket, ".reopen");
+        let _ = fs::remove_file(&claim);
+        assert!(claim_reopen(&socket));
+        assert!(!claim_reopen(&socket));
+        ahead(&claim);
+        assert!(claim_reopen(&socket), "no window can ever reopen");
+        let _ = fs::remove_file(&claim);
+    }
+
     /// How long a fake daemon waits for a connection, a line or a result.
     const FAKE_WAIT: Duration = Duration::from_secs(20);
 

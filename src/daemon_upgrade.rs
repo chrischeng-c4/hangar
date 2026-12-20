@@ -1109,6 +1109,41 @@ mod stop_tests {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
+    #[test]
+    fn a_window_that_cannot_reopen_stays_and_gives_up_its_claim() {
+        use weave_desktop::testing::Harness;
+        let socket = PathBuf::from(format!("/tmp/hg-again-{}.sock", std::process::id()));
+        let claim = PathBuf::from(format!("{}.reopen", socket.display()));
+        let _ = std::fs::remove_file(&claim);
+        let tried = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, path) = (std::sync::Arc::clone(&tried), socket.clone());
+        // Nothing is recorded: the window goes on at once.
+        let mut window = Harness::open(1280., 800., move |wake| {
+            still_stopping(
+                move || wake.wake(),
+                path,
+                move || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    false
+                },
+                Duration::from_secs(30),
+            )
+        });
+        let tried = || tried.load(std::sync::atomic::Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(20);
+        while tried() < 1 {
+            assert!(Instant::now() < until, "it never tried");
+            let _ = window.take_wake(Duration::from_millis(20));
+            window.draw();
+        }
+        window.draw();
+        assert!(!window.runtime_mut().take_close(), "nothing opens Hangar");
+        assert!(!claim.exists(), "no other window can take over");
+        window.runtime_mut().activate("stopping-again").unwrap();
+        window.draw();
+        assert_eq!(tried(), 2);
+    }
+
     /// The time of the look before the stop is not taken from the stop.
     #[test]
     fn the_time_limit_starts_with_the_request_to_stop() {
