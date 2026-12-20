@@ -477,7 +477,10 @@ fn unused(dir: &Path, daemon: u32, table: &dyn Table, hidden: &mut usize) -> Res
             }
         };
         if uses {
-            user.get_or_insert(format!("process {pid} still uses its folder"));
+            user.get_or_insert(format!(
+                "process {pid} ({}) still uses its folder",
+                process.name
+            ));
         }
     }
     user.map_or(Ok(()), Err)
