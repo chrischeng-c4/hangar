@@ -2953,8 +2953,7 @@ fn window(
         let (restart_tx, restart_rx) = cx.channel::<restart_window::Done>();
         let (update_tx, update_rx) = cx.channel::<Option<(String, bool)>>();
         let (ask_tx, ask_rx) = cx.channel::<restart_window::Ask>();
-        let (closed_tx, closed_rx) = cx.channel::<()>();
-        restart_window::install(restart_tx, ask_tx, closed_tx);
+        restart_window::install(restart_tx, ask_tx);
         restart_window::check_update(update_tx);
         let (profile_tx, profile_rx) = cx.channel::<profile_view::Reply>();
         let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
@@ -3040,8 +3039,6 @@ fn window(
                 h.update_build = offer.map(|o| o.0);
             })
         });
-        let closing_sessions = Rc::clone(&sessions);
-        cx.receive(closed_rx, move |()| closing_sessions.close_window());
         cx.receive(ask_rx, move |ask| {
             set_state.update(|h| h.restart_ask = Some(ask))
         });

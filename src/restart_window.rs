@@ -143,7 +143,6 @@ pub(crate) enum Ask {
 struct Handle {
     done: weave_desktop::Sender<Done>,
     ask: weave_desktop::Sender<Ask>,
-    closed: weave_desktop::Sender<()>,
 }
 
 thread_local! {
@@ -151,25 +150,15 @@ thread_local! {
 }
 
 /// Called once by the window setup, on the UI thread.
-pub(crate) fn install(
-    done: weave_desktop::Sender<Done>,
-    ask: weave_desktop::Sender<Ask>,
-    closed: weave_desktop::Sender<()>,
-) {
-    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done, ask, closed }));
+pub(crate) fn install(done: weave_desktop::Sender<Done>, ask: weave_desktop::Sender<Ask>) {
+    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done, ask }));
 }
 
-/// ⌘Q "close the window": scans for the Claude ids off the UI thread, then
-/// asks the window to close. Without a window to answer, it closes at once.
+/// ⌘Q "close the window": the look for Claude ids, then the close. It runs on
+/// the UI thread, and the window is gone when this returns.
 pub(crate) fn close_after_scan(sessions: &std::rc::Rc<crate::sessions::Sessions>) {
-    let Some(closed) = HANDLE.with(|h| h.borrow().as_ref().map(|h| h.closed.clone())) else {
-        sessions.close_window();
-        return;
-    };
-    std::thread::spawn(move || {
-        before_close(&NoScan);
-        closed.send(());
-    });
+    before_close(&NoScan);
+    sessions.close_window();
 }
 
 /// Called by `main` before the window opens. A new window waits here, before
