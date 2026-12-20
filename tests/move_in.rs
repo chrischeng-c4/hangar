@@ -2220,3 +2220,39 @@ fn the_adapters_of_the_mac_answer_and_end_only_what_they_are_given() {
         assert!(env.signals.kill(pid).is_err(), "{pid}");
     }
 }
+
+/// The request may not have gone out, and the tabs ended by themselves: the
+/// background program that lives was perhaps never told to stop.
+#[test]
+fn a_living_hangard_without_tabs_is_not_the_end_of_the_stop() {
+    let sim = Sim::new();
+    sim.world().on_stop = Some(OnStop::Lost);
+    sim.at(Step::StopSend, Edge::After, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    {
+        let mut world = sim.world();
+        for n in 1..=4 {
+            world.end(shell(n));
+        }
+        world.end(claude(1));
+        world.end(claude(3));
+        world.sessions.clear();
+        world.layout.clear();
+    }
+    let screen = sim.mover().start(&mut silent);
+    assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    let world = sim.world();
+    assert!(world.killed.is_empty());
+    assert_eq!(world.rush_stops, 0);
+}
+
+#[test]
+fn a_field_without_a_value_is_left_out_of_move_json() {
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    let state = sim.state();
+    assert!(state["ended_ms"].as_u64().is_some_and(|ms| ms > 0));
+    assert!(state.get("rush_left").is_none(), "{state}");
+    assert!(!state.to_string().contains("null"), "{state}");
+}
