@@ -20,7 +20,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -549,6 +549,15 @@ pub struct DaemonState {
     rush: Mutex<Option<RushBridge>>,
     latest_telemetry: Mutex<Option<TelemetrySnapshot>>,
     shutting_down: AtomicBool,
+    /// Held while the sessions are ended, so that every caller of
+    /// [`DaemonState::shutdown`] returns only after they are gone. The value
+    /// says whether `ShuttingDown` was emitted.
+    stopping: Mutex<bool>,
+    /// Read while a session is opened. A stop writes it once, to wait for the
+    /// sessions that are not in the map yet.
+    opening: RwLock<()>,
+    /// The threads that wait for closed sessions to end.
+    closing: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Default for DaemonState {
@@ -573,6 +582,9 @@ impl DaemonState {
             rush: Mutex::new(None),
             latest_telemetry: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+            stopping: Mutex::new(false),
+            opening: RwLock::new(()),
+            closing: Mutex::new(Vec::new()),
         }
     }
 
@@ -744,6 +756,7 @@ impl DaemonState {
         self: &Arc<Self>,
         req: SpawnSessionRequest,
     ) -> Result<SessionInfo, String> {
+        let opening = self.opening.read().unwrap_or_else(PoisonError::into_inner);
         if self.is_shutting_down() {
             return Err(concat!(crate::names::daemon!(), " is shutting down").to_owned());
         }
@@ -946,6 +959,7 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, managed);
+        drop(opening);
         self.bump_status_notifier();
         self.emit_event(DaemonEvent::SessionOpened {
             id,
@@ -982,6 +996,9 @@ impl DaemonState {
 
     /// Terminates and removes a single session.
     pub fn close_session(&self, id: SessionId) {
+        // Held from before the removal: a stop that no longer finds the
+        // session in the map finds its thread here.
+        let mut closing = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
         let removed = self
             .sessions
             .lock()
@@ -989,6 +1006,16 @@ impl DaemonState {
             .remove(&id);
         if let Some(session) = removed {
             session.transport.terminate();
+            closing.retain(|thread| !thread.is_finished());
+            let ending = Arc::clone(&session);
+            match thread::Builder::new()
+                .name("hangard-close".into())
+                .spawn(move || ending.transport.wait())
+            {
+                Ok(thread) => closing.push(thread),
+                Err(_) => session.transport.wait(),
+            }
+            drop(closing);
             self.bump_status_notifier();
             self.emit_event(DaemonEvent::SessionClosed { id });
         }
@@ -1076,11 +1103,16 @@ impl DaemonState {
     /// Cleanly terminates all owned session process groups (concurrently,
     /// waiting for reaping so zero orphans/zombies remain), stops `RushBridge`,
     /// and notifies all subscribers & listeners.
+    ///
+    /// The connection threads, the signal thread and the accept loop call
+    /// this. Each call returns only after all sessions are reaped, because
+    /// the process ends when the accept loop returns.
     pub fn shutdown(&self) {
-        let first = !self.shutting_down.swap(true, Ordering::AcqRel);
-        // The RPC thread and the accept loop race here. Both must wait for
-        // worker reaping before the daemon's main thread can exit.
+        self.shutting_down.store(true, Ordering::Release);
+        // A caller that panicked leaves the rest to the next one.
+        let mut announced = self.stopping.lock().unwrap_or_else(PoisonError::into_inner);
         self.hive.shutdown();
+        drop(self.opening.write().unwrap_or_else(PoisonError::into_inner));
         let drained: Vec<Arc<ManagedSession>> = {
             let mut map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *map).into_values().collect()
@@ -1091,6 +1123,11 @@ impl DaemonState {
         }
         for session in &drained {
             session.transport.wait();
+        }
+        let closing =
+            std::mem::take(&mut *self.closing.lock().unwrap_or_else(PoisonError::into_inner));
+        for thread in closing {
+            let _ = thread.join();
         }
         let _ = self
             .rush
@@ -1107,7 +1144,10 @@ impl DaemonState {
             }
         }
         self.bump_status_notifier();
-        if first {
+        let announce = !std::mem::replace(&mut *announced, true);
+        // A listener may call `shutdown` again.
+        drop(announced);
+        if announce {
             self.emit_event(DaemonEvent::ShuttingDown);
         }
     }
@@ -2058,5 +2098,10 @@ mod tests {
         let left = state.sessions.lock().unwrap().len();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(left, 0, "a session outlived the stop");
+    }
+
+    #[test]
+    fn a_stop_of_all_tabs_waits_ten_seconds_before_it_kills() {
+        assert_eq!(STOP_GRACE, Duration::from_secs(10));
     }
 }

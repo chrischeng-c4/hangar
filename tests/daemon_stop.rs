@@ -26,6 +26,16 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 const STUBBORN: &str = "trap '' HUP; echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; \
                         while :; do /bin/sleep 0.2; done";
 
+/// A program that needs two seconds after the hangup to save its file, as
+/// Claude does. It writes its process id to `$1` and the file to `$1.saved`.
+const SAVES: &str =
+    "trap 'trap \"\" HUP; /bin/sleep 2; echo complete > \"$1.saved\"; exit 0' HUP; \
+                     echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; \
+                     while :; do /bin/sleep 0.2; done";
+
+/// How long a stop of all tabs waits for programs before it kills them.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
 struct Daemon {
     dir: PathBuf,
     socket: PathBuf,
@@ -65,6 +75,11 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(10));
         }
         daemon
+    }
+
+    /// The file that the program of tab `n` saves.
+    fn saved(&self, n: usize) -> String {
+        fs::read_to_string(self.dir.join(format!("pid-{n}.saved"))).unwrap_or_default()
     }
 
     fn client(&self) -> DaemonClient {
@@ -177,8 +192,11 @@ fn ten_stubborn_tabs_share_one_waiting_time() {
     daemon.wait_for_end();
     let took = started.elapsed();
     assert_gone(&pids);
-    // One grace time is half a second, ten of them would be five.
-    assert!(took < Duration::from_secs(3), "the stop took {took:?}");
+    // One waiting time: ten of them would be far longer.
+    assert!(
+        took >= STOP_GRACE - Duration::from_millis(500) && took < STOP_GRACE * 3 / 2,
+        "the stop took {took:?}"
+    );
 }
 
 #[test]
@@ -216,6 +234,88 @@ fn a_tab_that_was_just_closed_is_gone_with_hangard() {
     let client = daemon.client();
     client.close_session(id).unwrap();
     client.shutdown().unwrap();
+    daemon.wait_for_end();
+    assert_gone(&[pid]);
+}
+
+/// The script of a shell that runs `program` as a job with a group of its own.
+fn as_job(program: &str) -> String {
+    format!(
+        "set -m; /bin/sh -c '{}' sh \"$1\"; :",
+        program.replace('\'', "'\\''")
+    )
+}
+
+/// The script of a shell that runs `program` in its own group.
+fn as_child(program: &str) -> String {
+    format!(
+        "/bin/sh -c '{}' sh \"$1\"; :",
+        program.replace('\'', "'\\''")
+    )
+}
+
+#[test]
+fn a_foreground_job_has_the_time_to_save_its_file() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(&as_job(SAVES));
+    daemon.client().shutdown().unwrap();
+    daemon.wait_for_end();
+    assert_eq!(daemon.saved(0), "complete\n");
+    assert_gone(&[pid]);
+}
+
+#[test]
+fn a_program_beside_its_shell_has_the_time_to_save_its_file() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(&as_child(SAVES));
+    // SAFETY: the child of this test.
+    unsafe { libc::kill(daemon.child.id() as libc::pid_t, libc::SIGTERM) };
+    daemon.wait_for_end();
+    assert_eq!(daemon.saved(0), "complete\n");
+    assert_gone(&[pid]);
+}
+
+#[test]
+fn programs_that_end_at_the_hangup_do_not_make_the_stop_wait() {
+    let mut daemon = Daemon::start();
+    let ends = "echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; exec /bin/sleep 60";
+    let pids = [
+        daemon.open(ends).1,
+        daemon.open(&as_job(ends)).1,
+        daemon.open(&as_child(ends)).1,
+    ];
+    let started = Instant::now();
+    daemon.client().shutdown().unwrap();
+    daemon.wait_for_end();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "the stop took {took:?}");
+    assert_gone(&pids);
+}
+
+#[test]
+fn closing_one_tab_kills_a_stubborn_program_soon() {
+    let mut daemon = Daemon::start();
+    let (id, pid) = daemon.open(STUBBORN);
+    daemon.client().close_session(id).unwrap();
+    let started = Instant::now();
+    assert_gone(&[pid]);
+    assert!(started.elapsed() < REAPED);
+}
+
+#[test]
+fn daemon_stop_of_the_command_line_returns_after_the_programs() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(STUBBORN);
+    let stopped = Command::new(env!("CARGO_BIN_EXE_hangar"))
+        .args(["daemon", "stop", "--socket"])
+        .arg(&daemon.socket)
+        .env_clear()
+        .env("HOME", &daemon.dir)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(!daemon.socket.exists(), "it returned before hangard ended");
     daemon.wait_for_end();
     assert_gone(&[pid]);
 }
