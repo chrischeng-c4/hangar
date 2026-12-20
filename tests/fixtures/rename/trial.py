@@ -9,6 +9,7 @@ With "ends", only how the programs of the tabs end is recorded.
 
 import base64
 import ctypes
+import importlib.util
 import json
 import os
 import shutil
@@ -33,6 +34,15 @@ def below_root(path):
     if not real.startswith(ROOT + os.sep):
         sys.exit(f"guard: {path} is not below {ROOT}")
     return real
+
+
+def sweep_trial():
+    """Ends what still works in the trial folder: the programs of the tabs,
+    also those that left their parent."""
+    spec = importlib.util.spec_from_file_location("sweep", HERE + "/sweep.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.sweep(ROOT)
 
 
 def environment(case):
@@ -476,7 +486,13 @@ def slow_claude():
         for how in ("shutdown", "close_session")}}), flush=True)
 
 
+def stop(number, _):
+    sys.exit(128 + number)
+
+
 def main():
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, stop)
     try:
         shutdown("shutdown")
         shutdown("sigterm")
@@ -493,6 +509,7 @@ def main():
             if daemon.poll() is None:
                 daemon.terminate()
                 daemon.wait(timeout=15)
+        sweep_trial()
 
 
 main()

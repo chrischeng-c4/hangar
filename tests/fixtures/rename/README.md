@@ -9,9 +9,19 @@ makes them again.
 - The old programs run below a new folder in `/private/tmp`, with their own
   `HOME` and sockets, from an empty environment, under `sandbox.sb`: writes
   and Unix sockets only in that folder, signals only inside the sandbox, no
-  read of an installation. `probe.py` shows this with made-up names before
-  anything old is started. This is needed because 0.3.0 has a fixed rush folder
+  service of the system (keychain, clipboard, window server, preferences),
+  nothing of the real home folder and none of the temporary folders of the app.
+  This is needed because 0.3.0 has a fixed rush folder
   (`/tmp/hangar-rush-<uid>`); it also gets no `rush` program.
+- `probe.py` shows the rules before anything old is started: with made-up names
+  on a made-up home folder, then on the real path of `HOME`, where it only asks
+  for the refusal and tries to make files with invented names.
+- After an error, Ctrl-C or `SIGTERM` the script ends its own processes and
+  removes what it made (`guards.sh`). `sweep.py` ends what still works in the
+  trial folder, also what left its parent. `KEEP_TRIAL=1` keeps the folder.
+- A clone in the work folder is used only when it is a clone of this repository
+  and has no changes. `tests/rename_trial.rs` covers these guards, and
+  `tests/rename_recordings.rs` what the recordings say.
 - The window of 0.6.2 is its library in the `Harness` of Weave
   (`record_window.rs`). No window is opened.
 - `claude` is a stand-in. `workspaces-v1.json` has invented names and folders:

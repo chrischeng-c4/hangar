@@ -1,0 +1,66 @@
+# What scripts/try-rename.sh may remove and use. Sourced by bash.
+
+CLEANUP_PATHS=()
+CLEANUP_FOLDERS=()
+SWEEP=$(dirname "${BASH_SOURCE[0]}")/sweep.py
+
+# Remember a file or folder that this script made.
+cleanup_add() {
+    CLEANUP_PATHS+=("$1")
+}
+
+# Remember a trial folder: what still works in it at the end is ended.
+cleanup_sweep() {
+    CLEANUP_FOLDERS+=("$1")
+}
+
+# The children of a process, and theirs.
+descendants() {
+    local child
+    for child in $(ps -axo pid=,ppid= | awk -v parent="$1" '$2 == parent { print $1 }'); do
+        descendants "$child"
+        echo "$child"
+    done
+}
+
+cleanup() {
+    local status=$? pid path
+    trap - EXIT INT TERM HUP
+    for pid in $(descendants $$); do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    for path in ${CLEANUP_FOLDERS[@]+"${CLEANUP_FOLDERS[@]}"}; do
+        /usr/bin/python3 -I -B "$SWEEP" "$path" || true
+    done
+    for path in ${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}; do
+        rm -rf -- "$path"
+    done
+    exit "$status"
+}
+
+# Run cleanup at the end, also after an error, Ctrl-C or SIGTERM. A long
+# command is started with & and waited for, so that a signal is seen at once.
+cleanup_on_exit() {
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+}
+
+common_dir() {
+    (cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
+}
+
+# Fails when <folder> is there and is no clone of the repository <repo>.
+require_clone_of() {
+    local repo=$1 folder=$2 top origin
+    [ -e "$folder" ] || return 0
+    top=$(git -C "$folder" rev-parse --show-toplevel 2>/dev/null) &&
+        [ "$top" = "$(cd "$folder" && pwd -P)" ] &&
+        origin=$(git -C "$folder" config remote.origin.url) &&
+        [ -d "$origin" ] &&
+        [ "$(common_dir "$origin")" = "$(common_dir "$repo")" ] && return 0
+    echo "guard: $folder is not a clone of this repository" >&2
+    return 1
+}

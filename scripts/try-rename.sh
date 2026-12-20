@@ -8,6 +8,7 @@
 # goes below /tmp/cargo-target. The old programs run in a new folder below
 # /private/tmp, with their own HOME and sockets, under the sandbox of
 # tests/fixtures/rename/sandbox.sb. No window is opened.
+# The new folder is removed at the end; KEEP_TRIAL=1 keeps it, with its logs.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -17,8 +18,20 @@ python=/Library/Developer/CommandLineTools/usr/bin/python3
 mkdir -p "$1" "$2"
 work=$(cd "$1" && pwd -P)
 out=$(cd "$2" && pwd -P)
+# The rules of the sandbox need the real path, without links.
+home=$(cd "$HOME" && pwd -P)
 
+. "$fixtures/guards.sh"
+cleanup_on_exit
 root=$(mktemp -d /private/tmp/rt.XXXXXX)
+cleanup_sweep "$root"
+[ -n "${KEEP_TRIAL:-}" ] || cleanup_add "$root"
+
+# A long command, waited for, so that Ctrl-C and SIGTERM are seen at once.
+waited() {
+    "$@" &
+    wait $!
+}
 
 # The guard: ends the trial when a path is not below the temporary folder.
 below_root() {
@@ -38,8 +51,13 @@ cargo_in() {
 }
 
 clone() {
+    require_clone_of "$repo" "$work/$1"
     [ -d "$work/$1" ] || git clone -q "$repo" "$work/$1"
     git -C "$work/$1" checkout -q "$2"
+    if [ -n "$(git -C "$work/$1" status --porcelain --untracked-files=no)" ]; then
+        echo "guard: $work/$1 has changes" >&2
+        exit 1
+    fi
 }
 
 # The processes of a real installation, by ps only. Nothing connects to them.
@@ -48,17 +66,30 @@ real_daemons() {
         grep -v -e grep -e /private/tmp/ -e /tmp/cargo-target/ || true
 }
 
-# Run "$@" under the sandbox, from an empty environment.
-boxed() {
+# Run "$@" under the sandbox whose home folder is <home>, from an empty
+# environment and from inside the trial folder.
+boxed_for() {
+    local protected=$1
+    shift
     below_root "$root/box"
-    env -i PATH=/usr/bin:/bin HOME="$root/box" TMPDIR="$root/box" \
-        /usr/bin/sandbox-exec -D ROOT="$root" -D HOME="$HOME" -f "$fixtures/sandbox.sb" "$@"
+    (cd "$root/box" && exec env -i PATH=/usr/bin:/bin HOME="$root/box" TMPDIR="$root/box" \
+        /usr/bin/sandbox-exec -D ROOT="$root" -D HOME="$protected" -f "$fixtures/sandbox.sb" "$@")
 }
 
 probe() {
-    local id=rt$$ fake=$work/probe-home outside=$work/probe-outside listener victim failed=0
+    local id=rt$$ fake=$work/probe-home outside=$work/probe-outside listener victim
+    local user_tmp
+    user_tmp=$(cd "$(getconf DARWIN_USER_TEMP_DIR)" && pwd -P)
+    cleanup_add "$fake"
+    cleanup_add "$outside"
+    cleanup_add "/tmp/hangar-probe-$id"
+    cleanup_add "/tmp/hangar-probe-$id.sock"
+    cleanup_add "/tmp/rt-probe-$id.sock"
+    cleanup_add "$user_tmp/hangar-probe-$id"
+    cleanup_add "$user_tmp/hangar-probe-$id.sock"
     mkdir -p "$fake" "$outside"
-    "$python" -I -B "$fixtures/probe.py" prepare "$fake" "$outside" "$id"
+    cp "$fixtures/probe.py" "$root/box/probe.py"
+    "$python" -I -B "$fixtures/probe.py" prepare "$fake" "$outside" "$id" "$user_tmp"
     "$python" -I -B "$fixtures/probe-outside.py" "$id" >"$work/listen.log" 2>&1 &
     listener=$!
     /bin/sleep 120 &
@@ -68,16 +99,16 @@ probe() {
         /bin/sleep 0.05
     done
     grep -q ready "$work/listen.log"
-    # The rules for the home folder are tried on a made-up one.
-    env -i PATH=/usr/bin:/bin HOME="$fake" TMPDIR="$root/box" \
-        /usr/bin/sandbox-exec -D ROOT="$root" -D HOME="$fake" -f "$fixtures/sandbox.sb" \
-        "$python" -I -B "$fixtures/probe.py" check "$fake" "$outside" "$id" "$victim" "$root" ||
-        failed=1
+    # The rules for the home folder are tried on a made-up one first, then,
+    # without reading or writing it, on the real one.
+    boxed_for "$fake" "$python" -I -B "$root/box/probe.py" \
+        check "$fake" "$outside" "$id" "$victim" "$root" "$user_tmp" &&
+        boxed_for "$home" "$python" -I -B "$root/box/probe.py" real "$home" "$id" || {
+        echo "the sandbox does not hold: nothing is started" >&2
+        exit 1
+    }
     kill "$listener" "$victim"
     wait "$listener" "$victim" 2>/dev/null || true
-    rm -f "/tmp/hangar-probe-$id.sock" "/tmp/rt-probe-$id.sock" "/tmp/hangar-probe-$id/file"
-    rmdir "/tmp/hangar-probe-$id"
-    [ "$failed" -eq 0 ] || { echo "the sandbox does not hold: nothing is started" >&2; exit 1; }
 }
 
 mkdir "$root/box"
@@ -85,9 +116,9 @@ clone h062 v0.6.2
 clone h030 147a9cc
 mkdir -p "$work/h062/tests"
 cp "$fixtures/record_window.rs" "$work/h062/tests/record_window.rs"
-cargo_in "$work/h062" 062 build --release --locked --bin hangar
-cargo_in "$work/h030" 030 build --release --locked --bin hangar
-cargo_in "$work/h062" 062 test --release --locked --test record_window --no-run \
+waited cargo_in "$work/h062" 062 build --release --locked --bin hangar
+waited cargo_in "$work/h030" 030 build --release --locked --bin hangar
+waited cargo_in "$work/h062" 062 test --release --locked --test record_window --no-run \
     --message-format=json >"$work/window.json"
 window=$("$python" -I -B -c 'import json,sys
 for line in open(sys.argv[1]):
@@ -108,8 +139,8 @@ status=0
 for pair in 0.3.0:030 0.6.2:062; do
     version=${pair%:*}
     mkdir -p "$root/$version/out"
-    cp "$fixtures/trial.py" "$fixtures/claude" "$fixtures/workspaces-v1.json" "$root/$version/"
-    boxed "$python" -I -B "$root/$version/trial.py" "$root" "$version" \
+    cp "$fixtures/trial.py" "$fixtures/sweep.py" "$fixtures/claude" "$fixtures/workspaces-v1.json" "$root/$version/"
+    waited boxed_for "$home" "$python" -I -B "$root/$version/trial.py" "$root" "$version" \
         "$root/hangar-${pair#*:}" "$root/window-062" "$root/$version/out" || status=1
     mkdir -p "$out/$version"
     find "$root/$version/out" -name '*.json' -exec cp {} "$out/$version/" \;
@@ -122,5 +153,5 @@ else
     echo "THE REAL BACKGROUND PROGRAM CHANGED" >&2
     status=1
 fi
-echo "trial folder: $root"
+[ -z "${KEEP_TRIAL:-}" ] || echo "trial folder: $root"
 exit "$status"
