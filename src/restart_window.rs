@@ -1001,13 +1001,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         open_with(&stub, Path::new("/Applications/Test.app"), "tok-9").unwrap();
-        for _ in 0..100 {
-            if log.exists() {
-                break;
+        // `echo` ends its line, so a line end says that all of it is there.
+        // The limit only ends a run in which the stand-in never writes.
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let args = loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.ends_with('\n') || std::time::Instant::now() >= until {
+                break text;
             }
             std::thread::sleep(Duration::from_millis(20));
-        }
-        let args = std::fs::read_to_string(&log).unwrap();
+        };
         assert_eq!(
             args.trim(),
             "-n /Applications/Test.app --args --restart tok-9"
