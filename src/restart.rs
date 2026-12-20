@@ -85,6 +85,8 @@ pub(crate) enum Notice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Attached,
+    /// Only the tests name it: the window answers a cancel with an error.
+    #[allow(dead_code)]
     Cancelled,
     NotStarted,
     Failed,

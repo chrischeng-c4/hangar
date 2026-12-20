@@ -604,18 +604,53 @@ type Offer = (String, bool);
 
 /// Looks for an offer again and again until `tell` says that nobody listens.
 fn watch(
-    _look: impl FnMut() -> Option<Offer>,
-    _tell: impl FnMut(Option<Offer>) -> bool,
-    _wait: impl FnMut() -> bool,
+    mut look: impl FnMut() -> Option<Offer>,
+    mut tell: impl FnMut(Option<Offer>) -> bool,
+    mut wait: impl FnMut() -> bool,
 ) {
+    let (mut before, mut told) = (None, None);
+    let mut same = restart::Stability::default();
+    loop {
+        let offer = look();
+        if before.as_ref() != Some(&offer) {
+            same = restart::Stability::default();
+        }
+        // True from the second look in a row that says the same.
+        if same.poll(true) && offer != told {
+            told.clone_from(&offer);
+            if !tell(offer.clone()) {
+                return;
+            }
+        }
+        before = Some(offer);
+        if !wait() {
+            return;
+        }
+    }
 }
+
+/// How often the window looks for an installed build.
+const UPDATE_EVERY: Duration = Duration::from_secs(20);
 
 /// Looks, off the UI thread, for an installed build that is newer than the
 /// running one. The answer goes back as the build to offer, or nothing.
-pub(crate) fn check_update(tx: weave_desktop::Sender<Option<(String, bool)>>) {
+pub(crate) fn check_update(tx: weave_desktop::Sender<Option<Offer>>) {
+    // Only an installed app can be updated.
+    if current_bundle().is_none() {
+        return;
+    }
     std::thread::spawn(move || {
-        let offered = installed_offer();
-        tx.send(offered);
+        watch(
+            installed_offer,
+            |offer| {
+                tx.send(offer);
+                true
+            },
+            || {
+                std::thread::sleep(UPDATE_EVERY);
+                true
+            },
+        );
     });
 }
 
@@ -718,8 +753,8 @@ mod tests {
         let a = || Some(("a".to_owned(), false));
         let b = || Some(("b".to_owned(), true));
         // Nothing, a new build, the same three times, another one, gone.
-        let mut looks = vec![None, a(), a(), a(), b(), b(), None].into_iter();
-        let mut left = 7;
+        let mut looks = vec![None, a(), a(), a(), b(), b(), None, None].into_iter();
+        let mut left = 8;
         let mut told = Vec::new();
         watch(
             || looks.next().unwrap(),
