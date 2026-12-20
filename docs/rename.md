@@ -373,7 +373,7 @@ An interruption between 2 and 3 leaves no `workspaces.json`, and the next start 
 | `last_check` | Step 9a | `stop_send` | A difference: `restore` (the table of 4.2). Rusterm's file exists: `restore`, "found workspaces" |
 | `stop_send` | Step 9b: the list and "stop sent" in one write, then `Shutdown`. As soon as the bytes are out `stop_unanswered` is noted; the answer replaces it with "stop accepted" | `stop_wait` | No list, a failed write, a request of which no byte went out, or a refusal: `restore`. A late, broken or missing answer is neither: `stop_wait` |
 | `stop_wait` | Wait 30 s for the list, end what is left, wait 5 s | `stop_rush` | A process still lives: stays, screen "still stopping" |
-| `stop_rush` | Step 10. Its failure is noted and does not stop the move | `commit` | |
+| `stop_rush` | Step 10. The result of `old_rush::stop_old_rush` (whether it stopped, why it did not, and the folder to import from) is written to `move.json` as `rush_left`, `rush_source` and `rush_done`, in one synced step, before step 11. Its failure is noted and does not stop the move | `commit` | |
 | `commit` | Step 11: look; a file at the old place is merged into `incoming/` (below); copy changed profile files again; look again; compare the checksum of `incoming/workspaces.json`; rename it | `done` | An old window or hangard: stays, "Hangar was opened". Rusterm's file exists: stays, "found workspaces". Neither file, or another checksum: "The move did not finish" |
 | `restore` | Give the old file its name back (the rules below) | `idle` | A window lives: waits. A file cannot be read or written: the failure screen with the reason. The file is back but `idle` cannot be written: "Your tabs were not moved" with the reason |
 | `done` | Steps 12 and 13 are the window's | | |
@@ -412,7 +412,8 @@ A restore blocks only when a file cannot be read or written. A readable file at 
 | the same | The recorded hangard lives and neither mark is noted: it answers and has all recorded sessions | The request did not arrive: `restore` (second round: `commit`) |
 | the same | The same, but it does not answer or lacks a session | "The move did not finish". Nothing is signalled |
 | the same | The recorded hangard is gone, or "stop accepted" is noted | `stop_wait` again. It goes on only when no process of the list lives **and** hangard is gone |
-| `stop_rush` | | `stop_rush` again |
+| `stop_rush` | `rush_done` is not set | `stop_rush` again |
+| `stop_rush`, then `commit` | `rush_done` is set | The stop is not done again: `OldRush::restore(stopped, source)` from `move.json`; `commit` |
 | `commit` | `incoming/workspaces.json` only | `commit` again |
 | `commit` | `workspaces.json` only | It was done: `done` |
 | `commit` | Both | "Rusterm found workspaces that were not there before" |
@@ -473,7 +474,7 @@ It does not end with hangard. Rusterm stops it in step 10, after hangard is gone
 4. Protocol 2 (`build.protocol_version` in `status`; the version number is not looked at, and 0.3.2 has it too): `prepare_upgrade` and `shutdown_for_upgrade` with the process id. They need 10 s without work, so an answer `busy` is asked again for up to 15 s. A daemon that was prepared and does not stop is released with `cancel_upgrade`. If they still fail, or fail for another reason, `status` is asked once more, and with no running command: `SIGTERM`. Protocol 1, which has no `build`, is the usual case on the Macs that are moved: always `SIGTERM`. Never `SIGKILL`. The program file is not compared.
 5. Rusterm waits until the process is gone and `daemon.lock` is free. Then the new daemon starts and imports.
 
-**The order.** Every old runtime folder is handled in step 10: `~/Library/Application Support/hangar/rush`, `~/.hangar/rush` and `/tmp/hangar-rush-<uid>`. Which of them the old daemon really used can only be seen while it runs, so the stop returns that folder together with its result, and the new daemon is started with this value. The folder of a daemon that ran and was stopped wins, then that of one that stayed (the new daemon says `locked`, and nothing of it is imported), then the one written last. After an interruption step 10 runs again; the daemon that was stopped wrote its folder last.
+**The order.** Every old runtime folder is handled in step 10: `~/Library/Application Support/hangar/rush`, `~/.hangar/rush` and `/tmp/hangar-rush-<uid>`. Which of them the old daemon really used can only be seen while it runs, so the stop returns that folder together with its result, and the new daemon is started with this value. The folder of a daemon that ran and was stopped wins, then that of one that stayed (the new daemon says `locked`, and nothing of it is imported), then the one written last. After an interruption before the result is saved, step 10 runs again; the daemon that was stopped wrote its folder last. After it is saved, step 10 is not run again: the result is made from `move.json` with `OldRush::restore`. The second round stops the daemon again, because the Hangar that was opened may have started one. The result of the move (`Report`) carries it as `Report::old_rush()`; whoever starts the new daemon gives it to `old_rush::start_importing`, and nothing starts that daemon before.
 
 If one of these does not match, **no signal is sent**. The old daemon stays, the new one starts with an empty state, and the last screen says it. rush measured step 4 for protocol 1 in a temporary folder: it ended in about 0.1 s and the counters were saved.
 
