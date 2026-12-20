@@ -290,6 +290,7 @@ fn waiting(socket: &Path, limit: Duration) -> (Harness, Arc<AtomicUsize>) {
             socket.clone(),
             move || {
                 count.fetch_add(1, Ordering::SeqCst);
+                true
             },
             limit,
         )

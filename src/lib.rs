@@ -3065,7 +3065,10 @@ pub fn live_app_auto_daemon(
         Err(_) if daemon_client::still_ending(&socket_path) => return waiting(wake, socket_path),
         Err(err) if err.to_string().contains("protocol version mismatch") => {
             eprintln!("{CLI}: {err}. The old {DAEMON} keeps its tabs until you stop it.");
-            return daemon_upgrade::app(wake, socket_path, file, daemon_upgrade::relaunch);
+            let relaunch = || {
+                daemon_upgrade::relaunch();
+            };
+            return daemon_upgrade::app(wake, socket_path, file, relaunch);
         }
         // A socket that is not this user's: nothing is sent to it, and no
         // local shell runs beside tabs that may still be running.
@@ -3075,7 +3078,9 @@ pub fn live_app_auto_daemon(
                 wake,
                 daemon_upgrade::Unreachable::Refused,
                 err.to_string(),
-                daemon_upgrade::relaunch,
+                || {
+                    daemon_upgrade::relaunch();
+                },
             );
         }
         // Something listens there and may hold the tabs. Local shells beside
@@ -3086,7 +3091,9 @@ pub fn live_app_auto_daemon(
                 wake,
                 daemon_upgrade::Unreachable::Silent,
                 daemon_upgrade::silence(&err),
-                daemon_upgrade::relaunch,
+                || {
+                    daemon_upgrade::relaunch();
+                },
             );
         }
         Err(err) => {
@@ -3135,7 +3142,7 @@ pub fn daemon_upgrade_app(
 pub fn still_stopping_app(
     wake: impl Fn() + Send + Sync + 'static,
     socket_path: PathBuf,
-    relaunch: impl Fn() + 'static,
+    relaunch: impl Fn() -> bool + 'static,
     limit: Duration,
 ) -> WeaveApp {
     daemon_upgrade::still_stopping(wake, socket_path, relaunch, limit)

@@ -137,9 +137,11 @@ fn stop_within(socket: &Path, limit: Duration) -> Result<(), String> {
 }
 
 /// Opens this version of Hangar again, which starts its own hangard.
-pub(crate) fn relaunch() {
+///
+/// `false` when it could not be started.
+pub(crate) fn relaunch() -> bool {
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return false;
     };
     // `open -n` keeps the identity of the app bundle.
     let bundle = exe
@@ -149,9 +151,10 @@ pub(crate) fn relaunch() {
         Some(bundle) => Command::new("/usr/bin/open").arg("-n").arg(bundle).spawn(),
         None => Command::new(&exe).args(std::env::args_os().skip(1)).spawn(),
     };
-    if let Err(err) = started {
+    if let Err(err) = &started {
         eprintln!("{CLI}: could not reopen: {err}");
     }
+    started.is_ok()
 }
 
 pub(crate) fn app(
@@ -654,7 +657,7 @@ fn view(
 pub(crate) fn still_stopping(
     wake: impl Fn() + Send + Sync + 'static,
     socket: PathBuf,
-    relaunch: impl Fn() + 'static,
+    relaunch: impl Fn() -> bool + 'static,
     limit: Duration,
 ) -> WeaveApp {
     WeaveApp::new(wake, move |cx| {
@@ -693,7 +696,7 @@ pub(crate) fn still_stopping(
         let go_on = Rc::new(move || {
             if !opened.replace(true) {
                 if claim_reopen(&claimed) {
-                    relaunch();
+                    let _ = relaunch();
                 }
                 if let Some(close) = &*close.borrow() {
                     close();
