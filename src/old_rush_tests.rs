@@ -386,12 +386,24 @@ const PYTHON_WAITS: [&str; 3] = ["-I", "-c", "import sys; sys.stdin.read()"];
 fn a_program_that_still_uses_the_folder_leaves_it_running() {
     let mut daemon = Daemon::start(json!({}));
     // Through another spelling of the same folder.
-    let user = Other::start(
+    let mut user = Other::start(
         Command::new("/usr/bin/python3")
-            .args(PYTHON_WAITS)
+            // It says when it runs: `python3` changes its program twice.
+            .args([
+                "-I",
+                "-c",
+                "import sys; print(flush=True); sys.stdin.read()",
+            ])
             .env("RUSH_DAEMON_DIR", daemon.dir.join(".")),
     )
     .started("sys.stdin", true);
+    let mut ready = [0; 1];
+    user.0
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
     let why = left(stop_one(&daemon.dirs()));
     let pid = user.0.id();
     let name = Mac.one(pid).unwrap().name;
