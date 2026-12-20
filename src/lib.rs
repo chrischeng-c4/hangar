@@ -581,7 +581,12 @@ fn resolved_session_update(
                 None
             } else if resume_pending {
                 session.session_name.clone()
-            } else if program == Program::Shell && report.is_none() {
+            // Only a conversation that the tab held can have ended: a look
+            // also tells a tab that never had one that no Claude runs there.
+            } else if program == Program::Shell
+                && report.is_none()
+                && session.claude_session_id.is_some()
+            {
                 None
             } else {
                 session.session_name.clone()
