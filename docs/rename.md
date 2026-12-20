@@ -270,9 +270,9 @@ Between 9a and the moment when hangard takes the request, a few milliseconds rem
 
 | Arguments | What it is | Effect |
 |---|---|---|
-| none, or `--restart …` | A window | Must end first |
 | `daemon serve …` | hangard | If its socket does not answer or is gone: "Rusterm cannot reach hangard". Never "No tabs are running" |
-| `mcp`, `tab`, `msg`, … | A command in a tab | Ends with its tab |
+| a command of 0.6.2: `daemon` (other than `serve`), `help`, `--help`, `-h`, `version`, `--version`, `-V`, `tty`, `mcp`, `config`, `msg`, `ws`, `workspace`, `tab` | A command in a tab | Ends with its tab |
+| anything else, or none, for example `--restart …`, `--list` or `-psn_0_1` | A window: up to 0.6.2 every unknown argument opens one | Must end first |
 | cannot be read | Unknown | Counts as a window |
 
 **hangard that never answers.** The screen offers only "Close window" and "Try again". By hand: `kill -TERM <pid>` after `ps -p <pid> -o lstart=,args=` has shown that it is `hangar daemon serve`. That stops its tabs as `Shutdown` does (0.3.0 and 0.6.2 handle the signal), with the same gap: a program that ignores `SIGHUP` lives on. So make the list first, as in 4.7, and look at it again afterwards. Rusterm never does this itself.

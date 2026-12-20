@@ -428,15 +428,34 @@ fn running(old: &Old, processes: &dyn Processes) -> Option<Vec<Running>> {
     Some(found)
 }
 
+/// The commands of 0.6.2 and earlier. Those versions open a window for every
+/// argument that is none of these.
+const OLD_COMMANDS: &[&str] = &[
+    "daemon",
+    "help",
+    "--help",
+    "-h",
+    "version",
+    "--version",
+    "-V",
+    "tty",
+    "mcp",
+    "config",
+    "msg",
+    "ws",
+    "workspace",
+    "tab",
+];
+
 fn role(args: Option<&[String]>) -> Role {
     let Some([_, rest @ ..]) = args else {
         return Role::Unknown;
     };
     let word = |at: usize| rest.get(at).map(String::as_str);
     match (word(0), word(1)) {
-        (None | Some("--restart"), _) => Role::Window,
         (Some("daemon"), Some("serve")) => Role::Daemon,
-        _ => Role::Command,
+        (Some(first), _) if OLD_COMMANDS.contains(&first) => Role::Command,
+        _ => Role::Window,
     }
 }
 
