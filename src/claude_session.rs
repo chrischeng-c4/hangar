@@ -138,6 +138,7 @@ pub(crate) enum Detection {
 /// walk: `table` lists the `(pid, ppid)` pairs and is called at most once.
 /// Without any session file in `sessions_dir` no walk happens and every shell
 /// is `Gone`. `None` when the table is empty, which means it was not read.
+#[cfg(test)]
 pub(crate) fn detect_trees_with(
     shell_pids: &[u32],
     sessions_dir: &Path,
@@ -153,8 +154,10 @@ pub(crate) fn detect_trees_with(
     )
 }
 
-/// As [`detect_trees_with`], for a folder that was read already, with the
-/// arguments of a process from `args` and what is known of the transcripts.
+/// Detects the session under each shell in `shell_pids` with one process walk:
+/// `table` lists the `(pid, ppid)` pairs, and `args` gives the arguments of a
+/// process. Without any session file no walk happens and every shell is `Gone`.
+/// `None` when the table is empty, which means it was not read.
 pub(crate) fn detect_trees_in(
     shell_pids: &[u32],
     folder: &Folder,
