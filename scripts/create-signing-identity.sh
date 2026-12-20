@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+source "$(cd "$(dirname "$0")" && pwd)/names.sh"
+
 # One-time setup: create a self-signed code-signing identity in the login keychain, so that
 # scripts/bundle-app.sh can sign Hangar.app and rush with a stable identity. macOS then keeps the
 # privacy grants (TCC) across rebuilds.
@@ -25,7 +27,7 @@ set -euo pipefail
 # Prompts you will see: the trust step may ask for your login password. The first codesign use of
 # the key shows a keychain prompt; choose "Always Allow".
 
-NAME="${HANGAR_SIGN_IDENTITY:-Hangar Local Signing}"
+NAME="${HANGAR_SIGN_IDENTITY:-$NAMES_SIGN_IDENTITY}"
 OPENSSL="${HANGAR_OPENSSL:-openssl}"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
@@ -46,7 +48,7 @@ if has_valid_identity; then
     exit 0
 fi
 
-WORK="$(mktemp -d /tmp/hangar-signing.XXXXXX)"
+WORK="$(mktemp -d "$NAMES_SIGNING_TMP")"
 cleanup() {
     rm -rf "$WORK"
 }
