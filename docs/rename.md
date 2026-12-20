@@ -444,7 +444,7 @@ An older build from `main` does not know the field and drops it when it saves. I
 
 Since Claude Code 2.1.285, `claude --resume` on a conversation that runs in the background opens the running session and no second copy ([resume a running background session](https://code.claude.com/docs/en/sessions#resume-a-running-background-session)). That is a second safety net, for an id that is itself running. The guard stays, because Rusterm does not know which version runs.
 
-**How the user gets it back earlier:** `claude agents` lists the background sessions, or `claude --resume <id>` in the tab. Sessions of a custom profile are not in that list. They need the folder in which they run, which is the old one for a conversation that went to the background before the move: `CLAUDE_CONFIG_DIR=~/.hangar/profiles/<id>/claude claude agents`. The README says both.
+**How the user gets it back earlier:** `claude agents` lists the background sessions, or `claude --resume <id>` in the tab. Sessions of a custom profile are not in that list. They need the folder in which they run, which is the old one for a conversation that went to the background before the move: `CLAUDE_CONFIG_DIR=~/.hangar/profiles/<id>/claude claude agents`. The README says both. The tab itself says it too (5.1).
 
 ### 4.7 The way back to 0.6.2
 
@@ -622,6 +622,49 @@ Screens that came out of the review, approved on the same day:
 The reason in the second line of "Your tabs were not moved" can also be, approved too: "Rusterm could not copy your workspaces and settings: a file could not be read." and "… the copy is different from the original."
 
 The lines of the check (no saved id, may not be resumed, could not check) are the approved ones of [restart-window.md](restart-window.md), with Rusterm as the name.
+
+### 5.1 The notice in a tab whose conversation was not resumed
+
+Approved by the user on 2026-12-20. It is for **every** start, not only for the move: a tab whose conversation is held or unknown (4.6) becomes a plain shell, and the window has to say so.
+
+It is the notice bar that a tab already has (`BannerView`, the place of "rush was not found"). It is above the terminal of that tab only, takes no keys and can be dismissed. It goes away when the conversation was taken up in the tab (4.6). When it was dismissed and the tab still waits, it comes back at the next start.
+
+| State | Title | Text | Buttons |
+|---|---|---|---|
+| [Held by a background job](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Resume-background) ([narrow](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Resume-background-narrow)) | "This tab’s Claude conversation still runs in the background" | "It was not opened a second time. To open it here, run: claude attach \<job id>" | "Copy command", "Check again" |
+| Held by another process | "This tab’s Claude conversation is still open somewhere else" | "It was not opened a second time. Close it there, then check again." | "Check again" |
+| [Unknown](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Resume-unknown) ([narrow](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Resume-unknown-narrow)) | "This tab’s Claude conversation was not resumed" | "Rusterm could not tell whether it still runs. Only if you are sure that it has ended, run: claude --resume \<id>" | "Copy command", "Check again" |
+| Free after a check | "This tab’s Claude conversation can be resumed" | "It no longer runs anywhere else." | "Resume" |
+
+"Unknown" is a warning, the others are information. The states without a link of their own are on [Resume-states](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Resume-states).
+
+- **Custom profile:** both commands begin with `CLAUDE_CONFIG_DIR=<folder>`. For `attach` it is the folder in which the job was found, which can be the old one (`~/.hangar/…`).
+- **While it checks:** "Checking…" in place of "Check again", off. The check does not stop the window.
+- **Nothing changed:** the text also says "Last checked at 14:32."
+- **The prompt is not empty:** "Resume" is off, and the text adds "Resume is off: " and the reason that the Inspector gives today, for example "something is typed at the prompt; press Enter or Ctrl+C."
+- The dismiss button has the name "Dismiss notice", as in the other notices.
+
+**No button opens a conversation that may still run.** "Resume" appears only after the answer "free", and the guard is asked again when it is pressed. For the other states there is only a command to copy. The command for "unknown" can open a second copy when the user is wrong; without it, a conversation that can never be told would have no way back.
+
+What the code needs for it:
+
+- "Held" says who holds the conversation: the job id and its folder, or another process. The session file of a job has `jobId`, which `claude_session.rs` reads already.
+- A window that attaches to tabs that run on asks the guard for the waiting ones in the background. Otherwise the notice is missing after a restart of the window.
+- "Resume" in the Inspector shows this notice in the tab when the guard refuses. Today nothing visible happens.
+- The whole command must be readable, also in a narrow window. Whether the text of `BannerView` wraps was not checked.
+
+Tests: `a_held_conversation_shows_the_attach_command`, `a_job_of_a_profile_names_its_folder`, `a_holder_that_is_no_job_is_not_called_background`, `an_unknown_conversation_has_no_resume_button`, `resume_asks_the_guard_again`, `a_dismissed_notice_comes_back_at_the_next_start`, `the_notice_goes_when_the_conversation_is_taken_up`, `a_reattached_waiting_tab_shows_the_notice`, `a_long_command_wraps`, and one that runs the copied line with `CLAUDE_CONFIG_DIR=~/…` in rush with a stand-in for `claude`.
+
+### 5.2 Opening the app while its tabs are still ending
+
+Approved by the user on 2026-12-20, for [#175](https://github.com/chrischeng-c4/hangar/issues/175). "Cannot reach" says that the service does not answer, and Rename-progress speaks of the move, so neither fits. The layout is the same.
+
+| Artboard | When it appears | Texts |
+|---|---|---|
+| [Start-still-stopping](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Start-still-stopping) | The old background program or a program of its tabs is still ending. Not for a wait of a moment | "Your tabs are still ending" "Rusterm was told to stop all tabs, and not all of their programs have ended yet." "Rusterm opens your tabs by itself when they have ended." "This can take up to 30 seconds." "Close window" |
+| [Start-still-stopping-late](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Start-still-stopping-late) | The same, after the time limit | The first three lines, then "If it stays like this, restart your Mac and open Rusterm again." "Close window" "Check again" |
+
+The 30 seconds in the text and the time limit in the code are one value. If the app cannot tell that the service is stopping, and it only does not answer, the screen "Cannot reach" stays. No tab is opened and no second background program is started while either screen is shown.
 
 ## 6. What is changed by hand
 
