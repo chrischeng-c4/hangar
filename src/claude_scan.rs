@@ -428,7 +428,7 @@ pub(crate) fn save_claude_ids(
 }
 
 /// Where a tab is in the file: desk, workspace and tab.
-type Place = (usize, usize, usize);
+pub(crate) type Place = (usize, usize, usize);
 
 /// The saved tab of each daemon session, by its tab id or its place in the
 /// layout. Never by a folder alone, which a shell can change: a wrong tab would
@@ -539,6 +539,35 @@ fn save_ids(
     default_dir: &Path,
     table: Table,
 ) -> Result<Vec<String>, String> {
+    let folders = |binding: &crate::profiles::Binding| {
+        if binding.profile_id == crate::profiles::DEFAULT {
+            Some(default_dir.to_owned())
+        } else {
+            binding.directory().map(|dir| dir.join("sessions"))
+        }
+    };
+    let at = |desks: &[&Value]| places(status, desks);
+    save_ids_at(
+        status,
+        file,
+        &at,
+        &folders,
+        table,
+        &claude_session::process_args,
+    )
+}
+
+/// [`save_ids`] for a caller that says itself where the tab of each session is
+/// (`at`), where its session files are and what the arguments of a process are.
+/// A Claude session without a place is among the names that come back.
+pub(crate) fn save_ids_at(
+    status: &DaemonStatus,
+    file: &Path,
+    at: &dyn Fn(&[&Value]) -> HashMap<SessionId, Place>,
+    sessions_dir: &dyn Fn(&crate::profiles::Binding) -> Option<PathBuf>,
+    table: Table,
+    args: &dyn Fn(u32) -> Vec<String>,
+) -> Result<Vec<String>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
     // Through a link, so that the link stays one.
     let real = std::fs::canonicalize(file).map_err(|e| failed(&e))?;
@@ -547,7 +576,7 @@ fn save_ids(
     let desks: Vec<&Value> = std::iter::once(&saved)
         .chain(saved["inactive"].as_array().into_iter().flatten())
         .collect();
-    let places = places(status, &desks);
+    let places = at(&desks);
     let edges = table();
     if edges.is_empty() {
         return Err("cannot list the processes".into());
@@ -558,11 +587,7 @@ fn save_ids(
     let mut changes: Vec<(Place, ClaudeSessionInfo, String)> = Vec::new();
     let mut unread: HashSet<Place> = HashSet::new();
     for info in &status.sessions {
-        let dir = if info.binding.profile_id == crate::profiles::DEFAULT {
-            Some(default_dir.to_owned())
-        } else {
-            info.binding.directory().map(|dir| dir.join("sessions"))
-        };
+        let dir = sessions_dir(&info.binding);
         let (Some(dir), Some(pid), None) = (dir, info.pid, info.exit) else {
             continue;
         };
@@ -573,7 +598,7 @@ fn save_ids(
             &[pid],
             folder,
             || edges.clone(),
-            claude_session::process_args,
+            args,
             &mut transcripts,
         )
         .and_then(|mut found| found.pop()) else {
