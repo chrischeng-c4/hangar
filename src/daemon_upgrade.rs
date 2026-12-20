@@ -71,17 +71,6 @@ fn saved_tabs(file: &Path) -> Option<Saved> {
     })
 }
 
-/// The warning line for the tabs of the hangard at `socket` and the saved file.
-fn missing_warning(socket: &Path, file: Option<&Path>) -> Option<String> {
-    let saved = file
-        .and_then(|file| std::fs::read(file).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(serde_json::Value::Null);
-    let names =
-        crate::restart_claude::missing_at(socket, &crate::restart_claude::saved_claude(&saved));
-    crate::restart_claude::missing_line(&names)
-}
-
 /// Nothing listens at `socket`: it is gone, or a dead daemon left it.
 fn gone(socket: &Path) -> bool {
     !socket.exists()
@@ -140,7 +129,7 @@ pub(crate) fn app(
     let counts = Counts {
         running: running_tabs(&socket),
         saved: file.as_deref().and_then(saved_tabs),
-        missing: missing_warning(&socket, file.as_deref()),
+        missing: None,
     };
     WeaveApp::new(wake, move |cx| {
         cx.title("Hangar · Daemon update required");

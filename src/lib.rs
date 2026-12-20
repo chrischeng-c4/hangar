@@ -62,6 +62,7 @@ pub mod start_claude;
 #[cfg(test)]
 mod start_claude_tests;
 mod start_claude_view;
+mod stop_check;
 mod store;
 mod strip;
 pub mod sys_metrics;
@@ -1077,7 +1078,7 @@ pub struct Hangar {
     /// Whether that build needs every tab in hangard to stop first.
     pub(crate) update_needs_stop: bool,
     /// The question a restart asks, while it is open.
-    pub(crate) restart_ask: Option<restart_window::Ask>,
+    pub(crate) restart_ask: Option<stop_check::Ask>,
     /// Why the last restart did not finish, until the user dismisses it.
     pub(crate) restart_error: Option<String>,
     /// True once the user confirmed quitting via the Quit Choice Dialog.
@@ -2952,8 +2953,7 @@ fn window(
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
         let (restart_tx, restart_rx) = cx.channel::<restart_window::Done>();
         let (update_tx, update_rx) = cx.channel::<Option<(String, bool)>>();
-        let (ask_tx, ask_rx) = cx.channel::<restart_window::Ask>();
-        restart_window::install(restart_tx, ask_tx);
+        restart_window::install(restart_tx);
         restart_window::check_update(update_tx);
         let (profile_tx, profile_rx) = cx.channel::<profile_view::Reply>();
         let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
@@ -3038,9 +3038,6 @@ fn window(
                 h.update_needs_stop = offer.as_ref().is_some_and(|o| o.1);
                 h.update_build = offer.map(|o| o.0);
             })
-        });
-        cx.receive(ask_rx, move |ask| {
-            set_state.update(|h| h.restart_ask = Some(ask))
         });
         let (history_tx, history_rx) = cx.channel();
         let (select, requests) = std::sync::mpsc::channel();
@@ -5384,9 +5381,9 @@ fn handle_control_request(
         let id = envelope.request.id.clone();
         let ending = restart_window::ending(shared, sessions);
         if ending.total() > 0 {
-            shared
-                .1
-                .update(|h| h.restart_ask = Some(restart_window::Ask::WouldEnd(ending)));
+            shared.1.update(|h| {
+                h.restart_ask = Some(stop_check::Ask::new(stop_check::Stop::WouldEnd(ending)))
+            });
             let body = serde_json::json!({ "needs_confirm": ending.total() });
             let _ = envelope.reply.send(control::ControlResponse::ok(id, body));
         } else {

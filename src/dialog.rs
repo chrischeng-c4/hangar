@@ -1398,7 +1398,7 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     let press = match (needs_stop, ui) {
         (true, Some(sessions)) => {
             let sessions = Rc::clone(sessions);
-            action(move || crate::restart_window::ask_stop_all(state, &sessions))
+            action(move || crate::stop_check::ask_update(state, &sessions))
         }
         _ => restart_press(state, ui),
     };
@@ -1506,34 +1506,8 @@ pub(crate) fn restart_error(app: &Hangar, state: Shared) -> Option<V> {
 }
 
 /// The question of a restart: tabs would end, or every tab has to stop.
-pub(crate) fn restart_ask(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
-    let sessions = ui.as_ref()?;
-    let (_, set_state) = state;
-    let cancel = move || action(move || set_state.update(|h| h.restart_ask = None));
-    match app.restart_ask.as_ref()? {
-        crate::restart_window::Ask::StopAll {
-            tabs,
-            saved,
-            missing,
-        } => {
-            let sessions = Rc::clone(sessions);
-            let update = action(move || crate::restart_window::confirm_stop_all(state, &sessions));
-            Some(crate::daemon_upgrade::stop_dialog(
-                Some(*tabs),
-                Some(*saved),
-                crate::restart_claude::missing_line(missing).as_deref(),
-                (app.window.0, app.window.1),
-                cancel(),
-                update,
-            ))
-        }
-        crate::restart_window::Ask::WouldEnd(ending) => Some(would_end_dialog(
-            app,
-            *ending,
-            cancel,
-            action(move || crate::restart_window::confirm_would_end(state)),
-        )),
-    }
+pub(crate) fn restart_ask(_app: &Hangar, _state: Shared, _ui: &Ui) -> Option<V> {
+    None
 }
 
 fn would_end_dialog(

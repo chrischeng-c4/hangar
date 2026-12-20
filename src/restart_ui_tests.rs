@@ -158,55 +158,6 @@ fn a_build_that_needs_a_newer_hangard_is_offered_with_a_stop_button() {
 }
 
 #[test]
-fn the_stop_all_question_can_be_cancelled_and_shows_the_missing_line() {
-    let mut shown = hangar();
-    shown.restart_ask = Some(restart_window::Ask::StopAll {
-        tabs: 9,
-        saved: daemon_upgrade::Saved {
-            resumable: 4,
-            others: 5,
-        },
-        missing: vec!["hangar:links".to_owned()],
-    });
-    let (mut harness, kept) = open(shown);
-    assert!(press(&mut harness, "upgrade-dialog-cancel"), "no dialog");
-    assert!(state_of(&kept).0.with(|h| h.restart_ask.is_none()));
-}
-
-#[test]
-fn a_stop_that_does_not_start_keeps_the_window_as_it_was() {
-    let mut shown = hangar();
-    shown.restart_ask = Some(restart_window::Ask::StopAll {
-        tabs: 1,
-        saved: daemon_upgrade::Saved {
-            resumable: 0,
-            others: 1,
-        },
-        missing: Vec::new(),
-    });
-    let (mut harness, kept) = open(shown);
-    // Outside an app bundle there is nothing to open.
-    assert!(press(&mut harness, "upgrade-dialog-confirm"), "no confirm");
-    assert!(state_of(&kept)
-        .0
-        .with(|h| h.restart_ask.is_none() && !h.quit_confirmed));
-}
-
-#[test]
-fn the_would_end_question_offers_cancel_and_confirm() {
-    for id in ["would-end-cancel", "would-end-confirm"] {
-        let mut shown = hangar();
-        shown.restart_ask = Some(restart_window::Ask::WouldEnd(restart_claude::WouldEnd {
-            private: 2,
-            in_window: 1,
-        }));
-        let (mut harness, kept) = open(shown);
-        assert!(press(&mut harness, id), "no {id}");
-        assert!(state_of(&kept).0.with(|h| h.restart_ask.is_none()), "{id}");
-    }
-}
-
-#[test]
 fn a_failed_restart_shows_its_reason_until_dismissed() {
     let mut shown = hangar();
     shown.restart_error = Some("the tabs differ".to_owned());

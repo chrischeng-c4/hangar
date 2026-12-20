@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::restart::{self, OldProcess};
 use crate::restart_claude::{self, WouldEnd};
+use crate::stop_check::{Ask, Stop};
 
 /// How long the new window waits for the old one to close before it gives up.
 pub(crate) const WAIT_FOR_OLD: Duration = Duration::from_secs(10);
@@ -126,23 +127,9 @@ pub(crate) struct Done {
     pending: Option<Pending>,
 }
 
-/// The question a restart asks before it goes on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Ask {
-    /// Tabs would end with this window.
-    WouldEnd(WouldEnd),
-    /// Every tab in hangard stops before the update.
-    StopAll {
-        tabs: usize,
-        saved: crate::daemon_upgrade::Saved,
-        missing: Vec<String>,
-    },
-}
-
 /// What the window keeps for a restart: the way back from the worker thread.
 struct Handle {
     done: weave_desktop::Sender<Done>,
-    ask: weave_desktop::Sender<Ask>,
 }
 
 thread_local! {
@@ -150,8 +137,8 @@ thread_local! {
 }
 
 /// Called once by the window setup, on the UI thread.
-pub(crate) fn install(done: weave_desktop::Sender<Done>, ask: weave_desktop::Sender<Ask>) {
-    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done, ask }));
+pub(crate) fn install(done: weave_desktop::Sender<Done>) {
+    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done }));
 }
 
 /// ⌘Q "close the window": the look for Claude ids, then the close. It runs on
@@ -361,7 +348,9 @@ pub(crate) fn press(
     set_state.update(|h| h.quit_dialog = None);
     let ending = sessions.map_or_else(WouldEnd::default, |s| ending(state, s));
     if ending.total() > 0 {
-        set_state.update(|h| h.restart_ask = Some(Ask::WouldEnd(ending)));
+        set_state.update(|h| {
+            h.restart_ask = Some(Ask::new(Stop::WouldEnd(ending)));
+        });
         return ending.total();
     }
     start(None);
@@ -377,32 +366,6 @@ pub(crate) fn confirm_would_end((_, set_state): crate::Shared) {
         stop: None,
     };
     start_as(plan, None);
-}
-
-/// "Stop all and update…": counts what stopping would lose, off the UI thread,
-/// then asks.
-pub(crate) fn ask_stop_all(
-    (state, _): crate::Shared,
-    sessions: &std::rc::Rc<crate::sessions::Sessions>,
-) {
-    let Some(socket) = sessions.daemon_socket() else {
-        return;
-    };
-    let Some(ask) = HANDLE.with(|h| h.borrow().as_ref().map(|h| h.ask.clone())) else {
-        return;
-    };
-    let file = state.with(|h| serde_json::to_value(h.saved()).unwrap_or_default());
-    let tabs = sessions.live_session_count();
-    std::thread::spawn(move || {
-        let saved = restart_claude::saved_claude(&file);
-        let resumable = saved.values().filter(|s| s.id.is_some()).count();
-        let others = saved.len() - resumable;
-        ask.send(Ask::StopAll {
-            tabs,
-            saved: crate::daemon_upgrade::Saved { resumable, others },
-            missing: restart_claude::missing_at(&socket, &saved),
-        });
-    });
 }
 
 /// The user confirmed: stop hangard and restart into the installed build.
