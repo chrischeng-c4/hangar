@@ -30,6 +30,14 @@ makes them again.
 In the recordings `@CASE@` and `@ROOT@` stand for folders of the run. Process
 ids, tab ids made by the run and times differ from run to run.
 
+## What a move changed
+
+`compare.py <before> <after>` names each difference in tabs, pins, order,
+workspaces, settings and conversation ids between two `workspaces.json`, and
+with the log of the stand-in each conversation that was resumed twice, or while
+a process still had it open. It exits with 1 when there is one.
+`tests/rename_compare.rs` covers it.
+
 ## The old file (`*-daemon-*-file-*.json`)
 
 The same for the background program 0.3.0 and 0.6.2, with the window of 0.6.2:
