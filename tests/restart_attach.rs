@@ -1,35 +1,80 @@
-//! A restart that stopped all tabs (#125): the new window, on a new `hangard`,
-//! has the tabs that were saved before the stop and says it attached. It runs
-//! alone in its binary, as the arrival is set once per process.
+//! Tabs that are resuming keep their conversation, name and pin through a
+//! closed window, a stop of everything and a restart (#125). It runs alone in
+//! its binary, as the arrival is set once per process.
 //!
-//! Temporary folders, temporary sockets and a shell script for `claude`.
+//! Temporary folders and sockets. The shell script stands in for a `claude`
+//! that cannot be started: it takes the resume command and runs nothing, so
+//! no look ever sees a Claude.
 
 mod support;
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hangar::daemon::DaemonServer;
 use hangar::daemon_client::DaemonClient;
 use hangar::Launch;
+use serde_json::{json, Value};
 use support::{sh, PATIENCE};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
-const SHELL: &str = "00000000-0000-4000-8000-00000000000a";
-const CLAUDE: &str = "00000000-0000-4000-8000-00000000000b";
+const WORKSPACES: usize = 3;
+const TABS: usize = 20;
+/// Longer than the time between the window's own looks.
+const LOOKS: Duration = Duration::from_secs(7);
 
-fn tab_ids(file: &Path) -> BTreeSet<String> {
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-    saved["workspaces"]
+/// What the file has to say of the tabs, from start to end.
+fn expected(folder: &str) -> Value {
+    let workspaces: Vec<Value> = (0..WORKSPACES)
+        .map(|w| {
+            let tabs: Vec<Value> = (0..TABS)
+                .map(|t| {
+                    let n = w * TABS + t;
+                    let mut tab = json!({
+                        "tab_id": format!("00000000-0000-4000-8000-{n:012x}"),
+                        "folder": folder,
+                        "claude_session_id": format!("00000000-0000-4000-9000-{n:012x}"),
+                        "session_name": format!("conversation {n}"),
+                    });
+                    if t < 2 {
+                        tab["pinned"] = json!(true);
+                    }
+                    tab
+                })
+                .collect();
+            json!({ "name": format!("ws-{w}"), "folder": folder, "selected": 1, "tabs": tabs })
+        })
+        .collect();
+    json!({ "version": 1, "selected": 0, "workspaces": workspaces })
+}
+
+/// The parts of a saved state that must not change.
+fn kept(state: &Value) -> Vec<(String, Vec<[Value; 4]>)> {
+    state["workspaces"]
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|workspace| workspace["tabs"].as_array().unwrap())
-        .filter_map(|tab| tab["tab_id"].as_str().map(str::to_owned))
+        .map(|workspace| {
+            let tabs = workspace["tabs"].as_array().unwrap().iter().map(|tab| {
+                [
+                    tab["tab_id"].clone(),
+                    tab["claude_session_id"].clone(),
+                    tab["session_name"].clone(),
+                    json!(tab["pinned"] == true),
+                ]
+            });
+            (
+                workspace["name"].as_str().unwrap().to_owned(),
+                tabs.collect(),
+            )
+        })
         .collect()
+}
+
+fn read(file: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
 }
 
 fn window(file: PathBuf, socket: PathBuf) -> Harness {
@@ -40,8 +85,8 @@ fn window(file: PathBuf, socket: PathBuf) -> Harness {
             move || wake.wake(),
             || {
                 Ok(Launch {
-                    // Stands in for the shell and for `claude`.
-                    options: sh("echo ready; while read line; do :; done"),
+                    options: sh("read line; echo 'claude: command not found'; \
+                                 while read line; do :; done"),
                     fallback: false,
                 })
             },
@@ -54,60 +99,81 @@ fn window(file: PathBuf, socket: PathBuf) -> Harness {
     })
 }
 
-/// Draws until the daemon at `socket` runs the tab `id`.
-fn wait_for_tab(harness: &mut Harness, socket: &Path, id: &str) {
+fn draw_for(harness: &mut Harness, time: Duration) {
+    let until = Instant::now() + time;
+    while Instant::now() < until {
+        harness.draw();
+        let _ = harness.take_wake(Duration::from_millis(30));
+    }
+}
+
+/// Draws until the daemon runs every tab, and then past a look.
+fn settle(harness: &mut Harness, socket: &Path) {
     let deadline = Instant::now() + PATIENCE;
     loop {
         harness.draw();
         let status = DaemonClient::connect(socket).and_then(|client| client.status());
-        if status.is_ok_and(|s| s.sessions.iter().any(|s| s.tab_id.as_deref() == Some(id))) {
+        if status.is_ok_and(|s| s.sessions.len() == WORKSPACES * TABS) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not every tab ran");
+        let _ = harness.take_wake(Duration::from_millis(30));
+    }
+    draw_for(harness, LOOKS);
+}
+
+/// ⌘Q and "stop all", pressed again when it asks, until the window closes.
+fn stop_all(harness: &mut Harness) {
+    assert!(!harness.runtime_mut().request_close().expect("close"));
+    harness.draw();
+    harness.runtime_mut().activate("quit-stop-all").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        harness.draw();
+        if harness.runtime_mut().take_close() {
             return;
         }
-        assert!(Instant::now() < deadline, "tab {id} never ran");
-        let _ = harness.take_wake(std::time::Duration::from_millis(30));
+        assert!(Instant::now() < deadline, "the window did not close");
+        let _ = harness.take_wake(Duration::from_millis(200));
+        harness.draw();
+        let _ = harness.runtime_mut().activate("stop-confirm");
     }
 }
 
 #[test]
-fn the_new_window_after_a_stop_has_the_saved_tabs_and_says_it_attached() {
+fn resuming_tabs_keep_their_conversation_through_close_stop_and_restart() {
     let scratch = support::Scratch::new("restart-attach");
     let home = std::fs::canonicalize(&scratch.0).unwrap();
     let channel = home.join("Library/Application Support/hangar");
     std::fs::create_dir_all(&channel).unwrap();
     let file = channel.join("workspaces.json");
-    let folder = home.to_string_lossy();
-    let saved = serde_json::json!({
-        "version": 1,
-        "selected": 0,
-        "workspaces": [{
-            "name": "home",
-            "folder": folder,
-            "selected": 0,
-            "tabs": [
-                { "tab_id": SHELL, "folder": folder },
-                { "tab_id": CLAUDE, "folder": folder, "claude_session_id": "conversation-1" },
-            ],
-        }],
-    });
-    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let start = expected(&home.to_string_lossy());
+    std::fs::write(&file, serde_json::to_vec(&start).unwrap()).unwrap();
     let socket =
         |name: &str| PathBuf::from(format!("/tmp/hg-ra-{}-{name}.sock", std::process::id()));
 
-    // The old window, and then every tab and its hangard stop.
+    // The first window resumes every tab, and is closed while they resume.
     let old = socket("old");
     let server = DaemonServer::start(&old).expect("start daemon");
     let mut first = window(file.clone(), old.clone());
-    wait_for_tab(&mut first, &old, CLAUDE);
+    settle(&mut first, &old);
+    assert!(!first.runtime_mut().request_close().expect("close"));
+    first.draw();
+    first.runtime_mut().activate("quit-detach").unwrap();
+    first.draw();
     drop(first);
-    DaemonClient::connect(&old).unwrap().shutdown().unwrap();
-    server.join();
-    let before = tab_ids(&file);
-    assert_eq!(
-        before,
-        BTreeSet::from([SHELL.to_owned(), CLAUDE.to_owned()])
-    );
+    assert_eq!(kept(&read(&file)), kept(&start), "after the first window");
 
-    // The handoff of an old window whose process has ended.
+    // The second window attaches, and stops everything.
+    let mut second = window(file.clone(), old.clone());
+    settle(&mut second, &old);
+    assert_eq!(kept(&read(&file)), kept(&start), "after attaching again");
+    stop_all(&mut second);
+    drop(second);
+    server.join();
+    assert_eq!(kept(&read(&file)), kept(&start), "after the stop");
+
+    // The new window of a restart, on a new hangard.
     let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
     let pid = ended.id();
     ended.wait().unwrap();
@@ -115,7 +181,7 @@ fn the_new_window_after_a_stop_has_the_saved_tabs_and_says_it_attached() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let marker = serde_json::json!({
+    let marker = json!({
         "token": "tok",
         "old": { "pid": pid, "started": 1 },
         "build": "0.0.0+abcdef0",
@@ -127,14 +193,13 @@ fn the_new_window_after_a_stop_has_the_saved_tabs_and_says_it_attached() {
 
     let new = socket("new");
     let server = DaemonServer::start(&new).expect("start daemon");
-    let mut second = window(file.clone(), new.clone());
-    wait_for_tab(&mut second, &new, CLAUDE);
-    let marker: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(channel.join("restart.json")).unwrap()).unwrap();
+    let mut third = window(file.clone(), new.clone());
+    settle(&mut third, &new);
+    let marker = read(&channel.join("restart.json"));
     assert_eq!(marker["state"], "attached", "{marker}");
-    assert_eq!(marker["tabs"], 2, "{marker}");
-    assert_eq!(tab_ids(&file), before);
-    drop(second);
+    assert_eq!(marker["tabs"], WORKSPACES * TABS, "{marker}");
+    assert_eq!(kept(&read(&file)), kept(&start), "after the restart");
+    drop(third);
     DaemonClient::connect(&new).unwrap().shutdown().unwrap();
     server.join();
 }

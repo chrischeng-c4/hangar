@@ -459,3 +459,17 @@ mod flush {
         assert_eq!(unheard(true, true), None);
     }
 }
+
+/// A shell that could not be started at launch has had no resume command: the
+/// tab must still hold its conversation when a plain shell starts later.
+#[test]
+fn a_tab_whose_resume_could_not_start_keeps_its_conversation() {
+    let (_harness, _, sessions) = open(hangar(vec![tab(1, Some("a"))]));
+    let mut stored = tab(9, Some("a"));
+    stored.live = None;
+    let mut shown = hangar(vec![stored]);
+    shown.resume_saved_claude_tabs(&sessions);
+    let tab = &shown.workspaces[0].sessions[0];
+    assert!(tab.resume_pending);
+    assert_eq!(tab.claude_session_id.as_deref(), Some("a"));
+}

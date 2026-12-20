@@ -629,6 +629,25 @@ fn watch(
     }
 }
 
+/// The files of an install as they were: inode, size and time of the
+/// `Info.plist` and of the executable.
+type Stamp = [(u64, u64, i64, i64); 2];
+
+/// What was checked of an install last, while its files stay as they are.
+type Checked = Option<(Stamp, restart::InstalledBuild)>;
+
+/// The build of a finished install at `bundle`. The program is run only after
+/// no file of an install is left and its signature holds.
+fn inspect(
+    _bundle: &Path,
+    _exe: &str,
+    _checked: &mut Checked,
+    _codesign: impl FnOnce() -> bool,
+    _probe: impl FnOnce() -> Option<restart::InstalledBuild>,
+) -> Option<restart::InstalledBuild> {
+    None
+}
+
 /// How often the window looks for an installed build.
 const UPDATE_EVERY: Duration = Duration::from_secs(20);
 
@@ -768,6 +787,65 @@ mod tests {
             },
         );
         assert_eq!(told, vec![a(), b(), None]);
+    }
+
+    fn install(name: &str) -> PathBuf {
+        let dir = scratch(name);
+        std::fs::create_dir_all(dir.join("Contents/MacOS")).unwrap();
+        std::fs::write(dir.join("Contents/Info.plist"), "plist").unwrap();
+        std::fs::write(dir.join("Contents/MacOS/hangar"), "binary").unwrap();
+        dir
+    }
+
+    fn built() -> restart::InstalledBuild {
+        restart::InstalledBuild {
+            version: "0.7.0".to_owned(),
+            git_sha: "a".repeat(40),
+            protocol: Some(2),
+        }
+    }
+
+    #[test]
+    fn an_unfinished_or_unsigned_install_is_never_run() {
+        let bundle = install("unrun");
+        let ran = std::cell::Cell::new(false);
+        let probe = || {
+            ran.set(true);
+            Some(built())
+        };
+        let mut checked = None;
+        assert!(inspect(&bundle, "hangar", &mut checked, || false, probe).is_none());
+        std::fs::write(bundle.join("Contents/MacOS/.hangar.tmp.1"), "half").unwrap();
+        assert!(inspect(&bundle, "hangar", &mut checked, || true, probe).is_none());
+        assert!(!ran.get());
+        std::fs::remove_file(bundle.join("Contents/MacOS/.hangar.tmp.1")).unwrap();
+        assert!(inspect(&bundle, "hangar", &mut checked, || true, probe).is_some());
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn an_install_that_did_not_change_is_checked_once() {
+        let bundle = install("cached");
+        let runs = std::cell::Cell::new(0);
+        let mut checked = None;
+        let mut look = || {
+            inspect(
+                &bundle,
+                "hangar",
+                &mut checked,
+                || {
+                    runs.set(runs.get() + 1);
+                    true
+                },
+                || Some(built()),
+            )
+        };
+        assert_eq!(look(), Some(built()));
+        assert_eq!(look(), Some(built()));
+        assert_eq!(runs.get(), 1);
+        std::fs::write(bundle.join("Contents/MacOS/hangar"), "another binary").unwrap();
+        assert_eq!(look(), Some(built()));
+        assert_eq!(runs.get(), 2);
     }
 
     #[test]
