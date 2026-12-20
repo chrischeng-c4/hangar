@@ -45,3 +45,6 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 # Serves the Surface devtools protocol (DOM queries, screenshots) on a loopback
 # socket when SURFACE_DEVTOOLS_SESSION names a new session file.
 devtools = ["surface-platform/devtools"]
+# The stop points of the trial of the rename (docs/rename.md, 4.3.1). Never in a
+# release build.
+trial-stops = []
