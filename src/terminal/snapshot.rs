@@ -184,6 +184,26 @@ pub struct SearchMatch {
     pub end: Position,
 }
 
+/// What a search compares, and whether case counts: it does when the query
+/// has an uppercase character. `None` for a query that matches nothing.
+pub(crate) fn search_needle(query: &str) -> Option<(Vec<char>, bool)> {
+    let case_sensitive = query.chars().any(char::is_uppercase);
+    let mut needle = Vec::new();
+    for character in query.chars() {
+        fold(character, case_sensitive, &mut needle);
+    }
+    (!needle.is_empty()).then_some((needle, case_sensitive))
+}
+
+/// Adds `character` to `text` as a search compares it.
+pub(crate) fn fold(character: char, case_sensitive: bool, text: &mut Vec<char>) {
+    if case_sensitive {
+        text.push(character);
+    } else {
+        text.extend(character.to_lowercase());
+    }
+}
+
 /// One physical row of the grid (history or screen) with wide-char spacers
 /// omitted and each character mapped back to its inclusive grid cell span.
 #[derive(Clone, Debug, PartialEq, Eq)]

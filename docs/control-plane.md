@@ -46,7 +46,7 @@ Limits:
 
 A profile folder is private to the user (`0700`); Hangar sets this again when it uses the folder, and refuses a symlink or a folder of another user. The key helper gives no key for a profile that `workspaces.json` no longer lists, or when it cannot read the list.
 
-The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline requests. The GUI leaves an incompatible daemon running and offers to close the window or to stop it and reopen; see [upgrading](upgrading-to-profiles.md). `hangar daemon status` and `hangar daemon stop` work with both protocol versions. Find and Clear use the requests `search`, `scroll_to_position` and `clear_scrollback`, which are part of protocol 2; see [terminal input and rendering](terminal-input-and-rendering.md#find-f-and-clear-k).
+The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline requests. The GUI leaves an incompatible daemon running and offers to close the window or to stop it and reopen; see [upgrading](upgrading-to-profiles.md). `hangar daemon status` and `hangar daemon stop` work with both protocol versions. Find and Clear use the requests `search`, `scroll_to_match` and `clear_scrollback`, which are part of protocol 2; see [terminal input and rendering](terminal-input-and-rendering.md#find-f-and-clear-k).
 
 ### Agent instructions
 

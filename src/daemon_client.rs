@@ -95,6 +95,7 @@ pub struct DaemonClient {
     conn: Mutex<RpcConn>,
     /// It was said in the log that this `hangard` misses a request.
     unsupported_noted: AtomicBool,
+    search_failure_noted: AtomicBool,
 }
 
 impl DaemonClient {
@@ -107,6 +108,7 @@ impl DaemonClient {
             socket_path,
             conn: Mutex::new(conn),
             unsupported_noted: AtomicBool::new(false),
+            search_failure_noted: AtomicBool::new(false),
         };
         let hello = client.hello(DAEMON_PROTOCOL_VERSION)?;
         if hello.protocol_version != DAEMON_PROTOCOL_VERSION {
@@ -128,6 +130,7 @@ impl DaemonClient {
             socket_path,
             conn,
             unsupported_noted: AtomicBool::new(false),
+            search_failure_noted: AtomicBool::new(false),
         })
     }
 
@@ -431,9 +434,31 @@ impl DaemonClient {
         }
     }
 
-    /// False when the daemon does not know the request.
-    pub fn scroll_to_position(&self, id: SessionId, pos: Position) -> io::Result<bool> {
-        self.optional(DaemonRequest::ScrollToPosition { id, pos })
+    /// [`crate::terminal::Terminal::scroll_to_match`] in the daemon. `None`
+    /// also when the daemon does not know the request.
+    pub fn scroll_to_match(
+        &self,
+        id: SessionId,
+        query: &str,
+        found: SearchMatch,
+    ) -> io::Result<Option<SearchMatch>> {
+        let request = DaemonRequest::ScrollToMatch {
+            id,
+            query: query.to_owned(),
+            found,
+        };
+        match self.request(request)? {
+            DaemonResponse::Found { found } => Ok(found),
+            DaemonResponse::Error { message } if message.starts_with("invalid request") => {
+                self.note_unsupported();
+                Ok(None)
+            }
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected scroll response: {other:?}"),
+            )),
+        }
     }
 
     /// False when the daemon does not know the request.
@@ -450,6 +475,17 @@ impl DaemonClient {
             }
             response => expect_ok(response).map(|()| true),
         }
+    }
+
+    /// Writes to the log once for each connection. True when it wrote.
+    fn note_search_failure(&self, error: &io::Error) -> bool {
+        let first = !self
+            .search_failure_noted
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        if first {
+            eprintln!("hangar: a search in hangard failed: {error}");
+        }
+        first
     }
 
     /// Writes to the log once for each connection. True when it wrote.
@@ -657,7 +693,11 @@ fn run_searches(client: &DaemonClient, id: SessionId, searches: &Mutex<Searches>
             };
             next
         };
-        done(client.search(id, &query).unwrap_or_default());
+        let found = client.search(id, &query);
+        if let Err(error) = &found {
+            client.note_search_failure(error);
+        }
+        done(found.ok());
     }
 }
 
@@ -788,8 +828,11 @@ impl SessionTransport for DaemonSessionTransport {
             .is_ok();
     }
 
-    fn scroll_to_position(&self, pos: Position) {
-        let _ = self.client.scroll_to_position(self.id, pos);
+    fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
+        self.client
+            .scroll_to_match(self.id, query, found)
+            .ok()
+            .flatten()
     }
 
     fn clear_scrollback(&self) -> bool {
@@ -1176,6 +1219,9 @@ mod replay_tests {
         let client = DaemonClient::connect(&socket).unwrap();
         assert!(client.note_unsupported());
         assert!(!client.note_unsupported());
+        let failure = std::io::Error::other("gone");
+        assert!(client.note_search_failure(&failure));
+        assert!(!client.note_search_failure(&failure));
         std::fs::remove_file(socket).unwrap();
     }
 
