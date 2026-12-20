@@ -6,8 +6,9 @@
 //! A wake of a tab asks for a pass. That is not enough: a tab that is not shown
 //! wakes the window once and then no more, so a Claude that starts, or gets
 //! another session, after that would never be seen. So a pass is also made
-//! every [`PERIOD`], which walks only when a session file or the list of tabs
-//! changed.
+//! every [`PERIOD`], which walks only when a session file, a transcript that
+//! was read or the list of tabs changed. A wake walks too when none did and the
+//! last walk is [`PERIOD`] old: `claude attach` writes no file.
 //!
 //! A pass only changes a tab's value when the walk says something new. A value
 //! that cannot be read is kept, and so is every value while the daemon cannot
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::claude_session::{self, ClaudeSessionInfo, Detection};
+use crate::claude_session::{self, ClaudeSessionInfo, Detection, Folder, Transcripts};
 use crate::daemon::{DaemonStatus, SessionInfo};
 use crate::daemon_client::DaemonClient;
 use crate::live::SessionId;
@@ -49,25 +50,27 @@ struct Target {
     slot: Slot,
     /// The session files of the tab's profile. `None` is the default folder.
     dir: Option<PathBuf>,
-    marks: Arc<Marks>,
-}
-
-#[derive(Default)]
-struct Marks {
-    /// A pass went over this tab.
-    seen: AtomicBool,
     /// A pass could say what runs under this shell.
-    known: AtomicBool,
+    known: Arc<AtomicBool>,
 }
 
 /// A tab of one pass: its session, value, folder of session files, and mark.
-type Looked = (SessionId, Slot, Option<PathBuf>, Arc<Marks>);
+type Looked = (SessionId, Slot, Option<PathBuf>, Arc<AtomicBool>);
 
 /// What a pass depends on: the tabs, and the session files of their folders.
 #[derive(PartialEq)]
 struct Stamp {
     tabs: Vec<SessionId>,
     files: Vec<(PathBuf, u64, Option<SystemTime>)>,
+}
+
+/// What is kept from one pass to the next.
+#[derive(Default)]
+struct State {
+    /// The stamp of the last pass, if it could answer for every tab.
+    complete: Option<Stamp>,
+    walked: Option<Instant>,
+    transcripts: Transcripts,
 }
 
 /// What one pass said.
@@ -99,9 +102,8 @@ pub(crate) struct Scanner {
     #[cfg(test)]
     pass_threads: Mutex<Vec<std::thread::ThreadId>>,
     unreachable: AtomicBool,
-    /// Held over a pass, so that an older one cannot win. It has the stamp of
-    /// the last pass that could answer for every tab.
-    complete: Mutex<Option<Stamp>>,
+    /// Held over a pass, so that an older one cannot win.
+    state: Mutex<State>,
 }
 
 impl Scanner {
@@ -115,7 +117,7 @@ impl Scanner {
             #[cfg(test)]
             pass_threads: Mutex::default(),
             unreachable: AtomicBool::new(false),
-            complete: Mutex::default(),
+            state: Mutex::default(),
         }
     }
 
@@ -141,7 +143,7 @@ impl Scanner {
                 session,
                 slot,
                 dir,
-                marks: Arc::default(),
+                known: Arc::default(),
             });
     }
 
@@ -159,7 +161,7 @@ impl Scanner {
             .iter()
             .map(|t| {
                 let dir = t.dir.clone().or_else(|| default.clone());
-                (t.session, Arc::clone(&t.slot), dir, Arc::clone(&t.marks))
+                (t.session, Arc::clone(&t.slot), dir, Arc::clone(&t.known))
             })
             .collect()
     }
@@ -186,32 +188,37 @@ impl Scanner {
         }
     }
 
-    /// A pass that the timer asks for, with no event behind it. It does nothing
-    /// while the tabs and the session files are as at the last complete pass.
-    pub(crate) fn periodic(&self) -> Vec<SessionId> {
-        let stamp = Self::stamp(&self.tabs());
-        let complete = self.complete.lock().unwrap_or_else(PoisonError::into_inner);
-        if complete.as_ref() == Some(&stamp) && !self.unreachable() {
-            return Vec::new();
-        }
-        drop(complete);
-        self.scan()
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One pass. Returns the tabs whose value changed.
-    pub(crate) fn scan(&self) -> Vec<SessionId> {
-        let complete = self.complete.lock().unwrap_or_else(PoisonError::into_inner);
-        self.pass(complete, None)
+    /// Whether everything a pass reads is as at the last complete one.
+    fn unchanged(&self, state: &State) -> bool {
+        !self.unreachable()
+            && state.complete.as_ref() == Some(&Self::stamp(&self.tabs()))
+            && state.transcripts.unchanged()
+    }
+
+    /// A pass that the timer asks for, with no event behind it. It does nothing
+    /// while the tabs and the files are as at the last complete pass.
+    pub(crate) fn periodic(&self) -> Vec<SessionId> {
+        let state = self.state();
+        if self.unchanged(&state) {
+            return Vec::new();
+        }
+        self.pass(state, None)
             .map_or_else(Vec::new, |pass| pass.changed)
     }
 
-    /// As [`Self::scan`], but nothing when a pass is being made. For a caller
-    /// that must not wait.
-    pub(crate) fn scan_if_free(&self) -> Vec<SessionId> {
-        let Ok(complete) = self.complete.try_lock() else {
+    /// A pass that a wake asks for: as [`Self::periodic`], but it also walks
+    /// when the last walk is [`PERIOD`] old. Returns the tabs that changed.
+    pub(crate) fn scan(&self) -> Vec<SessionId> {
+        let state = self.state();
+        let fresh = state.walked.is_some_and(|at| at.elapsed() < PERIOD);
+        if fresh && self.unchanged(&state) {
             return Vec::new();
-        };
-        self.pass(complete, None)
+        }
+        self.pass(state, None)
             .map_or_else(Vec::new, |pass| pass.changed)
     }
 
@@ -228,11 +235,8 @@ impl Scanner {
             let deadline = Instant::now() + max;
             let (tell, told) = mpsc::channel();
             std::thread::spawn(move || {
-                let complete = scanner
-                    .complete
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let _ = tell.send(scanner.pass(complete, Some(deadline)));
+                let state = scanner.state();
+                let _ = tell.send(scanner.pass(state, Some(deadline)));
             });
             done(match told.recv_timeout(max) {
                 Ok(Some(pass)) => ScanOutcome::Done(pass),
@@ -245,17 +249,15 @@ impl Scanner {
 
     /// `None` when nothing could be asked, or when `deadline` passed before
     /// the values were to be changed.
-    fn pass(
-        &self,
-        mut complete: MutexGuard<'_, Option<Stamp>>,
-        deadline: Option<Instant>,
-    ) -> Option<Pass> {
+    fn pass(&self, mut state: MutexGuard<'_, State>, deadline: Option<Instant>) -> Option<Pass> {
         #[cfg(test)]
         self.pass_threads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(std::thread::current().id());
-        *complete = None;
+        state.complete = None;
+        state.walked = Some(Instant::now());
+        state.transcripts.start_pass();
         let tabs = self.tabs();
         if tabs.is_empty() {
             return Some(Pass::default());
@@ -269,10 +271,11 @@ impl Scanner {
             return None;
         };
         self.unreachable.store(false, Ordering::SeqCst);
-        let mut folders: BTreeMap<PathBuf, Vec<(SessionId, Slot, Arc<Marks>)>> = BTreeMap::new();
-        for (session, slot, dir, marks) in tabs {
+        let mut folders: BTreeMap<PathBuf, Vec<(SessionId, Slot, Arc<AtomicBool>)>> =
+            BTreeMap::new();
+        for (session, slot, dir, known) in tabs {
             if let Some(dir) = dir {
-                folders.entry(dir).or_default().push((session, slot, marks));
+                folders.entry(dir).or_default().push((session, slot, known));
             }
         }
         // One process table for the whole pass, read only if a folder needs it.
@@ -286,14 +289,21 @@ impl Scanner {
                 .map(|(session, ..)| shells.get(session).copied().unwrap_or(0))
                 .collect();
             let (walks, table) = (&self.walks, &self.table);
-            let found = claude_session::detect_trees_with(&pids, &dir, || {
+            let table = || {
                 edges
                     .get_or_insert_with(|| {
                         walks.fetch_add(1, Ordering::SeqCst);
                         table()
                     })
                     .clone()
-            });
+            };
+            let found = claude_session::detect_trees_in(
+                &pids,
+                &Folder::load(&dir),
+                table,
+                claude_session::process_args,
+                &mut state.transcripts,
+            );
             match found {
                 Some(found) => found_all.extend(tabs.into_iter().zip(found)),
                 None => (all, asked) = (false, false),
@@ -303,8 +313,7 @@ impl Scanner {
             return None;
         }
         let mut pass = Pass::default();
-        for ((session, slot, marks), detection) in found_all {
-            marks.seen.store(true, Ordering::SeqCst);
+        for ((session, slot, known), detection) in found_all {
             let next = match detection {
                 Detection::Found(info) => Some(info),
                 Detection::Gone => None,
@@ -320,33 +329,25 @@ impl Scanner {
                     continue;
                 }
             };
-            marks.known.store(true, Ordering::SeqCst);
             let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
             if *value != next {
                 *value = next;
                 pass.changed.push(session);
             }
+            // After the value: who reads "known" reads what it is known as.
+            known.store(true, Ordering::SeqCst);
         }
-        *complete = all.then_some(stamp);
+        state.complete = all.then_some(stamp);
         asked.then_some(pass)
     }
 
     /// Whether nothing is known yet of the Claude of this tab.
     pub(crate) fn unknown(&self, session: SessionId) -> bool {
-        self.marked(session, |marks| &marks.known)
-    }
-
-    /// Whether no pass went over this tab yet.
-    pub(crate) fn unseen(&self, session: SessionId) -> bool {
-        self.marked(session, |marks| &marks.seen)
-    }
-
-    fn marked(&self, session: SessionId, mark: fn(&Marks) -> &AtomicBool) -> bool {
         self.targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|t| t.session == session && !mark(&t.marks).load(Ordering::SeqCst))
+            .any(|t| t.session == session && !t.known.load(Ordering::SeqCst))
     }
 
     /// Whether the last pass could not ask the daemon.
@@ -413,8 +414,9 @@ pub(crate) fn save_claude_ids(
 /// Where a tab is in the file: desk, workspace and tab.
 type Place = (usize, usize, usize);
 
-/// The saved tab of each daemon session. Only a tab that is certain is named: a
-/// wrong one would resume another conversation.
+/// The saved tab of each daemon session, by its tab id or its place in the
+/// layout. Never by a folder alone, which a shell can change: a wrong tab would
+/// resume another conversation.
 fn places(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> {
     let mut found: HashMap<SessionId, Place> = HashMap::new();
     let mut taken = HashSet::new();
@@ -464,20 +466,6 @@ fn places(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> 
                     }
                 }
             }
-            // By the folder, when only one tab and one shell have it.
-            for (t, tab) in tabs.iter().enumerate() {
-                let here: Vec<_> = own
-                    .iter()
-                    .filter(|s| Some(s.workspace.as_str()) == name)
-                    .filter(|s| folder_of(s) == tab["folder"])
-                    .collect();
-                let alone = tabs.iter().filter(|o| o["folder"] == tab["folder"]).count() == 1;
-                if let [s] = here[..] {
-                    if alone && s.tab_id.is_none() {
-                        take(s.id, t);
-                    }
-                }
-            }
         }
     }
     found
@@ -490,6 +478,8 @@ fn save_ids(
     table: Table,
 ) -> Result<Vec<String>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
+    // Through a link, so that the link stays one.
+    let real = std::fs::canonicalize(file).map_err(|e| failed(&e))?;
     let bytes = std::fs::read(file).map_err(|e| failed(&e))?;
     let mut saved: Value = serde_json::from_slice(&bytes).map_err(|e| failed(&e))?;
     let desks: Vec<&Value> = std::iter::once(&saved)
@@ -501,6 +491,8 @@ fn save_ids(
         return Err("cannot list the processes".into());
     }
     let mut missing = Vec::new();
+    let mut folders: HashMap<PathBuf, Folder> = HashMap::new();
+    let mut transcripts = Transcripts::default();
     let mut changes: Vec<(Place, ClaudeSessionInfo, String)> = Vec::new();
     for info in &status.sessions {
         let dir = if info.binding.profile_id == crate::profiles::DEFAULT {
@@ -511,9 +503,17 @@ fn save_ids(
         let (Some(dir), Some(pid), None) = (dir, info.pid, info.exit) else {
             continue;
         };
-        let Some(detection) = claude_session::detect_trees_with(&[pid], &dir, || edges.clone())
-            .and_then(|mut found| found.pop())
-        else {
+        let folder = folders
+            .entry(dir)
+            .or_insert_with_key(|dir| Folder::load(dir));
+        let Some(detection) = claude_session::detect_trees_in(
+            &[pid],
+            folder,
+            || edges.clone(),
+            claude_session::process_args,
+            &mut transcripts,
+        )
+        .and_then(|mut found| found.pop()) else {
             continue;
         };
         let place = places.get(&info.id);
@@ -601,25 +601,24 @@ fn save_ids(
     }
     if changed {
         let bytes = serde_json::to_vec_pretty(&saved).map_err(|e| failed(&e))?;
-        crate::store::replace(file, &bytes).map_err(|e| failed(&e))?;
+        crate::store::replace(&real, &bytes).map_err(|e| failed(&e))?;
     }
     Ok(missing)
 }
 
-/// A scanner with its timer. A pass runs at most once in each [`SCAN_INTERVAL`],
-/// on the shared timer thread, and `on_change` is called for each tab that
+/// A scanner with its thread. A pass runs there, at most once in each
+/// [`SCAN_INTERVAL`] when asked for, and `on_change` is called for each tab that
 /// changed.
 pub(crate) struct ScanLoop {
     scanner: Arc<Scanner>,
+    /// Dropped with the loop, which ends the thread.
     limiter: wake::Limiter,
-    /// Dropped with the loop, which ends the timer.
-    _stop: mpsc::Sender<()>,
 }
 
 impl ScanLoop {
     pub(crate) fn start(
         shells: Shells,
-        on_change: impl Fn(SessionId) + Send + Sync + 'static,
+        on_change: impl Fn(SessionId) + Send + 'static,
     ) -> std::io::Result<Self> {
         Self::start_every(PERIOD, shells, on_change)
     }
@@ -628,46 +627,45 @@ impl ScanLoop {
     fn start_every(
         period: Duration,
         shells: Shells,
-        on_change: impl Fn(SessionId) + Send + Sync + 'static,
+        on_change: impl Fn(SessionId) + Send + 'static,
     ) -> std::io::Result<Self> {
         let scanner = Arc::new(Scanner::new(
             shells,
             Arc::new(claude_session::list_pid_ppid),
         ));
-        let on_change = Arc::new(on_change);
-        let (stop, stopped) = mpsc::channel::<()>();
-        let timed: Weak<Scanner> = Arc::downgrade(&scanner);
-        let told = Arc::clone(&on_change);
+        let (ask, asked) = mpsc::channel::<()>();
+        let held: Weak<Scanner> = Arc::downgrade(&scanner);
         std::thread::Builder::new()
             .name("claude scan".to_owned())
-            .spawn(move || {
-                while stopped.recv_timeout(period) == Err(RecvTimeoutError::Timeout) {
-                    let Some(scanner) = timed.upgrade() else {
-                        break;
-                    };
-                    for session in scanner.periodic() {
-                        told(session);
-                    }
+            .spawn(move || loop {
+                let wake = asked.recv_timeout(period);
+                if wake == Err(RecvTimeoutError::Disconnected) {
+                    break;
+                }
+                let Some(scanner) = held.upgrade() else {
+                    break;
+                };
+                let changed = match wake {
+                    Ok(()) => scanner.scan(),
+                    Err(_) => scanner.periodic(),
+                };
+                for session in changed {
+                    on_change(session);
                 }
             })?;
-        let pass = Arc::clone(&scanner);
+        // The limiter may call this on the caller's thread, so it only asks.
         let limiter = wake::Limiter::new(SCAN_INTERVAL, move || {
-            for session in pass.scan() {
-                on_change(session);
-            }
+            let _ = ask.send(());
         })?;
-        Ok(Self {
-            scanner,
-            limiter,
-            _stop: stop,
-        })
+        Ok(Self { scanner, limiter })
     }
 
     pub(crate) fn scanner(&self) -> &Arc<Scanner> {
         &self.scanner
     }
 
-    /// Asks for a pass. Requests that come close together share one pass.
+    /// Asks for a pass and returns at once. Requests that come close together
+    /// share one pass.
     pub(crate) fn request(&self) {
         self.limiter.request();
     }
@@ -984,11 +982,6 @@ mod tests {
         });
         assert!(began.elapsed() < Duration::from_millis(100));
         hanging.recv_timeout(Duration::from_secs(5)).unwrap();
-        // A pass is being made, so this one is not waited for.
-        let began = Instant::now();
-        assert!(scanner.scan_if_free().is_empty());
-        assert!(scanner.unseen(1));
-        assert!(began.elapsed() < Duration::from_millis(100));
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)),
             Ok(ScanOutcome::TimedOut)
@@ -1002,7 +995,7 @@ mod tests {
             Err(RecvTimeoutError::Disconnected),
             "done is called once"
         );
-        let _wait = scanner.complete.lock().unwrap();
+        let _wait = scanner.state.lock().unwrap();
         assert_eq!(value(&a), None);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1105,7 +1098,6 @@ mod tests {
         assert_eq!(value(&a), Some(info("sess-parent", None)));
         assert_eq!(value(&b), None);
         assert!(scanner.unknown(2), "a helper alone says nothing");
-        assert!(!scanner.unseen(2), "but the tab was looked at");
         // Nothing to try again: the next timed pass does not walk.
         assert!(scanner.periodic().is_empty());
         assert_eq!(scanner.walks(), 1);

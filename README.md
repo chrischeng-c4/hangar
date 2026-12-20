@@ -132,7 +132,7 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Pr
 
 - **一般分頁**：在原本的資料夾開一個新的 shell，到第一次顯示時才啟動；在那之前分頁會先顯示上次儲存的資料夾名稱與狀態（待重啟後的即時回報更新）。資料夾不見了的分頁會顯示「shell 沒有啟動」的畫面，可以重試。
 - **Claude Code 分頁背景自動恢復**：hangar 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，所有含有有效 `claude_session_id` 的分頁（包含背景分頁）都會在背景啟動 shell 並直接送出 `claude --resume <id>` 自動續接對話；背景分頁維持靜默不觸發非必要重繪，並先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
-  - 存的是分頁終端正在顯示的對話。對話移到背景（`←`）時，跟著該分頁 session 檔的 `parkedJobId` 存背景 job 的 id；`claude attach` 或 `claude --resume` 接上執行中的背景 session 時，從啟動參數辨認。只掛在分頁程序樹底下的背景 job、`claude -p` 與 SDK 的執行不算該分頁的對話。無法判斷時保留原本的 id。同一個 id 寫入 `workspaces.json` 時只留在顯示它的分頁。
+  - 存的是分頁終端正在顯示的對話。對話移到背景（`←`）時，依前景 transcript 結尾的 `continued-in` 紀錄存背景 session 的 id（之後又在前景對話就存前景的；紀錄與 `parkedJobId` 不一致或讀不出時不改）；`claude attach` 或 `claude --resume` 接上執行中的背景 session 時，從啟動參數辨認。只掛在分頁程序樹底下的背景 job、`claude -p` 與 SDK 的執行不算該分頁的對話。無法判斷時保留原本的 id。舊版 `hangard` 沒有分頁 id 或版面資訊時，不以資料夾猜分頁。同一個 id 寫入 `workspaces.json` 時只留在顯示它的分頁。
   - 這些欄位是 Claude Code 未公開的格式（以 2.1.353 查證）。欄位不見時，存分頁自己的 session id。
 
 檔案是 `~/Library/Application Support/hangar/workspaces.json`，只有使用者能讀，內含版本號。

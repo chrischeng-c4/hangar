@@ -1,7 +1,7 @@
 //! The sessions of the window that run a program, by ID.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -194,6 +194,8 @@ pub(crate) struct Sessions {
     auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>>,
     /// Finds the Claude session of the daemon-backed tabs.
     claude_scan: Option<ScanLoop>,
+    /// The tabs of which nothing was known at their last sync.
+    claude_unread: RefCell<HashSet<SessionId>>,
     /// Set while the last question to `hangard` failed because it is gone.
     daemon_lost: Cell<bool>,
 }
@@ -375,6 +377,7 @@ impl Sessions {
             daemon,
             auto_nudge_notices,
             claude_scan,
+            claude_unread: RefCell::default(),
             daemon_lost: Cell::new(false),
         }
     }
@@ -521,15 +524,13 @@ impl Sessions {
         }
         // Output and status of the tab are the moments its Claude session changes.
         if let Some(scan) = &self.claude_scan {
-            // The window reads the value of this tab next. Before the first
-            // pass over it that is empty, which would read as a Claude that
-            // ended, and the saved id would be dropped.
-            if scan.scanner().unseen(id) {
-                for changed in scan.scanner().scan_if_free() {
-                    if changed != id {
-                        self.woken.send(changed);
-                    }
-                }
+            // Said before the window reads the value: a pass that ends between
+            // the two must not make an empty value a Claude that ended.
+            let mut unread = self.claude_unread.borrow_mut();
+            if scan.scanner().unknown(id) {
+                unread.insert(id);
+            } else {
+                unread.remove(&id);
             }
             scan.request();
         }
@@ -538,9 +539,11 @@ impl Sessions {
     /// Whether no pass could say yet what runs in this tab, for example while
     /// its session file is half written. The window keeps its saved id then.
     pub(crate) fn claude_unknown(&self, id: SessionId) -> bool {
-        self.claude_scan
-            .as_ref()
-            .is_some_and(|scan| scan.scanner().unknown(id))
+        self.claude_unread.borrow().contains(&id)
+            || self
+                .claude_scan
+                .as_ref()
+                .is_some_and(|scan| scan.scanner().unknown(id))
     }
 
     /// Looks for the Claude sessions of all tabs now and returns at once.

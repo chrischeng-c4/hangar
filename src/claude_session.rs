@@ -8,12 +8,14 @@
 //! `<pid>.json` without spawning subprocesses.
 //!
 //! Which conversation is the tab's was checked with Claude Code 2.1.353, on
-//! fields that are not documented:
-//! - `←` moves a conversation to a job of the background service. The file of
-//!   the terminal gets `parkedJobId`, the job's file has that `jobId`, and new
-//!   turns are written to the job's transcript. The field stays when the person
-//!   returns to the terminal, which then shows the job. Which value it has
-//!   after another session is opened from that view was not established.
+//! fields and records that are not documented:
+//! - `←` moves a conversation to a job of the background service. The
+//!   transcript of the terminal then ends with a `continued-in` record that
+//!   names the job's session, and the file of the terminal gets `parkedJobId`,
+//!   which the job's file has as `jobId`.
+//! - The field stays when the terminal gets another conversation by `/clear` or
+//!   `/resume`, so the record decides: it counts while no `user` or `assistant`
+//!   line follows it.
 //! - `claude attach`, and `claude --resume` of a running job, write no file.
 //! - The service is one process for all jobs, under whichever tab started it.
 //!   It and its jobs lead their own process groups, so closing a tab or
@@ -27,6 +29,7 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::mem::{size_of, zeroed};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -34,6 +37,13 @@ use serde_json::Value;
 
 const MAX_SESSION_ID_LEN: usize = 128;
 const PROC_ALL_PIDS: u32 = 1;
+/// Claude's session files are well under this.
+const SESSION_FILE_LIMIT: u64 = 1 << 20;
+/// How far from its end a transcript is read for where the conversation is.
+const MOVE_FIRST_BYTES: u64 = 64 * 1024;
+const MOVE_LIMIT_BYTES: u64 = 4 << 20;
+/// A conversation that moved more often than this is not followed.
+const MAX_MOVES: usize = 8;
 
 /// Active Claude Code session metadata parsed from `$HOME/.claude/sessions/<pid>.json`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -94,12 +104,12 @@ pub fn for_process_tree_in(shell_pid: u32, sessions_dir: &Path) -> Option<Claude
     if shell_pid == 0 {
         return None;
     }
-    let session_pids = session_file_pids(sessions_dir);
-    if session_pids.is_empty() {
+    let folder = Folder::load(sessions_dir);
+    if folder.files.is_empty() {
         return None;
     }
     let tree = descendants_bfs(shell_pid, &list_pid_ppid());
-    match detect(sessions_dir, &tree, &session_pids, &process_args) {
+    match detect(&folder, &tree, &process_args, &mut Transcripts::default()) {
         Detection::Found(info) => Some(info),
         Detection::Unsure(before) => before,
         _ => None,
@@ -133,47 +143,78 @@ pub(crate) fn detect_trees_with(
     sessions_dir: &Path,
     table: impl FnOnce() -> Vec<(u32, u32)>,
 ) -> Option<Vec<Detection>> {
-    detect_trees_in(shell_pids, sessions_dir, table, process_args)
+    let folder = Folder::load(sessions_dir);
+    detect_trees_in(
+        shell_pids,
+        &folder,
+        table,
+        process_args,
+        &mut Transcripts::default(),
+    )
 }
 
-/// As [`detect_trees_with`], with the arguments of a process from `args`.
-fn detect_trees_in(
+/// As [`detect_trees_with`], for a folder that was read already, with the
+/// arguments of a process from `args` and what is known of the transcripts.
+pub(crate) fn detect_trees_in(
     shell_pids: &[u32],
-    sessions_dir: &Path,
+    folder: &Folder,
     table: impl FnOnce() -> Vec<(u32, u32)>,
     args: impl Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
 ) -> Option<Vec<Detection>> {
-    let session_pids = session_file_pids(sessions_dir);
-    if session_pids.is_empty() {
-        return Some(
-            shell_pids
-                .iter()
-                .map(|&pid| {
-                    if pid == 0 {
-                        Detection::Unknown
-                    } else {
-                        Detection::Gone
-                    }
-                })
-                .collect(),
-        );
-    }
-    let edges = table();
-    if edges.is_empty() {
+    let nothing = folder.files.is_empty();
+    let edges = if nothing { Vec::new() } else { table() };
+    if !nothing && edges.is_empty() {
         return None;
     }
     Some(
         shell_pids
             .iter()
             .map(|&shell| {
-                if shell == 0 {
-                    return Detection::Unknown;
+                if shell == 0 || folder.unreadable {
+                    Detection::Unknown
+                } else if nothing {
+                    Detection::Gone
+                } else {
+                    let tree = descendants_bfs(shell, &edges);
+                    detect(folder, &tree, &args, transcripts)
                 }
-                let tree = descendants_bfs(shell, &edges);
-                detect(sessions_dir, &tree, &session_pids, &args)
             })
             .collect(),
     )
+}
+
+/// The session files of one folder, each read once.
+pub(crate) struct Folder {
+    projects: PathBuf,
+    files: HashMap<u32, Result<Option<SessionFile>, ()>>,
+    /// The folder is there and cannot be listed: nothing is known.
+    unreadable: bool,
+}
+
+impl Folder {
+    pub(crate) fn load(sessions_dir: &Path) -> Self {
+        let (pids, unreadable) = session_file_pids(sessions_dir);
+        Self {
+            projects: sessions_dir
+                .parent()
+                .unwrap_or(sessions_dir)
+                .join("projects"),
+            files: pids
+                .into_iter()
+                .map(|pid| (pid, session_file(sessions_dir, pid)))
+                .collect(),
+            unreadable,
+        }
+    }
+
+    /// The background jobs.
+    fn jobs(&self) -> impl Iterator<Item = &SessionFile> {
+        self.files
+            .values()
+            .filter_map(|file| file.as_ref().ok()?.as_ref())
+            .filter(|file| file.background && !file.spare)
+    }
 }
 
 /// One `<pid>.json`, as far as it matters here. The fields beside the id are
@@ -196,7 +237,7 @@ struct SessionFile {
 /// that says anything, such as one left by an earlier process of this pid.
 fn session_file(sessions_dir: &Path, pid: u32) -> Result<Option<SessionFile>, ()> {
     let path = sessions_dir.join(format!("{pid}.json"));
-    let bytes = match fs::read(&path) {
+    let bytes = match read_small(&path, SESSION_FILE_LIMIT) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
@@ -237,28 +278,188 @@ fn session_file(sessions_dir: &Path, pid: u32) -> Result<Option<SessionFile>, ()
     }))
 }
 
+/// Opens `path` when it is a regular file, without waiting on a pipe.
+fn open_regular(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok((file, metadata))
+}
+
+fn read_small(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let (file, _) = open_regular(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("too large"));
+    }
+    Ok(bytes)
+}
+
+/// Where the end of a transcript says its conversation is.
+#[derive(Clone)]
+enum Tail {
+    Here,
+    Moved(String),
+    /// A record of a move that does not say where to.
+    Broken,
+    /// Neither a move nor a turn in the part that is read.
+    Beyond,
+}
+
+fn read_tail(path: &Path) -> std::io::Result<Tail> {
+    let (mut file, metadata) = open_regular(path)?;
+    let length = metadata.len();
+    let mut window = MOVE_FIRST_BYTES;
+    loop {
+        let start = length.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        (&mut file).take(length - start).read_to_end(&mut bytes)?;
+        let mut lines = bytes.split(|&b| b == b'\n');
+        if start > 0 {
+            lines.next();
+        }
+        // A line that is being written does not parse, and says nothing.
+        for line in lines.rev() {
+            let Ok(record) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            match record.get("type").and_then(Value::as_str) {
+                Some("user" | "assistant") => return Ok(Tail::Here),
+                Some("continued-in") => {
+                    return Ok(record
+                        .get("continuedInSessionId")
+                        .and_then(Value::as_str)
+                        .filter(|id| is_valid_session_id(id))
+                        .map_or(Tail::Broken, |id| Tail::Moved(id.to_owned())));
+                }
+                _ => {}
+            }
+        }
+        if start == 0 {
+            return Ok(Tail::Here);
+        }
+        if window >= MOVE_LIMIT_BYTES {
+            return Ok(Tail::Beyond);
+        }
+        window = (window * 4).min(MOVE_LIMIT_BYTES);
+    }
+}
+
+type Version = Option<(u64, SystemTime)>;
+
+fn version(path: &Path) -> Version {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+/// What is kept of the transcripts from one pass to the next.
+#[derive(Default)]
+pub(crate) struct Transcripts {
+    places: HashMap<(PathBuf, String), PathBuf>,
+    tails: HashMap<PathBuf, (Version, Tail)>,
+    /// The project folders, listed once in a pass.
+    projects: HashMap<PathBuf, Vec<PathBuf>>,
+    /// What this pass read, as it was then.
+    read: Vec<(PathBuf, Version)>,
+}
+
+impl Transcripts {
+    pub(crate) fn start_pass(&mut self) {
+        self.projects.clear();
+        self.read.clear();
+    }
+
+    /// Whether what the last pass read is as it was.
+    pub(crate) fn unchanged(&self) -> bool {
+        self.read.iter().all(|(path, was)| version(path) == *was)
+    }
+
+    /// The transcript of this session, in whichever project it is.
+    fn place(&mut self, projects: &Path, id: &str) -> Option<PathBuf> {
+        let key = (projects.to_owned(), id.to_owned());
+        if let Some(path) = self.places.get(&key).filter(|path| path.is_file()) {
+            return Some(path.clone());
+        }
+        let name = format!("{id}.jsonl");
+        let path = self
+            .projects
+            .entry(projects.to_owned())
+            .or_insert_with(|| {
+                let entries = fs::read_dir(projects).into_iter().flatten().flatten();
+                entries.map(|entry| entry.path()).collect()
+            })
+            .iter()
+            .map(|project| project.join(&name))
+            .filter(|path| path.is_file())
+            .max_by_key(|path| version(path).map(|v| v.1))?;
+        self.places.insert(key, path.clone());
+        Some(path)
+    }
+
+    fn tail(&mut self, path: &Path) -> Option<Tail> {
+        let now = version(path);
+        self.read.push((path.to_owned(), now));
+        if let Some((was, tail)) = self.tails.get(path) {
+            if *was == now {
+                return Some(tail.clone());
+            }
+        }
+        let tail = read_tail(path).ok()?;
+        self.tails.insert(path.to_owned(), (now, tail.clone()));
+        Some(tail)
+    }
+
+    /// Where the conversation `id` went: `id` and every session after it.
+    /// `parked` says that a move is known of. `None` when it cannot be told.
+    fn moves(&mut self, projects: &Path, id: &str, parked: bool) -> Option<Vec<String>> {
+        let mut chain = vec![id.to_owned()];
+        loop {
+            // Only the first can be without one: nothing was said in it yet.
+            let Some(path) = self.place(projects, &chain[chain.len() - 1]) else {
+                return Some(chain);
+            };
+            match self.tail(&path)? {
+                Tail::Here => return Some(chain),
+                Tail::Beyond => return (!parked && chain.len() == 1).then_some(chain),
+                Tail::Broken => return None,
+                Tail::Moved(next) => {
+                    let again = chain.contains(&next) || chain.len() > MAX_MOVES;
+                    if again || self.place(projects, &next).is_none() {
+                        return None;
+                    }
+                    chain.push(next);
+                }
+            }
+        }
+    }
+}
+
 /// What runs in the terminal whose processes are `tree`, shallowest first.
 fn detect(
-    sessions_dir: &Path,
+    folder: &Folder,
     tree: &[u32],
-    session_pids: &HashSet<u32>,
     args: &dyn Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
 ) -> Detection {
-    let mut own: Option<((u64, usize), SessionFile)> = None;
+    let mut own: Option<((u64, usize), &SessionFile)> = None;
     let mut helpers = Vec::new();
     let mut unreadable = false;
-    for (idx, &pid) in tree.iter().enumerate() {
-        if !session_pids.contains(&pid) {
-            continue;
-        }
-        match session_file(sessions_dir, pid) {
-            Err(()) => unreadable = true,
-            Ok(None) => {}
+    for (idx, pid) in tree.iter().enumerate() {
+        match folder.files.get(pid) {
+            None | Some(Ok(None)) => {}
+            Some(Err(())) => unreadable = true,
             // A job runs under the background service, which hangs under
             // the tab that started it first: it is not of this tab for that.
-            Ok(Some(file)) if file.background => {}
-            Ok(Some(file)) if file.headless => helpers.push(file.info.id),
-            Ok(Some(file)) => {
+            Some(Ok(Some(file))) if file.background => {}
+            Some(Ok(Some(file))) if file.headless => helpers.push(file.info.id.clone()),
+            Some(Ok(Some(file))) => {
                 let key = (file.started_at, idx);
                 if own.as_ref().is_none_or(|(prev, _)| key > *prev) {
                     own = Some((key, file));
@@ -267,25 +468,43 @@ fn detect(
         }
     }
     if let Some((_, file)) = own {
-        return match file.parked {
-            None => Detection::Found(file.info),
-            Some(job) => match find_job(sessions_dir, |f| f.job.as_deref() == Some(&job)) {
-                Some(job) => Detection::Found(job),
-                None => Detection::Unsure(Some(file.info)),
-            },
+        let parked = file.parked.as_deref();
+        let unsure = || Detection::Unsure(Some(file.info.clone()));
+        let Some(chain) = transcripts.moves(&folder.projects, &file.info.id, parked.is_some())
+        else {
+            return unsure();
+        };
+        // Without a move, a `parkedJobId` is left from an earlier conversation.
+        if chain.len() == 1 {
+            return Detection::Found(file.info.clone());
+        }
+        let elsewhere = folder.jobs().any(|job| {
+            parked.is_some() && job.job.as_deref() == parked && !chain.contains(&job.info.id)
+        });
+        return if elsewhere {
+            unsure()
+        } else {
+            Detection::Found(end_of(folder, &chain))
         };
     }
     // A terminal attached to a job writes no file of its own.
     let attached = tree
         .iter()
-        .filter(|pid| !session_pids.contains(pid))
+        .filter(|pid| !folder.files.contains_key(pid))
         .find_map(|&pid| attached_to(&args(pid)));
     if let Some(target) = attached {
-        let job = find_job(sessions_dir, |f| match &target {
-            Target::Job(job) => f.job.as_ref() == Some(job),
-            Target::Session(id) => &f.info.id == id,
+        let job = folder
+            .jobs()
+            .filter(|job| match &target {
+                Target::Job(id) => job.job.as_ref() == Some(id),
+                Target::Session(id) => &job.info.id == id,
+            })
+            .filter(|job| transcripts.place(&folder.projects, &job.info.id).is_some())
+            .max_by_key(|job| job.started_at);
+        let chain = job.and_then(|job| transcripts.moves(&folder.projects, &job.info.id, true));
+        return chain.map_or(Detection::Unsure(None), |chain| {
+            Detection::Found(end_of(folder, &chain))
         });
-        return job.map_or(Detection::Unsure(None), Detection::Found);
     }
     if unreadable {
         Detection::Unknown
@@ -296,26 +515,16 @@ fn detect(
     }
 }
 
-/// The background job that `wanted` picks, if it has a conversation to resume.
-fn find_job(
-    sessions_dir: &Path,
-    wanted: impl Fn(&SessionFile) -> bool,
-) -> Option<ClaudeSessionInfo> {
-    let projects = sessions_dir.parent()?.join("projects");
-    session_file_pids(sessions_dir)
-        .into_iter()
-        .filter_map(|pid| session_file(sessions_dir, pid).ok().flatten())
-        .filter(|f| f.background && !f.spare && wanted(f))
-        .filter(|f| {
-            let name = format!("{}.jsonl", f.info.id);
-            fs::read_dir(&projects)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|project| project.path().join(&name).is_file())
-        })
-        .max_by_key(|f| f.started_at)
-        .map(|f| f.info)
+/// The last session of `chain`, with the name of its job if one runs it.
+fn end_of(folder: &Folder, chain: &[String]) -> ClaudeSessionInfo {
+    let id = &chain[chain.len() - 1];
+    folder.jobs().find(|job| &job.info.id == id).map_or_else(
+        || ClaudeSessionInfo {
+            id: id.clone(),
+            name: None,
+        },
+        |job| job.info.clone(),
+    )
 }
 
 /// What a `claude` command was told to open.
@@ -348,7 +557,7 @@ fn attached_to(args: &[String]) -> Option<Target> {
 
 /// The arguments of a live process, its program first. Empty when they cannot
 /// be read.
-fn process_args(pid: u32) -> Vec<String> {
+pub(crate) fn process_args(pid: u32) -> Vec<String> {
     let Ok(pid) = c_int::try_from(pid) else {
         return Vec::new();
     };
@@ -456,35 +665,37 @@ fn same_start(written: &str, real: i64) -> bool {
 /// highest `startedAt`, the deepest of equals, followed to the background job
 /// that it was moved to. Jobs and headless runs are never it.
 pub fn read_session_in(sessions_dir: &Path, pids: &[u32]) -> Option<ClaudeSessionInfo> {
-    let files = session_file_pids(sessions_dir);
-    match detect(sessions_dir, pids, &files, &|_| Vec::new()) {
+    let folder = Folder::load(sessions_dir);
+    match detect(&folder, pids, &|_| Vec::new(), &mut Transcripts::default()) {
         Detection::Found(info) => Some(info),
         _ => None,
     }
 }
 
 /// Lists numeric `<pid>.json` stems present in `sessions_dir`, avoiding full
-/// OS process enumeration when no Claude sessions exist.
-fn session_file_pids(sessions_dir: &Path) -> HashSet<u32> {
-    let Ok(entries) = fs::read_dir(sessions_dir) else {
-        return HashSet::new();
-    };
+/// OS process enumeration when no Claude sessions exist. Also says whether the
+/// folder is there and could not be listed.
+fn session_file_pids(sessions_dir: &Path) -> (HashSet<u32>, bool) {
     let mut out = HashSet::new();
-    for entry in entries.flatten() {
+    let entries = match fs::read_dir(sessions_dir) {
+        Ok(entries) => entries,
+        Err(error) => return (out, error.kind() != std::io::ErrorKind::NotFound),
+    };
+    let mut unreadable = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unreadable = true;
+            continue;
+        };
         let name = entry.file_name();
-        let Some(text) = name.to_str() else {
-            continue;
-        };
-        let Some(stem) = text.strip_suffix(".json") else {
-            continue;
-        };
-        if let Ok(pid) = stem.parse::<u32>() {
+        let pid = name.to_str().and_then(|n| n.strip_suffix(".json"));
+        if let Some(pid) = pid.and_then(|stem| stem.parse::<u32>().ok()) {
             if pid > 0 {
                 out.insert(pid);
             }
         }
     }
-    out
+    (out, unreadable)
 }
 
 /// Walks `(pid, ppid)` edges breadth-first from `root_pid`, returning
@@ -1255,13 +1466,20 @@ mod tests {
         let table = || vec![(300, 1), (301, 300), (111, 1), (112, 1)];
         let run = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            detect_trees_in(&[300], &dir, table, |pid| {
+            let args = |pid| {
                 if pid == 301 {
                     args.clone()
                 } else {
                     Vec::new()
                 }
-            })
+            };
+            detect_trees_in(
+                &[300],
+                &Folder::load(&dir),
+                table,
+                args,
+                &mut Transcripts::default(),
+            )
         };
         assert_eq!(run(&["/x/bin/claude", "attach", "aaaa"]), found("bg-a"));
         assert_eq!(run(&["claude", "--resume", "bg-b"]), found("bg-b"));
