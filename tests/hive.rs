@@ -38,6 +38,7 @@ case "$PWD" in
     *-dwell) echo "$$" > "$HOME/worker-pid"; sleep 20 ;;
     *-rogue) echo forbidden > illegal.txt ;;
     *-delay) sleep .35 ;;
+    *-slow) sleep 1.5 ;;
     *-develop) case "$body" in *'evidence reject'*|*'Check exit status: 1'*) echo corrected >> change.txt ;; *) echo initial > change.txt ;; esac ;;
     *-review) case "$body" in *PERMANENT*) verdict=reject ;; *REVISE*) grep -q corrected change.txt || verdict=reject ;; esac ;;
 esac
@@ -366,7 +367,7 @@ fn cancel_reaps_groups_and_restart_requires_explicit_retry() {
     assert_eq!(paused["attempts"][0]["status"], "paused");
     assert_eq!(f.request(&["cancel", &id])["status"], "cancelled");
     let next = f.submit(
-        json!([{"id":"delay","role":"sa"},{"id":"after","role":"sa","needs":["delay"]}]),
+        json!([{"id":"slow","role":"sa"},{"id":"after","role":"sa","needs":["slow"]}]),
         "pause",
     );
     f.wait(&next, "running");
