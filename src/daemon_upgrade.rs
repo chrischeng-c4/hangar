@@ -126,6 +126,25 @@ pub(crate) fn app(
     file: Option<PathBuf>,
     relaunch: impl Fn() + 'static,
 ) -> WeaveApp {
+    app_with(wake, socket, file, relaunch, std::sync::Arc::new(save_ids))
+}
+
+/// Saves the Claude ids of the tabs, and names those that have none.
+type SaveIds =
+    std::sync::Arc<dyn Fn(&Path, Option<&Path>) -> Result<Vec<String>, String> + Send + Sync>;
+
+fn save_ids(socket: &Path, file: Option<&Path>) -> Result<Vec<String>, String> {
+    let file = file.ok_or("Hangar cannot find its saved tabs")?;
+    crate::claude_scan::save_claude_ids(socket, file, crate::stop_check::MAX_WAIT)
+}
+
+fn app_with(
+    wake: impl Fn() + Send + Sync + 'static,
+    socket: PathBuf,
+    file: Option<PathBuf>,
+    relaunch: impl Fn() + 'static,
+    _check: SaveIds,
+) -> WeaveApp {
     let counts = Counts {
         running: running_tabs(&socket),
         saved: file.as_deref().and_then(saved_tabs),
@@ -602,4 +621,115 @@ pub(crate) fn unreachable(
             )])
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use weave_desktop::testing::Harness;
+
+    use super::*;
+
+    type Answers = Arc<Mutex<Vec<Result<Vec<String>, String>>>>;
+
+    /// The screen over a hangard that is not there, so a stop succeeds at once.
+    /// Each look takes the next answer; the last one stays.
+    fn screen(answers: Vec<Result<Vec<String>, String>>) -> (Harness, Rc<Cell<bool>>) {
+        let reopened = Rc::new(Cell::new(false));
+        let seen = Rc::clone(&reopened);
+        let answers: Answers = Arc::new(Mutex::new(answers));
+        let check: SaveIds = Arc::new(move |_, _| {
+            let mut left = answers.lock().unwrap();
+            if left.len() > 1 {
+                left.remove(0)
+            } else {
+                left[0].clone()
+            }
+        });
+        let socket = std::env::temp_dir().join("hangar-no-such-hangard.sock");
+        let harness = Harness::open(1280., 800., move |wake| {
+            app_with(
+                move || wake.wake(),
+                socket,
+                None,
+                move || seen.set(true),
+                check,
+            )
+        });
+        (harness, reopened)
+    }
+
+    fn text_of(harness: &Harness) -> String {
+        let dom = harness.runtime().dom();
+        let mut stack = vec![dom.by_id("window").expect("window node")];
+        let mut all = String::new();
+        while let Some(node) = stack.pop() {
+            all.push_str(dom.get(node).unwrap().name());
+            all.push('\n');
+            stack.extend(dom.children(node));
+        }
+        all
+    }
+
+    /// Draws until `done`, for what comes from another thread.
+    fn until(harness: &mut Harness, mut done: impl FnMut(&Harness) -> bool) {
+        for _ in 0..200 {
+            harness.draw();
+            if done(harness) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("never happened: {}", text_of(harness));
+    }
+
+    fn press(harness: &mut Harness, id: &str) {
+        harness.draw();
+        harness.runtime_mut().activate(id).expect(id);
+        harness.draw();
+    }
+
+    #[test]
+    fn a_look_that_finds_nothing_lets_the_confirmed_stop_go_on() {
+        let (mut harness, reopened) = screen(vec![Ok(Vec::new())]);
+        press(&mut harness, "upgrade-stop");
+        until(&mut harness, |h| !text_of(h).contains("Checking Claude"));
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |_| reopened.get());
+    }
+
+    #[test]
+    fn the_confirmation_names_what_cannot_be_resumed_and_looks_again() {
+        let (mut harness, reopened) = screen(vec![
+            Ok(vec!["a".to_owned()]),
+            Ok(vec!["a".to_owned(), "b".to_owned()]),
+        ]);
+        press(&mut harness, "upgrade-stop");
+        until(&mut harness, |h| {
+            text_of(h).contains("cannot be resumed automatically: a.")
+        });
+        press(&mut harness, "upgrade-dialog-confirm");
+        // The answer changed: it is shown, and nothing stops.
+        until(&mut harness, |h| {
+            text_of(h).contains("cannot be resumed automatically: a, b.")
+        });
+        assert!(!reopened.get());
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |_| reopened.get());
+    }
+
+    #[test]
+    fn a_look_that_fails_is_said_and_the_user_decides() {
+        let (mut harness, reopened) = screen(vec![Err("no".to_owned())]);
+        press(&mut harness, "upgrade-stop");
+        until(&mut harness, |h| {
+            text_of(h).contains("Hangar could not check the Claude conversations.")
+        });
+        assert!(!reopened.get());
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |_| reopened.get());
+    }
 }

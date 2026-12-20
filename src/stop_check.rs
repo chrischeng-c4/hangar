@@ -12,6 +12,9 @@ use crate::restart_claude::WouldEnd;
 use crate::sessions::Sessions;
 use crate::{Hangar, Shared};
 
+/// How long a look for the Claude sessions may take.
+pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the last look for Claude sessions said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Check {
