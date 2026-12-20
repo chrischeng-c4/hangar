@@ -18,6 +18,7 @@ use weave_reactive::{signal, ReadSignal, WriteSignal};
 
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
 use crate::look::*;
+use crate::stop_check::Check;
 use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
 
 const WIDTH: f32 = 600.;
@@ -30,8 +31,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 struct Counts {
     running: Option<usize>,
     saved: Option<Saved>,
-    /// The warning about Claude conversations that cannot be resumed.
-    missing: Option<String>,
 }
 
 /// The saved tabs of every profile.
@@ -41,14 +40,27 @@ pub(crate) struct Saved {
     pub others: usize,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Upgrade {
     confirm: bool,
     stopping: bool,
     error: Option<String>,
+    /// The look for the Claude sessions that the confirmation shows.
+    check: Check,
+    /// The answer on screen when the user confirmed.
+    then: Option<Check>,
+    seq: u64,
+    /// The saved tabs as the last look left them.
+    saved: Option<Saved>,
 }
 
 type Shared = (ReadSignal<Upgrade>, WriteSignal<Upgrade>);
+
+/// What the other threads of this window report.
+enum Told {
+    Looked(u64, Result<Vec<String>, String>, Option<Saved>),
+    Stopped(Result<(), String>),
+}
 type Close = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 
 fn running_tabs(socket: &Path) -> Option<usize> {
@@ -143,12 +155,11 @@ fn app_with(
     socket: PathBuf,
     file: Option<PathBuf>,
     relaunch: impl Fn() + 'static,
-    _check: SaveIds,
+    check: SaveIds,
 ) -> WeaveApp {
     let counts = Counts {
         running: running_tabs(&socket),
         saved: file.as_deref().and_then(saved_tabs),
-        missing: None,
     };
     WeaveApp::new(wake, move |cx| {
         cx.title("Hangar · Daemon update required");
@@ -157,41 +168,108 @@ fn app_with(
         cx.attach_queue(move |queue: Queue<Action>| {
             *attached.borrow_mut() = Some(Box::new(move || queue.close()));
         });
-        let state: Shared = signal(Upgrade::default());
+        let state: Shared = signal(Upgrade {
+            confirm: false,
+            stopping: false,
+            error: None,
+            check: Check::Clean,
+            then: None,
+            seq: 0,
+            saved: None,
+        });
         let window = Rc::new(Cell::new((1280., 800.)));
         let sized = Rc::clone(&window);
         cx.viewport_changed(move |width, height| sized.replace((width, height)) != (width, height));
-        let (done, results) = cx.channel::<Result<(), String>>();
+        let (told, results) = cx.channel::<Told>();
         let closing = Rc::clone(&close);
-        cx.receive(results, move |result| match result {
-            Ok(()) => {
-                relaunch();
-                if let Some(close) = &*closing.borrow() {
-                    close();
-                }
-            }
-            Err(err) => state.1.update(|s| {
-                s.stopping = false;
-                s.error = Some(err);
-            }),
-        });
-        let update = action(move || {
+        let stopping = (socket.clone(), told.clone());
+        let stop_now = move || {
             state.1.update(|s| {
                 s.confirm = false;
                 s.stopping = true;
                 s.error = None;
             });
-            let (socket, done) = (socket.clone(), done.clone());
+            let (socket, told) = stopping.clone();
             std::thread::spawn(move || {
-                let _ = done.send(stop(&socket));
+                told.send(Told::Stopped(stop(&socket)));
             });
+        };
+        cx.receive(results, move |told| match told {
+            Told::Stopped(Ok(())) => {
+                relaunch();
+                if let Some(close) = &*closing.borrow() {
+                    close();
+                }
+            }
+            Told::Stopped(Err(err)) => state.1.update(|s| {
+                s.stopping = false;
+                s.error = Some(err);
+            }),
+            Told::Looked(seq, found, saved) => {
+                let asking = state
+                    .0
+                    .with(|s| s.confirm && s.seq == seq && s.check == Check::Checking);
+                if !asking {
+                    return;
+                }
+                let check = match found {
+                    Ok(names) if names.is_empty() => Check::Clean,
+                    Ok(names) => Check::Missing(names),
+                    Err(err) => {
+                        eprintln!("hangar: could not check the Claude sessions: {err}");
+                        Check::Failed
+                    }
+                };
+                let then = state.0.with(|s| s.then.clone());
+                state.1.update(|s| s.saved = saved);
+                if then.is_some_and(|then| check == Check::Clean || check == then) {
+                    stop_now();
+                } else {
+                    state
+                        .1
+                        .update(|s| (s.check, s.then) = (check.clone(), None));
+                }
+            }
+        });
+        // Each look writes the ids it finds into the saved file.
+        let look = move |confirmed: bool| {
+            let seq = state.0.with(|s| s.seq) + 1;
+            state.1.update(|s| {
+                let shown = std::mem::replace(&mut s.check, Check::Checking);
+                s.then = confirmed.then_some(shown);
+                s.confirm = true;
+                s.seq = seq;
+            });
+            let (socket, file) = (socket.clone(), file.clone());
+            let (check, told) = (check.clone(), told.clone());
+            std::thread::spawn(move || {
+                let found = check(&socket, file.as_deref());
+                let saved = file.as_deref().and_then(saved_tabs);
+                told.send(Told::Looked(seq, found, saved));
+            });
+        };
+        let looking = look.clone();
+        let open = action(move || looking(false));
+        let update = action(move || {
+            if state.0.with(|s| s.check != Check::Checking) {
+                look(true);
+            }
         });
         let close_window = action(move || {
             if let Some(close) = &*close.borrow() {
                 close();
             }
         });
-        move || view(counts.clone(), state, window.get(), &close_window, &update)
+        move || {
+            view(
+                counts.clone(),
+                state,
+                window.get(),
+                &close_window,
+                &open,
+                &update,
+            )
+        }
     })
 }
 
@@ -238,15 +316,29 @@ fn pill(id: &str, label: &str, fill: Color, ink: Color, press: Action) -> V {
     .on_press(press)
 }
 
+/// A button that cannot be pressed now.
+fn greyed(id: &str, label: &str) -> V {
+    View::new(
+        Node::new(Role::Button, label).id(id).styled(
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(SURFACE_HIGH),
+        ),
+    )
+    .children([pad(18.), medium(label, 12., ON_SURFACE_VARIANT), pad(18.)])
+}
+
 /// The confirmation before hangard is stopped, shared by this window and the
 /// update notice of a running window.
 pub(crate) fn stop_dialog(
     running: Option<usize>,
     saved: Option<Saved>,
-    missing: Option<&str>,
+    status: Option<(String, Color)>,
     size: (f32, f32),
     cancel: Action,
-    update: Action,
+    update: Option<Action>,
 ) -> V {
     let (heading, confirm, first) = match running {
         Some(n) => (
@@ -297,8 +389,8 @@ pub(crate) fn stop_dialog(
             ON_SURFACE_VARIANT,
         )),
     }
-    if let Some(missing) = missing {
-        lines.push(medium(missing, 13., WAITING));
+    if let Some((line, color)) = status {
+        lines.push(medium(&line, 13., color));
     }
     let cancel = || cancel.clone();
     lines.push(inline(
@@ -312,13 +404,16 @@ pub(crate) fn stop_dialog(
                 ON_SECONDARY_CONTAINER,
                 cancel(),
             ),
-            pill(
-                "upgrade-dialog-confirm",
-                &confirm,
-                ERROR,
-                SURFACE_LOWEST,
-                update,
-            ),
+            match update {
+                Some(update) => pill(
+                    "upgrade-dialog-confirm",
+                    &confirm,
+                    ERROR,
+                    SURFACE_LOWEST,
+                    update,
+                ),
+                None => greyed("upgrade-dialog-confirm", &confirm),
+            },
         ],
     ));
     let width = (size.0 - 24.).clamp(280., 480.);
@@ -357,6 +452,7 @@ fn view(
     state: Shared,
     size: (f32, f32),
     close_window: &Action,
+    open: &Action,
     update: &Action,
 ) -> V {
     let now = state.0.get();
@@ -436,7 +532,7 @@ fn view(
                         "Stop all and update…",
                         PRIMARY,
                         SURFACE_LOWEST,
-                        action(move || state.1.update(|s| s.confirm = true)),
+                        open.clone(),
                     ),
                 ],
             )
@@ -470,11 +566,11 @@ fn view(
     if now.confirm {
         children.push(stop_dialog(
             counts.running,
-            counts.saved,
-            counts.missing.as_deref(),
+            now.saved.or(counts.saved),
+            crate::stop_check::line_en(&now.check),
             size,
             action(move || state.1.update(|s| s.confirm = false)),
-            update.clone(),
+            (now.check != Check::Checking).then(|| update.clone()),
         ));
     }
     View::new(
@@ -681,7 +777,7 @@ mod tests {
             if done(harness) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            harness.take_wake(Duration::from_millis(10));
         }
         panic!("never happened: {}", text_of(harness));
     }

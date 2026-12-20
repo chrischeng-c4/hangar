@@ -716,7 +716,7 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     };
 
     let stop_sessions = Rc::clone(sessions);
-    let stop_action = action(move || crate::quit_stop_all(state, &stop_sessions));
+    let stop_action = action(move || crate::stop_check::open_quit(state, &stop_sessions));
 
     let detach_sessions = Rc::clone(sessions);
     let detach_action = action(move || crate::quit_detach(state, &detach_sessions));
@@ -1506,15 +1506,160 @@ pub(crate) fn restart_error(app: &Hangar, state: Shared) -> Option<V> {
 }
 
 /// The question of a restart: tabs would end, or every tab has to stop.
-pub(crate) fn restart_ask(_app: &Hangar, _state: Shared, _ui: &Ui) -> Option<V> {
-    None
+pub(crate) fn restart_ask(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+    use crate::stop_check::{self, Check, Stop};
+    let sessions = ui.as_ref()?;
+    let ask = app.restart_ask.as_ref()?;
+    let cancel = || {
+        let sessions = Rc::clone(sessions);
+        action(move || stop_check::cancel(state, &sessions))
+    };
+    // No press while it checks.
+    let confirm = (ask.check != Check::Checking).then(|| {
+        let sessions = Rc::clone(sessions);
+        action(move || stop_check::confirm(state, &sessions))
+    });
+    Some(match ask.stop {
+        Stop::Quit => quit_check_dialog(app, &ask.check, &cancel, confirm),
+        Stop::Update { tabs } => crate::daemon_upgrade::stop_dialog(
+            Some(tabs),
+            Some(app.saved_counts()),
+            stop_check::line_en(&ask.check),
+            (app.window.0, app.window.1),
+            cancel(),
+            confirm,
+        ),
+        Stop::WouldEnd(ending) => would_end_dialog(app, ending, &ask.check, &cancel, confirm),
+    })
+}
+
+/// A filled stop button. Without a press it is greyed and does nothing.
+fn stop_button(id: &str, label: &str, press: Option<weave_desktop::Action>) -> V {
+    let (fill, ink) = if press.is_some() {
+        (ERROR, SURFACE_LOWEST)
+    } else {
+        (SURFACE_HIGH, ON_SURFACE_VARIANT)
+    };
+    let button = View::new(
+        Node::new(Role::Button, label).id(id).styled(
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(fill)
+                .state_layer(ink),
+        ),
+    )
+    .children([pad(16.), medium(label, 13., ink), pad(16.)]);
+    match press {
+        Some(press) => button.cursor(CursorStyle::Pointer).on_press(press),
+        None => button,
+    }
+}
+
+fn cancel_button(id: &str, press: weave_desktop::Action) -> V {
+    View::new(
+        Node::new(Role::Button, "取消").id(id).styled(
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .state_layer(ON_SURFACE),
+        ),
+    )
+    .children([pad(14.), medium("取消", 13., ON_SURFACE_VARIANT), pad(14.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(press)
+}
+
+/// A centred question of the window, with its backdrop.
+fn question(
+    app: &Hangar,
+    id: &str,
+    title: &str,
+    children: Vec<V>,
+    cancel: weave_desktop::Action,
+    initial: &str,
+) -> V {
+    let width = 540_f32.min((app.window.0 - 32.).max(360.));
+    let panel = View::new(
+        Node::new(Role::Dialog, title).id(id).styled(
+            Style::column()
+                .width(Length::Px(width))
+                .padding(24.)
+                .gap(14.)
+                .radius(28.)
+                .background(DIALOG)
+                .foreground(ON_SURFACE)
+                .absolute(Insets {
+                    left: Length::Px(((app.window.0 - width) / 2.).max(16.)),
+                    top: Length::Px(((app.window.1 - 320.) / 2.).max(48.)),
+                    right: Length::Auto,
+                    bottom: Length::Auto,
+                }),
+        ),
+    )
+    .children(children);
+    let backdrop = Node::new(Role::Group, "")
+        .id(format!("{id}-backdrop"))
+        .styled(
+            Style::default()
+                .background(Color(0, 0, 0, 153))
+                .absolute(Insets::all(0.)),
+        );
+    panel
+        .modal_with_backdrop(backdrop, cancel)
+        .modal_dismissal(ModalDismissal::Escape)
+        .modal_initial_focus(initial)
+}
+
+/// ⌘Q "stop all and quit" while it checks, or with what it found.
+fn quit_check_dialog(
+    app: &Hangar,
+    check: &crate::stop_check::Check,
+    cancel: &dyn Fn() -> weave_desktop::Action,
+    confirm: Option<weave_desktop::Action>,
+) -> V {
+    let label = if confirm.is_some() {
+        "仍要全部停止"
+    } else {
+        "全部停止並離開"
+    };
+    let mut children = vec![
+        medium("全部停止並離開", 20., ON_SURFACE),
+        text(
+            "所有執行中的 session 都會停止，程式中未儲存的內容會遺失。",
+            13.,
+            ON_SURFACE_VARIANT,
+        ),
+    ];
+    if let Some((line, color)) = crate::stop_check::line_zh(check) {
+        children.push(medium(&line, 13., color));
+    }
+    children.push(inline(
+        8.,
+        [
+            spacer(),
+            cancel_button("stop-cancel", cancel()),
+            stop_button("stop-confirm", label, confirm),
+        ],
+    ));
+    question(
+        app,
+        "stop-dialog",
+        "全部停止並離開",
+        children,
+        cancel(),
+        "stop-cancel",
+    )
 }
 
 fn would_end_dialog(
     app: &Hangar,
     ending: crate::restart_claude::WouldEnd,
-    cancel: impl Fn() -> weave_desktop::Action,
-    confirm: weave_desktop::Action,
+    check: &crate::stop_check::Check,
+    cancel: &dyn Fn() -> weave_desktop::Action,
+    confirm: Option<weave_desktop::Action>,
 ) -> V {
     let total = ending.total();
     let headline = medium("重新啟動 Hangar？", 20., ON_SURFACE);
@@ -1571,70 +1716,25 @@ fn would_end_dialog(
         12.,
         ON_SURFACE_VARIANT,
     );
-    let cancel_btn = View::new(
-        Node::new(Role::Button, "取消")
-            .id("would-end-cancel")
-            .styled(
-                Style::row()
-                    .height(Length::Px(36.))
-                    .radius(18.)
-                    .align(Align::Center)
-                    .state_layer(ON_SURFACE),
-            ),
-    )
-    .children([pad(14.), medium("取消", 13., ON_SURFACE_VARIANT), pad(14.)])
-    .cursor(CursorStyle::Pointer)
-    .on_press(cancel());
     let label = format!("結束 {total} 個分頁並重新啟動");
-    let confirm_btn = View::new(
-        Node::new(Role::Button, &label)
-            .id("would-end-confirm")
-            .styled(
-                Style::row()
-                    .height(Length::Px(36.))
-                    .radius(18.)
-                    .align(Align::Center)
-                    .background(ERROR)
-                    .state_layer(SURFACE_LOWEST),
-            ),
+    let mut children = vec![headline, supporting, list, note];
+    if let Some((line, color)) = crate::stop_check::line_zh(check) {
+        children.push(medium(&line, 13., color));
+    }
+    children.push(inline(
+        8.,
+        [
+            spacer(),
+            cancel_button("would-end-cancel", cancel()),
+            stop_button("would-end-confirm", &label, confirm),
+        ],
+    ));
+    question(
+        app,
+        "would-end-dialog",
+        "重新啟動 Hangar？",
+        children,
+        cancel(),
+        "would-end-cancel",
     )
-    .children([pad(16.), medium(&label, 13., SURFACE_LOWEST), pad(16.)])
-    .cursor(CursorStyle::Pointer)
-    .on_press(confirm);
-    let width = 540_f32.min((app.window.0 - 32.).max(360.));
-    let panel = View::new(
-        Node::new(Role::Dialog, "重新啟動 Hangar？")
-            .id("would-end-dialog")
-            .styled(
-                Style::column()
-                    .width(Length::Px(width))
-                    .padding(24.)
-                    .gap(14.)
-                    .radius(28.)
-                    .background(DIALOG)
-                    .foreground(ON_SURFACE)
-                    .absolute(Insets {
-                        left: Length::Px(((app.window.0 - width) / 2.).max(16.)),
-                        top: Length::Px(((app.window.1 - 320.) / 2.).max(48.)),
-                        right: Length::Auto,
-                        bottom: Length::Auto,
-                    }),
-            ),
-    )
-    .children([
-        headline,
-        supporting,
-        list,
-        note,
-        inline(8., [spacer(), cancel_btn, confirm_btn]),
-    ]);
-    let backdrop = Node::new(Role::Group, "").id("would-end-backdrop").styled(
-        Style::default()
-            .background(Color(0, 0, 0, 153))
-            .absolute(Insets::all(0.)),
-    );
-    panel
-        .modal_with_backdrop(backdrop, cancel())
-        .modal_dismissal(ModalDismissal::Escape)
-        .modal_initial_focus("would-end-cancel")
 }

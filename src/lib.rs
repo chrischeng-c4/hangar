@@ -2953,7 +2953,8 @@ fn window(
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
         let (restart_tx, restart_rx) = cx.channel::<restart_window::Done>();
         let (update_tx, update_rx) = cx.channel::<Option<(String, bool)>>();
-        restart_window::install(restart_tx);
+        let (checked_tx, checked_rx) = cx.channel::<(u64, claude_scan::ScanOutcome)>();
+        restart_window::install(restart_tx, checked_tx);
         restart_window::check_update(update_tx);
         let (profile_tx, profile_rx) = cx.channel::<profile_view::Reply>();
         let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
@@ -3269,6 +3270,11 @@ fn window(
                     notify_sink.send(&notification);
                 }
             }
+            stop_check::settle((state, set_state), &woken_sessions, id);
+        });
+        let checking = Rc::clone(&sessions);
+        cx.receive(checked_rx, move |(seq, outcome)| {
+            stop_check::checked((state, set_state), &checking, seq, outcome);
         });
         let asked = Rc::clone(&sessions);
         cx.receive(answers, move |answer| {
@@ -3437,6 +3443,11 @@ fn view_of(
             profile_view::finish_login((state, set_state), sessions, false);
             return CloseDecision::Cancel;
         }
+        // The stop that is being checked has the window.
+        if state.with(|h| matches!(&h.restart_ask, Some(ask) if ask.stop == stop_check::Stop::Quit))
+        {
+            return CloseDecision::Cancel;
+        }
         let live_sessions = sessions.live_session_count();
         if live_sessions == 0 {
             return CloseDecision::Allow;
@@ -3475,16 +3486,25 @@ pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
         hangar.quit_dialog = None;
         hangar.quit_confirmed = true;
     });
-    restart_window::close_after_scan(sessions);
+    // The tabs run on in hangard, so nothing is lost by closing at once.
+    sessions.close_window();
 }
 
-pub(crate) fn quit_stop_all((_, set_state): Shared, sessions: &Rc<Sessions>) {
+/// Applies what is known of the Claude of one tab, as its wake does.
+pub(crate) fn apply_claude((state, set_state): Shared, sessions: &Rc<Sessions>, id: SessionId) {
+    let Some(live) = sessions.live(id) else {
+        return;
+    };
+    let (exit, report) = live.program_status();
+    let claude = live.claude_session();
+    let keep = sessions.daemon_unreachable()
+        || state.with(|h| h.quit_confirmed)
+        || sessions.claude_unknown(id);
     set_state.update(|hangar| {
-        hangar.quit_dialog = None;
-        hangar.quit_confirmed = true;
+        hangar.in_owner(id, |h| {
+            h.session_changed(id, exit, report.as_ref(), claude.as_ref(), keep);
+        });
     });
-    sessions.shutdown_all();
-    sessions.close_window();
 }
 
 /// An action that applies one change to the state.
@@ -5382,7 +5402,10 @@ fn handle_control_request(
         let ending = restart_window::ending(shared, sessions);
         if ending.total() > 0 {
             shared.1.update(|h| {
-                h.restart_ask = Some(stop_check::Ask::new(stop_check::Stop::WouldEnd(ending)))
+                // A question already on screen keeps its place.
+                h.restart_ask.get_or_insert_with(|| {
+                    stop_check::Ask::new(stop_check::Stop::WouldEnd(ending))
+                });
             });
             let body = serde_json::json!({ "needs_confirm": ending.total() });
             let _ = envelope.reply.send(control::ControlResponse::ok(id, body));

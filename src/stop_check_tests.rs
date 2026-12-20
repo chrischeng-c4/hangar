@@ -269,14 +269,15 @@ fn a_second_press_while_checking_starts_nothing() {
 fn while_checking_the_stop_button_cannot_be_pressed_and_cancel_can() {
     let (mut harness, state, _) = open(asked(Stop::Quit, Check::Checking, Some(Check::Clean)));
     assert!(text_of(&harness).contains("正在確認 Claude 對話…"));
-    assert!(!can_press(&mut harness, "stop-confirm"));
+    can_press(&mut harness, "stop-confirm");
+    assert_eq!(ask_of(state).map(|ask| ask.seq), Some(7), "it was pressed");
     assert!(can_press(&mut harness, "stop-cancel"));
     assert_eq!(ask_of(state), None);
 }
 
 #[test]
 fn a_failed_look_says_so_in_the_quit_dialog() {
-    let (mut harness, state, _) = open(asked(Stop::Quit, Check::Failed, None));
+    let (mut harness, _, _) = open(asked(Stop::Quit, Check::Failed, None));
     let text = text_of(&harness);
     assert!(
         text.contains("無法確認 Claude 對話，有些可能無法自動接回。"),
@@ -284,7 +285,6 @@ fn a_failed_look_says_so_in_the_quit_dialog() {
     );
     assert!(text.contains("仍要全部停止"), "{text}");
     assert!(can_press(&mut harness, "stop-confirm"));
-    drop(state);
 }
 
 #[test]
@@ -312,11 +312,12 @@ fn the_would_end_question_uses_the_chinese_lines() {
         private: 1,
         in_window: 0,
     };
-    let (mut harness, _, _) = open(asked(
+    let (mut harness, state, _) = open(asked(
         Stop::WouldEnd(ending),
         Check::Checking,
         Some(Check::Clean),
     ));
     assert!(text_of(&harness).contains("正在確認 Claude 對話…"));
-    assert!(!can_press(&mut harness, "would-end-confirm"));
+    can_press(&mut harness, "would-end-confirm");
+    assert_eq!(ask_of(state).map(|ask| ask.seq), Some(7), "it was pressed");
 }

@@ -4,13 +4,17 @@
 //! one tab.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::claude_scan::ScanOutcome;
+use surface::Color;
+
+use crate::claude_scan::{Pass, ScanOutcome};
 use crate::claude_session::ClaudeSessionInfo;
 use crate::live::SessionId;
+use crate::look::{ON_SURFACE_VARIANT, WAITING};
 use crate::restart_claude::WouldEnd;
 use crate::sessions::Sessions;
-use crate::{Hangar, Shared};
+use crate::{Hangar, Program, Session, Shared};
 
 /// How long a look for the Claude sessions may take.
 pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -68,47 +72,277 @@ pub(crate) enum Seen {
     Runs(Option<ClaudeSessionInfo>),
 }
 
+fn sessions_of(hangar: &Hangar) -> impl Iterator<Item = (&str, &Session)> {
+    hangar
+        .profiles
+        .iter()
+        .flat_map(|profile| &profile.workspaces)
+        .flat_map(|w| w.sessions.iter().map(move |s| (w.name.as_str(), s)))
+}
+
 impl Hangar {
     /// Whether a tab other than the one of `owner` has the conversation `id`.
-    pub(crate) fn holds_elsewhere(&self, _owner: SessionId, _id: &str) -> bool {
-        false
+    pub(crate) fn holds_elsewhere(&self, owner: SessionId, id: &str) -> bool {
+        sessions_of(self)
+            .any(|(_, s)| s.live != Some(owner) && s.claude_session_id.as_deref() == Some(id))
     }
 
     /// The conversation `id` runs in the tab of `owner`: no other tab keeps it.
+    /// A tab of which that is not certain stays as it is.
     pub(crate) fn claim_claude(
         &mut self,
-        _owner: SessionId,
-        _id: &str,
-        _seen: &dyn Fn(SessionId) -> Seen,
+        owner: SessionId,
+        id: &str,
+        seen: &dyn Fn(SessionId) -> Seen,
     ) {
+        let others = self
+            .profiles
+            .iter_mut()
+            .flat_map(|profile| &mut profile.workspaces)
+            .flat_map(|workspace| &mut workspace.sessions)
+            .filter(|s| s.live != Some(owner) && s.claude_session_id.as_deref() == Some(id));
+        for session in others {
+            let own = match session.live {
+                None => None,
+                Some(_) if session.resume_pending => continue,
+                Some(live) => match seen(live) {
+                    Seen::Unknown => continue,
+                    Seen::Runs(Some(info)) if info.id == id => continue,
+                    Seen::Runs(own) => own,
+                },
+            };
+            session.claude_session_id = own.as_ref().map(|info| info.id.clone());
+            session.session_name = own.and_then(|info| info.name);
+        }
     }
 
     /// The names of the tabs whose conversation could not be resumed. `unsure`
     /// are the sessions of which the look could not say what runs in them.
-    pub(crate) fn not_resumable(&self, _unsure: &[SessionId]) -> Vec<String> {
-        Vec::new()
+    pub(crate) fn not_resumable(&self, unsure: &[SessionId]) -> Vec<String> {
+        sessions_of(self)
+            .filter(|(_, s)| s.exit.is_none())
+            .filter_map(|(workspace, s)| {
+                let doubt = unsure.contains(&s.live?);
+                let without = s.claude_session_id.is_none();
+                let claude = s.program == Program::Claude;
+                ((claude && (without || doubt)) || (doubt && without)).then(|| {
+                    s.session_name
+                        .clone()
+                        .unwrap_or_else(|| workspace.to_owned())
+                })
+            })
+            .collect()
+    }
+
+    /// How many saved tabs resume a conversation, and how many do not.
+    pub(crate) fn saved_counts(&self) -> crate::daemon_upgrade::Saved {
+        let resumable = sessions_of(self)
+            .filter(|(_, s)| s.claude_session_id.is_some())
+            .count();
+        crate::daemon_upgrade::Saved {
+            resumable,
+            others: sessions_of(self).count() - resumable,
+        }
     }
 }
 
+/// After the wake of `owner`: no other tab keeps the conversation it runs.
+pub(crate) fn settle((state, set_state): Shared, sessions: &Rc<Sessions>, owner: SessionId) {
+    let Some(info) = sessions.live(owner).and_then(|live| live.claude_session()) else {
+        return;
+    };
+    if sessions.claude_unknown(owner)
+        || sessions.daemon_unreachable()
+        || state.with(|h| h.quit_confirmed || !h.holds_elsewhere(owner, &info.id))
+    {
+        return;
+    }
+    let seen = |id| match sessions.live(id) {
+        None => Seen::Runs(None),
+        Some(_) if sessions.claude_unknown(id) => Seen::Unknown,
+        Some(live) => Seen::Runs(live.claude_session()),
+    };
+    set_state.update(|h| h.claim_claude(owner, &info.id, &seen));
+}
+
 /// The line that names the conversations, in Chinese.
-pub(crate) fn missing_line_zh(_names: &[String]) -> Option<String> {
-    None
+pub(crate) fn missing_line_zh(names: &[String]) -> Option<String> {
+    const NAMED: usize = 3;
+    let count = names.len();
+    if count == 0 {
+        return None;
+    }
+    let mut list = names[..count.min(NAMED)].join("、");
+    if count > NAMED {
+        list.push_str(&format!(" 等 {} 個", count - NAMED));
+    }
+    Some(format!(
+        "{count} 個 Claude 對話沒有存到 id，無法自動接回：{list}。"
+    ))
+}
+
+/// The line of a question, in English.
+pub(crate) fn line_en(check: &Check) -> Option<(String, Color)> {
+    match check {
+        Check::Checking => Some((
+            "Checking Claude conversations…".to_owned(),
+            ON_SURFACE_VARIANT,
+        )),
+        Check::Clean => None,
+        Check::Missing(names) => {
+            crate::restart_claude::missing_line(names).map(|line| (line, WAITING))
+        }
+        Check::Failed => Some((
+            "Hangar could not check the Claude conversations. Some may not be resumed automatically."
+                .to_owned(),
+            WAITING,
+        )),
+    }
+}
+
+/// The line of a question, in Chinese.
+pub(crate) fn line_zh(check: &Check) -> Option<(String, Color)> {
+    match check {
+        Check::Checking => Some(("正在確認 Claude 對話…".to_owned(), ON_SURFACE_VARIANT)),
+        Check::Clean => None,
+        Check::Missing(names) => missing_line_zh(names).map(|line| (line, WAITING)),
+        Check::Failed => Some((
+            "無法確認 Claude 對話，有些可能無法自動接回。".to_owned(),
+            WAITING,
+        )),
+    }
+}
+
+fn next_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Looks for the Claude sessions, and answers [`checked`] on the UI thread.
+fn look(state: Shared, sessions: &Rc<Sessions>, seq: u64) {
+    if !sessions.is_daemon_connected() {
+        // The window watches its own shells, so nothing is left to look for.
+        checked(state, sessions, seq, ScanOutcome::Done(Pass::default()));
+    } else if let Some(answer) = crate::restart_window::check_sender() {
+        sessions.begin_claude_scan(MAX_WAIT, move |outcome| {
+            answer.send((seq, outcome));
+        });
+    }
+}
+
+/// Puts a new question on screen, unless one is already there.
+fn put(state: Shared, stop: Stop) -> bool {
+    if state.0.with(|h| h.restart_ask.is_some()) {
+        return false;
+    }
+    state.1.update(|h| {
+        h.quit_dialog = None;
+        h.restart_ask = Some(Ask::new(stop));
+    });
+    true
 }
 
 /// ⌘Q "stop all and quit" was pressed.
-pub(crate) fn open_quit(_state: Shared, _sessions: &Rc<Sessions>) {}
+pub(crate) fn open_quit(state: Shared, sessions: &Rc<Sessions>) {
+    if put(state, Stop::Quit) {
+        confirm(state, sessions);
+    }
+}
 
 /// "Stop all and update…" of the notice was pressed.
-pub(crate) fn ask_update(_state: Shared, _sessions: &Rc<Sessions>) {}
+pub(crate) fn ask_update(state: Shared, sessions: &Rc<Sessions>) {
+    let tabs = sessions.live_session_count();
+    if !put(state, Stop::Update { tabs }) {
+        return;
+    }
+    let seq = next_seq();
+    state.1.update(|h| {
+        if let Some(ask) = &mut h.restart_ask {
+            (ask.check, ask.seq) = (Check::Checking, seq);
+        }
+    });
+    look(state, sessions, seq);
+}
 
-/// The stop button of the question was pressed.
-pub(crate) fn confirm(_state: Shared, _sessions: &Rc<Sessions>) {}
+/// The stop button of the question was pressed: it looks again first.
+pub(crate) fn confirm(state: Shared, sessions: &Rc<Sessions>) {
+    let idle = state.0.with(|h| {
+        h.restart_ask
+            .as_ref()
+            .is_some_and(|ask| ask.check != Check::Checking)
+    });
+    if !idle {
+        return;
+    }
+    let seq = next_seq();
+    state.1.update(|h| {
+        if let Some(ask) = &mut h.restart_ask {
+            ask.then = Some(std::mem::replace(&mut ask.check, Check::Checking));
+            ask.seq = seq;
+        }
+    });
+    look(state, sessions, seq);
+}
 
 /// The question was cancelled.
-pub(crate) fn cancel(_state: Shared, _sessions: &Rc<Sessions>) {}
+pub(crate) fn cancel((state, set_state): Shared, sessions: &Rc<Sessions>) {
+    set_state.update(|h| h.restart_ask = None);
+    sessions.focus(state.with(|h| h.shown_live()));
+}
 
-/// The look `seq` ended.
-pub(crate) fn checked(_state: Shared, _sessions: &Rc<Sessions>, _seq: u64, _outcome: ScanOutcome) {}
+fn proceed(state: Shared, sessions: &Rc<Sessions>, stop: Stop) {
+    match stop {
+        Stop::Quit => {
+            state.1.update(|h| {
+                h.restart_ask = None;
+                // The shells end now; their Claude ids stay saved.
+                h.quit_confirmed = true;
+            });
+            sessions.shutdown_all();
+            sessions.close_window();
+        }
+        Stop::Update { .. } => crate::restart_window::confirm_stop_all(state, sessions),
+        Stop::WouldEnd(_) => crate::restart_window::confirm_would_end(state),
+    }
+}
+
+/// The look `seq` ended. What it changed is applied also when the question is
+/// gone, as no wake will come for it.
+pub(crate) fn checked(state: Shared, sessions: &Rc<Sessions>, seq: u64, outcome: ScanOutcome) {
+    let unsure = match outcome {
+        ScanOutcome::Done(pass) => {
+            for &id in &pass.changed {
+                crate::apply_claude(state, sessions, id);
+            }
+            for &id in &pass.changed {
+                settle(state, sessions, id);
+            }
+            Some(pass.unsure)
+        }
+        ScanOutcome::TimedOut | ScanOutcome::Unavailable => None,
+    };
+    let Some(ask) = state.0.with(|h| h.restart_ask.clone()) else {
+        return;
+    };
+    if ask.seq != seq || ask.check != Check::Checking {
+        return;
+    }
+    let check = match unsure {
+        None => Check::Failed,
+        Some(unsure) => match state.0.with(|h| h.not_resumable(&unsure)) {
+            names if names.is_empty() => Check::Clean,
+            names => Check::Missing(names),
+        },
+    };
+    match &ask.then {
+        Some(then) if check == Check::Clean || check == *then => proceed(state, sessions, ask.stop),
+        _ => state.1.update(|h| {
+            if let Some(ask) = &mut h.restart_ask {
+                (ask.check, ask.then) = (check.clone(), None);
+            }
+        }),
+    }
+}
 
 #[cfg(test)]
 #[path = "stop_check_tests.rs"]

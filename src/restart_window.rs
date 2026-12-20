@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::claude_scan::ScanOutcome;
 use crate::restart::{self, OldProcess};
 use crate::restart_claude::{self, WouldEnd};
 use crate::stop_check::{Ask, Stop};
@@ -130,6 +131,7 @@ pub(crate) struct Done {
 /// What the window keeps for a restart: the way back from the worker thread.
 struct Handle {
     done: weave_desktop::Sender<Done>,
+    checked: weave_desktop::Sender<(u64, ScanOutcome)>,
 }
 
 thread_local! {
@@ -137,15 +139,16 @@ thread_local! {
 }
 
 /// Called once by the window setup, on the UI thread.
-pub(crate) fn install(done: weave_desktop::Sender<Done>) {
-    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done }));
+pub(crate) fn install(
+    done: weave_desktop::Sender<Done>,
+    checked: weave_desktop::Sender<(u64, ScanOutcome)>,
+) {
+    HANDLE.with(|h| *h.borrow_mut() = Some(Handle { done, checked }));
 }
 
-/// ⌘Q "close the window": the look for Claude ids, then the close. It runs on
-/// the UI thread, and the window is gone when this returns.
-pub(crate) fn close_after_scan(sessions: &std::rc::Rc<crate::sessions::Sessions>) {
-    before_close(&NoScan);
-    sessions.close_window();
+/// The way an ended look for Claude sessions comes back to the UI thread.
+pub(crate) fn check_sender() -> Option<weave_desktop::Sender<(u64, ScanOutcome)>> {
+    HANDLE.with(|h| h.borrow().as_ref().map(|h| h.checked.clone()))
 }
 
 /// Called by `main` before the window opens. A new window waits here, before
@@ -312,7 +315,6 @@ fn start_as(plan: Plan, reply: Option<Pending>) -> bool {
     };
     let token = new_token();
     std::thread::spawn(move || {
-        before_close(&NoScan);
         done.send(run_restart_as(
             &dir,
             &token,
@@ -492,40 +494,6 @@ pub(crate) fn dismiss_update(build: &str) {
     let _ = std::fs::write(dir.join(restart::DISMISSED_FILE), body);
 }
 
-/// Asks, before a window closes or stops tabs, whether every Claude tab already
-/// has its conversation id. The real scan is `claude_scan` (hangar:flaky-tests);
-/// until it lands, the window uses [`NoScan`].
-pub(crate) trait ClaudeIds {
-    /// Scans now, waits at most `max`, and gives the names of the Claude tabs
-    /// that still have no id.
-    fn missing_after_scan(&self, max: Duration) -> Vec<String>;
-}
-
-/// Placeholder until the real scan exists: it reports nothing missing.
-pub(crate) struct NoScan;
-
-impl ClaudeIds for NoScan {
-    fn missing_after_scan(&self, _max: Duration) -> Vec<String> {
-        Vec::new()
-    }
-}
-
-/// How long a close waits for the scan.
-pub(crate) const CLAUDE_ID_WAIT: Duration = Duration::from_secs(5);
-
-/// Before a window closes (restart or ⌘Q). A timeout does not stop the close:
-/// the tabs keep running, and the next window scans again.
-pub(crate) fn before_close(scan: &dyn ClaudeIds) -> Vec<String> {
-    let missing = scan.missing_after_scan(CLAUDE_ID_WAIT);
-    if !missing.is_empty() {
-        eprintln!(
-            "hangar: {} Claude tabs still have no id; closing anyway",
-            missing.len()
-        );
-    }
-    missing
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,26 +570,6 @@ mod tests {
     #[test]
     fn a_program_that_is_missing_is_an_error_not_a_panic() {
         assert!(open_with(Path::new("/nonexistent/open"), Path::new("/x.app"), "t").is_err());
-    }
-
-    struct Fake(Vec<String>);
-
-    impl ClaudeIds for Fake {
-        fn missing_after_scan(&self, max: Duration) -> Vec<String> {
-            assert_eq!(max, CLAUDE_ID_WAIT);
-            self.0.clone()
-        }
-    }
-
-    #[test]
-    fn a_close_with_missing_ids_still_returns_so_the_close_goes_on() {
-        let missing = before_close(&Fake(vec!["claude · restart".to_owned()]));
-        assert_eq!(missing, vec!["claude · restart".to_owned()]);
-    }
-
-    #[test]
-    fn the_placeholder_reports_nothing_missing() {
-        assert!(before_close(&NoScan).is_empty());
     }
 
     fn channel() -> (
