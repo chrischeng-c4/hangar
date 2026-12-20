@@ -804,6 +804,7 @@ pub fn stop_list(
         old,
         table: &table,
         processes,
+        first_unclear: std::cell::Cell::new(None),
     };
     for info in status.sessions.iter().filter(|s| s.exit.is_none()) {
         // Only a child of the background program is a tab program: another one
@@ -862,6 +863,9 @@ struct Looks<'a> {
     old: &'a Old,
     table: &'a HashMap<u32, &'a Process>,
     processes: &'a dyn Processes,
+    /// When the first file that could not be read was met. All files that
+    /// cannot be read are read again together, up to a second after it.
+    first_unclear: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 impl Looks<'_> {
@@ -895,13 +899,35 @@ impl Looks<'_> {
         }
     }
 
+    /// A file that cannot be read is read again a few times, but for all files
+    /// together no longer than about a second: Claude Code may be writing it
+    /// at this moment.
+    fn job_again(&self, file: &Path, started_us: u64) -> Result<bool, ()> {
+        const LIMIT: Duration = Duration::from_secs(1);
+        loop {
+            let seen = background_job(file, started_us);
+            if seen.is_ok() {
+                return seen;
+            }
+            let first = self.first_unclear.get().unwrap_or_else(|| {
+                let now = std::time::Instant::now();
+                self.first_unclear.set(Some(now));
+                now
+            });
+            if first.elapsed() >= LIMIT {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn one(&self, process: &Process) -> Look {
         let mut unclear = false;
         for folder in &self.old.claude_folders {
             let file = folder
                 .join("sessions")
                 .join(format!("{}.json", process.pid));
-            match background_job_again(&file, process.started_us) {
+            match self.job_again(&file, process.started_us) {
                 Ok(true) => return Look::LeftOut(Why::BackgroundJob),
                 Ok(false) => {}
                 Err(()) => unclear = true,
@@ -926,19 +952,6 @@ pub(crate) fn is_service(args: &[String]) -> bool {
         .is_some_and(|name| name == "claude")
         || program.contains("/claude/");
     claude && matches!(first.as_str(), "daemon" | "bg-pty-host" | "bg-spare")
-}
-
-/// The same, and a file that cannot be read is read again a few times within
-/// a second: Claude Code may be writing it at this moment.
-fn background_job_again(file: &Path, started_us: u64) -> Result<bool, ()> {
-    const TRIES: u32 = 10;
-    for attempt in 1..=TRIES {
-        match background_job(file, started_us) {
-            Err(()) if attempt < TRIES => std::thread::sleep(Duration::from_millis(100)),
-            other => return other,
-        }
-    }
-    Err(())
 }
 
 /// Whether the session file says that the process is a background job. A file
