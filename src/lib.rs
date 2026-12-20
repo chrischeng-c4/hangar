@@ -85,6 +85,7 @@ pub mod transport;
 mod tty;
 mod view;
 mod wake;
+pub mod window_args;
 pub mod worktree_diff;
 
 use std::cell::{Cell, RefCell};
