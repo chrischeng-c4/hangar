@@ -1006,6 +1006,19 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Waits until the window was told and `slot` holds the session. A pass
+    /// that ran before the file was written tells that there is none first.
+    fn told_until(rx: &std::sync::mpsc::Receiver<SessionId>, slot: &Slot, missing: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert_eq!(rx.recv_timeout(left), Ok(1), "{missing}");
+            if value(slot) == Some(info("sess-a", None)) {
+                return;
+            }
+        }
+    }
+
     #[test]
     fn a_burst_of_requests_is_one_pass_and_a_later_change_is_caught() {
         // This process is the shell: the real process table has it as a root.
@@ -1024,12 +1037,7 @@ mod tests {
         }
         // The change comes after the requests, with no request of its own.
         fs::write(dir.join(format!("{me}.json")), br#"{"sessionId":"sess-a"}"#).unwrap();
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(3)),
-            Ok(1),
-            "the trailing pass did not run"
-        );
-        assert_eq!(value(&a), Some(info("sess-a", None)));
+        told_until(&rx, &a, "the trailing pass did not run");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1048,8 +1056,7 @@ mod tests {
         lp.scanner().register(1, Arc::clone(&a));
         // No request at all.
         fs::write(dir.join(format!("{me}.json")), br#"{"sessionId":"sess-a"}"#).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(1));
-        assert_eq!(value(&a), Some(info("sess-a", None)));
+        told_until(&rx, &a, "no periodic pass found it");
         // Nothing changes, so the window is not woken again.
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
         fs::remove_dir_all(&dir).unwrap();
