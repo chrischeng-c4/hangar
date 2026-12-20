@@ -430,7 +430,7 @@ This document now follows Ember in each row, for what Ember owns.
 | # | Earlier draft or proposal in #88 | Ember | Reason |
 |---|---|---|---|
 | 1 | A binding is workspace, folder, CLI and role; the console tab receives | Enrollment 5, 9.2; projects 12.1 | Each tab is its own agent with its own installation id |
-| 2 | A closed tab keeps the binding, tasks stay queued, another tab takes over | Enrollment 9.2, 10 | A tab closed for good revokes its agent; its tasks go to a person. A new tab is a new agent. |
+| 2 | A closed tab keeps the binding, tasks stay queued, another tab takes over | Enrollment 9.2, 10 | A tab closed for good revokes its agent; its tasks go to a person. A new tab is a new agent. So an approval cannot continue in a new session of a gone tab (#88 criterion). |
 | 3 | A person creates the agent and types its key into Hangar | Enrollment 2, 5, 8.3, 18.1 | The client makes the key and registers. Hand-made agents are turned off. |
 | 4 | #88 excludes "a key for the whole machine" | Enrollment 4, 9.2 | The machine credential is how agents register. It cannot read tasks. |
 | 5 | A mention makes a task in the first version (#88 goal) | Enrollment 8.2, 8.4; protocol 10 | Mentions come with C5 |
@@ -496,7 +496,7 @@ The user decided on 2026-12-19 that [#89](https://github.com/chrischeng-c4/hanga
 | Keychain store, Stop all, limits | part of #101 | Nothing | At once |
 | Connect the machine, register, resume, retire | part of #101 | P1–P4, E1–E5, E6a (`ember-client`) | Against the fake server at once; real hub after these |
 | `task get`, `complete`, `fail` (milestone M1) | #100 | C1, C2, C6a (**waits for Ember PR 24**) | Protocol work waits for the confirmation |
-| Screens of the limited version | #107 | Claude Design; `projects` and limits of the API | With the work above |
+| Screens of the limited version | #107 | Claude Design. Real data needs E2. | With the work above |
 | Production use | — | P1–P6, C1, C2, C6a, E1–E8, E10 (20 PRs), then the enrollment flag (enrollment 8.4) | Last |
 | Reminder, `task wait`, restart the CLI (stage A) | #103 in part, #104 | Nothing more | After the limited version |
 | Progress, thread, approval (stage B) | #103 in part | C3, C4, C6b | After C4 |
@@ -511,6 +511,6 @@ The first four rows touch no Ember contract and can run in parallel, with one wr
 |---|---|---|---|---|
 | 1 | The decision "each workspace has only one binding" (2026-12-19) was made before agents could register. What does it mean now? | (a) One hub and one project for each workspace; each marked tab in it is its own agent. (b) Only one marked tab in each workspace. | (a) | Ember gives each tab its own agent (projects 12.1). With (b) only one task at a time can run in a project on this Mac. |
 | 2 | Who can mark a tab, so that it takes tasks? | (a) Only a person, in the window. (b) Also `hangar tab open` from a session in a connected workspace, so a console can open workers. | (a) for the first version | Every session can use the control socket. With (b) a session, also one steered by task text, could add agents that take tasks. |
-| 3 | Hangar's own limits (section 12.2) | (a) 2 running and 20 a day for a workspace, 4 and 60 for the Mac, 60 minutes a task. (b) Other numbers. (c) No daily limit. | (a), changeable for each workspace | Each task starts with a click of the owner, so the running limit protects the Mac, and the daily limit bounds a mistake at low price. |
+| 3 | Hangar's own limits (section 12.2) | (a) 2 running and 20 a day for a workspace, 4 and 60 for the Mac, 60 minutes a task. (b) Other numbers. (c) No daily limit. | (a), changeable for each workspace | Each task starts with a click of the owner, so the running limit protects the Mac, and the daily limit is a cheap bound on a mistake. |
 
 The approval of the plan as a whole is also open.
