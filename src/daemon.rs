@@ -293,9 +293,10 @@ pub(crate) enum DaemonRequest {
         id: SessionId,
         query: String,
     },
-    ScrollToPosition {
+    ScrollToMatch {
         id: SessionId,
-        pos: Position,
+        query: String,
+        found: SearchMatch,
     },
     ClearScrollback {
         id: SessionId,
@@ -350,6 +351,7 @@ pub(crate) enum DaemonResponse {
     ProgramStatus(ProgramStatusReply),
     Prompt { prompt: Prompt },
     Matches { matches: Vec<SearchMatch> },
+    Found { found: Option<SearchMatch> },
     Telemetry { snapshot: Option<TelemetrySnapshot> },
     ShutdownAck,
 }
@@ -1515,11 +1517,10 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                 message: format!("unknown session {id}"),
             },
         },
-        DaemonRequest::ScrollToPosition { id, pos } => match state.get_managed(id) {
-            Some(session) => {
-                session.transport.scroll_to_position(pos);
-                DaemonResponse::Ok
-            }
+        DaemonRequest::ScrollToMatch { id, query, found } => match state.get_managed(id) {
+            Some(session) => DaemonResponse::Found {
+                found: session.transport.scroll_to_match(&query, found),
+            },
             None => DaemonResponse::Error {
                 message: format!("unknown session {id}"),
             },

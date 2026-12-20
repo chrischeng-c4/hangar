@@ -730,7 +730,7 @@ impl Live {
                     if slot.query != number {
                         return;
                     }
-                    slot.answer = Some(matches);
+                    slot.answer = matches;
                 }
                 if std::thread::current().id() != asker {
                     waker.iter().for_each(|wake| wake());
@@ -752,9 +752,10 @@ impl Live {
         };
         let jump = std::mem::take(&mut self.shown.borrow_mut().search_jump);
         let last = matches.len().checked_sub(1);
-        let target = last.filter(|_| jump).map(|index| matches[index].start);
+        let target = last.filter(|_| jump).map(|index| matches[index]);
+        let query = self.shown.borrow().search_query.clone();
         let snapshot = target.map(|target| {
-            self.transport.scroll_to_position(target);
+            self.transport.scroll_to_match(&query, target);
             self.transport.snapshot()
         });
         let mut shown = self.shown.borrow_mut();
@@ -848,10 +849,11 @@ impl Live {
                 (None, false) => total - 1,
             };
             shown.search_current = Some(next);
-            (next, total, shown.search_matches[next].start)
+            let query = shown.search_query.clone();
+            (next, total, query, shown.search_matches[next])
         };
-        let (next, total, pos) = next_target;
-        self.transport.scroll_to_position(pos);
+        let (next, total, query, found) = next_target;
+        self.transport.scroll_to_match(&query, found);
         let snapshot = self.transport.snapshot();
         let mut shown = self.shown.borrow_mut();
         shown.snapshot = snapshot;
@@ -2887,8 +2889,8 @@ mod tests {
         fn search(&self, query: &str, done: SearchDone) {
             self.asked.lock().unwrap().push((query.to_owned(), done));
         }
-        fn scroll_to_position(&self, pos: Position) {
-            self.inner.scroll_to_position(pos);
+        fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
+            self.inner.scroll_to_match(query, found)
         }
         fn clear_scrollback(&self) -> bool {
             self.inner.clear_scrollback()
@@ -2928,7 +2930,9 @@ mod tests {
         let answer = |index: usize| {
             let (query, done) = held.asked.lock().unwrap().remove(index);
             let matches = held.inner.terminal().search(&query);
-            std::thread::spawn(move || done(matches)).join().unwrap();
+            std::thread::spawn(move || done(Some(matches)))
+                .join()
+                .unwrap();
         };
 
         assert_eq!(live.set_search("a"), (0, 0));
@@ -2953,6 +2957,172 @@ mod tests {
         assert_eq!(live.search_count(), (2, 2));
 
         live.clear_search();
+        live.end();
+    }
+
+    /// A held terminal that keeps 50 lines, so its scrollback is soon full,
+    /// with the window on it. `read x` lets the test print more.
+    fn held(script: &str) -> (Arc<Held>, Rc<Live>) {
+        let mut options = SpawnOptions::new("/bin/sh", "/")
+            .args(["-c", script])
+            .size(40, 8);
+        options.scrollback = 50;
+        options.inherit_env = false;
+        let terminal = Terminal::spawn(options, || {}).unwrap();
+        let held = Arc::new(Held {
+            inner: InProcessTransport::new(terminal),
+            asked: Mutex::new(Vec::new()),
+        });
+        printed(&held, "READY");
+        let live = Live::from_transport(
+            0,
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&held) as Arc<dyn SessionTransport>,
+            Clipboard::memory(),
+        );
+        (held, live)
+    }
+
+    /// Waits until the program has printed a line with `needle` and is quiet.
+    fn printed(held: &Held, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !held.tail_lines(3).iter().any(|line| line.contains(needle)) {
+            assert!(Instant::now() < deadline, "no {needle}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    /// Answers the oldest search that waits.
+    fn answer(held: &Held, failed: bool) {
+        let (query, done) = held.asked.lock().unwrap().remove(0);
+        done((!failed).then(|| held.inner.terminal().search(&query)));
+    }
+
+    fn asked(held: &Held) -> usize {
+        held.asked.lock().unwrap().len()
+    }
+
+    /// The text of each highlighted run in the grid.
+    fn highlighted(live: &Live) -> Vec<String> {
+        let shown = live.shown.borrow();
+        let grid = shown.grid.as_ref().unwrap();
+        let mut runs = vec![String::new()];
+        for (cell, shown) in grid.cells().iter().zip(shown.snapshot.cells.iter()) {
+            if cell.background == cells::SEARCH_CURRENT || cell.background == cells::SEARCH_MATCH {
+                runs.last_mut().unwrap().push(shown.character);
+            } else if !runs.last().unwrap().is_empty() {
+                runs.push(String::new());
+            }
+        }
+        runs.retain(|run| !run.is_empty());
+        runs
+    }
+
+    /// Eighty lines, one `needle` among the last, then five more lines for
+    /// each line that is typed.
+    const FILLING: &str = "i=0; while [ $i -lt 70 ]; do echo row-$i; i=$((i+1)); done; \
+        echo needle; echo a; echo b; echo c; echo READY; \
+        while read x; do echo 1; echo 2; echo 3; echo 4; echo $x; done";
+
+    fn print_more(held: &Held, live: &Live, mark: &str) {
+        held.write_user(format!("{mark}\r").as_bytes()).unwrap();
+        printed(held, mark);
+        live.refresh();
+    }
+
+    #[test]
+    fn the_same_query_starts_at_most_every_200_ms_and_a_new_one_at_once() {
+        let (held, live) = held(FILLING);
+        let (wake, woken) = mpsc::channel();
+        live.set_waker(move || {
+            let _ = wake.send(());
+        });
+        live.set_search("needle");
+        assert_eq!(asked(&held), 1);
+        let started = Instant::now();
+        answer(&held, false);
+        live.refresh();
+
+        print_more(&held, &live, "one");
+        if started.elapsed() < Duration::from_millis(190) {
+            assert_eq!(asked(&held), 0, "too soon after the last search");
+        }
+        // The change is still searched, with no further output.
+        while asked(&held) == 0 {
+            woken.recv_timeout(Duration::from_secs(5)).expect("a wake");
+            live.refresh();
+        }
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!(asked(&held), 1);
+
+        // Output while a search is on its way starts no second one.
+        std::thread::sleep(Duration::from_millis(250));
+        print_more(&held, &live, "two");
+        assert_eq!(asked(&held), 1);
+
+        live.set_search("row");
+        assert_eq!(asked(&held), 2, "a new query does not wait");
+        live.end();
+    }
+
+    #[test]
+    fn a_long_search_makes_the_next_one_wait_longer() {
+        let (held, live) = held(FILLING);
+        live.set_search("needle");
+        std::thread::sleep(Duration::from_millis(300));
+        let answered = Instant::now();
+        answer(&held, false);
+        live.refresh();
+        print_more(&held, &live, "one");
+        // 300 ms of search: the next starts 900 ms after the last one did.
+        if answered.elapsed() < Duration::from_millis(500) {
+            assert_eq!(asked(&held), 0);
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        live.refresh();
+        assert_eq!(asked(&held), 1);
+        live.end();
+    }
+
+    #[test]
+    fn a_full_scrollback_moves_no_highlight_onto_another_line() {
+        let (held, live) = held(FILLING);
+        live.set_search("needle");
+        answer(&held, false);
+        live.refresh();
+        assert_eq!(highlighted(&live), ["needle"]);
+        // The lines move up in the full scrollback; no search has answered.
+        print_more(&held, &live, "one");
+        for run in highlighted(&live) {
+            assert_eq!(run, "needle");
+        }
+        // Next goes to where the match is now.
+        print_more(&held, &live, "two");
+        live.step_search(true);
+        assert!(live.shown.borrow().snapshot.text().contains("needle"));
+        assert_eq!(highlighted(&live), ["needle"]);
+        live.end();
+    }
+
+    #[test]
+    fn a_failed_search_keeps_the_last_result_and_a_new_query_shows_none() {
+        let (held, live) = held(FILLING);
+        live.set_search("needle");
+        answer(&held, false);
+        live.refresh();
+        assert_eq!(live.search_count(), (1, 1));
+        std::thread::sleep(Duration::from_millis(250));
+        print_more(&held, &live, "one");
+        answer(&held, true);
+        live.refresh();
+        assert_eq!(live.search_count(), (1, 1));
+        live.set_search("row");
+        answer(&held, true);
+        live.refresh();
+        assert_eq!(live.search_count(), (0, 0));
         live.end();
     }
 

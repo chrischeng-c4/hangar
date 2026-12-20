@@ -431,9 +431,31 @@ impl DaemonClient {
         }
     }
 
-    /// False when the daemon does not know the request.
-    pub fn scroll_to_position(&self, id: SessionId, pos: Position) -> io::Result<bool> {
-        self.optional(DaemonRequest::ScrollToPosition { id, pos })
+    /// [`crate::terminal::Terminal::scroll_to_match`] in the daemon. `None`
+    /// also when the daemon does not know the request.
+    pub fn scroll_to_match(
+        &self,
+        id: SessionId,
+        query: &str,
+        found: SearchMatch,
+    ) -> io::Result<Option<SearchMatch>> {
+        let request = DaemonRequest::ScrollToMatch {
+            id,
+            query: query.to_owned(),
+            found,
+        };
+        match self.request(request)? {
+            DaemonResponse::Found { found } => Ok(found),
+            DaemonResponse::Error { message } if message.starts_with("invalid request") => {
+                self.note_unsupported();
+                Ok(None)
+            }
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected scroll response: {other:?}"),
+            )),
+        }
     }
 
     /// False when the daemon does not know the request.
@@ -657,7 +679,7 @@ fn run_searches(client: &DaemonClient, id: SessionId, searches: &Mutex<Searches>
             };
             next
         };
-        done(client.search(id, &query).unwrap_or_default());
+        done(client.search(id, &query).ok());
     }
 }
 
@@ -788,8 +810,11 @@ impl SessionTransport for DaemonSessionTransport {
             .is_ok();
     }
 
-    fn scroll_to_position(&self, pos: Position) {
-        let _ = self.client.scroll_to_position(self.id, pos);
+    fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
+        self.client
+            .scroll_to_match(self.id, query, found)
+            .ok()
+            .flatten()
     }
 
     fn clear_scrollback(&self) -> bool {

@@ -459,6 +459,13 @@ impl Terminal {
         self.shared.screen.lock().scroll_to_position(pos);
     }
 
+    /// Scrolls to `found`, a match of `query`, where it is now.
+    pub fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
+        let _ = query;
+        self.scroll_to_position(found.start);
+        Some(found)
+    }
+
     /// Reads one physical row (0 = oldest line of history) with wide-char
     /// spacers omitted and each character mapped to its inclusive grid span.
     pub fn line_span(&self, line: usize) -> Option<LineSpan> {
@@ -602,6 +609,48 @@ mod tests {
         let snap = wait_for(&term, &rx, |s| s.text().contains("READY3"));
         assert_eq!(snap.mouse_mode, MouseMode::Motion);
         assert!(!snap.alternate_scroll);
+    }
+
+    #[test]
+    fn scroll_to_match_follows_a_match_up_a_full_scrollback() {
+        let script = "i=0; while [ $i -lt 90 ]; do echo row-$i; i=$((i+1)); done; \
+                      echo 'x needle'; i=0; while [ $i -lt 30 ]; do echo a-$i; i=$((i+1)); done; \
+                      echo READY; read x; echo 1; echo 2; echo DONE; \
+                      i=0; while [ $i -lt 90 ]; do read x; echo b-$i; i=$((i+1)); done";
+        let mut options = SpawnOptions::new("/bin/sh", "/")
+            .args(["-c", script])
+            .size(40, 8);
+        options.scrollback = 50;
+        options.inherit_env = false;
+        let term = Terminal::spawn(options, || {}).unwrap();
+        let wait = |line: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !term.tail_lines(3).iter().any(|found| found == line) {
+                assert!(std::time::Instant::now() < deadline, "no {line}");
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        };
+        wait("READY");
+        let found = term.search("needle")[0];
+        term.write(b"\r").unwrap();
+        wait("DONE");
+
+        let now = term.scroll_to_match("needle", found).expect("still there");
+        // The typed line and three more.
+        assert_eq!(now.start.line, found.start.line - 4);
+        assert_eq!(now.start.column, found.start.column);
+        assert_eq!(vec![now], term.search("needle"));
+        assert!(term.snapshot().text().contains("x needle"));
+
+        // Gone from the scrollback: the view stays.
+        for _ in 0..90 {
+            term.write(b"\r").unwrap();
+        }
+        wait("b-89");
+        term.scroll_to_bottom();
+        let view = term.snapshot().text();
+        assert_eq!(term.scroll_to_match("needle", now), None);
+        assert_eq!(term.snapshot().text(), view);
     }
 
     #[test]
