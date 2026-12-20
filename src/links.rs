@@ -653,9 +653,8 @@ fn url_end(line: &str, start: usize, scheme_len: usize) -> Option<usize> {
         if ends_address(c) {
             if in_host && !c.is_ascii() && !c.is_whitespace() {
                 // A full-width at sign always cuts a host into a possible other host.
-                let after = &line[at + c.len_utf8()..];
                 let cut_reads_as_host = c == '\u{FF20}'
-                    || (HOST_SEPARATOR_CUTS.contains(&c) && cut_run_reads_as_host(after));
+                    || (HOST_SEPARATOR_CUTS.contains(&c) && cut_run_reads_as_host(&line[at..]));
                 if !is_complete_host(&line[host_start..at]) || cut_reads_as_host {
                     return None;
                 }
@@ -727,29 +726,42 @@ fn is_ipv4(name: &str) -> bool {
         })
 }
 
-/// Whether the text after a cut in a host reads as the host going on. The text runs
-/// up to a blank, a control character, `<`, `>`, `"`, a backquote or other
-/// punctuation, and separators in it do not stop it. It reads as the host going
-/// on when it has a `.`, `/`, `:` or `@`, or a separator followed by an ASCII
-/// letter or digit.
+/// Whether the text from a cut in a host reads as the host going on. `run` starts
+/// at the cut character and runs up to a blank, a control character, `<`, `>`,
+/// `"`, a backquote or other punctuation; separators in it do not stop it. It
+/// reads as the host going on when it has a `.`, `/`, `:` or `@`, a hazard (see
+/// [`is_host_run_hazard`]), or a separator, the cut one included, that is followed
+/// by anything but CJK text, the end, or punctuation that ends an address. A
+/// separator followed by another separator is judged by that one (issue #129).
 fn cut_run_reads_as_host(run: &str) -> bool {
     for (idx, c) in run.char_indices() {
         if ends_address(c) && !HOST_SEPARATOR_CUTS.contains(&c) {
             break;
         }
-        if matches!(c, '.' | '/' | ':' | '@') {
+        if matches!(c, '.' | '/' | ':' | '@') || is_host_run_hazard(c) {
             return true;
         }
-        if HOST_SEPARATOR_CUTS.contains(&c)
-            && run[idx + c.len_utf8()..]
-                .chars()
-                .next()
-                .is_some_and(|next| next.is_ascii_alphanumeric())
-        {
-            return true;
+        if HOST_SEPARATOR_CUTS.contains(&c) {
+            let next = run[idx + c.len_utf8()..].chars().next();
+            if !next.is_none_or(|n| is_cjk_letter(n) || ends_address(n)) {
+                return true;
+            }
         }
     }
     false
+}
+
+/// Characters that a browser shows as something other than the plain text in a
+/// host run: full-width letters and digits, `%`, soft hyphens, zero-width and
+/// combining characters and variation selectors. A host run with one of them
+/// may be another host, so it opens nothing (issue #129).
+fn is_host_run_hazard(c: char) -> bool {
+    is_fullwidth_alnum(c)
+        || matches!(
+            c,
+            '%' | '\u{AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
+        || in_ranges(c, COMBINING_AND_SELECTOR_RANGES)
 }
 
 /// Whether `c` is in one of the `(first, last)` ranges.
@@ -1283,6 +1295,18 @@ const FULLWIDTH_ALNUM_RANGES: &[(char, char)] = &[
     ('\u{FF10}', '\u{FF19}'),
     ('\u{FF21}', '\u{FF3A}'),
     ('\u{FF41}', '\u{FF5A}'),
+];
+
+/// Combining marks and variation selectors: a browser shows them on the character
+/// before, so they make a host run hard to read (issue #129).
+const COMBINING_AND_SELECTOR_RANGES: &[(char, char)] = &[
+    ('\u{0300}', '\u{036F}'),
+    ('\u{1AB0}', '\u{1AFF}'),
+    ('\u{1DC0}', '\u{1DFF}'),
+    ('\u{20D0}', '\u{20FF}'),
+    ('\u{FE00}', '\u{FE0F}'),
+    ('\u{FE20}', '\u{FE2F}'),
+    ('\u{E0100}', '\u{E01EF}'),
 ];
 
 #[cfg(test)]
