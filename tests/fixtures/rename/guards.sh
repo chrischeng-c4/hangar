@@ -52,15 +52,23 @@ common_dir() {
     (cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
 }
 
-# Fails when <folder> is there and is no clone of the repository <repo>.
+same_repository() {
+    if [ -d "$1" ]; then
+        [ -d "$2" ] && [ "$(common_dir "$2")" = "$(common_dir "$1")" ]
+    else
+        [ "$2" = "$1" ]
+    fi
+}
+
+# Fails when <folder> is there and is no clone of <repo>: a folder with a
+# repository, or the address of one.
 require_clone_of() {
     local repo=$1 folder=$2 top origin
     [ -e "$folder" ] || return 0
     top=$(git -C "$folder" rev-parse --show-toplevel 2>/dev/null) &&
         [ "$top" = "$(cd "$folder" && pwd -P)" ] &&
         origin=$(git -C "$folder" config remote.origin.url) &&
-        [ -d "$origin" ] &&
-        [ "$(common_dir "$origin")" = "$(common_dir "$repo")" ] && return 0
-    echo "guard: $folder is not a clone of this repository" >&2
+        same_repository "$repo" "$origin" && return 0
+    echo "guard: $folder is not a clone of $repo" >&2
     return 1
 }

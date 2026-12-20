@@ -46,13 +46,15 @@ below_root() {
 cargo_in() {
     local clone=$1 name=$2
     shift 2
-    (cd "$clone" && CARGO_TARGET_DIR=/tmp/cargo-target/hangar-trial-$name CARGO_BUILD_JOBS=4 \
-        /usr/bin/lockf -k /tmp/hangar-cargo.lock "$HOME/.cargo/bin/cargo" "$@")
+    (cd "$clone" && CARGO_TARGET_DIR=/tmp/cargo-target/hangar-trial-$name CARGO_BUILD_JOBS=2 \
+        /usr/bin/lockf -k /tmp/hangar-cargo.lock nice -n 10 "$HOME/.cargo/bin/cargo" "$@")
 }
 
+# clone <folder name> <ref> [<repository>], this one unless one is given.
 clone() {
-    require_clone_of "$repo" "$work/$1"
-    [ -d "$work/$1" ] || git clone -q "$repo" "$work/$1"
+    local from=${3:-$repo}
+    require_clone_of "$from" "$work/$1"
+    [ -d "$work/$1" ] || git clone -q "$from" "$work/$1"
     git -C "$work/$1" checkout -q "$2"
     if [ -n "$(git -C "$work/$1" status --porcelain --untracked-files=no)" ]; then
         echo "guard: $work/$1 has changes" >&2
@@ -127,6 +129,15 @@ for line in open(sys.argv[1]):
         print(m["executable"])' "$work/window.json")
 [ -x "$window" ]
 
+# The old rush daemons and, as the new one, 0.7.1. "protocol-1" is the last
+# commit before `status` got `build` and the protocol.
+rush_address=https://github.com/chrischeng-c4/rush.git
+for pair in protocol-1:69cce19 0.3.2:v0.3.2 0.3.3:v0.3.3 0.7.0:v0.7.0 0.7.1:v0.7.1; do
+    version=${pair%:*}
+    clone "rush-$version" "${pair#*:}" "$rush_address"
+    waited cargo_in "$work/rush-$version" "rush-$version" build --release --locked --bin rush
+done
+
 probe
 real_daemons >"$work/real-before"
 
@@ -145,6 +156,17 @@ for pair in 0.3.0:030 0.6.2:062; do
     mkdir -p "$out/$version"
     find "$root/$version/out" -name '*.json' -exec cp {} "$out/$version/" \;
 done
+
+mkdir -p "$root/r/out" "$out/rush"
+cp "$fixtures/rush_trial.py" "$root/r/"
+for version in protocol-1 0.3.2 0.3.3 0.7.0 0.7.1; do
+    cp "/tmp/cargo-target/hangar-trial-rush-$version/release/rush" "$root/r/rush-$version"
+done
+for version in protocol-1 0.3.2 0.3.3 0.7.0; do
+    waited boxed_for "$home" "$python" -I -B "$root/r/rush_trial.py" "$root" "$version" \
+        "$root/r/rush-$version" "$root/r/rush-0.7.1" "$root/r/out" || status=1
+done
+find "$root/r/out" -name '*.json' -exec cp {} "$out/rush/" \;
 
 real_daemons >"$work/real-after"
 if cmp -s "$work/real-before" "$work/real-after"; then

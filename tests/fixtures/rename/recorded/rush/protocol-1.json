@@ -1,0 +1,73 @@
+{
+ "built_version": null,
+ "calls_before": 5,
+ "files_of_the_source": [
+  "daemon.lock",
+  "daemon.pid",
+  "rpc.fifo",
+  "rpc.sock",
+  "stats.json",
+  "telem.fifo",
+  "telem.sock",
+  "trial.log"
+ ],
+ "gate_limit_before": 7,
+ "import_after_the_stop": {
+  "calls": 5,
+  "gate_limit": 7,
+  "import": "ok",
+  "source_unchanged": true
+ },
+ "import_source": "runtime folder",
+ "import_while_it_runs": {
+  "calls": 0,
+  "gate_limit": 7,
+  "import": "locked"
+ },
+ "lock_held_while_running": true,
+ "peer_pid_is_daemon_pid": true,
+ "pid_file_is_daemon_pid": true,
+ "protocol_version": null,
+ "sigterm": {
+  "gone_after_ms": 3.4,
+  "lock_free": true
+ },
+ "status_keys": [
+  "blocked_calls",
+  "daemon_pid",
+  "estimated_saved_cpu_us",
+  "fallback_bash_calls",
+  "fallback_sh_calls",
+  "fallback_zsh_calls",
+  "gate_active",
+  "gate_limit",
+  "gate_queued",
+  "m1_no_shell_pct",
+  "m2_inproc_pct",
+  "ok",
+  "rush_daemon_calls",
+  "rush_ext_calls",
+  "rush_inproc_calls",
+  "sessions",
+  "top_fallbacks",
+  "top_forms",
+  "total_calls",
+  "total_cpu_us",
+  "total_gate_wait_us",
+  "total_wall_us",
+  "uptime_secs"
+ ],
+ "upgrade": {
+  "gone": false,
+  "prepare": {
+   "error": "unknown op",
+   "ok": false
+  },
+  "prepare_at_once": {
+   "error": "unknown op",
+   "ok": false
+  },
+  "shutdown": null
+ },
+ "version": "protocol-1"
+}

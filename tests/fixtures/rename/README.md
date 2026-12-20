@@ -30,6 +30,24 @@ makes them again.
 In the recordings `@CASE@` and `@ROOT@` stand for folders of the run. Process
 ids, tab ids made by the run and times differ from run to run.
 
+## The old rush daemons (`recorded/rush/`)
+
+`rush_trial.py` starts an old daemon with its folder below the trial folder,
+gives it some calls and a gate limit, stops it, and lets rush 0.7.1 import its
+records. `protocol-1` is commit `69cce19` (version 0.2.0), the last one before
+`status` got `build`: a daemon of that age can still run after many installs.
+
+| | protocol-1 | 0.3.2, 0.3.3, 0.7.0 |
+| --- | --- | --- |
+| `status.build.protocol_version` | no `build` | 2 |
+| `prepare_upgrade` | refused | accepted after 10 s without work |
+| Records | `stats.json` in the runtime folder | `state/` |
+| Import while it runs | `locked` | `locked` |
+| Import after its stop | `ok` | `ok` |
+
+So what counts is `status`, not the version number. Section 4.5 of
+`docs/rename.md` says that protocol 2 begins with v0.3.3; 0.3.2 has it too.
+
 ## What a move changed
 
 `compare.py <before> <after>` names each difference in tabs, pins, order,
