@@ -1,0 +1,25 @@
+{
+  "daemon": "0.6.2",
+  "foreground_job_ignores_sighup": {
+    "gone_after_ms": {
+      "foreground_job_ignores_sighup": 506.9
+    },
+    "lives_on_after_10s": [],
+    "survivors": {}
+  },
+  "ignores_sighup": {
+    "gone_after_ms": {
+      "ignores_sighup": 507.3
+    },
+    "lives_on_after_10s": [],
+    "survivors": {}
+  },
+  "plain": {
+    "gone_after_ms": {
+      "plain": 1.3
+    },
+    "lives_on_after_10s": [],
+    "survivors": {}
+  },
+  "stopped_by": "close_session"
+}

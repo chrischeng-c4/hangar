@@ -1,0 +1,32 @@
+{
+  "daemon": "0.6.2",
+  "daemon_runs": true,
+  "data_folder_after": [
+    "workspaces.json"
+  ],
+  "file_after": {
+    "claude_ids": 30,
+    "pinned_tabs": 0,
+    "pinned_workspaces": 0,
+    "tab_settings": 0,
+    "tabs": 40,
+    "version": 1,
+    "workspaces": 4
+  },
+  "file_before": {
+    "claude_ids": 30,
+    "pinned_tabs": 8,
+    "pinned_workspaces": 2,
+    "tab_settings": 4,
+    "tabs": 40,
+    "version": 1,
+    "workspaces": 4
+  },
+  "first_window_resumes": 30,
+  "old_file": "missing",
+  "resume_typed": 0,
+  "resume_typed_for_saved_ids": 0,
+  "resume_typed_twice": 0,
+  "sessions_after": 31,
+  "sessions_before": 31
+}
