@@ -1280,3 +1280,30 @@ fn the_recorded_foreground_groups_are_listed() {
 fn status_of_daemon(pid: u32, session: Value) -> DaemonStatus {
     serde_json::from_value(status_json(pid, vec![session], vec![])).unwrap()
 }
+
+#[test]
+fn the_start_time_that_claude_writes_in_utc_is_the_same_start() {
+    let (mut table, status) = one_tab();
+    let scratch = Scratch::new();
+    table.of(2000).started_us = 1_800_000_000_000_000;
+    write(
+        &scratch.0.join("home/.claude/sessions/2000.json"),
+        r#"{"kind":"bg","procStart":"Fri Jan 15 08:00:00 2027"}"#,
+    );
+    let list = stop_list(&scratch.old(), DAEMON_PID, &status, &table).unwrap();
+    assert!(list.excluded.iter().any(|e| e.pid == 2000));
+}
+
+#[test]
+fn a_folder_that_is_not_utf_8_is_matched_by_its_bytes() {
+    use std::os::unix::ffi::OsStringExt;
+    let folder = PathBuf::from(std::ffi::OsString::from_vec(b"/a\xff".to_vec()));
+    let mut file = document(vec![saved_workspace("home", &["/a"])]);
+    file["workspaces"][0]["tabs"][0]["folder"] = json!({ "bytes": b"/a\xff".to_vec() });
+    let mut status = status(
+        vec![session(1, "home", "/x")],
+        vec![laid("home", &[("/a", Some(1))])],
+    );
+    status.layout.as_mut().unwrap().workspaces[0].tabs[0].folder = Some(folder);
+    assert_eq!(pairs(&match_tabs(&file, &status)), [(0, 0, 1)].into());
+}
