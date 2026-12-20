@@ -182,11 +182,16 @@ impl Env {
         write_executable(
             &self.home.join(".cargo/bin/cargo"),
             r##"#!/bin/bash
+fd9_is_lock() {
+  lock_ino="$(stat -f %i "$TEST_LOCK_FILE" 2>/dev/null)"
+  fd_ino="$(stat -L -f %i /dev/fd/9 2>/dev/null)"
+  [ -n "$lock_ino" ] && [ "$lock_ino" = "$fd_ino" ]
+}
 case "$1" in
   metadata) echo '{}'; exit 0 ;;
   build)
     echo "$PWD $*" >> "$HOME/cargo.log"
-    if [ -e /dev/fd/9 ]; then echo "cargo fd9 open" >> "$HOME/cargo.log"; fi ;;
+    if fd9_is_lock; then echo "cargo fd9 open" >> "$HOME/cargo.log"; fi ;;
   *) exit 0 ;;
 esac
 target=""
@@ -227,6 +232,7 @@ exit 0
             .env("HANGAR_DIR", &self.hangar)
             .env("RUSH_REMOTE", &self.rush)
             .env("HANGAR_RUSH_CACHE", &self.cache)
+            .env("TEST_LOCK_FILE", self.cache.join(".lock"))
             .env("HANGAR_TARGET_DIR", self.scratch.0.join("target-hangar"))
             .env("RUSH_TARGET_DIR", self.scratch.0.join("target-rush"))
             .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test");
@@ -1090,20 +1096,65 @@ fn an_interrupted_clone_does_not_block_the_next_install() {
     );
 }
 
+/// Makes the `git` stub that logs each call made while descriptor 9 is the
+/// lock file, then runs the real git. Another file on descriptor 9 is not the lock.
+/// The lock path is written into the stub: the Rush git calls run under `env -i`,
+/// which drops the variables of the script.
+fn write_git_probe(env: &Env, log: &Path) {
+    write_executable(
+        &env.stub_bin().join("git"),
+        &format!(
+            "#!/bin/sh\nlock_ino=\"$(stat -f %i '{}' 2>/dev/null)\"\nfd_ino=\"$(stat -L -f %i /dev/fd/9 2>/dev/null)\"\nif [ -n \"$lock_ino\" ] && [ \"$lock_ino\" = \"$fd_ino\" ]; then echo \"open: $*\" >> '{}'; fi\nexec '{}' \"$@\"\n",
+            env.cache.join(".lock").display(),
+            log.display(),
+            real_git().display()
+        ),
+    );
+}
+
+/// Runs `cmd` by a shell that opens `file` as descriptor 9 first, so the
+/// program starts with that descriptor, as a process of the caller might.
+fn with_open_descriptor_9(cmd: Command, file: &Path) -> Command {
+    let mut wrapped = Command::new("/bin/sh");
+    wrapped
+        .arg("-c")
+        .arg("exec 9>\"$1\"; shift; exec \"$@\"")
+        .arg("sh")
+        .arg(file)
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => wrapped.env(key, value),
+            None => wrapped.env_remove(key),
+        };
+    }
+    wrapped
+}
+
 #[test]
 fn git_does_not_inherit_the_lock() {
     let env = Env::new("git-fd");
     env.write_pair("v0.3.3", &env.commits[0]);
     let log = env.scratch.0.join("git-fd.log");
-    write_executable(
-        &env.stub_bin().join("git"),
-        &format!(
-            "#!/bin/sh\nif [ -e /dev/fd/9 ]; then echo \"open: $*\" >> '{}'; fi\nexec '{}' \"$@\"\n",
-            log.display(),
-            real_git().display()
-        ),
-    );
+    write_git_probe(&env, &log);
     assert_ok(&env.prepare(&[]));
+    let seen = fs::read_to_string(&log).unwrap_or_default();
+    assert!(!seen.contains("open:"), "git inherited the lock:\n{seen}");
+}
+
+#[test]
+fn the_script_started_with_an_unrelated_descriptor_9_is_not_taken_for_the_lock() {
+    let env = Env::new("fd9-unrelated");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let log = env.scratch.0.join("fd9-unrelated.log");
+    write_git_probe(&env, &log);
+    let unrelated = env.scratch.0.join("unrelated");
+    fs::write(&unrelated, "not the lock\n").expect("write unrelated file");
+    let output = with_open_descriptor_9(env.command(&["--prepare-rush"], &[]), &unrelated)
+        .output()
+        .expect("run bundle-app.sh");
+    assert_ok(&output);
     let seen = fs::read_to_string(&log).unwrap_or_default();
     assert!(!seen.contains("open:"), "git inherited the lock:\n{seen}");
 }
