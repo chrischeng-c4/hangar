@@ -2,6 +2,7 @@
 //! the tabs. It reads only what every protocol has (`status` and `shutdown`)
 //! and the saved file, and it changes neither until the user confirms.
 
+use crate::names::{CLI, DAEMON};
 use std::cell::{Cell, RefCell};
 use std::io::{self, ErrorKind};
 use std::os::unix::net::UnixStream;
@@ -96,7 +97,7 @@ pub(crate) fn stop(socket: &Path) -> Result<(), String> {
     if gone(socket) {
         return Ok(());
     }
-    let failed = |err: std::io::Error| format!("Could not stop hangard: {err}");
+    let failed = |err: std::io::Error| format!("Could not stop {DAEMON}: {err}");
     let deadline = Instant::now() + STOP_TIMEOUT;
     let sent = DaemonClient::connect_any_version(socket).and_then(|client| client.shutdown());
     // A refusal is final. A lost or late answer is not: a daemon that is busy
@@ -109,7 +110,12 @@ pub(crate) fn stop(socket: &Path) -> Result<(), String> {
     }
     while socket.exists() {
         if Instant::now() >= deadline {
-            return Err("Could not stop hangard: it is still running. Try again.".to_owned());
+            return Err(concat!(
+                "Could not stop ",
+                crate::names::daemon!(),
+                ": it is still running. Try again."
+            )
+            .to_owned());
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -130,7 +136,7 @@ pub(crate) fn relaunch() {
         None => Command::new(&exe).args(std::env::args_os().skip(1)).spawn(),
     };
     if let Err(err) = started {
-        eprintln!("hangar: could not reopen: {err}");
+        eprintln!("{CLI}: could not reopen: {err}");
     }
 }
 
@@ -148,7 +154,7 @@ type SaveIds =
     std::sync::Arc<dyn Fn(&Path, Option<&Path>) -> Result<Vec<String>, String> + Send + Sync>;
 
 fn save_ids(socket: &Path, file: Option<&Path>) -> Result<Vec<String>, String> {
-    let file = file.ok_or("Hangar cannot find its saved tabs")?;
+    let file = file.ok_or(concat!(crate::names::app!(), " cannot find its saved tabs"))?;
     crate::claude_scan::save_claude_ids(socket, file, crate::stop_check::MAX_WAIT)
 }
 
@@ -164,7 +170,7 @@ fn app_with(
         saved: file.as_deref().and_then(saved_tabs),
     };
     WeaveApp::new(wake, move |cx| {
-        cx.title("Hangar · Daemon update required");
+        cx.title(concat!(crate::names::app!(), " · Daemon update required"));
         let close: Close = Rc::default();
         let attached = Rc::clone(&close);
         cx.attach_queue(move |queue: Queue<Action>| {
@@ -231,7 +237,7 @@ fn app_with(
                         doubt: true,
                     }),
                     Err(err) => {
-                        eprintln!("hangar: could not check the Claude sessions: {err}");
+                        eprintln!("{CLI}: could not check the Claude sessions: {err}");
                         Check::Failed
                     }
                 };
@@ -407,7 +413,10 @@ pub(crate) fn stop_dialog(
             }
         }
         None => lines.push(text(
-            "Hangar could not read the saved tabs, so it cannot tell which ones resume.",
+            concat!(
+                crate::names::app!(),
+                " could not read the saved tabs, so it cannot tell which ones resume."
+            ),
             13.,
             ON_SURFACE_VARIANT,
         )),
@@ -493,7 +502,7 @@ fn view(
             ),
         ),
         None => (
-            "Hangar could not count your tabs. They are still running, and closing this window does not stop them.".to_owned(),
+            concat!(crate::names::app!(), " could not count your tabs. They are still running, and closing this window does not stop them.").to_owned(),
             "Updating stops all of them. Running commands and agent turns end.".to_owned(),
         ),
     };
@@ -517,9 +526,22 @@ fn view(
                 )],
             )],
         ),
-        medium("Hangar needs a matching version of hangard", 22., ON_SURFACE),
+        medium(
+            concat!(
+                crate::names::app!(),
+                " needs a matching version of ",
+                crate::names::daemon!()
+            ),
+            22.,
+            ON_SURFACE,
+        ),
         text(
-            "Hangar was updated, but the service that runs your tabs (hangard) is still the previous version.",
+            concat!(
+                crate::names::app!(),
+                " was updated, but the service that runs your tabs (",
+                crate::names::daemon!(),
+                ") is still the previous version."
+            ),
             14.,
             ON_SURFACE_VARIANT,
         ),
@@ -561,7 +583,11 @@ fn view(
             )
         },
         text(
-            "Afterwards Hangar reopens your tabs. A tab with a saved Claude session ID runs claude --resume.",
+            concat!(
+                "Afterwards ",
+                crate::names::app!(),
+                " reopens your tabs. A tab with a saved Claude session ID runs claude --resume."
+            ),
             12.,
             ON_SURFACE_VARIANT,
         ),
@@ -573,7 +599,11 @@ fn view(
     ];
     if now.stopping {
         body.push(text(
-            "Stopping hangard… This can take up to 30 seconds.",
+            concat!(
+                "Stopping ",
+                crate::names::daemon!(),
+                "… This can take up to 30 seconds."
+            ),
             13.,
             PRIMARY,
         ));
@@ -600,7 +630,7 @@ fn view(
         ));
     }
     View::new(
-        Node::new(Role::Window, "Hangar update")
+        Node::new(Role::Window, concat!(crate::names::app!(), " update"))
             .id("window")
             .styled(
                 Style::column()
@@ -628,7 +658,7 @@ pub(crate) enum Unreachable {
 pub(crate) fn silence(error: &io::Error) -> String {
     match error.kind() {
         ErrorKind::WouldBlock | ErrorKind::TimedOut => format!(
-            "hangard did not answer within {} seconds.",
+            "{DAEMON} did not answer within {} seconds.",
             CLIENT_IO_TIMEOUT.as_secs()
         ),
         _ => error.to_string(),
@@ -638,17 +668,30 @@ pub(crate) fn silence(error: &io::Error) -> String {
 impl Unreachable {
     fn heading(self) -> &'static str {
         match self {
-            Self::RestartFailed => "Hangar did not restart",
-            _ => "Hangar cannot reach hangard",
+            Self::RestartFailed => concat!(crate::names::app!(), " did not restart"),
+            _ => concat!(
+                crate::names::app!(),
+                " cannot reach ",
+                crate::names::daemon!()
+            ),
         }
     }
 
     /// The title of the window.
     fn title(self) -> &'static str {
         match self {
-            Self::Silent => "Hangar · hangard does not answer",
-            Self::Refused => "Hangar · cannot reach hangard",
-            Self::RestartFailed => "Hangar · restart did not finish",
+            Self::Silent => concat!(
+                crate::names::app!(),
+                " · ",
+                crate::names::daemon!(),
+                " does not answer"
+            ),
+            Self::Refused => concat!(
+                crate::names::app!(),
+                " · cannot reach ",
+                crate::names::daemon!()
+            ),
+            Self::RestartFailed => concat!(crate::names::app!(), " · restart did not finish"),
         }
     }
 
@@ -656,16 +699,30 @@ impl Unreachable {
     fn explanation(self) -> &'static [&'static str] {
         match self {
             Self::Silent => &[
-                "The service that runs your tabs (hangard) is there but does not answer.",
+                concat!(
+                    "The service that runs your tabs (",
+                    crate::names::daemon!(),
+                    ") is there but does not answer."
+                ),
                 "Nothing was started or stopped. Your tabs may still be running.",
             ],
             Self::Refused => &[
-                "Something else uses the address of the service that runs your tabs (hangard), \
-                 so Hangar did not connect.",
+                concat!(
+                    "Something else uses the address of the service that runs your tabs (",
+                    crate::names::daemon!(),
+                    "), \
+                 so ",
+                    crate::names::app!(),
+                    " did not connect."
+                ),
                 "Nothing was started or stopped.",
             ],
             Self::RestartFailed => &[
-                "The previous Hangar window did not close, so this window did not open your tabs.",
+                concat!(
+                    "The previous ",
+                    crate::names::app!(),
+                    " window did not close, so this window did not open your tabs."
+                ),
                 "Nothing was started or stopped. Your tabs are still running.",
             ],
         }
@@ -729,12 +786,14 @@ pub(crate) fn unreachable(
                 ),
             ];
             View::new(
-                Node::new(Role::Window, "Hangar").id("window").styled(
-                    Style::column()
-                        .background(SURFACE)
-                        .align(Align::Center)
-                        .justify(Align::Center),
-                ),
+                Node::new(Role::Window, crate::names::APP)
+                    .id("window")
+                    .styled(
+                        Style::column()
+                            .background(SURFACE)
+                            .align(Align::Center)
+                            .justify(Align::Center),
+                    ),
             )
             .children([group(
                 "",

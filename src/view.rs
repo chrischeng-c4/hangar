@@ -277,12 +277,14 @@ pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
         .shrink_to_fit_height();
     let body = View::new(body).children([sidebar(app, state, ui), main_area(app, state, ui)]);
     View::new(
-        Node::new(Role::Window, "hangar").id("window").styled(
-            Style::column()
-                .clip(true)
-                .background(SURFACE)
-                .foreground(ON_SURFACE),
-        ),
+        Node::new(Role::Window, crate::names::CLI)
+            .id("window")
+            .styled(
+                Style::column()
+                    .clip(true)
+                    .background(SURFACE)
+                    .foreground(ON_SURFACE),
+            ),
     )
     .children(
         [top_bar(app, state, ui), body]
@@ -347,7 +349,7 @@ fn new_workspace_button(state: Shared, ui: &Ui) -> V {
 
 /// The window keeps the title bar of macOS, so this has no window controls.
 fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
-    let title = app.current().map_or("hangar", |w| w.name.as_str());
+    let title = app.current().map_or(crate::names::CLI, |w| w.name.as_str());
     let mut left_items: Vec<V> = if let Some(current_ws) = app.current() {
         let can_move_up = app.can_move_workspace(app.selected, -1);
         let can_move_down = app.can_move_workspace(app.selected, 1);
@@ -414,8 +416,8 @@ fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
             [],
         );
         let badge = View::new(
-            Node::new(Role::Group, "hangard • live")
-                .id("hangard-badge")
+            Node::new(Role::Group, concat!(crate::names::daemon!(), " • live"))
+                .id(concat!(crate::names::daemon!(), "-badge"))
                 .styled(
                     Style::row()
                         .height(Length::Px(24.))
@@ -425,7 +427,12 @@ fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
                         .background(SURFACE_HIGH),
                 ),
         )
-        .children([pad(8.), dot, mono("hangard • live", 11., DONE), pad(8.)]);
+        .children([
+            pad(8.),
+            dot,
+            mono(concat!(crate::names::daemon!(), " • live"), 11., DONE),
+            pad(8.),
+        ]);
         left_items.push(pad(6.));
         left_items.push(badge);
     }

@@ -2,6 +2,7 @@
 //! only this file. The colors are those of the design system "Hangar
 //! Material Dark".
 
+use crate::names::CLI;
 use std::path::PathBuf;
 
 use surface::Color;
@@ -166,9 +167,7 @@ fn without_ligatures(font: &[u8]) -> Vec<u8> {
         }
     }
     if !found {
-        eprintln!(
-            "hangar: a terminal font has no GSUB calt feature; ligatures were not turned off"
-        );
+        eprintln!("{CLI}: a terminal font has no GSUB calt feature; ligatures were not turned off");
     }
     font
 }

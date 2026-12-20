@@ -6,6 +6,7 @@
 //! or `glab`, started with an argument list, on worker threads with a cache,
 //! a limit on the request rate and a timeout.
 
+use crate::names::CLI;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -450,7 +451,7 @@ impl Drop for Cleanup {
 /// program started, and that keeps the output open, then cannot hold the result.
 fn create_output_file(name: &str) -> Option<(PathBuf, File)> {
     let n = RUN_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let path = std::env::temp_dir().join(format!("hangar-pr-{}-{n}-{name}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("{CLI}-pr-{}-{n}-{name}", std::process::id()));
     let file = OpenOptions::new()
         .write(true)
         .read(true)

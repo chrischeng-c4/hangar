@@ -4,6 +4,7 @@
 //! Dropping [`DaemonSessionTransport`] or [`DaemonClient`] closes only the UDS
 //! client connection and NEVER sends `SIGHUP` or terminates daemon-owned PTYs.
 
+use crate::names::{CLI, DAEMON};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -63,7 +64,7 @@ impl RpcConn {
         if count == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "hangard closed RPC connection",
+                concat!(crate::names::daemon!(), " closed RPC connection"),
             ));
         }
         serde_json::from_str(line.trim())
@@ -232,15 +233,15 @@ impl DaemonClient {
 
     pub(crate) fn pipeline(&self, request: crate::hive::Request) -> io::Result<serde_json::Value> {
         // A tab's identity means nothing to another instance's daemon.
-        let owned = crate::is_tab_owner(&self.socket_path, "HANGAR_TAB_PTY_SOCKET");
-        let origin = if owned && std::env::var_os("HANGAR_PROFILE_ID").is_some() {
+        let owned = crate::is_tab_owner(&self.socket_path, crate::names::var!("TAB_PTY_SOCKET"));
+        let origin = if owned && std::env::var_os(crate::names::var!("PROFILE_ID")).is_some() {
             Some(crate::profiles::Binding::from_env().map_err(io::Error::other)?)
         } else {
             None
         };
         let caller = if origin.is_some() {
             Some(
-                std::env::var("HANGAR_SESSION_ID")
+                std::env::var(crate::names::var!("SESSION_ID"))
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| io::Error::other("Missing pipeline caller"))?,
@@ -258,16 +259,28 @@ impl DaemonClient {
         caller: Option<SessionId>,
     ) -> io::Result<serde_json::Value> {
         match self.request(DaemonRequest::Pipeline {
-            caller,binding,
+            caller,
+            binding,
             request: Box::new(request),
         })? {
             DaemonResponse::Pipeline { value } => Ok(value),
-            DaemonResponse::Error { message } if message.contains("unknown variant") && message.contains("pipeline") =>
-                Err(io::Error::other("This hangard predates Hive. Save active sessions before restarting it, or use a separate HANGAR_PTY_SOCKET.")),
+            DaemonResponse::Error { message }
+                if message.contains("unknown variant") && message.contains("pipeline") =>
+            {
+                Err(io::Error::other(concat!(
+                    "This ",
+                    crate::names::daemon!(),
+                    " predates Hive. Save active sessions before restarting it, or use a separate ",
+                    crate::names::var_prefix!(),
+                    "PTY_SOCKET."
+                )))
+            }
             DaemonResponse::Error { message } => Err(io::Error::other(message)),
-            _ => Err(io::Error::other(
-                "Unexpected Hive response. Update hangard.",
-            )),
+            _ => Err(io::Error::other(concat!(
+                "Unexpected Hive response. Update ",
+                crate::names::daemon!(),
+                "."
+            ))),
         }
     }
 
@@ -483,7 +496,7 @@ impl DaemonClient {
             .search_failure_noted
             .swap(true, std::sync::atomic::Ordering::Relaxed);
         if first {
-            eprintln!("hangar: a search in hangard failed: {error}");
+            eprintln!("{CLI}: a search in {DAEMON} failed: {error}");
         }
         first
     }
@@ -494,7 +507,7 @@ impl DaemonClient {
             .unsupported_noted
             .swap(true, std::sync::atomic::Ordering::Relaxed);
         if first {
-            eprintln!("hangar: this hangard cannot search or clear the scrollback");
+            eprintln!("{CLI}: this {DAEMON} cannot search or clear the scrollback");
         }
         first
     }

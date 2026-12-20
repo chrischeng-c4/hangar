@@ -42,7 +42,10 @@ fn reason(prompt: Prompt) -> Option<&'static str> {
         Prompt::Typed => "something is typed at the prompt; press Enter or Ctrl+C",
         Prompt::Unsure | Prompt::Refused => "the prompt is not ready",
         Prompt::Ended => "the shell has ended",
-        Prompt::Unsupported => "the background session is from an older Hangar",
+        Prompt::Unsupported => concat!(
+            "the background session is from an older ",
+            crate::names::app!()
+        ),
     })
 }
 

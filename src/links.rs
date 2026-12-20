@@ -497,7 +497,7 @@ pub fn open_target(target: &LinkTarget) {
 /// The program that opens addresses and files: `/usr/bin/open`, or
 /// `HANGAR_OPEN_PROGRAM` when it is set, as the tests do.
 pub(crate) fn open_program() -> PathBuf {
-    std::env::var_os("HANGAR_OPEN_PROGRAM")
+    std::env::var_os(crate::names::var!("OPEN_PROGRAM"))
         .filter(|path| !path.is_empty())
         .map_or_else(|| PathBuf::from("/usr/bin/open"), PathBuf::from)
 }

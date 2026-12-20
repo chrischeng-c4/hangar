@@ -1,6 +1,7 @@
 //! The session that runs a real program: its terminal, what the window shows
 //! of it, and the keyboard, pointer and clipboard that drive it.
 
+use crate::names::CLI;
 use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1017,7 +1018,7 @@ impl Live {
             px(fit.cell.width),
             px(fit.cell.height),
         ) {
-            eprintln!("hangar: cannot resize the terminal: {error}");
+            eprintln!("{CLI}: cannot resize the terminal: {error}");
         }
         self.refresh();
         let changed = self.shown.borrow().snapshot.size != before;
@@ -1067,7 +1068,7 @@ impl Live {
         }
         if cmd.len() > INPUT_LIMIT - PASTE_MARKS - 4 {
             eprintln!(
-                "hangar: command not run: {} bytes are more than the {INPUT_LIMIT} limit",
+                "{CLI}: command not run: {} bytes are more than the {INPUT_LIMIT} limit",
                 cmd.len()
             );
             self.focus();
@@ -1104,9 +1105,12 @@ impl Live {
         if cmd
             .split_ascii_whitespace()
             .take(3)
-            .eq(["hangar", "tty", "--"])
+            .eq([crate::names::CLI, "tty", "--"])
         {
-            let args = cmd.trim_start().strip_prefix("hangar").unwrap_or(cmd);
+            let args = cmd
+                .trim_start()
+                .strip_prefix(crate::names::CLI)
+                .unwrap_or(cmd);
             self.run_bang_command(&format!("{}{args}", crate::instance_name()));
             return;
         }
@@ -1124,7 +1128,7 @@ impl Live {
     pub fn copy_bang_command(&self, cmd: &str) {
         if !cmd.is_empty() {
             if let Err(error) = self.clipboard.set_text(&links::visible_copy(cmd)) {
-                eprintln!("hangar: {error}");
+                eprintln!("{CLI}: {error}");
             }
         }
         self.focus();
@@ -1141,7 +1145,7 @@ impl Live {
             return;
         }
         if let Err(error) = self.clipboard.set_text(&text) {
-            eprintln!("hangar: {error}");
+            eprintln!("{CLI}: {error}");
         }
     }
 
@@ -1150,7 +1154,7 @@ impl Live {
             // Refused before it is copied again: the terminal cannot take it.
             Ok(Some(text)) if text.len() > INPUT_LIMIT - PASTE_MARKS => {
                 eprintln!(
-                    "hangar: not pasted: {} bytes are more than the {INPUT_LIMIT} a paste takes",
+                    "{CLI}: not pasted: {} bytes are more than the {INPUT_LIMIT} a paste takes",
                     text.len()
                 );
             }
@@ -1160,7 +1164,7 @@ impl Live {
                 self.send(&input::paste_for_app(&text, bracketed, claude_code));
             }
             Ok(_) => {}
-            Err(error) => eprintln!("hangar: {error}"),
+            Err(error) => eprintln!("{CLI}: {error}"),
         }
     }
 
@@ -2018,7 +2022,7 @@ impl Live {
             10.,
             action(move || {
                 if let Err(error) = live.clipboard.set_text(&text) {
-                    eprintln!("hangar: {error}");
+                    eprintln!("{CLI}: {error}");
                 }
                 live.focus();
             }),

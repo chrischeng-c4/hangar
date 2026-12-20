@@ -1,3 +1,4 @@
+use hangar::names::{CLI, DAEMON};
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -37,7 +38,7 @@ fn main() -> ExitCode {
     match run_gui(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("hangar: {err}");
+            eprintln!("{CLI}: {err}");
             ExitCode::FAILURE
         }
     }
@@ -80,7 +81,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
             let server = match DaemonServer::start(&socket) {
                 Ok(server) => server,
                 Err(err) => {
-                    eprintln!("hangard: failed to start at {}: {err}", socket.display());
+                    eprintln!("{DAEMON}: failed to start at {}: {err}", socket.display());
                     return ExitCode::FAILURE;
                 }
             };
@@ -105,7 +106,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
         "status" => match DaemonClient::connect_any_version(&socket).and_then(|c| c.status()) {
             Ok(status) => {
                 println!(
-                    "hangard running (pid={}, protocol={}, uptime={}s, sessions={}, socket={})",
+                    "{DAEMON} running (pid={}, protocol={}, uptime={}s, sessions={}, socket={})",
                     status.daemon_pid,
                     status.protocol_version,
                     status.uptime_secs,
@@ -118,7 +119,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 if hangar::peer::refused(&err) {
                     eprintln!("{err}");
                 } else {
-                    eprintln!("hangard not running at {}: {err}", socket.display());
+                    eprintln!("{DAEMON} not running at {}: {err}", socket.display());
                 }
                 ExitCode::FAILURE
             }
@@ -129,20 +130,20 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 while socket.exists() && std::time::Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                println!("hangard stopped ({})", socket.display());
+                println!("{DAEMON} stopped ({})", socket.display());
                 ExitCode::SUCCESS
             }
             Err(err) => {
                 if hangar::peer::refused(&err) {
                     eprintln!("{err}");
                 } else {
-                    eprintln!("hangard stop failed at {}: {err}", socket.display());
+                    eprintln!("{DAEMON} stop failed at {}: {err}", socket.display());
                 }
                 ExitCode::FAILURE
             }
         },
         _ => {
-            eprintln!("Usage: hangar daemon <serve|status|stop> [--socket <path>]");
+            eprintln!("Usage: {CLI} daemon <serve|status|stop> [--socket <path>]");
             ExitCode::from(2)
         }
     }
@@ -169,7 +170,7 @@ fn run_gui(args: &[String]) -> Result<(), HostError> {
         .map(|pair| pair[1].as_str());
     let arrival_failed = hangar::prepare_restart(token, std::env::var_os("HOME")).err();
     if let Some(reason) = &arrival_failed {
-        eprintln!("hangar: {reason}");
+        eprintln!("{CLI}: {reason}");
     }
     let pty_socket = default_pty_socket_path();
     let mut config = HostConfig::new(options).with_left_option_as_meta();

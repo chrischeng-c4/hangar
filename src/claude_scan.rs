@@ -16,6 +16,7 @@
 //! be asked: a stopped or lost daemon ends the shells, and that is not Claude
 //! ending.
 
+use crate::names::DAEMON;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -414,7 +415,7 @@ pub(crate) fn save_claude_ids(
         let run = || {
             let status = DaemonClient::connect_any_version(&socket)
                 .and_then(|client| client.status())
-                .map_err(|e| format!("cannot ask hangard: {e}"))?;
+                .map_err(|e| format!("cannot ask {DAEMON}: {e}"))?;
             let default = claude_session::default_sessions_dir().ok_or("HOME is not set")?;
             let table: Table = Arc::new(claude_session::list_pid_ppid);
             save_ids(&status, &file, &default, table)

@@ -1,6 +1,7 @@
 //! Git never checks out or commits in the caller's checkout. Each write worker
 //! produces a commit on a detached worktree. Combine these with merge-tree, so
 //! a conflict cannot leave the source checkout in the middle of a merge.
+use crate::names::CLI;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -36,7 +37,7 @@ fn observe_in(
             "-c",
             "commit.gpgSign=false",
             "-c",
-            "user.name=Hangar Hive",
+            concat!("user.name=", crate::names::app!(), " Hive"),
             "-c",
             "user.email=hive@localhost",
             "-c",
@@ -307,7 +308,7 @@ pub fn integrate(project: &Path, current: &str, start: &str, commit: &str) -> Re
 /// integration ahead of `head`. Only this run writes the ref. Accept a value
 /// that descends from the saved head, and refuse anything else.
 pub fn pin(project: &Path, run: &str, base: &str, head: &str, commit: &str) -> Result<()> {
-    let reference = format!("refs/hangar/hive/{run}");
+    let reference = format!("refs/{CLI}/hive/{run}");
     let expected = if head == base { "" } else { head };
     let Err(reason) = git(project, &["update-ref", &reference, commit, expected]) else {
         return Ok(());

@@ -23,11 +23,14 @@ struct Request {
 }
 
 pub(crate) fn run(socket: &Path, argv: Vec<String>) -> Result<(&'static str, i32), String> {
-    let caller = std::env::var("HANGAR_SESSION_ID")
+    let caller = std::env::var(crate::names::var!("SESSION_ID"))
         .ok()
-        .filter(|_| crate::is_tab_owner(socket, "HANGAR_TAB_SOCKET"))
+        .filter(|_| crate::is_tab_owner(socket, crate::names::var!("TAB_SOCKET")))
         .filter(|s| !s.is_empty())
-        .map(|s| s.parse().map_err(|_| "invalid HANGAR_SESSION_ID"))
+        .map(|s| {
+            s.parse()
+                .map_err(|_| concat!("invalid ", crate::names::var_prefix!(), "SESSION_ID"))
+        })
         .transpose()?;
     let request = Request {
         argv,
@@ -136,15 +139,19 @@ fn open(
             (source.tty_parent.is_none() && source.exit.is_none())
                 .then(|| (wi, parent, ws.name.clone()))
         })
-        .ok_or("no live originating Hangar tab")?;
+        .ok_or(concat!(
+            "no live originating ",
+            crate::names::app!(),
+            " tab"
+        ))?;
     let mut options = SpawnOptions::new(program, req.cwd)
         .args(argv)
-        .env("HANGAR_WORKSPACE", workspace);
+        .env(crate::names::var!("WORKSPACE"), workspace);
     if let Some(path) = req.path {
         options = options.env("PATH", path);
     }
     if let Some(sock) = sessions.control_socket() {
-        options = options.env("HANGAR_SOCKET", sock);
+        options = options.env(crate::names::var!("SOCKET"), sock);
     }
     let binding = state.with(|h| {
         let mut b = h.profile.binding();

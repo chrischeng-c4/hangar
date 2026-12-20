@@ -1,6 +1,7 @@
 //! Automatic `rush --daemon` supervision, multi-agent env/shim injection, and
 //! `rpc.sock` telemetry/gate client matching Frozen Contract v1.
 
+use crate::names::CLI;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufRead, BufReader, Write};
@@ -222,7 +223,7 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
 
 /// Where the bridge keeps what running sessions depend on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RushDirs {
+pub struct RushDirs {
     /// Holds `shims/`.
     pub root: PathBuf,
     /// The `--dir` of `rush --daemon`: sockets, lock and statistics.
@@ -277,7 +278,7 @@ fn is_hangar_shims(path: &Path, shims: &Path) -> bool {
             .parent()
             .and_then(Path::file_name)
             .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with("hangar-rush-"));
+            .is_some_and(|name| name.starts_with(concat!(crate::names::cli!(), "-rush-")));
     path == shims || legacy
 }
 
@@ -372,7 +373,7 @@ fn repair(dirs: &RushDirs, rush_program: &Path, daemon: &Mutex<()>) -> io::Resul
     // The shims work without a daemon, so this is not an error of the tab.
     match ensure_private_dir(&dirs.daemon) {
         Ok(()) => ensure_daemon(&dirs.daemon, rush_program),
-        Err(err) => eprintln!("hangar: cannot make {}: {err}", dirs.daemon.display()),
+        Err(err) => eprintln!("{CLI}: cannot make {}: {err}", dirs.daemon.display()),
     }
     Ok(())
 }
@@ -400,13 +401,13 @@ pub(crate) fn inject_env(
         }
     }
     options.env.push((
-        OsString::from("HANGAR_SESSION_ID"),
+        OsString::from(crate::names::var!("SESSION_ID")),
         OsString::from(session_id.to_string()),
     ));
     // The interactive shell consumes this before reading startup files. Never
     // interpolate workspace names, repository data or PTY output into it.
     options.env.push((
-        OsString::from("HANGAR_AGENT_BRIEF"),
+        OsString::from(crate::names::var!("AGENT_BRIEF")),
         OsString::from(crate::cli::AGENT_BRIEF),
     ));
     options.env.push((
@@ -697,7 +698,7 @@ pub(crate) fn ensure_daemon(runtime_dir: &Path, rush_program: &Path) {
                     let _ = child.wait();
                 });
         }
-        Err(err) => eprintln!("hangar: cannot start rush --daemon: {err}"),
+        Err(err) => eprintln!("{CLI}: cannot start rush --daemon: {err}"),
     }
 }
 
@@ -753,7 +754,7 @@ impl RushBridge {
         }
         let daemon = Arc::new(Mutex::new(()));
         if let Err(err) = repair(&dirs, &rush_program, &daemon) {
-            eprintln!("hangar: rush shims unavailable: {err}");
+            eprintln!("{CLI}: rush shims unavailable: {err}");
         }
         let rush_program = Arc::new(Mutex::new(rush_program));
         let panel_open = Arc::new(AtomicBool::new(false));
@@ -805,7 +806,7 @@ impl RushBridge {
                     // Say it once, not at every check.
                     if error != last_error {
                         if let Some(error) = &error {
-                            eprintln!("hangar: rush shims unavailable: {error}");
+                            eprintln!("{CLI}: rush shims unavailable: {error}");
                         }
                         last_error = error;
                     }

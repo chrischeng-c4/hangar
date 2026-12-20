@@ -5,23 +5,44 @@ use super::config::{Pipeline, Provider, Submission, MAX_REQUEST};
 use super::{error, invoke, new_key, Request, Result};
 use serde_json::{json, Value};
 
-pub const HELP: &str = "Hangar Hive • local pipelines
+pub const HELP: &str = concat!(
+    crate::names::app!(),
+    " Hive • local pipelines
 
-  hangar pipeline init --provider claude|codex|agy [-- <project-test> <args...>]
-  hangar pipeline profiles [--probe <profile>]
-  hangar pipeline submit <file.json|-> [--key <key>]
-  hangar pipeline submit --template crew-ship-local --goal <text> [--key <key>]
-  hangar pipeline list [--project <folder>]
-  hangar pipeline status <run-id>
-  hangar pipeline pause <run-id>
-  hangar pipeline resume <run-id> [--answer <text>]
-  hangar pipeline cancel <run-id>
+  ",
+    crate::names::cli!(),
+    " pipeline init --provider claude|codex|agy [-- <project-test> <args...>]
+  ",
+    crate::names::cli!(),
+    " pipeline profiles [--probe <profile>]
+  ",
+    crate::names::cli!(),
+    " pipeline submit <file.json|-> [--key <key>]
+  ",
+    crate::names::cli!(),
+    " pipeline submit --template crew-ship-local --goal <text> [--key <key>]
+  ",
+    crate::names::cli!(),
+    " pipeline list [--project <folder>]
+  ",
+    crate::names::cli!(),
+    " pipeline status <run-id>
+  ",
+    crate::names::cli!(),
+    " pipeline pause <run-id>
+  ",
+    crate::names::cli!(),
+    " pipeline resume <run-id> [--answer <text>]
+  ",
+    crate::names::cli!(),
+    " pipeline cancel <run-id>
 
 All commands output JSON. init, profiles and submit use the current checkout
 unless --project <folder> is supplied. init stores trusted settings locally.
 Use --key to deduplicate a submission. Only start a requested task.
 A pause stops new dispatches. Cancel also interrupts active process groups.
-";
+"
+);
 
 fn read_pipeline(path: &str) -> Result<Pipeline> {
     let reader: Box<dyn Read> = if path == "-" {
@@ -185,7 +206,8 @@ pub fn mcp(action: &str, mut params: Value) -> Result<Value> {
 
 pub fn tools() -> Vec<Value> {
     let project = json!({"type":"string","description":"Absolute path in the locally configured Git checkout"});
-    let id = json!({"type":"string","description":"Hangar pipeline run ID"});
+    let id =
+        json!({"type":"string","description":concat!(crate::names::app!(), " pipeline run ID")});
     let text = json!({"type":"string"});
     let task = json!({"type":"object","properties":{
         "id":text,"needs":{"type":"array","items":text},"role":text,"check":text,"prompt":text
@@ -193,7 +215,7 @@ pub fn tools() -> Vec<Value> {
     let pipeline = json!({"type":"object","properties":{"name":text,"goal":text,"tasks":{"type":"array","items":task}},
         "required":["name","tasks"],"additionalProperties":false});
     [
-        ("submit","Submit a user-requested local pipeline to hangard. Supply pipeline or template. Each task names one role or check. Use a stable key across retries.",
+        ("submit",concat!("Submit a user-requested local pipeline to ", crate::names::daemon!(), ". Supply pipeline or template. Each task names one role or check. Use a stable key across retries."),
             json!({"project":project,"pipeline":pipeline,"template":text,"goal":text,"key":text}),vec!["project"]),
         ("list","List recent local pipeline runs.",json!({"project":project}),vec![]),
         ("status","Get a run's states, worker reports and local result.",json!({"id":id}),vec!["id"]),

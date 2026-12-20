@@ -1,6 +1,7 @@
 //! The "New workspace" dialog: Surface's basic dialog and outlined text
 //! fields in the colors of hangar.
 
+use crate::names::{APP, CLI, DAEMON};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -724,11 +725,11 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     let summary_text = if dialog.daemon_connected {
         match dialog.daemon_pid {
             Some(pid) => format!(
-                "hangard • live (PID {pid}) · {} 個執行中 Sessions",
+                "{DAEMON} • live (PID {pid}) · {} 個執行中 Sessions",
                 dialog.live_sessions
             ),
             None => format!(
-                "hangard • live · {} 個執行中 Sessions",
+                "{DAEMON} • live · {} 個執行中 Sessions",
                 dialog.live_sessions
             ),
         }
@@ -768,9 +769,19 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
         pad(12.),
     ]);
 
-    let headline = medium("離開 Hangar？", 20., ON_SURFACE);
+    let headline = medium(
+        concat!("離開 ", crate::names::app!(), "？"),
+        20.,
+        ON_SURFACE,
+    );
     let supporting = text(
-        "目前有執行中的終端機 session。選擇「僅關閉視窗」會讓 hangard 在背景保持所有程式運作，下次啟動 Hangar 時自動無縫接回。",
+        concat!(
+            "目前有執行中的終端機 session。選擇「僅關閉視窗」會讓 ",
+            crate::names::daemon!(),
+            " 在背景保持所有程式運作，下次啟動 ",
+            crate::names::app!(),
+            " 時自動無縫接回。"
+        ),
         13.,
         ON_SURFACE_VARIANT,
     );
@@ -851,12 +862,18 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
         crate::restart_window::press(state, Some(&restart_sessions));
     });
     let restart_hint = text(
-        "重新啟動會關閉視窗並重新開啟 Hangar。所有分頁留在 hangard 中，不會停止，也不會重新啟動。",
+        concat!(
+            "重新啟動會關閉視窗並重新開啟 ",
+            crate::names::app!(),
+            "。所有分頁留在 ",
+            crate::names::daemon!(),
+            " 中，不會停止，也不會重新啟動。"
+        ),
         12.,
         ON_SURFACE_VARIANT,
     );
     let restart_btn = View::new(
-        Node::new(Role::Button, "重新啟動 Hangar")
+        Node::new(Role::Button, concat!("重新啟動 ", crate::names::app!()))
             .id("quit-restart")
             .styled(
                 Style::row()
@@ -871,14 +888,18 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     )
     .children([
         pad(16.),
-        medium("重新啟動 Hangar", 13., ON_SECONDARY_CONTAINER),
+        medium(
+            concat!("重新啟動 ", crate::names::app!()),
+            13.,
+            ON_SECONDARY_CONTAINER,
+        ),
         pad(16.),
     ])
     .cursor(CursorStyle::Pointer)
     .on_press(restart_action);
 
     let panel = View::new(
-        Node::new(Role::Dialog, "離開 Hangar？")
+        Node::new(Role::Dialog, concat!("離開 ", crate::names::app!(), "？"))
             .id("quit-dialog")
             .styled(panel_style),
     )
@@ -1004,7 +1025,7 @@ fn build_versions(app: &Hangar) -> V {
     let rush = app.rush_version.as_deref();
     use crate::build_info::{components, HANGAR};
 
-    let rows = std::iter::once(("Hangar", HANGAR))
+    let rows = std::iter::once((crate::names::APP, HANGAR))
         .chain(components(rush))
         .map(|(name, version)| {
             inline(
@@ -1033,9 +1054,11 @@ fn build_versions(app: &Hangar) -> V {
         let build = snap.map(|s| &s.build);
         let state = match snap {
             None => "Unavailable",
-            Some(s) if s.sync_state.is_empty() => "Restart required · hangard",
+            Some(s) if s.sync_state.is_empty() => {
+                concat!("Restart required · ", crate::names::daemon!())
+            }
             Some(_)
-                if option_env!("HANGAR_RUSH_SHA").is_some_and(|expected| {
+                if option_env!(crate::names::var!("RUSH_SHA")).is_some_and(|expected| {
                     rush.and_then(|r| r.split_once('@'))
                         .is_none_or(|(_, id)| id != expected)
                 }) =>
@@ -1139,7 +1162,7 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     .cursor(CursorStyle::Pointer)
     .on_press(crate::hive_view::open(state, true));
     let restart_settings = View::new(
-        Node::new(Role::Button, "Restart Hangar")
+        Node::new(Role::Button, concat!("Restart ", crate::names::app!()))
             .id("app-restart")
             .styled(
                 Style::row()
@@ -1150,7 +1173,11 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
                     .state_layer(ON_SURFACE),
             ),
     )
-    .children([pad(14.), medium("Restart Hangar", 13., PRIMARY), pad(14.)])
+    .children([
+        pad(14.),
+        medium(concat!("Restart ", crate::names::app!()), 13., PRIMARY),
+        pad(14.),
+    ])
     .cursor(CursorStyle::Pointer)
     .on_press(restart_press(state, ui));
     let mut footer = vec![restart_settings, spacer(), close_btn];
@@ -1393,7 +1420,11 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     let (label, fill, ink) = if needs_stop {
         ("Stop all and update…", ERROR, SURFACE_LOWEST)
     } else {
-        ("Restart Hangar", PRIMARY, SURFACE_LOWEST)
+        (
+            concat!("Restart ", crate::names::app!()),
+            PRIMARY,
+            SURFACE_LOWEST,
+        )
     };
     let press = match (needs_stop, ui) {
         (true, Some(sessions)) => {
@@ -1417,14 +1448,14 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     .on_press(press);
     let (head, rest) = if needs_stop {
         (
-            format!("Hangar {version} needs a newer hangard."),
+            format!("{APP} {version} needs a newer {DAEMON}."),
             format!(
                 "All {tabs} tabs must stop before it can update. Nothing stops until you confirm."
             ),
         )
     } else {
         (
-            format!("Hangar {version} is installed."),
+            format!("{APP} {version} is installed."),
             format!("Restart to use it. Your {tabs} tabs keep running."),
         )
     };
@@ -1676,14 +1707,22 @@ fn would_end_dialog(
     confirm: Option<weave_desktop::Action>,
 ) -> V {
     let total = ending.total();
-    let headline = medium("重新啟動 Hangar？", 20., ON_SURFACE);
+    let headline = medium(
+        concat!("重新啟動 ", crate::names::app!(), "？"),
+        20.,
+        ON_SURFACE,
+    );
     let supporting = text(
-        "視窗會關閉並重新開啟。分頁留在 hangard 中，不會停止。",
+        concat!(
+            "視窗會關閉並重新開啟。分頁留在 ",
+            crate::names::daemon!(),
+            " 中，不會停止。"
+        ),
         13.,
         ON_SURFACE_VARIANT,
     );
     let mut lines = vec![medium(
-        &format!("以下 {total} 個分頁不在 hangard 中，重新啟動時會結束："),
+        &format!("以下 {total} 個分頁不在 {DAEMON} 中，重新啟動時會結束："),
         13.,
         ERROR,
     )];
@@ -1706,13 +1745,13 @@ fn would_end_dialog(
     };
     if ending.private > 0 {
         lines.push(dotted(format!(
-            "{} 個私人終端分頁（hangar tty，登入用）",
+            "{} 個私人終端分頁（{CLI} tty，登入用）",
             ending.private
         )));
     }
     if ending.in_window > 0 {
         lines.push(dotted(format!(
-            "{} 個分頁在視窗內執行（hangard 無法連線時）",
+            "{} 個分頁在視窗內執行（{DAEMON} 無法連線時）",
             ending.in_window
         )));
     }
@@ -1746,7 +1785,7 @@ fn would_end_dialog(
     question(
         app,
         "would-end-dialog",
-        "重新啟動 Hangar？",
+        concat!("重新啟動 ", crate::names::app!(), "？"),
         children,
         cancel(),
         "would-end-cancel",

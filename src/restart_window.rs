@@ -3,6 +3,7 @@
 //! `open` that starts the new window, the token, and the channel folder.
 //! Nothing here runs on the UI thread except a quick file write and a spawn.
 
+use crate::names::{APP, CLI};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -78,10 +79,10 @@ pub(crate) fn bundle_of(exe: &Path) -> Option<PathBuf> {
 
 /// The bundle id of this channel.
 pub(crate) fn bundle_id() -> &'static str {
-    if crate::instance_name() == "hangar-preview" {
-        "com.faberline.hangar.preview"
+    if crate::instance_name() == crate::names::CLI_PREVIEW {
+        concat!("com.faberline.", crate::names::cli!(), ".preview")
     } else {
-        "com.faberline.hangar"
+        concat!("com.faberline.", crate::names::cli!())
     }
 }
 
@@ -117,9 +118,10 @@ pub(crate) fn process_identity(
     pid: u32,
     start_time_of: impl Fn(u32) -> Option<u64>,
 ) -> Result<OldProcess, String> {
-    let started = start_time_of(pid).ok_or(
-        "Hangar cannot read when its own process started, so it does not restart. Try again.",
-    )?;
+    let started = start_time_of(pid).ok_or(concat!(
+        crate::names::app!(),
+        " cannot read when its own process started, so it does not restart. Try again."
+    ))?;
     Ok(OldProcess { pid, started })
 }
 
@@ -136,7 +138,7 @@ pub(crate) fn open_with(program: &Path, bundle: &Path, token: &str) -> Result<()
         .args(["--args", "--restart", token])
         .spawn()
         .map(drop)
-        .map_err(|err| format!("could not open Hangar: {err}"))
+        .map_err(|err| format!("could not open {APP}: {err}"))
 }
 
 /// The real `open`, for the installed bundle.
@@ -281,7 +283,7 @@ pub(crate) fn prepare(token: Option<&str>, dir: Option<PathBuf>) -> Result<(), S
     let Some(token) = token else {
         return Ok(());
     };
-    let dir = dir.ok_or("Hangar cannot find its folder.")?;
+    let dir = dir.ok_or(concat!(crate::names::app!(), " cannot find its folder."))?;
     arrive(&dir, token)?;
     let _ = ARRIVAL.set((dir, token.to_owned()));
     Ok(())
@@ -310,11 +312,11 @@ fn check_attach(
 ) -> Option<String> {
     match restart::attach_and_check(dir, token, saved, || Ok(running)) {
         Ok(count) => {
-            eprintln!("hangar: restarted, {count} tabs attached");
+            eprintln!("{CLI}: restarted, {count} tabs attached");
             None
         }
         Err(reason) => {
-            eprintln!("hangar: restart did not attach: {reason}");
+            eprintln!("{CLI}: restart did not attach: {reason}");
             Some(reason)
         }
     }
@@ -323,15 +325,20 @@ fn check_attach(
 fn describe(refusal: restart::Refusal, stopped: bool) -> String {
     use restart::Refusal;
     let said = match refusal {
-        Refusal::AlreadyWaiting => "Hangar is already restarting.".to_owned(),
+        Refusal::AlreadyWaiting => {
+            concat!(crate::names::app!(), " is already restarting.").to_owned()
+        }
         Refusal::Cancelled => "The restart was cancelled.".to_owned(),
         Refusal::StopFailed(reason) | Refusal::OpenFailed(reason) => reason,
-        Refusal::NotStarted => {
-            "The new Hangar window did not start. This window stays open.".to_owned()
-        }
+        Refusal::NotStarted => concat!(
+            "The new ",
+            crate::names::app!(),
+            " window did not start. This window stays open."
+        )
+        .to_owned(),
     };
     if stopped {
-        format!("{said} The tabs were stopped. Open Hangar again to resume them.")
+        format!("{said} The tabs were stopped. Open {APP} again to resume them.")
     } else {
         said
     }
@@ -456,22 +463,41 @@ fn start_as(plan: Plan, reply: Option<Pending>) -> bool {
         false
     };
     let Some(bundle) = current_bundle() else {
-        return fail(reply, "Restart needs the installed Hangar app.".to_owned());
+        return fail(
+            reply,
+            concat!(
+                "Restart needs the installed ",
+                crate::names::app!(),
+                " app."
+            )
+            .to_owned(),
+        );
     };
     let Some(dir) = data_dir() else {
-        return fail(reply, "Hangar cannot find its folder.".to_owned());
+        return fail(
+            reply,
+            concat!(crate::names::app!(), " cannot find its folder.").to_owned(),
+        );
     };
     let Some(done) = HANDLE.with(|h| h.borrow().as_ref().map(|h| h.done.clone())) else {
-        return fail(reply, "Hangar is not ready to restart.".to_owned());
+        return fail(
+            reply,
+            concat!(crate::names::app!(), " is not ready to restart.").to_owned(),
+        );
     };
     if !claim() {
-        return fail(reply, "Hangar is already restarting.".to_owned());
+        return fail(
+            reply,
+            concat!(crate::names::app!(), " is already restarting.").to_owned(),
+        );
     }
     let token = new_token();
     std::thread::spawn(move || {
         if !of_this_channel(&bundle) {
             done.send(Done {
-                result: Err("The installed app is not this Hangar.".to_owned()),
+                result: Err(
+                    concat!("The installed app is not this ", crate::names::app!(), ".").to_owned(),
+                ),
                 stopped: false,
                 pending: reply,
             });
@@ -593,7 +619,7 @@ pub(crate) fn answer(done: Done) -> bool {
             if let Some((tx, id)) = done.pending {
                 let _ = tx.send(crate::control::ControlResponse::err(id, reason.clone()));
             }
-            eprintln!("hangar: restart did not start: {reason}");
+            eprintln!("{CLI}: restart did not start: {reason}");
             false
         }
     }
@@ -649,7 +675,13 @@ fn inspect(
     let macos = bundle.join("Contents/MacOS");
     let unfinished = std::fs::read_dir(&macos).map_or(true, |mut entries| {
         entries.any(|entry| {
-            entry.is_ok_and(|e| e.file_name().to_string_lossy().starts_with(".hangar.tmp."))
+            entry.is_ok_and(|e| {
+                e.file_name().to_string_lossy().starts_with(concat!(
+                    ".",
+                    crate::names::cli!(),
+                    ".tmp."
+                ))
+            })
         })
     });
     if unfinished {

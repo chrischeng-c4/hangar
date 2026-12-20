@@ -2,6 +2,7 @@
 //! typed, the recent sessions of a folder, and the thread that asks about
 //! them. The view is in `start_claude_view.rs`.
 
+use crate::names::CLI;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -384,8 +385,8 @@ pub(crate) fn start_worker(
                                 transport.acknowledge_status();
                                 transport.scroll_to_bottom();
                             }
-                            Ok(reason) => eprintln!("hangar: not typed: {reason:?}"),
-                            Err(error) => eprintln!("hangar: typing the line: {error}"),
+                            Ok(reason) => eprintln!("{CLI}: not typed: {reason:?}"),
+                            Err(error) => eprintln!("{CLI}: typing the line: {error}"),
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}

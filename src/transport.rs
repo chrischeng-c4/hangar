@@ -33,7 +33,8 @@ pub fn resolve_control_socket_path(override_env: Option<&OsStr>) -> PathBuf {
 /// Returns the Control Plane UDS socket path for this user (honoring
 /// `HANGAR_SOCKET` when set and non-empty).
 pub fn default_control_socket_path() -> PathBuf {
-    let path = resolve_control_socket_path(std::env::var_os("HANGAR_SOCKET").as_deref());
+    let path =
+        resolve_control_socket_path(std::env::var_os(crate::names::var!("SOCKET")).as_deref());
     crate::instance_socket(path, "ctl")
 }
 

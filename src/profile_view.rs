@@ -4,6 +4,7 @@ use super::*;
 use crate::auth::Job;
 use crate::hive_view::{button, short};
 use crate::look::*;
+use crate::names::CLI;
 use crate::view::{group, inline, medium, mono, pad, spacer, text, V};
 use std::sync::OnceLock;
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
@@ -102,7 +103,7 @@ fn shown_path(id: &str) -> String {
     } else {
         id.to_owned()
     };
-    format!("~/.hangar/profiles/{id}/claude")
+    format!("~/.{CLI}/profiles/{id}/claude")
 }
 
 pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {

@@ -2,6 +2,7 @@
 //! same Claude session id twice, as an older Hangar could save a wrong one;
 //! two `claude --resume` of it would write one transcript from two places.
 
+use crate::names::CLI;
 use std::collections::HashMap;
 
 use crate::{Hangar, Program, Session, Status};
@@ -59,7 +60,7 @@ impl Hangar {
 /// shell. Its name and pin stay.
 pub(crate) fn leave_the_conversation(tab: &mut Session) {
     eprintln!(
-        "hangar: the tab {} does not resume {}: another tab has that conversation",
+        "{CLI}: the tab {} does not resume {}: another tab has that conversation",
         tab.session_name.as_deref().unwrap_or(&tab.tab_id),
         tab.claude_session_id.as_deref().unwrap_or_default(),
     );

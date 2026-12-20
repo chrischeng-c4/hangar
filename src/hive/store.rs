@@ -25,8 +25,14 @@ impl Store {
             .truncate(false)
             .open(home.join("owner.lock"))
             .map_err(error)?;
-        lock.try_lock()
-            .map_err(|_| "Another hangard owns this Hive directory".to_owned())?;
+        lock.try_lock().map_err(|_| {
+            concat!(
+                "Another ",
+                crate::names::daemon!(),
+                " owns this Hive directory"
+            )
+            .to_owned()
+        })?;
         let db = Connection::open(home.join("runs.sqlite3")).map_err(error)?;
         db.execute_batch("PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS runs (

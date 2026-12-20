@@ -26,7 +26,7 @@ impl AuthSource {
         if self.native() {
             "claude"
         } else {
-            "\"$HANGAR_CLAUDE\""
+            concat!("\"$", crate::names::var_prefix!(), "CLAUDE\"")
         }
     }
     /// `line`, which starts with `claude`, as this tab types it.
@@ -75,7 +75,7 @@ impl Binding {
         if self.profile_id == DEFAULT {
             home.join(".claude")
         } else {
-            home.join(".hangar/profiles")
+            home.join(concat!(".", crate::names::cli!(), "/profiles"))
                 .join(&self.profile_id)
                 .join("claude")
         }
