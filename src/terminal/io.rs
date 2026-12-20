@@ -213,8 +213,16 @@ impl Io {
             }
         }
         // Keep reading: a process cannot finish while its output is stuck.
-        let deadline = Instant::now() + self.hangup_grace;
-        while Instant::now() < deadline && (!ended || job.is_some_and(pty::group_exists)) {
+        let stop_grace = self.shared.stop_grace.get().copied();
+        let deadline = Instant::now() + stop_grace.unwrap_or(self.hangup_grace);
+        // A stop of all tabs also waits for what runs beside the program in
+        // its group, for example a command that a script started.
+        let group = stop_grace.map(|_| self.process.id());
+        while Instant::now() < deadline
+            && (!ended
+                || job.is_some_and(pty::group_exists)
+                || group.is_some_and(|group| self.process.has_group(group)))
+        {
             self.read(BATCH);
             ended |= self.shared.queue.wait(Some(POLL)).unwrap_or(false);
         }
