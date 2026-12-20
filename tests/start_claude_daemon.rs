@@ -82,7 +82,7 @@ fn stub(tag: &str, respond: fn(&str) -> Option<&'static str>) -> (PathBuf, Arc<A
 }
 
 const HELLO: &str =
-    r#"{"kind":"hello","protocol_version":1,"daemon_pid":1,"uptime_secs":1,"session_count":0}"#;
+    r#"{"kind":"hello","protocol_version":2,"daemon_pid":1,"uptime_secs":1,"session_count":0}"#;
 
 #[test]
 fn an_older_daemon_is_unsupported() {

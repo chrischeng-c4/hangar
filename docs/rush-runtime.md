@@ -13,6 +13,8 @@ macOS 的 Unix socket 路徑上限是 104 bytes（含結尾的 NUL）。`<daemon
 
 路徑含空格。Claude Code 會替 `CLAUDE_CODE_SHELL_PREFIX` 加引號（Bash tool 與 hooks 都實測過）；自己寫的腳本引用 `$RUSH_SHIM_DIR`、`$RUSH_DAEMON_DIR` 時要加雙引號。
 
+表中的 `hangar` 是通道名稱。Hangar Preview 使用自己的 `~/Library/Application Support/hangar-preview/rush`（路徑太長時 `~/.hangar-preview/rush`），兩個通道不共用 `rush --daemon`。
+
 ## 檢查與修復
 
 - 每次啟動或恢復使用 `rush` 的分頁前：shim 不存在、或指向別的執行檔時重新建立（以 rename 原子替換，執行中的分頁不會看到缺檔）；daemon 沒有回應時重新啟動。

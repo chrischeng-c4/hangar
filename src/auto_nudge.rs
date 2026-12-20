@@ -658,7 +658,11 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
 
             let claude_sid = info
                 .pid
-                .and_then(claude_session::for_process_tree)
+                .and_then(|pid| {
+                    info.binding.directory().and_then(|dir| {
+                        claude_session::for_process_tree_in(pid, &dir.join("sessions"))
+                    })
+                })
                 .map(|s| s.id);
             let turn = match &projects_dir {
                 Some(base) => claude_session::find_latest_assistant_turn_for_session(
@@ -666,13 +670,17 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
                     &info.folder,
                     claude_sid.as_deref(),
                 ),
-                None => claude_session::default_projects_dir().and_then(|base| {
-                    claude_session::find_latest_assistant_turn_for_session(
-                        &base,
-                        &info.folder,
-                        claude_sid.as_deref(),
-                    )
-                }),
+                None => info
+                    .binding
+                    .directory()
+                    .map(|d| d.join("projects"))
+                    .and_then(|base| {
+                        claude_session::find_latest_assistant_turn_for_session(
+                            &base,
+                            &info.folder,
+                            claude_sid.as_deref(),
+                        )
+                    }),
             }
             .or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Hangar"
+  short_description: "在 macOS 建置、安裝與驗證 Hangar 正式版及 Preview 測試版"
+  default_prompt: "使用 $hangar 確認本機版本和終端狀態，再依需求建置並驗證指定的 Hangar 版本。"

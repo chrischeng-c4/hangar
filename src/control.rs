@@ -37,16 +37,13 @@ const MAX_ACTIVE_CLIENTS: usize = 32;
 pub fn default_socket_path() -> PathBuf {
     // SAFETY: `geteuid` is always safe and has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/hangar-ctl-{uid}.sock"))
+    PathBuf::from(format!("/tmp/{}-ctl-{uid}.sock", crate::instance_name()))
 }
 
 /// Client-side socket path: `HANGAR_SOCKET` if set and non-empty, otherwise
 /// [`default_socket_path`].
 pub fn client_socket_path() -> PathBuf {
-    std::env::var_os("HANGAR_SOCKET")
-        .filter(|val| !val.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_socket_path)
+    crate::transport::default_control_socket_path()
 }
 
 fn default_id() -> Value {
@@ -289,6 +286,11 @@ fn accept_loop(
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
+                    // A request is only taken from a program of this user.
+                    let own = crate::peer::own_uid();
+                    if crate::peer::check_peer(&stream, Path::new(""), own).is_err() {
+                        continue;
+                    }
                     if active_clients.load(Ordering::Acquire) >= MAX_ACTIVE_CLIENTS {
                         let _ = write_response(
                             &stream,
@@ -561,7 +563,10 @@ fn write_response(mut stream: &UnixStream, response: &ControlResponse) -> io::Re
 /// Sends a single RPC request over the Unix socket at `socket` and returns its
 /// `result` payload on success or the error string on failure.
 pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(socket).map_err(|err| {
+    let mut stream = crate::peer::connect(socket).map_err(|err| {
+        if crate::peer::refused(&err) {
+            return err.to_string();
+        }
         format!(
             "Hangar is not running (could not connect to {}: {err}). Launch Hangar.app first.",
             socket.display()

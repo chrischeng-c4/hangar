@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,11 +25,12 @@ use crate::daemon::{
 use crate::live::SessionId;
 use crate::rush_bridge::TelemetrySnapshot;
 use crate::terminal::{
-    ExitStatus, KeyboardFlags, MouseMode, Position, ProgramStatus, Prompt, Size, Snapshot,
+    Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
+    ProgramStatus, Prompt, SearchMatch, Size, Snapshot,
 };
-use crate::transport::SessionTransport;
+use crate::transport::{SearchDone, SessionTransport};
 
-const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
 
@@ -39,7 +41,7 @@ struct RpcConn {
 
 impl RpcConn {
     fn connect(socket_path: &Path) -> io::Result<Self> {
-        let stream = UnixStream::connect(socket_path)?;
+        let stream = crate::peer::connect(socket_path)?;
         stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let writer = stream.try_clone()?;
@@ -91,6 +93,8 @@ impl Drop for SubscriptionHandle {
 pub struct DaemonClient {
     socket_path: PathBuf,
     conn: Mutex<RpcConn>,
+    /// It was said in the log that this `hangard` misses a request.
+    unsupported_noted: AtomicBool,
 }
 
 impl DaemonClient {
@@ -102,17 +106,46 @@ impl DaemonClient {
         let client = Self {
             socket_path,
             conn: Mutex::new(conn),
+            unsupported_noted: AtomicBool::new(false),
         };
-        let _ = client.hello(DAEMON_PROTOCOL_VERSION)?;
+        let hello = client.hello(DAEMON_PROTOCOL_VERSION)?;
+        if hello.protocol_version != DAEMON_PROTOCOL_VERSION {
+            return Err(io::Error::other(format!(
+                "protocol version mismatch: client={DAEMON_PROTOCOL_VERSION}, daemon={}",
+                hello.protocol_version
+            )));
+        }
         Ok(client)
+    }
+
+    /// Connects without the version handshake. Only for `daemon status` and
+    /// `daemon stop`, whose messages are the same in every protocol, so that
+    /// an upgraded CLI can still manage the previous daemon.
+    pub fn connect_any_version(socket_path: impl AsRef<Path>) -> io::Result<Self> {
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let conn = Mutex::new(RpcConn::connect(&socket_path)?);
+        Ok(Self {
+            socket_path,
+            conn,
+            unsupported_noted: AtomicBool::new(false),
+        })
     }
 
     /// Connects to `hangard` at `socket_path`, spawning a detached background
     /// `hangar daemon serve --socket <socket_path>` process if none is running.
     pub fn connect_or_spawn(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref();
-        if let Ok(client) = Self::connect(socket_path) {
-            return Ok(client);
+        match Self::connect(socket_path) {
+            Ok(client) => return Ok(client),
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(e)
+            }
+            Err(_) => {}
         }
 
         let exe = std::env::current_exe()?;
@@ -159,11 +192,16 @@ impl DaemonClient {
         match conn.call(&req) {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
-                // Retry once on transient broken-pipe / reconnect except for Shutdown,
-                // and a line for the shell: the first may have arrived.
+                // Retry once on transient broken-pipe / reconnect, except for what
+                // may have arrived the first time: Shutdown, a line for the shell
+                // and a pipeline action. A greeting is not repeated either:
+                // the window tries the whole connection again itself.
                 if matches!(
                     req,
-                    DaemonRequest::Shutdown | DaemonRequest::TypeAtPrompt { .. }
+                    DaemonRequest::Hello { .. }
+                        | DaemonRequest::Shutdown
+                        | DaemonRequest::TypeAtPrompt { .. }
+                        | DaemonRequest::Pipeline { .. }
                 ) {
                     return Err(first_err);
                 }
@@ -185,6 +223,47 @@ impl DaemonClient {
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected hello response: {other:?}"),
+            )),
+        }
+    }
+
+    pub(crate) fn pipeline(&self, request: crate::hive::Request) -> io::Result<serde_json::Value> {
+        // A tab's identity means nothing to another instance's daemon.
+        let owned = crate::is_tab_owner(&self.socket_path, "HANGAR_TAB_PTY_SOCKET");
+        let origin = if owned && std::env::var_os("HANGAR_PROFILE_ID").is_some() {
+            Some(crate::profiles::Binding::from_env().map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        let caller = if origin.is_some() {
+            Some(
+                std::env::var("HANGAR_SESSION_ID")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| io::Error::other("Missing pipeline caller"))?,
+            )
+        } else {
+            None
+        };
+        self.pipeline_for(request, origin, caller)
+    }
+
+    pub(crate) fn pipeline_for(
+        &self,
+        request: crate::hive::Request,
+        binding: Option<crate::profiles::Binding>,
+        caller: Option<SessionId>,
+    ) -> io::Result<serde_json::Value> {
+        match self.request(DaemonRequest::Pipeline {
+            caller,binding,
+            request: Box::new(request),
+        })? {
+            DaemonResponse::Pipeline { value } => Ok(value),
+            DaemonResponse::Error { message } if message.contains("unknown variant") && message.contains("pipeline") =>
+                Err(io::Error::other("This hangard predates Hive. Save active sessions before restarting it, or use a separate HANGAR_PTY_SOCKET.")),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other(
+                "Unexpected Hive response. Update hangard.",
             )),
         }
     }
@@ -330,6 +409,60 @@ impl DaemonClient {
         expect_ok(self.request(DaemonRequest::AcknowledgeStatus { id })?)
     }
 
+    /// [`crate::terminal::Terminal::search`] in the daemon, on a connection
+    /// of its own, so that a long search holds up no other request. A daemon
+    /// that does not know the request finds nothing.
+    pub fn search(&self, id: SessionId, query: &str) -> io::Result<Vec<SearchMatch>> {
+        let request = DaemonRequest::Search {
+            id,
+            query: query.to_owned(),
+        };
+        match RpcConn::connect(&self.socket_path)?.call(&request)? {
+            DaemonResponse::Matches { matches } => Ok(matches),
+            DaemonResponse::Error { message } if message.starts_with("invalid request") => {
+                self.note_unsupported();
+                Ok(Vec::new())
+            }
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected search response: {other:?}"),
+            )),
+        }
+    }
+
+    /// False when the daemon does not know the request.
+    pub fn scroll_to_position(&self, id: SessionId, pos: Position) -> io::Result<bool> {
+        self.optional(DaemonRequest::ScrollToPosition { id, pos })
+    }
+
+    /// False when the daemon does not know the request.
+    pub fn clear_scrollback(&self, id: SessionId) -> io::Result<bool> {
+        self.optional(DaemonRequest::ClearScrollback { id })
+    }
+
+    /// A request that an earlier `hangard` of this protocol does not have.
+    fn optional(&self, request: DaemonRequest) -> io::Result<bool> {
+        match self.request(request)? {
+            DaemonResponse::Error { message } if message.starts_with("invalid request") => {
+                self.note_unsupported();
+                Ok(false)
+            }
+            response => expect_ok(response).map(|()| true),
+        }
+    }
+
+    /// Writes to the log once for each connection. True when it wrote.
+    fn note_unsupported(&self) -> bool {
+        let first = !self
+            .unsupported_noted
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        if first {
+            eprintln!("hangar: this hangard cannot search or clear the scrollback");
+        }
+        first
+    }
+
     pub fn close_session(&self, id: SessionId) -> io::Result<()> {
         expect_ok(self.request(DaemonRequest::CloseSession { id })?)
     }
@@ -391,7 +524,7 @@ impl DaemonClient {
         &self,
         on_push: impl Fn(DaemonPush) + Send + 'static,
     ) -> io::Result<SubscriptionHandle> {
-        let mut stream = UnixStream::connect(&self.socket_path)?;
+        let mut stream = crate::peer::connect(&self.socket_path)?;
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let mut payload = serde_json::to_vec(&DaemonRequest::Subscribe)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -486,6 +619,10 @@ fn empty_snapshot() -> Snapshot {
         history: 0,
         scroll_offset: 0,
         exit: None,
+        links: Vec::new(),
+        above: Default::default(),
+        above_cut: false,
+        below: Default::default(),
     }
 }
 
@@ -498,6 +635,30 @@ pub struct DaemonSessionTransport {
     id: SessionId,
     cached_snapshot: Mutex<Arc<Snapshot>>,
     cached_pid: Mutex<Option<u32>>,
+    searches: Arc<Mutex<Searches>>,
+}
+
+/// The searches of one tab: one is on its way, and the newest of those that
+/// came since waits.
+#[derive(Default)]
+struct Searches {
+    next: Option<(String, SearchDone)>,
+    running: bool,
+}
+
+/// Asks the daemon until no query waits.
+fn run_searches(client: &DaemonClient, id: SessionId, searches: &Mutex<Searches>) {
+    loop {
+        let (query, done) = {
+            let mut searches = searches.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(next) = searches.next.take() else {
+                searches.running = false;
+                return;
+            };
+            next
+        };
+        done(client.search(id, &query).unwrap_or_default());
+    }
 }
 
 impl DaemonSessionTransport {
@@ -509,6 +670,7 @@ impl DaemonSessionTransport {
             id,
             cached_snapshot: Mutex::new(Arc::new(initial)),
             cached_pid: Mutex::new(initial_pid),
+            searches: Arc::default(),
         }
     }
 
@@ -606,6 +768,189 @@ impl SessionTransport for DaemonSessionTransport {
             .map(|r| r.user_input_seq)
             .unwrap_or(0)
     }
+
+    fn wait(&self) {
+        // The daemon owns the program and ends it.
+    }
+
+    fn search(&self, query: &str, done: SearchDone) {
+        let mut searches = self.searches.lock().unwrap_or_else(PoisonError::into_inner);
+        searches.next = Some((query.to_owned(), done));
+        if searches.running {
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        let shared = Arc::clone(&self.searches);
+        let id = self.id;
+        searches.running = thread::Builder::new()
+            .name("hangar-search".into())
+            .spawn(move || run_searches(&client, id, &shared))
+            .is_ok();
+    }
+
+    fn scroll_to_position(&self, pos: Position) {
+        let _ = self.client.scroll_to_position(self.id, pos);
+    }
+
+    fn clear_scrollback(&self) -> bool {
+        self.client.clear_scrollback(self.id).unwrap_or(false)
+    }
+
+    /// Rebuilds the line from the screen that is shown, so a `hangard` that
+    /// is already running needs no new request. `None` for a line that is
+    /// not in view.
+    fn logical_line(&self, line: usize) -> Option<LogicalLine> {
+        let snapshot = Arc::clone(
+            &self
+                .cached_snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let top = snapshot.history.checked_sub(snapshot.scroll_offset)?;
+        let row = u16::try_from(line.checked_sub(top)?).ok()?;
+        if row >= snapshot.size.rows || snapshot.size.columns == 0 {
+            return None;
+        }
+        let mut first = row;
+        while first > 0 && snapshot.row_wrapped(first - 1) {
+            first -= 1;
+        }
+        let mut last = row;
+        while last + 1 < snapshot.size.rows && snapshot.row_wrapped(last) {
+            last += 1;
+        }
+        let mut logical = LogicalLine {
+            start_line: top + usize::from(first),
+            end_line: top + usize::from(last),
+            text: String::new(),
+            cells: Vec::new(),
+        };
+        if first == 0 && top > 0 {
+            let before = self.text_above(&snapshot, top)?;
+            push_unseen(&mut logical, &before, top - 1);
+        }
+        for row in first..=last {
+            push_row(&mut logical, &snapshot, row, top + usize::from(row));
+        }
+        let below = top + usize::from(snapshot.size.rows);
+        let total = snapshot.history + usize::from(snapshot.size.rows);
+        if snapshot.row_wrapped(last) && below < total {
+            let after = self.text_below(&snapshot, below, total)?;
+            push_unseen(&mut logical, &after, below);
+        }
+        Some(logical)
+    }
+}
+
+/// The most rows of one wrapped line that are read outside the view.
+const UNSEEN_ROWS: usize = 512;
+
+impl DaemonSessionTransport {
+    /// The start of the wrapped line that reaches the top row of the view
+    /// from above. `None` when it cannot be read whole: half of an address
+    /// must not be opened.
+    fn text_above(&self, snapshot: &Snapshot, top: usize) -> Option<String> {
+        let end = snapshot.size.columns - 1;
+        let at = |line, column| Position { line, column };
+        let from = top.saturating_sub(UNSEEN_ROWS);
+        let through = self
+            .client
+            .text_between(self.id, at(from, 0), at(top, end))
+            .ok()?;
+        let row = self
+            .client
+            .text_between(self.id, at(top, 0), at(top, end))
+            .ok()?;
+        // A line break ends each row that did not wrap, so what follows the
+        // last one belongs to the line of the top row.
+        let line = match through.rsplit_once('\n') {
+            Some((_, line)) => line,
+            None if from == 0 => &through,
+            None => return None,
+        };
+        line.strip_suffix(&row).map(str::to_owned)
+    }
+
+    /// The rest of the wrapped line that leaves the view at the bottom.
+    fn text_below(&self, snapshot: &Snapshot, below: usize, total: usize) -> Option<String> {
+        let through = total.min(below + UNSEEN_ROWS) - 1;
+        let text = self
+            .client
+            .text_between(
+                self.id,
+                Position {
+                    line: below,
+                    column: 0,
+                },
+                Position {
+                    line: through,
+                    column: snapshot.size.columns - 1,
+                },
+            )
+            .ok()?;
+        match text.split_once('\n') {
+            Some((line, _)) => Some(line.to_owned()),
+            None if through + 1 == total => Some(text),
+            None => None,
+        }
+    }
+}
+
+/// Adds text that is not in view. Its cells name `line`, which is outside the
+/// view, so no click lands on them.
+fn push_unseen(logical: &mut LogicalLine, text: &str, line: usize) {
+    let position = Position { line, column: 0 };
+    for character in text.chars() {
+        logical.text.push(character);
+        logical.cells.push((position, position));
+    }
+}
+
+/// Adds one row of the view, as `Screen::line_span` reads it.
+fn push_row(logical: &mut LogicalLine, snapshot: &Snapshot, row: u16, line: usize) {
+    let cells = snapshot.row(row);
+    let wrapped = snapshot.row_wrapped(row);
+    let occupied = if wrapped {
+        // A wide character that did not fit leaves the last column empty.
+        let spacer = row + 1 < snapshot.size.rows
+            && snapshot.row(row + 1)[0].flags.contains(CellFlags::WIDE)
+            && cells.last().is_some_and(|cell| cell.character == ' ');
+        cells.len() - usize::from(spacer)
+    } else {
+        cells
+            .iter()
+            .rposition(|cell| !is_blank(cell))
+            .map_or(0, |index| index + 1)
+    };
+    for (column, cell) in cells[..occupied].iter().enumerate() {
+        if cell.character == '\0' {
+            continue;
+        }
+        let wide = cell.flags.contains(CellFlags::WIDE) && column + 1 < cells.len();
+        let at = |column: usize| Position {
+            line,
+            column: column as u16,
+        };
+        let span = (at(column), at(column + usize::from(wide)));
+        let extra = cell.extra.as_deref().unwrap_or_default();
+        for character in std::iter::once(cell.character).chain(extra.chars()) {
+            logical.text.push(character);
+            logical.cells.push(span);
+        }
+    }
+}
+
+fn is_blank(cell: &Cell) -> bool {
+    let marked = [
+        CellFlags::INVERSE,
+        CellFlags::UNDERLINE,
+        CellFlags::STRIKETHROUGH,
+    ];
+    cell.character == ' '
+        && cell.extra.is_none()
+        && cell.foreground == Color::Default
+        && cell.background == Color::Default
+        && !marked.iter().any(|&flag| cell.flags.contains(flag))
 }
 
 #[cfg(test)]
@@ -770,5 +1115,85 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A daemon that answers the handshake, takes one request and closes.
+    fn lossy(tag: &str) -> (PathBuf, Arc<AtomicUsize>) {
+        let socket = PathBuf::from(format!("/tmp/hg-replay-{}-{tag}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let count = Arc::clone(&count);
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stream.try_clone().unwrap());
+                    for line in reader.lines().map_while(Result::ok) {
+                        if line.contains("\"hello\"") {
+                            let hello = serde_json::json!({"kind":"hello",
+                                "protocol_version":DAEMON_PROTOCOL_VERSION,"daemon_pid":1,
+                                "uptime_secs":1,"session_count":0});
+                            writeln!(stream, "{hello}").unwrap();
+                        } else {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (socket, requests)
+    }
+
+    #[test]
+    fn a_silent_daemon_costs_one_timeout_for_each_connect() {
+        let path = PathBuf::from(format!("/tmp/hg-mute-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().flatten().collect();
+            drop(held);
+        });
+        let start = std::time::Instant::now();
+        assert!(DaemonClient::connect(&path).is_err());
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_missing_request_is_written_to_the_log_once() {
+        let (socket, _) = lossy("note");
+        let client = DaemonClient::connect(&socket).unwrap();
+        assert!(client.note_unsupported());
+        assert!(!client.note_unsupported());
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn a_lost_answer_does_not_repeat_a_shutdown_or_a_pipeline_action() {
+        let (socket, requests) = lossy("shutdown");
+        let client = DaemonClient::connect(&socket).unwrap();
+        assert!(client.shutdown().is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        std::fs::remove_file(socket).unwrap();
+
+        let (socket, requests) = lossy("pipeline");
+        let client = DaemonClient::connect(&socket).unwrap();
+        let request = crate::hive::Request::Cancel { id: "one".into() };
+        assert!(client.pipeline_for(request, None, None).is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        std::fs::remove_file(socket).unwrap();
     }
 }

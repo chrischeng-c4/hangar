@@ -135,6 +135,10 @@ fn snapshot_and_program_status_roundtrip_json() {
         application_cursor: true,
         mouse_mode: hangar::terminal::MouseMode::None,
         sgr_mouse: false,
+        links: Vec::new(),
+        above: Default::default(),
+        above_cut: false,
+        below: Default::default(),
         keyboard_flags: KeyboardFlags::DISAMBIGUATE | KeyboardFlags::REPORT_EVENTS,
         history: 42,
         scroll_offset: 5,
@@ -436,54 +440,8 @@ fn sessions_unconditionally_injects_hangar_env_vars_even_on_fallback() {
 }
 
 #[test]
-fn default_trait_methods_and_empty_control_input() {
-    use hangar::terminal::{ExitStatus, ProgramStatus, Snapshot};
+fn empty_control_input() {
     use hangar::transport::{InProcessTransport, SessionTransport};
-    use std::io;
-    use std::sync::Arc;
-
-    struct StubTransport;
-
-    impl SessionTransport for StubTransport {
-        fn write_user(&self, _bytes: &[u8]) -> io::Result<()> {
-            Ok(())
-        }
-        fn send_control_input(&self, _text: &str, _submit: bool) -> io::Result<()> {
-            Ok(())
-        }
-        fn resize(&self, _cols: u16, _rows: u16, _cell_w: u16, _cell_h: u16) -> io::Result<()> {
-            Ok(())
-        }
-        fn scroll(&self, _delta: i32) {}
-        fn scroll_to_bottom(&self) {}
-        fn snapshot(&self) -> Arc<Snapshot> {
-            unimplemented!()
-        }
-        fn tail_lines(&self, _max_lines: usize) -> Vec<String> {
-            Vec::new()
-        }
-        fn text_between(&self, _start: Position, _end: Position) -> String {
-            String::new()
-        }
-        fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
-            (None, None)
-        }
-        fn acknowledge_status(&self) {}
-        fn pid(&self) -> Option<u32> {
-            None
-        }
-        fn terminate(&self) {}
-        fn user_input_seq(&self) -> u64 {
-            0
-        }
-    }
-
-    let stub: &dyn SessionTransport = &StubTransport;
-    stub.wait();
-    assert!(stub.search("x").is_empty());
-    stub.scroll_to_position(Position { line: 0, column: 0 });
-    stub.clear_scrollback();
-    assert!(stub.logical_line(0).is_none());
 
     let mut opts = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", "cat"]);
     opts.inherit_env = false;

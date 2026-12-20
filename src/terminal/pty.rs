@@ -99,6 +99,9 @@ fn command(options: &SpawnOptions) -> Command {
         .env("LC_TERMINAL_VERSION", env!("CARGO_PKG_VERSION"))
         // The inherited one names the folder hangar was started in.
         .env("PWD", &options.cwd);
+    // The Hive preview launcher sets this for itself alone: a Hangar started
+    // from one of its tabs must use its own data folder.
+    command.env_remove("HANGAR_HIVE_PREVIEW");
     for name in &options.env_remove {
         command.env_remove(name);
     }
@@ -112,6 +115,19 @@ fn command(options: &SpawnOptions) -> Command {
     });
     if !has_locale {
         command.env("LC_CTYPE", "UTF-8");
+    }
+    if let Some((_, mode)) = options
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "HANGAR_AUTH_SOURCE")
+    {
+        command.env_remove("CLAUDE_CONFIG_DIR");
+        if mode != "native" {
+            for k in crate::auth::inherited_conflicts() {
+                command.env_remove(k);
+            }
+        }
     }
     command.envs(options.env.iter().map(|(key, value)| (key, value)));
     command
@@ -414,6 +430,15 @@ mod env_tests {
     use super::*;
 
     #[test]
+    fn a_tab_of_the_hive_preview_does_not_pass_its_data_folder_on() {
+        let command = command(&SpawnOptions::new("/bin/sh", "/"));
+
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "HANGAR_HIVE_PREVIEW" && value.is_none()));
+    }
+
+    #[test]
     fn variables_to_remove_are_not_inherited() {
         let mut options = SpawnOptions::new("/bin/sh", "/");
         options.env_remove.push("HOME".into());
@@ -423,5 +448,50 @@ mod env_tests {
         assert!(command
             .get_envs()
             .any(|(key, value)| key == "HOME" && value.is_none()));
+    }
+
+    #[test]
+    fn a_profile_tab_does_not_inherit_any_anthropic_variable() {
+        const NAME: &str = "ANTHROPIC_CUSTOM_HEADERS";
+        if std::env::var_os(NAME).is_none() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .env(NAME, "fixture")
+                .args([
+                    "--exact",
+                    "terminal::pty::env_tests::a_profile_tab_does_not_inherit_any_anthropic_variable",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        }
+        for (mode, dropped) in [("native", false), ("oauth", true), ("api_key", true)] {
+            let options = SpawnOptions::new("/bin/sh", "/").env("HANGAR_AUTH_SOURCE", mode);
+
+            let command = command(&options);
+
+            assert_eq!(
+                command.get_envs().any(|(k, v)| k == NAME && v.is_none()),
+                dropped,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tab_of_any_sign_in_does_not_inherit_the_claude_folder() {
+        for mode in ["native", "oauth", "api_key"] {
+            let options = SpawnOptions::new("/bin/sh", "/").env("HANGAR_AUTH_SOURCE", mode);
+
+            let command = command(&options);
+
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == "CLAUDE_CONFIG_DIR" && value.is_none()));
+        }
     }
 }

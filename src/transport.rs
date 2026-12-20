@@ -27,22 +27,28 @@ pub fn resolve_control_socket_path(override_env: Option<&OsStr>) -> PathBuf {
     if let Some(path) = override_env.filter(|v| !v.is_empty()) {
         return PathBuf::from(path);
     }
-    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/hangar-ctl-{uid}.sock"))
+    crate::control::default_socket_path()
 }
 
 /// Returns the Control Plane UDS socket path for this user (honoring
 /// `HANGAR_SOCKET` when set and non-empty).
 pub fn default_control_socket_path() -> PathBuf {
-    resolve_control_socket_path(std::env::var_os("HANGAR_SOCKET").as_deref())
+    let path = resolve_control_socket_path(std::env::var_os("HANGAR_SOCKET").as_deref());
+    crate::instance_socket(path, "ctl")
 }
+
+/// Takes the answer of a search. It is dropped without a call when a newer
+/// search of the same transport replaces it before it starts.
+pub type SearchDone = Box<dyn FnOnce(Vec<SearchMatch>) + Send>;
 
 /// Abstract transport to a single running terminal session.
 ///
 /// Implementations must be `Send + Sync` and strictly free of GUI types so
 /// both the in-process GUI and headless background daemon / control-plane
 /// services can share one boundary.
+///
+/// No method has a default: an empty one made Find and Clear do nothing in
+/// the tabs of `hangard`.
 pub trait SessionTransport: Send + Sync {
     /// Sends bytes originating from human keyboard/clipboard input.
     ///
@@ -87,16 +93,12 @@ pub trait SessionTransport: Send + Sync {
     fn acknowledge_status(&self);
 
     /// Whether the shell shows an empty prompt.
-    fn prompt(&self) -> Prompt {
-        Prompt::Unsupported
-    }
+    fn prompt(&self) -> Prompt;
 
     /// Types `line` and one Enter when the prompt is empty
     /// ([`Terminal::type_at_prompt`]). An error says that it is not known
     /// whether the line was typed: it must not be sent again.
-    fn type_at_prompt(&self, _line: &str) -> io::Result<Prompt> {
-        Ok(Prompt::Unsupported)
-    }
+    fn type_at_prompt(&self, line: &str) -> io::Result<Prompt>;
 
     /// Returns the OS PID of the root shell/program, if known.
     fn pid(&self) -> Option<u32>;
@@ -104,29 +106,26 @@ pub trait SessionTransport: Send + Sync {
     /// Requests termination of the session without blocking.
     fn terminate(&self);
 
-    /// Waits until a terminated session has finished exiting. Default is a
-    /// no-op for remote transports that do not own the child process directly.
-    fn wait(&self) {}
+    /// Waits until a terminated session has finished exiting. Returns at once
+    /// for a remote transport, which does not own the child process.
+    fn wait(&self);
 
     /// Monotonic counter incremented ONLY on [`Self::write_user`], never on
     /// [`Self::send_control_input`].
     fn user_input_seq(&self) -> u64;
 
-    /// Searches scrollback and visible screen for `query`.
-    fn search(&self, _query: &str) -> Vec<SearchMatch> {
-        Vec::new()
-    }
+    /// Searches scrollback and visible screen for `query` and hands the
+    /// matches to `done`: before this returns, or later from another thread.
+    fn search(&self, query: &str, done: SearchDone);
 
     /// Scrolls the viewport so `pos` is visible.
-    fn scroll_to_position(&self, _pos: Position) {}
+    fn scroll_to_position(&self, pos: Position);
 
-    /// Clears scrollback history.
-    fn clear_scrollback(&self) {}
+    /// Clears scrollback history. False when it was not cleared.
+    fn clear_scrollback(&self) -> bool;
 
     /// Returns the unwrapped logical line containing `line`, if available.
-    fn logical_line(&self, _line: usize) -> Option<LogicalLine> {
-        None
-    }
+    fn logical_line(&self, line: usize) -> Option<LogicalLine>;
 }
 
 /// In-process [`SessionTransport`] backed directly by a local [`Terminal`].
@@ -245,16 +244,17 @@ impl SessionTransport for InProcessTransport {
         self.user_input_seq.load(Ordering::Acquire)
     }
 
-    fn search(&self, query: &str) -> Vec<SearchMatch> {
-        self.terminal.search(query)
+    fn search(&self, query: &str, done: SearchDone) {
+        done(self.terminal.search(query));
     }
 
     fn scroll_to_position(&self, pos: Position) {
         self.terminal.scroll_to_position(pos);
     }
 
-    fn clear_scrollback(&self) {
+    fn clear_scrollback(&self) -> bool {
         self.terminal.clear_scrollback();
+        true
     }
 
     fn logical_line(&self, line: usize) -> Option<LogicalLine> {

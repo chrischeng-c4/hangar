@@ -157,10 +157,38 @@ fn convert(cell: &terminal::Cell, selected: bool, search: Option<MatchKind>) -> 
         }
     }
     let mut out = surface::Cell::new(cell.character, foreground, background).flags(flags);
-    if let Some(extra) = &cell.extra {
+    // An empty `extra` marks concealed text and draws nothing.
+    if let Some(extra) = cell.extra.as_ref().filter(|extra| !extra.is_empty()) {
         out = out.with_extra(Arc::clone(extra));
     }
     out
+}
+
+/// Whether the user can read what `cell` holds: it is not concealed, and its
+/// text, or the mark on its blank, can be told from the background. Command
+/// blocks and links of a program's own both go by this.
+pub(crate) fn readable(cell: &terminal::Cell) -> bool {
+    // Concealed text is read as a blank with an empty `extra`.
+    if cell.extra.as_deref() == Some("") {
+        return false;
+    }
+    if matches!(cell.character, ' ' | '\0') && cell.extra.is_none() {
+        return true;
+    }
+    let drawn = convert(cell, false, None);
+    let light = |color: Color| {
+        let linear = |part: u8| {
+            let value = f32::from(part) / 255.;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.0) + 0.7152 * linear(color.1) + 0.0722 * linear(color.2) + 0.05
+    };
+    let (a, b) = (light(drawn.foreground), light(drawn.background));
+    a.max(b) / a.min(b) >= 1.5
 }
 
 /// The grid for one screen using default font size and no search highlight.
@@ -316,6 +344,10 @@ mod tests {
             history: 10,
             scroll_offset: 3,
             exit: None,
+            links: Vec::new(),
+            above: Default::default(),
+            above_cut: false,
+            below: Default::default(),
         }
     }
 

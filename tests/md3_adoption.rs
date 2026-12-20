@@ -237,18 +237,21 @@ fn context_menus_flip_within_viewport_near_right_and_bottom_edges_and_support_ty
 
     // 2. Right-click a workspace row near the bottom edge of the window ->
     //    `#workspace-menu` must flip ABOVE the pointer within the 8dp safe inset!
+    let viewport = bounds_of(&h, "workspace-list");
     let bottom_ws = (0..8)
         .filter_map(|i| {
             let id = format!("workspace-{i}");
             let b = bounds_of(&h, &id);
-            (b.y + b.height * 0.5 < win_h - 20.).then_some((id, b))
+            (b.y + b.height * 0.5 < viewport.y + viewport.height
+                && b.y + b.height * 0.5 >= viewport.y)
+                .then_some((id, b))
         })
         .last()
         .expect("a visible workspace near bottom edge");
     let click_x = bottom_ws.1.x + bottom_ws.1.width * 0.5;
     let click_y = bottom_ws.1.y + bottom_ws.1.height * 0.5;
     assert!(
-        click_y > win_h * 0.65,
+        click_y > viewport.y + viewport.height * 0.65,
         "expected chosen workspace row near bottom edge, got y={click_y} in {win_h}"
     );
     h.runtime_mut()

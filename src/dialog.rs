@@ -65,6 +65,18 @@ pub(crate) fn theme() -> &'static Theme {
     desktop_theme().theme()
 }
 
+/// Where a new worktree of the repository in `folder` goes, from the folder
+/// that holds the main checkout. `None` where there is no repository.
+pub(crate) fn worktree_preview(
+    folder: &std::path::Path,
+    layout: crate::discover::WorktreeLayout,
+) -> Option<String> {
+    let (repo, path) = crate::discover::worktree_target(folder, "name", layout).ok()?;
+    let above = repo.parent()?.parent()?;
+    let shown = path.strip_prefix(above).ok()?.parent()?;
+    Some(format!("{}/<name>", shown.display()))
+}
+
 /// The "New workspace" or "Workspace settings" dialog, to be mounted beside the
 /// window. `None` only for a window that has no size.
 pub(crate) fn workspace_dialog(
@@ -198,16 +210,61 @@ pub(crate) fn workspace_dialog(
         extra.push(list(form, state, ui));
     }
     extra.push(name);
+    use crate::discover::WorktreeLayout::{Alongside, Grouped};
+    let layout_action = |value| {
+        action(move || {
+            state.1.update(|h| {
+                if let Some(form) = &mut h.form {
+                    form.layout = value
+                }
+            })
+        })
+    };
+    let choices = SegmentedControl::new("ws-layout", "Worktree location")
+        .width(252.)
+        .single_line_labels(true)
+        .choices([
+            SegmentedChoice::new("ws-grouped", "Grouped", layout_action(Grouped)),
+            SegmentedChoice::new("ws-alongside", "Alongside", layout_action(Alongside)),
+        ])
+        .single(
+            theme,
+            if form.layout == Alongside {
+                "ws-alongside"
+            } else {
+                "ws-grouped"
+            },
+        )?;
+    extra.push(inline(
+        8.,
+        [
+            medium("Worktree location", 12., ON_SURFACE),
+            spacer(),
+            choices,
+        ],
+    ));
     if let Some(ws_idx) = form.editing {
-        let (ws_flag, global_on) = state.0.with(|hangar| {
+        let preview = state.0.with(|hangar| {
+            let folder = hangar.workspaces.get(ws_idx)?.folder.as_deref()?;
+            worktree_preview(folder, form.layout)
+        });
+        if let Some(preview) = preview {
+            extra.push(mono(
+                &format!("New worktree: {preview}"),
+                11.,
+                ON_SURFACE_VARIANT,
+            ));
+        }
+        let (ws_flag, subtitle) = state.0.with(|hangar| {
             let ws_flag = hangar
                 .workspaces
                 .get(ws_idx)
                 .map_or(FeatureFlag::Inherit, |ws| ws.features.auto_nudge);
-            (ws_flag, hangar.features.auto_nudge)
+            (
+                ws_flag,
+                inheritance(hangar, hangar.profile.resolve(hangar.features.auto_nudge)),
+            )
         });
-        let inherited = if global_on { "On" } else { "Off" };
-        let subtitle = format!("Inherits App Settings ({inherited})");
         let section_label = View::new(
             Node::new(Role::Group, "FEATURE FLAGS")
                 .id("ws-feature-flags-heading")
@@ -523,6 +580,21 @@ pub(crate) fn quick_tab_picker(
             [field_wrap, create_btn],
         );
         extra.push(wt_row);
+        if !picker.new_worktree_name.trim().is_empty() {
+            let layout = state.0.with(|h| {
+                h.workspaces
+                    .get(picker.workspace_index)
+                    .map(|w| w.worktree_layout)
+                    .unwrap_or_default()
+            });
+            if let Ok((_, path)) = crate::discover::worktree_target(
+                &picker.discovery.root,
+                picker.new_worktree_name.trim(),
+                layout,
+            ) {
+                extra.push(mono(&path.to_string_lossy(), 11., ON_SURFACE_VARIANT));
+            }
+        }
     }
 
     let heading = format!("Open tab — {}", picker.workspace_name);
@@ -797,6 +869,15 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     )
 }
 
+fn inheritance(app: &Hangar, (on, source): (bool, crate::AutoNudgeSource)) -> String {
+    let scope = match source {
+        crate::AutoNudgeSource::Profile => app.profile.name.as_str(),
+        crate::AutoNudgeSource::Workspace => "Workspace",
+        _ => "App Settings",
+    };
+    format!("Inherits {scope} ({})", if on { "On" } else { "Off" })
+}
+
 fn feature_flag_row_2(
     id_prefix: &str,
     title: &str,
@@ -824,7 +905,7 @@ fn feature_flag_row_2(
     feature_flag_card(title, subtitle, segments)
 }
 
-fn feature_flag_row_3(
+pub(crate) fn feature_flag_row_3(
     id_prefix: &str,
     title: &str,
     subtitle: &str,
@@ -997,7 +1078,26 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     .children([pad(18.), medium("Close", 13., SURFACE_LOWEST), pad(18.)])
     .cursor(CursorStyle::Pointer)
     .on_press(close());
-    let footer = inline(8., [spacer(), close_btn]);
+    let profiles = View::new(
+        Node::new(Role::Button, "Agent profiles")
+            .id("app-agent-profiles")
+            .styled(
+                Style::row()
+                    .height(Length::Px(36.))
+                    .radius(18.)
+                    .align(Align::Center)
+                    .background(SURFACE_HIGH)
+                    .state_layer(ON_SURFACE),
+            ),
+    )
+    .children([pad(14.), medium("Agent profiles", 13., PRIMARY), pad(14.)])
+    .cursor(CursorStyle::Pointer)
+    .on_press(crate::hive_view::open(state, true));
+    let mut footer = vec![spacer(), close_btn];
+    if crate::hive::enabled() {
+        footer.insert(0, profiles);
+    }
+    let footer = inline(8., footer);
 
     let (padding, spacing) = if app.window.1 < 460. {
         (12., 6.)
@@ -1112,13 +1212,10 @@ pub(crate) fn tab_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
     .children([pad(10.), mono(&session_title, 12., ON_SURFACE), pad(10.)]);
     let header_meta = inline(8., [badge, mono(&session.folder, 11., ON_SURFACE_VARIANT)]);
 
-    let ws_effective = ws.features.auto_nudge.resolve(app.features.auto_nudge);
-    let inherited_from = if ws.features.auto_nudge.is_inherit() {
-        format!("App Settings ({})", if ws_effective { "On" } else { "Off" })
-    } else {
-        format!("Workspace ({})", if ws_effective { "On" } else { "Off" })
-    };
-    let subtitle = format!("Inherits {inherited_from} · Nudge Claude Code to use AskUserQuestion");
+    let subtitle = format!(
+        "{} · Nudge Claude Code to use AskUserQuestion",
+        inheritance(app, app.effective(app.features.auto_nudge, ws_idx, None))
+    );
 
     let section_heading = mono("FEATURE FLAGS", 11., ON_SURFACE_VARIANT);
     let ui_flag = ui.clone();

@@ -146,24 +146,32 @@ pub fn discover_workspace(root: &Path) -> Discovery {
     }
 }
 
-/// Ensures a sibling git worktree exists at `<repo_root.parent()>/<repo_name>-wt/<name>`.
-///
-/// Idempotent: if that directory already exists and has `.git`, returns its canonical
-/// path immediately without invoking `git`.
-pub fn ensure_sibling_worktree(
+/// Where new worktrees are placed relative to the primary checkout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorktreeLayout {
+    #[default]
+    Grouped,
+    Alongside,
+}
+
+impl WorktreeLayout {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "grouped" => Ok(Self::Grouped),
+            "alongside" => Ok(Self::Alongside),
+            _ => Err("worktree_layout must be grouped or alongside".into()),
+        }
+    }
+}
+
+/// The preview and creation paths must agree even from a linked checkout.
+pub fn worktree_target(
     repo_root: &Path,
     name: &str,
-    branch: Option<&str>,
-    base: Option<&str>,
-) -> Result<PathBuf, String> {
+    layout: WorktreeLayout,
+) -> Result<(PathBuf, PathBuf), String> {
     validate_worktree_name(name)?;
-    if let Some(br) = branch {
-        validate_git_ref("branch", br)?;
-    }
-    if let Some(b) = base {
-        validate_git_ref("base", b)?;
-    }
-
     let canon_input = fs::canonicalize(repo_root).map_err(|err| {
         format!(
             "repository path {} is not accessible: {err}",
@@ -189,20 +197,60 @@ pub fn ensure_sibling_worktree(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("invalid repository directory name: {}", base_repo.display()))?;
 
-    let wt_parent = parent.join(format!("{repo_name}-wt"));
-    let wt_path = wt_parent.join(name);
+    let root = match layout {
+        WorktreeLayout::Grouped => parent.join(format!("{repo_name}-wt")),
+        WorktreeLayout::Alongside => parent.to_owned(),
+    };
+    Ok((base_repo, root.join(name)))
+}
 
-    if fs::symlink_metadata(&wt_path).is_ok() {
-        if wt_path.is_dir() && has_dot_git(&wt_path) {
-            return Ok(fs::canonicalize(&wt_path).unwrap_or(wt_path));
+pub fn ensure_sibling_worktree(
+    repo_root: &Path,
+    name: &str,
+    branch: Option<&str>,
+    base: Option<&str>,
+) -> Result<PathBuf, String> {
+    ensure_worktree(repo_root, name, branch, base, WorktreeLayout::Grouped)
+}
+
+pub fn ensure_worktree(
+    repo_root: &Path,
+    name: &str,
+    branch: Option<&str>,
+    base: Option<&str>,
+    layout: WorktreeLayout,
+) -> Result<PathBuf, String> {
+    if let Some(br) = branch {
+        validate_git_ref("branch", br)?;
+    }
+    if let Some(b) = base {
+        validate_git_ref("base", b)?;
+    }
+    let (base_repo, wt_path) = worktree_target(repo_root, name, layout)?;
+    let wt_parent = wt_path.parent().expect("a worktree has a parent");
+    if wt_parent.is_symlink() || wt_path.is_symlink() {
+        return Err("Refusing to follow a symlink at the worktree destination".into());
+    }
+    if wt_path.try_exists().map_err(|e| e.to_string())? {
+        let valid = discover_workspace(&base_repo)
+            .worktrees
+            .into_iter()
+            .any(|w| {
+                !w.is_main
+                    && w.path == wt_path
+                    && branch.is_none_or(|b| w.branch.as_deref() == Some(b))
+            });
+        if valid
+            && resolve_repo_dirs(&wt_path).is_some_and(|(_, common)| {
+                Some(common) == resolve_repo_dirs(&base_repo).map(|(_, c)| c)
+            })
+        {
+            return Ok(wt_path);
         }
-        return Err(format!(
-            "target path {} already exists and is not a git worktree",
-            wt_path.display()
-        ));
+        return Err(format!("target path {} already exists and is not a git worktree of this repository with the requested branch",wt_path.display()));
     }
 
-    fs::create_dir_all(&wt_parent).map_err(|err| {
+    fs::create_dir_all(wt_parent).map_err(|err| {
         format!(
             "failed to create worktree directory {}: {err}",
             wt_parent.display()
@@ -661,6 +709,28 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn alongside_preserves_main_and_rejects_other_repositories() {
+        let base = scratch("alongside");
+        let repo = base.join("main");
+        init_repo(&repo, "main");
+        let add = |path: &Path, name: &str, br| {
+            ensure_worktree(path, name, br, None, WorktreeLayout::Alongside)
+        };
+        let wt = add(&repo, "wt-probe", None).unwrap();
+        assert_eq!(wt, base.join("wt-probe"));
+        assert_eq!(add(&wt, "second", None).unwrap(), base.join("second"));
+        assert_eq!(add(&repo, "wt-probe", None).unwrap(), wt);
+        assert!(add(&repo, "wt-probe", Some("wrong")).is_err());
+        assert!(add(&repo, "main", None).is_err());
+        init_repo(&base.join("other"), "main");
+        assert!(add(&repo, "other", None).is_err());
+        std::os::unix::fs::symlink(&wt, base.join("alias")).unwrap();
+        assert!(add(&repo, "alias", None).is_err());
+        assert!(!base.join("main-wt").exists());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

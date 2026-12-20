@@ -46,7 +46,7 @@ fn status_since_changes_only_on_status_change() {
     assert_eq!(shown(&hangar).status_since, None);
 
     let working = report(State::Working, "claude-code");
-    hangar.session_changed(0, None, Some(&working), None);
+    hangar.session_changed(0, None, Some(&working), None, false);
     assert!(shown(&hangar).reported);
     assert_eq!(shown(&hangar).status_since, Some(start));
 
@@ -54,14 +54,20 @@ fn status_since_changes_only_on_status_change() {
     now.set(start + 90 * SECOND);
     let mut again = working.clone();
     again.title = Some("Other words".to_owned());
-    hangar.session_changed(0, None, Some(&again), None);
+    hangar.session_changed(0, None, Some(&again), None, false);
     assert_eq!(shown(&hangar).status_since, Some(start));
 
-    hangar.session_changed(0, None, Some(&report(State::Blocked, "claude-code")), None);
+    hangar.session_changed(
+        0,
+        None,
+        Some(&report(State::Blocked, "claude-code")),
+        None,
+        false,
+    );
     assert_eq!(shown(&hangar).status_since, Some(start + 90 * SECOND));
 
     // Without a report there is no state and no time.
-    hangar.session_changed(0, None, None, None);
+    hangar.session_changed(0, None, None, None, false);
     assert!(!shown(&hangar).reported);
     assert_eq!(shown(&hangar).status_since, None);
 }

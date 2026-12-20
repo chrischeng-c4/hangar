@@ -2,7 +2,7 @@
 //! of it, and the keyboard, pointer and clipboard that drive it.
 
 use std::cell::{OnceCell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -82,7 +82,7 @@ enum SelectionMode {
 #[derive(Clone, Copy, Debug)]
 enum PointerGesture {
     /// Primary `⌘+Click` on a detected link; activates on `Up` unless dragged away.
-    CmdClick { origin: (f32, f32), pos: Position },
+    CmdClick { origin: (f32, f32) },
     /// Deferred primary press in Claude Code or click-only mouse mode:
     /// dragging promotes to local text selection, while releasing without
     /// dragging sends SGR/X10 Press + Release to the PTY.
@@ -122,11 +122,13 @@ impl CommandActions {
             let expected = Rc::clone(&expected);
             AccessibilityPress::new(action(move || {
                 let Some(live) = live.upgrade() else { return };
-                let current = live.shown.borrow().bang_blocks.get(index) == Some(expected.as_ref());
-                if current
-                    && links::visible_bang_blocks(&live.transport.snapshot()).get(index)
-                        == Some(expected.as_ref())
-                {
+                let now = live.transport.snapshot();
+                let current = {
+                    let shown = live.shown.borrow();
+                    shown.bang_blocks.get(index) == Some(expected.as_ref())
+                        && links::still_shown(&now, &shown.snapshot, &expected)
+                };
+                if current {
                     invoke(&live, &expected.command);
                 }
             }))
@@ -139,6 +141,42 @@ impl CommandActions {
     }
 }
 
+/// How long the bar about a link that could not be opened stays.
+const OPEN_FAILED_SHOWN: Duration = Duration::from_secs(8);
+
+/// A link that could not be opened, for the bar that says so.
+#[derive(Default)]
+struct OpenFailure {
+    /// The address or path, and whether it is a file.
+    shown: Option<(String, bool)>,
+    /// Counts the failures, so that an old timer does not close a newer bar.
+    number: u64,
+}
+
+/// `text` in at most `max` characters, for one line of the bar: the middle
+/// gives way, so that the domain of an address and its end stay in view.
+/// Surface has no ellipsis of its own.
+fn shorten(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let tail = max / 3;
+    let head = max.saturating_sub(tail + 1);
+    let mut short: String = text.chars().take(head).collect();
+    short.push('…');
+    short.extend(text.chars().skip(count - tail));
+    short
+}
+
+/// The width of the bar that the icon, the buttons and the space take, and a
+/// generous width of one character of its small text.
+const OPEN_FAILED_TAKEN: f32 = 230.;
+const OPEN_FAILED_CHARACTER: f32 = 7.;
+
+/// Draws the window again, from any thread.
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
 /// What the window shows. It changes only through [`Live`].
 struct Shown {
     snapshot: Arc<Snapshot>,
@@ -146,6 +184,9 @@ struct Shown {
     selection: Option<Selection>,
     /// Active raw pointer interaction between `Down` and `Up`/`Cancel`.
     gesture: Option<PointerGesture>,
+    /// What was under the pointer when a `⌘+Click` began. `Up` opens this,
+    /// also when the screen changed in between.
+    pressed_link: Option<links::LinkTarget>,
     /// Last hover cell reported in `MouseMode::Motion` (`?1003h`), to avoid duplicates.
     last_hover_cell: Option<(u16, u16)>,
     /// The size of a cell, known after the first layout.
@@ -156,6 +197,9 @@ struct Shown {
     search_query: String,
     search_matches: Vec<SearchMatch>,
     search_current: Option<usize>,
+    /// The next answer is the first for its query: it moves to the latest
+    /// match.
+    search_jump: bool,
     /// Accumulated trackpad pinch delta toward the next font size step.
     pinch_delta: f64,
     /// Wheel movement that did not add up to a line yet, in pixels.
@@ -176,6 +220,7 @@ impl Shown {
             snapshot,
             selection: None,
             gesture: None,
+            pressed_link: None,
             last_hover_cell: None,
             cell: CellMetrics {
                 width: font_size * 0.6,
@@ -185,6 +230,7 @@ impl Shown {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_current: None,
+            search_jump: false,
             pinch_delta: 0.0,
             wheel: 0.,
             bang_actions: (0..bang_blocks.len()).map(|_| OnceCell::new()).collect(),
@@ -212,6 +258,14 @@ impl Shown {
     }
 }
 
+/// Where the answer of a search waits for the UI thread.
+#[derive(Default)]
+struct SearchSlot {
+    /// Counts the queries. An answer for an earlier one is dropped.
+    query: u64,
+    answer: Option<Vec<SearchMatch>>,
+}
+
 pub(crate) struct Live {
     session_id: SessionId,
     ids: NodeIds,
@@ -229,6 +283,9 @@ pub(crate) struct Live {
     drag: PointDragSession,
     clipboard: Clipboard,
     queue: RefCell<Option<Queue<Action>>>,
+    open_failure: Arc<Mutex<OpenFailure>>,
+    search_slot: Arc<Mutex<SearchSlot>>,
+    waker: RefCell<Option<Waker>>,
 }
 
 fn rgb(color: Color) -> (u8, u8, u8) {
@@ -272,6 +329,13 @@ impl Live {
         let start_branch = git_head::branch_for(&start);
         let folder = Arc::new(Mutex::new(start));
         let branch = Arc::new(Mutex::new(start_branch));
+        let session_dir = options
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+            .map(|(_, p)| PathBuf::from(p).join("sessions"))
+            .or_else(crate::claude_session::default_sessions_dir);
         let claude_session = Arc::new(Mutex::new(None));
         let pid = Arc::new(AtomicU32::new(0));
         // Reads the folder, git HEAD, and active Claude Code session info of
@@ -300,7 +364,9 @@ impl Live {
                         changed = true;
                     }
                 }
-                let next_claude = crate::claude_session::for_process_tree(shell_pid);
+                let next_claude = session_dir
+                    .as_deref()
+                    .and_then(|dir| crate::claude_session::for_process_tree_in(shell_pid, dir));
                 let mut last_claude = claude_session
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
@@ -321,6 +387,7 @@ impl Live {
             move || wake(session)
         })
         .map_err(limiter)?;
+        let told = Arc::clone(&wake);
         let wakes = wake::Limiter::new(wake::INTERVAL, move || wake(session)).map_err(limiter)?;
         let wakes = Arc::new(wakes);
         let ended = Arc::clone(&wakes);
@@ -344,14 +411,12 @@ impl Live {
         )
         .map_err(|error| error.to_string())?;
         let transport: Arc<dyn SessionTransport> = Arc::new(InProcessTransport::new(terminal));
-        let live = Self::from_transport(session, visible, folder, branch, transport, clipboard);
-        *live
-            .claude_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = claude_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let mut live = Self::from_transport(session, visible, folder, branch, transport, clipboard);
+        // Keep the watcher's live cell, not a one-time copy at startup.
+        Rc::get_mut(&mut live)
+            .expect("freshly created Live")
+            .claude_session = claude_session;
+        live.set_waker(move || told(session));
         Ok(live)
     }
 
@@ -377,12 +442,60 @@ impl Live {
             drag: PointDragSession::new(),
             clipboard,
             queue: RefCell::new(None),
+            open_failure: Arc::default(),
+            search_slot: Arc::default(),
+            waker: RefCell::new(None),
         })
     }
 
     #[allow(dead_code)]
     pub fn transport(&self) -> &Arc<dyn SessionTransport> {
         &self.transport
+    }
+
+    /// Sets what draws the window again when something changes off the UI
+    /// thread, other than the screen.
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *self.waker.borrow_mut() = Some(Arc::new(wake));
+    }
+
+    /// Opens an address or a file. A failure shows a bar that closes itself.
+    fn open(&self, target: &links::LinkTarget) {
+        self.open_with(&links::open_program(), target);
+    }
+
+    fn open_with(&self, program: &Path, target: &links::LinkTarget) {
+        let shown = match target {
+            links::LinkTarget::Url(url) => (url.clone(), false),
+            links::LinkTarget::File { path, .. } => (path.display().to_string(), true),
+            links::LinkTarget::BangCommand(_) => return,
+        };
+        let failure = Arc::clone(&self.open_failure);
+        let waker = self.waker.borrow().clone();
+        links::open_with(program, target, move || {
+            let wake = || waker.iter().for_each(|wake| wake());
+            let lock = || failure.lock().unwrap_or_else(PoisonError::into_inner);
+            let number = {
+                let mut failure = lock();
+                failure.number += 1;
+                failure.shown = Some(shown);
+                failure.number
+            };
+            wake();
+            std::thread::sleep(OPEN_FAILED_SHOWN);
+            let closed = {
+                let mut failure = lock();
+                failure.number == number && failure.shown.take().is_some()
+            };
+            if closed {
+                wake();
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_waker(&self) -> bool {
+        self.waker.borrow().is_some()
     }
 
     pub fn attach(&self, queue: Queue<Action>) {
@@ -453,6 +566,12 @@ impl Live {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The slot that holds the Claude session of this tab. The scanner of
+    /// daemon-backed tabs writes it, so it keeps a clone of this handle.
+    pub(crate) fn claude_slot(&self) -> Arc<Mutex<Option<ClaudeSessionInfo>>> {
+        Arc::clone(&self.claude_session)
     }
 
     /// The active Claude Code session ID detected under this tab's shell, if any.
@@ -574,33 +693,98 @@ impl Live {
         &self.ids.grid
     }
 
-    /// Takes the screen as it is now.
+    /// Takes the screen as it is now, and the answer of a search that has
+    /// arrived.
     pub fn refresh(&self) {
+        self.take_answer();
         let snapshot = self.transport.snapshot();
         let query = {
-            let shown = self.shown.borrow();
+            let mut shown = self.shown.borrow_mut();
             if Arc::ptr_eq(&snapshot, &shown.snapshot) {
                 return;
             }
-            (!shown.search_query.is_empty()).then(|| shown.search_query.clone())
+            shown.snapshot = snapshot;
+            shown.search_query.clone()
         };
-        let refreshed_matches = query.as_deref().map(|q| self.transport.search(q));
-        let mut shown = self.shown.borrow_mut();
-        shown.snapshot = snapshot;
-        if let Some(matches) = refreshed_matches {
-            shown.search_current = if matches.is_empty() {
-                None
-            } else {
-                Some(
-                    shown
-                        .search_current
-                        .unwrap_or(matches.len() - 1)
-                        .min(matches.len() - 1),
-                )
-            };
-            shown.search_matches = matches;
+        if !query.is_empty() {
+            self.ask(&query);
+            if self.take_answer() {
+                return;
+            }
         }
+        self.shown.borrow_mut().redraw();
+    }
+
+    /// Asks for the matches of `query`. An answer that comes later, from
+    /// another thread, wakes the window.
+    fn ask(&self, query: &str) {
+        let slot = Arc::clone(&self.search_slot);
+        let number = slot.lock().unwrap_or_else(PoisonError::into_inner).query;
+        let waker = self.waker.borrow().clone();
+        let asker = std::thread::current().id();
+        self.transport.search(
+            query,
+            Box::new(move |matches| {
+                {
+                    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    if slot.query != number {
+                        return;
+                    }
+                    slot.answer = Some(matches);
+                }
+                if std::thread::current().id() != asker {
+                    waker.iter().for_each(|wake| wake());
+                }
+            }),
+        );
+    }
+
+    /// Shows the matches that have arrived. False when there are none.
+    fn take_answer(&self) -> bool {
+        let answer = self
+            .search_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .answer
+            .take();
+        let Some(matches) = answer else {
+            return false;
+        };
+        let jump = std::mem::take(&mut self.shown.borrow_mut().search_jump);
+        let last = matches.len().checked_sub(1);
+        let target = last.filter(|_| jump).map(|index| matches[index].start);
+        let snapshot = target.map(|target| {
+            self.transport.scroll_to_position(target);
+            self.transport.snapshot()
+        });
+        let mut shown = self.shown.borrow_mut();
+        if let Some(snapshot) = snapshot {
+            shown.snapshot = snapshot;
+        }
+        shown.search_current = match (jump, shown.search_current) {
+            (false, Some(current)) => last.map(|last| current.min(last)),
+            _ => last,
+        };
+        shown.search_matches = matches;
         shown.redraw();
+        true
+    }
+
+    /// What was asked for and not yet shown is no longer wanted.
+    fn drop_answers(&self) {
+        let mut slot = self
+            .search_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.query += 1;
+        slot.answer = None;
+    }
+
+    /// `(current_1based, total)` of the matches that are shown.
+    pub fn search_count(&self) -> (usize, usize) {
+        let shown = self.shown.borrow();
+        let current = shown.search_current.map_or(0, |current| current + 1);
+        (current, shown.search_matches.len())
     }
 
     /// Sets the terminal font size (clamped to `9.0..=28.0`) and redraws.
@@ -628,33 +812,23 @@ impl Live {
     }
 
     /// Searches scrollback and screen for `query`, scrolls to the latest match,
-    /// highlights all matches, and returns `(current_1based, total)`.
+    /// highlights all matches, and returns `(current_1based, total)`. For a
+    /// tab of `hangard` the answer comes later: until then this is what was
+    /// shown before.
     pub fn set_search(&self, query: &str) -> (usize, usize) {
         if query.is_empty() {
             self.clear_search();
             return (0, 0);
         }
-        let matches = self.transport.search(query);
-        let total = matches.len();
-        if total == 0 {
+        self.drop_answers();
+        {
             let mut shown = self.shown.borrow_mut();
             shown.search_query = query.to_owned();
-            shown.search_matches = Vec::new();
-            shown.search_current = None;
-            shown.redraw();
-            return (0, 0);
+            shown.search_jump = true;
         }
-        let idx = total - 1;
-        let target = matches[idx].start;
-        self.transport.scroll_to_position(target);
-        let snapshot = self.transport.snapshot();
-        let mut shown = self.shown.borrow_mut();
-        shown.snapshot = snapshot;
-        shown.search_query = query.to_owned();
-        shown.search_matches = matches;
-        shown.search_current = Some(idx);
-        shown.redraw();
-        (idx + 1, total)
+        self.ask(query);
+        self.take_answer();
+        self.search_count()
     }
 
     /// Moves to the next (`forward = true`) or previous (`forward = false`)
@@ -687,6 +861,7 @@ impl Live {
 
     /// Clears active search highlights and query.
     pub fn clear_search(&self) {
+        self.drop_answers();
         let mut shown = self.shown.borrow_mut();
         if shown.search_query.is_empty()
             && shown.search_matches.is_empty()
@@ -701,23 +876,31 @@ impl Live {
     }
 
     /// Clears saved scrollback history and redraws at the bottom of the screen.
+    /// The selection and the matches name lines that are gone.
     pub fn clear_scrollback(&self) {
-        self.transport.clear_scrollback();
+        if !self.transport.clear_scrollback() {
+            return;
+        }
+        self.drop_answers();
         let snapshot = self.transport.snapshot();
         let query = {
-            let shown = self.shown.borrow();
-            (!shown.search_query.is_empty()).then(|| shown.search_query.clone())
+            let mut shown = self.shown.borrow_mut();
+            shown.snapshot = snapshot;
+            shown.selection = None;
+            shown.gesture = None;
+            shown.pressed_link = None;
+            shown.search_matches.clear();
+            shown.search_current = None;
+            shown.search_jump = true;
+            shown.search_query.clone()
         };
-        let refreshed = query.as_deref().map(|q| self.transport.search(q));
-        let mut shown = self.shown.borrow_mut();
-        shown.snapshot = snapshot;
-        shown.selection = None;
-        shown.gesture = None;
-        if let Some(matches) = refreshed {
-            shown.search_current = (!matches.is_empty()).then_some(matches.len().saturating_sub(1));
-            shown.search_matches = matches;
+        if !query.is_empty() {
+            self.ask(&query);
+            if self.take_answer() {
+                return;
+            }
         }
-        shown.redraw();
+        self.shown.borrow_mut().redraw();
     }
 
     fn is_claude_code(&self) -> bool {
@@ -828,20 +1011,24 @@ impl Live {
             .take(3)
             .eq(["hangar", "tty", "--"])
         {
-            self.run_bang_command(cmd);
+            let args = cmd.trim_start().strip_prefix("hangar").unwrap_or(cmd);
+            self.run_bang_command(&format!("{}{args}", crate::instance_name()));
             return;
         }
         // Quote once for the caller. Run expansions, redirections and
         // pipelines only in the shell connected to the temporary PTY.
         let quoted = cmd.replace('\'', "'\\''");
-        self.run_bang_command(&format!("hangar tty -- /bin/sh -c '{quoted}'"));
+        self.run_bang_command(&format!(
+            "{} tty -- /bin/sh -c '{quoted}'",
+            crate::instance_name()
+        ));
     }
 
     /// Copies an extracted `! <cmd>` shell command to the clipboard and restores
     /// keyboard focus to the terminal.
     pub fn copy_bang_command(&self, cmd: &str) {
         if !cmd.is_empty() {
-            if let Err(error) = self.clipboard.set_text(cmd) {
+            if let Err(error) = self.clipboard.set_text(&links::visible_copy(cmd)) {
                 eprintln!("hangar: {error}");
             }
         }
@@ -966,7 +1153,7 @@ impl Live {
     }
 
     fn pointer_down(&self, input: PointerInput) {
-        let (pos, col, row, mouse_mode, sgr_mouse) = {
+        let (screen, pos, col, row, mouse_mode, sgr_mouse) = {
             let shown = self.shown.borrow();
             let (row, col) = cells::cell_at(
                 &shown.snapshot,
@@ -976,6 +1163,7 @@ impl Live {
             );
             let pos = cells::position(&shown.snapshot, row, col);
             (
+                Arc::clone(&shown.snapshot),
                 pos,
                 col,
                 row,
@@ -986,19 +1174,20 @@ impl Live {
 
         // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
         // even inside a TUI with mouse reporting enabled.
-        if input.modifiers.meta
-            && input.button == Some(PointerButton::Primary)
-            && links::detect_at(self.transport.as_ref(), &self.folder(), pos).is_some()
-        {
-            let mut shown = self.shown.borrow_mut();
-            shown.gesture = Some(PointerGesture::CmdClick {
-                origin: input.position,
-                pos,
-            });
-            shown.last_hover_cell = None;
-            drop(shown);
-            self.focus();
-            return;
+        if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
+            let found =
+                links::detect_shown_at(self.transport.as_ref(), &screen, &self.folder(), pos);
+            if let Some(target) = found {
+                let mut shown = self.shown.borrow_mut();
+                shown.gesture = Some(PointerGesture::CmdClick {
+                    origin: input.position,
+                });
+                shown.pressed_link = Some(target);
+                shown.last_hover_cell = None;
+                drop(shown);
+                self.focus();
+                return;
+            }
         }
 
         // TUI mouse reporting (unless Alt or Shift is held to bypass for local selection).
@@ -1282,18 +1471,17 @@ impl Live {
     fn pointer_up(&self, input: PointerInput) {
         let gesture = self.shown.borrow_mut().gesture.take();
         match gesture {
-            Some(PointerGesture::CmdClick { pos, .. }) => {
-                if let Some(target) = links::detect_at(self.transport.as_ref(), &self.folder(), pos)
-                {
-                    match target {
-                        links::LinkTarget::BangCommand(cmd) => {
-                            let bracketed = self.shown.borrow().snapshot.bracketed_paste;
-                            let claude_code = self.is_claude_code();
-                            let bytes = input::encode_bang_command(&cmd, bracketed, claude_code);
-                            self.send(&bytes);
-                        }
-                        other => links::open_target(&other),
+            Some(PointerGesture::CmdClick { .. }) => {
+                let target = self.shown.borrow_mut().pressed_link.take();
+                match target {
+                    Some(links::LinkTarget::BangCommand(cmd)) => {
+                        let bracketed = self.shown.borrow().snapshot.bracketed_paste;
+                        let claude_code = self.is_claude_code();
+                        let bytes = input::encode_bang_command(&cmd, bracketed, claude_code);
+                        self.send(&bytes);
                     }
+                    Some(other) => self.open(&other),
+                    None => {}
                 }
                 self.focus();
             }
@@ -1613,9 +1801,24 @@ impl Live {
                 }),
         );
         if command_actions {
-            for (idx, block) in shown.bang_blocks.iter().enumerate() {
-                children.push(self.bang_overlay_view(idx, block, &shown));
+            for (idx, row) in overlay_rows(&shown).into_iter().enumerate() {
+                if let Some(row) = row {
+                    let block = &shown.bang_blocks[idx];
+                    children.push(self.bang_overlay_view(idx, block, row, &shown));
+                }
             }
+        }
+        let failed = self
+            .open_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shown
+            .clone();
+        if let Some((what, is_file)) = failed {
+            let width = f32::from(shown.snapshot.size.columns) * shown.cell.width;
+            let room = (width - OPEN_FAILED_TAKEN) / OPEN_FAILED_CHARACTER;
+            // A cast saturates, so a narrow terminal still shows a few.
+            children.push(self.open_failed_view(what, is_file, (room as usize).max(24)));
         }
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
@@ -1676,6 +1879,131 @@ impl Live {
         })
     }
 
+    /// The bar over the bottom of the terminal that says a link could not be
+    /// opened. A click on it leaves the keyboard with the terminal.
+    fn open_failed_view(self: &Rc<Self>, what: String, is_file: bool, room: usize) -> V {
+        let session = self.session_id;
+        let (title, copy) = if is_file {
+            ("Could not open the file", "Copy path")
+        } else {
+            ("Could not open the link", "Copy address")
+        };
+        // The terminal's font is inherited here; the bar is part of the window.
+        let style =
+            |size: f32, color: Color| crate::view::type_style(size, color, look::UI_FONT_FAMILY);
+        let line = |id: &str, text: &str, style: Style| {
+            View::new(
+                Node::new(Role::Text, text)
+                    .id(format!("link-failed-{id}-{session}"))
+                    .text(text)
+                    .styled(style),
+            )
+        };
+        let button = |name: &str, id: String, pad: f32, act: Action| {
+            View::new(
+                Node::new(Role::Button, name).id(id).styled(
+                    Style::row()
+                        .height(Length::Px(32.))
+                        .padding_edges(Edges::new(pad, 0., pad, 0.))
+                        .radius(8.)
+                        .align(Align::Center)
+                        .foreground(look::PRIMARY)
+                        .state_layer(look::PRIMARY),
+                ),
+            )
+            .cursor(CursorStyle::Pointer)
+            .on_press(act)
+        };
+
+        let live = Rc::clone(self);
+        let text = what.clone();
+        let copy_button = button(
+            copy,
+            format!("link-failed-copy-{session}"),
+            10.,
+            action(move || {
+                if let Err(error) = live.clipboard.set_text(&text) {
+                    eprintln!("hangar: {error}");
+                }
+                live.focus();
+            }),
+        )
+        .children([line(
+            "copy-label",
+            copy,
+            style(12., look::PRIMARY).font_weight(500),
+        )]);
+        let live = Rc::clone(self);
+        let dismiss = button(
+            "Dismiss",
+            format!("link-failed-dismiss-{session}"),
+            8.,
+            action(move || {
+                live.open_failure
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .shown = None;
+                live.focus();
+            }),
+        )
+        .children([crate::view::symbol(
+            &format!("link-failed-close-symbol-{session}"),
+            MaterialSymbol::Close,
+            look::ON_SURFACE_VARIANT,
+        )]);
+
+        // Takes only the room the buttons leave: a long address is cut off.
+        let words = View::new(
+            Node::new(Role::Group, "").styled(
+                Style::column()
+                    .width(Length::Px(0.))
+                    .grow(1.)
+                    .clip(true)
+                    .gap(2.),
+            ),
+        )
+        .children([
+            line(
+                "title",
+                title,
+                style(13., look::ON_SURFACE).font_weight(500),
+            ),
+            line(
+                "detail",
+                &shorten(&what, room),
+                style(12., look::ON_SURFACE_VARIANT),
+            ),
+        ]);
+        View::new(
+            Node::new(Role::Status, format!("{title}: {what}"))
+                .id(format!("link-failed-{session}"))
+                .styled(
+                    Style::row()
+                        .absolute(Insets {
+                            top: Length::Auto,
+                            right: Length::Px(12.),
+                            left: Length::Px(12.),
+                            bottom: Length::Px(12.),
+                        })
+                        .background(look::SURFACE_HIGH)
+                        .radius(12.)
+                        .padding_edges(Edges::new(14., 8., 8., 8.))
+                        .gap(12.)
+                        .align(Align::Center),
+                ),
+        )
+        .children([
+            crate::view::symbol(
+                &format!("link-failed-symbol-{session}"),
+                MaterialSymbol::Error,
+                look::ERROR,
+            ),
+            words,
+            copy_button,
+            dismiss,
+        ])
+    }
+
     /// Floating Run, interactive terminal and Copy actions anchored to the right edge
     /// of a visible `! <cmd>` block, painted above `terminal-screen` so plain
     /// single clicks activate the buttons cleanly.
@@ -1683,6 +2011,7 @@ impl Live {
         self: &Rc<Self>,
         idx: usize,
         block: &links::VisibleBangBlock,
+        row: Option<u16>,
         shown: &Shown,
     ) -> V {
         const BUTTON: f32 = 24.;
@@ -1695,8 +2024,21 @@ impl Live {
         // Leave a pixel between adjacent commands even at the smallest zoom.
         // Keep the targets wide without borrowing height from another row.
         let block_height = block_rows * cell_height;
-        let height = (block_height - 1.).clamp(1., 24.);
-        let offset = ((block_height - height) * 0.5).floor();
+        // Beside the command they stay inside their one row.
+        let room = if row.is_some() {
+            cell_height
+        } else {
+            block_height
+        };
+        let height = (room - 1.).clamp(1., 24.);
+        // The buttons sit on the command, or on the free row beside it.
+        let offset = match row {
+            None => ((block_height - height) * 0.5).floor(),
+            Some(row) => {
+                (f32::from(row) - f32::from(block.start_row)) * cell_height
+                    + ((cell_height - height) * 0.5).floor()
+            }
+        };
         let top = f32::from(block.start_row) * cell_height + offset;
         let button_style = |color: Color| {
             Style::row()
@@ -1815,8 +2157,51 @@ impl Live {
                         .align(Align::Center),
                 ),
         )
-        .children([run_button, tty_button, copy_button])
+        .children(if block.runnable {
+            vec![run_button, tty_button, copy_button]
+        } else {
+            vec![copy_button]
+        })
     }
+}
+
+/// The width of the buttons and their margin at the right edge, in pixels.
+const OVERLAY_REACH: f32 = 92.;
+
+/// Where the buttons of each block go so that they cover no text: `Some(None)`
+/// on the block, `Some(Some(row))` on a free row beside it, `None` nowhere.
+fn overlay_rows(shown: &Shown) -> Vec<Option<Option<u16>>> {
+    let size = shown.snapshot.size;
+    let reach = (OVERLAY_REACH / shown.cell.width).ceil() as u16;
+    let first = usize::from(size.columns.saturating_sub(reach));
+    let free = |row: u16| {
+        shown.snapshot.row(row)[first..]
+            .iter()
+            .all(|cell| matches!(cell.character, ' ' | '\0'))
+    };
+    let mut taken = Vec::new();
+    shown
+        .bang_blocks
+        .iter()
+        .map(|block| {
+            // The rows under the buttons when they are centered on the block.
+            let rows = block.end_row - block.start_row + 1;
+            let height = (f32::from(rows) * shown.cell.height - 1.).clamp(1., 24.);
+            let inset = (f32::from(rows) * shown.cell.height - height) * 0.5;
+            let from = block.start_row + (inset / shown.cell.height) as u16;
+            let to = block.end_row - (inset / shown.cell.height) as u16;
+            if (from..=to).all(free) {
+                return Some(None);
+            }
+            let below = Some(block.end_row + 1).filter(|&row| row < size.rows);
+            let row = [below, block.start_row.checked_sub(1)]
+                .into_iter()
+                .flatten()
+                .find(|&row| !taken.contains(&row) && free(row))?;
+            taken.push(row);
+            Some(Some(row))
+        })
+        .collect()
 }
 
 fn compact_copy_icon(id: &str, size: f32) -> V {
@@ -2011,6 +2396,74 @@ mod tests {
                 "timed out waiting for {needle:?}; screen:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_long_line_is_shortened_in_the_middle() {
+        assert_eq!(
+            shorten("https://example.com/a", 40),
+            "https://example.com/a"
+        );
+        let long = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/end";
+        let short = shorten(long, 40);
+        assert_eq!(short.chars().count(), 40);
+        assert!(short.starts_with("https://example.com/"), "{short}");
+        assert!(short.contains('…') && short.ends_with("/end"), "{short}");
+        // Characters, not bytes, are counted.
+        assert_eq!(shorten(&"路".repeat(50), 20).chars().count(), 20);
+    }
+
+    /// Nothing else draws the window of a quiet tab, so the failure must
+    /// ask for it itself.
+    #[test]
+    fn a_link_that_cannot_be_opened_wakes_the_window() {
+        let (live, _wakes) = start_live("exec sleep 30", 40, 8);
+        let (wake, woken) = mpsc::channel();
+        live.set_waker(move || {
+            let _ = wake.send(());
+        });
+        live.open_with(
+            Path::new("/usr/bin/false"),
+            &links::LinkTarget::Url("https://example.com/".to_owned()),
+        );
+        woken.recv_timeout(Duration::from_secs(30)).expect("a wake");
+        let shown = live.open_failure.lock().unwrap().shown.clone();
+        assert_eq!(shown, Some(("https://example.com/".to_owned(), false)));
+    }
+
+    /// The link is the one on the screen as it is drawn, also when the
+    /// program has written another one since.
+    #[test]
+    fn a_click_reads_the_link_that_is_shown() {
+        let link = |uri: &str| format!("\\033]8;;{uri}\\033\\\\{uri}\\033]8;;\\033\\\\");
+        let script = format!(
+            "printf '{}'; read x; printf '\\033[H{}'; exec sleep 30",
+            link("https://a.com/old"),
+            link("https://a.com/new")
+        );
+        let (live, wakes) = start_live(&script, 40, 8);
+        wait_text(&live, &wakes, "a.com/old");
+        live.transport.write_user(b"\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !live.transport.snapshot().text().contains("a.com/new") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        live.pointer_input(PointerInput {
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            position: (look::FONT_SIZE * 0.6 * 1.5, 1.),
+            bounds: surface::Rect::default(),
+            modifiers: Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+            click_count: 1,
+        });
+        assert_eq!(
+            live.shown.borrow().pressed_link,
+            Some(links::LinkTarget::Url("https://a.com/old".to_owned()))
+        );
     }
 
     #[test]
@@ -2373,6 +2826,136 @@ mod tests {
         assert_eq!(live.shown.borrow().snapshot.scroll_offset, 0);
     }
 
+    use crate::terminal::{LogicalLine, Prompt};
+    use crate::transport::SearchDone;
+
+    /// A local terminal whose searches are answered when the test says so.
+    struct Held {
+        inner: InProcessTransport,
+        asked: Mutex<Vec<(String, SearchDone)>>,
+    }
+
+    impl SessionTransport for Held {
+        fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.write_user(bytes)
+        }
+        fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
+            self.inner.send_control_input(text, submit)
+        }
+        fn resize(&self, c: u16, r: u16, w: u16, h: u16) -> std::io::Result<()> {
+            self.inner.resize(c, r, w, h)
+        }
+        fn scroll(&self, lines: i32) {
+            self.inner.scroll(lines);
+        }
+        fn scroll_to_bottom(&self) {
+            self.inner.scroll_to_bottom();
+        }
+        fn snapshot(&self) -> Arc<Snapshot> {
+            self.inner.snapshot()
+        }
+        fn tail_lines(&self, max: usize) -> Vec<String> {
+            self.inner.tail_lines(max)
+        }
+        fn text_between(&self, start: Position, end: Position) -> String {
+            self.inner.text_between(start, end)
+        }
+        fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+            self.inner.program_status()
+        }
+        fn acknowledge_status(&self) {
+            self.inner.acknowledge_status();
+        }
+        fn prompt(&self) -> Prompt {
+            self.inner.prompt()
+        }
+        fn type_at_prompt(&self, line: &str) -> std::io::Result<Prompt> {
+            self.inner.type_at_prompt(line)
+        }
+        fn pid(&self) -> Option<u32> {
+            self.inner.pid()
+        }
+        fn terminate(&self) {
+            self.inner.terminate();
+        }
+        fn wait(&self) {
+            self.inner.wait();
+        }
+        fn user_input_seq(&self) -> u64 {
+            self.inner.user_input_seq()
+        }
+        fn search(&self, query: &str, done: SearchDone) {
+            self.asked.lock().unwrap().push((query.to_owned(), done));
+        }
+        fn scroll_to_position(&self, pos: Position) {
+            self.inner.scroll_to_position(pos);
+        }
+        fn clear_scrollback(&self) -> bool {
+            self.inner.clear_scrollback()
+        }
+        fn logical_line(&self, line: usize) -> Option<LogicalLine> {
+            self.inner.logical_line(line)
+        }
+    }
+
+    #[test]
+    fn a_late_answer_is_shown_after_a_wake_and_one_for_an_older_query_is_dropped() {
+        let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", "echo ab ab; read x"]);
+        options.inherit_env = false;
+        let terminal = Terminal::spawn(options, || {}).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !terminal.snapshot().text().contains("ab ab") {
+            assert!(Instant::now() < deadline, "no output");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let held = Arc::new(Held {
+            inner: InProcessTransport::new(terminal),
+            asked: Mutex::new(Vec::new()),
+        });
+        let live = Live::from_transport(
+            0,
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&held) as Arc<dyn SessionTransport>,
+            Clipboard::memory(),
+        );
+        let (wake, woken) = mpsc::channel();
+        live.set_waker(move || {
+            let _ = wake.send(());
+        });
+        let answer = |index: usize| {
+            let (query, done) = held.asked.lock().unwrap().remove(index);
+            let matches = held.inner.terminal().search(&query);
+            std::thread::spawn(move || done(matches)).join().unwrap();
+        };
+
+        assert_eq!(live.set_search("a"), (0, 0));
+        assert_eq!(live.set_search("ab"), (0, 0));
+        answer(0);
+        live.refresh();
+        assert_eq!(live.search_count(), (0, 0), "the answer for `a` is old");
+        answer(0);
+        woken.recv_timeout(Duration::from_secs(5)).expect("a wake");
+        live.refresh();
+        assert_eq!(live.search_count(), (2, 2));
+
+        // Clear drops the matches and asks again; what was on its way is old.
+        live.set_search("b");
+        live.clear_scrollback();
+        assert_eq!(live.search_count(), (0, 0));
+        answer(0);
+        live.refresh();
+        assert_eq!(live.search_count(), (0, 0));
+        answer(0);
+        live.refresh();
+        assert_eq!(live.search_count(), (2, 2));
+
+        live.clear_search();
+        live.end();
+    }
+
     #[test]
     fn edge_auto_scroll_extends_local_drag_into_scrollback() {
         let script =
@@ -2559,6 +3142,7 @@ mod tests {
                 start_row: 0,
                 end_row: 0,
                 command: "echo claude_ok".into(),
+                runnable: true,
             }]
         );
 
@@ -2651,7 +3235,6 @@ mod tests {
         };
         live.shown.borrow_mut().gesture = Some(PointerGesture::CmdClick {
             origin: (20.0, 30.0),
-            pos: Position { line: 0, column: 0 },
         });
         live.pointer_input(raw_pointer(
             PointerPhase::Move,

@@ -25,6 +25,7 @@ struct Request {
 pub(crate) fn run(socket: &Path, argv: Vec<String>) -> Result<(&'static str, i32), String> {
     let caller = std::env::var("HANGAR_SESSION_ID")
         .ok()
+        .filter(|_| crate::is_tab_owner(socket, "HANGAR_TAB_SOCKET"))
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().map_err(|_| "invalid HANGAR_SESSION_ID"))
         .transpose()?;
@@ -145,7 +146,16 @@ fn open(
     if let Some(sock) = sessions.control_socket() {
         options = options.env("HANGAR_SOCKET", sock);
     }
-    let tab = sessions.open_tty(options, parent)?;
+    let binding = state.with(|h| {
+        let mut b = h.profile.binding();
+        if let Some((w, t)) = find_session_location(h, parent) {
+            b.auth_source = h.workspaces[w].sessions[t].auth_source;
+        }
+        b
+    });
+    binding.prepare_shell(&mut options)?;
+    let mut tab = sessions.open_tty(options, parent)?;
+    tab.auth_source = binding.auth_source;
     let id = tab.live.expect("open_tty always returns a live session");
     show(set_state, &Some(Rc::clone(sessions)), |h| {
         h.selected = ws_idx;
@@ -162,8 +172,9 @@ pub(crate) fn cancel_children(shared: Shared, sessions: &Rc<Sessions>, parent: S
         return;
     }
     let ids = shared.0.with(|h| {
-        h.workspaces
+        h.profiles
             .iter()
+            .flat_map(|p| &p.workspaces)
             .flat_map(|w| &w.sessions)
             .filter(|s| s.tty_parent == Some(parent))
             .filter_map(|s| s.live)
@@ -191,6 +202,7 @@ pub(crate) fn finish(
             return;
         };
         h.tab_menu = None;
+        let binding = h.profile.binding();
         let ws = &mut h.workspaces[wi];
         let tab = ws.sessions.remove(ti);
         if ti == ws.selected {
@@ -203,14 +215,19 @@ pub(crate) fn finish(
             ws.selected -= 1;
         }
         if ws.sessions.is_empty() {
-            ws.sessions
-                .push(sessions.open(ws.folder.as_deref(), Some(&ws.name)));
+            ws.sessions.push(sessions.start_in(
+                &crate::tab_id::new(),
+                ws.folder.as_deref(),
+                Some(&ws.name),
+                true,
+                &binding,
+            ));
         }
     };
     if was_shown {
         show(set_state, &Some(Rc::clone(sessions)), remove);
     } else {
-        set_state.update(remove);
+        set_state.update(|h| h.in_owner(id, remove));
     }
     sessions.hard_close(id);
     if was_shown {

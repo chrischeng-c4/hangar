@@ -390,12 +390,13 @@ fn env_vars_are_injected_and_bracketed_paste_works() {
         "tab.send",
         json!({
             "session_id": sid,
-            "text": "printf 'ENV:%s|%s|%s\\n' \"$HANGAR_SOCKET\" \"$HANGAR_WORKSPACE\" \"$HANGAR_SESSION_ID\"",
+            "text": "printf 'ENV:%s|%s|%s\\n' \"$HANGAR_SOCKET\" \"$HANGAR_WORKSPACE\" \"$HANGAR_SESSION_ID\"; test \"$HANGAR_TAB_SOCKET\" = \"$HANGAR_SOCKET\" && echo OWNER_OK",
             "enter": true,
         }),
     );
     let expected_line = format!("ENV:{expected_sock}|env-ws|{sid}");
     win.wait_screen_contains(sid, &expected_line);
+    win.wait_screen_contains(sid, "\nOWNER_OK");
 
     // Test paste: true wraps text in bracketed paste markers (\x1b[200~ ... \x1b[201~).
     let paste_tab = win.rpc_ok(
@@ -465,13 +466,13 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
         }
     };
 
-    // 1. tools/list advertises all 24 tools.
+    // 1. tools/list advertises tab controls. Hive stays hidden by default.
     let list_resp = mcp_call(
         &mut win,
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 27);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"hangar_update_workspace"));
     assert!(names.contains(&"hangar_pin_workspace"));
@@ -1522,19 +1523,44 @@ fn tty_exits_cancels_and_restores_only_its_own_focus() {
     }
     let child = start_tty(&win, dir.path(), caller, "touch ready; read x");
     let tty_id = wait_for_tty(&mut win, &dir.path().join("ready"));
-    let other = win.rpc_ok("tab.open", json!({}))["session_id"]
-        .as_u64()
+    for method in ["tab.close", "tab.focus", "tab.move", "tab.pin", "tab.wait"] {
+        let error = win
+            .rpc(method, json!({"session_id":tty_id,"delta":-1}))
+            .unwrap_err();
+        assert!(error.contains("private"), "{method}: {error}");
+    }
+    // The person at the window still closes it.
+    let tabs = win.rpc_ok("tab.list", json!({}))["tabs"].clone();
+    let index = tabs
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|t| t["session_id"] == tty_id)
         .unwrap();
-    win.rpc_ok("tab.close", json!({"session_id":tty_id}));
+    win.harness.draw();
+    win.harness
+        .runtime_mut()
+        .activate(&format!("session-{index}"))
+        .unwrap();
+    win.harness.draw();
+    win.harness
+        .runtime_mut()
+        .activate(&format!("close-{index}"))
+        .unwrap();
+    win.harness.draw();
     let result = tty_result(&mut win, child, 130);
     assert!(result.contains("cancel"), "{result}");
     assert_eq!(
-        win.rpc_ok("tab.status", json!({"session_id":other}))["active"],
+        win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
         true
     );
     assert_eq!(win.rpc_ok("tab.closed", json!({}))["closed"], json!([]));
     let mut abandoned = start_tty(&win, dir.path(), caller, "touch waiting; read x");
     let temp_id = wait_for_tty(&mut win, &dir.path().join("waiting"));
+    // The person went to another tab; losing the caller keeps them there.
+    let other = win.rpc_ok("tab.open", json!({}))["session_id"]
+        .as_u64()
+        .unwrap();
     abandoned.kill().unwrap();
     abandoned.wait().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1546,7 +1572,7 @@ fn tty_exits_cancels_and_restores_only_its_own_focus() {
         win.harness.take_wake(Duration::from_millis(20));
     }
     assert_eq!(
-        win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
+        win.rpc_ok("tab.status", json!({"session_id":other}))["active"],
         true
     );
 }
@@ -1700,6 +1726,386 @@ fn tty_keyboard_ctrl_c_interrupts_the_pty_and_returns_130() {
         win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
         true
     );
+}
+
+#[test]
+fn profile_control_lifecycle_and_private_cli_login() {
+    // Run the real shell and OAuth UX against a fake CLI in a process-local
+    // HOME. No installed login, user's settings or live daemon is involved.
+    const TEST: &str = "profile_control_lifecycle_and_private_cli_login";
+    if std::env::var_os("HANGAR_TEST_ISOLATED_HOME").is_none() {
+        let home = TempDir::new("profile-auth");
+        let bin = home.path().join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("claude");
+        fs::write(
+            &fake,
+            r#"#!/bin/sh
+case "$*" in
+  'auth login') echo 'Continue in test browser'; /bin/sleep 0.4; exit 0;;
+  'auth status --json') echo '{"loggedIn":true,"authMethod":"claude.ai"}';;
+  'auth logout') exit 0;;
+  *) exit 10;;
+esac
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("HANGAR_TEST_ISOLATED_HOME", "1");
+        if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+            child.env("LLVM_PROFILE_FILE", path);
+        }
+        let out = child
+            .args(["--exact", TEST, "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    fn click(win: &mut ControlWindow, id: &str) {
+        win.harness.draw();
+        assert!(
+            win.harness.runtime().dom().by_id(id).is_some(),
+            "Missing {id}"
+        );
+        win.harness.runtime_mut().activate(id).unwrap();
+        win.harness.draw();
+        win.harness.draw();
+    }
+    fn wait_button(win: &mut ControlWindow, id: &str) {
+        // The rows stay while a check runs, so also wait for its end.
+        win.harness.wait(id, Duration::from_secs(6), |w| {
+            let dom = w.runtime().dom();
+            let mut stack = vec![dom.by_id("window").expect("window node")];
+            while let Some(node) = stack.pop() {
+                if dom.get(node).unwrap().name() == "Checking Claude Code…" {
+                    return false;
+                }
+                stack.extend(dom.children(node));
+            }
+            dom.by_id(id).is_some()
+        });
+        win.harness.draw();
+    }
+    assert!(PathBuf::from(std::env::var_os("HOME").unwrap())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("hangar-ctl-it-profile-auth-"));
+    let root = TempDir::new("profile-control");
+    let path = root.path().join("workspaces.json");
+    let repo = root.path().join("main");
+    init_repo(&repo, "main");
+    let original = json!({"version":1,"selected":0,"workspaces":[{"name":"main","folder":repo,"selected":0,"tabs":[{"folder":repo}]}]});
+    fs::write(&path, original.to_string()).unwrap();
+    let mut w = ControlWindow::open("profile", Some(path.clone()));
+    assert_eq!(w.rpc_ok("profile.current", json!({}))["name"], "Default");
+    let one = w.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"].clone();
+    let default_caller = json!({"profile_id":"default","session_id":one});
+    assert!(w
+        .rpc("profile.select", json!({"profile":"absent"}))
+        .is_err());
+    assert!(w
+        .rpc(
+            "profile.current",
+            json!({"_caller":{"session_id":888,"profile_id":"none"}})
+        )
+        .is_err());
+    assert!(w
+        .rpc(
+            "profile.current",
+            json!({"_caller":{"session_id":one,"profile_id":"wrong"}})
+        )
+        .is_err());
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-add");
+    click(&mut w, "profile-confirm");
+    click(&mut w, "profile-close");
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-add");
+    w.harness
+        .runtime_mut()
+        .dispatch(surface_app::Event::Text("Work".into()))
+        .unwrap();
+    w.harness.draw();
+    click(&mut w, "profile-confirm");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "login-cancel");
+    assert!(w.rpc("tab.list", json!({})).is_err());
+    click(&mut w, "login-cancel");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "login-cancel");
+    assert!(!w.harness.runtime_mut().request_close().unwrap());
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-check");
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-logout");
+    click(&mut w, "profile-confirm");
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-auto-nudge-on");
+    click(&mut w, "profile-copy");
+    click(&mut w, "copy-all");
+    click(&mut w, "copy-none");
+    click(&mut w, "copy-next");
+    click(&mut w, "copy-item-0");
+    click(&mut w, "profile-confirm");
+    click(&mut w, "profile-close");
+    let current = w.rpc_ok("profile.current", json!({}));
+    assert_eq!(current["name"], "Work");
+    let id = current["profile_id"].clone();
+    assert_eq!(
+        w.rpc_ok("profile.list", json!({}))["profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(w.rpc("tab.read", json!({"session_id":one})).is_err());
+    let work = w.rpc_ok("tab.list", json!({}))["tabs"][0].clone();
+    assert_eq!(work["auth_source"], "oauth");
+    assert_eq!(work["auto_nudge_source"], "profile");
+    let two = work["session_id"].clone();
+    let caller = json!({"profile_id":id,"session_id":two});
+    assert!(w
+        .rpc(
+            "tab.read",
+            json!({"session_id":two,"_caller":default_caller})
+        )
+        .is_err());
+    assert!(w
+        .rpc(
+            "profile.select",
+            json!({"_caller":caller,"profile":"default"})
+        )
+        .is_err());
+    assert!(w
+        .rpc(
+            "config.auto_nudge",
+            json!({"_caller":caller,"enabled":"off"})
+        )
+        .is_err());
+    assert_eq!(
+        w.rpc_ok("profile.list", json!({"_caller":default_caller}))["profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        w.rpc_ok("profile.current", json!({"_caller":default_caller}))["name"],
+        "Default"
+    );
+    assert_eq!(
+        w.rpc_ok("workspace.update", json!({"worktree_layout":"alongside"}))["worktree_layout"],
+        "alongside"
+    );
+    let result = w.rpc_ok(
+        "tab.open",
+        json!({"worktree":"wt-probe","auth_source":"api_key","branch":"feat/test","base":"main"}),
+    );
+    assert_eq!(
+        result["path"],
+        root.path().join("wt-probe").to_str().unwrap()
+    );
+    assert_eq!(
+        w.rpc_ok("tab.status", json!({"session_id":result["session_id"]}))["auth_source"],
+        "api_key"
+    );
+    // A caller that disconnects during a sign-in still cancels its terminal.
+    let parent = two.as_u64().unwrap();
+    let mut child = start_tty(&w, root.path(), parent, "touch tty-ready; read x");
+    let tty = wait_for_tty(&mut w, &root.path().join("tty-ready"));
+    click(&mut w, "profile-menu-button");
+    click(&mut w, "profile-manage");
+    click(&mut w, "profile-login");
+    wait_button(&mut w, "login-cancel");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    for _ in 0..40 {
+        w.harness.take_wake(Duration::from_millis(20));
+    }
+    if w.harness.runtime().dom().by_id("login-cancel").is_some() {
+        click(&mut w, "login-cancel");
+    }
+    wait_button(&mut w, "profile-login");
+    click(&mut w, "profile-close");
+    let tabs = w.rpc_ok("tab.list", json!({}));
+    assert!(
+        !tabs["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["session_id"] == tty),
+        "{tabs}"
+    );
+    w.rpc_ok("profile.select", json!({"profile":"default"}));
+    assert!(w.rpc("tab.open", json!({"auth_source":"api_key"})).is_err());
+    assert_eq!(
+        w.rpc_ok("workspace.list", json!({}))["workspaces"][0]["worktree_layout"],
+        "grouped"
+    );
+    assert_eq!(
+        w.rpc_ok("tab.status", json!({"session_id":two,"_caller":caller}))["profile_id"],
+        id
+    );
+    assert_eq!(
+        w.rpc_ok("profile.current", json!({}))["profile_id"],
+        "default"
+    );
+    w.rpc_ok("profile.select", json!({"profile":id}));
+    drop(w);
+    assert_eq!(
+        fs::read_to_string(path.with_extension("json.v1.bak")).unwrap(),
+        original.to_string()
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["profile"]["id"], id);
+    assert_eq!(saved["inactive"][0]["profile"]["id"], "default");
+    assert_eq!(saved["workspaces"][0]["tabs"].as_array().unwrap().len(), 2);
+    assert!(!saved.to_string().contains("Continue in test browser"));
+    let mut restored = ControlWindow::open("profile-restored", Some(path));
+    assert_eq!(
+        restored.rpc_ok("profile.current", json!({}))["name"],
+        "Work"
+    );
+    assert_eq!(
+        restored.rpc_ok("tab.list", json!({}))["tabs"][1]["auth_source"],
+        "api_key"
+    );
+    click(&mut restored, "profile-menu-button");
+    click(&mut restored, "profile-manage");
+    click(&mut restored, "profile-remove");
+    click(&mut restored, "profile-confirm");
+    assert!(restored
+        .harness
+        .runtime()
+        .dom()
+        .by_id("profile-confirm")
+        .is_some());
+}
+
+#[test]
+fn claude_shim_checks_identity_before_forwarding_commands() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let home = TempDir::new("profile-shim");
+    let shim = home.path().join("claude");
+    let binary = home.path().join(".local/bin/claude");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    symlink(env!("CARGO_BIN_EXE_hangar"), &shim).unwrap();
+    fs::write(&binary,r#"#!/bin/sh
+test -z "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_BASE_URL" || exit 23
+case "$*" in
+"auth status --json") printf '{"loggedIn":true,"authMethod":"%s","configDirectory":"%s"}' "$METHOD" "$CLAUDE_CONFIG_DIR";;
+"auth login"|"--version"|"-p hello") printf '%s' "$CLAUDE_CONFIG_DIR";;
+*) exit 9;;
+esac
+"#).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = "b".repeat(32);
+    let dir = home
+        .path()
+        .join(".hangar/profiles")
+        .join(&id)
+        .join("claude");
+    let cmd = || {
+        let mut cmd = Command::new(&shim);
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("METHOD", "claude.ai")
+            .env("HANGAR_PROFILE_ID", &id)
+            .env("HANGAR_AUTH_SOURCE", "oauth")
+            .env("CLAUDE_CONFIG_DIR", "/wrong")
+            .env("ANTHROPIC_API_KEY", "fake")
+            .env("ANTHROPIC_AUTH_TOKEN", "fake")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "fake")
+            .env("ANTHROPIC_BASE_URL", "https://example.invalid");
+        if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", path);
+        }
+        cmd
+    };
+    let status = cmd().args(["auth", "status", "--json"]).output().unwrap();
+    let body: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(body["configDirectory"], dir.to_str().unwrap());
+    for args in [&["--version"][..], &["auth", "login"], &["-p", "hello"]] {
+        let out = cmd().args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            dir.to_str().unwrap()
+        );
+    }
+    for args in [
+        &["--bare"][..],
+        &["--settings", "{}"],
+        &["--settings={}"],
+        &["--allow-account-switch"],
+    ] {
+        let out = cmd().args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Conflicting"));
+    }
+    for mut c in [
+        {
+            let mut c = cmd();
+            c.env("METHOD", "api_key_helper");
+            c
+        },
+        {
+            let mut c = cmd();
+            c.env("HANGAR_PROFILE_ID", "../bad");
+            c
+        },
+        {
+            let mut c = cmd();
+            c.env_remove("HANGAR_PROFILE_ID");
+            c
+        },
+        {
+            let mut c = cmd();
+            c.env_remove("HANGAR_AUTH_SOURCE");
+            c
+        },
+        {
+            let mut c = cmd();
+            c.env("HANGAR_PROFILE_ID", "default")
+                .env("HANGAR_AUTH_SOURCE", "native");
+            c
+        },
+    ] {
+        let out = c.args(["-p", "hello"]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("fake"));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_hangar"))
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", &dir)
+        .env("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+        .args(["__claude-key", &id])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
 }
 
 /// Keep a GUI-owned private PTY open across a real Rush daemon handoff.

@@ -1715,6 +1715,15 @@ fn osc7501_inspector_shows_kind_title_msg_progress_and_subtasks() {
 
 #[test]
 fn background_tab_transition_delivers_notification_via_notifier() {
+    background_notification(false);
+}
+
+#[test]
+fn hidden_profile_notification_omits_folder_program_and_question() {
+    background_notification(true);
+}
+
+fn background_notification(other_profile: bool) {
     use hangar::notify::{Notification, Notifier};
     use std::sync::{Arc, Mutex};
 
@@ -1727,7 +1736,11 @@ fn background_tab_transition_delivers_notification_via_notifier() {
 
     let spy = Arc::new(Spy(Mutex::new(Vec::new())));
     let sink: Arc<dyn Notifier> = Arc::clone(&spy) as Arc<dyn Notifier>;
-    let scratch = Scratch::new("notify");
+    let scratch = Scratch::new(if other_profile {
+        "profile-notify"
+    } else {
+        "notify"
+    });
     let gate = scratch.0.join("go");
     let blocked = report("state=blocked:app=agy:kind=permission");
     let mut first = sh(&format!(
@@ -1754,8 +1767,28 @@ fn background_tab_transition_delivers_notification_via_notifier() {
             sink,
         )
     });
-    // Open second tab so tab 0 is hidden.
-    harness.runtime_mut().activate("new-session").unwrap();
+    if other_profile {
+        for id in [
+            "profile-menu-button",
+            "profile-add",
+            "profile-confirm",
+            "profile-close",
+        ] {
+            if id == "profile-confirm" {
+                harness
+                    .runtime_mut()
+                    .dispatch(surface_app::Event::Text("Work".into()))
+                    .unwrap();
+                harness.draw();
+            }
+            harness.runtime_mut().activate(id).unwrap();
+            harness.draw();
+            harness.draw();
+        }
+        assert!(harness.runtime().dom().by_id("empty-connect").is_some());
+    } else {
+        harness.runtime_mut().activate("new-session").unwrap();
+    }
     harness.draw();
     harness.draw();
     assert!(spy.0.lock().unwrap().is_empty());
@@ -1769,6 +1802,14 @@ fn background_tab_transition_delivers_notification_via_notifier() {
     }
     let notes = spy.0.lock().unwrap();
     assert_eq!(notes.len(), 1);
+    if other_profile {
+        assert_eq!(notes[0].title, "Hangar · Default");
+        assert_eq!(
+            notes[0].body,
+            format!("Session · {}", hangar::Status::Waiting.label())
+        );
+        return;
+    }
     assert!(
         notes[0].title.contains("(agy) · Permission"),
         "{:?}",

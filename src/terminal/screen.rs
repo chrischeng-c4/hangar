@@ -14,7 +14,7 @@ use alacritty_terminal::vte::ansi::{
 use super::prompt::Marks;
 use super::snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
-    LineSpan, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
+    LineSpan, LinkRun, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
 };
 use super::status::{self, ProgramStatus, Records, Signal};
 
@@ -198,6 +198,11 @@ impl KeyboardStack {
         }
     }
 }
+
+/// The most matches that a search keeps.
+pub(super) const MAX_MATCHES: usize = 1000;
+/// A longer query matches nothing. It bounds the work of one search.
+pub(super) const MAX_QUERY_CHARS: usize = 1000;
 
 pub(super) struct Screen {
     term: Term<Events>,
@@ -608,8 +613,9 @@ impl Screen {
 
     /// Searches across history and screen lines using smart-case matching
     /// (case-insensitive unless `query` contains an uppercase character).
+    /// Keeps the newest [`MAX_MATCHES`], in the order of the screen.
     pub(super) fn search(&self, query: &str) -> Vec<SearchMatch> {
-        if query.is_empty() {
+        if query.is_empty() || query.chars().nth(MAX_QUERY_CHARS).is_some() {
             return Vec::new();
         }
         let case_sensitive = query.chars().any(char::is_uppercase);
@@ -626,12 +632,14 @@ impl Screen {
         let mut matches = Vec::new();
         let mut haystack = Vec::new();
         let mut char_to_cell = Vec::new();
-        let mut line = 0;
-        while line < total {
-            let Some(logical) = self.logical_line(line) else {
+        let mut in_line = Vec::new();
+        // From the newest line, so the work ends when there are enough.
+        let mut line = total;
+        while line > 0 && matches.len() < MAX_MATCHES {
+            let Some(logical) = self.logical_line(line - 1) else {
                 break;
             };
-            line = logical.end_line + 1;
+            line = logical.start_line;
             if logical.cells.is_empty() {
                 continue;
             }
@@ -657,7 +665,7 @@ impl Screen {
                 if haystack[i..i + nlen] == needle[..] {
                     let first_cell = char_to_cell[i];
                     let last_cell = char_to_cell[i + nlen - 1];
-                    matches.push(SearchMatch {
+                    in_line.push(SearchMatch {
                         start: logical.cells[first_cell].0,
                         end: logical.cells[last_cell].1,
                     });
@@ -666,7 +674,11 @@ impl Screen {
                     i += 1;
                 }
             }
+            let room = MAX_MATCHES - matches.len();
+            matches.extend(in_line.drain(..).rev().take(room));
+            in_line.clear();
         }
+        matches.reverse();
         matches
     }
 
@@ -695,10 +707,18 @@ impl Screen {
         let grid = self.term.grid();
         let offset = grid.display_offset();
         let mut cells = Vec::with_capacity(self.size.screen_lines() * self.size.columns());
+        let mut links = Links::default();
         for line in 0..self.size.screen_lines() {
             let row = &grid[Line(line as i32 - offset as i32)];
             cells.extend((0..self.size.columns()).map(|column| convert(&row[Column(column)])));
+            for column in 0..self.size.columns() {
+                if let Some(link) = row[Column(column)].hyperlink() {
+                    links.add(line as u16, column as u16, link.uri());
+                }
+            }
         }
+        let links = links.runs;
+        let (above, above_cut, below) = self.outside_view();
         let mode = self.term.mode();
         let mouse_mode = if mode.contains(TermMode::MOUSE_MOTION) {
             MouseMode::Motion
@@ -726,7 +746,43 @@ impl Screen {
             history: grid.history_size(),
             scroll_offset: offset,
             exit: self.exit,
+            links,
+            above: above.into(),
+            above_cut,
+            below: below.into(),
         }
+    }
+
+    /// `above`, `above_cut` and `below` of a [`Snapshot`].
+    fn outside_view(&self) -> (Vec<Cell>, bool, Vec<Cell>) {
+        let grid = self.term.grid();
+        let columns = self.size.columns();
+        let top = -(grid.display_offset() as i32);
+        let bottom = top + self.size.screen_lines() as i32 - 1;
+        let topmost = -(grid.history_size() as i32);
+        let wraps = |line: i32| {
+            grid[Line(line)][Column(columns - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        };
+        let row =
+            |line: i32| (0..columns).map(move |column| convert(&grid[Line(line)][Column(column)]));
+
+        let mut first = top;
+        while first > topmost && top - first < OUTSIDE_ROWS && wraps(first - 1) {
+            first -= 1;
+        }
+        let above_cut = first > topmost && wraps(first - 1);
+        let above = (first..top).flat_map(row).collect();
+
+        let mut below = Vec::new();
+        for line in bottom + 1..self.size.screen_lines() as i32 {
+            below.extend(row(line));
+            if !wraps(line - 1) || line - bottom > OUTSIDE_ROWS {
+                break;
+            }
+        }
+        (above, above_cut, below)
     }
 
     fn cursor(&self, offset: usize) -> Option<Cursor> {
@@ -754,6 +810,50 @@ impl Screen {
     }
 }
 
+/// The most runs of one screen that carry an address, and the longest one.
+const MAX_LINKS: usize = 256;
+const MAX_LINK_URI: usize = 2048;
+
+/// The linked stretches of the rows in view, gathered cell by cell.
+#[derive(Default)]
+struct Links {
+    runs: Vec<LinkRun>,
+    addressed: usize,
+    /// The address of the last run, also when it was not kept, and where the
+    /// cell's copy of it is: the cells of one link share it.
+    last: String,
+    last_at: usize,
+}
+
+impl Links {
+    fn add(&mut self, row: u16, column: u16, uri: &str) {
+        if let Some(run) = self.runs.last_mut() {
+            let same = self.last_at == uri.as_ptr() as usize || self.last == uri;
+            if run.row == row && run.end + 1 == column && same {
+                self.last_at = uri.as_ptr() as usize;
+                run.end = column;
+                return;
+            }
+        }
+        uri.clone_into(&mut self.last);
+        self.last_at = uri.as_ptr() as usize;
+        // Over a limit the run stays, without an address: the cells are still
+        // a link, and must not be read as the text they show.
+        let kept = uri.len() <= MAX_LINK_URI && self.addressed < MAX_LINKS;
+        self.addressed += usize::from(kept);
+        self.runs.push(LinkRun {
+            row,
+            start: column,
+            end: column,
+            uri: if kept { uri.to_owned() } else { String::new() },
+        });
+    }
+}
+
+/// The most rows of a wrapped line that a [`Snapshot`] holds past either edge
+/// of the view.
+const OUTSIDE_ROWS: i32 = 64;
+
 fn convert(cell: &TermCell) -> Cell {
     let mut flags = CellFlags::NONE;
     for (from, to) in [
@@ -770,14 +870,22 @@ fn convert(cell: &TermCell) -> Cell {
             flags |= to;
         }
     }
-    let character = if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+    // Nor is the blank that stays in the last column when a wide character
+    // does not fit there.
+    let character = if cell
+        .flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    {
         '\0'
     } else if cell.flags.contains(Flags::HIDDEN) || cell.c == '\t' {
         ' '
     } else {
         cell.c
     };
-    let extra = if cell
+    // Concealed text reads as a blank. An empty `extra` tells it from one.
+    let extra = if cell.flags.contains(Flags::HIDDEN) && !matches!(cell.c, ' ' | '\t') {
+        Some(Arc::<str>::from(""))
+    } else if cell
         .flags
         .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
         || cell.c == '\t'

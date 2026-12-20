@@ -298,6 +298,8 @@ pub(crate) struct Facts {
 #[derive(Clone)]
 pub(crate) struct Watch {
     pub tab_id: String,
+    /// The sessions of the tab's profile. `None` is the worker's folder.
+    pub projects: Option<PathBuf>,
     pub folder: Option<PathBuf>,
     /// The sessions that other tabs hold ([`open_elsewhere`]).
     pub open: Vec<String>,
@@ -307,6 +309,7 @@ pub(crate) struct Watch {
 impl PartialEq for Watch {
     fn eq(&self, other: &Self) -> bool {
         self.tab_id == other.tab_id
+            && self.projects == other.projects
             && self.folder == other.folder
             && self.open == other.open
             && Arc::ptr_eq(&self.transport, &other.transport)
@@ -315,6 +318,7 @@ impl PartialEq for Watch {
 
 /// What was read of a folder, and when.
 struct FolderFacts {
+    projects: Option<PathBuf>,
     folder: Option<PathBuf>,
     /// The sessions that were left out.
     open: Vec<String>,
@@ -333,6 +337,7 @@ impl FolderFacts {
         Self {
             worktree: cwd.and_then(worktree_name),
             at: Instant::now(),
+            projects: projects.map(Path::to_path_buf),
             folder,
             open,
             recent,
@@ -389,19 +394,17 @@ pub(crate) fn start_worker(
                 let Some(watch) = &watch else {
                     continue;
                 };
+                let folder = watch.projects.as_deref().or(projects.as_deref());
                 let current = match read.take() {
                     Some(read)
-                        if read.folder == watch.folder
+                        if read.projects.as_deref() == folder
+                            && read.folder == watch.folder
                             && read.open == watch.open
                             && read.at.elapsed() < FOLDER_EVERY =>
                     {
                         read
                     }
-                    _ => FolderFacts::read(
-                        projects.as_deref(),
-                        watch.folder.clone(),
-                        watch.open.clone(),
-                    ),
+                    _ => FolderFacts::read(folder, watch.folder.clone(), watch.open.clone()),
                 };
                 let current = read.insert(current);
                 let facts = Facts {
