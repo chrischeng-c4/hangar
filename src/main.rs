@@ -126,9 +126,15 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
         },
         "stop" => match DaemonClient::connect_any_version(&socket).and_then(|c| c.shutdown()) {
             Ok(()) => {
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                // The daemon removes the socket after the programs of all tabs
+                // have ended, which may take ten seconds.
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 while socket.exists() && std::time::Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(25));
+                }
+                if socket.exists() {
+                    eprintln!("{DAEMON} is still stopping ({})", socket.display());
+                    return ExitCode::FAILURE;
                 }
                 println!("{DAEMON} stopped ({})", socket.display());
                 ExitCode::SUCCESS

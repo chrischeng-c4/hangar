@@ -38,7 +38,7 @@ use std::fmt;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -206,6 +206,9 @@ struct Shared {
     queue: pty::Queue,
     master: File,
     shutdown: AtomicBool,
+    /// Set before `shutdown` when all terminals are being ended: the time the
+    /// processes get in place of `SpawnOptions::hangup_grace`.
+    stop_grace: OnceLock<Duration>,
     /// Set when the wake function was called and no snapshot was taken yet.
     dirty: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -341,6 +344,7 @@ impl Terminal {
             queue,
             master,
             shutdown: AtomicBool::new(false),
+            stop_grace: OnceLock::new(),
             dirty: AtomicBool::new(false),
             wake: Box::new(wake),
             output: Box::new(output),
@@ -367,6 +371,14 @@ impl Terminal {
     pub fn terminate(&self) {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.queue.wake();
+    }
+
+    /// As [`Terminal::terminate`], with `grace` between the hangup and the
+    /// kill, and with that time also for the programs that share the group of
+    /// a shell that has ended.
+    pub(crate) fn terminate_within(&self, grace: Duration) {
+        let _ = self.shared.stop_grace.set(grace);
+        self.terminate();
     }
 
     /// As [`Terminal::terminate`], and waits until the program is gone. To

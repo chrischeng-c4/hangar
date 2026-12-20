@@ -27,6 +27,10 @@ Default 一律使用 `~/.claude`。Hangar 開的每個分頁都先移除啟動 H
 ## 舊 `hangard` 的停止與沒有回應
 
 - **Stop all and update…** 最多等 30 秒，期間顯示進行中。逾時可以再按一次；daemon 已經停了就直接繼續。
+- 停止整個 `hangard`（Stop all、`hangar daemon stop`、SIGTERM）時，每個分頁先收到 SIGHUP，程式有最多 10 秒結束（例如 Claude 存檔約需 2 秒），之後才送 SIGKILL。所有分頁共用這段時間；全部結束就立刻繼續。`hangard` 在分頁都結束後才移除 socket 並結束（#164）。0.6.2 與更早的版本不會等。
+- 只關閉單一分頁時，寬限仍是 500 ms。
+- 停止進行中就重新打開 Hangar 時，視窗會等舊的 `hangard` 結束（最多約 10 秒）後才出現。
+- 在舊分頁 shell 裡、與 shell 同一個 process group 而不理會 SIGHUP 的程式，會讓停止等滿 10 秒。放在自己 group 的背景工作（互動 shell 的 `&`）不受影響。
 - `hangard` 有在監聽但不回應時，視窗顯示 **Hangar cannot reach hangard**，不在本機另開 shell，避免同一個 Claude 對話被續接兩次。
 - 限制：最壞情況下（兩次嘗試，各等 10 秒逾時）視窗約 20 秒才出現。
 

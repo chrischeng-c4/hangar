@@ -44,6 +44,11 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 /// Write timeout for subscriber push sockets so a stalled GUI never blocks `hangard`.
 const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the programs get to end when all tabs are stopped, before they
+/// are killed. Claude needs about two seconds to save. A tab that is closed
+/// alone keeps the shorter time of its terminal. The window that waits for a
+/// stop gives up after 30 seconds.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Read/write timeout for synchronous RPC connections.
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1119,7 +1124,7 @@ impl DaemonState {
         };
         // Signal all sessions first so stubborn ones share one hangup grace window.
         for session in &drained {
-            session.transport.terminate();
+            session.transport.terminate_within(STOP_GRACE);
         }
         for session in &drained {
             session.transport.wait();
