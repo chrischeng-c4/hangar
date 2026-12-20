@@ -584,16 +584,38 @@ fn is_host_lookalike(c: char) -> bool {
     matches!(c, '\u{FE52}' | '\u{FE6B}' | '\u{2024}')
 }
 
-/// Whether `closer` is a closing bracket with no opening one before it in `prefix`,
-/// which ends with `closer`.
-fn closer_is_unmatched(prefix: &str, closer: char) -> bool {
-    let open = match closer {
-        ')' => '(',
-        ']' => '[',
-        '}' => '{',
-        _ => return false,
-    };
-    prefix.matches(open).count() < prefix.matches(closer).count()
+/// For each kind of bracket, the opening brackets minus the closing ones read so
+/// far in an address. It is updated one character at a time, so each closing
+/// bracket costs the same, however long the address is.
+#[derive(Default)]
+struct BracketBalance {
+    round: i32,
+    square: i32,
+    curly: i32,
+}
+
+impl BracketBalance {
+    fn count(&mut self, c: char) {
+        match c {
+            '(' => self.round += 1,
+            ')' => self.round -= 1,
+            '[' => self.square += 1,
+            ']' => self.square -= 1,
+            '{' => self.curly += 1,
+            '}' => self.curly -= 1,
+            _ => {}
+        }
+    }
+
+    /// Whether `closer` closes a bracket that is not open before it.
+    fn closes_unopened(&self, closer: char) -> bool {
+        match closer {
+            ')' => self.round < 0,
+            ']' => self.square < 0,
+            '}' => self.curly < 0,
+            _ => false,
+        }
+    }
 }
 
 /// Where the address that starts at `start` ends in `line`, before trailing
@@ -604,8 +626,10 @@ fn url_end(line: &str, start: usize, scheme_len: usize) -> Option<usize> {
     let host_start = start + scheme_len;
     let mut in_host = true;
     let mut prev: Option<char> = None;
+    let mut brackets = BracketBalance::default();
     for (idx, c) in line[host_start..].char_indices() {
         let at = host_start + idx;
+        brackets.count(c);
         if in_host && matches!(c, '/' | '?' | '#') {
             in_host = false;
         }
@@ -614,10 +638,11 @@ fn url_end(line: &str, start: usize, scheme_len: usize) -> Option<usize> {
         }
         if ends_address(c) {
             if in_host && !c.is_ascii() && !c.is_whitespace() {
+                // A full-width at sign always cuts a host into a possible other host.
                 let after = &line[at + c.len_utf8()..];
-                let separator_reads_as_host =
-                    HOST_SEPARATOR_CUTS.contains(&c) && cut_run_reads_as_host(after);
-                if !is_complete_host(&line[host_start..at]) || separator_reads_as_host {
+                let cut_reads_as_host = c == '\u{FF20}'
+                    || (HOST_SEPARATOR_CUTS.contains(&c) && cut_run_reads_as_host(after));
+                if !is_complete_host(&line[host_start..at]) || cut_reads_as_host {
                     return None;
                 }
             }
@@ -627,7 +652,7 @@ fn url_end(line: &str, start: usize, scheme_len: usize) -> Option<usize> {
             // A closing bracket with no opening one, or a lone `%`, right before
             // CJK text ends the address before it. Otherwise CJK text ends it in
             // a host, or after an ASCII letter or digit in the path.
-            let unmatched = prev.is_some_and(|p| closer_is_unmatched(&line[host_start..at], p));
+            let unmatched = prev.is_some_and(|p| brackets.closes_unopened(p));
             let cut = if unmatched || prev == Some('%') {
                 at - 1
             } else if in_host || prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
@@ -688,12 +713,29 @@ fn is_ipv4(name: &str) -> bool {
         })
 }
 
-/// Whether the text after a cut in a host, up to the next blank or punctuation,
-/// reads as the host going on: a `.`, `/`, `:` or `@` in it.
+/// Whether the text after a cut in a host reads as the host going on. The text runs
+/// up to a blank, a control character, `<`, `>`, `"`, a backquote or other
+/// punctuation, and separators in it do not stop it. It reads as the host going
+/// on when it has a `.`, `/`, `:` or `@`, or a separator followed by an ASCII
+/// letter or digit.
 fn cut_run_reads_as_host(run: &str) -> bool {
-    run.chars()
-        .take_while(|&c| !ends_address(c))
-        .any(|c| matches!(c, '.' | '/' | ':' | '@'))
+    for (idx, c) in run.char_indices() {
+        if ends_address(c) && !HOST_SEPARATOR_CUTS.contains(&c) {
+            break;
+        }
+        if matches!(c, '.' | '/' | ':' | '@') {
+            return true;
+        }
+        if HOST_SEPARATOR_CUTS.contains(&c)
+            && run[idx + c.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `c` is in one of the `(first, last)` ranges.
@@ -718,20 +760,10 @@ fn is_fullwidth_alnum(c: char) -> bool {
     in_ranges(c, FULLWIDTH_ALNUM_RANGES)
 }
 
-/// A lone `%`, or an incomplete `%X` at the end, is not part of an address.
-fn without_incomplete_escape(url: &str) -> &str {
-    match url.rfind('%') {
-        Some(at) if url.len() - at < 3 && url[at + 1..].bytes().all(|b| b.is_ascii_hexdigit()) => {
-            &url[..at]
-        }
-        _ => url,
-    }
-}
-
 /// Strips sentence/delimiter punctuation from a URL while preserving balanced
-/// parentheses and square brackets (e.g. Wikipedia and Markdown links).
+/// parentheses and square brackets (e.g. Wikipedia and Markdown links). A `%` at
+/// the very end is not part of the address; a `%` before ASCII stays, as on `main`.
 fn trim_url_trailing(mut url: &str) -> &str {
-    url = without_incomplete_escape(url);
     while let Some(last) = url.chars().next_back() {
         let strip = match last {
             '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '}' | '*' | '%' => true,
