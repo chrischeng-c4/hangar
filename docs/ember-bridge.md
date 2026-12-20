@@ -321,18 +321,34 @@ A person presses **Interrupt**, and it sends the interrupt key of the program. T
 
 A run can end for Ember, or for the bridge, while the session on this Mac still works on it: every cause in the notice table above. From then on the tab is **held**. The bridge claims nothing for its agent and reports `state=busy`, `slots=0`, so new tasks wait in Ember.
 
+The protocol text for this is proposed in [Ember PR #71](https://github.com/chrischeng-c4/ember/pull/71) (protocol 7.4, "Stopping a session"). **It is open, and the Ember owner has not confirmed it.** It is not a settled rule of Ember.
+
 **The session has stopped** when one of these happens:
 
 - the session confirms it: `hangar task stopped`, or a late `complete` or `fail` of that run;
-- a person presses **Interrupt** and the program really stops: its report shows that no turn runs. If the turn had already ended, the button sends no key and lifts the hold;
-- the program ends;
-- the tab is closed and its terminal ends.
+- a person presses **Interrupt** and the program really stops: its report shows that no turn runs. If the turn had already ended, the button sends no key;
+- the process that runs the conversation has ended (below);
+- the tab is closed, its terminal ends, and that process has ended with it;
+- a person presses **"It has stopped"** in the window. The button shows why the tab waits, for example "Waiting for the cancelled task to stop". As with the confirmation of a tab, **no `hangar` command and no control-socket request can press it**.
 
-The hold belongs to the tab, also if a new agent is registered for it. It is saved before anything else, and a restart of the bridge keeps it. A turn that the program itself reports as ended without a report, with no such cause, is not held (section 11).
+The hold belongs to the tab, also if a new agent is registered for it. It is saved before anything else. A turn that the program itself reports as ended without a report, with no cause to stop, is not held (section 11).
 
+**After a restart, the bridge checks what it saved.** With the hold it saves which process runs the conversation: process id, start time of the process, the boot id of the Mac, and the Claude session id.
+
+| At the start of the bridge | Result |
+|---|---|
+| Same boot id, and the process with that id and start time runs | Held |
+| Same boot id, and there is certainly no such process (none with the id, or another start time) | Stopped, unless the conversation goes on (next row) |
+| Another boot id | The process is gone: stopped, unless the conversation goes on |
+| **The conversation goes on**: a process runs the same Claude session, for example after Hangar resumed it with `claude --resume`, or as a background job | **Held**, and the new process is saved in place of the old one. A resume is a new process, but the work may go on. |
+| It cannot be looked up, or it is not certain which process runs the conversation | Held |
+
+- **A resumed conversation is first told to stop.** When the gate of section 9.2 is open, Hangar types one constant line with no text from Ember: "Hangar: stop the Ember task. Run `hangar task stopped`." Then the five ways above apply.
+- **Which process runs the conversation** is told the same way as for resume in [PR #136](https://github.com/chrischeng-c4/hangar/pull/136) (open): the conversation that the terminal shows; a conversation moved to the background runs in its job, not in the process of the tab; where it cannot be told, it is not certain.
+- **A background job** is outside the process tree of the tab. By the reading in PR #136, closing the tab or stopping `hangard` does not end it (not tried), so the tab stays held, also when closed, and the hub status in the window lists it with "It has stopped". Its `hangar task` commands are refused, because the caller cannot be traced to a tab (section 10), so it cannot confirm by itself.
 - **Limits.** A held tab still counts as a running task, for the workspace and for the Mac, because it may use the machine and the user's account. The daily count counted it at delivery; it is not counted again or given back.
-- **A session that does not stop.** The notice stays. The user presses Interrupt; if the program does not stop, the user ends the program or closes the tab. Both always lift the hold. There is no other override.
-- **Not measured:** whether Claude Code reports the end of its turn after an interrupt. If it does not, only ending the program or closing the tab lifts the hold, and this must be measured before the limited version.
+- **A session that does not stop.** The notice stays. The user presses Interrupt, ends the program, or, after checking, presses "It has stopped". The agent is never stuck without a way out. A busy poll counts as activity, so the agent does not become dormant while the bridge runs.
+- **Not measured:** whether Claude Code reports the end of its turn after an interrupt; the boot id and process checks after a real reboot; a background job with a running Hangar. These are measured before the limited version.
 
 ### 7.5 Lost or copied data
 
@@ -399,7 +415,7 @@ The missing parts change `hangard`. A running `hangard` keeps its old code, and 
 
 ### 8.2 State on disk
 
-One file for each agent, keyed by **hub URL and agent id**, in the data folder of the instance, mode `0600`, written to a temporary file and renamed. It has the tab id, machine id, installation id, project id, `run_id`, `claim_id`, task id, phase, times and the nonce. It has **no secret**, and no task content except a result that is not sent yet. A second file keeps workspace connections, pending registrations and retirements, refusals of 7.2, "Stop all" and the daily counts.
+One file for each agent, keyed by **hub URL and agent id**, in the data folder of the instance, mode `0600`, written to a temporary file and renamed. It has the tab id, machine id, installation id, project id, `run_id`, `claim_id`, task id, phase, times and the nonce. It has **no secret**, and no task content except a result that is not sent yet. A second file keeps workspace connections, pending registrations and retirements, refusals of 7.2, "Stop all", the held tabs of section 7.4 and the daily counts.
 
 **A finished result is never lost.** The bridge saves what `complete` or `fail` gave it before it sends it, in a file of mode `0600`. It deletes the text when Ember has accepted it. After sleep or a long outage it sends it with the same `claim_id`: Ember accepts an expired lease while the claim is still current (protocol 7.4, 8.1). On `STALE_CLAIM` it keeps the text, shows it to the user and sends nothing. The user deletes it.
 
@@ -415,7 +431,7 @@ One file for each agent, keyed by **hub URL and agent id**, in the data folder o
 | `reporting` | Ask with `held`. `ended`: done. `in_progress`: send the saved report again; before C3 a `409` then means that the first one arrived (protocol 18). |
 | State lost or damaged | Keep the damaged file and tell the user. From C4, poll with `recover=1` (protocol 5.2, 7.2). Before C4, the task comes back in the poll when its lease has ended, and a new `run_id` claims it. |
 
-After a release, or an end by approval or retry, the `run_id` is never used again (protocol 7.3).
+After a release, or an end by approval or retry, the `run_id` is never used again (protocol 7.3). After a cancel or `STALE_CLAIM`, the bridge stops sending the id in `held` once it has saved that state and any result; the hold of section 7.4 is kept locally (Ember PR #71, not confirmed).
 
 ## 9. Delivery
 
@@ -586,7 +602,7 @@ Screens and messages:
 | Project archived | "The project is archived." |
 | Retirement not sent | "Waiting to retire the agent." |
 | Cancelled, or another cause to stop | The notice of section 7.3, with "Interrupt" |
-| A held tab | "No new task until the earlier one has stopped." |
+| A held tab | "Waiting for the cancelled task to stop" (or the cause), with "Interrupt" and "It has stopped" |
 | Outcome of a report unknown | "The result may or may not be in Ember. Check the thread." |
 | Cannot reach Ember; Keychain refused | "Ember cannot be reached. Trying again." / "Cannot read the key." |
 
@@ -600,7 +616,8 @@ Screens and messages:
 | New tab, marked | Choice to take tasks, program, agent name, the confirmation and its warning |
 | Waiting for confirmation | A tab that a console opened, with the confirm button |
 | Tab badge and pause | Takes tasks, paused, held back because a person typed, limit reached |
-| Stop notice | The notice for each cause of section 7.3, "Interrupt", after the interrupt, held |
+| Stop notice | The notice for each cause of section 7.3, "Interrupt", after the interrupt |
+| Held tab | The reason, "It has stopped", a held tab that was closed but whose background job runs |
 | Hub and tab status | The messages above, a report kept on this Mac |
 | Stop and retire | Stop all, retire, close a tab with a task, close a workspace, delete a profile |
 | Questions after a failure | Revoked agent, many agents to retire, data from another Mac |
@@ -626,7 +643,7 @@ This document now follows Ember in rows 1 to 13, for what Ember owns. **Row 14 i
 | 11 | A task reaches an idle agent within 30 s | Enrollment 12.3; protocol 6.1 | Up to 75 s after 10 idle minutes |
 | 12 | Access to a second project can be given to one agent (#88) | Projects 4.4 | Not in version 1 |
 | 13 | Closing a workspace turns its agents off (#88) | Projects 12.1; enrollment 10 | The connector stops them by retiring them |
-| 14 | On `CLAIM_NOT_PERMITTED` and on `cancelled`, Hangar does not interrupt the program by itself. It shows a notice with "Interrupt", takes no next task until the session has stopped, and on `CLAIM_NOT_PERMITTED` sends the release only then; the lease runs out meanwhile (sections 7.3, 7.4). | Protocol 7.4: the connector stops the session, or the work, and ends the claim once | A key sent into a terminal by itself can hit a dialog or a person's text. A release before the session stops would let the task start again while it still works. |
+| 14 | On `CLAIM_NOT_PERMITTED` and on `cancelled`, Hangar does not interrupt the program by itself. It shows a notice with "Interrupt", takes no next task until the session has stopped, and on `CLAIM_NOT_PERMITTED` sends the release only then; the lease runs out meanwhile (sections 7.3, 7.4). [Ember PR #71](https://github.com/chrischeng-c4/ember/pull/71) proposes this for the protocol too; not confirmed. | Protocol 7.4: the connector stops the session, or the work, and ends the claim once | A key sent into a terminal by itself can hit a dialog or a person's text. A release before the session stops would let the task start again while it still works. |
 
 ### 14.2 Section by section
 
@@ -668,7 +685,10 @@ The limited version must show at least:
 - A report that arrives after each case of section 7.3 is saved, sent or kept as listed, and the command says which.
 - Lease expired and not taken over: renew, complete, fail and release still work. `STALE_CLAIM`: stop, result kept, not run again.
 - `CLAIM_NOT_PERMITTED`: no more renewals; no `release` while the session works; the lease expires; after it stopped, the claim ends once.
-- **Held tab** (section 7.4), for each cause: the notice appears without a `hangar` command; `state=busy`, `slots=0`, no claim; the hold survives a restart of the bridge; each of the four ways lifts it, and nothing else does (not a new task, not time, not a new agent).
+- **Held tab** (section 7.4), for each cause: the notice appears without a `hangar` command; `state=busy`, `slots=0`, no claim; the hold survives a restart of the bridge; each of the five ways lifts it, and nothing else does (not a new task, not time, not a new agent).
+- After a restart of the bridge with the process gone, after a reboot, and after a press of "It has stopped", the agent takes tasks again.
+- A conversation that is resumed, or runs as a background job, stays held; it is told to stop first. A check that cannot be made leaves it held.
+- No `hangar` command or control-socket request presses "It has stopped".
 - Held tabs and limits: two held tabs stop further claims in that workspace; the daily count does not change; ending the program or closing the tab frees the limit.
 - "Interrupt": only a press in the window sends the key; on a program whose turn had ended it sends nothing and lifts the hold.
 - Tab closed offline, then online: one retirement, also after a restart of the bridge.
@@ -725,3 +745,12 @@ The questions of the plan were answered on 2026-12-20 (section 2). One is open:
 - Closing a tab for good revokes its agent; while it can still be reopened, it only accepts no new task.
 - Hangar, Hangar Preview and the `ember` CLI each count as their own machine.
 - When `hangard` must be updated, which ends all tabs, the user chooses the time.
+
+### Added after the approval
+
+These rules of section 7.4 were added on 2026-12-20 after the approval. **The user was not asked about them.**
+
+- A restart of the bridge releases a held tab when the recorded process is certainly gone.
+- A resumed conversation stays held and is first told to stop, with one typed line.
+- The button "It has stopped".
+- Closing a tab does not release it while a background job still runs its conversation.
