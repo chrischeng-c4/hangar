@@ -393,7 +393,10 @@ fn a_program_that_still_uses_the_folder_leaves_it_running() {
     )
     .started("sys.stdin", true);
     let why = left(stop_one(&daemon.dirs()));
-    assert!(why.contains(&user.0.id().to_string()), "{why}");
+    let pid = user.0.id();
+    let name = Mac.one(pid).unwrap().name;
+    assert!(!name.is_empty());
+    assert!(why.contains(&format!("process {pid} ({name})")), "{why}");
     daemon.untouched();
 }
 
