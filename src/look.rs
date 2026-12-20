@@ -311,10 +311,108 @@ mod tests {
         assert_eq!(without_ligatures(b"not a font"), b"not a font");
     }
 
+    /// The environment variable that tells the probe how to load the fonts.
+    #[cfg(target_os = "macos")]
+    const FONT_PROBE_MODE: &str = "HANGAR_FONT_PROBE_MODE";
+
+    /// The private memory of this process. Pages of a mapped file that nobody
+    /// wrote to are not part of it, and a copy of the file is.
+    #[cfg(target_os = "macos")]
+    fn phys_footprint() -> u64 {
+        // SAFETY: `rusage_info_v2` is plain data, and the flavor names it.
+        unsafe {
+            let mut info: libc::rusage_info_v2 = std::mem::zeroed();
+            let status = libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                (&mut info as *mut libc::rusage_info_v2).cast(),
+            );
+            assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+            info.ri_phys_footprint
+        }
+    }
+
+    /// How the fallback test and the probe load a font file.
+    #[cfg(target_os = "macos")]
+    fn load_font_file(text: &mut surface_wgpu::TextSystem, path: &std::path::Path) {
+        text.add_font_file(path)
+            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+    }
+
+    /// Loads the fallback fonts and prints how much the private memory grew.
+    /// `fallback_font_memory_growth` runs it in a process of its own, so that
+    /// no other test adds to the number.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "a probe that another test runs in its own process"]
+    fn fallback_font_memory_probe() {
+        let mode = std::env::var(FONT_PROBE_MODE).unwrap_or_default();
+        let mut text = surface_wgpu::TextSystem::default();
+        for font in fonts() {
+            text.add_font(font);
+        }
+        let paths = system_fallback_font_paths();
+
+        let before = phys_footprint();
+        for path in &paths {
+            match mode.as_str() {
+                "copy" => text.add_font(std::fs::read(path).expect("read the font")),
+                _ => load_font_file(&mut text, path),
+            }
+        }
+        let growth = phys_footprint().saturating_sub(before);
+        std::hint::black_box(&text);
+        println!("footprint-growth={growth};");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fallback_font_memory_growth(mode: &str) -> u64 {
+        let module = module_path!().split_once("::").expect("a module path").1;
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg(format!("{module}::fallback_font_memory_probe"))
+            .args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(FONT_PROBE_MODE, mode)
+            .output()
+            .expect("run the probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let growth = stdout
+            .split_once("footprint-growth=")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .and_then(|(number, _)| number.parse().ok());
+        match growth {
+            Some(growth) if output.status.success() => growth,
+            _ => panic!(
+                "the probe failed: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        }
+    }
+
+    /// Far below a copy of the largest fallback font, Apple Color Emoji with
+    /// about 183 MB, and far above what the parsing of the faces allocates.
+    #[cfg(target_os = "macos")]
+    fn font_memory_limit() -> u64 {
+        let largest = system_fallback_font_paths()
+            .iter()
+            .filter_map(|path| path.metadata().ok())
+            .map(|metadata| metadata.len())
+            .max()
+            .expect("expected macOS system fallback font paths");
+        assert!(largest > 100_000_000, "no large font to check: {largest}");
+        largest / 4
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_font_memory_check_sees_a_full_copy() {
+        let limit = font_memory_limit();
+        let copied = fallback_font_memory_growth("copy");
+        assert!(copied > limit, "copied {copied} bytes, limit {limit}");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn system_fallback_fonts_cover_tui_symbols_and_emoji_in_regular_and_bold() {
-        use std::time::Instant;
         use surface::{FontFamily, TextStyle};
         use surface_wgpu::TextSystem;
 
@@ -323,24 +421,22 @@ mod tests {
             text.add_font(font);
         }
 
-        let start = Instant::now();
         let fallback_paths = system_fallback_font_paths();
         assert!(
             !fallback_paths.is_empty(),
             "expected macOS system fallback font paths"
         );
         for path in &fallback_paths {
-            text.add_font_file(path)
-                .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+            load_font_file(&mut text, path);
         }
-        let elapsed = start.elapsed();
-        // Debug builds run unoptimized ttf-parser; keep a generous ceiling while
-        // still catching accidental full-file copies of 183 MB Apple Color Emoji.
+        // A full copy of a large font file, not a mapping, shows in the
+        // private memory. The time the loading takes depends on the machine.
+        let growth = fallback_font_memory_growth("map");
+        let limit = font_memory_limit();
         assert!(
-            elapsed.as_millis() < 250,
-            "loading {} fallback font files via mmap took {:?} (expected < 250ms)",
-            fallback_paths.len(),
-            elapsed
+            growth < limit,
+            "loading {} fallback font files added {growth} bytes of private memory (limit {limit})",
+            fallback_paths.len()
         );
 
         let tui_symbols = "⏵⏵ auto mode on ⏸ ⏺ ⎿ ✢ ✳ ✶ ✻ ✽ ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ✔ ✘ ❯";
