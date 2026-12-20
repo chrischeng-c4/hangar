@@ -204,7 +204,7 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
 - **Only this app.** The restart and the update check accept only `<bundle>.app/Contents/MacOS/<exe>`, whose `CFBundleIdentifier` is the one of the channel.
 - **Written before hangard stops.** After the look and before ⌘Q stop-all or the update stop-all, the writer of the window writes the newest tabs (file synced, then renamed) off the window thread, waits at most 5 s, and writes again if tabs or ids changed meanwhile. A failed or late write, or a writer that has ended, stops nothing: the dialog says why. The next press tries again and then stops. On the upgrade screen a look that cannot use the saved file is said the same way.
 
-New sentences, **not yet approved by the user**:
+New sentences, approved by the user on 2026-12-20, as was stopping on the second press when the write still fails:
 
 - 「分頁資料沒有存到（<原因>）。停止後，分頁和 Claude 對話可能無法接回。」
 - *Hangar could not save the tabs (<reason>). Tabs and Claude conversations may not come back.*
