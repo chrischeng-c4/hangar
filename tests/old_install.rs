@@ -1098,3 +1098,185 @@ fn the_reader_of_this_mac_describes_a_child_of_the_test() {
     assert_eq!(reader.one(child.id()), None, "it ended");
     assert_eq!(reader.args(child.id()), None);
 }
+
+// --- the recordings of the old versions (tests/fixtures/rename) ----------------
+
+const RECORDED: [&str; 2] = ["0.3.0", "0.6.2"];
+
+/// A recording, with both placeholders of its folders set to one.
+fn fixture(path: &str) -> Vec<u8> {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/rename")
+        .join(path);
+    let text = fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    text.replace("@CASE@", "/t")
+        .replace("@ROOT@", "/t")
+        .into_bytes()
+}
+
+fn recorded(version: &str, name: &str) -> Value {
+    serde_json::from_slice(&fixture(&format!("recorded/{version}/{name}.json"))).unwrap()
+}
+
+/// Each tab of a file, with its workspace and place.
+fn tabs_of(document: &Value) -> Vec<(usize, usize, Value)> {
+    let mut all = Vec::new();
+    let workspaces = document["workspaces"].as_array().unwrap();
+    for (w, workspace) in workspaces.iter().enumerate() {
+        for (t, tab) in workspace["tabs"].as_array().unwrap().iter().enumerate() {
+            all.push((w, t, tab.clone()));
+        }
+    }
+    all
+}
+
+fn ids_of(document: &Value) -> Vec<String> {
+    tabs_of(document)
+        .iter()
+        .filter_map(|(.., tab)| tab["claude_session_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn pins_of(document: &Value) -> usize {
+    tabs_of(document)
+        .iter()
+        .filter(|(.., tab)| tab["pinned"] == true)
+        .count()
+}
+
+/// Every session of the layout is matched to the tab at its place.
+fn assert_matched_in_place(document: &Value, status: &DaemonStatus, version: &str) {
+    let matching = match_tabs(document, status);
+    let mut laid = BTreeSet::new();
+    let layout = status.layout.as_ref().unwrap();
+    for (w, workspace) in layout.workspaces.iter().enumerate() {
+        for (t, slot) in workspace.tabs.iter().enumerate() {
+            if let Some(session) = slot.live {
+                laid.insert((w, t, session));
+            }
+        }
+    }
+    assert!(
+        laid.len() >= 30,
+        "{version}: the recording has its sessions"
+    );
+    assert_eq!(pairs(&matching), laid, "{version}");
+    assert_nothing_lost(&matching, document, status);
+}
+
+#[test]
+fn the_recorded_file_and_status_of_each_version_match_without_loss() {
+    for version in RECORDED {
+        let scratch = Scratch::new();
+        let old = scratch.old();
+        write(&old.file, fixture("workspaces-v1.json"));
+        let me = std::process::id();
+        let mut reply = recorded(version, "status-with-tabs");
+        reply["daemon_pid"] = json!(me);
+        listen(&old.daemon_socket, Some(reply));
+        let found = find(&old, &Table::default(), Duration::from_secs(5));
+        let OldFile::Readable { document, .. } = &found.file else {
+            panic!("{version}: {:?}", found.file);
+        };
+        let Daemon::Answers { status, .. } = &found.daemon else {
+            panic!("{version}: {:?}", found.daemon);
+        };
+        assert_eq!(tabs_of(document).len(), 40);
+        assert_eq!(ids_of(document).len(), 30);
+        assert!(found.set_aside.is_empty());
+        assert_matched_in_place(document, status, version);
+    }
+}
+
+#[test]
+fn a_file_written_after_the_original_was_set_aside_is_not_taken_for_it() {
+    let original: Value = serde_json::from_slice(&fixture("workspaces-v1.json")).unwrap();
+    for version in RECORDED {
+        for case in ["missing", "set-aside"] {
+            let later = fixture(&format!(
+                "recorded/{version}/{version}-daemon-runs-file-{case}-file-after.json"
+            ));
+            let document: Value = serde_json::from_slice(&later).unwrap();
+            // What the window of 0.6.2 wrote has every tab and id, and no pin.
+            assert_eq!(tabs_of(&document).len(), 40);
+            assert_eq!(ids_of(&document), ids_of(&original));
+            assert_eq!((pins_of(&original), pins_of(&document)), (8, 0));
+
+            let scratch = Scratch::new();
+            let old = scratch.old();
+            write(&old.file, later);
+            let aside = old.file.with_file_name("workspaces.json.moved-to-rusterm");
+            let second = old
+                .file
+                .with_file_name("workspaces.json.moved-to-rusterm.2");
+            write(&second, fixture("workspaces-v1.json"));
+            write(&aside, fixture("workspaces-v1.json"));
+            let found = find(&old, &Table::default(), WAIT);
+            assert_eq!(found.set_aside, [aside, second], "{version} {case}");
+        }
+    }
+}
+
+#[test]
+fn a_set_aside_file_alone_is_an_old_installation() {
+    let scratch = Scratch::new();
+    let old = scratch.old();
+    let aside = old.file.with_file_name("workspaces.json.moved-to-rusterm");
+    write(&aside, "{}");
+    write(
+        &old.file
+            .with_file_name("workspaces.json.moved-to-rusterm.bak"),
+        "{}",
+    );
+    let found = find(&old, &Table::default(), WAIT);
+    assert_eq!(found.set_aside, [aside]);
+    assert!(found.anything());
+}
+
+#[test]
+fn the_recorded_foreground_groups_are_listed() {
+    for version in RECORDED {
+        let groups = recorded(version, &format!("{version}-groups"));
+        let mut cases = 0;
+        for (name, case) in groups.as_object().unwrap() {
+            if !case["tab_program"].is_object() {
+                continue;
+            }
+            cases += 1;
+            let number = |value: &Value| u32::try_from(value.as_u64().unwrap()).unwrap();
+            let tab = &case["tab_program"];
+            let (daemon, shell) = (number(&tab["ppid"]), number(&tab["pid"]));
+            let mut table = Table::default();
+            table.add(daemon, 1, &["/x/hangar", "daemon", "serve"]);
+            table.add(shell, daemon, &["sh"]).foreground = number(&tab["tpgid"]);
+            table.of(shell).pgid = number(&tab["pgid"]);
+            let mut expected = BTreeSet::from([daemon, shell]);
+            for member in case["foreground_group"].as_array().unwrap() {
+                let pid = number(&member["pid"]);
+                expected.insert(pid);
+                if pid != shell {
+                    let process = table.add(pid, number(&member["ppid"]), &["job"]);
+                    process.pgid = number(&member["pgid"]);
+                    process.sid = number(&member["sid"]);
+                }
+            }
+            let mut tab_session = session(1, "home", "/a");
+            tab_session["pid"] = json!(shell);
+            let status = status_of_daemon(daemon, tab_session);
+            let scratch = Scratch::new();
+            let list = stop_list(&scratch.old(), daemon, &status, &table).unwrap();
+            let found: BTreeSet<u32> = list.processes.iter().map(|p| p.pid).collect();
+            assert_eq!(found, expected, "{version} {name}");
+            assert!(
+                list.processes.iter().all(|p| !p.wait_only),
+                "{version} {name}"
+            );
+        }
+        assert_eq!(cases, 6, "{version}: the six cases of the recording");
+    }
+}
+
+/// The status of a background program with one session.
+fn status_of_daemon(pid: u32, session: Value) -> DaemonStatus {
+    serde_json::from_value(status_json(pid, vec![session], vec![])).unwrap()
+}

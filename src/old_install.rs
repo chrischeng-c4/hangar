@@ -37,6 +37,8 @@ pub struct Old {
     pub program: String,
     /// Its `workspaces.json`.
     pub file: PathBuf,
+    /// The name that the move gives the file, without a number.
+    pub set_aside_name: String,
     pub daemon_socket: PathBuf,
     pub control_socket: PathBuf,
     /// The configuration folders of Claude Code that old tabs can use.
@@ -83,6 +85,7 @@ impl Old {
                 .join("Library/Application Support")
                 .join(&program)
                 .join("workspaces.json"),
+            set_aside_name: format!("workspaces.json.moved-to-{}", current.cli),
             daemon_socket: sockets.join(format!("{program}-pty-{uid}.sock")),
             control_socket: sockets.join(format!("{program}-ctl-{uid}.sock")),
             program,
@@ -185,6 +188,10 @@ pub struct Running {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub file: OldFile,
+    /// The files that an earlier move set aside. When there is one, `file` was
+    /// written after it, for example by a window of 0.6.2 that attached to the
+    /// running tabs: it lacks pins and tab settings and is not the original.
+    pub set_aside: Vec<PathBuf>,
     pub daemon: Daemon,
     pub control: Control,
     /// The processes of the old program. `None` when the table cannot be read.
@@ -195,6 +202,7 @@ impl Found {
     /// Whether there is anything of an old installation.
     pub fn anything(&self) -> bool {
         self.file != OldFile::Missing
+            || !self.set_aside.is_empty()
             || !matches!(self.daemon, Daemon::Absent | Daemon::Dead)
             || !matches!(self.control, Control::Absent | Control::Dead)
             || self.processes.as_ref().is_some_and(|all| !all.is_empty())
@@ -229,6 +237,7 @@ impl Found {
 pub fn find(old: &Old, processes: &dyn Processes, wait: Duration) -> Found {
     Found {
         file: read_file(&old.file),
+        set_aside: set_aside(old),
         daemon: ask_daemon(&old.daemon_socket, old.uid, wait),
         control: look_at_control(&old.control_socket, old.uid),
         processes: running(old, processes),
@@ -265,6 +274,30 @@ fn read_file(file: &Path) -> OldFile {
         Some(Ok(version)) if version > 2 => OldFile::Newer(version),
         _ => OldFile::Damaged,
     }
+}
+
+/// The set-aside files beside the file, in the order of their numbers.
+fn set_aside(old: &Old) -> Vec<PathBuf> {
+    let Some(folder) = old.file.parent() else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u32, PathBuf)> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let rest = name.to_str()?.strip_prefix(&old.set_aside_name)?;
+            let number = match rest.strip_prefix('.') {
+                Some(number) => number.parse().ok()?,
+                None if rest.is_empty() => 1,
+                None => return None,
+            };
+            Some((number, entry.path()))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 /// Why there is no connection to a socket.
