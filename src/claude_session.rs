@@ -687,6 +687,234 @@ mod tests {
     }
 
     #[test]
+    fn a_headless_session_never_wins_over_the_session_of_the_tab() {
+        let dir = scratch("helpers");
+        fs::write(
+            dir.join("10.json"),
+            br#"{"sessionId":"parent","kind":"interactive","entrypoint":"cli","startedAt":1000}"#,
+        )
+        .unwrap();
+        // `claude -p` run by a tool, and a program on the SDK.
+        fs::write(
+            dir.join("20.json"),
+            br#"{"sessionId":"child-sdk","kind":"interactive","entrypoint":"sdk-ts","startedAt":2000}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("30.json"),
+            br#"{"sessionId":"child-p","kind":"interactive","entrypoint":"sdk-cli","startedAt":3000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_session_in(&dir, &[10, 20, 30]),
+            Some(info("parent", None))
+        );
+        // Without the parent, no helper is the session of the tab.
+        assert_eq!(read_session_in(&dir, &[20, 30]), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What `ps` says of the start of this process, in the form of `procStart`.
+    fn started(utc: bool) -> String {
+        let mut ps = std::process::Command::new("/bin/ps");
+        ps.args(["-o", "lstart=", "-p", &std::process::id().to_string()])
+            .env("LC_ALL", "C");
+        if utc {
+            ps.env("TZ", "UTC");
+        } else {
+            ps.env_remove("TZ");
+        }
+        String::from_utf8(ps.output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_session_file_of_an_earlier_process_with_the_same_pid_is_ignored() {
+        let dir = scratch("reused-pid");
+        let pid = std::process::id();
+        let write = |start: &str| {
+            fs::write(
+                dir.join(format!("{pid}.json")),
+                format!(r#"{{"sessionId":"sess-p","procStart":"{start}"}}"#),
+            )
+            .unwrap();
+        };
+        write("Mon Jan  1 00:00:00 2001");
+        assert_eq!(for_process_tree_in(pid, &dir), None);
+        assert_eq!(
+            detect_trees_with(&[pid], &dir, || vec![(pid, 1)]),
+            Some(vec![Detection::Gone])
+        );
+        // Its own start, as Claude writes it, and in local time.
+        for start in [started(true), started(false)] {
+            write(&start);
+            assert_eq!(for_process_tree_in(pid, &dir), Some(info("sess-p", None)));
+        }
+        // A form that is not understood says nothing against the file.
+        write("yesterday");
+        assert_eq!(for_process_tree_in(pid, &dir), Some(info("sess-p", None)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Claude folder: session files by pid, and transcripts by session id.
+    fn claude_folder(label: &str, files: &[(u32, &str)], transcripts: &[&str]) -> PathBuf {
+        let root = scratch(label);
+        let dir = root.join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(root.join("projects/-p")).unwrap();
+        for (pid, body) in files {
+            fs::write(dir.join(format!("{pid}.json")), body).unwrap();
+        }
+        for id in transcripts {
+            fs::write(root.join(format!("projects/-p/{id}.jsonl")), "{}").unwrap();
+        }
+        dir
+    }
+
+    fn found(id: &str) -> Option<Vec<Detection>> {
+        Some(vec![Detection::Found(info(id, None))])
+    }
+
+    /// Shell 100 runs Claude 101, which started the background service 110; its
+    /// jobs are 111 and 112. Shell 200 runs Claude 201.
+    fn daemon_under_the_first_tab() -> Vec<(u32, u32)> {
+        vec![
+            (100, 1),
+            (101, 100),
+            (110, 101),
+            (111, 110),
+            (112, 110),
+            (200, 1),
+            (201, 200),
+        ]
+    }
+
+    const JOB_A: &str = r#"{"sessionId":"bg-a","kind":"bg","jobId":"aaaa","startedAt":9}"#;
+    const JOB_B: &str = r#"{"sessionId":"bg-b","kind":"bg","jobId":"bbbb","startedAt":8}"#;
+
+    #[test]
+    fn a_parked_conversation_is_the_job_it_went_to_whatever_tree_that_is_in() {
+        let dir = claude_folder(
+            "parked",
+            &[
+                (101, r#"{"sessionId":"fg-a","parkedJobId":"aaaa"}"#),
+                (201, r#"{"sessionId":"fg-b","parkedJobId":"bbbb"}"#),
+                (111, JOB_A),
+                (112, JOB_B),
+            ],
+            &["bg-a", "bg-b"],
+        );
+        assert_eq!(
+            detect_trees_with(&[100, 200], &dir, daemon_under_the_first_tab),
+            Some(vec![
+                Detection::Found(info("bg-a", None)),
+                Detection::Found(info("bg-b", None)),
+            ])
+        );
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_background_job_is_no_tabs_just_because_it_runs_under_it() {
+        let dir = claude_folder(
+            "not-mine",
+            &[(101, r#"{"sessionId":"fg-a","startedAt":1}"#), (111, JOB_A)],
+            &["bg-a"],
+        );
+        assert_eq!(
+            detect_trees_with(&[100], &dir, daemon_under_the_first_tab),
+            found("fg-a")
+        );
+        fs::remove_file(dir.join("101.json")).unwrap();
+        assert_eq!(
+            detect_trees_with(&[100], &dir, daemon_under_the_first_tab),
+            Some(vec![Detection::Gone])
+        );
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_parked_conversation_whose_job_cannot_be_used_is_not_guessed() {
+        let dir = claude_folder(
+            "no-job",
+            &[(101, r#"{"sessionId":"fg-a","parkedJobId":"aaaa"}"#)],
+            &["fg-a"],
+        );
+        let unsure = |dir: &Path| {
+            matches!(
+                detect_trees_with(&[100], dir, daemon_under_the_first_tab).as_deref(),
+                Some([Detection::Unsure(_)])
+            )
+        };
+        assert!(unsure(&dir), "no job");
+        // A spare one of that id, and one with no transcript.
+        fs::write(
+            dir.join("111.json"),
+            r#"{"sessionId":"spare","kind":"bg","jobId":"aaaa","spare":true}"#,
+        )
+        .unwrap();
+        fs::write(dir.parent().unwrap().join("projects/-p/spare.jsonl"), "{}").unwrap();
+        fs::write(dir.join("112.json"), JOB_A.replace("bg-a", "not-written")).unwrap();
+        assert!(unsure(&dir), "nothing to resume");
+        // A field of another form is not this field.
+        fs::write(
+            dir.join("101.json"),
+            r#"{"sessionId":"fg-a","parkedJobId":{"id":"aaaa"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_trees_with(&[100], &dir, daemon_under_the_first_tab),
+            found("fg-a")
+        );
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_terminal_attached_to_a_job_is_that_job() {
+        // `claude attach` and `claude --resume` of a running job write no file.
+        let dir = claude_folder("attach", &[(111, JOB_A), (112, JOB_B)], &["bg-a", "bg-b"]);
+        let table = || vec![(300, 1), (301, 300), (111, 1), (112, 1)];
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            detect_trees_in(&[300], &dir, table, |pid| {
+                if pid == 301 {
+                    args.clone()
+                } else {
+                    Vec::new()
+                }
+            })
+        };
+        assert_eq!(run(&["/x/bin/claude", "attach", "aaaa"]), found("bg-a"));
+        assert_eq!(run(&["claude", "--resume", "bg-b"]), found("bg-b"));
+        assert_eq!(run(&["claude", "--resume=bg-b"]), found("bg-b"));
+        for unsure in [
+            &["claude", "attach", "a name"][..],
+            &["claude", "--resume", "not-running"],
+        ] {
+            assert!(matches!(
+                run(unsure).as_deref(),
+                Some([Detection::Unsure(_)])
+            ));
+        }
+        for other in [
+            &["vim", "attach", "aaaa"][..],
+            &["claude", "bg-pty-host", "--", "claude", "--resume", "bg-a"],
+        ] {
+            assert_eq!(run(other), Some(vec![Detection::Gone]));
+        }
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_arguments_of_a_running_process_are_read() {
+        let args = process_args(std::process::id());
+        assert_eq!(args, std::env::args().collect::<Vec<_>>());
+        assert!(process_args(0).is_empty());
+    }
+
+    #[test]
     fn descendants_bfs_orders_shallow_to_deep_and_handles_cycles() {
         let edges = vec![
             (10, 1),

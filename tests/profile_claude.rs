@@ -399,6 +399,44 @@ fn an_external_client_reaches_a_tab_of_another_profile_by_its_id() {
 }
 
 #[test]
+fn a_reattach_over_a_half_written_session_file_takes_no_saved_id_away() {
+    let (folder, file, socket) = scratch("half");
+    std::fs::write(&file, saved(&folder, false, false).to_string()).unwrap();
+    let server = DaemonServer::start(&socket).unwrap();
+    let both = (json!("sess-default"), json!(format!("sess-{WORK}")));
+    let noisy = AGENT.replace(
+        "while read line; do echo \"got:$line\"; done",
+        "while :; do echo tick; sleep 0.1; done",
+    );
+    let mut window = open(&file, &socket, &noisy);
+    select_work(&mut window);
+    wait(&mut window, "both sessions", |_| claude_ids(&file) == both);
+    drop(window);
+
+    // Claude is writing its file at the moment the window attaches.
+    let status = hangar::daemon_client::DaemonClient::connect(&socket)
+        .and_then(|client| client.status())
+        .unwrap();
+    for pid in status.sessions.iter().filter_map(|s| s.pid) {
+        for profile in ["default", WORK] {
+            let path = config(profile).join("sessions").join(format!("{pid}.json"));
+            if path.exists() {
+                std::fs::write(path, "{").unwrap();
+            }
+        }
+    }
+    let mut window = open(&file, &socket, &noisy);
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        window.draw();
+        assert_eq!(claude_ids(&file), both, "a saved id was taken away");
+        let _ = window.take_wake(Duration::from_millis(20));
+    }
+    drop(window);
+    server.state().shutdown();
+}
+
+#[test]
 fn output_right_after_a_reattach_takes_no_saved_id_away() {
     let (folder, file, socket) = scratch("noisy");
     std::fs::write(&file, saved(&folder, false, false).to_string()).unwrap();

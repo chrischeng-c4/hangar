@@ -822,6 +822,36 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_pass_puts_the_tabs_claude_over_a_headless_id_and_takes_nothing_for_one_alone() {
+        let dir = scratch("helpers");
+        fs::write(
+            dir.join("101.json"),
+            br#"{"sessionId":"sess-p","entrypoint":"sdk-cli"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("201.json"),
+            br#"{"sessionId":"sess-p2","entrypoint":"sdk-cli"}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("100.json"), br#"{"sessionId":"sess-parent"}"#).unwrap();
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200)]));
+        // Tab 1 had the wrong id already.
+        let (a, b) = (slot(Some(info("sess-p", None))), slot(None));
+        scanner.register(1, Arc::clone(&a));
+        scanner.register(2, Arc::clone(&b));
+        assert_eq!(scanner.scan(), vec![1]);
+        assert_eq!(value(&a), Some(info("sess-parent", None)));
+        assert_eq!(value(&b), None);
+        assert!(scanner.unknown(2), "a helper alone says nothing");
+        assert!(!scanner.unseen(2), "but the tab was looked at");
+        // Nothing to try again: the next timed pass does not walk.
+        assert!(scanner.periodic().is_empty());
+        assert_eq!(scanner.walks(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     mod save {
         use super::*;
         use crate::daemon::DaemonStatus;
@@ -949,6 +979,95 @@ mod tests {
             // Only ids are added or changed; none is taken away.
             assert_eq!(tabs(&file)[2]["claude_session_id"], "sess-ended");
             fs::remove_dir_all(&dir).unwrap();
+        }
+
+        fn helper(dir: &Path, pid: u32, id: &str) {
+            fs::write(
+                dir.join(format!("{pid}.json")),
+                json!({ "sessionId": id, "entrypoint": "sdk-cli", "startedAt": 9 }).to_string(),
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn a_saved_headless_id_is_replaced_by_the_id_of_the_tabs_claude() {
+            let dir = scratch("save-wrong");
+            claude(&dir, 100, "sess-parent");
+            helper(&dir, 101, "sess-p");
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "sess-p" }]),
+            );
+            let status = status(vec![session(1, 100, "/p")], None);
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "sess-parent");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_tab_with_only_a_headless_session_keeps_its_id_and_is_named_if_that_is_in_doubt() {
+            let dir = scratch("save-only-bg");
+            helper(&dir, 101, "sess-p1");
+            helper(&dir, 201, "sess-p2");
+            helper(&dir, 301, "sess-p3");
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "sess-p1" },
+                       { "folder": "/q", "claude_session_id": "sess-other" },
+                       { "folder": "/r" }]),
+            );
+            let status = status(
+                vec![
+                    session(1, 100, "/p"),
+                    session(2, 200, "/q"),
+                    session(3, 300, "/r"),
+                ],
+                None,
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            assert_eq!(missing, ["p", "r"]);
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "sess-p1");
+            assert_eq!(tabs(&file)[1]["claude_session_id"], "sess-other");
+            assert!(tabs(&file)[2]["claude_session_id"].is_null());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_saved_id_of_another_tabs_conversation_is_put_right_and_no_id_stays_twice() {
+            let root = scratch("save-twice");
+            let dir = root.join("sessions");
+            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(root.join("projects/-p")).unwrap();
+            fs::write(root.join("projects/-p/job.jsonl"), "{}").unwrap();
+            fs::write(
+                dir.join("201.json"),
+                json!({ "sessionId": "old", "parkedJobId": "j1" }).to_string(),
+            )
+            .unwrap();
+            // The job runs under the first tab, which has no Claude any more.
+            fs::write(
+                dir.join("101.json"),
+                json!({ "sessionId": "job", "kind": "bg", "jobId": "j1" }).to_string(),
+            )
+            .unwrap();
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "job" },
+                       { "folder": "/q", "claude_session_id": "old" },
+                       { "folder": "/r", "claude_session_id": "job" }]),
+            );
+            let status = status(vec![session(1, 100, "/p"), session(2, 200, "/q")], None);
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert!(tabs(&file)[0]["claude_session_id"].is_null());
+            assert_eq!(tabs(&file)[1]["claude_session_id"], "job");
+            assert!(tabs(&file)[2]["claude_session_id"].is_null());
+            fs::remove_dir_all(&root).unwrap();
         }
 
         #[test]
