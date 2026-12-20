@@ -9,7 +9,7 @@
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 - [Tab Inspector](docs/inspector.md)（分頁右側 Inspector 的技術文件與設計：狀態、資料來源、後台資料契約、`Start Claude` 命名規則、還原與測試對照）
-- [Ember bridge（草案，等待使用者核准）](docs/ember-bridge.md)（本機 agent session 透過 Ember 接任務的設計，尚未實作）
+- [Ember bridge](docs/ember-bridge.md)（本機 agent session 透過 Ember 接任務的設計；2026-12-20 核准，排在 0.7.0 之後實作）
 
 ## 查看版本
 

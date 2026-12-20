@@ -1,6 +1,6 @@
 # Ember bridge: design
 
-**Status: Draft, waits for the user's approval.** No code implements it, and no work on it starts before the approval.
+**Status: Approved by the user on 2026-12-20, with two additions (sections 7.3 and 7.4). No code implements it yet. Implementation is planned after Hangar 0.7.0.** The screens need the user's confirmation before they are built (section 13).
 Epic: [#88](https://github.com/chrischeng-c4/hangar/issues/88). Ember side: [chrischeng-c4/ember#23](https://github.com/chrischeng-c4/ember/issues/23).
 
 The bridge lets agent sessions on this Mac (Claude Code first, then Codex and Antigravity) take tasks from Ember and report the result.
@@ -18,9 +18,9 @@ All three were read on Ember's main at `6572d0d`. "Enrollment 9.2" means section
 Marks in this document:
 
 - **Today**: the code of Hangar does this now. The file is named.
-- **Decided**: the user decided it. Only section 2 lists decisions.
+- **Decided**: the user chose it when asked. Section 2 lists these.
 - **Needs Ember C2** (or another PR name): Ember has approved the rule but not built it. It can be used only after that PR.
-- Everything else is a **proposal**. A rule that Ember already decided is cited by its section.
+- Everything else is the **approved plan**. Section 17 says which of its defaults the user was told of and which were not asked one by one. A rule that Ember already decided is cited by its section.
 
 ## 1. What exists today
 
@@ -57,7 +57,15 @@ Marks in this document:
 | 2026-12-20 | **When enrollment is turned on, production turns off hand-made agents, until connector PR C5 is done.** | Enrollment 8.3, 18.1 |
 | 2026-12-20 | Registered agents have a name with an identifier, such as `coder-7b21`. | Enrollment 5.3, 18.1 |
 
-The approval of *this* plan is still missing. Nothing below section 2 is a decision.
+Decisions about this plan:
+
+| Date | Decision | Reason given with the question |
+|---|---|---|
+| 2026-12-20 | **A connected workspace can have several tabs that take tasks**; each is its own agent. | Ember gives each tab its own agent. With one tab, a project could do one task at a time on this Mac. |
+| 2026-12-20 | **The user and a console tab that the user designated can open such tabs.** A tab takes tasks only after the user confirms it. | A console keeps opening the work tabs. It is much narrower than letting every session do it. It is not a security boundary. |
+| 2026-12-20 | **Each marked tab is confirmed once**, in the window, before it takes tasks. | Hangar cannot tell the permission mode, task text can quote other people, and tabs are not isolated. |
+| 2026-12-20 | **Limits**: 2 tasks at once and 20 a day for a workspace, 4 and 60 for the Mac, 60 minutes of work for a task. | The limit on tasks at once protects the Mac; the others bound a mistake. |
+| 2026-12-20 | **The plan is approved, with two additions**: an agent takes no next task while the earlier session may still be working (section 7.4); the window says so at once and offers "Interrupt" (section 7.3). | Cancelling in Ember does not stop the program on the Mac. |
 
 ## 3. Stages
 
@@ -81,7 +89,7 @@ What the limited version does **not** have:
 | Mentions and handoff between agents | Enrollment 8.2, 8.4 | `@coder-7b21` starts nothing. "Dispatch as Task" by the owner is an assignment and works. |
 | Unassigned tasks | Enrollment 8.2 | Never offered to a registered agent |
 | Progress, approval, thread reading, messages, files | C3, C4 and C6b come after the enrollment flag (protocol 18) | The task text must say all that the session needs (enrollment 8.4) |
-| Opening or restarting a session by Hangar | Proposal: later | A task waits until the CLI runs in the tab |
+| Opening or restarting a session by Hangar | Later | A task waits until the CLI runs in the tab |
 | Codex and Antigravity | Delivery is not proven (section 9.3) | Claude Code only |
 
 Where the Why column names an Ember PR, Ember has not built it yet.
@@ -173,12 +181,12 @@ Hangar: an Ember task is waiting. Run `hangar task get`, then follow the instruc
 ### 5.2 Marked tabs
 
 - **Only a tab that was marked when it was opened takes tasks.** Connecting a workspace does not change the tabs that are open already, and a tab in which a person works gets no task typed into it.
-- The mark is chosen in the new-tab action of a connected workspace, together with which program the tab runs (Claude Code in the limited version). It is saved with the tab. Who may do it is question 2 of section 17.
+- The mark is chosen in the new-tab action of a connected workspace, together with which program the tab runs (Claude Code in the limited version). It is saved with the tab. The user can do it in the window. A console tab that the user designated there (never chosen by its name) can also do it with `hangar tab open`, only in its own workspace; Hangar then checks which tab asks. This is not a security boundary (section 12.1).
 - **A console tab takes no task by default**, and **the home workspace takes none by default**: nothing is connected and nothing is marked until the user does it. Hangar never decides by the name of a tab or a workspace. A console or home tab takes tasks only if the user marks it for that, on purpose.
 - Each marked tab is **one agent**, with its own installation id and key (projects 12.1, enrollment 9.2). It has one task at a time (protocol 4, 5.2; **needs Ember C2**).
 - The agent keeps its identity over a restart of Hangar, the CLI or the Mac, and over `claude --resume` in the same tab.
 - **Name.** The user sees and can change the agent name before it is sent. The default names the program, for example "Claude worker". It is not taken from the tab title, the session name or the folder.
-- **A marked tab takes no task until a person confirms it, once, in the window** (question 4 of section 17). Hangar cannot tell which permission mode a program is in, so every marked tab is treated as one that may act without asking. The confirmation says so, and that tasks use the user's own account and usage. When a person marks the tab in the new-tab dialog, that dialog holds the confirmation. **No `hangar` command and no control-socket request can confirm.** A confirmed tab always shows its "takes tasks" badge; an unconfirmed one shows "waits for your confirmation".
+- **A marked tab takes no task until a person confirms it, once, in the window** (section 2). Hangar cannot tell which permission mode a program is in, so every marked tab is treated as one that may act without asking. The confirmation says so, and that tasks use the user's own account and usage. When a person marks the tab in the new-tab dialog, that dialog holds the confirmation. **No `hangar` command and no control-socket request can confirm.** A confirmed tab always shows its "takes tasks" badge; an unconfirmed one shows "waits for your confirmation".
 - **A marked tab can still be in use by a person.** One click on the badge pauses the tab: the bridge claims nothing for it, new tasks wait in Ember, and a task that runs goes on. A second click resumes. A key that a person presses in the tab also holds deliveries back for 10 minutes (section 9.2).
 
 ### 5.3 One project for each agent
@@ -229,7 +237,7 @@ Answers to connecting and registering (enrollment 5, 13):
 | `OWNER_NOT_ALLOWED` | Waits at least 5 minutes before the next try, and tells the user |
 | `ENROLLMENT_PAUSED` | Deletes nothing. Tries again when the user asks, else at most once an hour. |
 | `ENROLLMENT_DISABLED` | Does not retry |
-| `KEY_MISMATCH` | Reads the saved key again. Replaces the key only if there is no usable one (section 7.4). |
+| `KEY_MISMATCH` | Reads the saved key again. Replaces the key only if there is no usable one (section 7.5). |
 | `KEY_SET_BY_OWNER`, `KEY_IN_USE` | Stops for this agent and tells the user. Nothing is replaced. |
 | `AGENT_REVOKED` | Section 7.2 |
 | `MACHINE_REVOKED`, `MACHINE_EXPIRED`, `CREDENTIAL_REPLACED`, `RENEWAL_TOO_LATE` | Shows the state of the machine: renew, or connect as a new one. Agents that work with their own keys go on, except those revoked with the machine. |
@@ -240,14 +248,14 @@ Answers to connecting and registering (enrollment 5, 13):
 | Event | What Hangar does |
 |---|---|
 | Restart, resume, new CLI session in the same tab | Same agent |
-| Marked tab closed, still in the list of closed tabs (section 7.5) | Sets `accepts_tasks: false`, so a new assignment is refused in Ember (enrollment 9.1). Reopening sets `true`. |
+| Marked tab closed, still in the list of closed tabs (section 7.6) | Sets `accepts_tasks: false`, so a new assignment is refused in Ember (enrollment 9.1). Reopening sets `true`. |
 | Tab gone for good: it left the list of closed tabs, Hangar quit with it in the list, or the user chose "Retire" | Retires the agent (`POST /agent/retire`). Its open tasks go to a person in Ember (enrollment 10). |
 | Workspace closed | The confirmation names the number of agents and open tasks. Hangar retires all its agents (projects 12.1). The project and its content stay. |
 | Workspace created again with the same name | A new `workspace_id`. Nothing is connected by itself. |
 | Project archived | Stops the work, shows it, polls every 15 minutes (projects 9) |
 | Dormant (`403 AGENT_DORMANT`), tab open | `POST /agent/resume`. On `AGENT_LIMIT` it says so and does not loop (enrollment 6.4). |
 
-The window tells the bridge that a tab is gone. A damaged or missing workspace file must not revoke agents; section 7.6 says when the bridge may decide by itself.
+The window tells the bridge that a tab is gone. A damaged or missing workspace file must not revoke agents; section 7.7 says when the bridge may decide by itself.
 
 ### 7.1 A tab closed while the Mac is offline
 
@@ -277,13 +285,27 @@ A machine that a person revoked with its agents counts as `person`: Hangar asks 
 |---|---|---|
 | The agent is revoked, alone or with its machine (`401`) | Stops renewing and typing for it, and does not repeat the request. Ember moves the task to `needs_human` (E8). Then section 7.2. | "This agent was revoked. Stop work on the task. The result cannot be sent." |
 | The owner left the allowlist (`403 OWNER_NOT_ALLOWED`) | Stops renewing, claiming and typing for this hub, keeps its state, asks again after 5 minutes or more. If access returns, it renews with the same `claim_id`, which Ember accepts also after the lease end, unless the claim was replaced. | "Ember refuses the owner of this Mac. Stop work until the user says more." |
-| `409 CLAIM_NOT_PERMITTED` on renew: the claim is current, but the work may not go on | Stops renewing and **keeps the result**. Ends the claim **once**: `complete` or `fail` if the session had already finished, else `release` with `needs_human: true` and the reason. Then reads `held` and drops the id. If the request cannot be sent, it retries with backoff. | "Ember no longer allows this task. Stop work." |
+| `409 CLAIM_NOT_PERMITTED` on renew: the claim is current, but the work may not go on | Stops renewing and **keeps the result**. **Waits until the session has stopped** (section 7.5); until then the lease runs out by itself. Then ends the claim **once**: `complete` or `fail` if the session had finished, else `release` with `needs_human: true` and the reason. Then reads `held` and drops the id. If the request cannot be sent, it retries with backoff. | "Ember no longer allows this task. Stop work, then run `hangar task stopped`." |
 | The task was cancelled in Ember (renew or poll says `cancelled`) | Stops renewing, keeps a result if one comes | "The task was cancelled. Stop work." |
 | `409 STALE_CLAIM`: the claim was replaced or has ended | Stops renewing, **keeps the result on the Mac** (section 8.2), does not run the task again | "The task is no longer yours. Stop work." |
 | The project is archived | Stops; does not send the write again (protocol 6.1) | "The project is archived. Stop work." |
 | The machine expired, or was revoked without its agents | **Nothing stops**: agents keep their keys (enrollment 4, 7.1). No new registration. | Nothing |
 
-Protocol 7.4 says that the connector stops the session or the work. Hangar stops its part and tells the session, but sends no key to interrupt it (section 14.1). Proposal: where work must stop, the window shows an **Interrupt** button at the tab. A person presses it, and it sends the interrupt key of the program. The bridge never presses it, and no `hangar` command does.
+Protocol 7.4 says that the connector stops the session or the work. Hangar stops its part and tells the session, but sends no key to interrupt it (section 14.1). Every message of the table above that stops the work also says: "Then run `hangar task stopped`." If the same run can go on again (owner access returns and the claim is still current), it goes on and its hold ends.
+
+**The window says it at once.** As soon as the bridge learns that a run must stop (at its next poll or renew, without waiting for a `hangar task` command), the tab shows a notice with an **Interrupt** button:
+
+| Cause | Notice |
+|---|---|
+| Cancelled in Ember | "The task was cancelled. This tab may still be working." |
+| `CLAIM_NOT_PERMITTED` | "Ember no longer allows this task. This tab may still be working." |
+| Agent revoked | "This agent was revoked. This tab may still be working." |
+| Owner not allowed | "Ember refuses the owner of this machine. This tab may still be working." |
+| `STALE_CLAIM` | "This task is no longer yours. This tab may still be working." |
+| Project archived | "The project is archived. This tab may still be working." |
+| Work time limit | "Time limit reached. This tab may still be working." |
+
+A person presses **Interrupt**, and it sends the interrupt key of the program. The bridge never presses it, and no `hangar` command does. A closed window shows the notice when it is opened again.
 
 **A `hangar task complete` or `fail` that arrives later** is always saved first (section 8.2). The command tells the session which of the three happened: "sent", "saved on this Mac, will be sent", or "saved on this Mac only; Ember will not get it. Tell the user."
 
@@ -291,21 +313,38 @@ Protocol 7.4 says that the connector stops the session or the work. Hangar stops
 |---|---|
 | No connection, the Mac slept, or "Stop all" | Saved, then sent with the same `claim_id` once possible, if the claim is still current |
 | `OWNER_NOT_ALLOWED` | Saved, sent if access returns and the claim is still current |
-| `CLAIM_NOT_PERMITTED`, and the bridge has not yet sent its one ending | The report is that ending: sent |
-| `CLAIM_NOT_PERMITTED`, after the bridge sent `release` | On this Mac only |
+| `CLAIM_NOT_PERMITTED`, no `release` sent yet | The session finished and has stopped: the report is the claim's one ending and is sent |
+| `CLAIM_NOT_PERMITTED`, after the bridge sent `release` (the session had stopped in another way) | On this Mac only |
 | Revoked, cancelled, project archived, `STALE_CLAIM`, or the run was already released (no report, work time limit) | On this Mac only |
 
-### 7.4 Lost or copied data
+### 7.4 No next task until the old session has stopped
+
+A run can end for Ember, or for the bridge, while the session on this Mac still works on it: every cause in the notice table above. From then on the tab is **held**. The bridge claims nothing for its agent and reports `state=busy`, `slots=0`, so new tasks wait in Ember.
+
+**The session has stopped** when one of these happens:
+
+- the session confirms it: `hangar task stopped`, or a late `complete` or `fail` of that run;
+- a person presses **Interrupt** and the program really stops: its report shows that no turn runs. If the turn had already ended, the button sends no key and lifts the hold;
+- the program ends;
+- the tab is closed and its terminal ends.
+
+The hold belongs to the tab, also if a new agent is registered for it. It is saved before anything else, and a restart of the bridge keeps it. A turn that the program itself reports as ended without a report, with no such cause, is not held (section 11).
+
+- **Limits.** A held tab still counts as a running task, for the workspace and for the Mac, because it may use the machine and the user's account. The daily count counted it at delivery; it is not counted again or given back.
+- **A session that does not stop.** The notice stays. The user presses Interrupt; if the program does not stop, the user ends the program or closes the tab. Both always lift the hold. There is no other override.
+- **Not measured:** whether Claude Code reports the end of its turn after an interrupt. If it does not, only ending the program or closing the tab lifts the hold, and this must be measured before the limited version.
+
+### 7.5 Lost or copied data
 
 | Case | What Hangar does |
 |---|---|
 | The machine credential is gone from the Keychain | Agents with a key go on. The user connects as a new machine (enrollment 3.5), which needs a new approval. Hangar never registers an old installation id with the new machine, because that would make a second agent. The old machine is revoked in the Ember web UI if the user wants. |
 | An agent key is gone, its state file is there | Registers the same installation id with a new key and, after `KEY_MISMATCH`, with `replace_key_version` (enrollment 5), using the credential of that agent's machine. A revoked agent answers `AGENT_REVOKED` (section 7.2). Without that credential, or with `KEY_SET_BY_OWNER`, a person revokes the agent in Ember, and Hangar asks before it registers a new one. |
 | The state file is gone, the key is there | Section 8.2, state lost |
-| Data restored from a backup | Old claims get `STALE_CLAIM`. A retired agent answers `401`, then section 7.2. An old machine credential can get `CREDENTIAL_REPLACED`: Hangar warns and does not renew by itself. Section 7.6 asks before it retires many agents. |
+| Data restored from a backup | Old claims get `STALE_CLAIM`. A retired agent answers `401`, then section 7.2. An old machine credential can get `CREDENTIAL_REPLACED`: Hangar warns and does not renew by itself. Section 7.7 asks before it retires many agents. |
 | The data folder and the Keychain are on a second Mac (same machine id and installation ids) | The bridge saves an identifier of the Mac in its state. On another Mac it sends nothing and asks the user to connect as a new machine. If the copy is not noticed, Ember cannot tell them apart (enrollment 15): a claim with another `run_id` gets `LEASE_CONFLICT`, but two copies with the same `run_id` look like one (protocol 7.3); a machine renewal from one shuts out the other. |
 
-### 7.5 Life cycles
+### 7.6 Life cycles
 
 | Thing | Starts | Ends | At the end |
 |---|---|---|---|
@@ -315,9 +354,9 @@ Protocol 7.4 says that the connector stops the session or the work. Hangar stops
 | Two workspaces for one project | Allowed (projects 12.1) | Each on its own | Separate agents, limits and controls. Closing one does not touch the other. |
 | Installation id | Saved before the registration request | With its agent | Never used again for another tab, project or machine |
 | Agent | Registration of a marked tab | Retired, or revoked in Ember | Final. Its key is deleted after Ember confirms. |
-| Profile | Created by the user | Deleted | Section 7.7 |
+| Profile | Created by the user | Deleted | Section 7.8 |
 
-### 7.6 Agents that nobody retired
+### 7.7 Agents that nobody retired
 
 After a crash of Hangar or of the Mac, an agent can be left whose tab is gone. The window then sends the bridge the tab ids of all profiles, and an agent whose tab is not in that list, not in the list of closed tabs and not in a session of `hangard` is retired, with the retries of section 7.1 when offline.
 
@@ -327,7 +366,7 @@ Today all profiles are in one file, which loads as a whole or not at all. If a p
 
 If this would retire more than 3 agents at once, for example after data was restored from a backup, the window asks first. Without a complete list, nothing is retired.
 
-### 7.7 Profiles
+### 7.8 Profiles
 
 - A workspace belongs to one profile. Its `workspace_id` and connection belong to that workspace. The machine approval belongs to the instance, not to a profile.
 - **Switching profiles changes nothing**: sessions of the other profile keep running, and their marked tabs keep taking tasks. A task runs with the account of the tab's profile.
@@ -429,7 +468,7 @@ One machine, these versions, few tries. The bridge records the versions that it 
 
 | Command | Stage |
 |---|---|
-| `hangar task get`, `complete <summary>`, `fail <reason>` | Limited version |
+| `hangar task get`, `complete <summary>`, `fail <reason>`, `stopped` | Limited version |
 | `hangar task wait` | A |
 | `progress`, `message`, `thread`, `ask-approval` | B |
 
@@ -486,13 +525,13 @@ Solving the last row needs Hangar to decide for each caller of the control socke
 
 Ember gives each agent one task at a time and limits places and registrations. It does not limit how many agents of a machine work at once. Hangar adds:
 
-| Limit (proposal, see section 17) | For each workspace | For the whole Mac |
+| Limit (section 2) | For each workspace | For the whole Mac |
 |---|---|---|
 | Tasks that run at the same time | 2 | 4 |
 | Deliveries in a day | 20 | 60 |
 | Work time for one task | 60 minutes | — |
 
-A day is a calendar day in the time zone of the Mac. (Ember counts its own daily registration limit in UTC.) A task runs from the claim until the run is cleared; one that only waits for approval (stage B) does not count. At a limit the bridge reports `state=busy`, keeps `accepts_tasks: true` and does not claim, so new tasks wait in Ember (enrollment 9.1). There is no daily limit for each tab: tabs come and go, and a new tab would start at zero.
+A day is a calendar day in the time zone of the Mac. (Ember counts its own daily registration limit in UTC.) A task runs from the claim until the run is cleared and its tab is no longer held (section 7.4); one that only waits for approval (stage B) does not count. At a limit the bridge reports `state=busy`, keeps `accepts_tasks: true` and does not claim, so new tasks wait in Ember (enrollment 9.1). There is no daily limit for each tab: tabs come and go, and a new tab would start at zero.
 
 The 50 places of the approval limit how many marked tabs can have agents at once.
 
@@ -516,7 +555,7 @@ Errors of the agent endpoints and when to stop (protocol 6.1, 7.1; **needs Ember
 | `PROJECT_ARCHIVED` | Stops the work, polls every 15 minutes |
 | `LEASE_CONFLICT`, `TASK_NOT_CLAIMABLE`, `NOT_FOUND` | Does not run the task, then polls |
 | `STALE_CLAIM` | Stops, keeps the result, does not redo (section 7.3) |
-| `CLAIM_NOT_PERMITTED` | Stops the work and the renewals, keeps the result, ends the claim once (section 7.3) |
+| `CLAIM_NOT_PERMITTED` | Stops the renewals, keeps the result, shows the notice; ends the claim once, after the session has stopped (sections 7.3, 7.4) |
 | `AGENT_BUSY` | From C4, looks for the held task with `recover=1`. Before that, waits until the lease has ended and the task comes back in the poll. |
 | `IDEMPOTENCY_KEY_REUSED` | Checks with `held`; does not send changed content |
 | `MAX_STEPS_EXCEEDED` | The session can only complete or fail |
@@ -546,11 +585,25 @@ Screens and messages:
 | Place or registration limit | "The machine has no free place." |
 | Project archived | "The project is archived." |
 | Retirement not sent | "Waiting to retire the agent." |
-| Cancelled in Ember | "The task was cancelled in Ember." |
+| Cancelled, or another cause to stop | The notice of section 7.3, with "Interrupt" |
+| A held tab | "No new task until the earlier one has stopped." |
 | Outcome of a report unknown | "The result may or may not be in Ember. Check the thread." |
 | Cannot reach Ember; Keychain refused | "Ember cannot be reached. Trying again." / "Cannot read the key." |
 
-**Screens** (a list only; they are drawn in Claude Design after this plan is approved, and the user confirms them before the tests): connect the machine with the code; connect a workspace with its limits; mark a new tab; status of a tab and of the hub; stop; "needs you"; retire and close-workspace confirmations; the question after a revoke.
+**Screens.** New artboards on the Claude Design canvas "Hangar Design". **The user confirms them before any of these screens is built or its tests are written.**
+
+| Artboard | Content and states |
+|---|---|
+| Connect to Ember | Hub URL, machine name, code, waiting, approved with expiry and places, refused, expired |
+| Connect a workspace | Hub, project, limits, changed project, disconnect |
+| Designate a console | Which tab may open marked tabs, and taking it back |
+| New tab, marked | Choice to take tasks, program, agent name, the confirmation and its warning |
+| Waiting for confirmation | A tab that a console opened, with the confirm button |
+| Tab badge and pause | Takes tasks, paused, held back because a person typed, limit reached |
+| Stop notice | The notice for each cause of section 7.3, "Interrupt", after the interrupt, held |
+| Hub and tab status | The messages above, a report kept on this Mac |
+| Stop and retire | Stop all, retire, close a tab with a task, close a workspace, delete a profile |
+| Questions after a failure | Revoked agent, many agents to retire, data from another Mac |
 
 ## 14. Comparison with the Ember specifications
 
@@ -573,7 +626,7 @@ This document now follows Ember in rows 1 to 13, for what Ember owns. **Row 14 i
 | 11 | A task reaches an idle agent within 30 s | Enrollment 12.3; protocol 6.1 | Up to 75 s after 10 idle minutes |
 | 12 | Access to a second project can be given to one agent (#88) | Projects 4.4 | Not in version 1 |
 | 13 | Closing a workspace turns its agents off (#88) | Projects 12.1; enrollment 10 | The connector stops them by retiring them |
-| 14 | This plan: on `CLAIM_NOT_PERMITTED` and on `cancelled`, Hangar does not interrupt the program. It stops its own part and tells the session. A person can interrupt (section 7.3). | Protocol 7.4: the connector stops the session, or the work | A key that is sent into a terminal by itself can hit a dialog or a person's text |
+| 14 | On `CLAIM_NOT_PERMITTED` and on `cancelled`, Hangar does not interrupt the program by itself. It shows a notice with "Interrupt", takes no next task until the session has stopped, and on `CLAIM_NOT_PERMITTED` sends the release only then; the lease runs out meanwhile (sections 7.3, 7.4). | Protocol 7.4: the connector stops the session, or the work, and ends the claim once | A key sent into a terminal by itself can hit a dialog or a person's text. A release before the session stops would let the task start again while it still works. |
 
 ### 14.2 Section by section
 
@@ -614,22 +667,25 @@ The limited version must show at least:
 - An unconfirmed tab registers and claims nothing; no control-socket request confirms it.
 - A report that arrives after each case of section 7.3 is saved, sent or kept as listed, and the command says which.
 - Lease expired and not taken over: renew, complete, fail and release still work. `STALE_CLAIM`: stop, result kept, not run again.
-- `CLAIM_NOT_PERMITTED`: no more renewals, the claim ended once.
+- `CLAIM_NOT_PERMITTED`: no more renewals; no `release` while the session works; the lease expires; after it stopped, the claim ends once.
+- **Held tab** (section 7.4), for each cause: the notice appears without a `hangar` command; `state=busy`, `slots=0`, no claim; the hold survives a restart of the bridge; each of the four ways lifts it, and nothing else does (not a new task, not time, not a new agent).
+- Held tabs and limits: two held tabs stop further claims in that workspace; the daily count does not change; ending the program or closing the tab frees the limit.
+- "Interrupt": only a press in the window sends the key; on a program whose turn had ended it sends nothing and lifts the hold.
 - Tab closed offline, then online: one retirement, also after a restart of the bridge.
 - Revoked by a person: no registration until the user says so, also after restart and reopen.
 - A key pressed in a marked tab, or a paused tab: nothing is typed for 10 minutes, or until resumed.
 - Access ended during a task: no renewal, and the next `hangar task` command says so.
-- Each case of section 7.4; no second agent for one installation; after a crash, orphaned agents are retired only with a complete tab list.
+- Each case of section 7.5; no second agent for one installation; after a crash, orphaned agents are retired only with a complete tab list.
 - Limits of 12.2, and Stop all without the network.
 - A renamed workspace keeps its connection; a new one with the old name has none.
 
 ## 16. Dependencies and order
 
-Suggested order: the work of [#89](https://github.com/chrischeng-c4/hangar/issues/89) and PR #66 before the bridge. PR #66 and [PR #91](https://github.com/chrischeng-c4/hangar/pull/91), the change for #89, are merged; issue #89 is still open. Each piece of work follows the order in AGENTS.md. The sub-issues and their texts still follow the earlier draft; they are updated when the plan is approved.
+Suggested order: the work of [#89](https://github.com/chrischeng-c4/hangar/issues/89) and PR #66 before the bridge. PR #66 and [PR #91](https://github.com/chrischeng-c4/hangar/pull/91), the change for #89, are merged; issue #89 is still open. Each piece of work follows the order in AGENTS.md. The sub-issues and their texts still follow the earlier draft; they are updated after this document is merged. All of this work is planned after Hangar 0.7.0.
 
 **State of Ember (2026-12-20):** P1 is merged. P2 is an open pull request. E6a, C2 and C6a are not started, and P2–P6, C1, C2a and E1–E5 come before them or are needed with them. The limited version needs **21 Ember PRs** before the enrollment flag (enrollment 8.4): P1–P4, P5a, P5b, P6; C1, **C2a** (the version the hub can go back to after C2), C2, C6a; E1–E5, E6a, E6b, E7, E8, E10. P1 is done, so 20 are left.
 
-**Hangar can do this now**, with no Ember API: the delivery gate and "deliver when idle"; `workspace_id`, the local mapping and marked tabs; the badge and pause; the bridge process with its lock, state and life cycles against a fake server; the Keychain store; Stop all and limits; the screens' design.
+**Hangar work that needs no Ember API** (after 0.7.0): the delivery gate and "deliver when idle"; `workspace_id`, the local mapping and marked tabs; the badge and pause; the bridge process with its lock, state and life cycles against a fake server; the Keychain store; Stop all and limits; the screens' design.
 
 | Hangar work | Issue | Needs from Ember | Can start |
 |---|---|---|---|
@@ -648,28 +704,24 @@ Suggested order: the work of [#89](https://github.com/chrischeng-c4/hangar/issue
 
 The first four rows touch no Ember contract and can run in parallel, with one writer for each set of files. #96 and the workspace work both change `hangard` or the saved workspace, so they merge one after the other. A tab needs one restart of `hangard` to get the gate. While the hub is rolled back to C2a, connectors are turned off (protocol 16.3), so the bridge needs a clear "stopped" state for that.
 
-## 17. Questions for the user
+## 17. What is decided and what is open
 
-Two words used below. **Connecting** a workspace means that the user links one Hangar workspace to one project of an Ember hub. A **marked tab** is a tab that was set, when it was opened, to take Ember tasks; it is one agent in Ember.
+The questions of the plan were answered on 2026-12-20 (section 2). One is open:
 
-| # | Question | Options | Recommendation | Reason |
-|---|---|---|---|---|
-| 1 | "Each workspace has only one binding" (2026-12-19) was decided before agents could register. What does it mean now? | (a) A workspace connects to one hub and one project, and each marked tab in it is its own agent. (b) Only one marked tab in each workspace; then a project can do only one task at a time on this Mac. | (a) | Ember gives each tab its own agent (projects 12.1). |
-| 2 | Who can open a marked tab? Hangar cannot tell which permission mode the program in a tab is in (question 4). | (a) Only a person in the window. Each work tab that a console opens must be marked by hand. (b) Every session. (c) Also a tab that the user named as console in the window (never chosen by its name), only in its own workspace; a tab it opens takes no task until the user confirms it. | (c) | It keeps the way of working where a console opens the work tabs, at one press for each tab, and is much narrower than (b). It costs more than (a): Hangar must know which tab asks. The limit of section 12.1 applies: another session can act through the console tab, so (c) is not a security boundary. |
-| 3 | Hangar's own limits (sections 11, 12.2) | (a) 2 tasks at once and 20 a day for a workspace; 4 and 60 for the Mac; 60 minutes of work for a task; 24 hours of waiting for handed-off work (stage A). (b) Other numbers. (c) No daily limit. | (a), changeable for each workspace | The limit on tasks at once protects the Mac; the others bound a mistake. |
-| 4 | Hangar cannot tell which permission mode a program is in, so every marked tab is treated as one that may act without asking. When may such a tab take Ember tasks? | (a) The user confirms once when connecting a workspace; then all its marked tabs may. (b) Only when Hangar can tell the mode; this delays the limited version. (c) The user confirms each marked tab once, in the window, before it takes tasks. | (c) | Task text can quote other people, such a session acts on it without asking, and tabs are not isolated from each other (section 12.1). The limited version has few such tabs, so one press is cheap. Tasks use the user's own account and usage, bounded by the limits of question 3. |
+| Open | Proposal | When |
+|---|---|---|
+| How long a session may wait for handed-off work (`hangar task wait`, stage A). It was not part of the question about limits. | 24 hours | Before stage A |
 
-### Defaults that the approval of the plan also confirms
+### Defaults that the user was told of when approving
 
-**Approving the plan means accepting these limits and defaults:**
-
-- In the first version the tabs are not isolated from each other: a session can operate other tabs, also marked ones (section 12.1).
-- Hangar never interrupts a running program by itself, also when Ember says that the work must stop (section 7.3).
-- A tab that a person uses is held back automatically for 10 minutes, and can be paused (sections 5.2, 9.2).
-- A tab can be marked only when it is opened.
+- Cancelling in Ember does not stop the program at once (sections 7.3, 7.4).
+- Tabs are not isolated from each other: a session can operate other tabs, also marked ones (section 12.1). The first version does not solve this.
+- A tab that a person uses is held back for 10 minutes (section 9.2). It can also be paused (section 5.2).
 - Console tabs and the home workspace take no task by default.
-- Closing a tab for good retires its agent; while it can still be reopened, it only accepts no new task.
+
+### Defaults approved with the plan, not asked one by one
+
+- A tab can be marked only when it is opened.
+- Closing a tab for good revokes its agent; while it can still be reopened, it only accepts no new task.
 - Hangar, Hangar Preview and the `ember` CLI each count as their own machine.
 - When `hangard` must be updated, which ends all tabs, the user chooses the time.
-
-The approval of the plan as a whole is also open.
