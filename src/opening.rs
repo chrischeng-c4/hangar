@@ -672,6 +672,48 @@ mod tests {
     }
 
     #[test]
+    fn text_of_a_type_that_is_not_known_needs_an_editor() {
+        let scratch = Scratch::new("unknown-app");
+        let text = scratch.file("notes", b"hello\n", 0o644);
+        for kinds in [&[][..], &["public.data"], &["dyn.ah62d4rv4ge80k2u"]] {
+            assert!(
+                !opened_by_kinds(&text, "com.example.unknown", kinds),
+                "{kinds:?}"
+            );
+            assert!(opened_by_kinds(&text, EDITOR, kinds), "{kinds:?}");
+        }
+        // A type that macOS does know does not ask for an editor.
+        for (app, kinds) in [
+            (
+                "com.apple.Console",
+                &["com.apple.log", "public.plain-text"][..],
+            ),
+            ("com.example.sheet", &["public.comma-separated-values-text"]),
+            (
+                "com.example.viewer",
+                &["net.daringfireball.markdown", "public.plain-text"],
+            ),
+        ] {
+            assert!(opened_by_kinds(&text, app, kinds), "{app}");
+        }
+    }
+
+    #[test]
+    fn a_program_named_as_a_document_is_only_shown() {
+        let scratch = Scratch::new("disguised");
+        for (name, kind) in [("a.pdf", "com.adobe.pdf"), ("a.png", "public.image")] {
+            for mode in [0o644, 0o755] {
+                let program = scratch.file(name, b"\xcf\xfa\xed\xfe0000", mode);
+                assert!(
+                    !opened_by_kinds(&program, "com.apple.Preview", &[kind]),
+                    "{name} {mode:o}"
+                );
+                std::fs::remove_file(program).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn a_chain_of_links_is_judged_by_its_end() {
         let scratch = Scratch::new("chain");
         let program = scratch.file("real", b"\xcf\xfa\xed\xfe0000", 0o755);
