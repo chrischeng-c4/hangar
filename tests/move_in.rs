@@ -404,6 +404,7 @@ impl Sim {
             let mut held = Vec::new();
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let mut line = String::new();
                 let _ = BufReader::new(&stream).read_line(&mut line);
                 if line.contains(r#""op":"status""#) {
@@ -2255,4 +2256,52 @@ fn a_field_without_a_value_is_left_out_of_move_json() {
     assert!(state["ended_ms"].as_u64().is_some_and(|ms| ms > 0));
     assert!(state.get("rush_left").is_none(), "{state}");
     assert!(!state.to_string().contains("null"), "{state}");
+}
+
+#[test]
+fn a_different_file_in_the_new_profile_folder_gets_a_second_name() {
+    let sim = Sim::new();
+    with_profile(&sim);
+    let folder = sim
+        .home()
+        .join(format!(".rusterm/profiles/{PROFILE}/claude"));
+    write(&folder.join("settings.json"), "{\"mine\":true}");
+    moved(&drive(&mut sim.mover()));
+    assert_eq!(
+        fs::read_to_string(folder.join("settings.json.before-move")).unwrap(),
+        "{\"mine\":true}"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("settings.json")).unwrap(),
+        "{}"
+    );
+}
+
+#[test]
+fn a_session_of_a_workspace_that_is_not_in_the_file_gets_one() {
+    let sim = Sim::new();
+    sim.run_tab(7, "third", "x", None);
+    let before = fs::read(sim.old_file()).unwrap();
+    moved(&drive(&mut sim.mover()));
+    assert_all_kept(&sim, &before);
+    let new = read_json(&sim.new_file());
+    assert_eq!(new["workspaces"][2]["name"], "third");
+    assert_eq!(new["workspaces"][2]["tabs"][0]["tab_id"], "x");
+}
+
+#[test]
+fn a_tab_that_appears_at_the_last_check_of_the_second_round_is_moved_too() {
+    let (sim, before) = opened_with_a_tab();
+    let mut once = true;
+    sim.at(Step::LastCheck, Edge::Before, move |sim| {
+        if std::mem::take(&mut once) {
+            sim.run_tab(7, "first", "later", Some(7));
+        }
+        true
+    });
+    moved(&drive(&mut sim.mover()));
+    assert_all_kept(&sim, &before);
+    let new = read_json(&sim.new_file());
+    let tabs = new["workspaces"][0]["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 5);
 }
