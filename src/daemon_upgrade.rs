@@ -823,6 +823,23 @@ mod tests {
     }
 
     #[test]
+    fn ids_that_could_not_be_written_are_said_before_anything_stops() {
+        let (mut harness, reopened) = screen(vec![
+            Ok(Vec::new()),
+            Err("cannot use /x/workspaces.json: no space left".to_owned()),
+        ]);
+        press(&mut harness, "upgrade-stop");
+        until(&mut harness, |h| !text_of(h).contains("Checking Claude"));
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |h| {
+            text_of(h).contains("Hangar could not save the tabs")
+        });
+        assert!(!reopened.get());
+        press(&mut harness, "upgrade-dialog-confirm");
+        until(&mut harness, |_| reopened.get());
+    }
+
+    #[test]
     fn a_look_that_fails_is_said_and_the_user_decides() {
         let (mut harness, reopened) = screen(vec![Err("no".to_owned())]);
         press(&mut harness, "upgrade-stop");

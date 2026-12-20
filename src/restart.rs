@@ -112,6 +112,12 @@ pub(crate) fn write_marker(dir: &Path, marker: &Marker) -> io::Result<()> {
     result
 }
 
+/// The lock of a handoff. The old window holds it until its process ends, so
+/// the kernel releases it also after a crash.
+pub(crate) fn lock(_dir: &Path) -> Option<std::fs::File> {
+    None
+}
+
 /// True when a restart is already waiting: `requested` or `started`, and not
 /// older than [`MARKER_MAX_AGE`]. A second restart is refused then.
 pub(crate) fn blocks_new_restart(existing: Option<&Marker>, now_secs: u64) -> bool {
@@ -1282,5 +1288,39 @@ mod tests {
         assert_eq!(exit_code(Outcome::Cancelled), 1);
         assert_eq!(exit_code(Outcome::NotStarted), 2);
         assert_eq!(exit_code(Outcome::Failed), 3);
+    }
+}
+
+#[cfg(test)]
+mod handoff {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("hangar-handoff-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn one_holds_the_lock_at_a_time_and_a_dropped_lock_is_free() {
+        let dir = scratch("one");
+        let held = lock(&dir).expect("free");
+        assert!(lock(&dir).is_none());
+        drop(held);
+        assert!(lock(&dir).is_some());
+    }
+
+    #[test]
+    fn the_new_window_waits_while_the_old_one_holds_the_lock() {
+        let dir = scratch("waits");
+        let old = OldProcess { pid: 1, started: 1 };
+        begin(&dir, old, "build", "tok", 100).unwrap();
+        let held = lock(&dir);
+        // As when `ps` fails: the process seems gone.
+        let result = wait_for_old_window(&dir, "tok", |_| None, Duration::from_millis(100));
+        assert!(result.is_err());
+        drop(held);
     }
 }

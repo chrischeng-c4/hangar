@@ -342,3 +342,121 @@ fn the_would_end_question_uses_the_chinese_lines() {
     can_press(&mut harness, "would-end-confirm");
     assert_eq!(ask_of(state).map(|ask| ask.seq), Some(7), "it was pressed");
 }
+
+mod flush {
+    use super::*;
+    use crate::restart_window::{keep, Keep};
+    use crate::store::Saver;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hangar-flush-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn wait(harness: &mut Harness, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            harness.draw();
+            if done() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{}", text_of(harness));
+            let _ = harness.take_wake(Duration::from_millis(20));
+        }
+    }
+
+    fn quitting() -> Hangar {
+        asked(Stop::Quit, Check::Checking, Some(Check::Clean))
+    }
+
+    #[test]
+    fn the_tabs_are_in_the_file_before_anything_stops() {
+        let dir = scratch("latest");
+        let file = dir.join("workspaces.json");
+        let (mut harness, state, sessions) = open(quitting());
+        let saver = Rc::new(Saver::new(file.clone(), None).unwrap());
+        keep(Keep::Saver(Rc::downgrade(&saver)));
+        checked(state, &sessions, 7, done(&[]));
+        wait(&mut harness, || state.0.with(|h| h.quit_confirmed));
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("\"a\""), "{written}");
+        keep(Keep::Nothing);
+    }
+
+    #[test]
+    fn a_failed_write_stops_nothing_until_the_user_was_told() {
+        let (mut harness, state, sessions) = open(quitting());
+        keep(Keep::Broken("the disk is full".to_owned()));
+        checked(state, &sessions, 7, done(&[]));
+        wait(&mut harness, || {
+            ask_of(state).is_some_and(|ask| ask.check != Check::Checking)
+        });
+        assert!(!state.0.with(|h| h.quit_confirmed));
+        let text = text_of(&harness);
+        assert!(
+            text.contains("分頁資料沒有存到（the disk is full）"),
+            "{text}"
+        );
+        assert!(text.contains("仍要全部停止"), "{text}");
+        // The second press tries to write again, and then does as the user says.
+        confirm(state, &sessions);
+        wait(&mut harness, || state.0.with(|h| h.quit_confirmed));
+        keep(Keep::Nothing);
+    }
+
+    #[test]
+    fn a_slow_write_keeps_the_tabs_until_it_ends() {
+        let (release, held) = mpsc::channel::<()>();
+        let (mut harness, state, sessions) = open(quitting());
+        let saver = Rc::new(
+            Saver::writing(
+                Duration::from_millis(1),
+                Duration::from_millis(5),
+                None,
+                move |_| {
+                    let _ = held.recv();
+                    Ok(())
+                },
+            )
+            .unwrap(),
+        );
+        keep(Keep::Saver(Rc::downgrade(&saver)));
+        checked(state, &sessions, 7, done(&[]));
+        for _ in 0..5 {
+            harness.draw();
+            let _ = harness.take_wake(Duration::from_millis(20));
+        }
+        assert!(!state.0.with(|h| h.quit_confirmed));
+        assert_eq!(ask_of(state).unwrap().check, Check::Checking);
+        release.send(()).unwrap();
+        drop(release);
+        wait(&mut harness, || state.0.with(|h| h.quit_confirmed));
+        keep(Keep::Nothing);
+    }
+
+    #[test]
+    fn a_saver_that_has_ended_is_a_failed_write() {
+        let (mut harness, state, sessions) = open(quitting());
+        keep(Keep::Saver(std::rc::Weak::new()));
+        checked(state, &sessions, 7, done(&[]));
+        wait(&mut harness, || {
+            ask_of(state).is_some_and(|ask| ask.check != Check::Checking)
+        });
+        assert!(!state.0.with(|h| h.quit_confirmed));
+        keep(Keep::Nothing);
+    }
+
+    #[test]
+    fn a_window_that_cannot_hear_from_a_look_says_the_look_failed() {
+        assert_eq!(
+            unheard(false, false),
+            Some(ScanOutcome::Done(Pass::default()))
+        );
+        assert_eq!(unheard(true, false), Some(ScanOutcome::Unavailable));
+        assert_eq!(unheard(true, true), None);
+    }
+}

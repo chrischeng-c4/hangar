@@ -69,6 +69,37 @@ pub(crate) fn start_time_of(pid: u32) -> Option<u64> {
     (!text.is_empty()).then(|| restart::stamp(&text))
 }
 
+/// The bundle that `exe` runs from: `<bundle>.app/Contents/MacOS/<exe>`.
+pub(crate) fn bundle_of(_exe: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// The bundle id of this channel.
+pub(crate) fn bundle_id() -> &'static str {
+    ""
+}
+
+/// Whether `bundle` is the app of this channel, by its own `Info.plist`.
+pub(crate) fn of_this_channel(_bundle: &Path) -> bool {
+    false
+}
+
+/// Takes the one restart of this window. False while one runs.
+pub(crate) fn claim() -> bool {
+    true
+}
+
+/// The restart of this window ended without closing it.
+pub(crate) fn release() {}
+
+/// The process `pid`, as the marker names the old window.
+pub(crate) fn process_identity(
+    _pid: u32,
+    _start_time_of: impl Fn(u32) -> Option<u64>,
+) -> Result<OldProcess, String> {
+    Err(String::new())
+}
+
 /// This process, as the marker names the old window.
 pub(crate) fn this_process() -> OldProcess {
     let pid = std::process::id();
@@ -138,6 +169,21 @@ thread_local! {
     static HANDLE: std::cell::RefCell<Option<Handle>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Where this window keeps its tabs.
+pub(crate) enum Keep {
+    /// Nothing is kept: sample data.
+    Nothing,
+    /// There is a file, and why it cannot be written.
+    Broken(String),
+    Saver(std::rc::Weak<crate::store::Saver>),
+}
+
+/// How long a stop waits for the tabs to be written.
+pub(crate) const FLUSH_WAIT: Duration = Duration::from_secs(5);
+
+/// Sets where this window keeps its tabs.
+pub(crate) fn keep(_keep: Keep) {}
+
 /// Called once by the window setup, on the UI thread.
 pub(crate) fn install(
     done: weave_desktop::Sender<Done>,
@@ -196,7 +242,7 @@ fn check_attach(
     }
 }
 
-fn describe(refusal: restart::Refusal) -> String {
+fn describe(refusal: restart::Refusal, _stopped: bool) -> String {
     use restart::Refusal;
     match refusal {
         Refusal::AlreadyWaiting => "Hangar is already restarting.".to_owned(),
@@ -283,7 +329,7 @@ pub(crate) fn run_restart_as(
     };
     let result = restart::request_restart(window, confirm, stop, open)
         .map(|marker| marker.token)
-        .map_err(describe);
+        .map_err(|refusal| describe(refusal, false));
     Done {
         result,
         pending: reply,
@@ -504,6 +550,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_bundle_is_the_one_whose_binary_runs() {
+        let bundle = |exe: &str| bundle_of(Path::new(exe));
+        assert_eq!(
+            bundle("/a/Hangar.app/Contents/MacOS/hangar"),
+            Some(PathBuf::from("/a/Hangar.app"))
+        );
+        assert_eq!(bundle("/a/Other.app/target/debug/hangar"), None);
+        assert_eq!(bundle("/a/Hangar.app/Contents/Resources/hangar"), None);
+        assert_eq!(bundle("/usr/local/bin/hangar"), None);
+        assert_eq!(bundle_id(), "com.faberline.hangar");
+    }
+
+    #[test]
+    fn a_bundle_of_the_other_channel_is_not_this_one() {
+        let dir = scratch("channel");
+        let plist = |id: &str| {
+            std::fs::create_dir_all(dir.join("Contents")).unwrap();
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"
+            );
+            std::fs::write(dir.join("Contents/Info.plist"), body).unwrap();
+        };
+        plist("com.faberline.hangar");
+        assert!(of_this_channel(&dir));
+        plist("com.faberline.hangar.preview");
+        assert!(!of_this_channel(&dir));
+    }
+
+    #[test]
+    fn one_restart_runs_in_a_window_at_a_time() {
+        assert!(claim());
+        assert!(!claim());
+        release();
+        assert!(claim());
+        release();
+    }
+
+    #[test]
+    fn a_process_whose_start_cannot_be_read_does_not_restart() {
+        assert!(process_identity(4120, |_| None)
+            .unwrap_err()
+            .contains("start"));
+        assert_eq!(
+            process_identity(4120, |_| Some(9)).unwrap(),
+            OldProcess {
+                pid: 4120,
+                started: 9
+            }
+        );
+    }
+
+    #[test]
+    fn a_restart_that_stopped_the_tabs_says_so() {
+        let refusal = || restart::Refusal::NotStarted;
+        assert!(!describe(refusal(), false).contains("stopped"));
+        let said = describe(refusal(), true);
+        assert!(
+            said.contains("The tabs were stopped. Open Hangar again to resume them."),
+            "{said}"
+        );
     }
 
     #[test]

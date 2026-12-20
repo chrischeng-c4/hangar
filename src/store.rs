@@ -414,7 +414,7 @@ impl Saver {
         Self::writing(QUIET, LONGEST, known, move |saved| write(&file, saved))
     }
 
-    fn writing(
+    pub(crate) fn writing(
         quiet: Duration,
         longest: Duration,
         mut known: Option<Saved>,
@@ -464,6 +464,9 @@ impl Saver {
             thread: Some(thread),
         })
     }
+
+    /// Writes `saved` now and says how it went.
+    pub fn flush(&self, _saved: Saved, _done: mpsc::Sender<Result<(), String>>) {}
 
     pub fn save(&self, saved: Saved) {
         if let Some(changes) = &self.changes {

@@ -249,6 +249,11 @@ fn look(state: Shared, sessions: &Rc<Sessions>, seq: u64) {
     }
 }
 
+/// The answer of a look that no scan can give: `None` asks for a scan.
+pub(crate) fn unheard(_connected: bool, _heard: bool) -> Option<ScanOutcome> {
+    None
+}
+
 /// Puts a new question on screen, unless one is already there.
 fn put(state: Shared, stop: Stop) -> bool {
     if state.0.with(|h| h.restart_ask.is_some()) {
