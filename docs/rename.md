@@ -260,7 +260,7 @@ The signal goes to one process, never to a group, because a group can have membe
 
 If a process of the list still lives after that, [Rename-still-stopping](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Rename-still-stopping) appears.
 
-*What can still slip through:* a `claude` that the user put into the background of its shell, one that started after the list was made, or a child with its own process group. None of them is signalled. The guard of 4.6 is the last protection: if one holds the conversation, the answer is "held", it is not resumed, and the id is kept.
+*What can still slip through:* a `claude` that the user put into the background of its shell, one that started after the list was made, or a child with its own process group. This includes a helper in its own group that a listed program starts while it ends. None of them is signalled. The guard of 4.6 is the last protection: if one holds the conversation, the answer is "held", it is not resumed, and the id is kept.
 
 Between 9a and the moment when hangard takes the request, a few milliseconds remain. The window is closed, so nobody can type `/clear` in a tab; a conversation could change only by itself, and a program that starts then is not in the list. The guard of 4.6 checks again before each resume.
 
@@ -285,6 +285,15 @@ Between 9a and the moment when hangard takes the request, a few milliseconds rem
 4. Anything else: no match. `SessionInfo.workspace` is the name at the start of the session. It only says where an unmatched session is added, and is never a reason for a match.
 
 **The layout can be older than the file.** The window ignores an error when it sends the layout (`src/sessions.rs:407` of 0.6.2). If two tabs with the same folder were swapped since then, rule 2 cannot see it, and their names and pins can be swapped. No conversation is lost: the id that the check finds in a session replaces the id of the file, and an id that was replaced and runs nowhere else is kept as a waiting id.
+
+**What the search also does** (accepted in review):
+
+- A later `workspaces.json` of the old version is recognised only when a set-aside file stands beside it.
+- Workspaces pair only when the pair is unique on both sides and of the same profile.
+- Two different tab ids forbid a match by place or by folder.
+- A second `hangar daemon serve` counts as "cannot reach".
+- A late answer is asked again for a limited time before Rusterm says that the old program cannot be reached. A late or missing answer is never "no tabs" and never "ended".
+- With a hangard of 0.3.0 and a layout that is older than the file, a tab and a session in the same folder can be swapped: names and pins change places. No conversation is lost.
 
 | Not matched | What happens | In the dialog |
 |---|---|---|
@@ -346,6 +355,75 @@ An interruption between 2 and 3 leaves no `workspaces.json`, and the next start 
 - **No tab runs:** 0.6.2 closes without a question, so the text is only "Quit it, then try again."
 
 "Try again" counts the tabs of the new hangard. None: it goes on. Some: the confirmation comes again for them, with the steps 5, 6, 9a and 9b and a new list of processes, and they become new tabs at the end. Cancel stops nothing, and the screen stays. If the user chose “全部停止並離開”, the tabs are gone and it goes on.
+
+### 4.3.1 The state machine
+
+`move.json` in Rusterm's folder holds the state. It is written in one synced step, always **before** the action that it names begins. Every action is safe to repeat.
+
+| `step` | Action | Next | What can end it early |
+|---|---|---|---|
+| `idle` | Nothing is under way | `copy_file` | |
+| `copy_file` | Step 4: delete `incoming/`, copy the old file, convert the copy to version 2, match its tabs, add a tab for each unmatched session | `check` | The old file cannot be read; hangard does not answer: back to `idle` |
+| `check` | Step 5: the Claude ids of the running tabs go to the copy; every id is also a waiting id | `confirm` | The check fails: back to `idle` |
+| `confirm` | Step 6: waits for the user | `copy_profiles` | Cancel: `idle` |
+| `copy_profiles` | Step 7: copy the `claude` folders of the profiles that the file names, compare | `set_aside` | No space, a read error, a copy that differs: `idle` |
+| `set_aside` | Step 8: copy to `original/`, note names and checksum, rename the old file | `last_check` | The old file is not the one of step 4: `idle` |
+| `last_check` | Step 9a | `stop_send` | A difference: `restore` (the table of 4.2) |
+| `stop_send` | Step 9b: the list and "stop sent" in one write, then `Shutdown`. "Stop accepted" is noted | `stop_wait` | No list, a failed write, a request that was not sent or was refused: `restore` |
+| `stop_wait` | Wait 30 s for the list, end what is left, wait 5 s | `stop_rush` | A process still lives: stays, screen "still stopping" |
+| `stop_rush` | Step 10. Its failure is noted and does not stop the move | `commit` | |
+| `commit` | Step 11: copy changed profile files again, last look, rename `incoming/workspaces.json` | `done` | An old window or hangard: stays, "Hangar was opened". Rusterm's file exists: stays, "found workspaces" |
+| `restore` | Give the old file its name back | `idle` | A window lives: waits |
+| `done` | Steps 12 and 13 are the window's | `copy_file` (after `move-back` or `move-in`) | |
+
+With no old tabs, `check` has nothing to ask, and `stop_send` and `stop_wait` have nothing to stop.
+
+**The next start after an interruption**, by the step that is in `move.json`:
+
+| Interrupted in | Rusterm finds | It does |
+|---|---|---|
+| `copy_file`, `check`, `confirm`, `copy_profiles` | | Deletes `incoming/`, first screen |
+| `set_aside`, `last_check` | A window | Waits for its end |
+| the same | hangard runs | `restore`, first screen |
+| the same | No hangard | `stop_rush` if the old file was set aside, else first screen |
+| `stop_send` | No list in `move.json` | As `last_check` |
+| `stop_send`, `stop_wait` | No process of the list lives | `stop_rush` |
+| the same | The recorded hangard lives, answers and has all recorded sessions, and "stop accepted" is not noted | The request did not arrive: `restore`, first screen |
+| the same | The recorded hangard is gone, or "stop accepted" is noted | `stop_wait` again |
+| the same | Anything else | "The move did not finish". Nothing is signalled |
+| `stop_rush` | | `stop_rush` again |
+| `commit` | `incoming/workspaces.json` only | `commit` again |
+| `commit` | `workspaces.json` only | It was done: `done` |
+| `commit` | Both | "Rusterm found workspaces that were not there before" |
+| `restore` | | `restore` again |
+
+"Goes on" needs no new confirmation.
+
+**`move.json`** (format 1):
+
+```json
+{
+  "format": 1,
+  "step": "stop_wait",
+  "source_sha256": "…",
+  "original": { "copy": "…/original/workspaces-<ms>.json", "set_aside": "…/workspaces.json.moved-to-rusterm", "sha256": "…" },
+  "hangard": { "pid": 500, "started_us": 1 },
+  "sessions": [{ "id": 1, "claude": "…" }],
+  "unsure": ["name"],
+  "stop_accepted": true,
+  "processes": [{ "pid": 501, "uid": 501, "started_us": 1, "started": "Sat Dec 20 10:00:00 2026", "kind": "tab_program", "session": 1, "tab": "name", "wait_only": false }],
+  "ended_ms": 0,
+  "rush_left": null
+}
+```
+
+`processes` is there from the moment "stop sent" is written: that is its mark. A field that has no value yet is left out.
+
+**A profile folder that is already there** (a second move) keeps what it has. Of a transcript, the longer file wins when the shorter one is its beginning; two that went on apart both stay, and the guard answers "unknown". Any other file that differs is replaced, and the one that was there gets the name `<name>.before-move` or the next free number.
+
+**A file that cannot be read for a moment.** One session file that is read while `claude` writes it makes every conversation "unknown" in that look. So while an answer is "unknown", the move asks the guard again for about 1 s: one round for all tabs together, off the thread that draws. A new answer can only turn "unknown" into "held" or "free", and "free" still follows the rules of 4.6. What is still unknown then keeps its id and is not resumed.
+
+**Stop points for the trial.** A build with the Cargo feature `trial-stops` reads `RUSTERM_TRIAL_STOP=<step>:before` or `<step>:after` and ends there at once, without cleaning up; with `:hold` added it waits there to be killed. `<step>` is a value of `step`. `after` means that the action is done and the next step is not written.
 
 ### 4.4 Where Rusterm was opened
 
