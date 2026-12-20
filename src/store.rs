@@ -1,6 +1,7 @@
 //! The file that keeps the workspaces and their tabs after a restart. Its
 //! place is always given by the caller.
 
+use crate::names::CLI;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
@@ -315,7 +316,7 @@ pub(crate) fn load(file: &Path) -> Loaded {
     match set_aside(file) {
         Ok(kept) => {
             eprintln!(
-                "hangar: {} is damaged; it is kept as {}",
+                "{CLI}: {} is damaged; it is kept as {}",
                 file.display(),
                 kept.display()
             );
@@ -473,7 +474,7 @@ impl Saver {
                         Err(error) => {
                             known = None;
                             if failed.as_ref() != Some(error) {
-                                eprintln!("hangar: cannot save the workspaces: {error}");
+                                eprintln!("{CLI}: cannot save the workspaces: {error}");
                             }
                             failed = Some(error.clone());
                         }

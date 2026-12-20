@@ -24,11 +24,14 @@ use serde_json::Value;
 /// Hive has not been released. Nothing is shown, stored or scheduled unless
 /// the process was started with `HANGAR_HIVE=1`, as scripts/hive-preview does.
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("HANGAR_HIVE").is_some_and(|v| v == "1")
+    std::env::var_os(crate::names::var!("HIVE")).is_some_and(|v| v == "1")
 }
 
-pub(crate) const DISABLED: &str =
-    "Hive pipelines are off in this Hangar. Use scripts/hive-preview to try them.";
+pub(crate) const DISABLED: &str = concat!(
+    "Hive pipelines are off in this ",
+    crate::names::app!(),
+    ". Use scripts/hive-preview to try them."
+);
 
 type Result<T> = std::result::Result<T, String>;
 fn error(e: impl std::fmt::Display) -> String {
@@ -127,7 +130,7 @@ fn settings(home: &Path, project: &Path) -> Result<Settings> {
 
 pub(crate) fn invoke(request: Request) -> Result<Value> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    if std::env::var_os("HANGAR_HIVE_WORKER").is_some() {
+    if std::env::var_os(crate::names::var!("HIVE_WORKER")).is_some() {
         return Err("A Hive worker cannot control its scheduler".into());
     }
     let socket = crate::daemon::default_pty_socket_path();
@@ -149,10 +152,11 @@ pub(crate) fn invoke(request: Request) -> Result<Value> {
 }
 
 fn storage(socket: &Path) -> Result<PathBuf> {
-    if let Some(home) = std::env::var_os("HANGAR_HIVE_HOME").filter(|p| !p.is_empty()) {
+    if let Some(home) = std::env::var_os(crate::names::var!("HIVE_HOME")).filter(|p| !p.is_empty())
+    {
         let dir = PathBuf::from(home);
         if !dir.is_absolute() {
-            return Err("HANGAR_HIVE_HOME must be absolute".into());
+            return Err(concat!(crate::names::var_prefix!(), "HIVE_HOME must be absolute").into());
         }
         return Ok(dir);
     }

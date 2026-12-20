@@ -4,6 +4,7 @@
 //! diagnostic output to `stdout`) and forwards tool calls to the running
 //! Hangar instance over its local Unix domain control socket.
 
+use crate::names::CLI;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
@@ -30,7 +31,7 @@ pub fn run_stdio() -> i32 {
     match serve_io(stdin.lock(), stdout.lock(), &socket) {
         Ok(()) => 0,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "hangar mcp: I/O error: {err}");
+            let _ = writeln!(io::stderr(), "{CLI} mcp: I/O error: {err}");
             1
         }
     }
@@ -144,7 +145,7 @@ fn handle_initialize(params: Option<&Value>) -> Value {
             "tools": {}
         },
         "serverInfo": {
-            "name": "hangar",
+            "name": crate::names::CLI,
             "version": env!("CARGO_PKG_VERSION")
         }
     })
@@ -480,12 +481,12 @@ fn workspace_selector_schema(description: &str) -> Value {
 /// Returns the JSON Schema definitions for Hangar MCP tools.
 pub fn tool_definitions() -> Value {
     let mut tools = json!([
-        {"name":"hangar_list_profiles","description":"List Hangar profiles visible to the caller.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"hangar_current_profile","description":"Show the calling Hangar profile and its default authentication source.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"hangar_list_profiles","description":concat!("List ", crate::names::app!(), " profiles visible to the caller."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"hangar_current_profile","description":concat!("Show the calling ", crate::names::app!(), " profile and its default authentication source."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"hangar_select_profile","description":"Select a profile by name or ID from outside a tab.","inputSchema":{"type":"object","properties":{"profile":{"type":"string"}},"required":["profile"],"additionalProperties":false}},
         {
             "name": "hangar_list_workspaces",
-            "description": "List all Hangar workspaces with their index, name, folder, selection, pinned state, tab sort mode, tab counts, repository kind, and overall workspace sort mode.",
+            "description": concat!("List all ", crate::names::app!(), " workspaces with their index, name, folder, selection, pinned state, tab sort mode, tab counts, repository kind, and overall workspace sort mode."),
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -494,7 +495,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_create_workspace",
-            "description": "Create a new Hangar workspace rooted at the specified folder.",
+            "description": concat!("Create a new ", crate::names::app!(), " workspace rooted at the specified folder."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -518,7 +519,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_update_workspace",
-            "description": "Update a Hangar workspace's folder and/or display name without disturbing existing running tabs.",
+            "description": concat!("Update a ", crate::names::app!(), " workspace's folder and/or display name without disturbing existing running tabs."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -538,7 +539,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_select_workspace",
-            "description": "Switch the active Hangar workspace by exact name or 0-based index.",
+            "description": concat!("Switch the active ", crate::names::app!(), " workspace by exact name or 0-based index."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -550,7 +551,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_pin_workspace",
-            "description": "Pin, unpin, or toggle the pinned state of a Hangar workspace. Pinned workspaces stay fixed at the top of the sidebar in manual order and cannot be closed until unpinned.",
+            "description": concat!("Pin, unpin, or toggle the pinned state of a ", crate::names::app!(), " workspace. Pinned workspaces stay fixed at the top of the sidebar in manual order and cannot be closed until unpinned."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -582,7 +583,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_discover_workspace",
-            "description": "Discover the structure of a workspace (single git repo with worktrees, group of child git repos, or plain folder) along with currently open Hangar session IDs.",
+            "description": concat!("Discover the structure of a workspace (single git repo with worktrees, group of child git repos, or plain folder) along with currently open ", crate::names::app!(), " session IDs."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -651,7 +652,7 @@ pub fn tool_definitions() -> Value {
                     "session_id": {
                         "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to focus."
+                        "description": concat!("Numeric ", crate::names::app!(), " session_id, or the tab id (UUID), of the tab to focus.")
                     }
                 },
                 "required": ["session_id"],
@@ -667,7 +668,7 @@ pub fn tool_definitions() -> Value {
                     "session_id": {
                         "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to pin or unpin."
+                        "description": concat!("Numeric ", crate::names::app!(), " session_id, or the tab id (UUID), of the tab to pin or unpin.")
                     },
                     "pinned": {
                         "type": "boolean",
@@ -687,7 +688,7 @@ pub fn tool_definitions() -> Value {
                     "session_id": {
                         "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to move."
+                        "description": concat!("Numeric ", crate::names::app!(), " session_id, or the tab id (UUID), of the tab to move.")
                     },
                     "delta": {
                         "type": "integer",
@@ -729,7 +730,7 @@ pub fn tool_definitions() -> Value {
                     "session_id": {
                         "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to close."
+                        "description": concat!("Numeric ", crate::names::app!(), " session_id, or the tab id (UUID), of the tab to close.")
                     },
                     "force": {
                         "type": "boolean",
@@ -767,7 +768,7 @@ pub fn tool_definitions() -> Value {
                     "session_id": {
                         "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab."
+                        "description": concat!("Numeric ", crate::names::app!(), " session_id, or the tab id (UUID), of the tab.")
                     }
                 },
                 "required": ["session_id"],
@@ -783,7 +784,7 @@ pub fn tool_definitions() -> Value {
                     "session_id": {
                         "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the tab to read."
+                        "description": concat!("Numeric ", crate::names::app!(), " session_id, or the tab id (UUID), of the tab to read.")
                     },
                     "lines": {
                         "type": "integer",
@@ -805,7 +806,7 @@ pub fn tool_definitions() -> Value {
                     "session_id": {
                         "type": ["integer", "string"],
                         "minimum": 0,
-                        "description": "Numeric Hangar session_id, or the tab id (UUID), of the target tab."
+                        "description": concat!("Numeric ", crate::names::app!(), " session_id, or the tab id (UUID), of the target tab.")
                     },
                     "text": {
                         "type": "string",
@@ -841,7 +842,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_set_tab_auto_nudge",
-            "description": "Set the per-tab 3-state Auto-Ask Nudge override ('inherit', 'on', or 'off') and sync immediately to hangard.",
+            "description": concat!("Set the per-tab 3-state Auto-Ask Nudge override ('inherit', 'on', or 'off') and sync immediately to ", crate::names::daemon!(), "."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -885,7 +886,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_message_history",
-            "description": "Return recent cross-session messages from Hangar's message history ring buffer.",
+            "description": concat!("Return recent cross-session messages from ", crate::names::app!(), "'s message history ring buffer."),
             "inputSchema": {
                 "type": "object",
                 "properties": {

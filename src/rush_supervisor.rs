@@ -101,7 +101,7 @@ impl Supervisor {
         let expected = manifest
             .as_deref()
             .map(str::trim)
-            .or(option_env!("HANGAR_RUSH_SHA"));
+            .or(option_env!(crate::names::var!("RUSH_SHA")));
         if fs::read_to_string(dir.join("upgrade-error"))
             .is_ok_and(|s| s.starts_with(&format!("Failed {new},")))
         {

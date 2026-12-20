@@ -131,7 +131,10 @@ fn check(
     for (key, path) in [
         ("WORK", dir.to_owned()),
         ("SCRATCH", scratch.to_owned()),
-        ("PROFILES", home.join(".hangar/profiles")),
+        (
+            "PROFILES",
+            home.join(concat!(".", crate::names::cli!(), "/profiles")),
+        ),
         ("CLAUDE", home.join(".claude")),
         ("CODEX", home.join(".codex")),
         ("GEMINI", home.join(".gemini")),

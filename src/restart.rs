@@ -518,9 +518,13 @@ pub(crate) fn gather_install_facts(
     let macos = bundle.join("Contents/MacOS");
     let staging_file_present = std::fs::read_dir(&macos)
         .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .any(|e| e.file_name().to_string_lossy().starts_with(".hangar.tmp."))
+            entries.filter_map(Result::ok).any(|e| {
+                e.file_name().to_string_lossy().starts_with(concat!(
+                    ".",
+                    crate::names::cli!(),
+                    ".tmp."
+                ))
+            })
         })
         .unwrap_or(true);
     let binary_age = std::fs::metadata(macos.join(exe))

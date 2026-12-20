@@ -115,7 +115,12 @@ fn send(app: &mut Hangar, query: Query) {
         return;
     };
     let Some(link) = &app.hive_link else {
-        panel.error = "Connect to hangard to use local pipelines.".into();
+        panel.error = concat!(
+            "Connect to ",
+            crate::names::daemon!(),
+            " to use local pipelines."
+        )
+        .into();
         return;
     };
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -450,7 +455,11 @@ fn board(p: &Panel, state: Shared, width: f32, height: f32) -> V {
                     13.,
                     ON_SURFACE_VARIANT,
                 ),
-                mono("hangar pipeline submit pipeline.json", 13., PRIMARY),
+                mono(
+                    concat!(crate::names::cli!(), " pipeline submit pipeline.json"),
+                    13.,
+                    PRIMARY,
+                ),
                 spacer(),
             ],
         );
@@ -1139,7 +1148,7 @@ pub(crate) fn dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
         board(p, state, width, height)
     };
     let panel = View::new(
-        Node::new(Role::Dialog, "Hangar Hive")
+        Node::new(Role::Dialog, concat!(crate::names::app!(), " Hive"))
             .id("hive-dialog")
             .styled(
                 Style::column()

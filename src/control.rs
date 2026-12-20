@@ -8,6 +8,7 @@
 //! - Response: `{"id":1,"ok":true,"result":{...}}\n`
 //!   or `{"id":1,"ok":false,"error":"..."}\n`
 
+use crate::names::APP;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -486,11 +487,12 @@ fn handle_client(
 
         let response = match reply_rx.recv_timeout(REQUEST_TIMEOUT) {
             Ok(resp) => resp,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                ControlResponse::err(id, "timed out waiting for Hangar UI")
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => ControlResponse::err(
+                id,
+                concat!("timed out waiting for ", crate::names::app!(), " UI"),
+            ),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                ControlResponse::err(id, "Hangar UI is shutting down")
+                ControlResponse::err(id, concat!(crate::names::app!(), " UI is shutting down"))
             }
         };
 
@@ -568,7 +570,7 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
             return err.to_string();
         }
         format!(
-            "Hangar is not running (could not connect to {}: {err}). Launch Hangar.app first.",
+            "{APP} is not running (could not connect to {}: {err}). Launch {APP}.app first.",
             socket.display()
         )
     })?;
@@ -603,7 +605,7 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
     }
 
     let resp: ControlResponse = serde_json::from_str(line.trim())
-        .map_err(|err| format!("invalid response JSON from Hangar: {err}"))?;
+        .map_err(|err| format!("invalid response JSON from {APP}: {err}"))?;
     if resp.ok {
         Ok(resp.result.unwrap_or(Value::Null))
     } else {

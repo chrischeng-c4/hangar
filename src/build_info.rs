@@ -30,7 +30,7 @@ impl fmt::Display for Version<'_> {
 
 pub(crate) const HANGAR: Version<'static> = Version {
     version: Some(env!("CARGO_PKG_VERSION")),
-    git_sha: Some(env!("HANGAR_GIT_SHA")),
+    git_sha: Some(env!(crate::names::var!("GIT_SHA"))),
 };
 
 pub(crate) fn components(rush: Option<&str>) -> [(&'static str, Version<'_>); 3] {
@@ -45,15 +45,15 @@ pub(crate) fn components(rush: Option<&str>) -> [(&'static str, Version<'_>); 3]
         (
             "Weave",
             Version {
-                version: Some(env!("HANGAR_WEAVE_VERSION")),
-                git_sha: option_env!("HANGAR_WEAVE_GIT_SHA"),
+                version: Some(env!(crate::names::var!("WEAVE_VERSION"))),
+                git_sha: option_env!(crate::names::var!("WEAVE_GIT_SHA")),
             },
         ),
         (
             "Surface",
             Version {
-                version: Some(env!("HANGAR_SURFACE_VERSION")),
-                git_sha: option_env!("HANGAR_SURFACE_GIT_SHA"),
+                version: Some(env!(crate::names::var!("SURFACE_VERSION"))),
+                git_sha: option_env!(crate::names::var!("SURFACE_GIT_SHA")),
             },
         ),
     ]
@@ -150,7 +150,7 @@ fn validate(version: &str) -> Option<String> {
 /// Environment variable that tells `hangar --version --json` not to start the
 /// rush probe. The probe of an installed bundle sets it: the install checks
 /// do not need rush's version, and a stuck rush must not hold them up.
-pub(crate) const SKIP_RUSH_ENV: &str = "HANGAR_VERSION_SKIP_RUSH";
+pub(crate) const SKIP_RUSH_ENV: &str = crate::names::var!("VERSION_SKIP_RUSH");
 
 /// The rush version for `--version`, or `None` when the query asks to skip it.
 /// `probe` runs only when it is not skipped.
@@ -175,11 +175,11 @@ pub(crate) fn rush_for_query() -> Option<String> {
 /// The JSON of `hangar --version --json`: the build and the hangard protocol.
 pub(crate) fn version_json(rush: Option<&str>, hangard_protocol: u32) -> serde_json::Value {
     let mut info = serde_json::json!({
-        "name": "hangar",
+        "name": crate::names::CLI,
         "version": HANGAR.version,
         "git_sha": HANGAR.git_sha,
-        "expected_rush_sha": option_env!("HANGAR_RUSH_SHA"),
-        "expected_rush_tag": option_env!("HANGAR_RUSH_TAG"),
+        "expected_rush_sha": option_env!(crate::names::var!("RUSH_SHA")),
+        "expected_rush_tag": option_env!(crate::names::var!("RUSH_TAG")),
         "hangard_protocol": hangard_protocol,
     });
     for (name, version) in components(rush) {
@@ -189,7 +189,7 @@ pub(crate) fn version_json(rush: Option<&str>, hangard_protocol: u32) -> serde_j
         info["rush"]["git_sha"] = serde_json::json!(sha.trim_end_matches("-dirty"));
         info["rush"]["dirty"] = serde_json::json!(sha.ends_with("-dirty"));
     }
-    if crate::instance_name() != "hangar" {
+    if crate::instance_name() != crate::names::CLI {
         info["instance"] = serde_json::json!(crate::instance_name());
     }
     info
