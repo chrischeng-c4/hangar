@@ -638,7 +638,8 @@ It is the notice bar that a tab already has (`BannerView`, the place of "rush wa
 
 "Unknown" is a warning, the others are information. The states without a link of their own are on [Resume-states](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Resume-states).
 
-- **Custom profile:** both commands begin with `CLAUDE_CONFIG_DIR=<folder>`. For `attach` it is the folder in which the job was found, which can be the old one (`~/.hangar/…`).
+- **Custom profile:** both commands begin with `CLAUDE_CONFIG_DIR=<folder>`. For `attach` it is the folder in which the job was found, which can be the old one (`~/.hangar/…`). The real profile id has 32 characters, so the command is longer than on the artboard.
+- **Quoting:** the shown line and the copied line are the same. A folder below the home folder is written with a `~` that is **not** quoted, or the shell does not expand it. Any part after `~/` with a space or another special character is quoted as the shell needs it (`~/'a b'/claude`). The job id and the conversation id are checked first, as `resume_line` does today; an unsafe one gives no command and no "Copy command".
 - **While it checks:** "Checking…" in place of "Check again", off. The check does not stop the window.
 - **Nothing changed:** the text also says "Last checked at 14:32."
 - **The prompt is not empty:** "Resume" is off, and the text adds "Resume is off: " and the reason that the Inspector gives today, for example "something is typed at the prompt; press Enter or Ctrl+C."
@@ -651,9 +652,9 @@ What the code needs for it:
 - "Held" says who holds the conversation: the job id and its folder, or another process. The session file of a job has `jobId`, which `claude_session.rs` reads already.
 - A window that attaches to tabs that run on asks the guard for the waiting ones in the background. Otherwise the notice is missing after a restart of the window.
 - "Resume" in the Inspector shows this notice in the tab when the guard refuses. Today nothing visible happens.
-- The whole command must be readable, also in a narrow window. Whether the text of `BannerView` wraps was not checked.
+- The command is never cut off, also in a narrow window. First show with the test harness, at 900 px and with a real profile id, that the text of `BannerView` wraps and that the bar grows with it. The sources of Surface suggest it; nobody ran it. If it does not, Hangar builds this bar itself from the same colors and sizes.
 
-Tests: `a_held_conversation_shows_the_attach_command`, `a_job_of_a_profile_names_its_folder`, `a_holder_that_is_no_job_is_not_called_background`, `an_unknown_conversation_has_no_resume_button`, `resume_asks_the_guard_again`, `a_dismissed_notice_comes_back_at_the_next_start`, `the_notice_goes_when_the_conversation_is_taken_up`, `a_reattached_waiting_tab_shows_the_notice`, `a_long_command_wraps`, and one that runs the copied line with `CLAUDE_CONFIG_DIR=~/…` in rush with a stand-in for `claude`.
+Tests: `a_held_conversation_shows_the_attach_command`, `a_job_of_a_profile_names_its_folder`, `a_holder_that_is_no_job_is_not_called_background`, `an_unknown_conversation_has_no_resume_button`, `resume_asks_the_guard_again`, `a_dismissed_notice_comes_back_at_the_next_start`, `the_notice_goes_when_the_conversation_is_taken_up`, `a_reattached_waiting_tab_shows_the_notice`, `a_long_command_wraps`, `an_unsafe_id_gives_no_command`, `a_refused_resume_in_the_inspector_shows_the_notice`, and one that runs the copied line in rush, zsh and bash with a stand-in for `claude`, which must see the whole expanded path in `CLAUDE_CONFIG_DIR`: once with a plain folder and once with a space and a quote in it.
 
 ### 5.2 Opening the app while its tabs are still ending
 
