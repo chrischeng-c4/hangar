@@ -35,6 +35,8 @@ pub(crate) mod links;
 mod live;
 mod look;
 pub mod mcp;
+#[cfg(test)]
+mod names_pin_tests;
 mod new_workspace;
 pub mod notify;
 mod opening;

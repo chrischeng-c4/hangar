@@ -667,6 +667,11 @@ pub fn entry() -> Option<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_keychain_service_is_pinned() {
+        assert_eq!(super::SERVICE, "com.faberline.hangar.claude-api");
+    }
+
     use super::*;
     use std::cell::RefCell;
     #[derive(Default)]

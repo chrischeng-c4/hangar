@@ -430,6 +430,17 @@ mod env_tests {
     use super::*;
 
     #[test]
+    fn a_tab_names_its_terminal() {
+        let command = command(&SpawnOptions::new("/bin/sh", "/"));
+
+        for name in ["TERM_PROGRAM", "LC_TERMINAL"] {
+            assert!(command
+                .get_envs()
+                .any(|(k, v)| k == name && v.is_some_and(|v| v == "hangar")));
+        }
+    }
+
+    #[test]
     fn a_tab_of_the_hive_preview_does_not_pass_its_data_folder_on() {
         let command = command(&SpawnOptions::new("/bin/sh", "/"));
 
