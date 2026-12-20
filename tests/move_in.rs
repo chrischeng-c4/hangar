@@ -277,7 +277,7 @@ impl Sim {
             tab
         };
         let document = json!({
-            "version": 2, "selected": 0, "font_size": 15.0,
+            "version": 1, "selected": 0, "font_size": 15.0,
             "workspaces": [
                 { "name": "first", "folder": folder, "selected": 2, "pinned": true,
                   "tabs": [tab("a", Some(1), false), tab("b", None, false), tab("c", Some(3), true)] },
@@ -562,7 +562,7 @@ impl Sim {
         if !self.old_file().exists() {
             write(
                 &self.old_file(),
-                json!({ "version": 2, "selected": 0, "workspaces": [] }).to_string(),
+                json!({ "version": 1, "selected": 0, "workspaces": [] }).to_string(),
             );
         }
     }
@@ -2439,7 +2439,7 @@ fn use_hangar_as(sim: &Sim, how: Use) {
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         })
         .unwrap_or_else(|| {
-            json!({ "version": 2, "selected": 0, "font_size": 15.0, "workspaces": [
+            json!({ "version": 1, "selected": 0, "font_size": 15.0, "workspaces": [
                 { "name": "first", "folder": sim.work(), "selected": 0, "tabs": [] }
             ] })
         });
@@ -3032,7 +3032,7 @@ fn without_move_json_no_command_forgets_the_move() {
     fs::remove_file(sim.data().join("move.json")).unwrap();
     write(
         &sim.old_file(),
-        json!({ "version": 2, "selected": 0, "workspaces": [] }).to_string(),
+        json!({ "version": 1, "selected": 0, "workspaces": [] }).to_string(),
     );
     let incoming = sim.data().join("incoming/workspaces.json");
     assert!(matches!(sim.mover().move_in(true), Err(Refusal::Failed(_))));
@@ -3294,4 +3294,289 @@ fn many_unclear_session_files_are_read_again_together() {
         "{:?}",
         started.elapsed()
     );
+}
+
+// ----- the third review ----------------------------------------------------
+
+/// What 0.6.2 makes of a file, by its `load` (version 1 only; a higher one is
+/// left alone), and its `Saved`: the fields below and no others.
+fn load_as_0_6_2(path: &Path) -> Result<Value, String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let document: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    match document["version"].as_u64() {
+        Some(1) => {}
+        other => return Err(format!("0.6.2 leaves a file of version {other:?} alone")),
+    }
+    let allowed_top = [
+        "version",
+        "selected",
+        "workspaces",
+        "font_size",
+        "workspace_sort",
+        "features",
+        "inspector_open",
+    ];
+    let allowed_workspace = [
+        "name", "folder", "selected", "pinned", "tab_sort", "features", "tabs",
+    ];
+    let allowed_tab = [
+        "tab_id",
+        "folder",
+        "pinned",
+        "claude_session_id",
+        "session_name",
+        "former_name",
+        "last_status",
+        "task_summary",
+        "features",
+    ];
+    let check = |value: &Value, allowed: &[&str], what: &str| -> Result<(), String> {
+        for key in value.as_object().ok_or("not an object")?.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!("{what} has {key}, which 0.6.2 does not read"));
+            }
+        }
+        Ok(())
+    };
+    check(&document, &allowed_top, "the file")?;
+    let spaces = document["workspaces"].as_array().ok_or("no workspaces")?;
+    if spaces.is_empty() {
+        return Err("no workspace".into());
+    }
+    for space in spaces {
+        check(space, &allowed_workspace, "a workspace")?;
+        for tab in space["tabs"].as_array().ok_or("no tabs")? {
+            check(tab, &allowed_tab, "a tab")?;
+        }
+    }
+    Ok(document)
+}
+
+/// Every conversation that 0.6.2 would resume from the file.
+fn resumed_by_0_6_2(path: &Path) -> BTreeSet<String> {
+    let document = load_as_0_6_2(path).expect("0.6.2 reads the file");
+    document["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|space| space["tabs"].as_array().unwrap())
+        .filter_map(|tab| tab["claude_session_id"].as_str())
+        .map(|id| format!("id {id}"))
+        .collect()
+}
+
+#[test]
+fn a_restored_merged_file_is_read_by_0_6_2_with_every_conversation() {
+    for how in USES {
+        let sim = set_aside_then(|_, document| document);
+        let mut universe: BTreeSet<String> = items_of(&sim.aside())
+            .into_iter()
+            .filter(|item| item.starts_with("id "))
+            .collect();
+        use_hangar_as(&sim, how);
+        universe.extend(
+            items_of(&sim.old_file())
+                .into_iter()
+                .filter(|item| item.starts_with("id ")),
+        );
+        sim.mover().start(&mut silent);
+        let resumed = resumed_by_0_6_2(&sim.old_file());
+        let lost: Vec<_> = universe.difference(&resumed).collect();
+        assert!(lost.is_empty(), "{how:?}: 0.6.2 would not resume {lost:?}");
+    }
+}
+
+#[test]
+fn the_way_back_after_hangar_was_used_is_read_by_0_6_2() {
+    for how in USES {
+        let sim = Sim::new();
+        moved(&drive(&mut sim.mover()));
+        use_hangar_as(&sim, how);
+        sim.mover().move_back().expect("back");
+        load_as_0_6_2(&sim.old_file()).unwrap_or_else(|e| panic!("{how:?}: {e}"));
+    }
+}
+
+#[test]
+fn the_stand_in_for_hangar_writes_version_1() {
+    let sim = Sim::new();
+    assert_eq!(read_json(&sim.old_file())["version"], 1);
+    load_as_0_6_2(&sim.old_file()).expect("0.6.2 reads it");
+}
+
+/// A document with a second profile, whose desk is `inactive`.
+fn with_profiles(sim: &Sim, selected: usize) -> Value {
+    let mut document = read_json(&sim.old_file());
+    let work = sim.work();
+    let other = "0123456789abcdef0123456789abcdef";
+    let desk = json!({
+        "profile": { "id": other, "name": "Work", "features": {}, "compact": false,
+                      "source": "oauth", "configured": true },
+        "selected": 0,
+        "workspaces": [ { "name": "w", "folder": work, "selected": 0, "tabs": [
+            { "tab_id": "p", "folder": work, "auth_source": "oauth",
+              "claude_session_id": conversation(9) } ] } ]
+    });
+    document["inactive"] = json!([desk]);
+    document["profile_index"] = json!(selected);
+    document
+}
+
+#[test]
+fn desks_are_paired_by_profile_not_by_place() {
+    let sim = Sim::new();
+    write(
+        &sim.old_file(),
+        serde_json::to_vec_pretty(&with_profiles(&sim, 0)).unwrap(),
+    );
+    sim.at(Step::LastCheck, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    // The other file has the other profile selected: its desks come in the
+    // other order.
+    let base = read_json(&sim.aside());
+    let mut theirs = base.clone();
+    theirs["profile"] = base["inactive"][0]["profile"].clone();
+    theirs["selected"] = base["inactive"][0]["selected"].clone();
+    theirs["workspaces"] = base["inactive"][0]["workspaces"].clone();
+    theirs["inactive"] = json!([{
+        "profile": base["profile"].clone(),
+        "selected": base["selected"].clone(),
+        "workspaces": base["workspaces"].clone()
+    }]);
+    theirs["profile_index"] = json!(1);
+    theirs["workspaces"][0]["tabs"][0]["session_name"] = "renamed".into();
+    write(&sim.old_file(), serde_json::to_vec_pretty(&theirs).unwrap());
+    let screen = sim.mover().start(&mut silent);
+    assert!(!matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    let document = read_json(&sim.old_file());
+    let text = document.to_string();
+    assert!(text.contains("renamed"), "{text}");
+    for desk in std::iter::once(&document).chain(document["inactive"].as_array().unwrap()) {
+        let oauth = desk["profile"]["id"] != "default";
+        for space in desk["workspaces"].as_array().unwrap() {
+            for tab in space["tabs"].as_array().unwrap() {
+                assert_eq!(tab["auth_source"] == "oauth", oauth, "{tab}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_profile_that_only_the_other_file_has_is_added() {
+    let sim = set_aside_then(|_, document| document);
+    write(
+        &sim.old_file(),
+        serde_json::to_vec_pretty(&with_profiles(&sim, 0)).unwrap(),
+    );
+    let screen = sim.mover().start(&mut silent);
+    assert!(!matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    assert!(items_of(&sim.old_file()).contains(&format!("id {}", conversation(9))));
+}
+
+#[test]
+fn a_merge_that_is_not_valid_keeps_the_base_and_both_originals() {
+    let sim = set_aside_then(|_, document| document);
+    let older = fs::read(sim.aside()).unwrap();
+    let mut theirs = with_profiles(&sim, 0);
+    // The same profile id with another name: the two desks cannot live in one file.
+    theirs["inactive"][0]["profile"]["name"] = "Default".into();
+    write(&sim.old_file(), serde_json::to_vec_pretty(&theirs).unwrap());
+    let newer = fs::read(sim.old_file()).unwrap();
+    let screen = sim.mover().start(&mut silent);
+    assert!(!matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    assert_eq!(fs::read(sim.old_file()).unwrap(), older);
+    let kept: Vec<Vec<u8>> = fs::read_dir(sim.support("hangar"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("workspaces.json.hangar-")
+        })
+        .map(|e| fs::read(e.path()).unwrap())
+        .collect();
+    assert_eq!(kept, vec![newer]);
+}
+
+#[test]
+fn a_place_without_conversations_never_gives_a_pin_to_a_tab_with_one() {
+    let sim = set_aside_then(|_, document| document);
+    let mut theirs = read_json(&sim.aside());
+    // New random ids and a new order: the shell tab `b` is first now, pinned
+    // and named, and has no conversation.
+    let tabs = theirs["workspaces"][0]["tabs"].as_array_mut().unwrap();
+    tabs.reverse();
+    for (n, tab) in tabs.iter_mut().enumerate() {
+        tab["tab_id"] = format!("random-{n}").into();
+    }
+    tabs.iter_mut()
+        .find(|tab| tab["claude_session_id"].is_null())
+        .map(|tab| {
+            tab["pinned"] = json!(true);
+            tab["session_name"] = "shell-by-hangar".into();
+        })
+        .unwrap();
+    write(&sim.old_file(), serde_json::to_vec_pretty(&theirs).unwrap());
+    sim.mover().start(&mut silent);
+    let document = read_json(&sim.old_file());
+    for tab in document["workspaces"][0]["tabs"].as_array().unwrap() {
+        if tab["claude_session_id"].is_string() {
+            assert_ne!(tab["session_name"], "shell-by-hangar", "{tab}");
+            assert_ne!(tab["pinned"], json!(true), "{tab}");
+        }
+    }
+    assert!(fs::read_to_string(sim.old_file())
+        .unwrap()
+        .contains("shell-by-hangar"));
+}
+
+#[test]
+fn the_same_conversation_in_two_tabs_keeps_the_pin_and_the_name() {
+    let sim = set_aside_then(|_, document| document);
+    let mut theirs = read_json(&sim.aside());
+    let copy = theirs["workspaces"][0]["tabs"][0].clone();
+    let mut second = copy.clone();
+    second["tab_id"] = "again".into();
+    second["pinned"] = json!(true);
+    second["session_name"] = "second-name".into();
+    theirs["workspaces"][0]["tabs"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    write(&sim.old_file(), serde_json::to_vec_pretty(&theirs).unwrap());
+    sim.mover().start(&mut silent);
+    let text = fs::read_to_string(sim.old_file()).unwrap();
+    assert!(text.contains("second-name"), "the name is kept");
+    assert!(items_of(&sim.old_file()).contains(&format!("pin {}", conversation(1))));
+}
+
+#[test]
+fn the_selected_tab_stays_inside_its_workspace_after_tabs_moved_out() {
+    let sim = set_aside_then(|_, document| document);
+    let mut theirs = read_json(&sim.aside());
+    let tabs = theirs["workspaces"][0]["tabs"].as_array_mut().unwrap();
+    let moved: Vec<Value> = tabs.drain(..2).collect();
+    theirs["workspaces"][1]["tabs"]
+        .as_array_mut()
+        .unwrap()
+        .extend(moved);
+    write(&sim.old_file(), serde_json::to_vec_pretty(&theirs).unwrap());
+    sim.mover().start(&mut silent);
+    let document = read_json(&sim.old_file());
+    for space in document["workspaces"].as_array().unwrap() {
+        let tabs = space["tabs"].as_array().unwrap().len() as u64;
+        assert!(space["selected"].as_u64().unwrap() < tabs.max(1), "{space}");
+    }
+}
+
+#[test]
+fn cancel_before_the_stop_says_that_the_tabs_were_not_moved() {
+    let sim = Sim::new();
+    sim.at(Step::LastCheck, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    let screen = sim.mover().cancel();
+    assert!(matches!(screen, Screen::FailedBefore { .. }), "{screen:?}");
+    assert!(sim.aside().exists());
 }
