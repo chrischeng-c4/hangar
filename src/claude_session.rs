@@ -16,6 +16,8 @@
 //! - The field stays when the terminal gets another conversation by `/clear` or
 //!   `/resume`, so the record decides: it counts while no `user` or `assistant`
 //!   line follows it.
+//! - A job made by a move is started with `--resume` and the id it came from.
+//!   Such a job and no record at all is taken for a record of another form.
 //! - `claude attach`, and `claude --resume` of a running job, write no file.
 //! - The service is one process for all jobs, under whichever tab started it.
 //!   It and its jobs lead their own process groups, so closing a tab or
@@ -44,6 +46,8 @@ const MOVE_FIRST_BYTES: u64 = 64 * 1024;
 const MOVE_LIMIT_BYTES: u64 = 4 << 20;
 /// A conversation that moved more often than this is not followed.
 const MAX_MOVES: usize = 8;
+/// The type of the record of a move.
+const MOVE: &str = "continued-in";
 
 /// Active Claude Code session metadata parsed from `$HOME/.claude/sessions/<pid>.json`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -211,6 +215,20 @@ impl Folder {
         }
     }
 
+    /// Whether the job `job` was started with `--resume` of the session `id`.
+    fn resumed_from(&self, job: &str, id: &str, args: &dyn Fn(u32) -> Vec<String>) -> bool {
+        self.files.iter().any(|(&pid, file)| {
+            matches!(file, Ok(Some(file)) if file.background && file.job.as_deref() == Some(job))
+                && resumed(&args(pid)).is_some_and(|from| {
+                    // By the id, or by the path of its transcript.
+                    let path = Path::new(&from);
+                    from == id
+                        || path.extension().is_some_and(|e| e == "jsonl")
+                            && path.file_stem().is_some_and(|stem| stem == id)
+                })
+        })
+    }
+
     /// The background jobs.
     fn jobs(&self) -> impl Iterator<Item = &SessionFile> {
         self.files
@@ -315,7 +333,9 @@ enum Tail {
     Beyond,
 }
 
-fn read_tail(path: &Path) -> std::io::Result<Tail> {
+/// With `past_turns`, turns are read over, and the answer is the last record of
+/// a move however much was said after it.
+fn read_tail(path: &Path, past_turns: bool) -> std::io::Result<Tail> {
     let (mut file, metadata) = open_regular(path)?;
     let length = metadata.len();
     let mut window = MOVE_FIRST_BYTES;
@@ -330,12 +350,16 @@ fn read_tail(path: &Path) -> std::io::Result<Tail> {
         }
         // A line that is being written does not parse, and says nothing.
         for line in lines.rev() {
+            // Most lines are turns: they are not parsed only to be passed.
+            if past_turns && !line.windows(MOVE.len()).any(|w| w == MOVE.as_bytes()) {
+                continue;
+            }
             let Ok(record) = serde_json::from_slice::<Value>(line) else {
                 continue;
             };
             match record.get("type").and_then(Value::as_str) {
-                Some("user" | "assistant") => return Ok(Tail::Here),
-                Some("continued-in") => {
+                Some("user" | "assistant") if !past_turns => return Ok(Tail::Here),
+                Some(MOVE) => {
                     return Ok(record
                         .get("continuedInSessionId")
                         .and_then(Value::as_str)
@@ -366,7 +390,8 @@ fn version(path: &Path) -> Version {
 #[derive(Default)]
 pub(crate) struct Transcripts {
     places: HashMap<(PathBuf, String), PathBuf>,
-    tails: HashMap<PathBuf, (Version, Tail)>,
+    /// By the path, and whether turns were read over.
+    tails: HashMap<(PathBuf, bool), (Version, Tail)>,
     /// The project folders, listed once in a pass.
     projects: HashMap<PathBuf, Vec<PathBuf>>,
     /// What this pass read, as it was then.
@@ -406,17 +431,27 @@ impl Transcripts {
         Some(path)
     }
 
-    fn tail(&mut self, path: &Path) -> Option<Tail> {
+    fn tail(&mut self, path: &Path, past_turns: bool) -> Option<Tail> {
         let now = version(path);
         self.read.push((path.to_owned(), now));
-        if let Some((was, tail)) = self.tails.get(path) {
+        let key = (path.to_owned(), past_turns);
+        if let Some((was, tail)) = self.tails.get(&key) {
             if *was == now {
                 return Some(tail.clone());
             }
         }
-        let tail = read_tail(path).ok()?;
-        self.tails.insert(path.to_owned(), (now, tail.clone()));
+        let tail = read_tail(path, past_turns).ok()?;
+        self.tails.insert(key, (now, tail.clone()));
         Some(tail)
+    }
+
+    /// Whether the part that is read of the transcript of `id` has a record of
+    /// a move, also one that the person went on after.
+    fn has_move(&mut self, projects: &Path, id: &str) -> bool {
+        let Some(path) = self.place(projects, id) else {
+            return false;
+        };
+        matches!(self.tail(&path, true), Some(Tail::Moved(_) | Tail::Broken))
     }
 
     /// Where the conversation `id` went: `id` and every session after it.
@@ -428,7 +463,7 @@ impl Transcripts {
             let Some(path) = self.place(projects, &chain[chain.len() - 1]) else {
                 return Some(chain);
             };
-            match self.tail(&path)? {
+            match self.tail(&path, false)? {
                 Tail::Here => return Some(chain),
                 Tail::Beyond => return (!parked && chain.len() == 1).then_some(chain),
                 Tail::Broken => return None,
@@ -479,6 +514,11 @@ fn detect(
         };
         // Without a move, a `parkedJobId` is left from an earlier conversation.
         if chain.len() == 1 {
+            let renamed = parked.is_some_and(|job| folder.resumed_from(job, &file.info.id, args))
+                && !transcripts.has_move(&folder.projects, &file.info.id);
+            if renamed {
+                return unsure();
+            }
             return Detection::Found(file.info.clone());
         }
         let elsewhere = folder.jobs().any(|job| {
@@ -547,15 +587,19 @@ fn attached_to(args: &[String]) -> Option<Target> {
         // The service and its own children carry other commands' arguments.
         Some("daemon" | "bg-pty-host" | "bg-spare") => None,
         Some("attach") => rest.get(1).cloned().map(Target::Job),
-        _ => rest.iter().enumerate().find_map(|(at, arg)| {
-            match arg.strip_prefix("--resume=") {
-                Some(id) => Some(id.to_owned()),
-                None if arg == "--resume" || arg == "-r" => rest.get(at + 1).cloned(),
-                None => None,
-            }
-            .map(Target::Session)
-        }),
+        _ => resumed(rest).map(Target::Session),
     }
+}
+
+/// The value of `--resume` among `args`.
+fn resumed(args: &[String]) -> Option<String> {
+    args.iter()
+        .enumerate()
+        .find_map(|(at, arg)| match arg.strip_prefix("--resume=") {
+            Some(value) => Some(value.to_owned()),
+            None if arg == "--resume" || arg == "-r" => args.get(at + 1).cloned(),
+            None => None,
+        })
 }
 
 /// The arguments of a live process, its program first. Empty when they cannot
@@ -1423,6 +1467,56 @@ mod tests {
         assert!(unsure(terminal(&dir)), "beyond what is read");
         fs::write(dir.join("101.json"), PLAIN).unwrap();
         assert!(is(terminal(&dir), "fg"));
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// As [`terminal`], where the job 111 was started with `of_job`.
+    fn terminal_with(dir: &Path, of_job: &[&str]) -> Detection {
+        let of_job: Vec<String> = of_job.iter().map(|a| (*a).to_owned()).collect();
+        let args = |pid| {
+            if pid == 111 {
+                of_job.clone()
+            } else {
+                Vec::new()
+            }
+        };
+        detect_trees_in(
+            &[100],
+            &Folder::load(dir),
+            daemon_under_the_first_tab,
+            args,
+            &mut Transcripts::default(),
+        )
+        .and_then(|mut found| found.pop())
+        .unwrap()
+    }
+
+    #[test]
+    fn a_job_resumed_from_here_without_a_move_record_is_not_guessed() {
+        // As if Claude gave the record of a move another name.
+        let dir = claude_folder("renamed", &[(101, PARKED), (111, JOB_A)], &["bg-a"]);
+        transcript(
+            &dir,
+            "fg",
+            &[said("user"), r#"{"type":"gone-to"}"#.to_owned()],
+        );
+        let path = dir.parent().unwrap().join("projects/-p/fg.jsonl");
+        let joined = format!("--resume={}", path.display());
+        for args in [
+            &["claude", "--resume", "fg"][..],
+            &["claude", "--resume=fg"],
+            &["claude", "-r", path.to_str().unwrap()],
+            &["claude", "bg-spare", &joined],
+        ] {
+            assert!(unsure(terminal_with(&dir, args)), "{args:?}");
+        }
+        // Made from another conversation: `parkedJobId` is an old one.
+        for args in [&["claude", "--resume", "older"][..], &["claude", "fg"], &[]] {
+            assert!(is(terminal_with(&dir, args), "fg"), "{args:?}");
+        }
+        // The record is there and the person went on here after it.
+        transcript(&dir, "fg", &[moved("fg", "bg-a"), said("assistant")]);
+        assert!(is(terminal_with(&dir, &["claude", "--resume", "fg"]), "fg"));
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
