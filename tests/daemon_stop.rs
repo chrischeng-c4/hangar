@@ -319,3 +319,51 @@ fn daemon_stop_of_the_command_line_returns_after_the_programs() {
     daemon.wait_for_end();
     assert_gone(&[pid]);
 }
+
+#[test]
+fn a_second_sigterm_does_not_cut_the_stop_short() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(&as_job(SAVES));
+    let hangard = daemon.child.id() as libc::pid_t;
+    // SAFETY: the child of this test.
+    unsafe { libc::kill(hangard, libc::SIGTERM) };
+    std::thread::sleep(Duration::from_millis(300));
+    // SAFETY: as above; it is not reaped yet, so the id is still its own.
+    unsafe { libc::kill(hangard, libc::SIGTERM) };
+    daemon.wait_for_end();
+    assert_eq!(daemon.saved(0), "complete\n");
+    assert_gone(&[pid]);
+}
+
+#[test]
+fn a_second_hangard_cannot_start_while_the_first_stops() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(&as_job(SAVES));
+    daemon.client().shutdown().unwrap();
+    let mut second = Command::new(env!("CARGO_BIN_EXE_hangar"))
+        .args(["daemon", "serve", "--socket"])
+        .arg(&daemon.socket)
+        .env_clear()
+        .env("HOME", &daemon.dir)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while second.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = second.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let second = second.wait_with_output().unwrap();
+    assert!(!second.status.success(), "a second hangard ran");
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(said.contains("already running"), "{said}");
+    daemon.wait_for_end();
+    assert_eq!(daemon.saved(0), "complete\n");
+    assert_gone(&[pid]);
+}

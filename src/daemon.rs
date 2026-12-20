@@ -2109,4 +2109,25 @@ mod tests {
     fn a_stop_of_all_tabs_waits_ten_seconds_before_it_kills() {
         assert_eq!(STOP_GRACE, Duration::from_secs(10));
     }
+
+    #[test]
+    fn a_stop_that_does_not_finish_is_given_up_after_the_limit() {
+        assert_eq!(STOP_LIMIT, Duration::from_secs(20));
+        let limit = Duration::from_millis(200);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (told, overdue) = std::sync::mpsc::channel();
+        let seen = Arc::clone(&stopping);
+        watch_stop(
+            move || seen.load(Ordering::Acquire),
+            limit,
+            move || told.send(Instant::now()).unwrap(),
+        )
+        .unwrap();
+        // Nothing happens while no stop is asked for.
+        assert!(overdue.recv_timeout(limit * 2).is_err());
+        let asked = Instant::now();
+        stopping.store(true, Ordering::Release);
+        let given_up = overdue.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(given_up - asked >= limit);
+    }
 }
