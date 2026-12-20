@@ -253,9 +253,9 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
     let runs = &snapshot.links;
     let uri = runs[index].uri.as_str();
     if !(uri.starts_with("https://") || uri.starts_with("http://"))
-        || uri
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || is_invisible(c))
+        || uri.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || is_invisible(c) || is_wide_punctuation(c)
+        })
     {
         return None;
     }
@@ -419,7 +419,10 @@ fn reads_as_more_of_an_address(row: &str) -> bool {
 
 /// A character that no address in the text goes past.
 fn ends_address(c: char) -> bool {
-    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(c, '<' | '>' | '"' | '`')
+        || is_wide_punctuation(c)
 }
 
 /// How far from the right edge an address can end when the program broke it:
@@ -543,51 +546,253 @@ pub(crate) fn open_with(
 }
 
 fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
-    let mut offset = 0;
-    while offset < line.len() {
-        let rest = &line[offset..];
-        let next = [rest.find("https://"), rest.find("http://")]
-            .into_iter()
-            .flatten()
-            .min()?;
-        let start = offset + next;
+    // One pass over the line: an address starting after the click cannot hold
+    // it, so the search stops there. Each address is read once.
+    let mut resume = 0;
+    for (start, _) in line.match_indices("http") {
+        if start > target_byte {
+            break;
+        }
+        if start < resume {
+            continue;
+        }
         let scheme_len = if line[start..].starts_with("https://") {
             "https://".len()
-        } else {
+        } else if line[start..].starts_with("http://") {
             "http://".len()
+        } else {
+            continue;
         };
         let preceded_by_word = line[..start]
             .chars()
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric());
         if preceded_by_word {
-            offset = start + scheme_len;
             continue;
         }
-        let raw_end = line[start..]
-            .char_indices()
-            .find(|&(_, c)| ends_address(c))
-            .map_or(line.len(), |(idx, _)| start + idx);
+        let Some(raw_end) = url_end(line, start, scheme_len) else {
+            continue;
+        };
         let candidate = trim_url_trailing(&line[start..raw_end]);
         let end = start + candidate.len();
         if candidate.len() > scheme_len
             && !candidate[scheme_len..].starts_with('/')
-            && start <= target_byte
             && target_byte < end
         {
             return Some(candidate.to_owned());
         }
-        offset = raw_end.max(start + scheme_len);
+        resume = raw_end.max(start + scheme_len);
     }
     None
 }
 
+/// Full stops and separators that read as a dot or a slash, and so cut a host
+/// only when no host part follows them (issue #129).
+const HOST_SEPARATOR_CUTS: &[char] = &[
+    '\u{3002}', '\u{FF0E}', '\u{FF61}', '\u{FF0F}', '\u{FF1A}', '\u{FF20}',
+];
+
+/// Characters that a browser reads as a dot or an at sign in a host: never opened
+/// in a host (issue #129).
+fn is_host_lookalike(c: char) -> bool {
+    matches!(c, '\u{FE52}' | '\u{FE6B}' | '\u{2024}')
+}
+
+/// For each kind of bracket, the opening brackets minus the closing ones read so
+/// far in an address. It is updated one character at a time, so each closing
+/// bracket costs the same, however long the address is.
+#[derive(Default)]
+struct BracketBalance {
+    round: i32,
+    square: i32,
+    curly: i32,
+}
+
+impl BracketBalance {
+    fn count(&mut self, c: char) {
+        match c {
+            '(' => self.round += 1,
+            ')' => self.round -= 1,
+            '[' => self.square += 1,
+            ']' => self.square -= 1,
+            '{' => self.curly += 1,
+            '}' => self.curly -= 1,
+            _ => {}
+        }
+    }
+
+    /// Whether `closer` closes a bracket that is not open before it.
+    fn closes_unopened(&self, closer: char) -> bool {
+        match closer {
+            ')' => self.round < 0,
+            ']' => self.square < 0,
+            '}' => self.curly < 0,
+            _ => false,
+        }
+    }
+}
+
+/// Where the address that starts at `start` ends in `line`, before trailing
+/// punctuation is trimmed (issue #129). The first character that ends it cuts
+/// it. `None` when the cut would leave a host that may be another host: see
+/// [`is_complete_host`], [`cut_run_reads_as_host`] and [`HOST_SEPARATOR_CUTS`].
+fn url_end(line: &str, start: usize, scheme_len: usize) -> Option<usize> {
+    let host_start = start + scheme_len;
+    let mut in_host = true;
+    let mut prev: Option<char> = None;
+    let mut brackets = BracketBalance::default();
+    for (idx, c) in line[host_start..].char_indices() {
+        let at = host_start + idx;
+        brackets.count(c);
+        if in_host && matches!(c, '/' | '?' | '#') {
+            in_host = false;
+        }
+        if in_host && (is_fullwidth_alnum(c) || is_host_lookalike(c)) {
+            return None;
+        }
+        if ends_address(c) {
+            if in_host && !c.is_ascii() && !c.is_whitespace() {
+                // A full-width at sign always cuts a host into a possible other host.
+                let cut_reads_as_host = c == '\u{FF20}'
+                    || (HOST_SEPARATOR_CUTS.contains(&c) && cut_run_reads_as_host(&line[at..]));
+                if !is_complete_host(&line[host_start..at]) || cut_reads_as_host {
+                    return None;
+                }
+            }
+            return Some(at);
+        }
+        if is_cjk_letter(c) || is_fullwidth_alnum(c) {
+            // A closing bracket with no opening one, or a lone `%`, right before
+            // CJK text ends the address before it. Otherwise CJK text ends it in
+            // a host, or after an ASCII letter or digit in the path.
+            let unmatched = prev.is_some_and(|p| brackets.closes_unopened(p));
+            let cut = if unmatched || prev == Some('%') {
+                at - 1
+            } else if in_host || prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
+                at
+            } else {
+                prev = Some(c);
+                continue;
+            };
+            if in_host
+                && (!is_complete_host(&line[host_start..cut]) || cut_run_reads_as_host(&line[at..]))
+            {
+                return None;
+            }
+            return Some(cut);
+        }
+        prev = Some(c);
+    }
+    Some(line.len())
+}
+
+/// Whether `host`, the text of an address up to a cut in its host, is a complete
+/// host: a name with a dot whose last label is two or more ASCII letters,
+/// `localhost`, or an IPv4 address, each with an optional port.
+fn is_complete_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port))
+            if !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            name
+        }
+        Some(_) => return false,
+        None => host,
+    };
+    if name == "localhost" || is_ipv4(name) {
+        return true;
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && labels
+            .last()
+            .is_some_and(|label| label.len() >= 2 && label.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn is_ipv4(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 3
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<u8>().is_ok()
+        })
+}
+
+/// Whether the text from a cut in a host reads as the host going on. `run` starts
+/// at the cut character and runs up to a blank, a control character, `<`, `>`,
+/// `"`, a backquote or other punctuation; separators in it do not stop it. It
+/// reads as the host going on when it has a `.`, `/`, `:` or `@`, a hazard (see
+/// [`is_host_run_hazard`]), or a separator, the cut one included, that is followed
+/// by anything but CJK text, the end, or punctuation that ends an address. A
+/// separator followed by another separator is judged by that one (issue #129).
+fn cut_run_reads_as_host(run: &str) -> bool {
+    for (idx, c) in run.char_indices() {
+        if ends_address(c) && !HOST_SEPARATOR_CUTS.contains(&c) {
+            break;
+        }
+        if matches!(c, '.' | '/' | ':' | '@') || is_host_run_hazard(c) {
+            return true;
+        }
+        if HOST_SEPARATOR_CUTS.contains(&c) {
+            let next = run[idx + c.len_utf8()..].chars().next();
+            if !next.is_none_or(|n| is_cjk_letter(n) || ends_address(n)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Characters that a browser shows as something other than the plain text in a
+/// host run: full-width letters and digits, `%`, soft hyphens, zero-width and
+/// combining characters and variation selectors. A host run with one of them
+/// may be another host, so it opens nothing (issue #129).
+fn is_host_run_hazard(c: char) -> bool {
+    is_fullwidth_alnum(c)
+        || matches!(
+            c,
+            '%' | '\u{AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
+        || in_ranges(c, COMBINING_AND_SELECTOR_RANGES)
+}
+
+/// Whether `c` is in one of the `(first, last)` ranges.
+fn in_ranges(c: char, ranges: &[(char, char)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&c))
+}
+
+/// Punctuation that always ends an address (issue #129).
+fn is_wide_punctuation(c: char) -> bool {
+    in_ranges(c, PUNCTUATION_RANGES)
+}
+
+/// CJK letters: in a path, they end an address only after an ASCII letter or digit.
+fn is_cjk_letter(c: char) -> bool {
+    in_ranges(c, CJK_LETTER_RANGES)
+}
+
+/// Full-width letters and digits: CJK text in a path, and no part of a host.
+fn is_fullwidth_alnum(c: char) -> bool {
+    in_ranges(c, FULLWIDTH_ALNUM_RANGES)
+}
+
 /// Strips sentence/delimiter punctuation from a URL while preserving balanced
-/// parentheses and square brackets (e.g. Wikipedia and Markdown links).
+/// parentheses and square brackets (e.g. Wikipedia and Markdown links). A `%` at
+/// the very end is not part of the address; a `%` before ASCII stays, as on `main`.
 fn trim_url_trailing(mut url: &str) -> &str {
     while let Some(last) = url.chars().next_back() {
         let strip = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '}' => true,
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '}' | '*' | '%' => true,
             ')' => {
                 let open = url.chars().filter(|&c| c == '(').count();
                 let close = url.chars().filter(|&c| c == ')').count();
@@ -1048,6 +1253,62 @@ fn looks_like_shell_continuation(block: &[&str], next: &str) -> bool {
             .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 
+/// Punctuation that always ends an address (issue #129), as (first, last) of each range.
+const PUNCTUATION_RANGES: &[(char, char)] = &[
+    ('\u{3001}', '\u{3004}'),
+    ('\u{3008}', '\u{3020}'),
+    ('\u{30FB}', '\u{30FB}'),
+    ('\u{3030}', '\u{3030}'),
+    ('\u{303D}', '\u{303F}'),
+    ('\u{2014}', '\u{2014}'),
+    ('\u{2018}', '\u{201F}'),
+    ('\u{2026}', '\u{2026}'),
+    ('\u{FF01}', '\u{FF0F}'),
+    ('\u{FF1A}', '\u{FF20}'),
+    ('\u{FF3B}', '\u{FF40}'),
+    ('\u{FF5B}', '\u{FF65}'),
+];
+
+/// CJK letters, which end an address only after an ASCII letter or digit in the path.
+const CJK_LETTER_RANGES: &[(char, char)] = &[
+    ('\u{3005}', '\u{3007}'),
+    ('\u{3021}', '\u{3029}'),
+    ('\u{3031}', '\u{3035}'),
+    ('\u{3038}', '\u{303C}'),
+    ('\u{3041}', '\u{3096}'),
+    ('\u{309D}', '\u{309F}'),
+    ('\u{30A1}', '\u{30FA}'),
+    ('\u{30FC}', '\u{30FF}'),
+    ('\u{3105}', '\u{312F}'),
+    ('\u{3131}', '\u{318E}'),
+    ('\u{31A0}', '\u{31BF}'),
+    ('\u{3400}', '\u{4DBF}'),
+    ('\u{4E00}', '\u{9FFF}'),
+    ('\u{AC00}', '\u{D7A3}'),
+    ('\u{F900}', '\u{FAFF}'),
+    ('\u{FF66}', '\u{FF9F}'),
+    ('\u{20000}', '\u{2FA1F}'),
+];
+
+/// Full-width letters and digits: they count as CJK letters in a path, and no host has one.
+const FULLWIDTH_ALNUM_RANGES: &[(char, char)] = &[
+    ('\u{FF10}', '\u{FF19}'),
+    ('\u{FF21}', '\u{FF3A}'),
+    ('\u{FF41}', '\u{FF5A}'),
+];
+
+/// Combining marks and variation selectors: a browser shows them on the character
+/// before, so they make a host run hard to read (issue #129).
+const COMBINING_AND_SELECTOR_RANGES: &[(char, char)] = &[
+    ('\u{0300}', '\u{036F}'),
+    ('\u{1AB0}', '\u{1AFF}'),
+    ('\u{1DC0}', '\u{1DFF}'),
+    ('\u{20D0}', '\u{20FF}'),
+    ('\u{FE00}', '\u{FE0F}'),
+    ('\u{FE20}', '\u{FE2F}'),
+    ('\u{E0100}', '\u{E01EF}'),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1130,6 +1391,531 @@ mod tests {
         // Clicking outside the URL returns None.
         assert_eq!(detect_in_line(line, 0, cwd), None);
         assert_eq!(detect_in_line(line, line.len() - 1, cwd), None);
+    }
+
+    /// The URL that a click on `needle` in `line` opens, if any.
+    fn opened(line: &str, needle: &str) -> Option<String> {
+        let char_index = line[..line.find(needle).unwrap()].chars().count();
+        match detect_in_line(line, char_index, Path::new("/")) {
+            Some(LinkTarget::Url(url)) => Some(url),
+            _ => None,
+        }
+    }
+
+    /// One test for each row of the table in `docs/terminal-input-and-rendering.md`
+    /// (issue #129).
+    macro_rules! address_row {
+        ($name:ident, $line:expr, $needle:expr, $expected:expr) => {
+            #[test]
+            fn $name() {
+                assert_eq!(opened($line, $needle).as_deref(), $expected, "{:?}", $line);
+            }
+        };
+    }
+
+    address_row!(
+        row_01_space_then_cjk_full_stop,
+        "請看 https://example.com/x。",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_02_no_space_then_cjk_full_stop,
+        "請看https://example.com/x。",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_03_cjk_letters_after_ascii_letter,
+        "https://example.com/x請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_04_cjk_letters_after_complete_host,
+        "https://example.com請看",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_05_full_width_comma_then_cjk,
+        "https://example.com/x，請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_06_full_width_brackets,
+        "（https://example.com/x）",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_07_trailing_star,
+        "https://example.com/x*",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_08_lone_trailing_percent,
+        "https://example.com/x%",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_09_percent_encoded_stays_whole,
+        "https://example.com/%E4%B8%AD",
+        "example",
+        Some("https://example.com/%E4%B8%AD")
+    );
+    address_row!(
+        row_10_unencoded_cjk_path_stays_whole,
+        "https://zh.wikipedia.org/wiki/中文",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/中文")
+    );
+    address_row!(
+        row_11_cjk_after_underscore_stays_whole,
+        "https://zh.wikipedia.org/wiki/Python_語言",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/Python_語言")
+    );
+    address_row!(
+        row_12_cjk_query_value_stays_whole,
+        "https://example.com/?q=中文",
+        "example",
+        Some("https://example.com/?q=中文")
+    );
+    address_row!(
+        row_13_cjk_after_escape_ends,
+        "https://example.com/%E4%B8%AD文",
+        "example",
+        Some("https://example.com/%E4%B8%AD")
+    );
+    address_row!(
+        row_14_full_stop_inside_path_ends,
+        "https://example.com/a.b。",
+        "example",
+        Some("https://example.com/a.b")
+    );
+    address_row!(
+        row_15_full_stop_then_cjk,
+        "https://example.com/x。請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_16_unspaced_sentence_in_cjk_path_is_whole,
+        "https://zh.wikipedia.org/wiki/中文請看",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/中文請看")
+    );
+    address_row!(
+        row_17_bracket_after_slash_opens_the_site,
+        "https://example.com/「x」",
+        "example",
+        Some("https://example.com/")
+    );
+    address_row!(
+        row_18_cjk_in_host_without_dot_opens_nothing,
+        "https://x中.example/",
+        "example",
+        None
+    );
+    address_row!(
+        row_19_cjk_before_host_without_dot_opens_nothing,
+        "請看https://x中.example/",
+        "example",
+        None
+    );
+    address_row!(
+        row_23_localhost_with_port_is_complete,
+        "https://localhost:3000請看",
+        "localhost",
+        Some("https://localhost:3000")
+    );
+    address_row!(
+        row_24_longer_host_opens_nothing,
+        "https://example.com請看.tw",
+        "example",
+        None
+    );
+    address_row!(
+        row_25_userinfo_after_cut_opens_nothing,
+        "https://example.com請看@evil.example",
+        "example",
+        None
+    );
+    address_row!(
+        row_26_cut_inside_host_without_dot_opens_nothing,
+        "https://good。evil.com",
+        "good",
+        None
+    );
+    address_row!(
+        row_27_cjk_letter_after_ascii_letter_in_path,
+        "https://zh.wikipedia.org/wiki/C語言",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/C")
+    );
+    address_row!(
+        row_28_full_stop_right_after_complete_host,
+        "https://example.com。",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_29_percent_before_ascii_stays_whole,
+        "https://example.com/x%2",
+        "example",
+        Some("https://example.com/x%2")
+    );
+    address_row!(
+        row_30_full_width_letter_in_host_opens_nothing,
+        "https://ｅxample.com/",
+        "xample",
+        None
+    );
+    address_row!(
+        row_31_full_width_letter_in_path_belongs,
+        "https://example.com/ｘ",
+        "example",
+        Some("https://example.com/ｘ")
+    );
+    address_row!(
+        row_32_full_stop_in_host_then_host_opens_nothing,
+        "https://evil.com。google.com",
+        "evil",
+        None
+    );
+    address_row!(
+        row_33_full_width_at_in_host_then_host_opens_nothing,
+        "https://google.com＠evil.com/x",
+        "google",
+        None
+    );
+    address_row!(
+        row_34_full_stop_in_host_then_cjk_text,
+        "https://example.com。謝謝",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_35_full_width_comma_in_host_then_cjk_text,
+        "https://example.com，請看",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_36_small_full_stop_in_host_opens_nothing,
+        "https://evil﹒com",
+        "evil",
+        None
+    );
+    address_row!(
+        row_37_one_dot_leader_in_host_opens_nothing,
+        "https://evil․com",
+        "evil",
+        None
+    );
+    address_row!(
+        row_38_small_at_in_host_opens_nothing,
+        "https://evil﹫com",
+        "evil",
+        None
+    );
+    address_row!(
+        row_39_closing_bracket_before_cjk_in_markdown,
+        "[文](https://example.com/x)請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_40_closing_bracket_before_cjk,
+        "(https://example.com/x)請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_41_balanced_pair_before_cjk_stays_whole,
+        "https://zh.wikipedia.org/wiki/A_(B)中文",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/A_(B)中文")
+    );
+    address_row!(
+        row_42_lone_percent_before_cjk,
+        "https://example.com/x%請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_43_white_corner_bracket,
+        "https://example.com/x』",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_44_black_lenticular_bracket,
+        "https://example.com/x】",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_45_full_width_semicolon,
+        "https://example.com/x；",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_46_full_width_exclamation,
+        "https://example.com/x！",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_47_full_width_question_mark,
+        "https://example.com/x？",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_48_full_width_colon,
+        "https://example.com/x：",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_49_ideographic_full_stop_in_path,
+        "https://example.com/x。",
+        "example",
+        Some("https://example.com/x")
+    );
+
+    address_row!(
+        row_50_full_stop_then_host_then_full_stop_opens_nothing,
+        "https://good.com。evil。com",
+        "good",
+        None
+    );
+    address_row!(
+        row_51_full_stop_then_full_width_dot_opens_nothing,
+        "https://good.com。evil．com/x",
+        "good",
+        None
+    );
+    address_row!(
+        row_52_two_full_width_dots_then_host_opens_nothing,
+        "https://good.com．．evil.com",
+        "good",
+        None
+    );
+    address_row!(
+        row_53_full_width_at_cut_then_full_stop_opens_nothing,
+        "https://good.com＠evil。com",
+        "good",
+        None
+    );
+    address_row!(
+        row_54_full_width_at_before_cjk_opens_nothing,
+        "https://example.com＠請看",
+        "example",
+        None
+    );
+    address_row!(
+        row_55_full_stops_around_cjk_text_open_the_host,
+        "https://example.com。請看。謝謝",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_56_full_stop_then_cjk_text_with_ascii_letters_opens_the_host,
+        "https://example.com。支援API。謝謝",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_57_full_width_colon_then_cjk_text_opens_the_host,
+        "https://example.com：請看",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_58_percent_before_ascii_in_path_stays_whole,
+        "https://example.com/users/%d",
+        "example",
+        Some("https://example.com/users/%d")
+    );
+    address_row!(
+        row_59_percent_between_ascii_letters_stays_whole,
+        "https://example.com/a%b",
+        "example",
+        Some("https://example.com/a%b")
+    );
+    address_row!(
+        row_60_full_width_letters_after_full_stop_open_nothing,
+        "https://good.com。ｅvil。ｃｏｍ",
+        "good",
+        None
+    );
+    address_row!(
+        row_61_full_width_digits_after_full_stop_open_nothing,
+        "https://example.com。１２３",
+        "example",
+        None
+    );
+    address_row!(
+        row_62_percent_after_full_stop_opens_nothing,
+        "https://example.com。%65vil",
+        "example",
+        None
+    );
+    address_row!(
+        row_63_hyphen_after_full_stop_opens_nothing,
+        "https://example.com。-evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_64_underscore_after_full_stop_opens_nothing,
+        "https://example.com。_evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_65_tilde_after_full_stop_opens_nothing,
+        "https://example.com。~evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_66_soft_hyphen_after_full_stop_opens_nothing,
+        "https://example.com。\u{AD}evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_67_zero_width_space_after_full_stop_opens_nothing,
+        "https://example.com。\u{200B}evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_68_combining_mark_after_full_stop_opens_nothing,
+        "https://example.com。\u{301}evil",
+        "example",
+        None
+    );
+    address_row!(
+        row_69_closing_punctuation_after_full_stop_ends_the_host,
+        "https://example.com。」evil.com",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_70_cjk_text_after_full_stop_accepted_limit,
+        "https://example.com。公司",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_71_ascii_words_after_full_stop_known_limit,
+        "https://example.com。API 文件",
+        "example",
+        None
+    );
+    address_row!(
+        row_72_latin_letter_after_full_stop_known_limit,
+        "https://example.com。évil",
+        "example",
+        None
+    );
+
+    #[test]
+    fn after_a_host_separator_only_cjk_text_or_punctuation_may_follow() {
+        // Each separator, the cut one included, followed by every visible ASCII
+        // character and every full-width character from U+FF01 to U+FF5E, then `vil`.
+        // Only the punctuation that ends an address, and `<`, `>`, `"` and a
+        // backquote, may come next; a separator after a separator is judged by its
+        // own next character, so it is never the one that opens.
+        let mut next_chars: Vec<char> = (0x21u8..=0x7E).map(char::from).collect();
+        next_chars.extend((0xFF01u32..=0xFF5E).filter_map(char::from_u32));
+        for &separator in HOST_SEPARATOR_CUTS {
+            for &next in &next_chars {
+                let line = format!("https://good.com{separator}{next}vil");
+                let opens = if separator == '\u{FF20}' || HOST_SEPARATOR_CUTS.contains(&next) {
+                    false
+                } else if next.is_ascii() {
+                    matches!(next, '<' | '>' | '"' | '`')
+                } else {
+                    !matches!(
+                        next as u32,
+                        0xFF10..=0xFF19 | 0xFF21..=0xFF3A | 0xFF41..=0xFF5A
+                    )
+                };
+                let expected = opens.then(|| "https://good.com".to_owned());
+                assert_eq!(opened(&line, "good"), expected, "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_cjk_text_after_a_url_opens_nothing() {
+        let line = "https://example.com/x。請看";
+        let at = line.chars().position(|c| c == '請').unwrap();
+        assert_eq!(detect_in_line(line, at, Path::new("/")), None);
+    }
+
+    #[test]
+    fn a_line_of_many_addresses_is_read_in_one_pass_up_to_the_click() {
+        // Each address was searched again from its start, so the time grew with
+        // the square of the count. A click on the last one must take well under a
+        // second; the bound is loose on purpose.
+        let line = "https://a.example/x ".repeat(30_000);
+        let at = line.rfind("https").unwrap() + 3;
+        let char_index = line[..at].chars().count();
+        let started = std::time::Instant::now();
+        let target = detect_in_line(&line, char_index, Path::new("/"));
+        assert_eq!(target, url("https://a.example/x"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_line_of_many_closing_brackets_before_cjk_text_is_read_in_one_pass() {
+        // Each closing bracket counted the whole address again, so the time grew
+        // with the square of its length. A click on the last character must take
+        // well under a second; the bound is loose on purpose.
+        let line = format!("https://a.example/{}", "(a)中".repeat(80_000));
+        let char_index = line.chars().count() - 1;
+        let started = std::time::Instant::now();
+        let target = detect_in_line(&line, char_index, Path::new("/"));
+        assert_eq!(target, url(&line));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_ranges_of_the_rule_hold_their_first_and_last_character() {
+        for (first, last) in PUNCTUATION_RANGES.iter().copied() {
+            assert!(is_wide_punctuation(first), "{first:?}");
+            assert!(is_wide_punctuation(last), "{last:?}");
+        }
+        for (first, last) in CJK_LETTER_RANGES.iter().copied() {
+            assert!(is_cjk_letter(first), "{first:?}");
+            assert!(is_cjk_letter(last), "{last:?}");
+        }
+        for (first, last) in FULLWIDTH_ALNUM_RANGES.iter().copied() {
+            assert!(is_fullwidth_alnum(first), "{first:?}");
+            assert!(is_fullwidth_alnum(last), "{last:?}");
+        }
+    }
+
+    #[test]
+    fn kana_middle_dot_is_punctuation_and_long_vowel_mark_is_a_letter() {
+        assert!(is_wide_punctuation('・'));
+        assert!(!is_cjk_letter('・'));
+        assert!(is_cjk_letter('ー'));
+        assert!(!is_wide_punctuation('ー'));
+        for letter in ['々', '〆', '〇'] {
+            assert!(is_cjk_letter(letter), "{letter}");
+        }
     }
 
     #[test]
@@ -1736,6 +2522,50 @@ mod tests {
         let snap = crate::terminal::snapshot_from_vt(40, 3, vt.as_bytes());
         assert_eq!(snap.links.len(), 1);
         assert_eq!(linked_url(&snap, 0), None);
+    }
+
+    #[test]
+    fn a_plain_address_before_a_cjk_full_stop_opens_without_a_space() {
+        let tab = still(60, 4, "請看https://example.com/x。");
+        assert_eq!(click(&tab, 0, 14), url("https://example.com/x"));
+    }
+
+    #[test]
+    fn an_osc_link_to_an_address_with_cjk_letters_opens_it_whole() {
+        let u = "https://zh.wikipedia.org/wiki/C語言";
+        let tab = still(60, 4, &osc(u, u));
+        assert_eq!(click(&tab, 0, 3), url(u));
+    }
+
+    #[test]
+    fn a_cut_on_a_wrapped_row_opens_the_address_up_to_it() {
+        // The first row ends with the "a" of the address, and the CJK text that
+        // cuts it starts the next row: the cut falls exactly on the wrap.
+        let tab = still(21, 4, "https://example.com/a請看");
+        assert_eq!(tab.snapshot().row_text(1).chars().next(), Some('請'));
+        assert_eq!(click(&tab, 0, 5), url("https://example.com/a"));
+        assert_eq!(click(&tab, 1, 0), None);
+    }
+
+    #[test]
+    fn a_cjk_letter_after_an_osc_link_does_not_stop_it() {
+        let u = "https://example.com/x";
+        let tab = still(60, 4, &format!("{}請看", osc(u, u)));
+        assert_eq!(click(&tab, 0, 3), url(u));
+    }
+
+    #[test]
+    fn a_cjk_full_stop_after_an_osc_link_is_not_part_of_it() {
+        let u = "https://example.com/x";
+        let tab = still(60, 4, &format!("請看{}。", osc(u, u)));
+        assert_eq!(click(&tab, 0, 6), url(u));
+    }
+
+    #[test]
+    fn an_osc_link_whose_destination_ends_in_a_cjk_full_stop_is_not_opened() {
+        let u = "https://example.com/x。";
+        let tab = still(60, 4, &osc(u, u));
+        assert_eq!(click(&tab, 0, 3), None);
     }
 
     #[test]
