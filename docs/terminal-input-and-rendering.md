@@ -13,10 +13,12 @@ Hangar renders a transparent `terminal-screen` overlay (`Role::Group`, `tab_inde
   - `http://` / `https://` URLs (trimming trailing sentence punctuation while keeping balanced `()` / `[]`) via non-blocking `/usr/bin/open` (reaped on a background thread). An address ends where the rules below say, so the address that opens is the drawn text up to that point:
     - **Punctuation always ends an address**: CJK symbols and punctuation (U+3001–U+3004, U+3008–U+3020, U+30FB, U+3030, U+303D–U+303F), the em dash (U+2014), quotes (U+2018–U+201F), the ellipsis (U+2026) and full-width punctuation (U+FF01–U+FF0F, U+FF1A–U+FF20, U+FF3B–U+FF40, U+FF5B–U+FF65). Ideographic space (U+3000) ends it as whitespace already. `々 〆 〇 ー` are letters, not punctuation.
     - **CJK letters** (Han, kana, Hangul, bopomofo, halfwidth kana) and **full-width letters and digits** (U+FF10–U+FF19, U+FF21–U+FF3A, U+FF41–U+FF5A) count as CJK text. In a path or query, CJK text ends an address when it directly follows an ASCII letter or digit (`https://example.com/x請看` opens `https://example.com/x`). Otherwise it belongs to the address.
-    - **In the host** (before the first `/`, `?` or `#`) a cut is made only when the host before it is complete: a name with a dot whose last label is two or more ASCII letters, or `localhost`, or an IPv4 address, each with an optional port. So `https://example.com請看` opens `https://example.com`, and `https://localhost:3000請看` opens `https://localhost:3000`. A host without a dot (`https://x中.example/`, `https://good。evil.com`) opens nothing, because a cut there could reach another host. A full-width letter or digit in a host opens nothing. A cut at CJK text in a host also opens nothing when the text after the cut, up to the next blank or punctuation, contains `.`, `/`, `:` or `@` (`https://example.com請看.tw`, `https://example.com請看@evil.example`), because the address may go on longer.
+    - **In the host** (before the first `/`, `?` or `#`) a cut is made only when the host before it is complete: a name with a dot whose last label is two or more ASCII letters, or `localhost`, or an IPv4 address, each with an optional port. So `https://example.com請看` opens `https://example.com`, and `https://localhost:3000請看` opens `https://localhost:3000`. A host without a dot (`https://x中.example/`, `https://good。evil.com`) opens nothing, because a cut there could reach another host. A full-width letter or digit in a host opens nothing. The full stops and separators U+3002, U+FF0E, U+FF61, U+FF0F, U+FF1A and U+FF20 cut a host like the ASCII ones do, but only when no `.`, `/`, `:` or `@` follows them up to the next blank or punctuation (`https://evil.com。google.com` and `https://google.com＠evil.com/x` open nothing; `https://example.com。謝謝` opens `https://example.com`). U+FE52, U+FE6B and U+2024 in a host open nothing. A cut at CJK text in a host also opens nothing when the text after the cut, up to the next blank or punctuation, contains `.`, `/`, `:` or `@` (`https://example.com請看.tw`, `https://example.com請看@evil.example`), because the address may go on longer.
+    - **A closing bracket with no opening one** (`)`, `]`, `}`) before CJK text ends the address before it: `[文](https://example.com/x)請看` and `(https://example.com/x)請看` open `https://example.com/x`. A balanced pair belongs to the address (`…/wiki/A_(B)`). A cut made by this rule is checked in the host the same way as any other cut there, so it never relaxes the host check.
     - **Otherwise CJK text belongs to the address**: after `/`, `?`, `&`, `=`, `#`, `-`, `_`, `.`, or after other CJK text. So `https://zh.wikipedia.org/wiki/中文` and `…/wiki/Python_語言` open whole, as does `%E4%B8%AD`.
-    - **Trailing `*`, and a lone trailing `%`** (or an incomplete `%X`), are not part of the address. `%E4%B8%AD` stays whole.
-    - **Known cost**: `https://zh.wikipedia.org/wiki/C語言` opens `https://zh.wikipedia.org/wiki/C`. It looks the same as a sentence after the address. Browsers copy such addresses percent-encoded, and those open whole.
+    - **Trailing `*`, and a lone trailing `%`** (or an incomplete `%X`), are not part of the address. So is a lone `%` before CJK text (`https://example.com/x%請看` opens `https://example.com/x`). `%E4%B8%AD` stays whole.
+    - **Cost**: the address is read in one pass from its start up to the click, so a line with many addresses costs in proportion to its length.
+    - **Known cost**: `https://zh.wikipedia.org/wiki/C語言` opens `https://zh.wikipedia.org/wiki/C`. It looks the same as a sentence after the address. Browsers copy such addresses percent-encoded, and those open whole. An OSC 8 link whose text and destination are both `https://zh.wikipedia.org/wiki/C語言` opens the whole address, which differs from the same address printed as plain text.
     - **Bracket after `/`**: `https://example.com/「x」` opens `https://example.com/`, because the bracket ends the address and the site the user sees is the one that opens.
     - **Cut on a wrapped row**: a cut may fall on the first column of a row that the terminal wrapped. The address is read from the joined row, so it opens the same as on one row.
     - **OSC 8 links** follow the same rules for the text around them. A link opens when its text is its destination and that destination is not itself ended by punctuation (`https://example.com/x。` as destination opens nothing).
@@ -55,8 +57,26 @@ Hangar renders a transparent `terminal-screen` overlay (`Role::Group`, `tab_inde
     | 29 | https://example.com/x%2 | https://example.com/x |
     | 30 | https://ｅxample.com/ | nothing |
     | 31 | https://example.com/ｘ | https://example.com/ｘ |
+    | 32 | https://evil.com。google.com | nothing |
+    | 33 | https://google.com＠evil.com/x | nothing |
+    | 34 | https://example.com。謝謝 | https://example.com |
+    | 35 | https://example.com，請看 | https://example.com |
+    | 36 | https://evil﹒com | nothing (U+FE52) |
+    | 37 | https://evil․com | nothing (U+2024) |
+    | 38 | https://evil﹫com | nothing (U+FE6B) |
+    | 39 | [文](https://example.com/x)請看 | https://example.com/x |
+    | 40 | (https://example.com/x)請看 | https://example.com/x |
+    | 41 | https://zh.wikipedia.org/wiki/A_(B)中文 | whole |
+    | 42 | https://example.com/x%請看 | https://example.com/x |
+    | 43 | https://example.com/x』 | https://example.com/x |
+    | 44 | https://example.com/x】 | https://example.com/x |
+    | 45 | https://example.com/x； | https://example.com/x |
+    | 46 | https://example.com/x！ | https://example.com/x |
+    | 47 | https://example.com/x？ | https://example.com/x |
+    | 48 | https://example.com/x： | https://example.com/x |
+    | 49 | https://example.com/x。 | https://example.com/x |
 
-    Each row has a test in `src/links.rs` (`row_01_…` to `row_31_…`, the OSC rows in the terminal tests). The decision is in issue #129.
+    Each row has a test in `src/links.rs` (`row_01_…` to `row_49_…`, the OSC rows in the terminal tests), and a test checks that a line of 30,000 addresses is read in one pass.. The decision is in issue #129.
   - Existing file paths (`path`, `path:line`, `path:line:col`, `file://`, or `KEY=path`, resolved relative to the live tab's `cwd`) via `/usr/bin/open`.
   - Claude Code `! <cmd>` blocks (the same blocks that have Run buttons: the whole command is in view), unwrapping and pasting them directly into the active terminal.
   - An address that the program broke over two rows itself (not a `WRAPLINE` wrap) is not opened, because the first row is only a part of it. The sign: the address ends its row within 4 columns of the right edge, and the next row is indented and goes on with one of `/ ? & = % #`. A broken address without these signs cannot be told apart from a whole one.
