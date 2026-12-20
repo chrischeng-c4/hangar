@@ -332,6 +332,13 @@ mod tests {
         }
     }
 
+    /// How the fallback test and the probe load a font file.
+    #[cfg(target_os = "macos")]
+    fn load_font_file(text: &mut surface_wgpu::TextSystem, path: &std::path::Path) {
+        text.add_font_file(path)
+            .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+    }
+
     /// Loads the fallback fonts and prints how much the private memory grew.
     /// `fallback_font_memory_growth` runs it in a process of its own, so that
     /// no other test adds to the number.
@@ -350,7 +357,7 @@ mod tests {
         for path in &paths {
             match mode.as_str() {
                 "copy" => text.add_font(std::fs::read(path).expect("read the font")),
-                _ => text.add_font_file(path).expect("map the font"),
+                _ => load_font_file(&mut text, path),
             }
         }
         let growth = phys_footprint().saturating_sub(before);
@@ -397,19 +404,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_font_memory_check_tells_a_copy_from_a_mapping() {
+    fn the_font_memory_check_sees_a_full_copy() {
         let limit = font_memory_limit();
-        let mapped = fallback_font_memory_growth("map");
         let copied = fallback_font_memory_growth("copy");
-        println!("limit {limit}, mapped {mapped}, copied {copied}");
-        assert!(mapped < limit, "mapped {mapped} bytes, limit {limit}");
         assert!(copied > limit, "copied {copied} bytes, limit {limit}");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn system_fallback_fonts_cover_tui_symbols_and_emoji_in_regular_and_bold() {
-        use std::time::Instant;
         use surface::{FontFamily, TextStyle};
         use surface_wgpu::TextSystem;
 
@@ -418,24 +421,22 @@ mod tests {
             text.add_font(font);
         }
 
-        let start = Instant::now();
         let fallback_paths = system_fallback_font_paths();
         assert!(
             !fallback_paths.is_empty(),
             "expected macOS system fallback font paths"
         );
         for path in &fallback_paths {
-            text.add_font_file(path)
-                .unwrap_or_else(|e| panic!("failed to mmap {}: {e}", path.display()));
+            load_font_file(&mut text, path);
         }
-        let elapsed = start.elapsed();
-        // Debug builds run unoptimized ttf-parser; keep a generous ceiling while
-        // still catching accidental full-file copies of 183 MB Apple Color Emoji.
+        // A full copy of a large font file, not a mapping, shows in the
+        // private memory. The time the loading takes depends on the machine.
+        let growth = fallback_font_memory_growth("map");
+        let limit = font_memory_limit();
         assert!(
-            elapsed.as_millis() < 250,
-            "loading {} fallback font files via mmap took {:?} (expected < 250ms)",
-            fallback_paths.len(),
-            elapsed
+            growth < limit,
+            "loading {} fallback font files added {growth} bytes of private memory (limit {limit})",
+            fallback_paths.len()
         );
 
         let tui_symbols = "⏵⏵ auto mode on ⏸ ⏺ ⎿ ✢ ✳ ✶ ✻ ✽ ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ✔ ✘ ❯";
