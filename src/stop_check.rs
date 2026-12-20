@@ -127,23 +127,26 @@ impl Hangar {
     /// The names of the tabs whose conversation could not be resumed. `unsure`
     /// are the sessions of which the look could not say what runs in them.
     pub(crate) fn not_resumable(&self, unsure: &[SessionId]) -> Missing {
-        let names = sessions_of(self)
-            .filter(|(_, s)| s.exit.is_none())
-            .filter_map(|(workspace, s)| {
-                let doubt = unsure.contains(&s.live?);
-                let without = s.claude_session_id.is_none();
-                let claude = s.program == Program::Claude;
-                ((claude && (without || doubt)) || (doubt && without)).then(|| {
-                    s.session_name
-                        .clone()
-                        .unwrap_or_else(|| workspace.to_owned())
-                })
-            })
-            .collect();
-        Missing {
-            names,
+        let mut missing = Missing {
+            names: Vec::new(),
             doubt: false,
+        };
+        for (workspace, s) in sessions_of(self).filter(|(_, s)| s.exit.is_none()) {
+            let Some(live) = s.live else {
+                continue;
+            };
+            let unsure = unsure.contains(&live);
+            let without = s.claude_session_id.is_none();
+            let claude = s.program == Program::Claude;
+            if (claude && (without || unsure)) || (unsure && without) {
+                missing.doubt |= !without;
+                let name = s.session_name.clone();
+                missing
+                    .names
+                    .push(name.unwrap_or_else(|| workspace.to_owned()));
+            }
         }
+        missing
     }
 
     /// How many saved tabs resume a conversation, and how many do not.
@@ -179,19 +182,22 @@ pub(crate) fn settle((state, set_state): Shared, sessions: &Rc<Sessions>, owner:
 
 /// The line that names the conversations, in Chinese.
 pub(crate) fn missing_line_zh(missing: &Missing) -> Option<String> {
-    let names = &missing.names;
     const NAMED: usize = 3;
+    let names = &missing.names;
     let count = names.len();
     if count == 0 {
         return None;
     }
     let mut list = names[..count.min(NAMED)].join("、");
     if count > NAMED {
-        list.push_str(&format!(" 等 {} 個", count - NAMED));
+        list.push_str(&format!("，另外還有 {} 個", count - NAMED));
     }
-    Some(format!(
-        "{count} 個 Claude 對話沒有存到 id，無法自動接回：{list}。"
-    ))
+    let why = if missing.doubt {
+        "可能無法自動接回"
+    } else {
+        "沒有存到 id，無法自動接回"
+    };
+    Some(format!("{count} 個 Claude 對話{why}：{list}。"))
 }
 
 /// The line of a question, in English.
@@ -203,7 +209,7 @@ pub(crate) fn line_en(check: &Check) -> Option<(String, Color)> {
         )),
         Check::Clean => None,
         Check::Missing(missing) => {
-            crate::restart_claude::missing_line(&missing.names).map(|line| (line, WAITING))
+            crate::restart_claude::missing_line(missing).map(|line| (line, WAITING))
         }
         Check::Failed => Some((
             "Hangar could not check the Claude conversations. Some may not be resumed automatically."

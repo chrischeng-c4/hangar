@@ -216,7 +216,9 @@ fn app_with(
                     Ok(names) if names.is_empty() => Check::Clean,
                     Ok(names) => Check::Missing(Missing {
                         names,
-                        doubt: false,
+                        // The file cannot say why a tab is listed, and
+                        // a listed tab may have an id.
+                        doubt: true,
                     }),
                     Err(err) => {
                         eprintln!("hangar: could not check the Claude sessions: {err}");

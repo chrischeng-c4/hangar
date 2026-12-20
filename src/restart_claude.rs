@@ -1,20 +1,28 @@
 //! What a restart or a stop would take from the user: the tabs that end with
 //! the window, and the Claude conversations that could not be resumed (#125).
 
+use crate::stop_check::Missing;
+
 /// The warning line of the stop confirmation, when some id is missing.
-pub(crate) fn missing_line(names: &[String]) -> Option<String> {
+pub(crate) fn missing_line(missing: &Missing) -> Option<String> {
     const NAMED: usize = 3;
+    let names = &missing.names;
     let count = names.len();
-    let head = match count {
+    let (noun, have) = match count {
         0 => return None,
-        1 => "1 Claude conversation has no saved id and".to_owned(),
-        n => format!("{n} Claude conversations have no saved id and"),
+        1 => ("conversation", "has"),
+        _ => ("conversations", "have"),
+    };
+    let why = if missing.doubt {
+        "may not be resumed automatically".to_owned()
+    } else {
+        format!("{have} no saved id and cannot be resumed automatically")
     };
     let mut list = names[..count.min(NAMED)].join(", ");
     if count > NAMED {
         list.push_str(&format!(" and {} more", count - NAMED));
     }
-    Some(format!("{head} cannot be resumed automatically: {list}."))
+    Some(format!("{count} Claude {noun} {why}: {list}."))
 }
 
 /// The tabs that end when the window closes.
@@ -49,13 +57,16 @@ pub(crate) fn would_end(daemon: bool, live: usize, private: usize) -> WouldEnd {
 mod tests {
     use super::*;
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|name| (*name).to_owned()).collect()
+    fn names(list: &[&str]) -> Missing {
+        Missing {
+            names: list.iter().map(|name| (*name).to_owned()).collect(),
+            doubt: false,
+        }
     }
 
     #[test]
     fn the_line_names_up_to_three_and_counts_the_rest() {
-        assert_eq!(missing_line(&[]), None);
+        assert_eq!(missing_line(&names(&[])), None);
         assert_eq!(
             missing_line(&names(&["a"])).unwrap(),
             "1 Claude conversation has no saved id and cannot be resumed automatically: a."

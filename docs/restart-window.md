@@ -186,7 +186,10 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
 - **Claude conversations without a saved id.** Before anything stops tabs, the window looks for the Claude sessions again and saves what it finds (`claude_scan`). Approved by the user on 2026-12-20: artboards `Restart-stop-all-checking`, `Restart-stop-all-check-failed`, `Restart-quit-stop-checking`, `Restart-quit-stop-check-failed` and their copy.
   - The check takes at most 5 s. The window stays usable, the stop button cannot be pressed, *Cancel* works, and a second press starts no second check.
   - ⌘Q *全部停止並離開*: with nothing wrong, the stop goes on by itself. A restart that would end tabs uses the same lines in its own dialog.
-  - Some conversations cannot be resumed: the dialog names at most three and waits. English (update): *N Claude conversations have no saved id and cannot be resumed automatically: a, b, c and M more.* Chinese (⌘Q, would end): 「N 個 Claude 對話沒有存到 id，無法自動接回：A、B、C 等 M 個。」, button 「仍要全部停止」. *M* is the number of names left out.
+  - Some conversations cannot be resumed: the dialog names at most three and waits, with the button 「仍要全部停止」 (⌘Q, would end). *M* is the number of names left out.
+    - All listed tabs have no saved id: *N Claude conversations have no saved id and cannot be resumed automatically: a, b, c and M more.* (approved) / 「N 個 Claude 對話沒有存到 id，無法自動接回：A、B、C，另外還有 M 個。」
+    - A listed tab has a saved id that the scan is unsure of, and always on the upgrade screen, which gets only the names: *N Claude conversations may not be resumed automatically: a.* / 「N 個 Claude 對話可能無法自動接回：A。」
+    - The second pair and the Chinese「另外還有 M 個」ending are **not yet approved by the user**; to be confirmed before the release is installed.
   - The check timed out or could not ask: *Hangar could not check the Claude conversations. Some may not be resumed automatically.* / 「無法確認 Claude 對話，有些可能無法自動接回。」. The user decides.
   - A click on the button checks again. It goes on when nothing is wrong or the answer is the one already shown; otherwise it shows the new answer.
   - In the running window this is `Sessions::begin_claude_scan`; each changed tab is applied as after a wake before anything is saved or stopped. A tab counts as not resumable when it runs Claude and has no saved id, or the scan is unsure of it.
