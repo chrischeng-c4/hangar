@@ -136,6 +136,9 @@ struct Fake {
     no_list: bool,
     /// The read of this process fails.
     unreadable: Option<u32>,
+    /// macOS hides the environment of this process. Said here, because a Mac
+    /// without System Integrity Protection, as in CI, shows all of them.
+    hides: Option<u32>,
     /// This process has ended by the time it is read.
     ends: Option<u32>,
 }
@@ -164,7 +167,11 @@ impl Table for Fake {
         if self.unreadable == Some(pid) || self.ends == Some(pid) {
             None
         } else {
-            Mac.launch(pid)
+            let mut found = Mac.launch(pid)?;
+            if self.hides == Some(pid) {
+                found.rush_dir = Environment::Hidden;
+            }
+            Some(found)
         }
     }
 }
@@ -183,13 +190,13 @@ impl Other {
     }
 
     /// Waits until the system shows its arguments with `word`, and its
-    /// environment as `shown` says: `/usr/bin/python3` is a program of macOS
-    /// that starts the real one.
-    fn started(self, word: &str, shown: bool) -> Self {
+    /// with `env` also its environment: `/usr/bin/python3` is a program of
+    /// macOS that starts the real one, whose environment can be read.
+    fn started(self, word: &str, env: bool) -> Self {
         let until = Instant::now() + Duration::from_secs(20);
         while !Mac.launch(self.0.id()).is_some_and(|l| {
             l.args.iter().any(|a| a.to_string_lossy().contains(word))
-                && (l.rush_dir != Environment::Hidden) == shown
+                && (!env || l.rush_dir != Environment::Hidden)
         }) {
             assert!(Instant::now() < until, "it did not start");
             thread::sleep(Duration::from_millis(10));
@@ -384,21 +391,40 @@ fn a_program_that_still_uses_the_folder_leaves_it_running() {
 #[test]
 fn a_hidden_environment_is_counted_and_says_nothing() {
     let mut daemon = Daemon::start(json!({}));
-    // macOS hides the environment of its own programs.
     let system = Other::start(
         Command::new("/bin/sleep")
             .arg("60")
             .env("RUSH_DAEMON_DIR", &daemon.dir),
     )
     .started("60", false);
-    assert_eq!(
-        Mac.launch(system.0.id()).unwrap().rush_dir,
-        Environment::Hidden
-    );
-    let report = stop(&daemon.dirs(), &Mac, WAITS);
+    let fake = Fake {
+        hides: Some(system.0.id()),
+        ..Fake::default()
+    };
+    let report = stop(&daemon.dirs(), &fake, WAITS);
     assert_eq!(report.stopped, Stopped::Stopped);
     assert!(report.hidden >= 1);
     assert!(daemon.ends());
+}
+
+#[test]
+fn only_the_folder_is_taken_from_what_a_process_was_started_with() {
+    let parse = |tail: &[u8]| {
+        let mut buffer = 2i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(b"/bin/sh\0\0\0sh\0-c\0");
+        buffer.extend_from_slice(tail);
+        let launch = parse_launch(&buffer).unwrap();
+        assert_eq!(launch.args, ["sh", "-c"]);
+        launch.rush_dir
+    };
+    // As macOS gives it for its own programs.
+    assert_eq!(parse(b""), Environment::Hidden);
+    assert_eq!(parse(b"\0"), Environment::Hidden);
+    assert_eq!(parse(b"TOKEN=x\0\0"), Environment::Shown(None));
+    assert_eq!(
+        parse(b"TOKEN=x\0RUSH_DAEMON_DIR=/a b\0\0RUSH_DAEMON_DIR=/no\0"),
+        Environment::Shown(Some("/a b".into()))
+    );
 }
 
 #[test]
