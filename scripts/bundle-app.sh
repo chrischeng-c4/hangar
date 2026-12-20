@@ -687,10 +687,21 @@ read_pair_file() {
     [[ "$PAIR_COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "rush.pair has no full commit id"
 }
 
+# The proxy and certificate settings that git needs behind a proxy. These are the only variables from the
+# caller's environment that reach git.
+RGIT_PASS=(http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY \
+    SSL_CERT_FILE SSL_CERT_DIR GIT_SSL_CAINFO)
+
 # Every git call of the Rush cache goes through here. The system and user configuration are not read,
 # and neither are the programs that a repository names: no hooks, no fsmonitor. No prompts.
 rgit() {
-    env -i PATH="$PATH" LANG=C \
+    local pass=() name
+    for name in "${RGIT_PASS[@]}"; do
+        if [[ -n "${!name+x}" ]]; then
+            pass+=("$name=${!name}")
+        fi
+    done
+    env -i PATH="$PATH" LANG=C ${pass[@]+"${pass[@]}"} \
         GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
         git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
 }
@@ -737,15 +748,35 @@ check_remote_tag() {
     esac
 }
 
+# Moves the stale lock of process $1 aside with a rename, and removes it only when it still names that
+# process. A lock that another install took meanwhile is put back; when that is not possible the
+# install stops, so that no lock is removed by mistake.
+take_over_stale_lock() {
+    local pid="$1" aside="$RUSH_CACHE_DIR/.lock-stale.$$"
+    mv "$RUSH_LOCK_DIR" "$aside" 2>/dev/null || return 1
+    if [[ "$(cat "$aside/pid" 2>/dev/null || true)" == "$pid" ]]; then
+        rm -rf "$aside"
+    elif [[ ! -e "$RUSH_LOCK_DIR" ]] && mv "$aside" "$RUSH_LOCK_DIR" 2>/dev/null; then
+        :
+    else
+        fail "the Rush cache lock changed while it was taken over; wait and try again"
+    fi
+}
+
 # Takes the lock of the Rush cache. A second install waits up to RUSH_LOCK_WAIT seconds, then stops with
-# a message. A lock whose process is gone is taken over.
+# a message. A lock whose process is gone is taken over. ps decides whether a process is gone: kill -0
+# fails for a process of another account too, so it cannot tell the two apart. ps exits 1 only when
+# no such process exists; any other failure counts as alive.
 acquire_rush_lock() {
-    local waited=0 pid
+    local waited=0 pid ps_status
     RUSH_LOCK_DIR="$RUSH_CACHE_DIR/.lock"
     while ! mkdir "$RUSH_LOCK_DIR" 2>/dev/null; do
         pid="$(cat "$RUSH_LOCK_DIR/pid" 2>/dev/null || true)"
-        if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
-            rm -rf "$RUSH_LOCK_DIR"
+        ps_status=0
+        if [[ -n "$pid" ]]; then
+            ps -p "$pid" >/dev/null 2>&1 || ps_status=$?
+        fi
+        if [[ -n "$pid" && "$ps_status" -eq 1 ]] && take_over_stale_lock "$pid"; then
             continue
         fi
         if (( waited >= RUSH_LOCK_WAIT )); then
@@ -784,22 +815,27 @@ check_no_cargo_config() {
 }
 
 # Makes a new build folder at $RUSH_CACHE_DIR/work/rush from the cache and checks that its HEAD is commit $1.
-# The folder that an earlier run made is removed first. A folder that hangar did not make is refused.
+# The folder that an earlier run made is removed first. The folder is marked by .git/hangar-made, which git
+# status does not report. A folder without that mark, or a link in its place, is refused, and nothing is removed.
 make_work_folder() {
-    local commit="$1" work folder head changed
+    local commit="$1" work folder head
     work="$RUSH_CACHE_DIR/work"
     folder="$work/rush"
+    if [[ -L "$work" ]]; then
+        fail "$work is a link; remove it and try again"
+    fi
+    require_own_dir "$work"
     if [[ -L "$folder" ]]; then
         fail "$folder is a link; remove it and try again"
     fi
     if [[ -e "$folder" ]]; then
-        [[ -f "$work/.made-by-hangar" ]] || fail "$folder was not made by hangar; remove it and try again"
+        [[ -f "$folder/.git/hangar-made" && ! -L "$folder/.git/hangar-made" ]] \
+            || fail "$folder was not made by hangar; remove it and try again"
         rm -rf "$folder"
     fi
-    require_own_dir "$work"
-    : > "$work/.made-by-hangar"
     check_no_cargo_config "$folder"
     rgit clone -q --no-local --no-checkout --template= "$RUSH_BARE" "$folder" || fail "cannot make the build folder $folder"
+    : > "$folder/.git/hangar-made"
     rgit -C "$folder" checkout -q --detach "$commit" || fail "cannot check out $commit in $folder"
     head="$(rgit -C "$folder" rev-parse HEAD)" || fail "git rev-parse failed in $folder"
     [[ "$head" == "$commit" ]] || fail "$folder is at $head, not $commit"

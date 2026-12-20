@@ -25,6 +25,8 @@ Hangar 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
 5. 工作目錄的上層不可有 `.cargo/config.toml` 或 `.cargo/config`，否則停止（使用者自己的 `~/.cargo` 不在此限）。
 6. 用 `cargo build --locked` 建置，安裝前再以 `rush --version --json` 核對版本、commit、乾淨狀態與通訊協定版本。
 
+鎖在整個編譯期間都持有，第二個安裝等 60 秒（`HANGAR_RUSH_LOCK_WAIT`）後會停止並說明。cargo 編譯仍使用使用者自己的環境變數和 `~/.cargo/config.toml`。
+
 以上任一步失敗時，腳本在替換任何執行檔之前停止，並印出原因。已經抓取並核對過的 commit 不需要網路，直接使用；若網路不通又沒有已核對的 commit，安裝停止。
 
 用 `./scripts/bundle-app.sh --prepare-rush` 只執行第 1 至 4 步並印出資料夾路徑，不建置。
