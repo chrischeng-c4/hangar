@@ -2032,3 +2032,191 @@ fn a_program_started_while_the_lock_is_held_does_not_keep_it() {
     child.wait().unwrap();
     assert!(again.is_ok());
 }
+
+// ----- paths that no test reached --------------------------------------------
+
+#[test]
+fn an_old_file_that_cannot_be_used_is_said_and_stays() {
+    let sim = Sim::new();
+    write(&sim.old_file(), "{");
+    assert_eq!(sim.mover().start(&mut silent), Screen::FileUnreadable);
+    assert!(matches!(
+        sim.mover().move_in(true),
+        Err(Refusal::OldFile(_))
+    ));
+    assert_eq!(fs::read(sim.old_file()).unwrap(), b"{");
+
+    fs::remove_file(sim.old_file()).unwrap();
+    assert_eq!(sim.mover().start(&mut silent), Screen::FileMissing);
+    assert_eq!(sim.world().stops_received, 0);
+}
+
+#[test]
+fn a_window_that_runs_its_own_tabs_is_said() {
+    let sim = Sim::new();
+    sim.hang_up();
+    sim.world().end(hangard_pid());
+    sim.open_hangar();
+    assert_eq!(
+        sim.mover().start(&mut silent),
+        Screen::Found {
+            tabs: 4,
+            window: Window::OpenRunsTabs
+        }
+    );
+}
+
+#[test]
+fn a_file_written_after_the_check_is_read_again_before_it_is_set_aside() {
+    let sim = Sim::new();
+    sim.at(Step::SetAside, Edge::Before, |sim| {
+        let mut document = read_json(&sim.old_file());
+        document["font_size"] = json!(16.0);
+        write(&sim.old_file(), document.to_string());
+        true
+    });
+    let mut mover = sim.mover();
+    mover.start(&mut silent);
+    mover.check(&mut silent);
+    // Back to the first screen: the new content has not been checked.
+    let screen = mover.confirm(&mut silent);
+    assert!(matches!(screen, Screen::Found { .. }), "{screen:?}");
+    assert!(!sim.aside().exists());
+    assert_eq!(sim.world().stops_received, 0);
+}
+
+#[test]
+fn a_copy_that_cannot_be_written_leaves_the_old_file() {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    sim.at(Step::SetAside, Edge::Before, |sim| {
+        write(&sim.data().join("original"), "not a folder");
+        true
+    });
+    let screen = drive(&mut sim.mover());
+    assert!(matches!(screen, Screen::FailedBefore { .. }), "{screen:?}");
+    assert_eq!(fs::read(sim.old_file()).unwrap(), before);
+    assert_eq!(sim.world().stops_received, 0);
+}
+
+#[test]
+fn cancel_in_the_second_round_keeps_both_rounds_to_be_moved() {
+    let (sim, before) = opened_with_a_tab();
+    let mut mover = sim.mover();
+    assert!(matches!(mover.start(&mut silent), Screen::Confirm(_)));
+    assert_eq!(mover.cancel(), Screen::HangarOpened { tabs: 1 });
+    assert_eq!(sim.state()["step"], "commit");
+    assert!(sim.data().join("incoming/workspaces.json").exists());
+    drop(mover);
+    moved(&drive(&mut sim.mover()));
+    assert_all_kept(&sim, &before);
+}
+
+#[test]
+fn a_refused_stop_in_the_second_round_keeps_the_moved_tabs() {
+    let (sim, before) = opened_with_a_tab();
+    sim.world().on_stop = Some(OnStop::Refuse);
+    let screen = drive(&mut sim.mover());
+    assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    assert_eq!(sim.state()["step"], "commit");
+    assert!(!sim.old_file().exists() || sim.aside().exists());
+    sim.world().on_stop = None;
+    moved(&drive(&mut sim.mover()));
+    assert_all_kept(&sim, &before);
+}
+
+#[test]
+fn a_window_at_the_last_check_of_the_second_round_stops_nothing() {
+    let (sim, before) = opened_with_a_tab();
+    sim.at(Step::LastCheck, Edge::Before, |sim| {
+        sim.open_hangar();
+        true
+    });
+    let screen = drive(&mut sim.mover());
+    assert!(matches!(screen, Screen::HangarOpened { .. }), "{screen:?}");
+    assert_eq!(sim.world().stops_received, 1);
+    sim.close_hangar();
+    sim.hooks.lock().unwrap().clear();
+    moved(&drive(&mut sim.mover()));
+    assert_all_kept(&sim, &before);
+}
+
+#[test]
+fn a_new_background_program_without_a_tab_is_stopped_and_the_move_ends() {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    sim.at(Step::Commit, Edge::Before, |sim| {
+        {
+            let mut world = sim.world();
+            let program = sim.hangar_program();
+            world
+                .add(hangard_pid(), 1, &[&program, "daemon", "serve"])
+                .started_us = 7;
+            world.sessions.clear();
+            world.layout.clear();
+        }
+        sim.listen();
+        true
+    });
+    assert_eq!(drive(&mut sim.mover()), Screen::HangarOpened { tabs: 0 });
+    sim.hooks.lock().unwrap().clear();
+    moved(&sim.mover().start(&mut silent));
+    assert_eq!(sim.world().stops_received, 2);
+    assert_all_kept(&sim, &before);
+}
+
+#[test]
+fn move_back_says_why_it_cannot() {
+    let sim = Sim::new();
+    let refused = sim.mover().move_back();
+    assert!(
+        matches!(&refused, Err(Refusal::HangarRuns { tabs }) if tabs.len() == 4),
+        "{refused:?}"
+    );
+
+    let sim = Sim::new();
+    sim.hang_up();
+    sim.world().end(hangard_pid());
+    assert!(matches!(sim.mover().move_back(), Err(Refusal::OldFile(_))));
+
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    fs::remove_file(sim.aside()).unwrap();
+    for copy in fs::read_dir(sim.data().join("original")).unwrap() {
+        fs::remove_file(copy.unwrap().path()).unwrap();
+    }
+    let new = fs::read(sim.new_file()).unwrap();
+    assert!(matches!(sim.mover().move_back(), Err(Refusal::OldFile(_))));
+    assert_eq!(fs::read(sim.new_file()).unwrap(), new);
+}
+
+/// The real adapters, on temporary folders and on a child of this test.
+#[test]
+fn the_adapters_of_the_mac_answer_and_end_only_what_they_are_given() {
+    let sim = Sim::new();
+    let env = Env::of_this_mac(
+        &names::NEW,
+        &names::OLD,
+        true,
+        &sim.home(),
+        &sim.root.0.join("s"),
+        own_uid(),
+    )
+    .expect("two installations");
+    assert_eq!(env.program, format!("{}-preview", names::NEW.cli));
+    assert!(env.data.starts_with(sim.home()));
+    let missing = sim.home().join("not/yet/there");
+    assert!(env.disk.free(&missing).is_some_and(|free| free > 0));
+    assert!(env.disk.same_volume(&sim.home(), &missing));
+    assert!(env.clock.now() > SystemTime::UNIX_EPOCH);
+
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    env.signals.kill(child.id()).unwrap();
+    assert!(!child.wait().unwrap().success());
+    for pid in [0, 1] {
+        assert!(env.signals.kill(pid).is_err(), "{pid}");
+    }
+}
