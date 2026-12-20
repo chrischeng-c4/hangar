@@ -118,6 +118,8 @@ pub enum Edge {
 /// more is written and nothing is cleaned up.
 pub type Stops = Arc<dyn Fn(Step, Edge) -> bool + Send + Sync>;
 
+pub type Faults = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+
 /// Everything outside.
 #[derive(Clone)]
 pub struct Env {
@@ -137,6 +139,9 @@ pub struct Env {
     /// taken over, before anything starts a new one. It can take long.
     pub stop_rush: Arc<dyn Fn() -> Stopped + Send + Sync>,
     pub stops: Stops,
+    /// Asked before each write, sync and rename of the move: an error stands
+    /// for one of the disk.
+    pub fault: Faults,
     /// How long one request to a background program waits.
     pub answer_wait: Duration,
     /// How long a late answer is asked again.
@@ -264,7 +269,7 @@ pub enum Refusal {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Returned {
     /// Ids that are newer than those of the old file, to resume by hand.
-    pub newer: Vec<(String, String)>,
+    pub newer: Vec<Conversation>,
 }
 
 /// The holder of `move.lock`.
@@ -305,6 +310,7 @@ impl Env {
             disk: mac,
             stop_rush: Arc::new(move || crate::old_rush::stop_old_rush(&rush)),
             stops: trial_stops(),
+            fault: Arc::new(|| Ok(())),
             answer_wait: Duration::from_secs(3),
             answer_limit: Duration::from_secs(30),
         })
@@ -677,6 +683,13 @@ impl Mover {
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, id)| !known.contains(id))
+            .map(|(name, id)| Conversation {
+                tab_id: None,
+                name,
+                profile: crate::profiles::DEFAULT.to_owned(),
+                id,
+                answer: Resume::Unknown,
+            })
             .collect();
         let failed = |e: io::Error| Refusal::Failed(e.to_string());
         state.format = 1;
