@@ -1473,12 +1473,134 @@ mod tests {
         "example",
         Some("https://example.com/ｘ")
     );
+    address_row!(
+        row_32_full_stop_in_host_then_host_opens_nothing,
+        "https://evil.com。google.com",
+        "evil",
+        None
+    );
+    address_row!(
+        row_33_full_width_at_in_host_then_host_opens_nothing,
+        "https://google.com＠evil.com/x",
+        "google",
+        None
+    );
+    address_row!(
+        row_34_full_stop_in_host_then_cjk_text,
+        "https://example.com。謝謝",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_35_full_width_comma_in_host_then_cjk_text,
+        "https://example.com，請看",
+        "example",
+        Some("https://example.com")
+    );
+    address_row!(
+        row_36_small_full_stop_in_host_opens_nothing,
+        "https://evil﹒com",
+        "evil",
+        None
+    );
+    address_row!(
+        row_37_one_dot_leader_in_host_opens_nothing,
+        "https://evil․com",
+        "evil",
+        None
+    );
+    address_row!(
+        row_38_small_at_in_host_opens_nothing,
+        "https://evil﹫com",
+        "evil",
+        None
+    );
+    address_row!(
+        row_39_closing_bracket_before_cjk_in_markdown,
+        "[文](https://example.com/x)請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_40_closing_bracket_before_cjk,
+        "(https://example.com/x)請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_41_balanced_pair_before_cjk_stays_whole,
+        "https://zh.wikipedia.org/wiki/A_(B)中文",
+        "wikipedia",
+        Some("https://zh.wikipedia.org/wiki/A_(B)中文")
+    );
+    address_row!(
+        row_42_lone_percent_before_cjk,
+        "https://example.com/x%請看",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_43_white_corner_bracket,
+        "https://example.com/x』",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_44_black_lenticular_bracket,
+        "https://example.com/x】",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_45_full_width_semicolon,
+        "https://example.com/x；",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_46_full_width_exclamation,
+        "https://example.com/x！",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_47_full_width_question_mark,
+        "https://example.com/x？",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_48_full_width_colon,
+        "https://example.com/x：",
+        "example",
+        Some("https://example.com/x")
+    );
+    address_row!(
+        row_49_ideographic_full_stop_in_path,
+        "https://example.com/x。",
+        "example",
+        Some("https://example.com/x")
+    );
 
     #[test]
     fn a_click_on_cjk_text_after_a_url_opens_nothing() {
         let line = "https://example.com/x。請看";
         let at = line.chars().position(|c| c == '請').unwrap();
         assert_eq!(detect_in_line(line, at, Path::new("/")), None);
+    }
+
+    #[test]
+    fn a_line_of_many_addresses_is_read_in_one_pass_up_to_the_click() {
+        // Each address was searched again from its start, so the time grew with
+        // the square of the count. A click on the last one must take well under a
+        // second; the bound is loose on purpose.
+        let line = "https://a.example/x ".repeat(30_000);
+        let at = line.rfind("https").unwrap() + 3;
+        let char_index = line[..at].chars().count();
+        let started = std::time::Instant::now();
+        let target = detect_in_line(&line, char_index, Path::new("/"));
+        assert_eq!(target, url("https://a.example/x"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -2044,6 +2166,13 @@ mod tests {
     fn a_plain_address_before_a_cjk_full_stop_opens_without_a_space() {
         let tab = still(60, 4, "請看https://example.com/x。");
         assert_eq!(click(&tab, 0, 14), url("https://example.com/x"));
+    }
+
+    #[test]
+    fn an_osc_link_to_an_address_with_cjk_letters_opens_it_whole() {
+        let u = "https://zh.wikipedia.org/wiki/C語言";
+        let tab = still(60, 4, &osc(u, u));
+        assert_eq!(click(&tab, 0, 3), url(u));
     }
 
     #[test]
