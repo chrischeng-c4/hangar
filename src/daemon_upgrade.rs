@@ -18,7 +18,7 @@ use weave_reactive::{signal, ReadSignal, WriteSignal};
 
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
 use crate::look::*;
-use crate::stop_check::Check;
+use crate::stop_check::{Check, Missing};
 use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
 
 const WIDTH: f32 = 600.;
@@ -214,7 +214,10 @@ fn app_with(
                 }
                 let check = match found {
                     Ok(names) if names.is_empty() => Check::Clean,
-                    Ok(names) => Check::Missing(names),
+                    Ok(names) => Check::Missing(Missing {
+                        names,
+                        doubt: false,
+                    }),
                     Err(err) => {
                         eprintln!("hangar: could not check the Claude sessions: {err}");
                         Check::Failed
@@ -805,12 +808,12 @@ mod tests {
         ]);
         press(&mut harness, "upgrade-stop");
         until(&mut harness, |h| {
-            text_of(h).contains("cannot be resumed automatically: a.")
+            text_of(h).contains("may not be resumed automatically: a.")
         });
         press(&mut harness, "upgrade-dialog-confirm");
         // The answer changed: it is shown, and nothing stops.
         until(&mut harness, |h| {
-            text_of(h).contains("cannot be resumed automatically: a, b.")
+            text_of(h).contains("may not be resumed automatically: a, b.")
         });
         assert!(!reopened.get());
         press(&mut harness, "upgrade-dialog-confirm");

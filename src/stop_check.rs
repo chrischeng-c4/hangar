@@ -26,9 +26,17 @@ pub(crate) enum Check {
     /// Nothing is in the way.
     Clean,
     /// These conversations could not be resumed.
-    Missing(Vec<String>),
+    Missing(Missing),
     /// It timed out or could not ask. That does not say it is safe.
     Failed,
+}
+
+/// The conversations that could not be resumed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Missing {
+    pub(crate) names: Vec<String>,
+    /// Some of them have a saved id that may be the wrong one.
+    pub(crate) doubt: bool,
 }
 
 /// What waits for the look.
@@ -118,8 +126,8 @@ impl Hangar {
 
     /// The names of the tabs whose conversation could not be resumed. `unsure`
     /// are the sessions of which the look could not say what runs in them.
-    pub(crate) fn not_resumable(&self, unsure: &[SessionId]) -> Vec<String> {
-        sessions_of(self)
+    pub(crate) fn not_resumable(&self, unsure: &[SessionId]) -> Missing {
+        let names = sessions_of(self)
             .filter(|(_, s)| s.exit.is_none())
             .filter_map(|(workspace, s)| {
                 let doubt = unsure.contains(&s.live?);
@@ -131,7 +139,11 @@ impl Hangar {
                         .unwrap_or_else(|| workspace.to_owned())
                 })
             })
-            .collect()
+            .collect();
+        Missing {
+            names,
+            doubt: false,
+        }
     }
 
     /// How many saved tabs resume a conversation, and how many do not.
@@ -166,7 +178,8 @@ pub(crate) fn settle((state, set_state): Shared, sessions: &Rc<Sessions>, owner:
 }
 
 /// The line that names the conversations, in Chinese.
-pub(crate) fn missing_line_zh(names: &[String]) -> Option<String> {
+pub(crate) fn missing_line_zh(missing: &Missing) -> Option<String> {
+    let names = &missing.names;
     const NAMED: usize = 3;
     let count = names.len();
     if count == 0 {
@@ -189,8 +202,8 @@ pub(crate) fn line_en(check: &Check) -> Option<(String, Color)> {
             ON_SURFACE_VARIANT,
         )),
         Check::Clean => None,
-        Check::Missing(names) => {
-            crate::restart_claude::missing_line(names).map(|line| (line, WAITING))
+        Check::Missing(missing) => {
+            crate::restart_claude::missing_line(&missing.names).map(|line| (line, WAITING))
         }
         Check::Failed => Some((
             "Hangar could not check the Claude conversations. Some may not be resumed automatically."
@@ -205,7 +218,7 @@ pub(crate) fn line_zh(check: &Check) -> Option<(String, Color)> {
     match check {
         Check::Checking => Some(("正在確認 Claude 對話…".to_owned(), ON_SURFACE_VARIANT)),
         Check::Clean => None,
-        Check::Missing(names) => missing_line_zh(names).map(|line| (line, WAITING)),
+        Check::Missing(missing) => missing_line_zh(missing).map(|line| (line, WAITING)),
         Check::Failed => Some((
             "無法確認 Claude 對話，有些可能無法自動接回。".to_owned(),
             WAITING,
@@ -330,8 +343,8 @@ pub(crate) fn checked(state: Shared, sessions: &Rc<Sessions>, seq: u64, outcome:
     let check = match unsure {
         None => Check::Failed,
         Some(unsure) => match state.0.with(|h| h.not_resumable(&unsure)) {
-            names if names.is_empty() => Check::Clean,
-            names => Check::Missing(names),
+            missing if missing.names.is_empty() => Check::Clean,
+            missing => Check::Missing(missing),
         },
     };
     match &ask.then {

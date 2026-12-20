@@ -105,23 +105,40 @@ fn only_claude_tabs_without_a_certain_id_are_named() {
         tab(4, Some("d")),
         tab(5, None),
     ]);
-    assert_eq!(shown.not_resumable(&[]), ["home"]);
-    // Unsure: a Claude tab even with an id, and any tab without one.
-    assert_eq!(shown.not_resumable(&[4, 5]), ["home", "name-d", "home"]);
+    let named = |names: &[&str], doubt| Missing {
+        names: names.iter().map(|n| (*n).to_owned()).collect(),
+        doubt,
+    };
+    assert_eq!(shown.not_resumable(&[]), named(&["home"], false));
+    // Unsure without a saved id: it still has none.
+    assert_eq!(shown.not_resumable(&[5]), named(&["home", "home"], false));
+    // Unsure with a saved id: "no saved id" would not be true of it.
+    assert_eq!(shown.not_resumable(&[4]), named(&["home", "name-d"], true));
 }
 
 #[test]
 fn the_chinese_line_names_three_and_counts_the_rest() {
-    let names: Vec<String> = ["A", "B", "C", "D", "E"].map(str::to_owned).into();
-    assert_eq!(missing_line_zh(&[]), None);
+    let five = ["A", "B", "C", "D", "E"];
+    assert_eq!(missing_line_zh(&missing(&[], false)), None);
     assert_eq!(
-        missing_line_zh(&names[..2]).as_deref(),
+        missing_line_zh(&missing(&five[..2], false)).as_deref(),
         Some("2 個 Claude 對話沒有存到 id，無法自動接回：A、B。")
     );
     assert_eq!(
-        missing_line_zh(&names).as_deref(),
-        Some("5 個 Claude 對話沒有存到 id，無法自動接回：A、B、C 等 2 個。")
+        missing_line_zh(&missing(&five, false)).as_deref(),
+        Some("5 個 Claude 對話沒有存到 id，無法自動接回：A、B、C，另外還有 2 個。")
     );
+    assert_eq!(
+        missing_line_zh(&missing(&five[..2], true)).as_deref(),
+        Some("2 個 Claude 對話可能無法自動接回：A、B。")
+    );
+}
+
+fn missing(names: &[&str], doubt: bool) -> Missing {
+    Missing {
+        names: names.iter().map(|n| (*n).to_owned()).collect(),
+        doubt,
+    }
 }
 
 type Kept = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
@@ -208,7 +225,7 @@ fn a_clean_answer_lets_a_pressed_stop_go_on() {
 #[test]
 fn a_bad_answer_is_shown_and_nothing_stops() {
     for (outcome, check) in [
-        (done(&[1]), Check::Missing(vec!["name-a".to_owned()])),
+        (done(&[1]), Check::Missing(missing(&["name-a"], true))),
         (ScanOutcome::TimedOut, Check::Failed),
         (ScanOutcome::Unavailable, Check::Failed),
     ] {
@@ -296,8 +313,12 @@ fn the_update_question_shows_each_answer_in_english() {
             "Hangar could not check the Claude conversations. Some may not be resumed automatically.",
         ),
         (
-            Check::Missing(vec!["a".to_owned()]),
+            Check::Missing(missing(&["a"], false)),
             "1 Claude conversation has no saved id and cannot be resumed automatically: a.",
+        ),
+        (
+            Check::Missing(missing(&["a"], true)),
+            "1 Claude conversation may not be resumed automatically: a.",
         ),
     ] {
         let (harness, _, _) = open(asked(Stop::Update { tabs: 9 }, check, None));
