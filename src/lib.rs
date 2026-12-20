@@ -3123,6 +3123,11 @@ fn window(
             // tabs refresh on demand when switched back into view.
             if state.with(|hangar| hangar.shown_live() == Some(id)) {
                 live.refresh();
+                // The answer of a search can arrive with a wake.
+                let matched = live.search_count();
+                if state.with(|h| h.search_open && h.search_match != matched) {
+                    set_state.update(|h| h.search_match = matched);
+                }
             }
             if state.with(|h| h.panel.login == Some(id)) {
                 if let Some(exit) = live.exit() {
