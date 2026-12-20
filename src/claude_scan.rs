@@ -403,7 +403,6 @@ impl Scanner {
 ///
 /// `Ok` names the Claude tabs that still have no id: empty means that all are
 /// saved. `Err` says why nothing could be checked, which is not the same.
-#[allow(dead_code)] // The update screen calls it in a change of its own.
 pub(crate) fn save_claude_ids(
     socket: &Path,
     file: &Path,

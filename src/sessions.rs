@@ -557,7 +557,6 @@ impl Sessions {
     /// after `max`. The window applies each changed tab as after a wake before
     /// it saves or ends the shells; `TimedOut` and `Unavailable` do not say
     /// that the saved ids are right.
-    #[allow(dead_code)] // Closing and updating call it in a change of its own.
     pub(crate) fn begin_claude_scan(
         &self,
         max: Duration,
