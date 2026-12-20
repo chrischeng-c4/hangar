@@ -913,7 +913,9 @@ fn rush(places: &Places, version: &str) -> PathBuf {
 fn ready(path: &Path) {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
+        // `--version` ends at once and writes no file.
         match Command::new(path)
+            .arg("--version")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .spawn()

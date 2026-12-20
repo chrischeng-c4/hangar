@@ -681,8 +681,8 @@ pub fn old_runtime_dirs(home: &Path, tmp: &Path, channel: &str, uid: u32) -> Vec
 
 /// The folder to give to `--import-state`. `folders` says of each runtime
 /// folder whether its daemon ran and whether it stayed. A daemon that ran and
-/// is stopped wins, then one that stayed (the new one says `locked`), then the
-/// folder written last.
+/// is stopped wins, then one that stayed (the new one starts empty and says
+/// `locked`), then the folder written last.
 fn import_source(
     home: &Path,
     tmp: &Path,
