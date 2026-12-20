@@ -3429,7 +3429,7 @@ fn desks_are_paired_by_profile_not_by_place() {
         &sim.old_file(),
         serde_json::to_vec_pretty(&with_profiles(&sim, 0)).unwrap(),
     );
-    sim.at(Step::LastCheck, Edge::Before, |_| false);
+    sim.at(Step::StopRush, Edge::Before, |_| false);
     drive(&mut sim.mover());
     sim.hooks.lock().unwrap().clear();
     // The other file has the other profile selected: its desks come in the
@@ -3440,7 +3440,8 @@ fn desks_are_paired_by_profile_not_by_place() {
     theirs["selected"] = base["inactive"][0]["selected"].clone();
     theirs["workspaces"] = base["inactive"][0]["workspaces"].clone();
     theirs["inactive"] = json!([{
-        "profile": base["profile"].clone(),
+        "profile": { "id": "default", "name": "Default", "features": {}, "compact": false,
+                      "source": "native", "configured": true },
         "selected": base["selected"].clone(),
         "workspaces": base["workspaces"].clone()
     }]);
@@ -3448,8 +3449,9 @@ fn desks_are_paired_by_profile_not_by_place() {
     theirs["workspaces"][0]["tabs"][0]["session_name"] = "renamed".into();
     write(&sim.old_file(), serde_json::to_vec_pretty(&theirs).unwrap());
     let screen = sim.mover().start(&mut silent);
-    assert!(!matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
-    let document = read_json(&sim.old_file());
+    assert!(matches!(screen, Screen::Moved(_)), "{screen:?}");
+    // The file of Rusterm keeps both desks, each tab on its own profile.
+    let document = read_json(&sim.new_file());
     let text = document.to_string();
     assert!(text.contains("renamed"), "{text}");
     for desk in std::iter::once(&document).chain(document["inactive"].as_array().unwrap()) {
@@ -3476,11 +3478,19 @@ fn a_profile_that_only_the_other_file_has_is_added() {
 
 #[test]
 fn a_merge_that_is_not_valid_keeps_the_base_and_both_originals() {
-    let sim = set_aside_then(|_, document| document);
+    let sim = Sim::new();
+    write(
+        &sim.old_file(),
+        serde_json::to_vec_pretty(&with_profiles(&sim, 0)).unwrap(),
+    );
+    sim.at(Step::LastCheck, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
     let older = fs::read(sim.aside()).unwrap();
-    let mut theirs = with_profiles(&sim, 0);
-    // The same profile id with another name: the two desks cannot live in one file.
-    theirs["inactive"][0]["profile"]["name"] = "Default".into();
+    // Each file is valid; together two profiles would have the same name.
+    let mut theirs = read_json(&sim.aside());
+    theirs["inactive"][0]["profile"]["id"] = "fedcba9876543210fedcba9876543210".into();
+    theirs["workspaces"][0]["tabs"][0]["session_name"] = "by-hangar".into();
     write(&sim.old_file(), serde_json::to_vec_pretty(&theirs).unwrap());
     let newer = fs::read(sim.old_file()).unwrap();
     let screen = sim.mover().start(&mut silent);
@@ -3521,7 +3531,7 @@ fn a_place_without_conversations_never_gives_a_pin_to_a_tab_with_one() {
     sim.mover().start(&mut silent);
     let document = read_json(&sim.old_file());
     for tab in document["workspaces"][0]["tabs"].as_array().unwrap() {
-        if tab["claude_session_id"].is_string() {
+        if tab["claude_session_id"] == conversation(1) {
             assert_ne!(tab["session_name"], "shell-by-hangar", "{tab}");
             assert_ne!(tab["pinned"], json!(true), "{tab}");
         }

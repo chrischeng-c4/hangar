@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::claude_session;
@@ -667,6 +668,14 @@ impl Mover {
 
     /// The screen of a move that is under way and is not asked to go on.
     fn unfinished(&self, state: &State) -> Screen {
+        let before_the_stop = match state.step {
+            Step::SetAside | Step::LastCheck => true,
+            Step::StopSend => state.processes.is_empty(),
+            _ => false,
+        };
+        if before_the_stop {
+            return failed_before("the move did not go on");
+        }
         let found = self.find();
         if found.processes.is_none() {
             return failed_after("cannot list the processes");
@@ -1215,7 +1224,8 @@ impl Mover {
             return Ok(None);
         }
         if ours.valid() && !both.valid() {
-            return Err("the files cannot be merged".into());
+            // The base stays as it is; the file at the old place stays where it is.
+            return Ok(None);
         }
         Ok(Some(both))
     }
@@ -2231,10 +2241,9 @@ impl Mover {
                 // It is newer and has everything: it stays.
                 return Ok(());
             }
-            if base.valid() && !both.valid() {
-                return Err(io::Error::other("the files cannot be merged"));
-            }
-            if both != base {
+            // A merge that is not valid is not used: the base comes back as it
+            // is and the other file keeps a name of its own.
+            if both != base && !(base.valid() && !both.valid()) {
                 merged = Some(both);
             }
         }
@@ -2245,7 +2254,8 @@ impl Mover {
         if let Some(merged) = merged {
             let part = free_name(&folder.join(format!("{FILE}.restoring")));
             (self.env.fault)()?;
-            crate::store::write(&part, &merged)?;
+            let bytes = serde_json::to_vec_pretty(&for_the_old_app(&merged))?;
+            write_new(&part, &bytes)?;
             self.rename(&part, file)?;
         } else if aside.is_some() {
             self.rename(&original.set_aside, file)?;
@@ -2503,6 +2513,69 @@ fn push_displaced(saved: &mut Saved, at: TabRef, id: &str, proto: SavedTab) {
     desk.workspaces[at.workspace].tabs.push(tab);
 }
 
+/// The file as Hangar 0.6.2 reads it: version 1 and the fields of its `Saved`,
+/// and no others. Its `load` leaves a file of a higher version alone. A
+/// conversation that waits is written as the conversation of its tab, as 0.6.2
+/// had it. Inactive desks, the profile, `auth_source` and the waiting id stay in
+/// the file of Rusterm and in the original files.
+fn for_the_old_app(saved: &Saved) -> Value {
+    fn keep(value: &mut Value, allowed: &[&str]) {
+        if let Some(object) = value.as_object_mut() {
+            object.retain(|key, _| allowed.contains(&key.as_str()));
+        }
+    }
+    let desk = saved.default_desk();
+    let mut document = serde_json::json!({
+        "version": 1,
+        "selected": desk.selected,
+        "workspaces": serde_json::to_value(&desk.workspaces).unwrap_or_default(),
+    });
+    if let Some(size) = saved.font_size {
+        document["font_size"] = size.into();
+    }
+    if let Ok(sort) = serde_json::to_value(desk.workspace_sort) {
+        if desk.workspace_sort != crate::sort::SortOrder::default() {
+            document["workspace_sort"] = sort;
+        }
+    }
+    if !saved.features.is_default() {
+        document["features"] = serde_json::to_value(saved.features).unwrap_or_default();
+    }
+    if saved.inspector_open {
+        document["inspector_open"] = true.into();
+    }
+    for space in document["workspaces"].as_array_mut().into_iter().flatten() {
+        keep(
+            space,
+            &[
+                "name", "folder", "selected", "pinned", "tab_sort", "features", "tabs",
+            ],
+        );
+        for tab in space["tabs"].as_array_mut().into_iter().flatten() {
+            if tab["claude_session_id"].is_null() {
+                if let Some(waiting) = tab["waiting_claude_session_id"].as_str() {
+                    tab["claude_session_id"] = waiting.into();
+                }
+            }
+            keep(
+                tab,
+                &[
+                    "tab_id",
+                    "folder",
+                    "pinned",
+                    "claude_session_id",
+                    "session_name",
+                    "former_name",
+                    "last_status",
+                    "task_summary",
+                    "features",
+                ],
+            );
+        }
+    }
+    document
+}
+
 fn blank_like(proto: &SavedTab) -> SavedTab {
     let mut tab = proto.clone();
     tab.tab_id = None;
@@ -2540,17 +2613,15 @@ struct Slot {
 /// conversation id, then `tab_id`, then place. `other_newer` says that its
 /// names and its order win.
 fn merge(base: &mut Saved, other: &Saved, other_newer: bool) {
-    for at in 0..=other.inactive.len() {
-        let theirs = match at {
-            0 => &other.active,
-            n => &other.inactive[n - 1],
-        };
-        let place = if at <= base.inactive.len() { at } else { 0 };
-        let mine = match place {
-            0 => &mut base.active,
-            n => &mut base.inactive[n - 1],
-        };
-        merge_desk(mine, theirs, other_newer);
+    for theirs in std::iter::once(&other.active).chain(&other.inactive) {
+        let id = &theirs.profile.id;
+        if base.active.profile.id == *id {
+            merge_desk(&mut base.active, theirs, other_newer);
+        } else if let Some(mine) = base.inactive.iter_mut().find(|d| d.profile.id == *id) {
+            merge_desk(mine, theirs, other_newer);
+        } else {
+            base.inactive.push(theirs.clone());
+        }
     }
 }
 
@@ -2647,7 +2718,8 @@ fn merge_desk(mine: &mut SavedDesk, theirs: &SavedDesk, newer: bool) {
             .then(|| &slots[mine_w][*t].tab)
             .filter(|mine| {
                 mine.folder == tab.folder
-                    && (ids_in(tab).next().is_none() || ids_in(mine).next().is_none())
+                    && ids_in(tab).next().is_none()
+                    && ids_in(mine).next().is_none()
             })
             .map(|_| at);
         if let Some(at) = matched[n] {
@@ -2696,6 +2768,29 @@ fn merge_desk(mine: &mut SavedDesk, theirs: &SavedDesk, newer: bool) {
         let name = &theirs.workspaces[*w].name;
         let Some(to) = index_of(name) else { continue };
         let ids: Vec<&String> = ids_in(tab).collect();
+        // Every id sits in a tab already: the pin and the name go to that tab
+        // when it lacks them, and a name that it cannot take gets a tab.
+        if says_something(tab) && !ids.is_empty() && ids.iter().all(|id| known.contains(*id)) {
+            let host = slots
+                .iter()
+                .flatten()
+                .position(|slot| ids_in(&slot.tab).any(|have| ids.contains(&have)));
+            if let Some(host) = host {
+                let slot = slots.iter_mut().flatten().nth(host).expect("a host");
+                slot.tab.pinned |= tab.pinned;
+                match (&slot.tab.session_name, &tab.session_name) {
+                    (None, Some(_)) => slot.tab.session_name.clone_from(&tab.session_name),
+                    (Some(have), Some(name)) if have != name => {
+                        slots[to].push(Slot {
+                            tab: displaced_tab(tab, ids[0]),
+                            rank: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
         let wanted = if says_something(tab) {
             ids.is_empty() || ids.iter().any(|id| !known.contains(*id))
         } else {
@@ -2755,7 +2850,9 @@ fn merge_desk(mine: &mut SavedDesk, theirs: &SavedDesk, newer: bool) {
         });
     }
     for (w, list) in slots.into_iter().enumerate() {
-        mine.workspaces[w].tabs = list.into_iter().map(|slot| slot.tab).collect();
+        let space = &mut mine.workspaces[w];
+        space.tabs = list.into_iter().map(|slot| slot.tab).collect();
+        space.selected = space.selected.min(space.tabs.len().saturating_sub(1));
     }
     // The same workspaces: the order of the newer file. The selection follows
     // its workspace.
