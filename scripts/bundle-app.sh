@@ -45,6 +45,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/names.sh"
 
 if [[ -z "${HANGAR_DIR:-}" ]]; then
     if [[ -f "$SCRIPT_DIR/../Cargo.toml" ]] && grep -q 'name = "hangar"' "$SCRIPT_DIR/../Cargo.toml"; then
@@ -77,7 +78,7 @@ checkout_id() {
 # Rush comes from the pair in rush.pair (see docs/rush-upgrade.md). RUSH_DIR is only set for development.
 RUSH_DIR="${RUSH_DIR:-}"
 RUSH_REMOTE="${RUSH_REMOTE:-https://github.com/chrischeng-c4/rush.git}"
-RUSH_CACHE_DIR="${HANGAR_RUSH_CACHE:-$HOME/Library/Caches/hangar/rush}"
+RUSH_CACHE_DIR="${HANGAR_RUSH_CACHE:-$NAMES_CACHE_DIR/rush}"
 PAIR_FILE="$HANGAR_DIR/rush.pair"
 RUSH_STAGE_DIR=""
 RUSH_LOCK_FILE=""
@@ -90,21 +91,21 @@ PREPARE_RUSH=0
 APP_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$HANGAR_DIR/Cargo.toml" 2>/dev/null | head -n 1 || true)"
 APP_VERSION="${APP_VERSION:-0.2.0}"
 CHECKOUT_ID="$(checkout_id "$HANGAR_DIR")"
-HANGAR_TARGET_DIR="${HANGAR_TARGET_DIR:-/tmp/cargo-target/$CHECKOUT_ID}"
-RUSH_TARGET_DIR="${RUSH_TARGET_DIR:-/tmp/cargo-target/rush-for-$CHECKOUT_ID}"
+HANGAR_TARGET_DIR="${HANGAR_TARGET_DIR:-$NAMES_TARGET_ROOT/$CHECKOUT_ID}"
+RUSH_TARGET_DIR="${RUSH_TARGET_DIR:-$NAMES_TARGET_ROOT/$NAMES_RUSH_TARGET_PREFIX$CHECKOUT_ID}"
 CARGO_OFFLINE="${CARGO_OFFLINE:-1}"
-SIGN_IDENTITY_NAME="${HANGAR_SIGN_IDENTITY:-Hangar Local Signing}"
+SIGN_IDENTITY_NAME="${HANGAR_SIGN_IDENTITY:-$NAMES_SIGN_IDENTITY}"
 # Fixed code identifier for rush. Without it, codesign takes the staged file name (.rush.tmp.<pid>),
 # so the designated requirement changes with every install.
-RUSH_SIGN_IDENTIFIER="com.faberline.rush"
+RUSH_SIGN_IDENTIFIER="$NAMES_RUSH_SIGN_IDENTIFIER"
 
 ICON_ONLY_OUT=""
 SKIP_BUILD=0
 APP_ONLY=0
 STAGE_DIR=""
-APP_NAME="Hangar"
-APP_ID="com.faberline.hangar"
-EXECUTABLE="hangar"
+APP_NAME="$NAMES_MAIN_APP"
+APP_ID="$NAMES_MAIN_APP_ID"
+EXECUTABLE="$NAMES_MAIN_PROGRAM"
 PRINT_TARGET_DIRS=0
 PRINT_SIGN_IDENTITY=0
 SIGN_ONLY_PATH=""
@@ -113,9 +114,9 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --preview)
             APP_ONLY=1
-            APP_NAME="Hangar Preview"
-            APP_ID="com.faberline.hangar.preview"
-            EXECUTABLE="hangar-preview"
+            APP_NAME="$NAMES_PREVIEW_APP"
+            APP_ID="$NAMES_PREVIEW_APP_ID"
+            EXECUTABLE="$NAMES_PREVIEW_PROGRAM"
             shift
             ;;
         --app-only)
@@ -319,7 +320,7 @@ if [[ -z "$ICON_ONLY_OUT" ]]; then
     fi
 fi
 
-WORK_TMP="$(mktemp -d /tmp/hangar-bundle.XXXXXX)"
+WORK_TMP="$(mktemp -d "$NAMES_WORK_TMP")"
 cleanup() {
     rm -rf "$WORK_TMP"
     if [[ -n "$RUSH_STAGE_DIR" ]]; then
@@ -824,7 +825,7 @@ make_work_folder() {
         fail "$folder is a link; remove it and try again"
     fi
     if [[ -e "$folder" ]]; then
-        [[ -f "$folder/.git/hangar-made" && ! -L "$folder/.git/hangar-made" ]] \
+        [[ -f "$folder/.git/$NAMES_RUSH_MARKER" && ! -L "$folder/.git/$NAMES_RUSH_MARKER" ]] \
             || fail "$folder was not made by hangar; remove it and try again"
         rm -rf "$folder"
     fi
@@ -832,7 +833,7 @@ make_work_folder() {
     tmp="$(mktemp -d "$work/.new.XXXXXX")" || fail "cannot make a build folder in $work"
     clone="$tmp/rush"
     rgit clone -q --no-local --no-checkout --template= "$RUSH_BARE" "$clone" || fail "cannot make the build folder $clone"
-    : > "$clone/.git/hangar-made"
+    : > "$clone/.git/$NAMES_RUSH_MARKER"
     rgit -C "$clone" checkout -q --detach "$commit" || fail "cannot check out $commit in $clone"
     head="$(rgit -C "$clone" rev-parse HEAD)" || fail "git rev-parse failed in $clone"
     [[ "$head" == "$commit" ]] || fail "$clone is at $head, not $commit"
@@ -851,7 +852,7 @@ prepare_rush_source() {
     RUSH_BARE="$RUSH_CACHE_DIR/rush.git"
     acquire_rush_lock
     prepare_bare_repo
-    if rgit -C "$RUSH_BARE" show-ref --verify --quiet "refs/hangar/$commit" \
+    if rgit -C "$RUSH_BARE" show-ref --verify --quiet "$NAMES_RUSH_REF/$commit" \
         && rgit -C "$RUSH_BARE" cat-file -e "$commit^{commit}" 2>/dev/null; then
         have=1
     fi
@@ -870,7 +871,7 @@ prepare_rush_source() {
             echo "==> Rush remote not reached; using the commit checked before" >&2
         fi
     fi
-    rgit -C "$RUSH_BARE" update-ref "refs/hangar/$commit" "$commit" || fail "cannot record commit $commit"
+    rgit -C "$RUSH_BARE" update-ref "$NAMES_RUSH_REF/$commit" "$commit" || fail "cannot record commit $commit"
     rgit -C "$RUSH_BARE" update-ref refs/heads/rush-pair "$commit" || fail "cannot record commit $commit"
     rgit -C "$RUSH_BARE" symbolic-ref HEAD refs/heads/rush-pair || fail "cannot set HEAD of the Rush cache"
     make_work_folder "$commit"
@@ -957,8 +958,8 @@ if [[ "$APP_ONLY" -eq 0 ]]; then
     export RUSH_EXPECT_VERSION
 elif [[ -n "${RUSH_SHA:-}" ]]; then
     export HANGAR_RUSH_SHA="$RUSH_SHA"
-elif [[ -s "$HOME/.local/bin/rush.sha" ]]; then
-    HANGAR_RUSH_SHA="$(<"$HOME/.local/bin/rush.sha")"
+elif [[ -s "$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE" ]]; then
+    HANGAR_RUSH_SHA="$(<"$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE")"
     export HANGAR_RUSH_SHA
 fi
 # The report is read whole first: a reader that stops early would end the program with SIGPIPE.
@@ -993,7 +994,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     (cd "$HANGAR_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$HANGAR_TARGET_DIR" 9>&-)
 fi
 
-HANGAR_BIN="$HANGAR_TARGET_DIR/release/hangar"
+HANGAR_BIN="$HANGAR_TARGET_DIR/release/$NAMES_BUILT_PROGRAM"
 if [[ ! -x "$HANGAR_BIN" ]]; then
     echo "error: built hangar binary missing at $HANGAR_BIN" >&2
     exit 1
@@ -1012,7 +1013,7 @@ if tag and report.get("expected_rush_tag")!=tag:
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"
 
-APP_DIR="${STAGE_DIR:-$HOME/Applications}/$APP_NAME.app"
+APP_DIR="${STAGE_DIR:-$NAMES_APPS_DIR}/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -1053,7 +1054,7 @@ cat > "$CONTENTS_DIR/Info.plist" << PLIST
 PLIST
 
 # Atomically place binary via fresh temp file (new inode for Apple Silicon vnode cache)
-HANGAR_BIN_STAGE="$MACOS_DIR/.hangar.tmp.$$"
+HANGAR_BIN_STAGE="$MACOS_DIR/${NAMES_PROGRAM_TMP}$$"
 cp "$HANGAR_BIN" "$HANGAR_BIN_STAGE"
 chmod 755 "$HANGAR_BIN_STAGE"
 mv -f "$HANGAR_BIN_STAGE" "$MACOS_DIR/$EXECUTABLE"
@@ -1073,25 +1074,25 @@ fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
 
 if [[ "$APP_ONLY" -eq 0 ]]; then
-    mkdir -p "$HOME/.local/bin"
-    RUSH_STAGE="$HOME/.local/bin/.rush.tmp.$$"
+    mkdir -p "$NAMES_BIN_DIR"
+    RUSH_STAGE="$NAMES_BIN_DIR/.$NAMES_RUSH_PROGRAM.tmp.$$"
     cp "$RUSH_BIN" "$RUSH_STAGE"
     chmod 755 "$RUSH_STAGE"
     sign_path "$RUSH_STAGE" "$RUSH_SIGN_IDENTIFIER"
     validate_rush "$RUSH_STAGE"
-    if [[ -x "$HOME/.local/bin/rush" ]]; then
-        cp "$HOME/.local/bin/rush" "$RUSH_STAGE.previous"
-        mv -f "$RUSH_STAGE.previous" "$HOME/.local/bin/rush.previous"
+    if [[ -x "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" ]]; then
+        cp "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" "$RUSH_STAGE.previous"
+        mv -f "$RUSH_STAGE.previous" "$NAMES_BIN_DIR/$NAMES_RUSH_PREVIOUS_FILE"
     fi
-    mv -f "$RUSH_STAGE" "$HOME/.local/bin/rush"
-    echo "==> Installed $HOME/.local/bin/rush (fresh inode)"
+    mv -f "$RUSH_STAGE" "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM"
+    echo "==> Installed $NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM (fresh inode)"
 
     printf '%s\n' "$HANGAR_RUSH_SHA" > "$RUSH_STAGE.sha"
-    mv -f "$RUSH_STAGE.sha" "$HOME/.local/bin/rush.sha"
+    mv -f "$RUSH_STAGE.sha" "$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE"
 fi
 echo "==> Installed and registered $APP_DIR"
 
 # Each channel owns one fixed application path and one CLI link.
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$MACOS_DIR/$EXECUTABLE" "$HOME/.local/bin/$EXECUTABLE"
-echo "==> Linked $HOME/.local/bin/$EXECUTABLE -> $MACOS_DIR/$EXECUTABLE"
+mkdir -p "$NAMES_BIN_DIR"
+ln -sfn "$MACOS_DIR/$EXECUTABLE" "$NAMES_BIN_DIR/$EXECUTABLE"
+echo "==> Linked $NAMES_BIN_DIR/$EXECUTABLE -> $MACOS_DIR/$EXECUTABLE"

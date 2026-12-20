@@ -2,16 +2,17 @@
 # Package one signed channel. Never install, register or launch another copy.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-name="Hangar"
-identifier="com.faberline.hangar"
-binary="hangar"
+source "$root/scripts/names.sh"
+name="$NAMES_MAIN_APP"
+identifier="$NAMES_MAIN_APP_ID"
+binary="$NAMES_MAIN_PROGRAM"
 if [[ "${1:-}" == "--preview" ]]; then
-    name="Hangar Preview"
-    identifier="com.faberline.hangar.preview"
-    binary="hangar-preview"
+    name="$NAMES_PREVIEW_APP"
+    identifier="$NAMES_PREVIEW_APP_ID"
+    binary="$NAMES_PREVIEW_PROGRAM"
     shift
 fi
-app="${1:-$HOME/Applications/$name.app}"
+app="${1:-$NAMES_APPS_DIR/$name.app}"
 exe="$app/Contents/MacOS/$binary"
 plist="$app/Contents/Info.plist"
 [[ -x "$exe" && "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$plist")" == "$identifier" \
@@ -25,13 +26,13 @@ version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist")"
 arch="$(/usr/bin/lipo -archs "$exe" | tr ' ' '-')"
 output="$root/target/release/${name// /-}-$version-$arch.dmg"
 mkdir -p "$(dirname "$output")"
-work="$(mktemp -d "$root/target/release/.hangar-image.XXXXXXXX")"
+work="$(mktemp -d "$root/target/release/$NAMES_IMAGE_TMP")"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/image"
 /usr/bin/ditto "$app" "$work/image/$name.app"
 ln -s /Applications "$work/image/Applications"
 /usr/bin/hdiutil create -fs HFS+ -format UDZO -volname "$name" \
-    -srcfolder "$work/image" "$work/Hangar.dmg"
-/usr/bin/hdiutil verify "$work/Hangar.dmg"
-mv -f "$work/Hangar.dmg" "$output"
+    -srcfolder "$work/image" "$work/$NAMES_DMG_WORK"
+/usr/bin/hdiutil verify "$work/$NAMES_DMG_WORK"
+mv -f "$work/$NAMES_DMG_WORK" "$output"
 /usr/bin/shasum -a 256 "$output"
