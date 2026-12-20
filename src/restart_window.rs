@@ -991,7 +991,11 @@ mod tests {
         let stub = dir.join("open");
         std::fs::write(
             &stub,
-            format!("#!/bin/sh\necho \"$@\" > {}\n", log.display()),
+            // The file is there well before its content, as on a busy machine.
+            format!(
+                "#!/bin/sh\n{{ /bin/sleep 0.3; echo \"$@\"; }} > {}\n",
+                log.display()
+            ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
