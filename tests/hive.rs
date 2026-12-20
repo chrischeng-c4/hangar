@@ -38,6 +38,7 @@ case "$PWD" in
     *-dwell) echo "$$" > "$HOME/worker-pid"; sleep 20 ;;
     *-rogue) echo forbidden > illegal.txt ;;
     *-delay) sleep .35 ;;
+    *-slow) sleep 1.5 ;;
     *-develop) case "$body" in *'evidence reject'*|*'Check exit status: 1'*) echo corrected >> change.txt ;; *) echo initial > change.txt ;; esac ;;
     *-review) case "$body" in *PERMANENT*) verdict=reject ;; *REVISE*) grep -q corrected change.txt || verdict=reject ;; esac ;;
 esac
@@ -192,6 +193,29 @@ impl Fixture {
                 matches!(result["status"].as_str(), Some("running" | "queued"))
                     && start.elapsed().as_secs() < 20,
                 "wanted {status}: {result:#}"
+            );
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    }
+
+    /// Waits until the attempt of `task` is saved as `status`. The engine drops
+    /// the worker from its list before it saves the end, so after this a
+    /// resume is allowed. A fixed sleep here would only be a guess.
+    fn wait_attempt(&self, id: &str, task: &str, status: &str) -> Value {
+        let start = Instant::now();
+        loop {
+            let run = self.request(&["status", id]);
+            let saved = run["attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["task"] == task && a["status"] == status);
+            if saved {
+                return run;
+            }
+            assert!(
+                start.elapsed().as_secs() < 20,
+                "the attempt of {task} did not reach {status}: {run:#}"
             );
             std::thread::sleep(Duration::from_millis(35));
         }
@@ -366,12 +390,12 @@ fn cancel_reaps_groups_and_restart_requires_explicit_retry() {
     assert_eq!(paused["attempts"][0]["status"], "paused");
     assert_eq!(f.request(&["cancel", &id])["status"], "cancelled");
     let next = f.submit(
-        json!([{"id":"delay","role":"sa"},{"id":"after","role":"sa","needs":["delay"]}]),
+        json!([{"id":"slow","role":"sa"},{"id":"after","role":"sa","needs":["slow"]}]),
         "pause",
     );
     f.wait(&next, "running");
     f.request(&["pause", &next]);
-    std::thread::sleep(Duration::from_millis(900));
+    f.wait_attempt(&next, "slow", "passed");
     let paused = f.wait(&next, "paused");
     assert_eq!(paused["states"]["after"], "queued");
     f.request(&["resume", &next]);
