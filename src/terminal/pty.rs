@@ -92,16 +92,16 @@ fn command(options: &SpawnOptions) -> Command {
     command
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
-        .env("TERM_PROGRAM", "hangar")
+        .env("TERM_PROGRAM", crate::names::CLI)
         .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
         // `LC_*` can be passed over ssh with `SendEnv`.
-        .env("LC_TERMINAL", "hangar")
+        .env("LC_TERMINAL", crate::names::CLI)
         .env("LC_TERMINAL_VERSION", env!("CARGO_PKG_VERSION"))
         // The inherited one names the folder hangar was started in.
         .env("PWD", &options.cwd);
     // The Hive preview launcher sets this for itself alone: a Hangar started
     // from one of its tabs must use its own data folder.
-    command.env_remove("HANGAR_HIVE_PREVIEW");
+    command.env_remove(crate::names::var!("HIVE_PREVIEW"));
     for name in &options.env_remove {
         command.env_remove(name);
     }
@@ -120,7 +120,7 @@ fn command(options: &SpawnOptions) -> Command {
         .env
         .iter()
         .rev()
-        .find(|(k, _)| k == "HANGAR_AUTH_SOURCE")
+        .find(|(k, _)| k == crate::names::var!("AUTH_SOURCE"))
     {
         command.env_remove("CLAUDE_CONFIG_DIR");
         if mode != "native" {

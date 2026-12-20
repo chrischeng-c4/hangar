@@ -1,5 +1,6 @@
 //! Claude credentials are never placed on the daemon wire. Both launch
 //! paths use the same non-secret binding and the same per-invocation policy.
+use crate::names::APP;
 use crate::{
     profiles::{AuthSource, Binding, DEFAULT},
     terminal::SpawnOptions,
@@ -24,7 +25,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const SERVICE: &str = "com.faberline.hangar.claude-api";
+const SERVICE: &str = concat!("com.faberline.", crate::names::cli!(), ".claude-api");
 pub(crate) const CONFLICTS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -178,10 +179,10 @@ fn put_link(target: &Path, link: &Path) -> std::io::Result<()> {
 /// Other shells have no shim directory. Without this, `hangar` in a Preview
 /// tab would find the stable CLI first.
 fn link_preview_cli(home: &Path, opts: &mut SpawnOptions) -> Result<(), String> {
-    let bin = home.join(".hangar/preview-bin");
+    let bin = home.join(concat!(".", crate::names::cli!(), "/preview-bin"));
     private_dir(&bin)?;
-    link_cli(&bin, "hangar")?;
-    link_cli(&bin, "hangar-preview")?;
+    link_cli(&bin, crate::names::CLI)?;
+    link_cli(&bin, crate::names::CLI_PREVIEW)?;
     let path = opts
         .env
         .iter()
@@ -200,10 +201,10 @@ fn link_preview_cli(home: &Path, opts: &mut SpawnOptions) -> Result<(), String> 
 
 impl Binding {
     pub fn from_env() -> Result<Self, String> {
-        let Ok(profile_id) = std::env::var("HANGAR_PROFILE_ID") else {
+        let Ok(profile_id) = std::env::var(crate::names::var!("PROFILE_ID")) else {
             return Ok(Self::default());
         };
-        let auth_source = match std::env::var("HANGAR_AUTH_SOURCE").as_deref() {
+        let auth_source = match std::env::var(crate::names::var!("AUTH_SOURCE")).as_deref() {
             Ok("api_key") => AuthSource::ApiKey,
             Ok("oauth") => AuthSource::OAuth,
             Ok("native") => AuthSource::Native,
@@ -243,15 +244,17 @@ impl Binding {
             return Err("Invalid session profile".into());
         }
         opts.env.retain(|(k, _)| {
-            k != "HANGAR_PROFILE_ID"
-                && k != "HANGAR_AUTH_SOURCE"
+            k != crate::names::var!("PROFILE_ID")
+                && k != crate::names::var!("AUTH_SOURCE")
                 && k != "CLAUDE_CONFIG_DIR"
                 && (self.auth_source == AuthSource::Native || !conflicts(k))
         });
-        opts.env
-            .push(("HANGAR_PROFILE_ID".into(), self.profile_id.clone().into()));
         opts.env.push((
-            "HANGAR_AUTH_SOURCE".into(),
+            crate::names::var!("PROFILE_ID").into(),
+            self.profile_id.clone().into(),
+        ));
+        opts.env.push((
+            crate::names::var!("AUTH_SOURCE").into(),
             match self.auth_source {
                 AuthSource::Native => "native",
                 AuthSource::OAuth => "oauth",
@@ -260,7 +263,7 @@ impl Binding {
             .into(),
         ));
         if self.auth_source == AuthSource::Native {
-            if crate::instance_name() == "hangar-preview" {
+            if crate::instance_name() == crate::names::CLI_PREVIEW {
                 let bin = crate::rush_bridge::default_dirs()
                     .ok_or("HOME unavailable")?
                     .shims();
@@ -269,7 +272,7 @@ impl Binding {
                     .iter()
                     .any(|(k, v)| k == "RUSH_SHIM_DIR" && Path::new(v) == bin)
                 {
-                    link_cli(&bin, "hangar")?;
+                    link_cli(&bin, crate::names::CLI)?;
                 } else {
                     let home = std::env::var_os("HOME").ok_or("HOME unavailable")?;
                     link_preview_cli(Path::new(&home), opts)?;
@@ -280,8 +283,8 @@ impl Binding {
         let dir = self.ensure_config()?;
         let bin = dir.with_file_name("bin");
         private_dir(&bin)?;
-        if crate::instance_name() == "hangar-preview" {
-            link_cli(&bin, "hangar")?;
+        if crate::instance_name() == crate::names::CLI_PREVIEW {
+            link_cli(&bin, crate::names::CLI)?;
         }
         // A PATH shim also covers 'claude' typed after the login shell has
         // read its startup files. Never replace another program or a file.
@@ -311,7 +314,7 @@ impl Binding {
             }
         }
         opts.env
-            .push(("HANGAR_CLAUDE".into(), link.into_os_string()));
+            .push((crate::names::var!("CLAUDE").into(), link.into_os_string()));
         let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
             std::env::split_paths(&path).filter(|p| Some(p) != rush_dir.as_ref() && p != &bin),
         ))
@@ -349,7 +352,11 @@ impl Binding {
                 .map_err(|e| e.to_string())?;
             let quoted = exe
                 .to_str()
-                .ok_or("Invalid Hangar executable path")?
+                .ok_or(concat!(
+                    "Invalid ",
+                    crate::names::app!(),
+                    " executable path"
+                ))?
                 .replace('\'', "'\\''");
             let helper = format!("exec '{quoted}' __claude-key {}", self.profile_id);
             let settings = serde_json::json!({"apiKeyHelper":helper,"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}});
@@ -368,7 +375,7 @@ impl Binding {
         if self.profile_id != DEFAULT {
             opts = opts.env("CLAUDE_CONFIG_DIR", dir);
         }
-        Ok(opts.env("HANGAR_AUTH_SOURCE", "oauth"))
+        Ok(opts.env(crate::names::var!("AUTH_SOURCE"), "oauth"))
     }
 
     fn key(&self) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -659,7 +666,7 @@ pub fn entry() -> Option<ExitCode> {
     Some(match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("Hangar: {msg}");
+            eprintln!("{APP}: {msg}");
             ExitCode::FAILURE
         }
     })

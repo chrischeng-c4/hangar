@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use crate::live::SessionId;
 
 /// The environment variable that tells a program which tab it runs in.
-pub(crate) const VARIABLE: &str = "HANGAR_TAB_ID";
+pub(crate) const VARIABLE: &str = crate::names::var!("TAB_ID");
 
 /// What names a tab: its number, which can change after a restart, or its id.
 #[derive(Clone, Debug, PartialEq, Eq)]

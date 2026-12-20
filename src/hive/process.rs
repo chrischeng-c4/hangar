@@ -27,7 +27,7 @@ pub fn command(path: &Path, cwd: &Path) -> Command {
     let home = std::env::var("HOME").unwrap_or_default();
     cmd.env("PATH",format!("{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"))
         .env("PWD",cwd).env("LC_CTYPE","UTF-8").env("GIT_TERMINAL_PROMPT","0")
-        .env("HANGAR_HIVE_WORKER","1");
+        .env(crate::names::var!("HIVE_WORKER"),"1");
     cmd
 }
 

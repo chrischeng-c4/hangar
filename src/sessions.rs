@@ -1,5 +1,6 @@
 //! The sessions of the window that run a program, by ID.
 
+use crate::names::CLI;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -646,7 +647,7 @@ impl Sessions {
         session.tty_parent = Some(parent);
         session.features.auto_nudge = crate::FeatureFlag::Off;
         session.session_name = Some("Interactive TTY".into());
-        let mut options = options.env("HANGAR_SESSION_ID", id.to_string());
+        let mut options = options.env(crate::names::var!("SESSION_ID"), id.to_string());
         crate::record_tab_owner(&mut options.env);
         tab_id::set_in(&mut options.env, &session.tab_id);
         let live = self.start_local(id, options, true)?;
@@ -793,29 +794,39 @@ impl Sessions {
         // Unconditionally inject Hangar session identity & control-plane socket
         // into every spawned PTY (including `$SHELL` fallback).
         if let Some(socket) = self.control_socket() {
-            if !launch.options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
-                launch
-                    .options
-                    .env
-                    .push(("HANGAR_SOCKET".into(), socket.as_os_str().to_os_string()));
+            if !launch
+                .options
+                .env
+                .iter()
+                .any(|(k, _)| k == crate::names::var!("SOCKET"))
+            {
+                launch.options.env.push((
+                    crate::names::var!("SOCKET").into(),
+                    socket.as_os_str().to_os_string(),
+                ));
             }
-        } else if !launch.options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
+        } else if !launch
+            .options
+            .env
+            .iter()
+            .any(|(k, _)| k == crate::names::var!("SOCKET"))
+        {
             launch.options.env.push((
-                "HANGAR_SOCKET".into(),
+                crate::names::var!("SOCKET").into(),
                 transport::default_control_socket_path().into_os_string(),
             ));
         }
         crate::record_tab_owner(&mut launch.options.env);
-        launch
-            .options
-            .env
-            .push(("HANGAR_SESSION_ID".into(), id.to_string().into()));
+        launch.options.env.push((
+            crate::names::var!("SESSION_ID").into(),
+            id.to_string().into(),
+        ));
         tab_id::set_in(&mut launch.options.env, tab_id);
         if let Some(ws) = workspace_name.filter(|s| !s.is_empty()) {
             launch
                 .options
                 .env
-                .push(("HANGAR_WORKSPACE".into(), ws.into()));
+                .push((crate::names::var!("WORKSPACE").into(), ws.into()));
         }
         crate::ensure_rush_login_arg(&mut launch);
         if !launch.fallback && rush_bridge::is_rush_program(&launch.options.program) {
@@ -823,7 +834,7 @@ impl Sessions {
             if let Some(bridge) = self.rush.borrow().as_ref() {
                 let rush = launch.options.program.clone();
                 if let Err(err) = bridge.prepare_session(&rush, id, &mut launch.options) {
-                    eprintln!("hangar: rush shims unavailable: {err}");
+                    eprintln!("{CLI}: rush shims unavailable: {err}");
                 }
             }
         }
@@ -857,7 +868,7 @@ impl Sessions {
         }
         let tx = self.telemetry.clone();
         let Some(dirs) = self.rush_dirs.clone() else {
-            eprintln!("hangar: rush shims unavailable: HOME is not set");
+            eprintln!("{CLI}: rush shims unavailable: HOME is not set");
             return;
         };
         if let Ok(bridge) = RushBridge::start_with(

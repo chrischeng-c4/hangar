@@ -699,7 +699,11 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
                 }
             }
         })
-        .expect("spawn hangar-auto-nudge thread");
+        .expect(concat!(
+            "spawn ",
+            crate::names::cli!(),
+            "-auto-nudge thread"
+        ));
 
     AutoNudgeHandle {
         engine,

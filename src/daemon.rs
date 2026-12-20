@@ -11,6 +11,7 @@
 //! `add_event_listener`) so Control Plane (`#34`) and auto-nudge (`#36`) plug
 //! directly into `hangard`.
 
+use crate::names::{CLI, DAEMON};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -60,7 +61,8 @@ pub fn resolve_pty_socket_path(override_env: Option<&OsStr>) -> PathBuf {
 /// Returns the PTY daemon UDS socket path for this user (honoring
 /// `HANGAR_PTY_SOCKET` when set and non-empty).
 pub fn default_pty_socket_path() -> PathBuf {
-    let path = resolve_pty_socket_path(std::env::var_os("HANGAR_PTY_SOCKET").as_deref());
+    let path =
+        resolve_pty_socket_path(std::env::var_os(crate::names::var!("PTY_SOCKET")).as_deref());
     crate::instance_socket(path, "pty")
 }
 
@@ -720,7 +722,7 @@ impl DaemonState {
         }
         let weak = Arc::downgrade(self);
         let Some(dirs) = self.rush_dirs.clone() else {
-            eprintln!("hangar: rush shims unavailable: HOME is not set");
+            eprintln!("{CLI}: rush shims unavailable: HOME is not set");
             return;
         };
         if let Ok(bridge) = RushBridge::start_with(
@@ -743,7 +745,7 @@ impl DaemonState {
         req: SpawnSessionRequest,
     ) -> Result<SessionInfo, String> {
         if self.is_shutting_down() {
-            return Err("hangard is shutting down".to_owned());
+            return Err(concat!(crate::names::daemon!(), " is shutting down").to_owned());
         }
         let id = self.next_id.fetch_add(1, Ordering::AcqRel);
         let mut options = req.options.into_spawn_options();
@@ -769,25 +771,34 @@ impl DaemonState {
         // even when it was started with --socket or inherit_env is false.
         if let Some(socket) = self.hive_socket.get().filter(|_| crate::hive::enabled()) {
             let path = std::path::absolute(socket).map_err(|error| error.to_string())?;
-            for key in ["HANGAR_PTY_SOCKET", "HANGAR_TAB_PTY_SOCKET"] {
+            for key in [
+                crate::names::var!("PTY_SOCKET"),
+                crate::names::var!("TAB_PTY_SOCKET"),
+            ] {
                 options
                     .env
                     .push((key.into(), path.clone().into_os_string()));
             }
         }
-        if !options.env.iter().any(|(k, _)| k == "HANGAR_SOCKET") {
+        if !options
+            .env
+            .iter()
+            .any(|(k, _)| k == crate::names::var!("SOCKET"))
+        {
             options.env.push((
-                "HANGAR_SOCKET".into(),
+                crate::names::var!("SOCKET").into(),
                 transport::default_control_socket_path().into_os_string(),
             ));
         }
         crate::record_tab_owner(&mut options.env);
-        options
-            .env
-            .push(("HANGAR_WORKSPACE".into(), req.workspace.clone().into()));
-        options
-            .env
-            .push(("HANGAR_SESSION_ID".into(), id.to_string().into()));
+        options.env.push((
+            crate::names::var!("WORKSPACE").into(),
+            req.workspace.clone().into(),
+        ));
+        options.env.push((
+            crate::names::var!("SESSION_ID").into(),
+            id.to_string().into(),
+        ));
         // The window names its tab; a request without a name gets one here.
         let tab_id = options
             .env
@@ -808,7 +819,7 @@ impl DaemonState {
             {
                 let rush = options.program.clone();
                 if let Err(err) = bridge.prepare_session(&rush, id, &mut options) {
-                    eprintln!("hangar: rush shims unavailable: {err}");
+                    eprintln!("{CLI}: rush shims unavailable: {err}");
                 }
             }
         }
@@ -1153,7 +1164,7 @@ impl DaemonServer {
                 if UnixStream::connect(&socket_path).is_ok() {
                     return Err(io::Error::new(
                         io::ErrorKind::AddrInUse,
-                        format!("hangard is already running at {}", socket_path.display()),
+                        format!("{DAEMON} is already running at {}", socket_path.display()),
                     ));
                 }
                 let _ = fs::remove_file(&socket_path);
@@ -1168,7 +1179,7 @@ impl DaemonServer {
         let _ = state.hive_socket.set(socket_path.clone());
         if crate::hive::enabled() {
             if let Err(e) = state.hive.recover(&socket_path) {
-                eprintln!("hangard: Hive recovery unavailable: {e}");
+                eprintln!("{DAEMON}: Hive recovery unavailable: {e}");
             }
         }
 

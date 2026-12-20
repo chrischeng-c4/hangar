@@ -8,6 +8,7 @@
 //! view reads that signal.
 
 use crate::claude_session::ClaudeSessionInfo;
+use crate::names::{APP, CLI, DAEMON};
 use crate::strip::StripController;
 pub mod auth;
 use crate::tab_id::TabRef;
@@ -35,10 +36,17 @@ pub(crate) mod links;
 mod live;
 mod look;
 pub mod mcp;
+pub mod move_in;
+mod move_view;
+#[cfg(test)]
+mod move_view_tests;
+pub mod names;
 #[cfg(test)]
 mod names_pin_tests;
 mod new_workspace;
 pub mod notify;
+pub mod old_install;
+pub mod old_rush;
 mod opening;
 pub mod peer;
 mod picker;
@@ -47,6 +55,7 @@ pub mod profiles;
 mod restart;
 mod restart_claude;
 mod restart_window;
+pub mod resume_guard;
 mod resume_once;
 use profiles::{AuthSource, Binding, ProfileState};
 mod process_page;
@@ -100,7 +109,8 @@ pub fn instance_name() -> &'static str {
         let canonical = exe.as_ref().and_then(|p| p.canonicalize().ok());
         let path = canonical.or(exe);
         let file = path.as_deref().and_then(Path::file_name);
-        let preview = std::env::var_os("HANGAR_HIVE_PREVIEW").is_some_and(|value| value == "1");
+        let preview =
+            std::env::var_os(crate::names::var!("HIVE_PREVIEW")).is_some_and(|value| value == "1");
         channel(file.and_then(|name| name.to_str()).unwrap_or(""), preview)
     })
 }
@@ -109,9 +119,9 @@ pub fn instance_name() -> &'static str {
 /// launcher runs a `hangar` beside the installed one, so it has its own.
 fn channel(file: &str, hive_preview: bool) -> &'static str {
     match file {
-        "hangar-preview" => "hangar-preview",
-        _ if hive_preview => "hangar-hive",
-        _ => "hangar",
+        crate::names::CLI_PREVIEW => crate::names::CLI_PREVIEW,
+        _ if hive_preview => crate::names::CLI_HIVE,
+        _ => crate::names::CLI,
     }
 }
 
@@ -120,10 +130,10 @@ fn channel(file: &str, hive_preview: bool) -> &'static str {
 fn instance_socket(path: PathBuf, kind: &str) -> PathBuf {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    let other = if instance_name() == "hangar-preview" {
-        "hangar"
+    let other = if instance_name() == crate::names::CLI_PREVIEW {
+        crate::names::CLI
     } else {
-        "hangar-preview"
+        crate::names::CLI_PREVIEW
     };
     if path == Path::new(&format!("/tmp/{other}-{kind}-{uid}.sock")) {
         PathBuf::from(format!("/tmp/{}-{kind}-{uid}.sock", instance_name()))
@@ -138,10 +148,10 @@ pub(crate) fn record_tab_owner(env: &mut Vec<(std::ffi::OsString, std::ffi::OsSt
     if let Some(socket) = env
         .iter()
         .rev()
-        .find(|(k, _)| k == "HANGAR_SOCKET")
+        .find(|(k, _)| k == crate::names::var!("SOCKET"))
         .map(|(_, v)| v.clone())
     {
-        env.push(("HANGAR_TAB_SOCKET".into(), socket));
+        env.push((crate::names::var!("TAB_SOCKET").into(), socket));
     }
 }
 
@@ -2798,8 +2808,8 @@ pub fn live_app_auto_daemon(
 ) -> WeaveApp {
     // The opt-in preview launcher runs alongside an installed Hangar. Never
     // restore live sessions from its layout or claim its GUI control socket.
-    let preview =
-        std::env::var_os("HANGAR_HIVE_PREVIEW").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let preview = std::env::var_os(crate::names::var!("HIVE_PREVIEW")).as_deref()
+        == Some(std::ffi::OsStr::new("1"));
     let file = file.map(|path| {
         if preview {
             path.with_file_name("hive-preview-workspaces.json")
@@ -2819,13 +2829,13 @@ pub fn live_app_auto_daemon(
     let client = match connected {
         Ok(client) => Some(Arc::new(client)),
         Err(err) if err.to_string().contains("protocol version mismatch") => {
-            eprintln!("hangar: {err}. The old hangard keeps its tabs until you stop it.");
+            eprintln!("{CLI}: {err}. The old {DAEMON} keeps its tabs until you stop it.");
             return daemon_upgrade::app(wake, socket_path, file, daemon_upgrade::relaunch);
         }
         // A socket that is not this user's: nothing is sent to it, and no
         // local shell runs beside tabs that may still be running.
         Err(err) if peer::refused(&err) => {
-            eprintln!("hangar: {err}");
+            eprintln!("{CLI}: {err}");
             return daemon_upgrade::unreachable(
                 wake,
                 daemon_upgrade::Unreachable::Refused,
@@ -2836,7 +2846,7 @@ pub fn live_app_auto_daemon(
         // Something listens there and may hold the tabs. Local shells beside
         // it would resume each Claude conversation a second time.
         Err(err) if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() => {
-            eprintln!("hangar: hangard does not answer: {err}");
+            eprintln!("{CLI}: {DAEMON} does not answer: {err}");
             return daemon_upgrade::unreachable(
                 wake,
                 daemon_upgrade::Unreachable::Silent,
@@ -2846,7 +2856,7 @@ pub fn live_app_auto_daemon(
         }
         Err(err) => {
             eprintln!(
-                "hangar: cannot connect or spawn hangard at {}: {err}; using in-process sessions",
+                "{CLI}: cannot connect or spawn {DAEMON} at {}: {err}; using in-process sessions",
                 socket_path.display()
             );
             None
@@ -2993,7 +3003,7 @@ fn window(
             }) {
                 Ok(server) => Some(server),
                 Err(err) => {
-                    eprintln!("hangar: control socket unavailable: {err}");
+                    eprintln!("{CLI}: control socket unavailable: {err}");
                     None
                 }
             }
@@ -3286,7 +3296,7 @@ fn window(
                                 tracker.check(id, is_active, session, std::time::Instant::now());
                             if let Some(n) = &mut pending {
                                 if background {
-                                    n.title = format!("Hangar · {name}");
+                                    n.title = format!("{APP} · {name}");
                                     n.body = format!("Session · {}", session.status.label());
                                 } else if hangar.profiles.len() > 1 {
                                     n.title = format!("{name} · {}", n.title);
@@ -3376,18 +3386,18 @@ fn keeper(file: PathBuf) -> (Option<Saved>, Option<Saver>) {
         Loaded::Legacy(saved) => {
             let saver = Saver::migrate(file, &saved)
                 .map_err(|e| {
-                    eprintln!("hangar: cannot migrate workspaces, changes are not saved: {e}")
+                    eprintln!("{CLI}: cannot migrate workspaces, changes are not saved: {e}")
                 })
                 .ok();
             return (Some(saved), saver);
         }
         Loaded::LeaveAlone(reason) => {
-            eprintln!("hangar: {} {reason}; changes are not saved", file.display());
+            eprintln!("{CLI}: {} {reason}; changes are not saved", file.display());
             return (None, None);
         }
     };
     let saver = Saver::new(file, kept.clone())
-        .map_err(|error| eprintln!("hangar: changes are not saved: {error}"))
+        .map_err(|error| eprintln!("{CLI}: changes are not saved: {error}"))
         .ok();
     (kept, saver)
 }
@@ -3406,10 +3416,10 @@ fn view_of(
             stop_check::flushed((state, set_state), &writing, answer);
         });
     }
-    cx.title(if instance_name() == "hangar-preview" {
-        "Hangar Preview"
+    cx.title(if instance_name() == crate::names::CLI_PREVIEW {
+        crate::names::APP_PREVIEW
     } else {
-        "Hangar"
+        crate::names::APP
     });
     let focus_queue: FocusQueue = Rc::new(RefCell::new(None));
     let strip = state.with(|hangar| hangar.strip_ctl.clone());
@@ -4365,7 +4375,7 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
             .filter(|id| {
                 let open = state.with(|h| h.holds(id));
                 if open {
-                    eprintln!("hangar: not resuming {id}: an open tab has that conversation");
+                    eprintln!("{CLI}: not resuming {id}: an open tab has that conversation");
                 }
                 !open
             })
@@ -7138,7 +7148,7 @@ fn rpc_msg_send(
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("hangar")
+        .unwrap_or(crate::names::CLI)
         .to_owned();
     let caller_ws = params
         .get("caller_workspace")

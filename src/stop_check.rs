@@ -3,6 +3,7 @@
 //! when a conversation could not be resumed. It also keeps one conversation in
 //! one tab.
 
+use crate::names::APP;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -224,8 +225,11 @@ pub(crate) fn line_en(check: &Check) -> Option<(String, Color)> {
             crate::restart_claude::missing_line(missing).map(|line| (line, WAITING))
         }
         Check::Failed => Some((
-            "Hangar could not check the Claude conversations. Some may not be resumed automatically."
-                .to_owned(),
+            concat!(
+                crate::names::app!(),
+                " could not check the Claude conversations. Some may not be resumed automatically."
+            )
+            .to_owned(),
             WAITING,
         )),
     }
@@ -396,7 +400,7 @@ pub(crate) fn flushed(state: Shared, sessions: &Rc<Sessions>, answer: Flushed) {
 /// That the tabs are not in the file, in English and in Chinese.
 pub(crate) fn unsaved_en(reason: &str) -> String {
     format!(
-        "Hangar could not save the tabs ({reason}). Tabs and Claude conversations may not come back."
+        "{APP} could not save the tabs ({reason}). Tabs and Claude conversations may not come back."
     )
 }
 

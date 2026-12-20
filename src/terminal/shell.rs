@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Names the shell to run, as a path or as a name on `PATH`.
-pub const SHELL_VARIABLE: &str = "HANGAR_SHELL";
+pub const SHELL_VARIABLE: &str = crate::names::var!("SHELL");
 const DEFAULT_SHELL: &str = "rush";
 /// Where rush is installed, under the home folder.
 const INSTALLED: &str = ".local/bin/rush";

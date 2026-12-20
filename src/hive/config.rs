@@ -1,5 +1,6 @@
 //! Per-checkout policy is stored outside the checkout. A submitted plan is data:
 //! it can name a role or a preconfigured check, never an executable or credentials.
+use crate::names::CLI;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -177,7 +178,7 @@ impl Config {
         let roles = [
             ("planner", Access::Read, "Break the request into verifiable local tasks. Identify missing requirements."),
             ("sa", Access::Read, "Inspect the repository. Specify interfaces, edge cases and acceptance criteria."),
-            ("dev", Access::Write, "Implement the requested behavior and add regression tests. Hangar runs checks separately."),
+            ("dev", Access::Write, concat!("Implement the requested behavior and add regression tests. ", crate::names::app!(), " runs checks separately.")),
             ("reviewer", Access::Review, "Independently inspect the integrated changes against the goal and test evidence. Reject concrete defects with actionable findings."),
             ("qa", Access::Review, "Check acceptance criteria and regression coverage. Reject incomplete work."),
         ].into_iter().map(|(name,access,instructions)| (name.to_owned(), Role {
@@ -217,7 +218,7 @@ impl Config {
         let path = Self::path(home, project);
         let raw = fs::read(&path).map_err(|e| {
             format!(
-                "{}: {e}. Configure Agent Profiles or run hangar pipeline init in the project.",
+                "{}: {e}. Configure Agent Profiles or run {CLI} pipeline init in the project.",
                 path.display()
             )
         })?;
