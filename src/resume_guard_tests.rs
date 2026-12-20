@@ -260,7 +260,10 @@ fn an_empty_process_table_and_an_unreadable_file_are_never_free() {
     let home = Home::new();
     let path = home.said("x");
     let folders = vec![home.config("default")];
-    assert_eq!(Guard::new(folders, &None_).ask("x"), Answer::Unknown);
+    assert_eq!(
+        Guard::new(folders, Arc::new(None_)).ask("x"),
+        Answer::Unknown
+    );
     let none = fs::Permissions::from_mode(0o000);
     let all = fs::Permissions::from_mode(0o755);
     for locked in [
@@ -479,6 +482,9 @@ fn open(shown: Hangar, bin: Option<PathBuf>) -> (Harness, Shared, std::rc::Rc<Se
                     let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
                         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
                     options.inherit_env = false;
+                    if bin.join("prompt.sh").exists() {
+                        options = options.args([bin.join("prompt.sh")]);
+                    }
                     Ok(Launch {
                         options,
                         fallback: false,
@@ -1028,4 +1034,88 @@ fn nothing_is_typed_into_a_tab_that_the_user_used_or_closed_while_it_waited() {
     shown.resume_confirmed(pending, &sessions);
     waits(first(&shown), "typed");
     assert!(after_a_while(&log).is_empty());
+}
+
+#[test]
+fn the_resume_button_types_a_recent_conversation_after_the_watch() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    // A shell at a marked prompt that notes what is typed.
+    let prompt = format!(
+        "stty raw -echo\nprintf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\n\
+         exec cat >> {}\n",
+        log.display()
+    );
+    fs::write(bin.join("prompt.sh"), prompt).unwrap();
+    age(&home.said("x"), 1);
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(vec![tab(None, None)]);
+    let id = shown.workspaces[0].sessions[0].tab_id.clone();
+    let started = sessions.start_in(&id, None, Some("home"), true, &Default::default());
+    let live = sessions.live(started.live.unwrap()).unwrap();
+    let ask = crate::start_claude::start_worker(None, |_, _| {});
+    ask.send(crate::start_claude::Ask::Watch(Some(
+        crate::start_claude::Watch {
+            tab_id: id.clone(),
+            projects: None,
+            folder: None,
+            open: Vec::new(),
+            transport: live.transport().clone(),
+        },
+    )))
+    .unwrap();
+    shown.shell_panel.ask = Some(ask);
+    // The shell is at its prompt by then.
+    let until = Instant::now() + Duration::from_secs(10);
+    while live.transport().prompt() != crate::terminal::Prompt::Ready {
+        assert!(Instant::now() < until, "{:?}", live.transport().prompt());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(crate::start_claude::resume_now(&shown, &id, "x"), None);
+    assert!(
+        after_a_while(&log).is_empty(),
+        "typed before the second look"
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    let typed = || fs::read_to_string(&log).unwrap_or_default();
+    while !typed().contains("claude --resume x\r") {
+        assert!(Instant::now() < until, "{:?}", typed());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_reopened_tab_watches_a_recent_conversation_before_it_types() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    age(&home.said("x"), 1);
+    let mut shown = hangar(vec![tab(None, None)]);
+    closed(&mut shown, tab(Some("x"), None));
+    let (_harness, state, sessions) = open(shown, Some(bin));
+    let answer = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
+    assert!(answer.resumed_claude);
+    assert!(
+        after_a_while(&log).is_empty(),
+        "typed before the second look"
+    );
+    let pending = state.0.with(|h| h.pending_resume.len());
+    assert_eq!(pending, 1);
+    state.1.update(|h| {
+        let pending = std::mem::take(&mut h.pending_resume);
+        h.resume_confirmed(pending, &sessions);
+    });
+    assert_eq!(self::started(&log, 1), ["--resume x"]);
+}
+
+#[test]
+fn a_sign_in_that_is_confirmed_clears_the_waiting_id() {
+    let _home = Home::new();
+    let mut shown = hangar(vec![tab(Some("x"), Some("x")), tab(None, Some("y"))]);
+    shown.profile.id = PROFILE.to_owned();
+    shown.signed_in_answer(PROFILE.to_owned(), false);
+    assert!(shown.signed_in.is_empty());
+    shown.signed_in_answer(PROFILE.to_owned(), true);
+    let tabs = &shown.workspaces[0].sessions;
+    assert_eq!(ids(&tabs[0]), both(Some("x"), None));
+    assert_eq!(ids(&tabs[1]), both(None, Some("y")));
 }

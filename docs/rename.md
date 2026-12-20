@@ -384,12 +384,22 @@ The guard is therefore a new question to the code that follows conversations tod
 | Answer | When | What happens |
 |---|---|---|
 | **Held** | A living process is in the chain of X, or X is in its chain, or a job was started from a member of the chain, or a terminal is attached to such a job | Not resumed, id kept |
-| **Unknown** | The chain cannot be followed (`moves()` gives nothing, a broken record, more than 8 moves), a session file or folder cannot be read, the process table is empty, **a living `claude` in the same project shows a conversation that cannot be told (`Detection::Unsure`)** (below), or a transcript of the chain was written in the last 60 s although no process is found | Not resumed, id kept |
+| **Unknown** | The chain cannot be followed (`moves()` gives nothing, a broken record, more than 8 moves), a session file or folder cannot be read, the process table is empty, **a living `claude` in the same project shows a conversation that cannot be told (`Detection::Unsure`)** (below), or somebody still writes a transcript of the chain (below) | Not resumed, id kept |
 | **Free** | Everything was read, and nothing of the above | The **end** of the chain is resumed, not X. The saved id and the waiting id of the tab become that end before the command is typed, so the next start does not begin at X again |
 
 **The same project** means: the working folder of the living process (`folder::of_process`), written by the rule of `encode_project_dir`, is the name of the project folder in which a transcript of the chain lies. If the working folder cannot be read, it counts as the same project. Tests: `an_unsure_claude_in_another_project_does_not_matter`, `an_unsure_claude_without_a_folder_counts`.
 
-A recent write only turns "free" into "unknown". No recent write proves nothing and is never used as a reason to resume.
+**Somebody still writes.** A recent write is not "unknown" by itself: at a normal restart, and in the move, `claude` has just saved every conversation before it ended, and all of them would stay closed. The question is whether somebody **still** writes:
+
+1. The process table, the session files, the chain and the `Unsure` rule decide first. "Held" or "unknown" from them is final.
+2. Only when they say "free" and a transcript of the chain was written in the last 60 s, the size and time of each transcript of the chain are noted. About 2 s later they are read again, and the processes are asked again. Any change, also a shorter file, is "unknown".
+3. All tabs share that one wait. It does not stop the window. A conversation that was written longer ago is resumed at once.
+4. A time in the future or a file that cannot be read is "unknown".
+5. Nothing is typed into a tab that was closed during the wait, in which the user has typed, or in which a `claude` already runs.
+
+The move knows when the recorded holders ended and passes that time to the guard: any write after it is "unknown", and nothing is watched.
+
+The cost: a writer that is silent for more than 2 s and has no process or session file that shows it is not seen. That takes a `claude` that the process table and both file rules miss, which is a smaller risk than conversations that do not come back after every restart. No recent write proves nothing and is never used as a reason to resume.
 
 **Which folders.** Sessions and transcripts of an old tab are in the **old** profile folder, also after the copy. The guard and step 5 get an explicit list of folders: `~/.claude`, `~/.hangar/profiles/<id>/claude` and `~/.rusterm/profiles/<id>/claude`. They do not use `Binding::config`, which names only the new place after the rename. The old folders stay in the list as long as they exist.
 

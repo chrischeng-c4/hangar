@@ -79,7 +79,9 @@ fn saved_tabs(file: &Path) -> Option<Saved> {
     let (resumable, others): (Vec<_>, Vec<_>) = desks
         .flat_map(|desk| desk["workspaces"].as_array().into_iter().flatten())
         .flat_map(|workspace| workspace["tabs"].as_array().into_iter().flatten())
-        .partition(|tab| tab["claude_session_id"].is_string());
+        .partition(|tab| {
+            tab["claude_session_id"].is_string() || tab["waiting_claude_session_id"].is_string()
+        });
     Some(Saved {
         resumable: resumable.len(),
         others: others.len(),

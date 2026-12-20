@@ -2483,9 +2483,14 @@ fn format_tab_closed<W: Write>(result: &Value, out: &mut W) {
             .filter(|s| !s.is_empty())
             .map(|id| format!("  (claude:{id})"))
             .unwrap_or_default();
+        let waiting_tag = entry
+            .get("waiting_claude_session_id")
+            .and_then(Value::as_str)
+            .map(|id| format!("  (waiting claude:{id})"))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "[{index}]  [{workspace}]  {state}  {secs}s ago{name_tag}  {folder}{claude_tag}"
+            "[{index}]  [{workspace}]  {state}  {secs}s ago{name_tag}  {folder}{claude_tag}{waiting_tag}"
         );
     }
 }

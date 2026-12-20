@@ -17,6 +17,9 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::Value;
 
 use crate::claude_session::{encode_project_dir, is_valid_session_id};
+use crate::profiles::Binding;
+use crate::resume_guard::{Answer, Free, Guard, Places, WATCH};
+use crate::resume_once;
 use crate::terminal::Prompt;
 use crate::transport::SessionTransport;
 use crate::Hangar;
@@ -82,16 +85,99 @@ pub(crate) fn open_elsewhere(hangar: &Hangar, tab_id: &str) -> Vec<String> {
         .iter()
         .flat_map(|workspace| &workspace.sessions)
         .filter(|session| session.tab_id != tab_id)
-        .filter_map(|session| session.claude_session_id.clone())
+        .flat_map(|session| {
+            [
+                session.claude_session_id.clone(),
+                session.waiting_claude_session_id.clone(),
+            ]
+        })
+        .flatten()
         .collect();
     ids.sort_unstable();
+    ids.dedup();
     ids
 }
 
-/// The line that Resume types in the tab `tab_id`, as the tabs are now.
+/// The line that Resume types in the tab `tab_id`, as the tabs are now. A
+/// conversation that was written lately is typed by the thread later, and
+/// `None` is returned.
 pub(crate) fn resume_now(hangar: &Hangar, tab_id: &str, id: &str) -> Option<String> {
     let open = open_elsewhere(hangar, tab_id);
-    resume_line(id).filter(|_| !open.iter().any(|open| open == id))
+    let is_open = |id: &str| open.iter().any(|open| open == id);
+    if is_open(id) {
+        return None;
+    }
+    let tab = hangar
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.sessions)
+        .find(|session| session.tab_id == tab_id)?;
+    let binding = Binding {
+        profile_id: hangar.profile.id.clone(),
+        auth_source: tab.auth_source,
+    };
+    let places = Places::current();
+    let mut guard = Guard::of(&places, &binding.profile_id);
+    let Answer::Free(free) = guard.ask(id) else {
+        eprintln!("{CLI}: not resuming {id}: it may still run");
+        return None;
+    };
+    if is_open(&free.end) || !resume_once::bring(&mut guard, &places, &binding, &free) {
+        return None;
+    }
+    let line = resume_line(&free.end)?;
+    if free.written.is_none() {
+        return Some(line);
+    }
+    if let Some(ask) = &hangar.shell_panel.ask {
+        let _ = ask.send(Ask::Later(Box::new(Later {
+            tab_id: tab_id.to_owned(),
+            line: binding.auth_source.claude_line(&line),
+            saved: id.to_owned(),
+            free,
+            profile: binding.profile_id,
+            places,
+        })));
+    }
+    None
+}
+
+/// A line that is typed after its transcript was watched.
+pub(crate) struct Later {
+    tab_id: String,
+    line: String,
+    saved: String,
+    free: Free,
+    profile: String,
+    places: Places,
+}
+
+/// Types the line when the conversation is still free and the user has typed
+/// nothing since. `type_at_prompt` types only at an empty prompt.
+fn type_later(transport: Arc<dyn SessionTransport>, later: Later) {
+    let seq = transport.user_input_seq();
+    let _ = thread::Builder::new()
+        .name("resume later".to_owned())
+        .spawn(move || {
+            thread::sleep(WATCH);
+            let answer =
+                Guard::of(&later.places, &later.profile).confirm(&later.saved, &later.free);
+            if matches!(answer, Answer::Free(_)) && transport.user_input_seq() == seq {
+                type_line(transport.as_ref(), &later.line);
+            }
+        });
+}
+
+fn type_line(transport: &dyn SessionTransport, line: &str) {
+    // Sent once, also when the answer is lost.
+    match transport.type_at_prompt(line) {
+        Ok(Prompt::Ready) => {
+            transport.acknowledge_status();
+            transport.scroll_to_bottom();
+        }
+        Ok(reason) => eprintln!("{CLI}: not typed: {reason:?}"),
+        Err(error) => eprintln!("{CLI}: typing the line: {error}"),
+    }
 }
 
 /// The proposed name.
@@ -350,6 +436,8 @@ pub(crate) enum Ask {
     Watch(Option<Watch>),
     /// Type a line at the prompt of this transport.
     Type(Arc<dyn SessionTransport>, String),
+    /// Watch a transcript, then type at the prompt of the watched tab.
+    Later(Box<Later>),
 }
 
 /// How often the prompt of the shown tab is asked about.
@@ -378,15 +466,11 @@ pub(crate) fn start_worker(
                 };
                 match next {
                     Ok(Ask::Watch(next)) => watch = next,
-                    Ok(Ask::Type(transport, line)) => {
-                        // Sent once, also when the answer is lost.
-                        match transport.type_at_prompt(&line) {
-                            Ok(Prompt::Ready) => {
-                                transport.acknowledge_status();
-                                transport.scroll_to_bottom();
-                            }
-                            Ok(reason) => eprintln!("{CLI}: not typed: {reason:?}"),
-                            Err(error) => eprintln!("{CLI}: typing the line: {error}"),
+                    Ok(Ask::Type(transport, line)) => type_line(transport.as_ref(), &line),
+                    Ok(Ask::Later(later)) => {
+                        // The button is on the tab that is watched.
+                        if let Some(watch) = watch.as_ref().filter(|w| w.tab_id == later.tab_id) {
+                            type_later(Arc::clone(&watch.transport), *later);
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
