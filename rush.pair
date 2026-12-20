@@ -1,9 +1,8 @@
 # The rush build that Hangar installs. scripts/bundle-app.sh reads this file.
 # Change the pair with a normal pull request. See docs/rush-upgrade.md.
 #
-# tag:    the rush release tag. From Hangar 0.7.0 on it must be v<Hangar version>.
-#         Before 0.7.0 it names the rush tag explicitly.
+# tag:    the rush release tag. It must be v<Hangar version> (from Hangar 0.7.0 on).
 # commit: the full commit id that the tag points to. The commit is compared,
 #         not the tag object, so annotated and lightweight tags both work.
-tag=v0.3.3
-commit=21922411b4ecf38b0c7888beb83c22bbf254d55b
+tag=v0.7.0
+commit=118e0599bedd1bd3beb4e5ccc8c715b212e491d8
