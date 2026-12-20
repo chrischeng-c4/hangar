@@ -14,7 +14,7 @@ use surface_platform::Clipboard;
 use weave_desktop::{Action, Sender};
 
 use crate::auto_nudge::AutoNudgeNotice;
-use crate::claude_scan::{ScanLoop, Shells};
+use crate::claude_scan::{ScanLoop, ScanOutcome, Shells};
 use crate::control::ControlServer;
 use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
 use crate::daemon_client::{DaemonClient, DaemonSessionTransport, SubscriptionHandle};
@@ -524,8 +524,8 @@ impl Sessions {
             // The window reads the value of this tab next. Before the first
             // pass over it that is empty, which would read as a Claude that
             // ended, and the saved id would be dropped.
-            if scan.scanner().unknown(id) {
-                for changed in scan.scanner().scan() {
+            if scan.scanner().unseen(id) {
+                for changed in scan.scanner().scan_if_free() {
                     if changed != id {
                         self.woken.send(changed);
                     }
@@ -537,32 +537,27 @@ impl Sessions {
 
     /// Whether no pass could say yet what runs in this tab, for example while
     /// its session file is half written. The window keeps its saved id then.
-    #[allow(dead_code)] // The wake of the window asks it in a change of its own.
     pub(crate) fn claude_unknown(&self, id: SessionId) -> bool {
         self.claude_scan
             .as_ref()
             .is_some_and(|scan| scan.scanner().unknown(id))
     }
 
-    /// Looks for the Claude sessions of all tabs now, for at most `max`, and
-    /// returns the tabs whose value changed. The window applies each of them
-    /// as after a wake before it saves or ends the shells.
+    /// Looks for the Claude sessions of all tabs now and returns at once.
+    /// `done` is called once, on a background thread, when that is done or
+    /// after `max`. The window applies each changed tab as after a wake before
+    /// it saves or ends the shells; `TimedOut` and `Unavailable` do not say
+    /// that the saved ids are right.
     #[allow(dead_code)] // Closing and updating call it in a change of its own.
-    pub(crate) fn scan_claude_now(&self, max: Duration) -> Vec<SessionId> {
-        let Some(scan) = &self.claude_scan else {
-            return Vec::new();
-        };
-        let (scanner, woken) = (Arc::clone(scan.scanner()), self.woken.clone());
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            // Too late for the caller: the changes come as wakes.
-            if let Err(late) = done.send(scanner.scan()) {
-                for id in late.0 {
-                    woken.send(id);
-                }
-            }
-        });
-        result.recv_timeout(max).unwrap_or_default()
+    pub(crate) fn begin_claude_scan(
+        &self,
+        max: Duration,
+        done: impl FnOnce(ScanOutcome) + Send + 'static,
+    ) {
+        match &self.claude_scan {
+            Some(scan) => scan.scanner().scan_within(max, done),
+            None => drop(std::thread::spawn(move || done(ScanOutcome::Unavailable))),
+        }
     }
 
     /// Number of running sessions whose underlying program has not yet exited.

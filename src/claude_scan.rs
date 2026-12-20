@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -49,18 +49,44 @@ struct Target {
     slot: Slot,
     /// The session files of the tab's profile. `None` is the default folder.
     dir: Option<PathBuf>,
-    /// Whether a pass could say what runs under this shell.
-    known: Arc<AtomicBool>,
+    marks: Arc<Marks>,
+}
+
+#[derive(Default)]
+struct Marks {
+    /// A pass went over this tab.
+    seen: AtomicBool,
+    /// A pass could say what runs under this shell.
+    known: AtomicBool,
 }
 
 /// A tab of one pass: its session, value, folder of session files, and mark.
-type Looked = (SessionId, Slot, Option<PathBuf>, Arc<AtomicBool>);
+type Looked = (SessionId, Slot, Option<PathBuf>, Arc<Marks>);
 
 /// What a pass depends on: the tabs, and the session files of their folders.
 #[derive(PartialEq)]
 struct Stamp {
     tabs: Vec<SessionId>,
     files: Vec<(PathBuf, u64, Option<SystemTime>)>,
+}
+
+/// What one pass said.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Pass {
+    /// The tabs whose value changed.
+    pub(crate) changed: Vec<SessionId>,
+    /// The tabs of which it could not say what runs in them.
+    pub(crate) unsure: Vec<SessionId>,
+}
+
+/// What [`Scanner::scan_within`] ends with.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ScanOutcome {
+    Done(Pass),
+    /// Nothing was changed, and a tab may have an id that is not saved.
+    TimedOut,
+    /// The daemon or the processes could not be asked: the same holds.
+    Unavailable,
 }
 
 /// The tabs to look at, and the walk that serves them.
@@ -111,7 +137,7 @@ impl Scanner {
                 session,
                 slot,
                 dir,
-                known: Arc::default(),
+                marks: Arc::default(),
             });
     }
 
@@ -129,7 +155,7 @@ impl Scanner {
             .iter()
             .map(|t| {
                 let dir = t.dir.clone().or_else(|| default.clone());
-                (t.session, Arc::clone(&t.slot), dir, Arc::clone(&t.known))
+                (t.session, Arc::clone(&t.slot), dir, Arc::clone(&t.marks))
             })
             .collect()
     }
@@ -170,11 +196,60 @@ impl Scanner {
 
     /// One pass. Returns the tabs whose value changed.
     pub(crate) fn scan(&self) -> Vec<SessionId> {
-        let mut complete = self.complete.lock().unwrap_or_else(PoisonError::into_inner);
+        let complete = self.complete.lock().unwrap_or_else(PoisonError::into_inner);
+        self.pass(complete, None)
+            .map_or_else(Vec::new, |pass| pass.changed)
+    }
+
+    /// As [`Self::scan`], but nothing when a pass is being made. For a caller
+    /// that must not wait.
+    pub(crate) fn scan_if_free(&self) -> Vec<SessionId> {
+        let Ok(complete) = self.complete.try_lock() else {
+            return Vec::new();
+        };
+        self.pass(complete, None)
+            .map_or_else(Vec::new, |pass| pass.changed)
+    }
+
+    /// Makes a pass on a thread of its own and returns at once. `done` is
+    /// called once, on another thread, when the pass is done or after `max`.
+    /// A pass that is late changes nothing: a later one does its work.
+    pub(crate) fn scan_within(
+        self: &Arc<Self>,
+        max: Duration,
+        done: impl FnOnce(ScanOutcome) + Send + 'static,
+    ) {
+        let scanner = Arc::clone(self);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + max;
+            let (tell, told) = mpsc::channel();
+            std::thread::spawn(move || {
+                let complete = scanner
+                    .complete
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let _ = tell.send(scanner.pass(complete, Some(deadline)));
+            });
+            done(match told.recv_timeout(max) {
+                Ok(Some(pass)) => ScanOutcome::Done(pass),
+                Err(RecvTimeoutError::Timeout) => ScanOutcome::TimedOut,
+                Ok(None) if Instant::now() >= deadline => ScanOutcome::TimedOut,
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => ScanOutcome::Unavailable,
+            });
+        });
+    }
+
+    /// `None` when nothing could be asked, or when `deadline` passed before
+    /// the values were to be changed.
+    fn pass(
+        &self,
+        mut complete: MutexGuard<'_, Option<Stamp>>,
+        deadline: Option<Instant>,
+    ) -> Option<Pass> {
         *complete = None;
         let tabs = self.tabs();
         if tabs.is_empty() {
-            return Vec::new();
+            return Some(Pass::default());
         }
         // Taken first: a file written during the pass makes the next one walk.
         let stamp = Self::stamp(&tabs);
@@ -182,20 +257,20 @@ impl Scanner {
         // its shells, and then nothing is known.
         let Some(shells) = (self.shells)() else {
             self.unreachable.store(true, Ordering::SeqCst);
-            return Vec::new();
+            return None;
         };
         self.unreachable.store(false, Ordering::SeqCst);
-        let mut folders: BTreeMap<PathBuf, Vec<(SessionId, Slot, Arc<AtomicBool>)>> =
-            BTreeMap::new();
-        for (session, slot, dir, known) in tabs {
+        let mut folders: BTreeMap<PathBuf, Vec<(SessionId, Slot, Arc<Marks>)>> = BTreeMap::new();
+        for (session, slot, dir, marks) in tabs {
             if let Some(dir) = dir {
-                folders.entry(dir).or_default().push((session, slot, known));
+                folders.entry(dir).or_default().push((session, slot, marks));
             }
         }
         // One process table for the whole pass, read only if a folder needs it.
         let mut edges = None;
-        let mut changed = Vec::new();
+        let mut found_all = Vec::new();
         let mut all = true;
+        let mut asked = true;
         for (dir, tabs) in folders {
             let pids: Vec<u32> = tabs
                 .iter()
@@ -210,39 +285,59 @@ impl Scanner {
                     })
                     .clone()
             });
-            let Some(found) = found else {
-                all = false;
-                continue;
-            };
-            for ((session, slot, known), detection) in tabs.into_iter().zip(found) {
-                let next = match detection {
-                    Detection::Found(info) => Some(info),
-                    Detection::Gone => None,
-                    // A file that cannot be read now may be read in the next pass.
-                    Detection::Unknown => {
-                        all = false;
-                        continue;
-                    }
-                };
-                known.store(true, Ordering::SeqCst);
-                let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                if *value != next {
-                    *value = next;
-                    changed.push(session);
+            match found {
+                Some(found) => found_all.extend(tabs.into_iter().zip(found)),
+                None => (all, asked) = (false, false),
+            }
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return None;
+        }
+        let mut pass = Pass::default();
+        for ((session, slot, marks), detection) in found_all {
+            marks.seen.store(true, Ordering::SeqCst);
+            let next = match detection {
+                Detection::Found(info) => Some(info),
+                Detection::Gone => None,
+                // What cannot be told now may be told in the next pass.
+                Detection::Unknown | Detection::Unsure(_) => {
+                    all = false;
+                    pass.unsure.push(session);
+                    continue;
                 }
+                // Its files say all there is until one of them changes.
+                Detection::Helpers(_) => {
+                    pass.unsure.push(session);
+                    continue;
+                }
+            };
+            marks.known.store(true, Ordering::SeqCst);
+            let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if *value != next {
+                *value = next;
+                pass.changed.push(session);
             }
         }
         *complete = all.then_some(stamp);
-        changed
+        asked.then_some(pass)
     }
 
     /// Whether nothing is known yet of the Claude of this tab.
     pub(crate) fn unknown(&self, session: SessionId) -> bool {
+        self.marked(session, |marks| &marks.known)
+    }
+
+    /// Whether no pass went over this tab yet.
+    pub(crate) fn unseen(&self, session: SessionId) -> bool {
+        self.marked(session, |marks| &marks.seen)
+    }
+
+    fn marked(&self, session: SessionId, mark: fn(&Marks) -> &AtomicBool) -> bool {
         self.targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|t| t.session == session && !t.known.load(Ordering::SeqCst))
+            .any(|t| t.session == session && !mark(&t.marks).load(Ordering::SeqCst))
     }
 
     /// Whether the last pass could not ask the daemon.
@@ -388,7 +483,7 @@ fn save_ids(
         return Err("cannot list the processes".into());
     }
     let mut missing = Vec::new();
-    let mut changes = Vec::new();
+    let mut changes: Vec<(Place, ClaudeSessionInfo, String)> = Vec::new();
     for info in &status.sessions {
         let dir = if info.binding.profile_id == crate::profiles::DEFAULT {
             Some(default_dir.to_owned())
@@ -418,26 +513,70 @@ fn save_ids(
         };
         match detection {
             Detection::Found(claude) => match place {
-                Some(&place) => changes.push((place, claude)),
+                Some(&place) => {
+                    let name = name(claude.name.as_deref());
+                    changes.push((place, claude, name));
+                }
                 None => missing.push(name(claude.name.as_deref())),
             },
             Detection::Unknown if !has_id => missing.push(name(None)),
             Detection::Gone if reports_claude && !has_id => missing.push(name(None)),
+            // Claude runs there, and what it shows cannot be told.
+            Detection::Unsure(_) => missing.push(name(None)),
+            // In doubt unless the saved id is one that no helper has.
+            Detection::Helpers(ids) => {
+                let saved = tab.and_then(|tab| tab["claude_session_id"].as_str());
+                if saved.is_none_or(|saved| ids.iter().any(|id| id == saved)) {
+                    missing.push(name(None));
+                }
+            }
             Detection::Unknown | Detection::Gone => {}
+        }
+    }
+    // One conversation is in one tab: the one that shows it keeps the id.
+    let mut shown: HashMap<&str, Place> = HashMap::new();
+    let mut writes: Vec<(Place, Option<&ClaudeSessionInfo>)> = Vec::new();
+    for (place, claude, name) in &changes {
+        if shown.contains_key(claude.id.as_str()) {
+            missing.push(name.clone());
+        } else {
+            shown.insert(&claude.id, *place);
+            writes.push((*place, Some(claude)));
+        }
+    }
+    for (d, desk) in desks.iter().enumerate() {
+        let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+        for (w, workspace) in list(&desk["workspaces"]).iter().enumerate() {
+            for (t, tab) in list(&workspace["tabs"]).iter().enumerate() {
+                let place = (d, w, t);
+                let elsewhere = tab["claude_session_id"]
+                    .as_str()
+                    .and_then(|id| shown.get(id))
+                    .is_some_and(|&shown| shown != place);
+                if elsewhere && !writes.iter().any(|(p, _)| *p == place) {
+                    writes.push((place, None));
+                }
+            }
         }
     }
     drop(desks);
     let mut changed = false;
-    for ((d, w, t), claude) in changes {
+    for ((d, w, t), claude) in writes {
         let desk = match d {
             0 => &mut saved,
             _ => &mut saved["inactive"][d - 1],
         };
         let tab = &mut desk["workspaces"][w]["tabs"][t];
+        let Some(claude) = claude else {
+            if let Some(tab) = tab.as_object_mut() {
+                changed |= tab.remove("claude_session_id").is_some();
+            }
+            continue;
+        };
         if tab["claude_session_id"] != claude.id.as_str() {
-            tab["claude_session_id"] = claude.id.into();
-            if let Some(name) = claude.name {
-                tab["session_name"] = name.into();
+            tab["claude_session_id"] = claude.id.clone().into();
+            if let Some(name) = &claude.name {
+                tab["session_name"] = name.clone().into();
             }
             changed = true;
         }
@@ -801,6 +940,82 @@ mod tests {
         scanner.register(2, Arc::clone(&b));
         assert_eq!(scanner.periodic(), vec![2]);
         assert_eq!(scanner.walks(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_scan_that_hangs_keeps_no_caller_waiting_and_ends_once_as_late() {
+        let dir = scratch("hang");
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (entered, hanging) = mpsc::channel::<()>();
+        let shells: Shells = Arc::new(move || {
+            let _ = entered.send(());
+            let _ = held.lock().unwrap().recv();
+            Some(HashMap::from([(1, 100)]))
+        });
+        let scanner = Arc::new(scanner_for(&dir, shells));
+        let a = slot(None);
+        scanner.register(1, Arc::clone(&a));
+        let (tx, rx) = mpsc::channel();
+
+        let began = Instant::now();
+        scanner.scan_within(Duration::from_millis(200), move |outcome| {
+            tx.send(outcome).unwrap();
+        });
+        assert!(began.elapsed() < Duration::from_millis(100));
+        hanging.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A pass is being made, so this one is not waited for.
+        let began = Instant::now();
+        assert!(scanner.scan_if_free().is_empty());
+        assert!(scanner.unseen(1));
+        assert!(began.elapsed() < Duration::from_millis(100));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(ScanOutcome::TimedOut)
+        );
+
+        // The pass goes on after that. It changes nothing and says nothing.
+        release.send(()).unwrap();
+        drop(release);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected),
+            "done is called once"
+        );
+        let _wait = scanner.complete.lock().unwrap();
+        assert_eq!(value(&a), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_scan_says_what_changed_and_what_it_could_not_tell() {
+        let dir = scratch("outcome");
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        fs::write(dir.join("201.json"), b"{").unwrap();
+        let end = |scanner: &Arc<Scanner>| {
+            let (tx, rx) = mpsc::channel();
+            scanner.scan_within(Duration::from_secs(5), move |outcome| {
+                tx.send(outcome).unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        };
+        let scanner = Arc::new(scanner_for(&dir, daemon(&[(1, 100), (2, 200)])));
+        let (a, b) = (slot(None), slot(None));
+        scanner.register(1, Arc::clone(&a));
+        scanner.register(2, Arc::clone(&b));
+        assert_eq!(
+            end(&scanner),
+            ScanOutcome::Done(Pass {
+                changed: vec![1],
+                unsure: vec![2],
+            })
+        );
+        let lost = Arc::new(scanner_for(&dir, lost_daemon()));
+        let c = slot(None);
+        lost.register(1, Arc::clone(&c));
+        assert_eq!(end(&lost), ScanOutcome::Unavailable);
         fs::remove_dir_all(&dir).unwrap();
     }
 
