@@ -2008,4 +2008,44 @@ mod tests {
         state.shutdown();
         let _ = fs::remove_dir_all(&fake_dir);
     }
+
+    #[test]
+    fn shutdown_ends_a_session_that_is_being_opened() {
+        let dir = tmp_dir("open-at-stop");
+        let rush = dir.join("rush");
+        std::os::unix::fs::symlink("/bin/sh", &rush).unwrap();
+        let mut state = DaemonState::new();
+        // No bridge: nothing outside the test folder is read or written.
+        state.rush_dirs = None;
+        let state = Arc::new(state);
+
+        // Holds the spawn after it has seen that no stop was asked for.
+        let held = state.rush.lock().unwrap_or_else(PoisonError::into_inner);
+        let spawning = {
+            let state = Arc::clone(&state);
+            let mut options = SpawnOptions::new(&rush, "/").args(["-c", "sleep 30"]);
+            options.inherit_env = false;
+            thread::spawn(move || {
+                state.spawn_session(SpawnSessionRequest::from_options(
+                    "ws".into(),
+                    options,
+                    false,
+                ))
+            })
+        };
+        while state.next_id.load(Ordering::Acquire) == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let stopping = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || state.shutdown())
+        };
+        thread::sleep(Duration::from_millis(200));
+        drop(held);
+        let _ = spawning.join().unwrap();
+        stopping.join().unwrap();
+        let left = state.sessions.lock().unwrap().len();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(left, 0, "a session outlived the stop");
+    }
 }
