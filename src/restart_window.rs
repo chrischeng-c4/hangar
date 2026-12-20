@@ -599,6 +599,17 @@ pub(crate) fn answer(done: Done) -> bool {
     }
 }
 
+/// A build to offer: its name, and whether hangard has to be stopped for it.
+type Offer = (String, bool);
+
+/// Looks for an offer again and again until `tell` says that nobody listens.
+fn watch(
+    _look: impl FnMut() -> Option<Offer>,
+    _tell: impl FnMut(Option<Offer>) -> bool,
+    _wait: impl FnMut() -> bool,
+) {
+}
+
 /// Looks, off the UI thread, for an installed build that is newer than the
 /// running one. The answer goes back as the build to offer, or nothing.
 pub(crate) fn check_update(tx: weave_desktop::Sender<Option<(String, bool)>>) {
@@ -700,6 +711,28 @@ mod tests {
         assert!(of_this_channel(&dir));
         plist("com.faberline.hangar.preview");
         assert!(!of_this_channel(&dir));
+    }
+
+    #[test]
+    fn a_build_is_offered_once_two_looks_in_a_row_find_it() {
+        let a = || Some(("a".to_owned(), false));
+        let b = || Some(("b".to_owned(), true));
+        // Nothing, a new build, the same three times, another one, gone.
+        let mut looks = vec![None, a(), a(), a(), b(), b(), None].into_iter();
+        let mut left = 7;
+        let mut told = Vec::new();
+        watch(
+            || looks.next().unwrap(),
+            |offer| {
+                told.push(offer);
+                true
+            },
+            || {
+                left -= 1;
+                left > 0
+            },
+        );
+        assert_eq!(told, vec![a(), b(), None]);
     }
 
     #[test]
