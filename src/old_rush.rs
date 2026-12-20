@@ -1,22 +1,26 @@
 //! The rush daemon of the old installation (docs/rename.md, 1.3 and 4.5):
 //! stopping it, and giving its state to the new one.
 //!
-//! Every function here can wait for half a minute, because a busy Mac answers
-//! late. None of them may run on the thread that draws the window.
+//! The order: [`stop_old_rush`], then [`start_importing`] with what it
+//! returned, before anything else starts the new daemon. Which folder the old
+//! daemon used can only be seen before it is stopped, so the stop says it.
+//!
+//! These functions wait for a daemon that answers late, in the worst case for
+//! minutes. None of them may run on the thread that draws the window.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -55,19 +59,6 @@ pub enum Stopped {
 pub struct OldRush {
     pub stopped: Stopped,
     source: Option<PathBuf>,
-}
-
-fn take_over(
-    _home: &Path,
-    _tmp: &Path,
-    _channel: &str,
-    _table: &dyn Table,
-    _waits: Waits,
-) -> OldRush {
-    OldRush {
-        stopped: Stopped::LeftRunning("not implemented".into()),
-        source: None,
-    }
 }
 
 /// What the new daemon says that it did with the old state.
@@ -113,6 +104,8 @@ enum Environment {
 
 struct Report {
     stopped: Stopped,
+    /// Whether a daemon ran there.
+    ran: bool,
     /// The processes whose environment macOS hides.
     hidden: usize,
 }
@@ -196,8 +189,10 @@ fn read_launch(table: &dyn Table, pid: u32) -> Result<Option<Launch>, ()> {
 fn parse_launch(buffer: &[u8]) -> Option<Launch> {
     let (count, rest) = buffer.split_first_chunk::<{ size_of::<libc::c_int>() }>()?;
     let count = usize::try_from(libc::c_int::from_ne_bytes(*count)).ok()?;
-    let rest = &rest[rest.iter().position(|&b| b == 0)?..];
-    let rest = &rest[rest.iter().position(|&b| b != 0).unwrap_or(rest.len())..];
+    // The program ends with a zero byte, and more of them follow up to a
+    // multiple of eight. The first argument may be empty, so they are counted.
+    let program = rest.iter().position(|&b| b == 0)?;
+    let rest = rest.get((program + 1).next_multiple_of(8)..)?;
     let mut words = rest.split(|&b| b == 0);
     let args: Vec<OsString> = words
         .by_ref()
@@ -220,24 +215,48 @@ fn parse_launch(buffer: &[u8]) -> Option<Launch> {
     Some(Launch { args, rush_dir })
 }
 
-/// Stops the rush daemon of `dirs`, with a request of its own or with
-/// `SIGTERM`, never with `SIGKILL`.
+/// Stops the rush daemons of the old installation of `channel`, the file name
+/// of its program, with a request of their own or with `SIGTERM`, never with
+/// `SIGKILL`. `tmp` is `/tmp`.
 ///
 /// Call it only after all old tabs have ended: it does not check that. A
 /// running tab would go on without its daemon.
 ///
-/// It can wait for a minute. Never call it on the thread that draws the
-/// window.
-pub fn stop_old_rush(dirs: &RushDirs) -> Stopped {
-    let report = stop(dirs, &Mac, WAITS);
-    if report.hidden > 0 {
-        eprintln!(
-            "{}: old rush daemon: {}",
-            names::CLI,
-            hidden_note(report.hidden)
-        );
+/// It can wait for minutes. Never call it on the thread that draws the window.
+pub fn stop_old_rush(home: &Path, tmp: &Path, channel: &str) -> OldRush {
+    take_over(home, tmp, channel, &Mac, WAITS)
+}
+
+fn take_over(home: &Path, tmp: &Path, channel: &str, table: &dyn Table, waits: Waits) -> OldRush {
+    let uid = peer::own_uid();
+    let mut left = Vec::new();
+    let mut folders = Vec::new();
+    for dirs in old_runtime_dirs(home, tmp, channel, uid) {
+        let report = stop(&dirs, table, waits);
+        if report.hidden > 0 {
+            eprintln!(
+                "{}: old rush daemon: {}",
+                names::CLI,
+                hidden_note(report.hidden)
+            );
+        }
+        let stayed = report.stopped != Stopped::Stopped;
+        if let Stopped::LeftRunning(why) = report.stopped {
+            left.push(why);
+        }
+        folders.push((dirs.daemon, report.ran, stayed));
     }
-    report.stopped
+    if !folders.iter().any(|(_, ran, _)| *ran) {
+        eprintln!("{}: no old rush daemon ran", names::CLI);
+    }
+    OldRush {
+        source: import_source(home, tmp, channel, uid, &folders),
+        stopped: if left.is_empty() {
+            Stopped::Stopped
+        } else {
+            Stopped::LeftRunning(left.join("; "))
+        },
+    }
 }
 
 fn hidden_note(hidden: usize) -> String {
@@ -248,18 +267,31 @@ fn hidden_note(hidden: usize) -> String {
 
 fn stop(dirs: &RushDirs, table: &dyn Table, waits: Waits) -> Report {
     let mut hidden = 0;
-    let stopped = match try_stop(&dirs.daemon, table, waits, &mut hidden) {
-        Ok(()) => Stopped::Stopped,
-        Err(why) if hidden > 0 => Stopped::LeftRunning(format!("{why}; {}", hidden_note(hidden))),
-        Err(why) => Stopped::LeftRunning(why),
+    let (stopped, ran) = match try_stop(&dirs.daemon, table, waits, &mut hidden) {
+        Ok(ran) => (Stopped::Stopped, ran),
+        Err(why) if hidden > 0 => (
+            Stopped::LeftRunning(format!("{why}; {}", hidden_note(hidden))),
+            true,
+        ),
+        Err(why) => (Stopped::LeftRunning(why), true),
     };
-    Report { stopped, hidden }
+    Report {
+        stopped,
+        ran,
+        hidden,
+    }
 }
 
-fn try_stop(dir: &Path, table: &dyn Table, waits: Waits, hidden: &mut usize) -> Result<(), String> {
+/// `Ok(false)` when no daemon runs in `dir`.
+fn try_stop(
+    dir: &Path,
+    table: &dyn Table,
+    waits: Waits,
+    hidden: &mut usize,
+) -> Result<bool, String> {
     let deadline = Instant::now() + waits.answer;
     let Some((pid, status)) = ask(dir, &json!({"op": "status"}), deadline)? else {
-        return Ok(());
+        return Ok(false);
     };
     // Who it is. Nothing is asked of it or sent to it before this.
     if status["daemon_pid"].as_u64() != Some(pid.into()) {
@@ -267,7 +299,10 @@ fn try_stop(dir: &Path, table: &dyn Table, waits: Waits, hidden: &mut usize) -> 
             "process {pid} listens, but says that it is another one"
         ));
     }
-    let written = fs::read_to_string(dir.join("daemon.pid")).unwrap_or_default();
+    let mut written = String::new();
+    if let Ok(file) = open_file(&dir.join("daemon.pid")) {
+        let _ = file.take(32).read_to_string(&mut written);
+    }
     if written.trim().parse() != Ok(pid) {
         return Err(format!("daemon.pid does not name process {pid}"));
     }
@@ -281,8 +316,26 @@ fn try_stop(dir: &Path, table: &dyn Table, waits: Waits, hidden: &mut usize) -> 
     }
     unused(dir, pid, table, hidden)?;
 
+    let of_protocol_2 = status["build"]["protocol_version"] == 2;
+    let ended = end_daemon(dir, &daemon, of_protocol_2, table, waits);
+    if ended.is_err() && of_protocol_2 {
+        // A prepared daemon refuses all other requests for 10 s.
+        cancel(dir, pid, waits);
+    }
+    ended.map(|()| true)
+}
+
+/// Ends the daemon that `try_stop` has identified.
+fn end_daemon(
+    dir: &Path,
+    daemon: &Process,
+    of_protocol_2: bool,
+    table: &dyn Table,
+    waits: Waits,
+) -> Result<(), String> {
+    let pid = daemon.pid;
     let mut asked = false;
-    if status["build"]["protocol_version"] == 2 {
+    if of_protocol_2 {
         asked = ask_to_stop(dir, pid, waits);
         if !asked {
             // The wait was long enough for a new command to start.
@@ -297,7 +350,7 @@ fn try_stop(dir: &Path, table: &dyn Table, waits: Waits, hidden: &mut usize) -> 
     let same = || {
         table
             .one(pid)
-            .is_some_and(|now| now.uid == uid && now.started_us == daemon.started_us)
+            .is_some_and(|now| now.uid == daemon.uid && now.started_us == daemon.started_us)
     };
     // SAFETY: the process that listened on the socket of this folder, read
     // again directly before the signal.
@@ -315,6 +368,13 @@ fn try_stop(dir: &Path, table: &dyn Table, waits: Waits, hidden: &mut usize) -> 
         thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+/// Takes back a `prepare_upgrade`. A daemon that does not answer forgets it by
+/// itself after 10 s.
+fn cancel(dir: &Path, pid: u32, waits: Waits) {
+    let deadline = Instant::now() + waits.answer;
+    let _ = ask(dir, &json!({"op": "cancel_upgrade", "pid": pid}), deadline);
 }
 
 /// Asks a daemon of protocol 2 to stop by its own request. It refuses while it
@@ -337,6 +397,8 @@ fn ask_to_stop(dir: &Path, pid: u32, waits: Waits) -> bool {
             if answer["ok"] == true {
                 return true;
             }
+            // It stays prepared and would refuse the next request.
+            reply("cancel_upgrade");
         }
         if answer["error"] != "busy" || Instant::now() >= until {
             return false;
@@ -345,14 +407,18 @@ fn ask_to_stop(dir: &Path, pid: u32, waits: Waits) -> bool {
     }
 }
 
-/// Whether `status` shows that no command runs. What it does not say counts
-/// as running.
+/// Whether `status` shows that no command and no request is on its way. What
+/// it does not say counts as running. A daemon of protocol 1 has no
+/// `active_commands` and no `http_pending`.
 fn idle(status: &Value) -> bool {
     let none = |value: &Value| value.as_u64() == Some(0);
+    let of_protocol_2 = status["build"]["protocol_version"] == 2;
+    let quiet = |name: &str| status.get(name).map_or(!of_protocol_2, none);
     status["ok"] == true
         && none(&status["gate_active"])
         && none(&status["gate_queued"])
-        && status.get("active_commands").is_none_or(none)
+        && quiet("active_commands")
+        && quiet("http_pending")
         && status["sessions"]
             .as_array()
             .is_some_and(|all| all.iter().all(|session| none(&session["active_cmds"])))
@@ -420,6 +486,9 @@ fn unused(dir: &Path, daemon: u32, table: &dyn Table, hidden: &mut usize) -> Res
 /// Whether `word` holds the path `folder`, not only the start of another name.
 fn names_folder(word: &OsStr, folder: &Path) -> bool {
     let (word, folder) = (word.as_bytes(), folder.as_os_str().as_bytes());
+    if folder.is_empty() {
+        return false;
+    }
     word.windows(folder.len()).enumerate().any(|(at, part)| {
         part == folder
             && word
@@ -428,10 +497,24 @@ fn names_folder(word: &OsStr, folder: &Path) -> bool {
     })
 }
 
+/// Opens a regular file to read it. A pipe or a link of this name is refused
+/// and never waited for.
+fn open_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    }
+}
+
 /// Whether a daemon holds the lock of `dir`. What cannot be tried counts as
 /// held.
 fn locked(dir: &Path) -> bool {
-    let file = match File::open(dir.join("daemon.lock")) {
+    let file = match open_file(&dir.join("daemon.lock")) {
         Ok(file) => file,
         Err(error) => return error.kind() != io::ErrorKind::NotFound,
     };
@@ -531,17 +614,30 @@ pub fn old_runtime_dirs(home: &Path, tmp: &Path, channel: &str, uid: u32) -> Vec
     dirs
 }
 
-/// The folder to give to `--import-state`: the one that the old daemon really
-/// uses. When none runs, the newest one.
-pub fn import_source(home: &Path, tmp: &Path, channel: &str, uid: u32) -> Option<PathBuf> {
-    let written = |file: PathBuf| fs::metadata(file).and_then(|m| m.modified()).ok();
+/// The folder to give to `--import-state`. `folders` says of each runtime
+/// folder whether its daemon ran and whether it stayed. A daemon that ran and
+/// is stopped wins, then one that stayed (the new one says `locked`), then the
+/// folder written last.
+fn import_source(
+    home: &Path,
+    tmp: &Path,
+    channel: &str,
+    uid: u32,
+    folders: &[(PathBuf, bool, bool)],
+) -> Option<PathBuf> {
+    // Only of regular files; nothing is opened.
+    let written = |file: PathBuf| {
+        fs::symlink_metadata(file)
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .and_then(|found| found.modified().ok())
+    };
     let old_tmp = tmp.join(format!("{channel}-rush-{uid}"));
-    let found: Vec<(bool, Option<SystemTime>, PathBuf)> = old_runtime_dirs(home, tmp, channel, uid)
-        .into_iter()
-        .filter_map(|dirs| {
-            let runtime = dirs.daemon;
+    folders
+        .iter()
+        .filter_map(|(runtime, ran, stayed)| {
             // rush kept the state of the folder in `/tmp` somewhere else.
-            let state = if runtime == old_tmp {
+            let state = if *runtime == old_tmp {
                 home.join("Library/Application Support/Rush").join(channel)
             } else {
                 runtime.join("state")
@@ -549,33 +645,30 @@ pub fn import_source(home: &Path, tmp: &Path, channel: &str, uid: u32) -> Option
             let of_state = written(state.join("state.json"))
                 .or_else(|| written(state.join("state.previous.json")));
             let of_counters = written(runtime.join("stats.json"));
-            let runs = locked(&runtime);
-            match (of_state, of_counters) {
-                (Some(at), Some(later)) if later > at + LATER => Some((runs, Some(later), runtime)),
-                (Some(at), _) => Some((runs, Some(at), state)),
-                (None, Some(at)) => Some((runs, Some(at), runtime)),
-                // A daemon that runs and has written nothing yet: the
-                // new one says `locked`.
-                (None, None) => runs.then_some((runs, None, runtime)),
-            }
+            let (at, folder) = match (of_state, of_counters) {
+                (Some(at), Some(later)) if later > at + LATER => (Some(later), runtime.clone()),
+                (Some(at), _) => (Some(at), state),
+                (None, Some(at)) => (Some(at), runtime.clone()),
+                // A daemon that ran and has written nothing.
+                (None, None) if *ran => (None, runtime.clone()),
+                (None, None) => return None,
+            };
+            Some(((*ran, !*stayed, at), folder))
         })
-        .collect();
-    found
-        .into_iter()
-        .max_by_key(|(runs, at, _)| (*runs, *at))
-        .map(|(_, _, source)| source)
+        .max_by_key(|(order, _)| *order)
+        .map(|(_, folder)| folder)
 }
 
-/// Starts the new daemon in `dir` with the state of `source`, before anything
-/// else starts one there, and says what it did with it. A daemon that already
-/// runs there is only asked.
+/// Starts the new daemon in `dir` with the state that `old` names, before
+/// anything else starts one there, and says what it did with it. A daemon that
+/// already runs there is only asked. The old folder is not changed, except for
+/// the lock file that the new daemon may make there.
 ///
 /// `None` when nothing can be said: `rush` is older than 0.7.1, which ends at
 /// the option, or it did not start or answer. The caller then starts the
 /// daemon as always.
 ///
-/// It can wait for half a minute. Never call it on the thread that draws the
-/// window.
+/// It can wait for minutes. Never call it on the thread that draws the window.
 pub fn start_importing(dir: &Path, rush: &Path, old: &OldRush) -> Option<Import> {
     let source = old.source.as_deref();
     let deadline = Instant::now() + WAITS.answer;

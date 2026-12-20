@@ -723,7 +723,8 @@ fn the_folder_of_the_daemon_that_ran_wins_over_a_newer_one() {
 fn the_folder_of_a_daemon_that_stays_is_still_the_source() {
     let places = Places::new();
     places.file(places.support().join("Rush/hangar/state.json"), 1);
-    let runtime = places.support().join("hangar/rush");
+    // The short folder: the other one is too long for a socket here.
+    let runtime = places.home.join(".hangar/rush");
     let mut daemon = places.daemon(runtime.clone(), json!({"status": {"gate_active": 1}}));
     places.file(runtime.join("stats.json"), 900);
     let old = places.take("hangar");
