@@ -499,7 +499,8 @@ pub(crate) fn open_program() -> PathBuf {
         .map_or_else(|| PathBuf::from("/usr/bin/open"), PathBuf::from)
 }
 
-/// Runs `program` on `target` on a thread of its own, which also reaps it.
+/// Runs `program` on `target` on a thread of its own, which also reaps it. A
+/// file that opening could run is revealed in Finder (`-R`) instead.
 /// `failed` runs on that thread when the program does not start or ends with
 /// a code other than 0.
 pub(crate) fn open_with(
@@ -507,14 +508,13 @@ pub(crate) fn open_with(
     target: &LinkTarget,
     failed: impl FnOnce() + Send + 'static,
 ) {
-    let arg = match target {
-        LinkTarget::Url(url) => url.as_str().into(),
-        LinkTarget::File { path, .. } => path.as_os_str().to_os_string(),
+    let (arg, file) = match target {
+        LinkTarget::Url(url) => (url.as_str().into(), None),
+        LinkTarget::File { path, .. } => (path.as_os_str().to_os_string(), Some(path.clone())),
         LinkTarget::BangCommand(_) => return,
     };
     let mut command = Command::new(program);
     command
-        .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -522,7 +522,21 @@ pub(crate) fn open_with(
     let _ = std::thread::Builder::new()
         .name("hangar-open".to_owned())
         .spawn(move || {
-            if !command.status().is_ok_and(|status| status.success()) {
+            // Looked at here: it reads the file and asks macOS.
+            // The pool frees what macOS hands out on a thread of our own.
+            let reveal = file.is_some_and(|path| {
+                objc2::rc::autoreleasepool(|_| {
+                    !crate::opening::only_shows(&path, &crate::opening::facts)
+                })
+            });
+            if reveal {
+                command.arg("-R");
+            }
+            if !command
+                .arg(arg)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
                 failed();
             }
         });
@@ -1639,6 +1653,80 @@ mod tests {
             assert!(view.row_text(5).ends_with(first), "{}", view.text());
             assert_eq!(click(&tab, 5, 8), None, "{what}");
         }
+    }
+
+    #[test]
+    fn a_file_that_runs_is_shown_in_finder() {
+        let dir = std::env::temp_dir().join(format!("hg-reveal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, record, file) = (dir.join("open"), dir.join("args"), dir.join("x.command"));
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(&file, "echo\n").unwrap();
+        let target = LinkTarget::File {
+            path: file.clone(),
+            line: None,
+            column: None,
+        };
+        open_with(&program, &target, || {});
+        let last = format!("{}\n", file.display());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let got = std::fs::read_to_string(&record).unwrap_or_default();
+            if got.ends_with(&last) {
+                assert_eq!(got, format!("-R\n{last}"));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing was run");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ordinary_file_is_opened_and_not_only_shown() {
+        let dir = scratch_dir("opened");
+        let (program, record, file) = (dir.join("open"), dir.join("args"), dir.join("n.txt"));
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$@\" > '{}'\n", record.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(&file, "text\n").unwrap();
+        let target = LinkTarget::File {
+            path: file.clone(),
+            line: None,
+            column: None,
+        };
+        open_with(&program, &target, || {});
+        let expected = format!("{}\n", file.display());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::fs::read_to_string(&record).unwrap_or_default() != expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "got {:?}",
+                std::fs::read_to_string(&record)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
