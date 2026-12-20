@@ -1599,6 +1599,15 @@ mod tests {
                     wait_for_claude(&sessions, second, Some(second_claude.clone())),
                     "the second tab does not know its own Claude session"
                 );
+                assert!(
+                    !sessions
+                        .claude_scan
+                        .as_ref()
+                        .unwrap()
+                        .scanner()
+                        .scanned_here(),
+                    "a wake scanned on the thread of the window"
+                );
 
                 // Ending Claude in the first tab clears its id; the other stays.
                 std::fs::remove_file(claude_dir.join(format!("{first_pid}.json"))).unwrap();

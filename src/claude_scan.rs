@@ -96,6 +96,8 @@ pub(crate) struct Scanner {
     shells: Shells,
     table: Table,
     walks: AtomicUsize,
+    #[cfg(test)]
+    pass_threads: Mutex<Vec<std::thread::ThreadId>>,
     unreachable: AtomicBool,
     /// Held over a pass, so that an older one cannot win. It has the stamp of
     /// the last pass that could answer for every tab.
@@ -110,6 +112,8 @@ impl Scanner {
             shells,
             table,
             walks: AtomicUsize::new(0),
+            #[cfg(test)]
+            pass_threads: Mutex::default(),
             unreachable: AtomicBool::new(false),
             complete: Mutex::default(),
         }
@@ -246,6 +250,11 @@ impl Scanner {
         mut complete: MutexGuard<'_, Option<Stamp>>,
         deadline: Option<Instant>,
     ) -> Option<Pass> {
+        #[cfg(test)]
+        self.pass_threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(std::thread::current().id());
         *complete = None;
         let tabs = self.tabs();
         if tabs.is_empty() {
@@ -349,6 +358,15 @@ impl Scanner {
     #[cfg(test)]
     pub(crate) fn walks(&self) -> usize {
         self.walks.load(Ordering::SeqCst)
+    }
+
+    /// Whether this thread ever made a pass itself.
+    #[cfg(test)]
+    pub(crate) fn scanned_here(&self) -> bool {
+        self.pass_threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&std::thread::current().id())
     }
 
     /// Tabs registered and not yet forgotten.
@@ -1020,6 +1038,33 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_walks_again_only_when_something_changed() {
+        let dir = scratch("wake-skip");
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(dir.join("projects/-p")).unwrap();
+        let talk = dir.join("projects/-p/fg.jsonl");
+        fs::write(&talk, "{\"type\":\"user\"}\n").unwrap();
+        fs::write(dir.join("projects/-p/job.jsonl"), "{}\n").unwrap();
+        fs::write(sessions.join("101.json"), br#"{"sessionId":"fg"}"#).unwrap();
+        let scanner = scanner_for(&sessions, daemon(&[(1, 100)]));
+        let a = slot(None);
+        scanner.register(1, Arc::clone(&a));
+        assert_eq!(scanner.scan(), vec![1]);
+        assert!(scanner.scan().is_empty());
+        assert_eq!(scanner.walks(), 1);
+        // The transcript counts too.
+        fs::write(
+            &talk,
+            "{\"type\":\"continued-in\",\"continuedInSessionId\":\"job\"}\n",
+        )
+        .unwrap();
+        assert_eq!(scanner.periodic(), vec![1]);
+        assert_eq!(value(&a), Some(info("job", None)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_tab_is_unknown_until_a_pass_could_say_what_runs_in_it() {
         let dir = scratch("unknown");
         fs::write(dir.join("101.json"), b"{\"sessionId\":").unwrap();
@@ -1161,12 +1206,11 @@ mod tests {
                 None,
             );
             let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
-            assert_eq!(missing, ["p", "p"]);
-            // The only tab of its folder is certain.
+            // A folder says nothing: a shell may have gone to another tab's.
+            assert_eq!(missing, ["p", "p", "q"]);
             assert_eq!(
                 tabs(&file),
-                json!([{ "folder": "/p" }, { "folder": "/p" },
-                       { "folder": "/q", "claude_session_id": "sess-c" }])
+                json!([{ "folder": "/p" }, { "folder": "/p" }, { "folder": "/q" }])
             );
             fs::remove_dir_all(&dir).unwrap();
         }
@@ -1186,7 +1230,7 @@ mod tests {
             third["status"] = Value::Null;
             let status = status(
                 vec![session(1, 100, "/p"), session(2, 200, "/q"), third],
-                None,
+                Some(layout(&[("/p", 1), ("/q", 2), ("/r", 3)])),
             );
             let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
             assert_eq!(missing, ["fix it"]);
@@ -1213,7 +1257,7 @@ mod tests {
                 &dir,
                 json!([{ "folder": "/p", "claude_session_id": "sess-p" }]),
             );
-            let status = status(vec![session(1, 100, "/p")], None);
+            let status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
             assert_eq!(
                 save_ids(&status, &file, &dir, three_trees()),
                 Ok(Vec::new())
@@ -1240,7 +1284,7 @@ mod tests {
                     session(2, 200, "/q"),
                     session(3, 300, "/r"),
                 ],
-                None,
+                Some(layout(&[("/p", 1), ("/q", 2), ("/r", 3)])),
             );
             let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
             assert_eq!(missing, ["p", "r"]);
@@ -1258,6 +1302,11 @@ mod tests {
             fs::create_dir_all(root.join("projects/-p")).unwrap();
             fs::write(root.join("projects/-p/job.jsonl"), "{}").unwrap();
             fs::write(
+                root.join("projects/-p/old.jsonl"),
+                json!({ "type": "continued-in", "continuedInSessionId": "job" }).to_string(),
+            )
+            .unwrap();
+            fs::write(
                 dir.join("201.json"),
                 json!({ "sessionId": "old", "parkedJobId": "j1" }).to_string(),
             )
@@ -1274,7 +1323,10 @@ mod tests {
                        { "folder": "/q", "claude_session_id": "old" },
                        { "folder": "/r", "claude_session_id": "job" }]),
             );
-            let status = status(vec![session(1, 100, "/p"), session(2, 200, "/q")], None);
+            let status = status(
+                vec![session(1, 100, "/p"), session(2, 200, "/q")],
+                Some(layout(&[("/p", 1), ("/q", 2), ("/r", 0)])),
+            );
             assert_eq!(
                 save_ids(&status, &file, &dir, three_trees()),
                 Ok(Vec::new())
@@ -1283,6 +1335,40 @@ mod tests {
             assert_eq!(tabs(&file)[1]["claude_session_id"], "job");
             assert!(tabs(&file)[2]["claude_session_id"].is_null());
             fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn a_shell_that_went_to_another_tabs_folder_writes_nothing_there() {
+            let dir = scratch("save-cd");
+            claude(&dir, 101, "sess-a");
+            let before = json!([{ "folder": "/p", "claude_session_id": "sess-old" },
+                                { "folder": "/q", "claude_session_id": "sess-b" }]);
+            let file = write(&dir, before.clone());
+            // Only the first tab has a shell, and it is in the folder of the second.
+            let status = status(vec![session(1, 100, "/q")], None);
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(vec!["q".to_owned()])
+            );
+            assert_eq!(tabs(&file), before);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_workspaces_file_that_is_a_link_stays_one() {
+            let dir = scratch("save-link");
+            claude(&dir, 101, "sess-a");
+            let real = write(&dir, json!([{ "folder": "/p" }]));
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            assert_eq!(
+                save_ids(&status, &link, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(tabs(&real)[0]["claude_session_id"], "sess-a");
+            fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]

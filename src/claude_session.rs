@@ -1060,6 +1060,8 @@ mod tests {
             ],
             &["bg-a", "bg-b"],
         );
+        transcript(&dir, "fg-a", &[said("user"), moved("fg-a", "bg-a")]);
+        transcript(&dir, "fg-b", &[said("user"), moved("fg-b", "bg-b")]);
         assert_eq!(
             detect_trees_with(&[100, 200], &dir, daemon_under_the_first_tab),
             Some(vec![
@@ -1089,40 +1091,161 @@ mod tests {
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
+    fn said(who: &str) -> String {
+        format!(r#"{{"type":"{who}","message":{{"content":"hi"}}}}"#)
+    }
+
+    fn moved(from: &str, to: &str) -> String {
+        format!(r#"{{"type":"continued-in","sessionId":"{from}","continuedInSessionId":"{to}"}}"#)
+    }
+
+    fn transcript(dir: &Path, id: &str, lines: &[String]) {
+        let file = dir
+            .parent()
+            .unwrap()
+            .join(format!("projects/-p/{id}.jsonl"));
+        fs::write(file, format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
+    /// Shell 100 runs Claude 101, whose file is `fg`.
+    fn terminal(dir: &Path) -> Detection {
+        detect_trees_with(&[100], dir, daemon_under_the_first_tab)
+            .and_then(|mut found| found.pop())
+            .unwrap()
+    }
+
+    const PARKED: &str = r#"{"sessionId":"fg","parkedJobId":"aaaa"}"#;
+    const PLAIN: &str = r#"{"sessionId":"fg"}"#;
+
+    fn is(found: Detection, id: &str) -> bool {
+        matches!(found, Detection::Found(info) if info.id == id)
+    }
+
+    fn unsure(found: Detection) -> bool {
+        matches!(found, Detection::Unsure(_))
+    }
+
     #[test]
-    fn a_parked_conversation_whose_job_cannot_be_used_is_not_guessed() {
-        let dir = claude_folder(
-            "no-job",
-            &[(101, r#"{"sessionId":"fg-a","parkedJobId":"aaaa"}"#)],
-            &["fg-a"],
-        );
-        let unsure = |dir: &Path| {
-            matches!(
-                detect_trees_with(&[100], dir, daemon_under_the_first_tab).as_deref(),
-                Some([Detection::Unsure(_)])
-            )
-        };
-        assert!(unsure(&dir), "no job");
-        // A spare one of that id, and one with no transcript.
-        fs::write(
-            dir.join("111.json"),
-            r#"{"sessionId":"spare","kind":"bg","jobId":"aaaa","spare":true}"#,
-        )
-        .unwrap();
-        fs::write(dir.parent().unwrap().join("projects/-p/spare.jsonl"), "{}").unwrap();
-        fs::write(dir.join("112.json"), JOB_A.replace("bg-a", "not-written")).unwrap();
-        assert!(unsure(&dir), "nothing to resume");
-        // A field of another form is not this field.
-        fs::write(
-            dir.join("101.json"),
-            r#"{"sessionId":"fg-a","parkedJobId":{"id":"aaaa"}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            detect_trees_with(&[100], &dir, daemon_under_the_first_tab),
-            found("fg-a")
-        );
+    fn the_transcript_says_whether_the_conversation_went_to_a_job() {
+        let dir = claude_folder("continued", &[(101, PLAIN), (111, JOB_A)], &["bg-a"]);
+        // Moved, also without `parkedJobId`.
+        transcript(&dir, "fg", &[said("user"), moved("fg", "bg-a")]);
+        assert!(is(terminal(&dir), "bg-a"));
+        // The person came back and went on here.
+        for who in ["user", "assistant"] {
+            transcript(&dir, "fg", &[moved("fg", "bg-a"), said(who)]);
+            assert!(is(terminal(&dir), "fg"), "{who}");
+        }
+        // `/clear` or `/resume` after it: the field stays and is old.
+        fs::write(dir.join("101.json"), PARKED).unwrap();
+        transcript(&dir, "fg", &[said("user"), said("assistant")]);
+        assert!(is(terminal(&dir), "fg"));
+        fs::remove_file(dir.parent().unwrap().join("projects/-p/fg.jsonl")).unwrap();
+        assert!(is(terminal(&dir), "fg"), "nothing was said here yet");
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_move_that_cannot_be_followed_is_not_guessed() {
+        let dir = claude_folder("no-job", &[(101, PARKED), (111, JOB_A)], &["bg-a", "bg-b"]);
+        // The field and the transcript name other sessions.
+        transcript(&dir, "fg", &[moved("fg", "bg-b")]);
+        assert!(unsure(terminal(&dir)), "disagreement");
+        // The target has no transcript.
+        transcript(&dir, "fg", &[moved("fg", "bg-gone")]);
+        fs::remove_file(dir.join("111.json")).unwrap();
+        assert!(unsure(terminal(&dir)), "nothing to resume");
+        // A job that was stopped has no file, but its conversation is there.
+        transcript(&dir, "fg", &[moved("fg", "bg-b")]);
+        assert!(is(terminal(&dir), "bg-b"));
+        // Fields of another form.
+        for line in [
+            r#"{"type":"continued-in"}"#,
+            r#"{"type":"continued-in","continuedInSessionId":7}"#,
+            r#"{"type":"continued-in","continuedInSessionId":"../x"}"#,
+        ] {
+            transcript(&dir, "fg", &[line.to_owned()]);
+            assert!(unsure(terminal(&dir)), "{line}");
+        }
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_job_that_moved_on_is_followed_but_not_without_end() {
+        let dir = claude_folder("chain", &[(101, PARKED), (111, JOB_A)], &[]);
+        transcript(&dir, "fg", &[moved("fg", "bg-a")]);
+        for hop in 0..8 {
+            let from = if hop == 0 {
+                "bg-a".to_owned()
+            } else {
+                format!("s{hop}")
+            };
+            transcript(&dir, &from, &[moved(&from, &format!("s{}", hop + 1))]);
+        }
+        transcript(&dir, "s7", &[said("assistant")]);
+        assert!(is(terminal(&dir), "s7"));
+        transcript(&dir, "s7", &[moved("s7", "s8")]);
+        transcript(&dir, "s8", &[said("assistant")]);
+        assert!(unsure(terminal(&dir)), "too long");
+        transcript(&dir, "s1", &[moved("s1", "bg-a")]);
+        assert!(unsure(terminal(&dir)), "a circle");
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_the_end_of_a_transcript_is_read_and_a_half_line_is_ignored() {
+        let dir = claude_folder("tail", &[(101, PARKED), (111, JOB_A)], &["bg-a"]);
+        let file = dir.parent().unwrap().join("projects/-p/fg.jsonl");
+        let half = format!("{}\n{{\"type\":\"us", moved("fg", "bg-a"));
+        fs::write(&file, half).unwrap();
+        assert!(is(terminal(&dir), "bg-a"));
+        let other = format!(
+            "{{\"type\":\"progress\",\"data\":\"{}\"}}",
+            "x".repeat(1024)
+        );
+        let mut lines = vec![moved("fg", "bg-a")];
+        lines.extend(vec![other; 5 * 1024]);
+        transcript(&dir, "fg", &lines);
+        assert!(unsure(terminal(&dir)), "beyond what is read");
+        fs::write(dir.join("101.json"), PLAIN).unwrap();
+        assert!(is(terminal(&dir), "fg"));
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_session_folder_that_cannot_be_read_says_nothing() {
+        let dir = scratch("folder");
+        let not_a_folder = dir.join("sessions");
+        fs::write(&not_a_folder, "").unwrap();
+        assert_eq!(
+            detect_trees_with(&[100], &not_a_folder, || vec![(100, 1)]),
+            Some(vec![Detection::Unknown])
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_file_that_is_no_small_regular_file_is_not_read() {
+        let dir = scratch("odd-files");
+        let pipe = std::ffi::CString::new(dir.join("101.json").to_str().unwrap()).unwrap();
+        // SAFETY: a path that ends in a zero byte.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        fs::write(
+            dir.join("201.json"),
+            format!(r#"{{"sessionId":"big","pad":"{}"}}"#, "x".repeat(2 << 20)),
+        )
+        .unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let folder = dir.clone();
+        std::thread::spawn(move || {
+            let table = || vec![(101, 1), (201, 1)];
+            tell.send(detect_trees_with(&[101, 201], &folder, table))
+        });
+        assert_eq!(
+            told.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Some(vec![Detection::Unknown, Detection::Unknown]))
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
