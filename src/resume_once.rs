@@ -121,6 +121,14 @@ pub(crate) fn bring(guard: &mut Guard, places: &Places, binding: &Binding, free:
     }
 }
 
+impl Session {
+    /// The conversation that this tab did not resume, and why.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn not_resumed(&self) -> Option<(&str, crate::resume_guard::Why)> {
+        None
+    }
+}
+
 /// A tab: profile, workspace and tab.
 pub(crate) type Place = (usize, usize, usize);
 
@@ -238,6 +246,12 @@ impl Hangar {
                 keep(tab, &wait.saved);
             }
         }
+    }
+
+    /// Asks the guard again about the tab `tab_id`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn check_again(&mut self, _tab_id: &str) -> Option<crate::resume_guard::Why> {
+        None
     }
 
     /// The tab at `place`.

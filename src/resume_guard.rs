@@ -116,6 +116,13 @@ pub(crate) struct Free {
     pub written: Option<Stamps>,
 }
 
+/// Why a conversation was not resumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    Held,
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
     Free(Free),

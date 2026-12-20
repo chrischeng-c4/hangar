@@ -1119,3 +1119,58 @@ fn a_sign_in_that_is_confirmed_clears_the_waiting_id() {
     assert_eq!(ids(&tabs[0]), both(Some("x"), None));
     assert_eq!(ids(&tabs[1]), both(None, Some("y")));
 }
+
+const OTHER: &str = "11111111-2222-4333-8444-555555555555";
+
+#[test]
+fn a_resume_of_another_profile_does_not_touch_a_default_tab() {
+    let home = Home::new();
+    home.said("x");
+    // Its session file is in the other profile's folder.
+    home.write(".hangar", OTHER, &[said("user")]);
+    let body = format!(r#"{{"sessionId":"{OTHER}"}}"#);
+    let args = ["claude", "--resume", OTHER];
+    home.process(".hangar", 9001, &body, &args, Some("/p"));
+    assert_eq!(end(home.guard().ask("x")), "x");
+}
+
+#[test]
+fn a_resume_that_has_no_session_file_yet_holds_only_what_it_opens() {
+    let home = Home::new();
+    home.said("x");
+    home.running(9001, &["claude", "--resume", OTHER], Some("/p"));
+    assert_eq!(end(home.guard().ask("x")), "x");
+    // What it opens went on to the asked conversation.
+    home.moved(OTHER, "x");
+    assert_eq!(home.guard().ask("x"), Answer::Held);
+    // A name or a search says nothing about which conversation it is.
+    home.running(9001, &["claude", "--resume", "my-work"], Some("/p"));
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+}
+
+#[test]
+fn a_tab_that_was_not_resumed_says_why_and_can_be_checked_again() {
+    let home = Home::new();
+    home.held("x");
+    home.unknown("y");
+    let mut shown = launched(vec![tab(Some("x"), None), tab(Some("y"), None)]);
+    let tabs = &shown.workspaces[0].sessions;
+    assert_eq!(tabs[0].not_resumed(), Some(("x", Why::Held)));
+    assert_eq!(tabs[1].not_resumed(), Some(("y", Why::Unknown)));
+    let id = tabs[0].tab_id.clone();
+    assert_eq!(shown.check_again(&id), Some(Why::Held));
+    home.processes.0.lock().unwrap().clear();
+    assert_eq!(shown.check_again(&id), None);
+    assert_eq!(first(&shown).not_resumed(), None);
+    assert_eq!(ids(first(&shown)), both(None, Some("x")));
+}
+
+#[test]
+fn a_waiting_tab_that_was_attached_says_why_too() {
+    let home = Home::new();
+    home.held("x");
+    let mut running = tab(None, Some("x"));
+    running.live = Some(1);
+    let shown = launched(vec![running]);
+    assert_eq!(first(&shown).not_resumed(), Some(("x", Why::Held)));
+}
