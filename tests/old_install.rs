@@ -386,6 +386,36 @@ fn a_daemon_that_answers_gives_its_status_and_process() {
 }
 
 #[test]
+fn an_answer_is_kept_when_the_daemon_closes_at_once() {
+    let scratch = Scratch::new();
+    let old = scratch.old();
+    let pid = std::process::id();
+    // Longer than the buffers, so that the end is closed while it is read.
+    let folder = format!("/{}", "x".repeat(1 << 20));
+    let reply = status_json(pid, vec![session(1, "w", &folder)], vec![]);
+    let listener = UnixListener::bind(&old.daemon_socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let _ = writeln!(stream, "{reply}");
+        }
+    });
+    for _ in 0..20 {
+        let found = find(&old, &Table::default(), Duration::from_secs(10));
+        assert!(
+            matches!(found.daemon, Daemon::Answers { .. }),
+            "{:?}",
+            match found.daemon {
+                Daemon::Silent(why) => why,
+                _ => "other".to_owned(),
+            }
+        );
+    }
+}
+
+#[test]
 fn a_daemon_that_names_another_process_is_not_believed() {
     let scratch = Scratch::new();
     let old = scratch.old();
