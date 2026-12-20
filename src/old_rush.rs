@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::old_install::{MacProcesses, Process, Processes};
+use crate::old_install::{
+    background_job, claude_folders, is_service, MacProcesses, Process, Processes,
+};
 use crate::rush_bridge::RushDirs;
 use crate::{names, peer};
 
@@ -99,6 +101,22 @@ trait Table {
     fn one(&self, pid: u32) -> Option<Process>;
     /// `None` when the read fails.
     fn launch(&self, pid: u32) -> Option<Launch>;
+    /// Whether `process`, started with `args`, is a service of Claude Code or
+    /// a background job (its session file is in one of `folders`).
+    fn background(&self, process: &Process, args: &[String], folders: &[PathBuf]) -> bool {
+        is_background(process, args, folders)
+    }
+}
+
+/// An unreadable session file counts as a background job.
+fn is_background(process: &Process, args: &[String], folders: &[PathBuf]) -> bool {
+    is_service(args)
+        || folders.iter().any(|folder| {
+            let file = folder
+                .join("sessions")
+                .join(format!("{}.json", process.pid));
+            background_job(&file, process.started_us) != Ok(false)
+        })
 }
 
 /// What a process was started with, as far as it matters here.
@@ -245,8 +263,9 @@ fn take_over(home: &Path, tmp: &Path, channel: &str, table: &dyn Table, waits: W
     let uid = peer::own_uid();
     let mut left = Vec::new();
     let mut folders = Vec::new();
+    let claude = claude_folders(home, [names::OLD.cli, names::CLI]);
     for dirs in old_runtime_dirs(home, tmp, channel, uid) {
-        let report = stop(&dirs, table, waits, &[]);
+        let report = stop(&dirs, table, waits, Some(&claude));
         if report.hidden > 0 {
             eprintln!(
                 "{}: old rush daemon: {}",
@@ -256,7 +275,8 @@ fn take_over(home: &Path, tmp: &Path, channel: &str, table: &dyn Table, waits: W
         }
         let stayed = report.stopped != Stopped::Stopped;
         if let Stopped::LeftRunning(why) = report.stopped {
-            left.push(why);
+            // Each reason says where it comes from.
+            left.push(format!("{}: {why}", dirs.daemon.display()));
         }
         folders.push((dirs.daemon, report.ran, stayed));
     }
@@ -279,9 +299,11 @@ fn hidden_note(hidden: usize) -> String {
     )
 }
 
-fn stop(dirs: &RushDirs, table: &dyn Table, waits: Waits, _claude: &[PathBuf]) -> Report {
+/// `claude`: where the session files of Claude Code are. `None` looks for no
+/// background conversation.
+fn stop(dirs: &RushDirs, table: &dyn Table, waits: Waits, claude: Option<&[PathBuf]>) -> Report {
     let mut hidden = 0;
-    let (stopped, ran) = match try_stop(&dirs.daemon, table, waits, &mut hidden) {
+    let (stopped, ran) = match try_stop(&dirs.daemon, table, waits, claude, &mut hidden) {
         Ok(ran) => (Stopped::Stopped, ran),
         Err(why) if hidden > 0 => (
             Stopped::LeftRunning(format!("{why}; {}", hidden_note(hidden))),
@@ -301,6 +323,7 @@ fn try_stop(
     dir: &Path,
     table: &dyn Table,
     waits: Waits,
+    claude: Option<&[PathBuf]>,
     hidden: &mut usize,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + waits.answer;
@@ -328,9 +351,11 @@ fn try_stop(
     if !idle(&status) {
         return Err("it runs commands".into());
     }
-    unused(dir, pid, table, hidden)?;
-
     let of_protocol_2 = status["build"]["protocol_version"] == 2;
+    // A daemon of protocol 2 refuses new requests once it is prepared. One of
+    // protocol 1 does not, and a request in its pool of threads is cut by the
+    // signal and then sent again by the client.
+    unused(dir, pid, table, claude.filter(|_| !of_protocol_2), hidden)?;
     let ended = end_daemon(dir, &daemon, of_protocol_2, table, waits);
     if ended.is_err() && of_protocol_2 {
         // A prepared daemon refuses all other requests for 10 s.
@@ -443,7 +468,13 @@ fn idle(status: &Value) -> bool {
 /// macOS hides the environment of its own programs. Such a process counts in
 /// `hidden`, and only its arguments can show that it uses the folder. One
 /// that hangs below a program with the folder is covered by that program.
-fn unused(dir: &Path, daemon: u32, table: &dyn Table, hidden: &mut usize) -> Result<(), String> {
+fn unused(
+    dir: &Path,
+    daemon: u32,
+    table: &dyn Table,
+    background: Option<&[PathBuf]>,
+    hidden: &mut usize,
+) -> Result<(), String> {
     let all = table
         .list()
         .filter(|all| !all.is_empty())
@@ -481,6 +512,23 @@ fn unused(dir: &Path, daemon: u32, table: &dyn Table, hidden: &mut usize) -> Res
                 continue;
             }
         };
+        // A conversation of Claude in the background can send a request at any
+        // moment, and it may not carry the folder. A quiet moment proves
+        // nothing: a request lives for milliseconds.
+        let service = background.is_some_and(|folders| {
+            let args: Vec<String> = launch
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            table.background(process, &args, folders)
+        });
+        if service {
+            return Err(format!(
+                "a background conversation of Claude may still use it: process {pid} ({})",
+                process.name
+            ));
+        }
         let uses = match &launch.rush_dir {
             Environment::Shown(value) => value.as_ref().is_some_and(|value| {
                 fs::canonicalize(value).unwrap_or_else(|_| value.into()) == real

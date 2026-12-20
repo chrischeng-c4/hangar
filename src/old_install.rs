@@ -66,20 +66,7 @@ impl Old {
         } else {
             old.cli.to_owned()
         };
-        let mut claude_folders = vec![home.join(".claude")];
-        // Both channels keep their profiles in one folder.
-        for cli in [old.cli, current.cli] {
-            let profiles = home.join(format!(".{cli}")).join("profiles");
-            let mut found: Vec<PathBuf> = fs::read_dir(profiles)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path().join("claude"))
-                .filter(|folder| folder.is_dir())
-                .collect();
-            found.sort();
-            claude_folders.extend(found);
-        }
+        let claude_folders = claude_folders(home, [old.cli, current.cli]);
         Some(Self {
             file: home
                 .join("Library/Application Support")
@@ -93,6 +80,26 @@ impl Old {
             uid,
         })
     }
+}
+
+/// The configuration folders of Claude Code that tabs of the programs `clis`
+/// can use: the default one and the folders of the profiles.
+pub(crate) fn claude_folders(home: &Path, clis: [&str; 2]) -> Vec<PathBuf> {
+    let mut folders = vec![home.join(".claude")];
+    // Both channels keep their profiles in one folder.
+    for cli in clis {
+        let profiles = home.join(format!(".{cli}")).join("profiles");
+        let mut found: Vec<PathBuf> = fs::read_dir(profiles)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path().join("claude"))
+            .filter(|folder| folder.is_dir())
+            .collect();
+        found.sort();
+        folders.extend(found);
+    }
+    folders
 }
 
 /// What the old workspaces file is.
@@ -886,7 +893,7 @@ impl Looks<'_> {
 
 /// The service of Claude Code and its own children, as `claude_session` knows
 /// them.
-fn is_service(args: &[String]) -> bool {
+pub(crate) fn is_service(args: &[String]) -> bool {
     let [program, first, ..] = args else {
         return false;
     };
@@ -900,7 +907,7 @@ fn is_service(args: &[String]) -> bool {
 /// Whether the session file says that the process is a background job. A file
 /// of an earlier process with this id says nothing. `Err` is a file that is
 /// there and cannot be understood.
-fn background_job(file: &Path, started_us: u64) -> Result<bool, ()> {
+pub(crate) fn background_job(file: &Path, started_us: u64) -> Result<bool, ()> {
     match fs::metadata(file) {
         Ok(found) if found.is_file() && found.len() <= SESSION_FILE_LIMIT => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),

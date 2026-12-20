@@ -135,6 +135,28 @@ impl Daemon {
     }
 }
 
+/// The processes of the Mac, but only those of `.0` can be a background
+/// conversation of Claude: the Mac of a test has its own.
+struct Mine(Vec<u32>);
+
+impl Table for Mine {
+    fn list(&self) -> Option<Vec<Process>> {
+        Mac.list()
+    }
+
+    fn one(&self, pid: u32) -> Option<Process> {
+        Mac.one(pid)
+    }
+
+    fn launch(&self, pid: u32) -> Option<Launch> {
+        Mac.launch(pid)
+    }
+
+    fn background(&self, process: &Process, args: &[String], folders: &[PathBuf]) -> bool {
+        self.0.contains(&process.pid) && is_background(process, args, folders)
+    }
+}
+
 /// The table of this Mac, with what a test changes about it.
 #[derive(Default)]
 struct Fake {
@@ -227,7 +249,7 @@ fn left(stopped: Stopped) -> String {
 
 /// `stop` without the folders of Claude: no background conversation is known.
 fn stop(dirs: &RushDirs, table: &dyn Table, waits: Waits) -> Report {
-    super::stop(dirs, table, waits, &[])
+    super::stop(dirs, table, waits, None)
 }
 
 fn stop_one(dirs: &RushDirs) -> Stopped {
@@ -401,13 +423,9 @@ fn a_program_that_still_uses_the_folder_leaves_it_running() {
             .env("RUSH_DAEMON_DIR", daemon.dir.join(".")),
     )
     .started("sys.stdin", true);
-    let mut ready = [0; 1];
-    user.0
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_exact(&mut ready)
-        .unwrap();
+    // It says when it runs; the wait for it has a limit.
+    let mut out = user.0.stdout.take().unwrap();
+    in_time(move || out.read_exact(&mut [0; 1]).unwrap());
     let why = left(stop_one(&daemon.dirs()));
     let pid = user.0.id();
     let name = Mac.one(pid).unwrap().name;
@@ -641,7 +659,11 @@ impl Places {
     }
 
     fn take(&self, channel: &str) -> OldRush {
-        take_over(&self.home, &self.tmp, channel, &Mac, WAITS)
+        self.take_with(channel, &Mine(Vec::new()))
+    }
+
+    fn take_with(&self, channel: &str, table: &dyn Table) -> OldRush {
+        take_over(&self.home, &self.tmp, channel, table, WAITS)
     }
 
     fn source(&self, channel: &str) -> Option<PathBuf> {
@@ -880,7 +902,78 @@ fn rush(places: &Places, version: &str) -> PathBuf {
     );
     fs::write(&path, text).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    ready(&path);
     path
+}
+
+/// Waits until the program can be started. A test that runs at the same time
+/// can fork while the file is still open for writing in its child: "text file
+/// busy", for a moment. It is started and ended at once, so that a program
+/// that never ends is no problem.
+fn ready(path: &Path) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        match Command::new(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                assert!(Instant::now() < until, "text file busy for too long");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{}: {error}", path.display()),
+        }
+    }
+}
+
+/// A program of a test that does `body` when it is asked for its version.
+fn version_program(places: &Places, body: &str) -> PathBuf {
+    let path = places.scratch.0.join("versions");
+    fs::write(
+        &path,
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then\n{body}\nfi\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    ready(&path);
+    path
+}
+
+#[test]
+fn a_version_that_never_comes_ends_at_the_time_limit() {
+    let places = Places::new();
+    let program = version_program(&places, "exec /bin/sleep 3600");
+    let (took, found) = in_time(move || {
+        let start = Instant::now();
+        let found = version(&program, start + Duration::from_secs(2));
+        (start.elapsed(), found)
+    });
+    assert_eq!(found, None);
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
+#[test]
+fn a_program_that_keeps_the_pipe_open_is_not_waited_for() {
+    let places = Places::new();
+    // The answer is there and the program has ended, but a child of it holds
+    // the output open for a while.
+    let program = version_program(
+        &places,
+        "echo '{\"version\":\"0.7.1\"}'\n/bin/sleep 8 &\nexit 0",
+    );
+    let (took, found) = in_time(move || {
+        let start = Instant::now();
+        let found = version(&program, start + Duration::from_secs(20));
+        (start.elapsed(), found)
+    });
+    assert_eq!(found, Some([0, 7, 1]));
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
 /// Ends the stand-in that `start_importing` started, by the id that only it
@@ -1057,7 +1150,11 @@ fn a_service_of_claude_keeps_a_daemon_of_protocol_1() {
     let places = Places::new();
     let mut daemon = places.daemon(places.home.join(".hangar/rush"), json!({}));
     let claude = claude_daemon(&places.scratch);
-    let why = left(places.take("hangar").stopped);
+    let why = left(
+        places
+            .take_with("hangar", &Mine(vec![claude.0.id()]))
+            .stopped,
+    );
     assert!(
         why.contains(&format!("{BACKGROUND}{} (", claude.0.id())),
         "{why}"
@@ -1076,12 +1173,16 @@ fn a_background_job_keeps_a_daemon_of_protocol_1() {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, r#"{"kind": "interactive"}"#).unwrap();
     // A session that is not a background job says nothing.
-    assert_eq!(places.take("hangar").stopped, Stopped::Stopped);
+    let mine = Mine(vec![job.0.id()]);
+    assert_eq!(places.take_with("hangar", &mine).stopped, Stopped::Stopped);
     assert!(daemon.ends());
 
-    let mut daemon = places.daemon(places.home.join(".hangar/rush"), json!({}));
+    // The log of the first one would say that the second has started.
+    let folder = places.home.join(".hangar/rush");
+    fs::remove_file(folder.join("stand-in.log")).unwrap();
+    let mut daemon = places.daemon(folder, json!({}));
     fs::write(&file, r#"{"kind": "bg"}"#).unwrap();
-    let why = left(places.take("hangar").stopped);
+    let why = left(places.take_with("hangar", &mine).stopped);
     assert!(
         why.contains(&format!("{BACKGROUND}{} (", job.0.id())),
         "{why}"
@@ -1093,8 +1194,9 @@ fn a_background_job_keeps_a_daemon_of_protocol_1() {
 fn a_service_of_claude_does_not_keep_a_daemon_of_protocol_2() {
     let places = Places::new();
     let mut daemon = places.daemon(places.home.join(".hangar/rush"), json!({"protocol": 2}));
-    let _claude = claude_daemon(&places.scratch);
-    assert_eq!(places.take("hangar").stopped, Stopped::Stopped);
+    let claude = claude_daemon(&places.scratch);
+    let mine = Mine(vec![claude.0.id()]);
+    assert_eq!(places.take_with("hangar", &mine).stopped, Stopped::Stopped);
     assert!(daemon.ends());
 }
 
