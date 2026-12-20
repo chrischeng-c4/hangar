@@ -309,11 +309,17 @@ pub(crate) fn only_shows(path: &Path, system: System) -> bool {
     if is(DOCUMENTS) {
         return true;
     }
-    if is(TEXT) || (unknown_type(&facts.kinds) && reads_as_text(&real)) {
+    let editor = EDITORS.contains(&app) || app.starts_with("com.jetbrains.");
+    if is(TEXT) {
         let can_run = metadata.permissions().mode() & 0o111 != 0
             || head.starts_with(b"#!")
             || is(&["public.script"]);
-        return !can_run || EDITORS.contains(&app) || app.starts_with("com.jetbrains.");
+        return !can_run || editor;
+    }
+    // Text of a type that macOS does not know goes to an editor only, so that
+    // a system that stops telling the types shows files and opens none.
+    if unknown_type(&facts.kinds) && reads_as_text(&real) {
+        return editor;
     }
     is(ARCHIVES) && !is(&[DISK_IMAGE]) && app == ARCHIVE_UTILITY
 }
