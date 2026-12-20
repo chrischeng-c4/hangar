@@ -51,6 +51,25 @@ pub enum Stopped {
     LeftRunning(String),
 }
 
+/// What the stop of the old daemons left behind.
+pub struct OldRush {
+    pub stopped: Stopped,
+    source: Option<PathBuf>,
+}
+
+fn take_over(
+    _home: &Path,
+    _tmp: &Path,
+    _channel: &str,
+    _table: &dyn Table,
+    _waits: Waits,
+) -> OldRush {
+    OldRush {
+        stopped: Stopped::LeftRunning("not implemented".into()),
+        source: None,
+    }
+}
+
 /// What the new daemon says that it did with the old state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Import {
@@ -557,7 +576,8 @@ pub fn import_source(home: &Path, tmp: &Path, channel: &str, uid: u32) -> Option
 ///
 /// It can wait for half a minute. Never call it on the thread that draws the
 /// window.
-pub fn start_importing(dir: &Path, rush: &Path, source: Option<&Path>) -> Option<Import> {
+pub fn start_importing(dir: &Path, rush: &Path, old: &OldRush) -> Option<Import> {
+    let source = old.source.as_deref();
     let deadline = Instant::now() + WAITS.answer;
     if let Some(status) = ask(dir, &json!({"op": "status"}), deadline).ok()? {
         return imported(&status.1);

@@ -88,7 +88,7 @@ while time.monotonic() < until:
                                     "debug_trace": False}])
             if protocol == 2:
                 reply.update(build={"build_id": "x", "protocol_version": 2},
-                             active_commands=0)
+                             active_commands=0, http_pending=0)
             if "import" in config:
                 reply["import"] = config["import"]
             reply.update(config.get("status", {}))
@@ -106,6 +106,11 @@ while time.monotonic() < until:
                 refusals += 1
             else:
                 prepared = True
+        elif op == "cancel_upgrade":
+            prepared = False
+        elif op == "shutdown_for_upgrade" and "shutdown_refusal" in config:
+            reply = {"ok": False, "error": config["shutdown_refusal"]}
+            refusals += 1
         elif op == "shutdown_for_upgrade" and prepared:
             client.sendall(b'{"ok":true}\n')
             end("shutdown")

@@ -1,6 +1,7 @@
 use super::*;
 use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::process::{Child, Command};
@@ -68,6 +69,10 @@ impl Daemon {
     fn start(config: Value) -> Self {
         let scratch = Scratch::new();
         let dir = scratch.folder("rt");
+        Self::start_in(scratch, dir, config)
+    }
+
+    fn start_in(scratch: Scratch, dir: PathBuf, config: Value) -> Self {
         fs::write(dir.join("stand-in.json"), config.to_string()).unwrap();
         let child = Command::new("/usr/bin/python3")
             .arg("-I")
@@ -219,6 +224,10 @@ fn left(stopped: Stopped) -> String {
     }
 }
 
+fn stop_one(dirs: &RushDirs) -> Stopped {
+    stop(dirs, &Mac, WAITS).stopped
+}
+
 fn stop_with(daemon: &Daemon, table: &dyn Table) -> Stopped {
     stop(&daemon.dirs(), table, WAITS).stopped
 }
@@ -228,7 +237,7 @@ fn stop_with(daemon: &Daemon, table: &dyn Table) -> Stopped {
 #[test]
 fn protocol_1_gets_sigterm_and_only_that() {
     let mut daemon = Daemon::start(json!({}));
-    assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
+    assert_eq!(stop_one(&daemon.dirs()), Stopped::Stopped);
     assert!(daemon.ends());
     assert_eq!(daemon.requests(), ["status", "sigterm"]);
 }
@@ -236,7 +245,7 @@ fn protocol_1_gets_sigterm_and_only_that() {
 #[test]
 fn protocol_2_is_asked_to_stop_first() {
     let mut daemon = Daemon::start(json!({"protocol": 2}));
-    assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
+    assert_eq!(stop_one(&daemon.dirs()), Stopped::Stopped);
     assert!(daemon.ends());
     assert_eq!(
         daemon.requests(),
@@ -252,7 +261,7 @@ fn protocol_2_is_asked_to_stop_first() {
 #[test]
 fn protocol_2_that_is_not_idle_yet_is_asked_again() {
     let mut daemon = Daemon::start(json!({"protocol": 2, "busy": 2}));
-    assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
+    assert_eq!(stop_one(&daemon.dirs()), Stopped::Stopped);
     assert!(daemon.ends());
     assert_eq!(
         daemon.requests(),
@@ -304,7 +313,7 @@ fn a_command_that_starts_during_the_wait_leaves_it_running() {
 #[test]
 fn protocol_2_that_refuses_for_another_reason_gets_sigterm_at_once() {
     let mut daemon = Daemon::start(json!({"protocol": 2, "refusal": "checkpoint"}));
-    assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
+    assert_eq!(stop_one(&daemon.dirs()), Stopped::Stopped);
     assert!(daemon.ends());
     assert_eq!(
         daemon.requests(),
@@ -332,7 +341,7 @@ fn a_daemon_that_ignores_sigterm_is_never_killed() {
 #[test]
 fn a_pid_file_that_differs_gets_no_signal() {
     let mut daemon = Daemon::start(json!({"pid_file": 1}));
-    left(stop_old_rush(&daemon.dirs()));
+    left(stop_one(&daemon.dirs()));
     daemon.untouched();
 }
 
@@ -340,7 +349,7 @@ fn a_pid_file_that_differs_gets_no_signal() {
 fn a_status_that_names_another_process_gets_no_signal() {
     // Status and daemon.pid agree, the other end of the socket does not.
     let mut daemon = Daemon::start(json!({"claim_pid": 1}));
-    left(stop_old_rush(&daemon.dirs()));
+    left(stop_one(&daemon.dirs()));
     daemon.untouched();
 }
 
@@ -383,7 +392,7 @@ fn a_program_that_still_uses_the_folder_leaves_it_running() {
             .env("RUSH_DAEMON_DIR", daemon.dir.join(".")),
     )
     .started("sys.stdin", true);
-    let why = left(stop_old_rush(&daemon.dirs()));
+    let why = left(stop_one(&daemon.dirs()));
     assert!(why.contains(&user.0.id().to_string()), "{why}");
     daemon.untouched();
 }
@@ -407,13 +416,24 @@ fn a_hidden_environment_is_counted_and_says_nothing() {
     assert!(daemon.ends());
 }
 
+/// What `KERN_PROCARGS2` gives: the first argument starts at a multiple of
+/// eight after the program.
+fn procargs(program: &str, args: &[&str], tail: &[u8]) -> Vec<u8> {
+    let mut buffer = i32::try_from(args.len()).unwrap().to_ne_bytes().to_vec();
+    buffer.extend_from_slice(program.as_bytes());
+    buffer.resize(4 + (program.len() + 1).next_multiple_of(8), 0);
+    for arg in args {
+        buffer.extend_from_slice(arg.as_bytes());
+        buffer.push(0);
+    }
+    buffer.extend_from_slice(tail);
+    buffer
+}
+
 #[test]
 fn only_the_folder_is_taken_from_what_a_process_was_started_with() {
     let parse = |tail: &[u8]| {
-        let mut buffer = 2i32.to_ne_bytes().to_vec();
-        buffer.extend_from_slice(b"/bin/sh\0\0\0sh\0-c\0");
-        buffer.extend_from_slice(tail);
-        let launch = parse_launch(&buffer).unwrap();
+        let launch = parse_launch(&procargs("/bin/sh", &["sh", "-c"], tail)).unwrap();
         assert_eq!(launch.args, ["sh", "-c"]);
         launch.rush_dir
     };
@@ -461,7 +481,7 @@ fn a_hidden_program_that_names_the_old_folder_leaves_it_running() {
             .env_clear(),
     )
     .started("shims/sh", false);
-    let why = left(stop_old_rush(&daemon.dirs()));
+    let why = left(stop_one(&daemon.dirs()));
     assert!(why.contains(&system.0.id().to_string()), "{why}");
     // The reason says how many could not be asked.
     assert!(why.contains("hid the environment"), "{why}");
@@ -480,6 +500,8 @@ fn a_name_that_only_begins_like_the_old_folder_is_not_it() {
     ] {
         assert!(names(arg), "{arg}");
     }
+    // No folder is named by every word.
+    assert!(!names_folder(OsStr::new("/a"), Path::new("")));
     for arg in [
         "/a/hangar/rush-old",
         "/a/hangar/rusher/sh",
@@ -529,7 +551,7 @@ fn a_process_list_that_cannot_be_read_counts_as_used() {
 #[test]
 fn a_late_answer_is_waited_for() {
     let mut daemon = Daemon::start(json!({"delay": 3}));
-    assert_eq!(stop_old_rush(&daemon.dirs()), Stopped::Stopped);
+    assert_eq!(stop_one(&daemon.dirs()), Stopped::Stopped);
     assert!(daemon.ends());
 }
 
@@ -561,7 +583,7 @@ fn no_daemon_counts_as_stopped() {
     let scratch = Scratch::new();
     // No folder at all.
     assert_eq!(
-        stop_old_rush(&RushDirs::under(scratch.0.join("none"))),
+        stop_one(&RushDirs::under(scratch.0.join("none"))),
         Stopped::Stopped
     );
     // What a daemon that was killed leaves behind.
@@ -569,7 +591,7 @@ fn no_daemon_counts_as_stopped() {
     drop(UnixListener::bind(dir.join("rpc.sock")).unwrap());
     fs::write(dir.join("daemon.lock"), "").unwrap();
     fs::write(dir.join("daemon.pid"), "1\n").unwrap();
-    assert_eq!(stop_old_rush(&RushDirs::under(&dir)), Stopped::Stopped);
+    assert_eq!(stop_one(&RushDirs::under(&dir)), Stopped::Stopped);
 }
 
 /// A home folder and a `/tmp` of a test.
@@ -599,8 +621,23 @@ impl Places {
         self.home.join("Library/Application Support")
     }
 
+    fn take(&self, channel: &str) -> OldRush {
+        take_over(&self.home, &self.tmp, channel, &Mac, WAITS)
+    }
+
     fn source(&self, channel: &str) -> Option<PathBuf> {
-        import_source(&self.home, &self.tmp, channel, 501)
+        self.take(channel).source
+    }
+
+    /// The runtime folder in `/tmp`, of versions before 0.6.0.
+    fn tmp_runtime(&self) -> PathBuf {
+        self.tmp.join(format!("hangar-rush-{}", peer::own_uid()))
+    }
+
+    /// A stand-in daemon that runs in `dir`.
+    fn daemon(&self, dir: PathBuf, config: Value) -> Daemon {
+        fs::create_dir_all(&dir).unwrap();
+        Daemon::start_in(Scratch::new(), dir, config)
     }
 }
 
@@ -640,7 +677,7 @@ fn without_a_daemon_the_newest_state_is_the_source() {
     let places = Places::new();
     let current = places.support().join("hangar/rush");
     let first = places.support().join("Rush/hangar");
-    let tmp = places.tmp.join("hangar-rush-501");
+    let tmp = places.tmp_runtime();
     places.file(current.join("state/state.json"), 900);
     places.file(first.join("state.json"), 500);
     assert_eq!(places.source("hangar"), Some(first.clone()));
@@ -670,18 +707,147 @@ fn preview_takes_nothing_of_the_stable_channel() {
 }
 
 #[test]
-fn the_folder_of_the_daemon_that_runs_wins_over_a_newer_one() {
+fn the_folder_of_the_daemon_that_ran_wins_over_a_newer_one() {
     let places = Places::new();
-    let tmp = places.tmp.join("hangar-rush-501");
     let state = places.support().join("Rush/hangar");
     places.file(state.join("state.json"), 900);
-    places.file(tmp.join("stats.json"), 900);
     places.file(places.support().join("hangar/rush/state/state.json"), 1);
-    let lock = fs::File::create(tmp.join("daemon.lock")).unwrap();
-    // SAFETY: the descriptor is open.
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-    assert_eq!(places.source("hangar"), Some(state));
-    drop(places.scratch);
+    let mut daemon = places.daemon(places.tmp_runtime(), json!({}));
+    let old = places.take("hangar");
+    assert_eq!(old.stopped, Stopped::Stopped);
+    assert!(daemon.ends());
+    assert_eq!(old.source, Some(state));
+}
+
+#[test]
+fn the_folder_of_a_daemon_that_stays_is_still_the_source() {
+    let places = Places::new();
+    places.file(places.support().join("Rush/hangar/state.json"), 1);
+    let runtime = places.support().join("hangar/rush");
+    let mut daemon = places.daemon(runtime.clone(), json!({"status": {"gate_active": 1}}));
+    places.file(runtime.join("stats.json"), 900);
+    let old = places.take("hangar");
+    left(old.stopped);
+    daemon.untouched();
+    // The new daemon then says `locked`.
+    assert_eq!(old.source, Some(runtime));
+}
+
+#[test]
+fn without_any_daemon_nothing_is_left_running() {
+    let places = Places::new();
+    let old = places.take("hangar");
+    assert_eq!(old.stopped, Stopped::Stopped);
+    assert_eq!(old.source, None);
+}
+
+#[test]
+fn work_on_its_way_leaves_a_daemon_of_protocol_2_running() {
+    for status in [
+        json!({"http_pending": 1}),
+        // A field that is missing counts as running.
+        json!({"http_pending": null}),
+        json!({"active_commands": null}),
+    ] {
+        let mut daemon = Daemon::start(json!({"protocol": 2, "status": status}));
+        left(stop_one(&daemon.dirs()));
+        daemon.untouched();
+    }
+}
+
+#[test]
+fn a_daemon_that_was_prepared_and_stays_is_released() {
+    let mut daemon = Daemon::start(json!({
+        "protocol": 2, "shutdown_refusal": "stale", "ignore_term": true
+    }));
+    let waits = Waits {
+        end: Duration::from_secs(1),
+        ..WAITS
+    };
+    left(stop(&daemon.dirs(), &Mac, waits).stopped);
+    assert!(daemon.lives());
+    let requests = daemon.requests();
+    assert!(
+        requests.iter().any(|r| r == "cancel_upgrade"),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn a_refused_stop_is_cancelled_before_it_is_asked_again() {
+    let daemon = Daemon::start(json!({"protocol": 2, "shutdown_refusal": "busy"}));
+    let waits = Waits {
+        idle: Duration::from_secs(1),
+        ..WAITS
+    };
+    assert_eq!(stop(&daemon.dirs(), &Mac, waits).stopped, Stopped::Stopped);
+    let requests = daemon.requests();
+    assert_eq!(
+        requests[1..5],
+        [
+            "prepare_upgrade",
+            "shutdown_for_upgrade",
+            "cancel_upgrade",
+            "prepare_upgrade"
+        ],
+        "{requests:?}"
+    );
+}
+
+/// A named pipe that nobody writes: a plain open of it waits for ever.
+fn pipe(path: &Path) {
+    let _ = fs::remove_file(path);
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// Runs `work` and fails when it does not come back.
+fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, wait) = std::sync::mpsc::channel();
+    thread::spawn(move || done.send(work()));
+    wait.recv_timeout(Duration::from_secs(30))
+        .expect("it waits for a pipe")
+}
+
+#[test]
+fn a_pipe_in_place_of_a_file_is_not_waited_for() {
+    let waits = Waits {
+        answer: Duration::from_secs(1),
+        ..WAITS
+    };
+    let scratch = Scratch::new();
+    let dir = scratch.folder("rt");
+    pipe(&dir.join("daemon.lock"));
+    let dirs = RushDirs::under(&dir);
+    left(in_time(move || stop(&dirs, &Mac, waits).stopped));
+
+    let mut daemon = Daemon::start(json!({}));
+    pipe(&daemon.dir.join("daemon.pid"));
+    let dirs = daemon.dirs();
+    left(in_time(move || stop(&dirs, &Mac, waits).stopped));
+    daemon.untouched();
+
+    let places = Places::new();
+    let state = places.support().join("hangar/rush/state");
+    fs::create_dir_all(&state).unwrap();
+    pipe(&state.join("state.json"));
+    assert_eq!(places.source("hangar"), None);
+}
+
+#[test]
+fn an_empty_first_argument_shifts_nothing() {
+    let launch = parse_launch(&procargs("/bin/x", &["", "-c"], b"RUSH_DAEMON_DIR=/a\0\0")).unwrap();
+    assert_eq!(launch.args, ["", "-c"]);
+    assert_eq!(launch.rush_dir, Environment::Shown(Some("/a".into())));
+}
+
+/// What a stop found, with this folder to import from.
+fn found(source: Option<&Path>) -> OldRush {
+    OldRush {
+        stopped: Stopped::Stopped,
+        source: source.map(Path::to_path_buf),
+    }
 }
 
 /// A `rush` that says it is `version` and whose daemon is the stand-in.
@@ -728,11 +894,14 @@ fn a_new_enough_rush_gets_the_source_and_the_result_is_passed_on() {
         .unwrap();
         let source = places.scratch.folder("old state");
         let program = rush(&places, "0.7.1");
-        let got = start_importing(&dir, &program, Some(&source));
+        let got = start_importing(&dir, &program, &found(Some(&source)));
         assert_eq!(got, Some(result));
         assert_eq!(import_result(&dir), Some(result));
         // A second call starts no second daemon.
-        assert_eq!(start_importing(&dir, &program, Some(&source)), Some(result));
+        assert_eq!(
+            start_importing(&dir, &program, &found(Some(&source))),
+            Some(result)
+        );
         end_new(&dir);
         let args = fs::read_to_string(places.scratch.0.join("rush.args")).unwrap();
         assert_eq!(
@@ -752,7 +921,10 @@ fn an_older_rush_gets_no_new_option() {
         let places = Places::new();
         let dir = places.scratch.folder("new");
         let program = rush(&places, version);
-        assert_eq!(start_importing(&dir, &program, Some(&places.home)), None);
+        assert_eq!(
+            start_importing(&dir, &program, &found(Some(&places.home))),
+            None
+        );
         assert!(!places.scratch.0.join("rush.args").exists());
     }
 }
@@ -762,7 +934,10 @@ fn without_a_source_there_is_nothing_to_import() {
     let places = Places::new();
     let dir = places.scratch.folder("new");
     let program = rush(&places, "0.7.1");
-    assert_eq!(start_importing(&dir, &program, None), Some(Import::None));
+    assert_eq!(
+        start_importing(&dir, &program, &found(None)),
+        Some(Import::None)
+    );
     assert!(!places.scratch.0.join("rush.args").exists());
 }
 
@@ -800,15 +975,11 @@ fn real_old_rush_is_stopped_and_its_state_imported() {
         deadline,
     )
     .unwrap();
-    let stopped = stop_old_rush(&dirs);
-    assert_eq!(stopped, Stopped::Stopped);
+    let old = places.take("hangar");
+    assert_eq!(old.stopped, Stopped::Stopped);
     let _ = daemon.0.wait();
+    assert_eq!(old.source.as_deref(), Some(dirs.daemon.as_path()));
 
-    let source = import_source(&places.home, &places.tmp, "hangar", peer::own_uid());
-    assert_eq!(
-        source.as_deref().map(|s| s.starts_with(&dirs.daemon)),
-        Some(true)
-    );
     fs::create_dir_all(places.home.join(".rusterm")).unwrap();
     let fresh = places.home.join(".rusterm/rush");
     let program = places.scratch.0.join("rush");
@@ -822,7 +993,7 @@ fn real_old_rush_is_stopped_and_its_state_imported() {
     )
     .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-    let got = start_importing(&fresh, &program, source.as_deref());
+    let got = start_importing(&fresh, &program, &old);
     let status = ask(&fresh, &json!({"op": "status"}), deadline);
     end_new(&fresh);
     assert_eq!(got, Some(Import::Ok));
