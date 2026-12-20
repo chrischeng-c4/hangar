@@ -30,8 +30,11 @@ Default 一律使用 `~/.claude`。Hangar 開的每個分頁都先移除啟動 H
 - 停止整個 `hangard`（Stop all、`hangar daemon stop`、SIGTERM）時，每個分頁先收到 SIGHUP，程式有最多 10 秒結束（例如 Claude 存檔約需 2 秒），之後才送 SIGKILL。所有分頁共用這段時間；全部結束就立刻繼續。`hangard` 在分頁都結束後才移除 socket 並結束（#164）。0.6.2 與更早的版本不會等。
 - 只關閉單一分頁時，寬限仍是 500 ms。
 - 整個停止最多 20 秒。超過時（例如某個程式卡在不可中斷的等待而無法回收）`hangard` 寫一行 log、移除 socket 並結束。由視窗啟動的 `hangard` 沒有保存 log。
-- 停止進行中就重新打開 Hangar 時（#175），視窗顯示 **Your tabs are still ending**，不開分頁、不啟動第二個 `hangard`，結束後自動重新開啟；超過 30 秒多一個 **Check again** 與重開 Mac 的提示。一秒內就結束的停止不顯示這個畫面。
-- 停止中的 `hangard` 不再接受連線，外面看起來和當掉一樣。所以送出停止的一方（視窗、`hangar daemon stop`）在收到確認後，於 socket 旁寫 `<socket>.stopping`：舊 `hangard`、各分頁的程式、分頁底下名為 `claude` 的行程，各一行行程 ID 與啟動時間。任一個還活著就算還沒結束。
+- 停止進行中就重新打開 Hangar 時（#175），視窗顯示 **Your tabs are still ending**，不開分頁、不啟動第二個 `hangard`，結束後自動重新開啟；同時等著的視窗只有一個會開。一秒內就結束的停止不顯示這個畫面。
+- 30 秒後的畫面（**Check again** 與重開 Mac 的提示）只針對還沒結束的 `hangard`。`hangard` 已經結束、停止也過了 30 秒，就算分頁的程式或 `claude` 還活著，視窗照常打開；那一個對話由續接前的檢查擋住。
+- 停止中的 `hangard` 不再接受連線，外面看起來和當掉一樣。所以送出停止的一方（視窗、`hangar daemon stop`）在送出前於 socket 旁寫 `<socket>.stopping`：`daemon` 一行（`hangard` 本身），各分頁的程式和分頁底下的 `claude` 各一行（行程 ID 與啟動時間）；被拒絕就刪掉。背景的 `claude`（`claude daemon`、`bg-pty-host`、`bg-spare`、背景工作）本來就不隨分頁結束，不記。記下的 `hangard` 還活著、送出超過 2 秒、而且照常回應招呼時，視窗照常連上它。
+- 視窗的停止：`hangard` 連停止前的 `status` 查詢都沒回應（10 秒）時，不送出停止，避免它日後恢復時突然停掉分頁。`hangar daemon stop` 是明確的停止指令，照樣送出（這時不寫紀錄）。
+- **全部停止並離開** 在背景執行緒停止，期間顯示 `Stopping hangard… This can take up to 30 seconds.`，視窗不能關；停止成功才關。失敗時視窗留著、顯示原因，可以取消後用「僅關閉視窗（保留 Sessions）」離開。
 - 看不出來的情況：停止不是由這一版送出（SIGTERM、0.6.2 的視窗或 CLI）。這時沒有紀錄：`hangard` 沒有回應就顯示 **Hangar cannot reach hangard**；在被詢問途中結束就啟動新的，不在視窗內開分頁。0.6.2 會立刻移除 socket 並結束，新版因此立刻啟動新的 `hangard`，仍在結束中的舊程式只靠續接前的檢查（#156）擋住。
 - 停止之後才在分頁裡出現的程式，以及不是 `claude` 的背景工作，不在紀錄裡。
 - 在舊分頁 shell 裡、與 shell 同一個 process group 而不理會 SIGHUP 的程式，會讓停止等滿 10 秒。有自己 process group 的背景工作（互動 shell 的 `&`）和沒有控制終端的程式，`hangard` 不會等它們，也不會結束它們，停止之後可能仍在執行。

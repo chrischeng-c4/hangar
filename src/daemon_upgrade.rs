@@ -17,15 +17,14 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
 
-use crate::daemon_client::{still_ending, DaemonClient, CLIENT_IO_TIMEOUT};
+use crate::daemon_client::{
+    claim_reopen, still_ending_within, DaemonClient, CLIENT_IO_TIMEOUT, STOP_TIMEOUT,
+};
 use crate::look::*;
 use crate::stop_check::{Check, Missing};
 use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
 
 const WIDTH: f32 = 600.;
-
-/// How long the old hangard may take to stop all its tabs.
-pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What can be known about the tabs. `None` is a number that nothing gave.
 #[derive(Clone)]
@@ -96,12 +95,25 @@ fn gone(socket: &Path) -> bool {
 
 /// Stops the old daemon and waits until its socket is gone.
 pub(crate) fn stop(socket: &Path) -> Result<(), String> {
+    stop_within(socket, STOP_TIMEOUT)
+}
+
+/// What the window says while it waits for [`stop`].
+pub(crate) const STOPPING: &str = concat!(
+    "Stopping ",
+    crate::names::daemon!(),
+    "… This can take up to 30 seconds."
+);
+
+fn stop_within(socket: &Path, limit: Duration) -> Result<(), String> {
     if gone(socket) {
         return Ok(());
     }
     let failed = |err: std::io::Error| format!("Could not stop {DAEMON}: {err}");
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    let sent = DaemonClient::connect_any_version(socket).and_then(|client| client.shutdown());
+    // Counted from when the request to stop goes out.
+    let mut deadline = Instant::now() + limit;
+    let sent = DaemonClient::connect_any_version(socket)
+        .and_then(|client| client.shutdown_noting(|| deadline = Instant::now() + limit));
     // A refusal is final. A lost or late answer is not: a daemon that is busy
     // stopping its tabs may give none.
     match sent {
@@ -600,15 +612,7 @@ fn view(
         ),
     ];
     if now.stopping {
-        body.push(text(
-            concat!(
-                "Stopping ",
-                crate::names::daemon!(),
-                "… This can take up to 30 seconds."
-            ),
-            13.,
-            PRIMARY,
-        ));
+        body.push(text(STOPPING, 13., PRIMARY));
     }
     if let Some(error) = &now.error {
         body.push(text(error, 13., ERROR));
@@ -665,7 +669,7 @@ pub(crate) fn still_stopping(
         let watched = socket.clone();
         std::thread::spawn(move || {
             let mut deadline = Some(Instant::now() + limit);
-            while still_ending(&watched) {
+            while still_ending_within(&watched, limit) {
                 if deadline.is_some_and(|at| Instant::now() >= at) {
                     deadline = None;
                     told.send(Waited::Late);
@@ -682,11 +686,15 @@ pub(crate) fn still_stopping(
                 }
             })
         };
-        // The watching thread and "Check again" may both see the end.
+        // The watching thread and "Check again" may both see the end, and so
+        // may another waiting window.
         let opened = Cell::new(false);
+        let claimed = socket.clone();
         let go_on = Rc::new(move || {
             if !opened.replace(true) {
-                relaunch();
+                if claim_reopen(&claimed) {
+                    relaunch();
+                }
                 if let Some(close) = &*close.borrow() {
                     close();
                 }
@@ -695,7 +703,7 @@ pub(crate) fn still_stopping(
         let again = {
             let go_on = Rc::clone(&go_on);
             action(move || {
-                if !still_ending(&socket) {
+                if !still_ending_within(&socket, limit) {
                     go_on();
                 }
             })
@@ -1089,5 +1097,40 @@ mod tests {
         assert!(!reopened.get());
         press(&mut harness, "upgrade-dialog-confirm");
         until(&mut harness, |_| reopened.get());
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    /// The time of the look before the stop is not taken from the stop.
+    #[test]
+    fn the_time_limit_starts_with_the_request_to_stop() {
+        let socket = PathBuf::from(format!("/tmp/hg-limit-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let path = socket.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stream.try_clone().unwrap());
+                    for line in reader.lines().map_while(Result::ok) {
+                        if line.contains("\"status\"") {
+                            std::thread::sleep(Duration::from_secs(2));
+                            let _ = writeln!(stream, r#"{{"kind":"error","message":"busy"}}"#);
+                        } else {
+                            let _ = writeln!(stream, r#"{{"kind":"shutdown_ack"}}"#);
+                            std::thread::sleep(Duration::from_millis(2500));
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(stop_within(&socket, Duration::from_secs(4)), Ok(()));
     }
 }

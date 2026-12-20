@@ -886,7 +886,7 @@ impl Looks<'_> {
 
 /// The service of Claude Code and its own children, as `claude_session` knows
 /// them.
-fn is_service(args: &[String]) -> bool {
+pub(crate) fn is_service(args: &[String]) -> bool {
     let [program, first, ..] = args else {
         return false;
     };
@@ -900,7 +900,7 @@ fn is_service(args: &[String]) -> bool {
 /// Whether the session file says that the process is a background job. A file
 /// of an earlier process with this id says nothing. `Err` is a file that is
 /// there and cannot be understood.
-fn background_job(file: &Path, started_us: u64) -> Result<bool, ()> {
+pub(crate) fn background_job(file: &Path, started_us: u64) -> Result<bool, ()> {
     match fs::metadata(file) {
         Ok(found) if found.is_file() && found.len() <= SESSION_FILE_LIMIT => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),

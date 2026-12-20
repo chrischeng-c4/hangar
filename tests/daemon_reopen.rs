@@ -382,12 +382,13 @@ fn the_service_and_the_jobs_of_claude_are_not_waited_for() {
 #[test]
 fn a_record_beside_a_hangard_that_serves_does_not_block() {
     let daemon = Daemon::start();
+    daemon.open("/bin/sh", &["-c", STUBBORN, "sh"]);
     let process = hangar::old_install::MacProcesses
         .one(daemon.child.id())
         .unwrap();
     fs::write(
         daemon.record(),
-        format!("hangard {} {}\n", process.pid, process.started_us),
+        format!("daemon {} {}\n", process.pid, process.started_us),
     )
     .unwrap();
     daemon.age_record(Duration::from_secs(5));
@@ -523,6 +524,15 @@ fn press_stop_all(daemon: &Daemon, held: bool) -> Harness {
     assert!(!window.runtime_mut().request_close().unwrap());
     window.draw();
     if held {
+        // What the window still has to draw is drawn first: it asks hangard
+        // for the screen on the thread that draws, stop or no stop, and so
+        // freezes with a hangard that does not answer (#174). Only the stop
+        // itself is looked at here.
+        let quiet = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < quiet {
+            window.take_wake(Duration::from_millis(20));
+            window.draw();
+        }
         daemon.signal(libc::SIGSTOP);
     }
     window.runtime_mut().activate("quit-stop-all").unwrap();

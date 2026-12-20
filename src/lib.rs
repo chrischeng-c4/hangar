@@ -3044,7 +3044,7 @@ pub fn live_app_auto_daemon(
             wake,
             socket,
             daemon_upgrade::relaunch,
-            daemon_upgrade::STOP_TIMEOUT,
+            daemon_client::STOP_TIMEOUT,
         )
     };
     if daemon_client::still_ending_after(&socket_path, Duration::from_secs(1)) {
@@ -3569,6 +3569,12 @@ fn window(
             }
             stop_check::settle((state, set_state), &woken_sessions, id);
         });
+        let (stopped_tx, stopped_rx) = cx.channel::<Result<(), String>>();
+        stop_check::hear_stops(stopped_tx);
+        let quitting = Rc::clone(&sessions);
+        cx.receive(stopped_rx, move |result| {
+            stop_check::stopped((state, set_state), &quitting, result);
+        });
         let checking = Rc::clone(&sessions);
         cx.receive(checked_rx, move |(seq, outcome)| {
             stop_check::checked((state, set_state), &checking, seq, outcome);
@@ -3738,6 +3744,10 @@ fn view_of(
     });
     let close_ui = ui.clone();
     cx.close_requested(move || {
+        // Closing now could end the process before the stop is sent.
+        if state.with(|h| h.restart_ask.as_ref().is_some_and(|ask| ask.stopping)) {
+            return CloseDecision::Cancel;
+        }
         if state.with(|hangar| hangar.quit_confirmed) {
             return CloseDecision::Allow;
         }
