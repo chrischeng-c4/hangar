@@ -246,7 +246,7 @@ fn take_over(home: &Path, tmp: &Path, channel: &str, table: &dyn Table, waits: W
     let mut left = Vec::new();
     let mut folders = Vec::new();
     for dirs in old_runtime_dirs(home, tmp, channel, uid) {
-        let report = stop(&dirs, table, waits);
+        let report = stop(&dirs, table, waits, &[]);
         if report.hidden > 0 {
             eprintln!(
                 "{}: old rush daemon: {}",
@@ -279,7 +279,7 @@ fn hidden_note(hidden: usize) -> String {
     )
 }
 
-fn stop(dirs: &RushDirs, table: &dyn Table, waits: Waits) -> Report {
+fn stop(dirs: &RushDirs, table: &dyn Table, waits: Waits, _claude: &[PathBuf]) -> Report {
     let mut hidden = 0;
     let (stopped, ran) = match try_stop(&dirs.daemon, table, waits, &mut hidden) {
         Ok(ran) => (Stopped::Stopped, ran),

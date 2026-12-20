@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
@@ -222,6 +223,11 @@ fn left(stopped: Stopped) -> String {
         Stopped::LeftRunning(why) => why,
         Stopped::Stopped => panic!("it was stopped"),
     }
+}
+
+/// `stop` without the folders of Claude: no background conversation is known.
+fn stop(dirs: &RushDirs, table: &dyn Table, waits: Waits) -> Report {
+    super::stop(dirs, table, waits, &[])
 }
 
 fn stop_one(dirs: &RushDirs) -> Stopped {
@@ -1024,4 +1030,115 @@ fn a_saved_result_of_a_stop_starts_the_new_daemon_as_before() {
     let none = OldRush::restore(Stopped::LeftRunning("why".into()), None);
     assert_eq!(left(none.stopped.clone()), "why");
     assert_eq!(none.source(), None);
+}
+
+/// A stand-in for the service of Claude Code: a program with the arguments
+/// `.../claude daemon`.
+fn claude_daemon(scratch: &Scratch) -> Other {
+    let dir = scratch.folder("c");
+    fs::write(dir.join("daemon"), "read x\n").unwrap();
+    Other::start(
+        Command::new("/bin/sh")
+            .arg0(dir.join("claude"))
+            .arg("daemon")
+            .current_dir(&dir),
+    )
+    .started("daemon", false)
+}
+
+fn sleeper() -> Other {
+    Other::start(Command::new("/bin/sleep").arg("60")).started("60", false)
+}
+
+const BACKGROUND: &str = "a background conversation of Claude may still use it: process ";
+
+#[test]
+fn a_service_of_claude_keeps_a_daemon_of_protocol_1() {
+    let places = Places::new();
+    let mut daemon = places.daemon(places.home.join(".hangar/rush"), json!({}));
+    let claude = claude_daemon(&places.scratch);
+    let why = left(places.take("hangar").stopped);
+    assert!(
+        why.contains(&format!("{BACKGROUND}{} (", claude.0.id())),
+        "{why}"
+    );
+    daemon.untouched();
+}
+
+#[test]
+fn a_background_job_keeps_a_daemon_of_protocol_1() {
+    let places = Places::new();
+    let mut daemon = places.daemon(places.home.join(".hangar/rush"), json!({}));
+    let job = sleeper();
+    let file = places
+        .home
+        .join(format!(".claude/sessions/{}.json", job.0.id()));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, r#"{"kind": "interactive"}"#).unwrap();
+    // A session that is not a background job says nothing.
+    assert_eq!(places.take("hangar").stopped, Stopped::Stopped);
+    assert!(daemon.ends());
+
+    let mut daemon = places.daemon(places.home.join(".hangar/rush"), json!({}));
+    fs::write(&file, r#"{"kind": "bg"}"#).unwrap();
+    let why = left(places.take("hangar").stopped);
+    assert!(
+        why.contains(&format!("{BACKGROUND}{} (", job.0.id())),
+        "{why}"
+    );
+    daemon.untouched();
+}
+
+#[test]
+fn a_service_of_claude_does_not_keep_a_daemon_of_protocol_2() {
+    let places = Places::new();
+    let mut daemon = places.daemon(places.home.join(".hangar/rush"), json!({"protocol": 2}));
+    let _claude = claude_daemon(&places.scratch);
+    assert_eq!(places.take("hangar").stopped, Stopped::Stopped);
+    assert!(daemon.ends());
+}
+
+#[test]
+fn every_reason_names_its_folder() {
+    let places = Places::new();
+    let (first, second) = (places.home.join(".hangar/rush"), places.tmp_runtime());
+    let busy = json!({"status": {"gate_active": 1}});
+    let mut one = places.daemon(first.clone(), busy.clone());
+    let mut two = places.daemon(second.clone(), busy);
+    let why = left(places.take("hangar").stopped);
+    for folder in [first, second] {
+        assert!(why.contains(&folder.display().to_string()), "{why}");
+    }
+    one.untouched();
+    two.untouched();
+}
+
+#[test]
+fn the_arguments_that_the_kernel_gives_are_read_as_they_are() {
+    let scratch = Scratch::new();
+    let dir = scratch.folder("k");
+    let mut lengths = HashSet::new();
+    // Names of eight lengths in a row: each remainder of the path length.
+    for length in 1..=8 {
+        let program = dir.join("s".repeat(length));
+        fs::copy("/bin/sleep", &program).unwrap();
+        lengths.insert(fs::canonicalize(&program).unwrap().as_os_str().len() % 8);
+        for first in ["sleeper", ""] {
+            let other = Other::start(
+                Command::new(&program)
+                    .arg0(first)
+                    .arg("60")
+                    .env_clear()
+                    .env("RUSH_DAEMON_DIR", &dir),
+            )
+            .started("60", true);
+            let launch = Mac.launch(other.0.id()).unwrap();
+            assert_eq!(launch.args, [first, "60"], "{}", program.display());
+            assert_eq!(
+                launch.rush_dir,
+                Environment::Shown(Some(dir.clone().into_os_string()))
+            );
+        }
+    }
+    assert_eq!(lengths.len(), 8);
 }
