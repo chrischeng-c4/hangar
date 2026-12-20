@@ -1,0 +1,82 @@
+{
+  "close_session": {
+    "before": {
+      "all_on_the_tab_terminal": true,
+      "foreground_group": [
+        {
+          "comm": "Python",
+          "pgid": 93482,
+          "pid": 93482,
+          "ppid": 93481,
+          "sid": 93481,
+          "tpgid": 93482,
+          "tty": 268435486
+        }
+      ],
+      "tab_program": {
+        "comm": "bash",
+        "pgid": 93481,
+        "pid": 93481,
+        "ppid": 93472,
+        "sid": 93481,
+        "tpgid": 93482,
+        "tty": 268435486
+      },
+      "tpgid_is_the_tab_group": false,
+      "tpgid_reads": 1000,
+      "tpgid_values": [
+        93482
+      ],
+      "typed": "claude --resume 22222222-0000-4000-8000-000000000001"
+    },
+    "gone_after_ms": {
+      "claude": 510.4,
+      "shell": 508.9
+    },
+    "it_saved": false,
+    "lives_on_after_10s": [],
+    "survivors": {}
+  },
+  "daemon": "0.6.2",
+  "saves_for_ms": 2000,
+  "shutdown": {
+    "before": {
+      "all_on_the_tab_terminal": true,
+      "foreground_group": [
+        {
+          "comm": "Python",
+          "pgid": 93166,
+          "pid": 93166,
+          "ppid": 93165,
+          "sid": 93165,
+          "tpgid": 93166,
+          "tty": 268435486
+        }
+      ],
+      "tab_program": {
+        "comm": "bash",
+        "pgid": 93165,
+        "pid": 93165,
+        "ppid": 93161,
+        "sid": 93165,
+        "tpgid": 93166,
+        "tty": 268435486
+      },
+      "tpgid_is_the_tab_group": false,
+      "tpgid_reads": 1000,
+      "tpgid_values": [
+        93166
+      ],
+      "typed": "claude --resume 22222222-0000-4000-8000-000000000001"
+    },
+    "gone_after_ms": {
+      "claude": 2011.3,
+      "daemon": 20.1,
+      "saved": 2005.4,
+      "shell": 20.1
+    },
+    "it_saved": true,
+    "lives_on_after_10s": [],
+    "survivors": {}
+  }
+}

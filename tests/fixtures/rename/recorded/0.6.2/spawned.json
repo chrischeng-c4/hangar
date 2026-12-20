@@ -1,0 +1,15 @@
+{
+  "kind": "session_spawned",
+  "session": {
+    "branch": null,
+    "exit": null,
+    "fallback": null,
+    "folder": "@CASE@/home",
+    "id": 6,
+    "pid": 91895,
+    "status": null,
+    "tab_id": "aaf71a20-4653-429a-bf98-e5b4bf1b4b3b",
+    "user_input_seq": 0,
+    "workspace": "own_session_no_terminal"
+  }
+}

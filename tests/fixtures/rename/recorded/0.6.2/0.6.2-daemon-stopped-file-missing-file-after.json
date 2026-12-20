@@ -1,0 +1,17 @@
+{
+  "selected": 0,
+  "version": 1,
+  "workspaces": [
+    {
+      "folder": null,
+      "name": "home",
+      "selected": 0,
+      "tabs": [
+        {
+          "folder": "@CASE@/home",
+          "tab_id": "c6de1a48-d2af-4d28-9c37-de827a05d446"
+        }
+      ]
+    }
+  ]
+}

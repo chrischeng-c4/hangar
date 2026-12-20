@@ -1,0 +1,79 @@
+#!/Library/Developer/CommandLineTools/usr/bin/python3 -IB
+"""A stand-in for Claude Code. It writes the session file and the transcript
+that Hangar reads, accepts --resume and notes each start in $STANDIN_LOG.
+
+With a file $HOME/.standin/save_on_hangup, it takes 2 seconds after SIGHUP to
+write $HOME/.standin/saved, and ends then.
+
+With a file $HOME/.standin/background/<id>, it moves that conversation to the
+background: a `continued-in` record, and a job in its own process group
+without a terminal.
+"""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+HOME = os.environ["HOME"]
+CLAUDE = os.path.join(HOME, ".claude")
+
+
+def session_file(pid, ident, **more):
+    folder = os.path.join(CLAUDE, "sessions")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{pid}.json")
+    with open(path, "w") as file:
+        json.dump(dict(pid=pid, sessionId=ident, cwd=os.getcwd(),
+                       startedAt=int(time.time() * 1000), **more), file)
+    return path
+
+
+def transcript(ident, record):
+    project = re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
+    folder = os.path.join(CLAUDE, "projects", project)
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, ident + ".jsonl"), "a") as file:
+        file.write(json.dumps(record) + "\n")
+
+
+def main():
+    args = sys.argv[1:]
+    resumed = args[1] if len(args) > 1 and args[0] == "--resume" else None
+    ident = resumed or str(uuid.uuid4())
+    with open(os.environ["STANDIN_LOG"], "a") as log:
+        log.write(json.dumps({"pid": os.getpid(), "resume": resumed,
+                              "session": ident}) + "\n")
+    path = session_file(os.getpid(), ident, kind="interactive", entrypoint="cli")
+    transcript(ident, {"type": "user", "sessionId": ident,
+                       "message": {"role": "user", "content": "hello"}})
+    if os.path.exists(os.path.join(HOME, ".standin", "background", ident)):
+        job_id = str(uuid.uuid4())
+        transcript(ident, {"type": "continued-in", "sessionId": ident,
+                           "continuedInSessionId": job_id})
+        job = subprocess.Popen(["/bin/sleep", "600"], start_new_session=True,
+                               stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        session_file(job.pid, job_id, kind="bg", jobId=job_id[:8])
+        transcript(job_id, {"type": "user", "sessionId": job_id})
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if os.path.exists(os.path.join(HOME, ".standin", "save_on_hangup")):
+        def save(*_):
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            time.sleep(2)
+            open(os.path.join(HOME, ".standin", "saved"), "w").close()
+            sys.exit(0)
+        signal.signal(signal.SIGHUP, save)
+    try:
+        while True:
+            signal.pause()
+    finally:
+        os.unlink(path)
+
+
+main()

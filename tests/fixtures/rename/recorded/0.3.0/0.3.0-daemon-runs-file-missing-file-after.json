@@ -1,0 +1,224 @@
+{
+  "selected": 1,
+  "version": 1,
+  "workspaces": [
+    {
+      "folder": "@CASE@/work/home-0",
+      "name": "home",
+      "selected": 1,
+      "tabs": [
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000001",
+          "folder": "@CASE@/work/home-0",
+          "tab_id": "af9f7d08-97f5-4d92-af31-7b11efa8f9ae"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000002",
+          "folder": "@CASE@/work/home-1",
+          "tab_id": "73e29211-086e-47e3-9ceb-61d733355b79"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000003",
+          "folder": "@CASE@/work/home-2",
+          "tab_id": "873e7a80-6e6e-4dff-a862-7cf92e81d895"
+        },
+        {
+          "folder": "@CASE@/work/home-3",
+          "tab_id": "30c87e23-83cb-474f-9e78-1df606877a08"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000005",
+          "folder": "@CASE@/work/home-4",
+          "tab_id": "dbc1e113-7f7e-4a27-8665-f20956cc459d"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000006",
+          "folder": "@CASE@/work/home-0",
+          "tab_id": "6dc201c9-146d-4816-82df-7e2b852e6188"
+        }
+      ]
+    },
+    {
+      "folder": "@CASE@/work/atlas-0",
+      "name": "atlas",
+      "selected": 1,
+      "tabs": [
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000007",
+          "folder": "@CASE@/work/atlas-0",
+          "tab_id": "fde0e566-9616-491b-ace9-b2c91d0c5065"
+        },
+        {
+          "folder": "@CASE@/work/atlas-1",
+          "tab_id": "de542a9e-9589-49d9-be8a-34e409d222e9"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000009",
+          "folder": "@CASE@/work/atlas-2",
+          "tab_id": "d5b14509-211d-46c4-99a3-b9a3368af57e"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000010",
+          "folder": "@CASE@/work/atlas-3",
+          "tab_id": "20f4b201-c803-4449-8469-b6322fdbd97a"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000011",
+          "folder": "@CASE@/work/atlas-4",
+          "tab_id": "aca700ab-543b-4d61-9ca9-2dc3efa6e2b3"
+        },
+        {
+          "folder": "@CASE@/work/atlas-0",
+          "tab_id": "24dcf89e-02d2-42f5-ba7a-bf5217f17684"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000013",
+          "folder": "@CASE@/work/atlas-1",
+          "tab_id": "6261325c-c9f7-4404-a8ce-662ce4fee8d0"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000014",
+          "folder": "@CASE@/work/atlas-2",
+          "tab_id": "57f840ff-81bb-4beb-8dbf-7ccbba897d7d"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000015",
+          "folder": "@CASE@/work/atlas-3",
+          "tab_id": "dcb2afb9-4ea9-496d-a3dc-a248dbdf8f52"
+        },
+        {
+          "folder": "@CASE@/work/atlas-4",
+          "tab_id": "025f144c-781a-4884-bdaf-97629c011d73"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000017",
+          "folder": "@CASE@/work/atlas-0",
+          "tab_id": "297801c5-ffb5-4793-b0c3-fd1ccb194711"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000018",
+          "folder": "@CASE@/work/atlas-1",
+          "tab_id": "5f669847-b065-4b5f-a105-50808868e203"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000019",
+          "folder": "@CASE@/work/atlas-2",
+          "tab_id": "d2206f4b-70b9-4e85-b276-2f1ce88932d8"
+        },
+        {
+          "folder": "@CASE@/work/atlas-3",
+          "tab_id": "349677e4-bcb1-4771-ac46-4393ec043770"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000021",
+          "folder": "@CASE@/work/atlas-4",
+          "tab_id": "2f683758-36eb-4a60-8453-24c56b41f3a2"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000022",
+          "folder": "@CASE@/work/atlas-0",
+          "tab_id": "4aa4e36b-69c3-45be-b1cb-1ca6334d99a3"
+        }
+      ]
+    },
+    {
+      "folder": "@CASE@/work/beacon-0",
+      "name": "beacon",
+      "selected": 1,
+      "tabs": [
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000023",
+          "folder": "@CASE@/work/beacon-0",
+          "tab_id": "81d56528-aa4a-4e9a-87a4-a2e196bf5b9e"
+        },
+        {
+          "folder": "@CASE@/work/beacon-1",
+          "tab_id": "1da061ff-c50e-4ebe-b232-7c57ede30c22"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000025",
+          "folder": "@CASE@/work/beacon-2",
+          "tab_id": "51aeb36a-255b-4904-b34f-7099e02ede65"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000026",
+          "folder": "@CASE@/work/beacon-3",
+          "tab_id": "bac61346-6c7f-4ab2-be68-2771ba7eaa20"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000027",
+          "folder": "@CASE@/work/beacon-4",
+          "tab_id": "aa0a40a6-6723-4955-be89-6a4e27340f6d"
+        },
+        {
+          "folder": "@CASE@/work/beacon-0",
+          "tab_id": "373e6268-e753-4a4f-8d43-dffb450d69ca"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000029",
+          "folder": "@CASE@/work/beacon-1",
+          "tab_id": "2ff02c4a-bcad-4757-b451-6e595187c074"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000030",
+          "folder": "@CASE@/work/beacon-2",
+          "tab_id": "f7ed72aa-c8e3-4e63-a06e-917c0614fdff"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000031",
+          "folder": "@CASE@/work/beacon-3",
+          "tab_id": "1c0b7376-6bb7-4560-8590-cd095b788bc1"
+        },
+        {
+          "folder": "@CASE@/work/beacon-4",
+          "tab_id": "d86aa6b7-1102-4dd3-b41e-e6948aa10412"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000033",
+          "folder": "@CASE@/work/beacon-0",
+          "tab_id": "6a4231c5-12da-4d9a-8714-9715466df782"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000034",
+          "folder": "@CASE@/work/beacon-1",
+          "tab_id": "825f26ca-5e80-43d6-b138-2ac7fc49f309"
+        }
+      ]
+    },
+    {
+      "folder": "@CASE@/work/cinder-0",
+      "name": "cinder",
+      "selected": 1,
+      "tabs": [
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000035",
+          "folder": "@CASE@/work/cinder-0",
+          "tab_id": "6481a8e3-f40e-486e-be45-74bb45a48f17"
+        },
+        {
+          "folder": "@CASE@/work/cinder-1",
+          "tab_id": "148a0b17-5c85-4c84-a4e6-123012e96f78"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000037",
+          "folder": "@CASE@/work/cinder-2",
+          "tab_id": "c8aa4b7a-f645-41fa-bba2-9c6cbd211558"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000038",
+          "folder": "@CASE@/work/cinder-3",
+          "tab_id": "a4fcef3d-14d6-421f-b786-c059c0901277"
+        },
+        {
+          "claude_session_id": "22222222-0000-4000-8000-000000000039",
+          "folder": "@CASE@/work/cinder-4",
+          "tab_id": "24716e42-72de-4538-886a-6269ecdeb863"
+        },
+        {
+          "folder": "@CASE@/work/cinder-0",
+          "tab_id": "f7865ee4-c6bc-45fa-b9be-f085f7d53281"
+        }
+      ]
+    }
+  ]
+}
