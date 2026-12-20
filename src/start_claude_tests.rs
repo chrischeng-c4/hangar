@@ -271,14 +271,12 @@ fn a_click_types_nothing_for_a_session_that_is_open_in_another_tab() {
     let shell = "00000000-0000-4000-8000-000000000001";
     let holder = "00000000-0000-4000-8000-000000000002";
     assert_eq!(open_elsewhere(&hangar, shell), ["abc-1"]);
-    assert_eq!(resume_now(&hangar, shell, "abc-1"), None);
+    assert!(resume_now(&hangar, shell, "abc-1").is_none());
     assert!(resume_now(&hangar, shell, "abc-2").is_some());
     // The tab that holds it is not another tab for itself.
     assert!(open_elsewhere(&hangar, holder).is_empty());
     hangar.workspaces[1].sessions[0].claude_session_id = None;
     assert!(open_elsewhere(&hangar, shell).is_empty());
-    assert_eq!(
-        resume_now(&hangar, shell, "abc-1").as_deref(),
-        Some("claude --resume abc-1")
-    );
+    let line = resume_now(&hangar, shell, "abc-1").and_then(Click::line);
+    assert_eq!(line.as_deref(), Some("claude --resume abc-1"));
 }

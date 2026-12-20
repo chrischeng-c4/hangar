@@ -1100,13 +1100,18 @@ pub struct Hangar {
     rush_results: Option<weave_desktop::Sender<(u64, Option<String>)>>,
     /// What waits for its transcript to be watched, without a window thread.
     pub(crate) pending_resume: Vec<resume_once::Pending>,
+    /// Why a tab did not resume its conversation, by tab id. For this run.
+    pub(crate) not_resumed: std::collections::HashMap<String, (String, resume_guard::Why)>,
     /// The custom profiles that were seen signed in.
     pub(crate) signed_in: std::collections::HashSet<String>,
     /// Where what was watched comes back to the window.
-    pub(crate) resume_tx: Option<weave_desktop::Sender<Vec<resume_once::Pending>>>,
+    pub(crate) resume_tx:
+        Option<weave_desktop::Sender<Vec<(resume_once::Pending, resume_once::Found)>>>,
     /// Where the check of a profile's sign-in answers, and what was asked.
     sign_in_tx: Option<weave_desktop::Sender<(String, bool)>>,
-    sign_in_asked: std::collections::HashSet<String>,
+    /// The profiles that were asked about their sign-in: `None` while the
+    /// answer is out, else when it was no.
+    sign_in_asked: std::collections::HashMap<String, Option<Instant>>,
     /// Whether the Tab Settings dialog is open.
     pub tab_settings_open: bool,
     /// The Material 3 Quit Choice Dialog, while it is open.
@@ -1215,6 +1220,7 @@ impl Hangar {
             rush_query: 0,
             rush_results: None,
             pending_resume: Vec::new(),
+            not_resumed: Default::default(),
             signed_in: Default::default(),
             resume_tx: None,
             sign_in_tx: None,
@@ -2319,7 +2325,29 @@ impl Hangar {
                         id.as_deref()
                             .is_some_and(claude_session::is_valid_session_id)
                     });
-                    if !safe || session.live.is_some() {
+                    if !safe {
+                        continue;
+                    }
+                    if session.live.is_some() {
+                        // It was attached. Says why its conversation waits.
+                        let waiting = session.waiting_claude_session_id.as_ref();
+                        if let Some(id) =
+                            waiting.filter(|id| Some(*id) != session.claude_session_id.as_ref())
+                        {
+                            if let Some(guard) = guards.get_mut(&binding.profile_id) {
+                                let why = match guard.ask(id) {
+                                    resume_guard::Answer::Free(_) => None,
+                                    resume_guard::Answer::Held => Some(resume_guard::Why::Held),
+                                    resume_guard::Answer::Unknown => {
+                                        Some(resume_guard::Why::Unknown)
+                                    }
+                                };
+                                if let Some(why) = why {
+                                    let kept = (id.clone(), why);
+                                    self.not_resumed.insert(session.tab_id.clone(), kept);
+                                }
+                            }
+                        }
                         continue;
                     }
                     binding.auth_source = session.auth_source;
@@ -2331,14 +2359,29 @@ impl Hangar {
                         let guard = guards.entry(binding.profile_id.clone()).or_insert_with(|| {
                             resume_guard::Guard::of(&places, &binding.profile_id)
                         });
-                        resume_once::decide(session, guard, |end| !got.insert(end.to_owned()))
-                            .and_then(|(saved, free)| {
-                                if resume_once::bring(guard, &places, &binding, &free) {
-                                    return Some((saved, free));
-                                }
+                        let kept = match resume_once::decide(session, guard, |end| {
+                            !got.insert(end.to_owned())
+                        }) {
+                            Ok((saved, free))
+                                if resume_once::bring(guard, &places, &binding, &free) =>
+                            {
+                                Ok((saved, free))
+                            }
+                            Ok((saved, _)) => {
                                 resume_once::keep(session, &saved);
+                                Err(Some((saved, resume_guard::Why::Unknown)))
+                            }
+                            Err(kept) => Err(kept),
+                        };
+                        match kept {
+                            Ok(resumed) => Some(resumed),
+                            Err(kept) => {
+                                if let Some(kept) = kept {
+                                    self.not_resumed.insert(session.tab_id.clone(), kept);
+                                }
                                 None
-                            })
+                            }
+                        }
                     };
                     // Also when its shell cannot start now: a shell that
                     // starts later has had no resume command either.
@@ -2366,11 +2409,12 @@ impl Hangar {
                                 pending.push(resume_once::Pending {
                                     tab_id: session.tab_id.clone(),
                                     live: id,
-                                    saved,
-                                    free,
                                     binding: binding.clone(),
                                     places: places.clone(),
                                     input_seq: live.transport().user_input_seq(),
+                                    seen: session.claude_session_id.clone(),
+                                    at_prompt: false,
+                                    look: resume_once::Look::Again { saved, free },
                                 });
                             }
                             Some((_, free)) => {
@@ -2530,7 +2574,7 @@ impl Hangar {
         let id = self.profile.id.clone();
         let session = &self.workspaces[ws].sessions[tab];
         if self.signed_in.contains(&id)
-            || self.sign_in_asked.contains(&id)
+            || !self.may_ask_sign_in(&id, Instant::now())
             || !self.shows_waiting(session, detected)
         {
             return;
@@ -2542,17 +2586,26 @@ impl Hangar {
         let Some(tx) = self.sign_in_tx.clone() else {
             return;
         };
-        self.sign_in_asked.insert(id);
+        self.sign_in_asked.insert(id, None);
         std::thread::spawn(move || {
             let ok = auth::Job::Check.execute(&binding).is_ok();
             tx.send((binding.profile_id, ok));
         });
     }
 
+    fn may_ask_sign_in(&self, profile: &str, now: Instant) -> bool {
+        match self.sign_in_asked.get(profile) {
+            None => true,
+            Some(refused) => refused.is_some_and(|at| {
+                now.saturating_duration_since(at) >= std::time::Duration::from_secs(60)
+            }),
+        }
+    }
+
     fn signed_in_answer(&mut self, profile: String, ok: bool) {
         if !ok {
-            // Asked again when the conversation is seen again.
-            self.sign_in_asked.remove(&profile);
+            // Asked again when the conversation is seen a minute from now.
+            self.sign_in_asked.insert(profile, Some(Instant::now()));
             return;
         }
         for desk in &mut self.profiles {
@@ -3242,8 +3295,8 @@ fn window(
             restart_window::attach_on_arrival(&kept_tabs, restart_window::tab_ids(&hangar.saved()));
         let (state, set_state) = signal(hangar);
         let resume_sessions = Rc::clone(&sessions);
-        cx.receive(watched, move |pending| {
-            set_state.update(|h| h.resume_confirmed(pending, &resume_sessions));
+        cx.receive(watched, move |found| {
+            set_state.update(|h| h.resume_confirmed(found, &resume_sessions));
         });
         cx.receive(signed_in, move |(profile, ok): (String, bool)| {
             set_state.update(|h| h.signed_in_answer(profile, ok));
@@ -4465,6 +4518,8 @@ pub(crate) struct ReopenedTab {
     index: usize,
     revived_live: bool,
     pub(crate) resumed_claude: bool,
+    /// The conversation is being asked about; it is typed after that.
+    pub(crate) checking: bool,
 }
 
 fn resolve_closed_tab_workspace(hangar: &Hangar, entry: &ClosedTab) -> usize {
@@ -4537,7 +4592,7 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
         _ => false,
     };
 
-    let mut resumed_claude = false;
+    let mut checking = false;
     let mut pending = Vec::new();
     let mut restored_session = if revived_live {
         if let Some(sessions) = ui {
@@ -4561,17 +4616,6 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
                 eprintln!("{CLI}: not resuming {id}: an open tab has that conversation");
             }
         }
-        let places = resume_guard::Places::current();
-        let mut guard = resume_guard::Guard::of(&places, &binding.profile_id);
-        let resumed =
-            resume_once::decide(&mut kept, &mut guard, |end| state.with(|h| h.holds(end)))
-                .and_then(|(saved, free)| {
-                    if resume_once::bring(&mut guard, &places, &binding, &free) {
-                        return Some((saved, free));
-                    }
-                    resume_once::keep(&mut kept, &saved);
-                    None
-                });
         let saved_name = entry
             .session
             .session_name
@@ -4592,7 +4636,11 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
             s.claude_session_id = kept.claude_session_id;
             s.waiting_claude_session_id = kept.waiting_claude_session_id;
             s.resume_pending = kept.resume_pending;
-            if let Some((saved, free)) = resumed {
+            let held_id = [&s.claude_session_id, &s.waiting_claude_session_id]
+                .iter()
+                .any(|id| id.is_some());
+            if held_id {
+                // Kept while it is asked about, off this thread.
                 s.program = Program::Claude;
                 s.resume_pending = true;
                 s.restored_status_pending = true;
@@ -4600,22 +4648,28 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
                     .live
                     .and_then(|id| sessions.live(id).map(|live| (id, live)))
                 {
-                    if free.written.is_some() {
-                        // Typed after the second look.
-                        resumed_claude = true;
-                        pending.push(resume_once::Pending {
-                            tab_id: s.tab_id.clone(),
-                            live: id,
-                            saved,
-                            free,
-                            binding: binding.clone(),
-                            places: places.clone(),
-                            input_seq: live.transport().user_input_seq(),
-                        });
-                    } else {
-                        let cmd = Hangar::resume_command(&binding, &free.end);
-                        resumed_claude = live.write_bytes(cmd.as_bytes()).is_ok();
-                    }
+                    let held = state.with(|h| {
+                        h.profiles
+                            .iter()
+                            .flat_map(|p| &p.workspaces)
+                            .flat_map(|w| &w.sessions)
+                            .filter_map(|tab| tab.claude_session_id.clone())
+                            .collect()
+                    });
+                    checking = true;
+                    pending.push(resume_once::Pending {
+                        tab_id: s.tab_id.clone(),
+                        live: id,
+                        binding: binding.clone(),
+                        places: resume_guard::Places::current(),
+                        input_seq: live.transport().user_input_seq(),
+                        seen: s.claude_session_id.clone(),
+                        at_prompt: false,
+                        look: resume_once::Look::First {
+                            tab: Box::new(s.clone()),
+                            held,
+                        },
+                    });
                 }
             }
             s
@@ -4666,7 +4720,9 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
         workspace_index: final_ws_idx,
         index: final_tab_idx,
         revived_live,
-        resumed_claude,
+        // Never typed by the time this returns.
+        resumed_claude: false,
+        checking,
     })
 }
 
@@ -7143,14 +7199,18 @@ fn rpc_tab_close(
 fn rpc_tab_reopen(shared: Shared, sessions: &Rc<Sessions>) -> Result<serde_json::Value, String> {
     let ui = Some(Rc::clone(sessions));
     let reopened = reopen_closed_tab_now(shared, &ui)?;
-    Ok(serde_json::json!({
+    let mut answer = serde_json::json!({
         "session_id": reopened.session_id,
         "workspace": reopened.workspace,
         "workspace_index": reopened.workspace_index,
         "index": reopened.index,
         "revived_live": reopened.revived_live,
         "resumed_claude": reopened.resumed_claude,
-    }))
+    });
+    if reopened.checking {
+        answer["claude_resume"] = "checking".into();
+    }
+    Ok(answer)
 }
 
 fn rpc_tab_closed(

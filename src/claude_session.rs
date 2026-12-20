@@ -34,6 +34,7 @@ use std::mem::{size_of, zeroed};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
@@ -354,9 +355,14 @@ fn session_file(sessions_dir: &Path, pid: u32) -> Result<Option<SessionFile>, ()
     let bytes = match read_small(&path, SESSION_FILE_LIMIT) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if of_an_earlier_process(&path, None, pid) => return Ok(None),
         Err(_) => return Err(()),
     };
-    let json = serde_json::from_slice::<Value>(&bytes).map_err(drop)?;
+    let json = serde_json::from_slice::<Value>(&bytes).ok();
+    if of_an_earlier_process(&path, json.as_ref(), pid) {
+        return Ok(None);
+    }
+    let json = json.ok_or(())?;
     let text = |key: &str| {
         json.get(key)
             .and_then(Value::as_str)
@@ -370,12 +376,6 @@ fn session_file(sessions_dir: &Path, pid: u32) -> Result<Option<SessionFile>, ()
     else {
         return Err(());
     };
-    let reused = text("procStart")
-        .zip(process_start(pid))
-        .is_some_and(|(written, real)| !same_start(written, real));
-    if reused {
-        return Ok(None);
-    }
     Ok(Some(SessionFile {
         info: ClaudeSessionInfo {
             id: id.to_owned(),
@@ -785,39 +785,25 @@ fn process_start(pid: u32) -> Option<i64> {
     }
 }
 
-/// Whether `written`, in the form `Mon Jan  1 00:00:00 2001`, is `real`. It is
-/// written in UTC; local time is accepted too. Another form says nothing.
-fn same_start(written: &str, real: i64) -> bool {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let parts: Vec<&str> = written.split_whitespace().collect();
-    let [_, month, day, time, year] = parts[..] else {
-        return true;
+/// Whether the session file at `path` was left by an earlier process that had
+/// the id `pid`. Its start time as written says so, else the time the session
+/// started, else, also for a file that cannot be read, the time it was written.
+fn of_an_earlier_process(path: &Path, json: Option<&Value>, pid: u32) -> bool {
+    let Some(start) = process_start(pid).and_then(|s| u64::try_from(s).ok()) else {
+        return false;
     };
-    let clock: Vec<c_int> = time.split(':').filter_map(|v| v.parse().ok()).collect();
-    let (Some(month), Ok(day), Ok(year), [hour, minute, second]) = (
-        MONTHS.iter().position(|m| *m == month),
-        day.parse::<c_int>(),
-        year.parse::<c_int>(),
-        &clock[..],
-    ) else {
-        return true;
-    };
-    // SAFETY: an all-zero `tm` is valid; each call gets its own copy.
-    let (utc, local) = unsafe {
-        let mut tm: libc::tm = zeroed();
-        tm.tm_year = year - 1900;
-        tm.tm_mon = month as c_int;
-        tm.tm_mday = day;
-        tm.tm_hour = *hour;
-        tm.tm_min = *minute;
-        tm.tm_sec = *second;
-        tm.tm_isdst = -1;
-        let (mut a, mut b) = (tm, tm);
-        (libc::timegm(&mut a), libc::mktime(&mut b))
-    };
-    [utc, local].iter().any(|&t| (t - real).abs() <= 1)
+    if let Some(written) = json.and_then(|j| j["procStart"].as_str()) {
+        return !crate::old_install::same_start(written, start * 1_000_000);
+    }
+    // In milliseconds since 1970; a smaller number is no time.
+    let millis = json
+        .and_then(|j| j["startedAt"].as_u64())
+        .filter(|millis| *millis > 1_000_000_000_000);
+    let then = millis.map(|millis| millis / 1000).or_else(|| {
+        let written = fs::metadata(path).ok()?.modified().ok()?;
+        Some(written.duration_since(UNIX_EPOCH).ok()?.as_secs())
+    });
+    then.is_some_and(|then| then + 2 < start)
 }
 
 /// Reads `<sessions_dir>/<pid>.json` for each PID in `pids` (ordered shallowest

@@ -18,6 +18,7 @@ use super::*;
 use crate::claude_session::ClaudeSessionInfo;
 use crate::daemon::{DaemonStatus, SessionInfo};
 use crate::sessions::Sessions;
+use crate::start_claude::Click;
 use crate::store::Saved;
 use crate::{
     reopen_closed_tab_now, view_of, Clipboard, ClosedTab, Hangar, Launch, Program, Session, Shared,
@@ -613,24 +614,36 @@ fn closed(shown: &mut Hangar, session: Session) {
     });
 }
 
-/// Reopens a closed tab that holds `claude`, and returns it with the answer.
-fn reopened(claude: Option<&str>, waiting: Option<&str>) -> (Session, bool) {
+/// Looks at what waits to be asked, and types what is free.
+fn asked(hangar: &mut Hangar, sessions: &Sessions) {
+    let pending = std::mem::take(&mut hangar.pending_resume);
+    hangar.resume_confirmed(crate::resume_once::look(pending), sessions);
+}
+
+/// Reopens a closed tab that holds `claude`, and returns it as it is after the
+/// guard was asked, with whether a `claude` was started in it.
+fn reopened(home: &Home, claude: Option<&str>, waiting: Option<&str>) -> (Session, bool) {
+    let (bin, log) = fake_claude(home);
     let mut shown = hangar(vec![tab(None, None)]);
     closed(&mut shown, tab(claude, waiting));
-    let (_harness, state, sessions) = open(shown, None);
-    let answer = reopen_closed_tab_now(state, &Some(sessions)).unwrap();
+    let (_harness, state, sessions) = open(shown, Some(bin));
+    let answer = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
+    // Nothing was typed when the answer was made.
+    assert!(!answer.resumed_claude);
+    assert!(answer.checking);
+    state.1.update(|h| asked(h, &sessions));
     let tab = state.0.with(|h| {
         let ws = &h.workspaces[0];
         ws.sessions[ws.selected].clone()
     });
-    (tab, answer.resumed_claude)
+    (tab, !after_a_while(&log).is_empty())
 }
 
 #[test]
 fn a_reopened_tab_does_not_resume_a_held_conversation() {
     let home = Home::new();
     home.held("x");
-    let (tab, resumed) = reopened(Some("x"), None);
+    let (tab, resumed) = reopened(&home, Some("x"), None);
     assert!(!resumed);
     assert_eq!(ids(&tab), both(None, Some("x")));
 }
@@ -639,7 +652,7 @@ fn a_reopened_tab_does_not_resume_a_held_conversation() {
 fn a_reopened_tab_does_not_resume_an_unknown_one() {
     let home = Home::new();
     home.unknown("x");
-    let (tab, resumed) = reopened(Some("x"), None);
+    let (tab, resumed) = reopened(&home, Some("x"), None);
     assert!(!resumed);
     assert_eq!(ids(&tab), both(None, Some("x")));
 }
@@ -648,7 +661,7 @@ fn a_reopened_tab_does_not_resume_an_unknown_one() {
 fn waiting_id_comes_back_with_a_reopened_tab() {
     let home = Home::new();
     home.held("x");
-    let (tab, _) = reopened(None, Some("x"));
+    let (tab, _) = reopened(&home, None, Some("x"));
     assert_eq!(ids(&tab), both(None, Some("x")));
 }
 
@@ -656,7 +669,7 @@ fn waiting_id_comes_back_with_a_reopened_tab() {
 fn pressed(claude: &str) -> Option<String> {
     let shown = hangar(vec![tab(None, None)]);
     let id = shown.workspaces[0].sessions[0].tab_id.clone();
-    crate::start_claude::resume_now(&shown, &id, claude)
+    crate::start_claude::resume_now(&shown, &id, claude).and_then(Click::line)
 }
 
 #[test]
@@ -968,23 +981,21 @@ fn forty_conversations_written_just_now_are_all_resumed_after_one_wait() {
         .collect();
     let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
     let mut shown = hangar(tabs);
-    let clock = Instant::now();
+    // The window is not held up: nothing is waited for on this thread.
+    super::test::WAITS.with(|waits| waits.set(0));
     shown.resume_saved_claude_tabs(&sessions);
-    // The window is not held up.
-    assert!(clock.elapsed() < WATCH, "{:?}", clock.elapsed());
+    assert_eq!(super::test::WAITS.with(std::cell::Cell::get), 0);
     assert!(
         after_a_while(&log).is_empty(),
         "typed before the second look"
     );
     let pending = std::mem::take(&mut shown.pending_resume);
     assert_eq!(pending.len(), 40);
-    let (done, watched) = std::sync::mpsc::channel();
     let clock = Instant::now();
-    crate::resume_once::watch(pending, move |pending| done.send(pending).unwrap());
-    let pending = watched.recv_timeout(Duration::from_secs(10)).unwrap();
-    shown.resume_confirmed(pending, &sessions);
-    let took = clock.elapsed();
-    assert!(took >= WATCH && took < WATCH * 2, "{took:?}");
+    // Here, not on a thread of its own, so that the waits can be counted.
+    shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
+    assert_eq!(super::test::WAITS.with(std::cell::Cell::get), 1);
+    assert!(clock.elapsed() >= WATCH);
     assert_eq!(started(&log, 40).len(), 40);
 }
 
@@ -999,7 +1010,7 @@ fn a_conversation_that_is_still_written_is_not_resumed() {
     shown.resume_saved_claude_tabs(&sessions);
     let pending = std::mem::take(&mut shown.pending_resume);
     append(&path, &said("assistant"));
-    shown.resume_confirmed(pending, &sessions);
+    shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
     waits(first(&shown), "x");
     assert!(after_a_while(&log).is_empty());
 }
@@ -1031,7 +1042,7 @@ fn nothing_is_typed_into_a_tab_that_the_user_used_or_closed_while_it_waited() {
     let live = sessions.live(used).unwrap();
     live.transport().write_user(b"l").unwrap();
     shown.workspaces[0].sessions.remove(1);
-    shown.resume_confirmed(pending, &sessions);
+    shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
     waits(first(&shown), "typed");
     assert!(after_a_while(&log).is_empty());
 }
@@ -1071,7 +1082,10 @@ fn the_resume_button_types_a_recent_conversation_after_the_watch() {
         assert!(Instant::now() < until, "{:?}", live.transport().prompt());
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(crate::start_claude::resume_now(&shown, &id, "x"), None);
+    let click = crate::start_claude::resume_now(&shown, &id, "x").unwrap();
+    let ask = shown.shell_panel.ask.clone().unwrap();
+    let later = crate::start_claude::Ask::Later(Box::new(click));
+    ask.send(later).unwrap();
     assert!(
         after_a_while(&log).is_empty(),
         "typed before the second look"
@@ -1087,24 +1101,11 @@ fn the_resume_button_types_a_recent_conversation_after_the_watch() {
 #[test]
 fn a_reopened_tab_watches_a_recent_conversation_before_it_types() {
     let home = Home::new();
-    let (bin, log) = fake_claude(&home);
     age(&home.said("x"), 1);
-    let mut shown = hangar(vec![tab(None, None)]);
-    closed(&mut shown, tab(Some("x"), None));
-    let (_harness, state, sessions) = open(shown, Some(bin));
-    let answer = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
-    assert!(answer.resumed_claude);
-    assert!(
-        after_a_while(&log).is_empty(),
-        "typed before the second look"
-    );
-    let pending = state.0.with(|h| h.pending_resume.len());
-    assert_eq!(pending, 1);
-    state.1.update(|h| {
-        let pending = std::mem::take(&mut h.pending_resume);
-        h.resume_confirmed(pending, &sessions);
-    });
-    assert_eq!(self::started(&log, 1), ["--resume x"]);
+    let clock = Instant::now();
+    let (_, started) = reopened(&home, Some("x"), None);
+    assert!(started);
+    assert!(clock.elapsed() >= WATCH);
 }
 
 #[test]
@@ -1151,18 +1152,45 @@ fn a_resume_that_has_no_session_file_yet_holds_only_what_it_opens() {
 #[test]
 fn a_tab_that_was_not_resumed_says_why_and_can_be_checked_again() {
     let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    // A shell at a marked prompt that notes what is typed.
+    let prompt = format!(
+        "stty raw -echo\nprintf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\n\
+         exec cat >> {}\n",
+        log.display()
+    );
+    fs::write(bin.join("prompt.sh"), prompt).unwrap();
     home.held("x");
     home.unknown("y");
-    let mut shown = launched(vec![tab(Some("x"), None), tab(Some("y"), None)]);
-    let tabs = &shown.workspaces[0].sessions;
-    assert_eq!(tabs[0].not_resumed(), Some(("x", Why::Held)));
-    assert_eq!(tabs[1].not_resumed(), Some(("y", Why::Unknown)));
-    let id = tabs[0].tab_id.clone();
-    assert_eq!(shown.check_again(&id), Some(Why::Held));
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(vec![tab(Some("x"), None), tab(Some("y"), None)]);
+    shown.resume_saved_claude_tabs(&sessions);
+    let id = shown.workspaces[0].sessions[0].tab_id.clone();
+    let other = shown.workspaces[0].sessions[1].tab_id.clone();
+    assert_eq!(shown.not_resumed(&id), Some(("x", Why::Held)));
+    assert_eq!(shown.not_resumed(&other), Some(("y", Why::Unknown)));
+    assert!(shown.check_again(&id, &sessions));
+    asked(&mut shown, &sessions);
+    assert_eq!(shown.not_resumed(&id), Some(("x", Why::Held)));
     home.processes.0.lock().unwrap().clear();
-    assert_eq!(shown.check_again(&id), None);
-    assert_eq!(first(&shown).not_resumed(), None);
-    assert_eq!(ids(first(&shown)), both(None, Some("x")));
+    let live = shown.workspaces[0].sessions[0].live.unwrap();
+    let live = sessions.live(live).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while live.transport().prompt() != crate::terminal::Prompt::Ready {
+        assert!(Instant::now() < until, "{:?}", live.transport().prompt());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(shown.check_again(&id, &sessions));
+    asked(&mut shown, &sessions);
+    assert_eq!(shown.not_resumed(&id), None);
+    assert_eq!(ids(first(&shown)), both(Some("x"), Some("x")));
+    let until = Instant::now() + Duration::from_secs(10);
+    let typed = || fs::read_to_string(&log).unwrap_or_default();
+    while !typed().contains("claude --resume x\r") {
+        assert!(Instant::now() < until, "{:?}", typed());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!shown.check_again(&id, &sessions));
 }
 
 #[test]
@@ -1172,5 +1200,111 @@ fn a_waiting_tab_that_was_attached_says_why_too() {
     let mut running = tab(None, Some("x"));
     running.live = Some(1);
     let shown = launched(vec![running]);
-    assert_eq!(first(&shown).not_resumed(), Some(("x", Why::Held)));
+    let id = first(&shown).tab_id.clone();
+    assert_eq!(shown.not_resumed(&id), Some(("x", Why::Held)));
+}
+
+/// A conversation whose session file, with `body`, has the id of a process
+/// that runs: this one.
+fn file_of_this_process(home: &Home, body: &str) -> PathBuf {
+    let pid = std::process::id();
+    home.process("default", pid, body, &["claude"], Some("/p"));
+    let dir = home.config("default").join("sessions");
+    dir.join(format!("{pid}.json"))
+}
+
+/// The start of this process as `ps` writes it, in local time or in UTC.
+fn started_here(utc: bool) -> String {
+    let mut ps = std::process::Command::new("/bin/ps");
+    ps.args(["-o", "lstart=", "-p", &std::process::id().to_string()]);
+    ps.env("LC_ALL", "C");
+    if utc {
+        ps.env("TZ", "UTC");
+    }
+    let out = ps.output().unwrap().stdout;
+    String::from_utf8(out).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_session_file_of_an_earlier_process_with_the_same_id_holds_nothing() {
+    let home = Home::new();
+    home.said("x");
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.unwrap().as_millis();
+    let cases = [
+        (
+            r#""procStart":"Mon Jan  1 00:00:00 2001""#.to_owned(),
+            false,
+        ),
+        (format!(r#""procStart":"{}""#, started_here(false)), true),
+        (format!(r#""procStart":"{}""#, started_here(true)), true),
+        (r#""startedAt":1000000000001"#.to_owned(), false),
+        (format!(r#""startedAt":{now}"#), true),
+    ];
+    for (field, held) in cases {
+        file_of_this_process(&home, &format!(r#"{{"sessionId":"x",{field}}}"#));
+        let answer = home.guard().ask("x");
+        assert_eq!(answer == Answer::Held, held, "{field}: {answer:?}");
+    }
+    // One that cannot be understood: of this process while it is new.
+    let path = file_of_this_process(&home, "half");
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+    stamp(
+        &path,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+    );
+    assert_eq!(end(home.guard().ask("x")), "x");
+}
+
+#[test]
+fn comparing_copies_reads_their_ends_only() {
+    let home = Home::new();
+    let line = said(&"u".repeat(1000));
+    let long: Vec<String> = std::iter::repeat_n(line.clone(), 300).collect();
+    for n in 0..60 {
+        let id = format!("c{n}");
+        home.write(".hangar", &id, &long);
+        home.write(".rusterm", &id, &long[..250]);
+    }
+    super::test::READ.with(|read| read.set(0));
+    let mut guard = Guard::of(&home.places(), PROFILE);
+    for n in 0..60 {
+        assert_eq!(end(guard.ask(&format!("c{n}"))), format!("c{n}"));
+    }
+    let read = super::test::READ.with(std::cell::Cell::get);
+    assert!(read > 0 && read <= 60 * 4 * 64 * 1024, "{read}");
+    // A copy that went on by itself differs at its end.
+    let mut own = long[..200].to_vec();
+    own.push(said("assistant"));
+    home.write(".rusterm", "c0", &own);
+    let mut guard = Guard::of(&home.places(), PROFILE);
+    assert_eq!(guard.ask("c0"), Answer::Unknown);
+}
+
+#[test]
+fn a_resume_typed_at_once_does_not_hold_the_tab_that_is_looked_at_again() {
+    let home = Home::new();
+    home.write("default", OTHER, &[said("user")]);
+    let recent = "22222222-2222-4333-8444-555555555555";
+    age(&home.said(recent), 1);
+    let mut guard = home.guard();
+    let Answer::Free(before) = guard.ask(recent) else {
+        panic!("not free");
+    };
+    // The first `claude` runs by the second look, with no session file yet.
+    home.running(9001, &["claude", "--resume", OTHER], Some("/p"));
+    assert_eq!(end(home.guard().confirm(recent, &before)), recent);
+}
+
+#[test]
+fn the_sign_in_is_asked_one_at_a_time_and_a_minute_after_a_no() {
+    let _home = Home::new();
+    let mut shown = hangar(vec![tab(None, None)]);
+    let now = Instant::now();
+    assert!(shown.may_ask_sign_in(PROFILE, now));
+    shown.sign_in_asked.insert(PROFILE.to_owned(), None);
+    assert!(!shown.may_ask_sign_in(PROFILE, now + Duration::from_secs(600)));
+    shown.signed_in_answer(PROFILE.to_owned(), false);
+    assert!(!shown.may_ask_sign_in(PROFILE, Instant::now() + Duration::from_secs(59)));
+    assert!(shown.may_ask_sign_in(PROFILE, Instant::now() + Duration::from_secs(61)));
 }

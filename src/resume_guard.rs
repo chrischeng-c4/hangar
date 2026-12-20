@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -82,6 +82,20 @@ pub(crate) mod test {
         fn cwd(&self, pid: u32) -> Option<PathBuf> {
             self.0.lock().unwrap().get(&pid).and_then(|p| p.1.clone())
         }
+    }
+
+    thread_local! {
+        /// The bytes that comparing copies has read on this thread.
+        pub(crate) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    thread_local! {
+        /// The times that this thread has waited for writers.
+        pub(crate) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn count(bytes: usize) {
+        READ.with(|read| read.set(read.get() + bytes));
     }
 
     thread_local! {
@@ -215,24 +229,49 @@ impl Lookup {
     }
 }
 
-/// Whether the file `short` is how the file `long` begins.
+/// How much of each end of a shorter copy is compared.
+const EDGE: u64 = 64 * 1024;
+
+/// Whether the file `short` is how the file `long` begins, as far as its first
+/// and last [`EDGE`] bytes say: a transcript can be large, and Claude Code
+/// only appends to it, so two that went on apart differ at the end.
 fn is_beginning(short: &Path, long: &Path) -> io::Result<bool> {
     let mut short = File::open(short)?;
     let mut long = File::open(long)?;
-    let mut a = vec![0u8; 1 << 16];
-    let mut b = vec![0u8; 1 << 16];
-    loop {
-        let read = short.read(&mut a)?;
-        if read == 0 {
-            return Ok(true);
-        }
-        match long.read_exact(&mut b[..read]) {
-            Ok(()) if a[..read] == b[..read] => {}
-            Ok(()) => return Ok(false),
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(false),
-            Err(error) => return Err(error),
+    let length = short.metadata()?.len();
+    if long.metadata()?.len() < length {
+        return Ok(false);
+    }
+    for at in [0, length.saturating_sub(EDGE)] {
+        let size = usize::try_from(EDGE.min(length - at)).unwrap_or_default();
+        let mut a = vec![0u8; size];
+        let mut b = vec![0u8; size];
+        short.seek(SeekFrom::Start(at))?;
+        long.seek(SeekFrom::Start(at))?;
+        short.read_exact(&mut a)?;
+        long.read_exact(&mut b)?;
+        #[cfg(test)]
+        test::count(2 * size);
+        if a != b {
+            return Ok(false);
         }
     }
+    Ok(true)
+}
+
+/// The id that `from`, as `--resume` takes it, names. `None` for a name or a
+/// search word, which says nothing about the conversation.
+fn id_in(from: &str) -> Option<&str> {
+    let id = match from.strip_suffix(".jsonl") {
+        Some(path) => Path::new(path).file_name()?.to_str()?,
+        None => from,
+    };
+    let uuid = id.len() == 36
+        && id.bytes().enumerate().all(|(at, b)| match at {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    uuid.then_some(id)
 }
 
 impl Guard {
@@ -367,10 +406,20 @@ impl Guard {
             if !opens(&args) {
                 continue;
             }
-            if opened_session(&args).is_some_and(|from| in_chain(&from)) {
+            let from = opened_session(&args);
+            if from.as_deref().is_some_and(in_chain) {
                 return Some(Answer::Held);
             }
-            attached.push(pid);
+            // What it opens is known: it holds that and what came of it.
+            match from
+                .as_deref()
+                .and_then(id_in)
+                .and_then(|opened| self.chain(opened, true))
+            {
+                Some(own) if own.iter().any(|id| chain.contains(id)) => return Some(Answer::Held),
+                Some(_) => {}
+                None => attached.push(pid),
+            }
         }
         // A Claude of this project whose conversation cannot be told.
         let mut unsure = Vec::new();

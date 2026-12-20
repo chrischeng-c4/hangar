@@ -2430,10 +2430,13 @@ fn format_tab_reopen<W: Write>(result: &Value, out: &mut W) {
         .get("resumed_claude")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let checking = result["claude_resume"] == "checking";
     let mode = if revived {
         "live"
     } else if resumed {
         "resumed claude"
+    } else if checking {
+        "checking claude"
     } else {
         "cold"
     };
