@@ -880,7 +880,9 @@ fn tab_close_soft_vs_force_closed_list_and_reopen_roundtrip() {
         json!({
             "workspace": "proj-a",
             "cwd": proj_dir.to_string_lossy(),
-            "cmd": "KEEP_RPC=still_here_99; echo \"START:$$:$KEEP_RPC\"",
+            // Output need not start a line: a shell that was resized while it
+            // started draws its input again and leaves out the line break.
+            "cmd": "KEEP_RPC=still_here_99; printf 'joined '; echo \"START:$$:$KEEP_RPC\"",
         }),
     );
     let sid = tab["session_id"].as_u64().unwrap();
@@ -891,9 +893,14 @@ fn tab_close_soft_vs_force_closed_list_and_reopen_roundtrip() {
         .iter()
         .filter_map(Value::as_str)
         .find_map(|line| {
-            let rest = line.strip_prefix("START:")?;
-            let pid = rest.split(':').next()?;
-            (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then(|| pid.to_owned())
+            // The typed command shows `START:$$`, which is no pid.
+            line.split("START:").skip(1).find_map(|rest| {
+                let (pid, after) = rest.split_once(':')?;
+                let printed = !pid.is_empty()
+                    && pid.bytes().all(|b| b.is_ascii_digit())
+                    && after.starts_with("still_here_99");
+                printed.then(|| pid.to_owned())
+            })
         })
         .expect("START:<pid>:still_here_99 line present");
 
