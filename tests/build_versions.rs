@@ -240,4 +240,5 @@ fn reports_expected_rush_revision() {
         .unwrap();
     let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(info.get("expected_rush_sha").is_some());
+    assert!(info.get("expected_rush_tag").is_some());
 }

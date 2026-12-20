@@ -51,6 +51,19 @@ fn main() {
         assert!(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
         println!("cargo:rustc-env=HANGAR_RUSH_SHA={sha}");
     }
+    println!("cargo:rerun-if-env-changed=HANGAR_RUSH_TAG");
+    if let Ok(tag) = std::env::var("HANGAR_RUSH_TAG") {
+        // Empty when the tag was not checked (a development override).
+        if !tag.is_empty() {
+            let digits = tag.strip_prefix('v').is_some_and(|v| {
+                v.split('.').count() == 3
+                    && v.split('.')
+                        .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            });
+            assert!(digits, "HANGAR_RUSH_TAG must look like v0.7.0");
+            println!("cargo:rustc-env=HANGAR_RUSH_TAG={tag}");
+        }
+    }
     println!("cargo:rerun-if-changed=Cargo.lock");
     let sha = hangar_revision().unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=HANGAR_GIT_SHA={sha}");
