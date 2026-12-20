@@ -47,7 +47,8 @@ process with its own session and no terminal. Closing one tab
 (`close_session`), while the background program goes on, does kill a program
 that ignores `SIGHUP`, after about 500 ms.
 
-This differs from `docs/rename.md`, section 4.2.
+Section 4.2 of `docs/rename.md` said otherwise when this was recorded; it was
+corrected in #165. `main` had the same mistake (#164).
 
 ## A claude that saves before it ends (`*-slow-claude`)
 
