@@ -394,7 +394,16 @@ fn move_back<W: Write, E: Write>(stdout: &mut W, stderr: &mut E) -> i32 {
                     "These conversations are newer than the ones {old} knows. To resume one by hand:"
                 );
                 for one in returned.newer {
-                    let _ = writeln!(stdout, "  {}: claude --resume {}", one.name, one.id);
+                    let home = if one.profile == crate::profiles::DEFAULT {
+                        String::new()
+                    } else {
+                        format!(
+                            "CLAUDE_CONFIG_DIR=~/.{}/profiles/{}/claude ",
+                            crate::names::OLD.cli,
+                            one.profile
+                        )
+                    };
+                    let _ = writeln!(stdout, "  {}: {home}claude --resume {}", one.name, one.id);
                 }
             }
             0
