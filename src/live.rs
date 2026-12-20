@@ -3437,6 +3437,7 @@ mod tests {
         *live.claude_session.lock().unwrap() = Some(crate::claude_session::ClaudeSessionInfo {
             id: "sess-123".into(),
             name: Some("my-session".into()),
+            resumed: None,
         });
         assert_eq!(live.claude_session_id().as_deref(), Some("sess-123"));
         assert_eq!(live.claude_session_name().as_deref(), Some("my-session"));

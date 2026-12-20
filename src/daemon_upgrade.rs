@@ -814,6 +814,17 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_count_includes_waiting_tabs() {
+        let file = std::env::temp_dir().join(format!("hg-count-{}.json", std::process::id()));
+        let text = r#"{"workspaces":[{"tabs":[
+            {"claude_session_id":"a"},{"waiting_claude_session_id":"b"},{}]}]}"#;
+        std::fs::write(&file, text).unwrap();
+        let counts = saved_tabs(&file).unwrap();
+        assert_eq!((counts.resumable, counts.others), (2, 1));
+        std::fs::remove_file(file).unwrap();
+    }
+
     type Answers = Arc<Mutex<Vec<Result<Vec<String>, String>>>>;
 
     /// The screen over a hangard that is not there, so a stop succeeds at once.

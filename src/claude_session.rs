@@ -54,6 +54,17 @@ const MOVE: &str = "continued-in";
 pub struct ClaudeSessionInfo {
     pub id: String,
     pub name: Option<String>,
+    /// What the terminal's process was told to resume, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<String>,
+}
+
+/// What is asked about live processes.
+pub(crate) trait Processes: Send + Sync {
+    /// The `(pid, ppid)` pairs. Empty when they were not read.
+    fn table(&self) -> Vec<(u32, u32)>;
+    fn args(&self, pid: u32) -> Vec<String>;
+    fn cwd(&self, pid: u32) -> Option<PathBuf>;
 }
 
 /// Validates that `id` is a safe Claude Code session identifier:
@@ -78,6 +89,27 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn set_test_sessions_dir(dir: Option<PathBuf>) {
     TEST_SESSIONS_DIR.with(|d| *d.borrow_mut() = dir);
+}
+
+/// The folder that a test of this thread set.
+#[cfg(test)]
+pub(crate) fn test_sessions_dir() -> Option<PathBuf> {
+    TEST_SESSIONS_DIR.with(|d| d.borrow().clone())
+}
+
+/// The processes of this Mac.
+pub(crate) struct Live;
+
+impl Processes for Live {
+    fn table(&self) -> Vec<(u32, u32)> {
+        list_pid_ppid()
+    }
+    fn args(&self, pid: u32) -> Vec<String> {
+        process_args(pid)
+    }
+    fn cwd(&self, pid: u32) -> Option<PathBuf> {
+        crate::folder::of_process(pid)
+    }
 }
 
 /// Default Claude Code sessions metadata directory (`$HOME/.claude/sessions`).
@@ -287,6 +319,7 @@ fn session_file(sessions_dir: &Path, pid: u32) -> Result<Option<SessionFile>, ()
         info: ClaudeSessionInfo {
             id: id.to_owned(),
             name: text("name").map(str::to_owned),
+            resumed: None,
         },
         started_at: json.get("startedAt").and_then(Value::as_u64).unwrap_or(0),
         background: text("kind") == Some("bg"),
@@ -565,6 +598,7 @@ fn end_of(folder: &Folder, chain: &[String]) -> ClaudeSessionInfo {
         || ClaudeSessionInfo {
             id: id.clone(),
             name: None,
+            resumed: None,
         },
         |job| job.info.clone(),
     )
@@ -1072,6 +1106,7 @@ mod tests {
         ClaudeSessionInfo {
             id: id.to_owned(),
             name: name.map(str::to_owned),
+            resumed: None,
         }
     }
 

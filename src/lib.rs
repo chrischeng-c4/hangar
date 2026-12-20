@@ -667,6 +667,9 @@ pub struct Session {
     pub last_active_seq: u64,
     /// Active or restored Claude Code session ID for this tab, if any.
     pub claude_session_id: Option<String>,
+    /// A conversation that was not resumed because it may still run. It is
+    /// kept until the tab takes it up.
+    pub waiting_claude_session_id: Option<String>,
     /// Active or restored Claude Code / user session name (e.g. from `/rename`), if any.
     pub session_name: Option<String>,
     /// The last session name the tab had, for Start Claude.
@@ -714,6 +717,7 @@ impl Session {
             pinned: false,
             last_active_seq: 0,
             claude_session_id: None,
+            waiting_claude_session_id: None,
             session_name: None,
             former_name: None,
             tty_parent: None,
@@ -1088,6 +1092,10 @@ pub struct Hangar {
     rush_version: Option<String>,
     rush_query: u64,
     rush_results: Option<weave_desktop::Sender<(u64, Option<String>)>>,
+    /// What waits for its transcript to be watched, without a window thread.
+    pub(crate) pending_resume: Vec<resume_once::Pending>,
+    /// The custom profiles that were seen signed in.
+    pub(crate) signed_in: std::collections::HashSet<String>,
     /// Whether the Tab Settings dialog is open.
     pub tab_settings_open: bool,
     /// The Material 3 Quit Choice Dialog, while it is open.
@@ -1195,6 +1203,8 @@ impl Hangar {
             rush_version: None,
             rush_query: 0,
             rush_results: None,
+            pending_resume: Vec::new(),
+            signed_in: Default::default(),
             tab_settings_open: false,
             quit_dialog: None,
             update_build: None,
@@ -2110,6 +2120,7 @@ impl Hangar {
             folder: session.path.clone(),
             pinned: session.pinned,
             claude_session_id: session.claude_session_id.clone(),
+            waiting_claude_session_id: None,
             resume_pending: session.resume_pending,
             session_name: session.session_name.clone(),
             // Only when it says more than the name does.
@@ -2180,6 +2191,7 @@ impl Hangar {
                     folder: saved.folder.clone(),
                     pinned: false,
                     claude_session_id: None,
+                    waiting_claude_session_id: None,
                     resume_pending: false,
                     session_name: None,
                     former_name: None,
@@ -7441,6 +7453,7 @@ mod tests {
                             folder: Some("/x/api".into()),
                             pinned: false,
                             claude_session_id: None,
+                            waiting_claude_session_id: None,
                             resume_pending: false,
                             session_name: None,
                             former_name: None,
@@ -7454,6 +7467,7 @@ mod tests {
                             folder: None,
                             pinned: false,
                             claude_session_id: None,
+                            waiting_claude_session_id: None,
                             resume_pending: false,
                             session_name: None,
                             former_name: None,
@@ -8214,6 +8228,7 @@ mod tests {
                             folder: Some("/x/a".into()),
                             pinned: false,
                             claude_session_id: None,
+                            waiting_claude_session_id: None,
                             resume_pending: false,
                             session_name: None,
                             former_name: None,
@@ -8227,6 +8242,7 @@ mod tests {
                             folder: Some("/x/b".into()),
                             pinned: true,
                             claude_session_id: None,
+                            waiting_claude_session_id: None,
                             resume_pending: false,
                             session_name: None,
                             former_name: None,
@@ -8240,6 +8256,7 @@ mod tests {
                             folder: Some("/x/c".into()),
                             pinned: true,
                             claude_session_id: None,
+                            waiting_claude_session_id: None,
                             resume_pending: false,
                             session_name: None,
                             former_name: None,
@@ -8287,6 +8304,7 @@ mod tests {
                             folder: Some("/x/a".into()),
                             pinned: false,
                             claude_session_id: Some("uuid-1111-aaaa".to_owned()),
+                            waiting_claude_session_id: None,
                             resume_pending: false,
                             session_name: Some("  qa:console  ".to_owned()),
                             former_name: None,
@@ -8300,6 +8318,7 @@ mod tests {
                             folder: Some("/x/b".into()),
                             pinned: false,
                             claude_session_id: Some("bad; rm -rf /".to_owned()),
+                            waiting_claude_session_id: None,
                             resume_pending: false,
                             session_name: Some("   ".to_owned()),
                             former_name: None,
@@ -8360,6 +8379,7 @@ mod tests {
         let resumed_info = ClaudeSessionInfo {
             id: "uuid-resume-1".to_owned(),
             name: None,
+            resumed: None,
         };
         assert!(hangar.is_outdated(7, None, None, Some(&resumed_info)));
         hangar.session_changed(7, None, None, Some(&resumed_info), false);
@@ -8373,6 +8393,7 @@ mod tests {
         let renamed_info = ClaudeSessionInfo {
             id: "uuid-resume-1".to_owned(),
             name: Some("qa:billing".to_owned()),
+            resumed: None,
         };
         assert!(hangar.is_outdated(7, None, None, Some(&renamed_info)));
         hangar.session_changed(7, None, None, Some(&renamed_info), false);

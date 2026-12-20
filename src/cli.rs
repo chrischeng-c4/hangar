@@ -2851,3 +2851,19 @@ mod restart_command_tests {
         assert_eq!(parse_command(&args, None), Some(Ok(Command::Restart)));
     }
 }
+
+#[cfg(test)]
+mod waiting_id_tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_tab_shows_its_waiting_id() {
+        let result = serde_json::json!({ "closed": [
+            { "index": 0, "workspace": "a", "folder": "/p",
+              "waiting_claude_session_id": "x" }] });
+        let mut out = Vec::new();
+        format_tab_closed(&result, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("(waiting claude:x)"), "{text}");
+    }
+}

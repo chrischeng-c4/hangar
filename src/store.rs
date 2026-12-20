@@ -212,6 +212,9 @@ pub(crate) struct SavedTab {
     /// Active Claude Code session ID running in this tab, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_session_id: Option<String>,
+    /// A conversation that was not resumed. A file without it loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_claude_session_id: Option<String>,
     /// `--resume` was asked for the conversation and no Claude has been seen
     /// since: a window that attaches meanwhile must not take its absence for an
     /// end of the conversation.
@@ -543,6 +546,7 @@ mod tests {
                         folder: Some("/tmp".into()),
                         pinned: false,
                         claude_session_id: None,
+                        waiting_claude_session_id: None,
                         resume_pending: false,
                         session_name: None,
                         former_name: None,

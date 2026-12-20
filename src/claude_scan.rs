@@ -753,6 +753,20 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn doubles_across_both_fields() {
+        let saved = serde_json::json!({ "workspaces": [{ "tabs": [
+            { "folder": "/waits", "waiting_claude_session_id": "x" },
+            { "folder": "/shows", "claude_session_id": "x",
+              "waiting_claude_session_id": "x" },
+            { "folder": "/other", "claude_session_id": "y" },
+            { "folder": "/also-waits", "waiting_claude_session_id": "y" },
+        ] }] });
+        let mut missing = Vec::new();
+        name_the_doubles(&saved, &mut missing);
+        assert_eq!(missing, ["waits", "also-waits"]);
+    }
+
     fn scratch(label: &str) -> PathBuf {
         let dir = PathBuf::from(format!(
             "/tmp/hg-claude-scan-{}-{label}",
@@ -767,6 +781,7 @@ mod tests {
         ClaudeSessionInfo {
             id: id.to_owned(),
             name: name.map(str::to_owned),
+            resumed: None,
         }
     }
 

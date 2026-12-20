@@ -1595,10 +1595,12 @@ mod tests {
                 let first_claude = ClaudeSessionInfo {
                     id: "11111111-aaaa-4bbb-8ccc-000000000001".to_owned(),
                     name: Some("first".to_owned()),
+                    resumed: None,
                 };
                 let second_claude = ClaudeSessionInfo {
                     id: "22222222-aaaa-4bbb-8ccc-000000000002".to_owned(),
                     name: None,
+                    resumed: None,
                 };
                 std::fs::write(
                     claude_dir.join(format!("{first_pid}.json")),
@@ -1737,6 +1739,7 @@ mod tests {
                         Some(crate::claude_session::ClaudeSessionInfo {
                             id: "33333333-aaaa-4bbb-8ccc-000000000003".to_owned(),
                             name: None,
+                            resumed: None,
                         }),
                     ),
                     "the tab does not know its Claude session"

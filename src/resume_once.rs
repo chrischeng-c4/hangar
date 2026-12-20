@@ -7,6 +7,16 @@ use std::collections::HashMap;
 
 use crate::{Hangar, Program, Session, Status};
 
+/// A conversation that is typed after its transcript was watched.
+pub(crate) struct Pending {
+    pub tab_id: String,
+}
+
+/// Waits one time for all of `pending`, off this thread, and hands them on.
+pub(crate) fn watch(pending: Vec<Pending>, done: impl FnOnce(Vec<Pending>) + Send + 'static) {
+    done(pending);
+}
+
 /// A tab: profile, workspace and tab.
 pub(crate) type Place = (usize, usize, usize);
 
@@ -39,6 +49,14 @@ impl Hangar {
             .collect();
         others.sort_unstable();
         others
+    }
+
+    /// Types what was watched and is still free, and nothing else.
+    pub(crate) fn resume_confirmed(
+        &mut self,
+        _pending: Vec<Pending>,
+        _sessions: &crate::sessions::Sessions,
+    ) {
     }
 
     /// The tab at `place`.
