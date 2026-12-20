@@ -1,0 +1,84 @@
+# Recordings of the old versions (rename, issue #154)
+
+What Hangar 0.6.2 (tag `v0.6.2`) and the background program 0.3.0 (commit
+`147a9cc`) really do. `scripts/try-rename.sh <work> tests/fixtures/rename/recorded`
+makes them again.
+
+## How it runs
+
+- The old programs run below a new folder in `/private/tmp`, with their own
+  `HOME` and sockets, from an empty environment, under `sandbox.sb`: writes
+  and Unix sockets only in that folder, signals only inside the sandbox, no
+  read of an installation. `probe.py` shows this with made-up names before
+  anything old is started. This is needed because 0.3.0 has a fixed rush folder
+  (`/tmp/hangar-rush-<uid>`); it also gets no `rush` program.
+- The window of 0.6.2 is its library in the `Harness` of Weave
+  (`record_window.rs`). No window is opened.
+- `claude` is a stand-in. `workspaces-v1.json` has invented names and folders:
+  40 tabs, 8 pinned, 4 workspaces, 30 conversations.
+
+In the recordings `@CASE@` and `@ROOT@` stand for folders of the run. Process
+ids, tab ids made by the run and times differ from run to run.
+
+## The old file (`*-daemon-*-file-*.json`)
+
+The same for the background program 0.3.0 and 0.6.2, with the window of 0.6.2:
+
+| Background program | Old file | `--resume` typed | New file |
+| --- | --- | --- | --- |
+| runs | in place | none | complete |
+| runs | renamed or missing | none | 40 tabs and 30 ids, no pins, no tab settings |
+| stopped | in place | each of the 30 ids once | complete |
+| stopped | renamed or missing | none | one empty tab |
+
+With 0.3.0 the layout and the sessions have no `tab_id`, so the tabs of a new
+file get new ids. With 0.6.2 the ids of the tabs stay.
+
+## How the tabs end (`*-shutdown`, `*-sigterm`, `*-close`)
+
+The request `Shutdown` answers `shutdown_ack`, and `SIGTERM` does the same work.
+The socket and the process are gone after some tens of milliseconds.
+
+**No `SIGKILL` is sent then.** The code plans it 500 ms after `SIGHUP`, but the
+process ends before. These still ran after 10 seconds: a program that ignores
+`SIGHUP`, as the program of a tab or as the foreground job of its shell; a
+background job in its own group, also one that does not ignore `SIGHUP`; a
+process with its own session and no terminal. Closing one tab
+(`close_session`), while the background program goes on, does kill a program
+that ignores `SIGHUP`, after about 500 ms.
+
+Section 4.2 of `docs/rename.md` said otherwise when this was recorded; it was
+corrected in #165. `main` had the same mistake (#164).
+
+## A claude that saves before it ends (`*-slow-claude`)
+
+A stand-in in the foreground of `/bin/sh -i` takes 2 seconds after `SIGHUP` to
+save. With `Shutdown`, the shell and the background program are gone after some
+tens of milliseconds, and the stand-in saves and ends about 2 seconds later.
+So the end of the tab program does not mean that its job has ended. With
+`close_session` it gets `SIGKILL` after about 500 ms and does not save.
+
+## The foreground group of a tab (`*-groups`)
+
+Read with libproc (`proc_pidinfo`, `PROC_PIDTBSDINFO`) of the tab program,
+whose `pid` is in `Status`: `e_tpgid` is the foreground group of its terminal.
+1000 reads in each case gave one value: at a prompt, with `claude`, with a
+pipeline, with a shell in a shell, with only a background job, and with a tab
+program that is no shell. All members of the group are on the terminal of the
+tab. A background job is not in that group.
+
+## What is left after the stop (`before` and `survivors`)
+
+A process that lived on has parent 1 and keeps its process group and session.
+A foreground or background job of a shell has **no terminal any more**, and its
+`tpgid` reads as 100000: which tab it came from can only be recorded before the
+stop. A tab program that lived on keeps its terminal. The detached process
+never had one.
+
+## Not measured
+
+- The window that is really open, and its quit dialog.
+- A real Claude Code and a real shell of a user (zsh, rush): what they do on
+  `SIGHUP`, and which groups they make.
+- A rush daemon beside the old programs.
+- The other steps of section 8: they are the second part.

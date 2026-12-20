@@ -1,0 +1,613 @@
+{
+  "daemon_pid": 94363,
+  "kind": "status",
+  "layout": {
+    "selected": 1,
+    "workspaces": [
+      {
+        "folder": "@CASE@/work/home-0",
+        "name": "home",
+        "selected": 1,
+        "tabs": [
+          {
+            "folder": "@CASE@/work/home-0",
+            "live": 1,
+            "tab_id": "11111111-0000-4000-8000-000000000001"
+          },
+          {
+            "folder": "@CASE@/work/home-1",
+            "live": 2,
+            "tab_id": "11111111-0000-4000-8000-000000000002"
+          },
+          {
+            "folder": "@CASE@/work/home-2",
+            "live": 3,
+            "tab_id": "11111111-0000-4000-8000-000000000003"
+          },
+          {
+            "folder": "@CASE@/work/home-3",
+            "live": null,
+            "tab_id": "11111111-0000-4000-8000-000000000004"
+          },
+          {
+            "folder": "@CASE@/work/home-4",
+            "live": 4,
+            "tab_id": "11111111-0000-4000-8000-000000000005"
+          },
+          {
+            "folder": "@CASE@/work/home-0",
+            "live": 5,
+            "tab_id": "11111111-0000-4000-8000-000000000006"
+          }
+        ]
+      },
+      {
+        "folder": "@CASE@/work/atlas-0",
+        "name": "atlas",
+        "selected": 1,
+        "tabs": [
+          {
+            "folder": "@CASE@/work/atlas-0",
+            "live": 6,
+            "tab_id": "11111111-0000-4000-8000-000000000007"
+          },
+          {
+            "folder": "@CASE@/work/atlas-1",
+            "live": 0,
+            "tab_id": "11111111-0000-4000-8000-000000000008"
+          },
+          {
+            "folder": "@CASE@/work/atlas-2",
+            "live": 7,
+            "tab_id": "11111111-0000-4000-8000-000000000009"
+          },
+          {
+            "folder": "@CASE@/work/atlas-3",
+            "live": 8,
+            "tab_id": "11111111-0000-4000-8000-000000000010"
+          },
+          {
+            "folder": "@CASE@/work/atlas-4",
+            "live": 9,
+            "tab_id": "11111111-0000-4000-8000-000000000011"
+          },
+          {
+            "folder": "@CASE@/work/atlas-0",
+            "live": null,
+            "tab_id": "11111111-0000-4000-8000-000000000012"
+          },
+          {
+            "folder": "@CASE@/work/atlas-1",
+            "live": 10,
+            "tab_id": "11111111-0000-4000-8000-000000000013"
+          },
+          {
+            "folder": "@CASE@/work/atlas-2",
+            "live": 11,
+            "tab_id": "11111111-0000-4000-8000-000000000014"
+          },
+          {
+            "folder": "@CASE@/work/atlas-3",
+            "live": 12,
+            "tab_id": "11111111-0000-4000-8000-000000000015"
+          },
+          {
+            "folder": "@CASE@/work/atlas-4",
+            "live": null,
+            "tab_id": "11111111-0000-4000-8000-000000000016"
+          },
+          {
+            "folder": "@CASE@/work/atlas-0",
+            "live": 13,
+            "tab_id": "11111111-0000-4000-8000-000000000017"
+          },
+          {
+            "folder": "@CASE@/work/atlas-1",
+            "live": 14,
+            "tab_id": "11111111-0000-4000-8000-000000000018"
+          },
+          {
+            "folder": "@CASE@/work/atlas-2",
+            "live": 15,
+            "tab_id": "11111111-0000-4000-8000-000000000019"
+          },
+          {
+            "folder": "@CASE@/work/atlas-3",
+            "live": null,
+            "tab_id": "11111111-0000-4000-8000-000000000020"
+          },
+          {
+            "folder": "@CASE@/work/atlas-4",
+            "live": 16,
+            "tab_id": "11111111-0000-4000-8000-000000000021"
+          },
+          {
+            "folder": "@CASE@/work/atlas-0",
+            "live": 17,
+            "tab_id": "11111111-0000-4000-8000-000000000022"
+          }
+        ]
+      },
+      {
+        "folder": "@CASE@/work/beacon-0",
+        "name": "beacon",
+        "selected": 1,
+        "tabs": [
+          {
+            "folder": "@CASE@/work/beacon-0",
+            "live": 18,
+            "tab_id": "11111111-0000-4000-8000-000000000023"
+          },
+          {
+            "folder": "@CASE@/work/beacon-1",
+            "live": null,
+            "tab_id": "11111111-0000-4000-8000-000000000024"
+          },
+          {
+            "folder": "@CASE@/work/beacon-2",
+            "live": 19,
+            "tab_id": "11111111-0000-4000-8000-000000000025"
+          },
+          {
+            "folder": "@CASE@/work/beacon-3",
+            "live": 20,
+            "tab_id": "11111111-0000-4000-8000-000000000026"
+          },
+          {
+            "folder": "@CASE@/work/beacon-4",
+            "live": 21,
+            "tab_id": "11111111-0000-4000-8000-000000000027"
+          },
+          {
+            "folder": "@CASE@/work/beacon-0",
+            "live": null,
+            "tab_id": "11111111-0000-4000-8000-000000000028"
+          },
+          {
+            "folder": "@CASE@/work/beacon-1",
+            "live": 22,
+            "tab_id": "11111111-0000-4000-8000-000000000029"
+          },
+          {
+            "folder": "@CASE@/work/beacon-2",
+            "live": 23,
+            "tab_id": "11111111-0000-4000-8000-000000000030"
+          },
+          {
+            "folder": "@CASE@/work/beacon-3",
+            "live": 24,
+            "tab_id": "11111111-0000-4000-8000-000000000031"
+          },
+          {
+            "folder": "@CASE@/work/beacon-4",
+            "live": null,
+            "tab_id": "11111111-0000-4000-8000-000000000032"
+          },
+          {
+            "folder": "@CASE@/work/beacon-0",
+            "live": 25,
+            "tab_id": "11111111-0000-4000-8000-000000000033"
+          },
+          {
+            "folder": "@CASE@/work/beacon-1",
+            "live": 26,
+            "tab_id": "11111111-0000-4000-8000-000000000034"
+          }
+        ]
+      },
+      {
+        "folder": "@CASE@/work/cinder-0",
+        "name": "cinder",
+        "selected": 1,
+        "tabs": [
+          {
+            "folder": "@CASE@/work/cinder-0",
+            "live": 27,
+            "tab_id": "11111111-0000-4000-8000-000000000035"
+          },
+          {
+            "folder": "@CASE@/work/cinder-1",
+            "live": null,
+            "tab_id": "11111111-0000-4000-8000-000000000036"
+          },
+          {
+            "folder": "@CASE@/work/cinder-2",
+            "live": 28,
+            "tab_id": "11111111-0000-4000-8000-000000000037"
+          },
+          {
+            "folder": "@CASE@/work/cinder-3",
+            "live": 29,
+            "tab_id": "11111111-0000-4000-8000-000000000038"
+          },
+          {
+            "folder": "@CASE@/work/cinder-4",
+            "live": 30,
+            "tab_id": "11111111-0000-4000-8000-000000000039"
+          },
+          {
+            "folder": "@CASE@/work/cinder-0",
+            "live": null,
+            "tab_id": "11111111-0000-4000-8000-000000000040"
+          }
+        ]
+      }
+    ]
+  },
+  "protocol_version": 1,
+  "sessions": [
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-1",
+      "id": 0,
+      "pid": 94365,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000008",
+      "user_input_seq": 0,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/home-0",
+      "id": 1,
+      "pid": 94366,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000001",
+      "user_input_seq": 1,
+      "workspace": "home"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/home-1",
+      "id": 2,
+      "pid": 94367,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000002",
+      "user_input_seq": 1,
+      "workspace": "home"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/home-2",
+      "id": 3,
+      "pid": 94369,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000003",
+      "user_input_seq": 1,
+      "workspace": "home"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/home-4",
+      "id": 4,
+      "pid": 94372,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000005",
+      "user_input_seq": 1,
+      "workspace": "home"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/home-0",
+      "id": 5,
+      "pid": 94377,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000006",
+      "user_input_seq": 1,
+      "workspace": "home"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-0",
+      "id": 6,
+      "pid": 94379,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000007",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-2",
+      "id": 7,
+      "pid": 94382,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000009",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-3",
+      "id": 8,
+      "pid": 94384,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000010",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-4",
+      "id": 9,
+      "pid": 94388,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000011",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-1",
+      "id": 10,
+      "pid": 94389,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000013",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-2",
+      "id": 11,
+      "pid": 94394,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000014",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-3",
+      "id": 12,
+      "pid": 94396,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000015",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-0",
+      "id": 13,
+      "pid": 94398,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000017",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-1",
+      "id": 14,
+      "pid": 94399,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000018",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-2",
+      "id": 15,
+      "pid": 94401,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000019",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-4",
+      "id": 16,
+      "pid": 94403,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000021",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/atlas-0",
+      "id": 17,
+      "pid": 94410,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000022",
+      "user_input_seq": 1,
+      "workspace": "atlas"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/beacon-0",
+      "id": 18,
+      "pid": 94412,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000023",
+      "user_input_seq": 1,
+      "workspace": "beacon"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/beacon-2",
+      "id": 19,
+      "pid": 94414,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000025",
+      "user_input_seq": 1,
+      "workspace": "beacon"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/beacon-3",
+      "id": 20,
+      "pid": 94417,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000026",
+      "user_input_seq": 1,
+      "workspace": "beacon"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/beacon-4",
+      "id": 21,
+      "pid": 94419,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000027",
+      "user_input_seq": 1,
+      "workspace": "beacon"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/beacon-1",
+      "id": 22,
+      "pid": 94420,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000029",
+      "user_input_seq": 1,
+      "workspace": "beacon"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/beacon-2",
+      "id": 23,
+      "pid": 94423,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000030",
+      "user_input_seq": 1,
+      "workspace": "beacon"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/beacon-3",
+      "id": 24,
+      "pid": 94424,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000031",
+      "user_input_seq": 1,
+      "workspace": "beacon"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/beacon-0",
+      "id": 25,
+      "pid": 94426,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000033",
+      "user_input_seq": 1,
+      "workspace": "beacon"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/beacon-1",
+      "id": 26,
+      "pid": 94427,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000034",
+      "user_input_seq": 1,
+      "workspace": "beacon"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/cinder-0",
+      "id": 27,
+      "pid": 94431,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000035",
+      "user_input_seq": 1,
+      "workspace": "cinder"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/cinder-2",
+      "id": 28,
+      "pid": 94435,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000037",
+      "user_input_seq": 1,
+      "workspace": "cinder"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/cinder-3",
+      "id": 29,
+      "pid": 94437,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000038",
+      "user_input_seq": 1,
+      "workspace": "cinder"
+    },
+    {
+      "branch": null,
+      "exit": null,
+      "fallback": null,
+      "folder": "@CASE@/work/cinder-4",
+      "id": 30,
+      "pid": 94438,
+      "status": null,
+      "tab_id": "11111111-0000-4000-8000-000000000039",
+      "user_input_seq": 1,
+      "workspace": "cinder"
+    }
+  ],
+  "uptime_secs": 8
+}

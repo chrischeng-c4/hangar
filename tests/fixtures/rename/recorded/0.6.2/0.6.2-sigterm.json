@@ -1,0 +1,138 @@
+{
+  "before": {
+    "background_job": {
+      "comm": "sleep",
+      "pgid": 91889,
+      "pid": 91889,
+      "ppid": 91888,
+      "sid": 91888,
+      "tpgid": 91888,
+      "tty": 268435496
+    },
+    "background_job_ignores_sighup": {
+      "comm": "sleep",
+      "pgid": 91893,
+      "pid": 91893,
+      "ppid": 91891,
+      "sid": 91891,
+      "tpgid": 91891,
+      "tty": 268435498
+    },
+    "foreground_job": {
+      "comm": "sleep",
+      "pgid": 91884,
+      "pid": 91884,
+      "ppid": 91883,
+      "sid": 91883,
+      "tpgid": 91884,
+      "tty": 268435490
+    },
+    "foreground_job_ignores_sighup": {
+      "comm": "sleep",
+      "pgid": 91887,
+      "pid": 91887,
+      "ppid": 91886,
+      "sid": 91886,
+      "tpgid": 91887,
+      "tty": 268435491
+    },
+    "ignores_sighup": {
+      "comm": "sleep",
+      "pgid": 91878,
+      "pid": 91878,
+      "ppid": 91856,
+      "sid": 91878,
+      "tpgid": 91878,
+      "tty": 268435486
+    },
+    "own_session_no_terminal": {
+      "comm": "Python",
+      "pgid": 91899,
+      "pid": 91900,
+      "ppid": 1,
+      "sid": 91899,
+      "tpgid": 0,
+      "tty": null
+    },
+    "plain": {
+      "comm": "sleep",
+      "pgid": 91861,
+      "pid": 91861,
+      "ppid": 91856,
+      "sid": 91861,
+      "tpgid": 91861,
+      "tty": 268435478
+    }
+  },
+  "daemon": "0.6.2",
+  "gone_after_ms": {
+    "daemon": 20.8,
+    "foreground_job": 13.0,
+    "plain": 12.9,
+    "socket": 19.5
+  },
+  "leads_its_own_group": {
+    "background_job": true,
+    "background_job_ignores_sighup": true,
+    "foreground_job": true,
+    "foreground_job_ignores_sighup": true,
+    "ignores_sighup": true,
+    "own_session_no_terminal": false,
+    "plain": true
+  },
+  "lives_on_after_10s": [
+    "ignores_sighup",
+    "foreground_job_ignores_sighup",
+    "background_job",
+    "background_job_ignores_sighup",
+    "own_session_no_terminal"
+  ],
+  "stopped_by": "sigterm",
+  "survivors": {
+    "background_job": {
+      "comm": "sleep",
+      "pgid": 91889,
+      "pid": 91889,
+      "ppid": 1,
+      "sid": 91888,
+      "tpgid": 100000,
+      "tty": null
+    },
+    "background_job_ignores_sighup": {
+      "comm": "sleep",
+      "pgid": 91893,
+      "pid": 91893,
+      "ppid": 1,
+      "sid": 91891,
+      "tpgid": 100000,
+      "tty": null
+    },
+    "foreground_job_ignores_sighup": {
+      "comm": "sleep",
+      "pgid": 91887,
+      "pid": 91887,
+      "ppid": 1,
+      "sid": 91886,
+      "tpgid": 100000,
+      "tty": null
+    },
+    "ignores_sighup": {
+      "comm": "sleep",
+      "pgid": 91878,
+      "pid": 91878,
+      "ppid": 1,
+      "sid": 91878,
+      "tpgid": 91878,
+      "tty": 268435486
+    },
+    "own_session_no_terminal": {
+      "comm": "Python",
+      "pgid": 91899,
+      "pid": 91900,
+      "ppid": 1,
+      "sid": 91899,
+      "tpgid": 0,
+      "tty": null
+    }
+  }
+}
