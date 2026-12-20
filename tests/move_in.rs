@@ -82,6 +82,8 @@ struct World {
     silent: usize,
     free: u64,
     rush_stops: usize,
+    /// The write, sync or rename that fails, counted from now.
+    fail_in: Option<usize>,
     /// Why the old rush daemon stays.
     rush_left: Option<String>,
     /// Run at each sleep of the clock.
@@ -527,6 +529,23 @@ impl Sim {
                 sim.hooks.lock().unwrap().extend(hooks);
                 go
             }),
+            fault: {
+                let world = self.world.clone();
+                Arc::new(move || {
+                    let mut world = world.lock().unwrap();
+                    match world.fail_in {
+                        Some(0) => {
+                            world.fail_in = None;
+                            Err(io::Error::other("the disk says no"))
+                        }
+                        Some(n) => {
+                            world.fail_in = Some(n - 1);
+                            Ok(())
+                        }
+                        None => Ok(()),
+                    }
+                })
+            },
             answer_wait: Duration::from_millis(100),
             answer_limit: Duration::from_secs(5),
         }
@@ -1581,7 +1600,7 @@ fn move_back_restores_the_old_file_and_keeps_rusterms() {
         fs::read(sim.data().join("workspaces.json.returned-to-hangar")).unwrap(),
         new
     );
-    assert!(returned.newer.iter().any(|(_, id)| *id == conversation(7)));
+    assert!(returned.newer.iter().any(|one| one.id == conversation(7)));
     let screen = sim.mover().start(&mut silent);
     assert!(
         matches!(screen, Screen::FoundNoTabs { .. }),
@@ -1654,6 +1673,11 @@ fn move_in_refuses_while_rustermd_runs() {
 
 #[test]
 fn the_trial_stops_are_in_no_release_build() {
+    let source = include_str!("../src/move_in.rs");
+    assert!(
+        source.contains("compile_error!"),
+        "a release build takes the feature"
+    );
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(manifest.contains("trial-stops = []"));
@@ -2242,7 +2266,7 @@ fn a_living_hangard_without_tabs_is_not_the_end_of_the_stop() {
         world.layout.clear();
     }
     let screen = sim.mover().start(&mut silent);
-    assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    assert_eq!(screen, Screen::StillStopping);
     let world = sim.world();
     assert!(world.killed.is_empty());
     assert_eq!(world.rush_stops, 0);
@@ -2304,4 +2328,531 @@ fn a_tab_that_appears_at_the_last_check_of_the_second_round_is_moved_too() {
     let new = read_json(&sim.new_file());
     let tabs = new["workspaces"][0]["tabs"].as_array().unwrap();
     assert_eq!(tabs.len(), 5);
+}
+
+// ----- the review of the data: a newer file never loses without a word -------
+
+/// Every tab that says something, every pin and every conversation of a file.
+fn items(document: &Value) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    let desks =
+        std::iter::once(document).chain(document["inactive"].as_array().into_iter().flatten());
+    for desk in desks {
+        for space in desk["workspaces"].as_array().into_iter().flatten() {
+            for tab in space["tabs"].as_array().into_iter().flatten() {
+                let ids = ["claude_session_id", "waiting_claude_session_id"];
+                let ids: Vec<&str> = ids.iter().filter_map(|key| tab[*key].as_str()).collect();
+                let key = tab["tab_id"].as_str().unwrap_or("?");
+                let pinned = tab["pinned"].as_bool() == Some(true);
+                all.extend(ids.iter().map(|id| format!("id {id}")));
+                if pinned {
+                    all.insert(format!("pin {key}"));
+                }
+                if pinned || !ids.is_empty() || tab["session_name"].is_string() {
+                    all.insert(format!("tab {key}"));
+                }
+            }
+        }
+    }
+    all
+}
+
+fn items_of(path: &Path) -> BTreeSet<String> {
+    let Ok(bytes) = fs::read(path) else {
+        return BTreeSet::new();
+    };
+    serde_json::from_slice(&bytes).map_or_else(|_| BTreeSet::new(), |value| items(&value))
+}
+
+/// Hangar is opened, used and closed: a new pinned tab with a conversation. It
+/// writes a complete file when it has one, and otherwise only what is new.
+fn use_hangar(sim: &Sim) {
+    let mut document = fs::read(sim.old_file())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|value| !value["workspaces"].as_array().is_none_or(Vec::is_empty))
+        .unwrap_or_else(|| {
+            json!({ "version": 2, "selected": 0, "font_size": 15.0, "workspaces": [
+                { "name": "first", "folder": sim.work(), "selected": 0, "tabs": [] }
+            ] })
+        });
+    document["workspaces"][0]["tabs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "tab_id": "h", "folder": sim.work(), "pinned": true,
+            "claude_session_id": conversation(8), "session_name": "by-hangar"
+        }));
+    write(
+        &sim.old_file(),
+        serde_json::to_vec_pretty(&document).unwrap(),
+    );
+    sim.transcript(8);
+}
+
+/// Where what the next start uses can be, when the move is not over.
+fn kept_places(sim: &Sim) -> BTreeSet<String> {
+    let mut all = items_of(&sim.old_file());
+    all.extend(items_of(&sim.aside()));
+    all.extend(items_of(&sim.data().join("incoming/workspaces.json")));
+    all.extend(items_of(&sim.data().join("incoming/next.json")));
+    all
+}
+
+/// Starts Rusterm until it moved or stays where it is, and checks the one rule.
+fn settle(sim: &Sim, universe: &BTreeSet<String>, what: &str) {
+    let mut screen = Screen::Normal;
+    for _ in 0..4 {
+        screen = drive(&mut sim.mover());
+        if matches!(screen, Screen::Moved(_) | Screen::Normal) {
+            break;
+        }
+    }
+    let have = if sim.new_file().exists() {
+        items_of(&sim.new_file())
+    } else {
+        assert!(
+            !matches!(screen, Screen::Normal),
+            "{what}: an empty Rusterm would open"
+        );
+        kept_places(sim)
+    };
+    let lost: Vec<&String> = universe.difference(&have).collect();
+    assert!(lost.is_empty(), "{what}: {screen:?} lost {lost:?}");
+}
+
+#[test]
+fn no_interruption_loses_a_tab_a_pin_or_a_conversation() {
+    for &step in Step::ALL {
+        if matches!(
+            step,
+            Step::Idle | Step::Done | Step::Restore | Step::MoveBack | Step::MoveIn
+        ) {
+            continue;
+        }
+        for edge in [Edge::Before, Edge::After] {
+            for alive in [true, false] {
+                for used in [false, true] {
+                    for twice in [false, true] {
+                        let what = format!(
+                            "{} {edge:?} alive={alive} used={used} twice={twice}",
+                            step.name()
+                        );
+                        let sim = Sim::new();
+                        let mut universe = items_of(&sim.old_file());
+                        sim.at(step, edge, |_| false);
+                        drive(&mut sim.mover());
+                        sim.hooks.lock().unwrap().clear();
+                        if !alive {
+                            sim.hang_up();
+                        }
+                        if used {
+                            use_hangar(&sim);
+                            universe.extend(items_of(&sim.old_file()));
+                        }
+                        if twice {
+                            sim.at(step, edge, |_| false);
+                            drive(&mut sim.mover());
+                            sim.hooks.lock().unwrap().clear();
+                        }
+                        settle(&sim, &universe, &what);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn no_failed_write_sync_or_rename_loses_a_tab() {
+    for nth in 0..40 {
+        for used in [false, true] {
+            let what = format!("failure {nth} used={used}");
+            let sim = Sim::new();
+            let mut universe = items_of(&sim.old_file());
+            sim.world().fail_in = Some(nth);
+            drive(&mut sim.mover());
+            sim.world().fail_in = None;
+            if used && !sim.new_file().exists() {
+                use_hangar(&sim);
+                universe.extend(items_of(&sim.old_file()));
+            }
+            settle(&sim, &universe, &what);
+        }
+    }
+}
+
+#[test]
+fn a_window_opened_at_the_dialog_keeps_the_old_name() {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    sim.at(Step::Confirm, Edge::After, |sim| {
+        sim.open_hangar();
+        true
+    });
+    let screen = drive(&mut sim.mover());
+    assert!(matches!(screen, Screen::Found { .. }), "{screen:?}");
+    assert!(!sim.aside().exists());
+    assert_eq!(fs::read(sim.old_file()).unwrap(), before);
+    assert_eq!(sim.world().stops_received, 0);
+}
+
+#[test]
+fn a_file_written_between_the_look_and_the_rename_gets_its_name_back() {
+    let sim = Sim::new();
+    sim.at(Step::SetAside, Edge::Noted, |sim| {
+        use_hangar(sim);
+        true
+    });
+    let mut mover = sim.mover();
+    mover.start(&mut silent);
+    mover.check(&mut silent);
+    let screen = mover.confirm(&mut silent);
+    assert!(matches!(screen, Screen::Found { .. }), "{screen:?}");
+    assert!(!sim.aside().exists());
+    assert!(items_of(&sim.old_file()).contains(&format!("id {}", conversation(8))));
+    assert_eq!(sim.world().stops_received, 0);
+}
+
+/// The move is interrupted with the old file set aside; then `change` is what
+/// the old place holds.
+fn set_aside_then(change: impl Fn(&Sim, Value) -> Value) -> Sim {
+    let sim = Sim::new();
+    let document = read_json(&sim.old_file());
+    sim.at(Step::LastCheck, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    let changed = change(&sim, document);
+    write(
+        &sim.old_file(),
+        serde_json::to_vec_pretty(&changed).unwrap(),
+    );
+    sim
+}
+
+#[test]
+fn a_newer_file_that_has_all_of_the_old_one_stays() {
+    let sim = set_aside_then(|_, mut document| {
+        document["workspaces"][0]["tabs"][1]["pinned"] = json!(true);
+        document["workspaces"].as_array_mut().unwrap().reverse();
+        document
+    });
+    let newer = fs::read(sim.old_file()).unwrap();
+    let screen = sim.mover().start(&mut silent);
+    assert!(matches!(screen, Screen::Found { .. }), "{screen:?}");
+    assert_eq!(fs::read(sim.old_file()).unwrap(), newer);
+}
+
+#[test]
+fn two_files_that_each_have_something_are_both_kept_as_they_are() {
+    let sim = set_aside_then(|_, mut document| {
+        document["workspaces"][0]["tabs"][0]["claude_session_id"] = conversation(9).into();
+        document
+    });
+    let newer = fs::read(sim.old_file()).unwrap();
+    let older = fs::read(sim.aside()).unwrap();
+    let screen = sim.mover().start(&mut silent);
+    assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    assert_eq!(fs::read(sim.old_file()).unwrap(), newer);
+    assert_eq!(fs::read(sim.aside()).unwrap(), older);
+    assert_eq!(sim.world().stops_received, 0);
+}
+
+#[test]
+fn a_finished_restore_is_not_done_again_over_a_newer_file() {
+    let sim = Sim::new();
+    sim.world().on_stop = Some(OnStop::Refuse);
+    sim.at(Step::Restore, Edge::After, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    let mut document = read_json(&sim.old_file());
+    document["workspaces"][0]["tabs"][0]["claude_session_id"] = conversation(9).into();
+    write(&sim.old_file(), document.to_string());
+    let screen = sim.mover().start(&mut silent);
+    assert!(matches!(screen, Screen::Found { .. }), "{screen:?}");
+    assert!(items_of(&sim.old_file()).contains(&format!("id {}", conversation(9))));
+}
+
+#[test]
+fn a_file_of_hangar_at_the_commit_is_moved_in_a_second_round() {
+    let sim = Sim::new();
+    sim.at(Step::StopRush, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    let mut universe = items_of(&sim.aside());
+    use_hangar(&sim);
+    universe.extend(items_of(&sim.old_file()));
+    let mut mover = sim.mover();
+    let screen = mover.start(&mut silent);
+    assert!(matches!(screen, Screen::Confirm(_)), "{screen:?}");
+    assert!(!sim.new_file().exists());
+    moved(&mover.confirm(&mut silent));
+    let have = items_of(&sim.new_file());
+    assert!(universe.is_subset(&have), "{universe:?} {have:?}");
+}
+
+#[test]
+fn the_way_back_from_an_unfinished_move_names_the_ids_of_the_new_file() {
+    let sim = Sim::new();
+    sim.transcript(7);
+    write(
+        &sim.session_file(claude(1)),
+        json!({ "pid": claude(1), "sessionId": conversation(7) }).to_string(),
+    );
+    sim.at(Step::Commit, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    let incoming = fs::read(sim.data().join("incoming/workspaces.json")).unwrap();
+    let returned = sim.mover().move_back().expect("back");
+    assert!(returned.newer.iter().any(|one| one.id == conversation(7)));
+    assert_eq!(
+        fs::read(sim.data().join("workspaces.json.returned-to-hangar")).unwrap(),
+        incoming
+    );
+}
+
+#[test]
+fn a_folder_that_cannot_be_synced_after_the_rename_forgets_nothing() {
+    let sim = Sim::new();
+    let folder = sim.support("hangar");
+    let before = fs::read(sim.old_file()).unwrap();
+    let locked = folder.clone();
+    sim.at(Step::SetAside, Edge::Noted, move |_| {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o300)).unwrap();
+        true
+    });
+    let screen = drive(&mut sim.mover());
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        !matches!(screen, Screen::Moved(_) | Screen::Normal),
+        "{screen:?}"
+    );
+    sim.hooks.lock().unwrap().clear();
+    let screen = sim.mover().start(&mut silent);
+    assert!(matches!(screen, Screen::Found { .. }), "{screen:?}");
+    assert_eq!(fs::read(sim.old_file()).unwrap(), before);
+}
+
+#[test]
+fn a_second_round_whose_hangard_ends_keeps_its_tabs() {
+    let (sim, _) = opened_with_a_tab();
+    sim.at(Step::Confirm, Edge::After, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    sim.hang_up();
+    moved(&drive(&mut sim.mover()));
+    assert!(items_of(&sim.new_file()).contains("tab late"));
+}
+
+#[test]
+fn without_move_json_no_command_forgets_the_move() {
+    let sim = Sim::new();
+    sim.at(Step::LastCheck, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    fs::remove_file(sim.data().join("move.json")).unwrap();
+    write(
+        &sim.old_file(),
+        json!({ "version": 2, "selected": 0, "workspaces": [] }).to_string(),
+    );
+    let incoming = sim.data().join("incoming/workspaces.json");
+    assert!(matches!(sim.mover().move_in(true), Err(Refusal::Failed(_))));
+    for screen in [sim.mover().check(&mut silent), sim.mover().cancel()] {
+        assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    }
+    let screen = sim.mover().start(&mut silent);
+    assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    assert!(incoming.exists());
+}
+
+#[test]
+fn an_interrupted_move_back_beside_a_foreign_file_is_not_a_finished_move() {
+    let sim = Sim::new();
+    sim.at(Step::Commit, Edge::Before, |sim| {
+        write(&sim.new_file(), "{}");
+        true
+    });
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    sim.at(Step::MoveBack, Edge::Before, |_| false);
+    sim.mover().move_back().expect("interrupted");
+    sim.hooks.lock().unwrap().clear();
+    assert_eq!(sim.mover().start(&mut silent), Screen::OwnFileAppeared);
+}
+
+#[test]
+fn an_interrupted_move_in_keeps_the_way_back() {
+    for edge in [Edge::Before, Edge::After] {
+        let sim = Sim::new();
+        let before = fs::read(sim.old_file()).unwrap();
+        moved(&drive(&mut sim.mover()));
+        fs::write(sim.old_file(), &before).unwrap();
+        fs::remove_file(sim.aside()).unwrap();
+        sim.at(Step::MoveIn, edge, |_| false);
+        sim.mover().move_in(true).expect("interrupted");
+        sim.hooks.lock().unwrap().clear();
+        sim.mover().start(&mut silent);
+        let back = sim.mover().move_back();
+        assert!(back.is_ok(), "{edge:?} {back:?}");
+    }
+}
+
+#[test]
+fn cancel_pressed_twice_in_the_second_round_is_not_a_normal_start() {
+    let (sim, _) = opened_with_a_tab();
+    let mut mover = sim.mover();
+    mover.start(&mut silent);
+    mover.cancel();
+    assert_ne!(mover.cancel(), Screen::Normal);
+}
+
+#[test]
+fn a_hangar_opened_during_the_last_copy_stops_the_commit() {
+    let sim = Sim::new();
+    sim.at(Step::Commit, Edge::Noted, |sim| {
+        sim.open_hangar();
+        true
+    });
+    let screen = drive(&mut sim.mover());
+    assert!(matches!(screen, Screen::HangarOpened { .. }), "{screen:?}");
+    assert!(!sim.new_file().exists());
+}
+
+#[test]
+fn an_unanswered_stop_in_the_second_round_adds_no_tab_twice() {
+    let (sim, before) = opened_with_a_tab();
+    sim.world().on_stop = Some(OnStop::Lost);
+    assert_eq!(drive(&mut sim.mover()), Screen::StillStopping);
+    assert_eq!(drive(&mut sim.mover()), Screen::StillStopping);
+    sim.hang_up();
+    moved(&drive(&mut sim.mover()));
+    assert_all_kept(&sim, &before);
+    let new = read_json(&sim.new_file());
+    let tabs = new["workspaces"][0]["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 4);
+}
+
+#[test]
+fn a_tab_with_two_ids_and_no_program_keeps_both() {
+    let sim = Sim::new();
+    let mut document = read_json(&sim.old_file());
+    document["workspaces"][1]["tabs"][0]["waiting_claude_session_id"] = conversation(9).into();
+    write(&sim.old_file(), document.to_string());
+    sim.world().end(shell(4));
+    sim.world().sessions.retain(|s| s["id"] != 4);
+    moved(&drive(&mut sim.mover()));
+    let have = items_of(&sim.new_file());
+    for n in [4, 9] {
+        assert!(
+            have.contains(&format!("id {}", conversation(n))),
+            "{n} {have:?}"
+        );
+    }
+}
+
+#[test]
+fn a_file_of_rusterm_seen_before_the_stop_stops_nothing() {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    sim.at(Step::LastCheck, Edge::Before, |sim| {
+        write(&sim.new_file(), "{}");
+        true
+    });
+    assert_eq!(drive(&mut sim.mover()), Screen::OwnFileAppeared);
+    assert_eq!(sim.world().stops_received, 0);
+    assert_eq!(fs::read(sim.old_file()).unwrap(), before);
+}
+
+#[test]
+fn a_copy_that_rusterm_would_not_accept_stops_nothing() {
+    let sim = Sim::new();
+    let mut document = read_json(&sim.old_file());
+    document["profile_index"] = json!(5);
+    write(&sim.old_file(), document.to_string());
+    let screen = drive(&mut sim.mover());
+    assert!(matches!(screen, Screen::FailedBefore { .. }), "{screen:?}");
+    assert!(!sim.aside().exists());
+    assert_eq!(sim.world().stops_received, 0);
+}
+
+// ----- the review of the processes -------------------------------------------
+
+#[test]
+fn the_way_back_says_why_in_words() {
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    sim.at(Step::MoveBack, Edge::Noted, |sim| {
+        sim.open_hangar();
+        true
+    });
+    let Err(Refusal::Failed(why)) = sim.mover().move_back() else {
+        panic!("not refused");
+    };
+    assert!(!why.contains('{') && !why.contains("Found"), "{why}");
+}
+
+#[test]
+fn after_an_unanswered_stop_a_restart_waits_and_restores_nothing() {
+    let sim = Sim::new();
+    sim.world().on_stop = Some(OnStop::Lost);
+    sim.at(Step::StopSend, Edge::After, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    assert_eq!(sim.mover().start(&mut silent), Screen::StillStopping);
+    assert!(!sim.old_file().exists());
+    assert!(sim.world().killed.is_empty());
+}
+
+#[test]
+fn a_tab_that_appears_just_before_the_empty_hangard_is_stopped_is_asked_about() {
+    let sim = Sim::new();
+    let mut once = true;
+    sim.at(Step::Commit, Edge::Before, |sim| {
+        {
+            let mut world = sim.world();
+            let program = sim.hangar_program();
+            world
+                .add(hangard_pid(), 1, &[&program, "daemon", "serve"])
+                .started_us = 7;
+            world.sessions.clear();
+            world.layout.clear();
+        }
+        sim.listen();
+        true
+    });
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    sim.at(Step::Commit, Edge::Noted, move |sim| {
+        if std::mem::take(&mut once) {
+            sim.run_tab(7, "first", "late", Some(7));
+        }
+        true
+    });
+    let screen = sim.mover().start(&mut silent);
+    assert!(matches!(screen, Screen::Confirm(_)), "{screen:?}");
+    assert_eq!(sim.world().stops_received, 1);
+}
+
+#[test]
+fn the_preview_channel_has_folders_of_its_own() {
+    let sim = Sim::new();
+    let sockets = sim.root.0.join("s");
+    let env = Env::of_this_mac(
+        &names::NEW,
+        &names::OLD,
+        true,
+        &sim.home(),
+        &sockets,
+        own_uid(),
+    )
+    .unwrap();
+    assert_eq!(env.data, sim.support("rusterm-preview"));
+    assert_eq!(
+        env.old.file,
+        sim.support("hangar-preview").join("workspaces.json")
+    );
+    assert_eq!(env.old.program, "hangar-preview");
+    let socket = |name: &str| sockets.join(format!("{name}-{}.sock", own_uid()));
+    assert_eq!(env.daemon_socket, socket("rusterm-preview-pty"));
+    assert_eq!(env.control_socket, socket("rusterm-preview-ctl"));
 }

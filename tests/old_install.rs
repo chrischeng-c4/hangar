@@ -1381,3 +1381,28 @@ fn a_folder_that_is_not_utf_8_is_matched_by_its_bytes() {
     status.layout.as_mut().unwrap().workspaces[0].tabs[0].folder = Some(folder);
     assert_eq!(pairs(&match_tabs(&file, &status)), [(0, 0, 1)].into());
 }
+
+#[test]
+fn a_session_file_that_is_written_while_it_is_read_is_read_again() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("home/.claude/sessions/2000.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::write(file, "{}").unwrap();
+    });
+    let mut table = Table::default();
+    table.add(1000, 1, &["/x/hangar", "daemon", "serve"]);
+    table.add(2000, 1000, &["/usr/local/bin/claude"]);
+    let status = status_json(1000, vec![session(1000, "w", "/f")], vec![]);
+    let mut status: DaemonStatus = serde_json::from_value(status).unwrap();
+    status.sessions[0].pid = Some(2000);
+    let list = stop_list(&scratch.old(), 1000, &status, &table).unwrap();
+    writer.join().unwrap();
+    assert!(
+        list.processes.iter().all(|p| !p.wait_only),
+        "{:?}",
+        list.processes
+    );
+}

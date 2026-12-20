@@ -393,8 +393,8 @@ fn move_back<W: Write, E: Write>(stdout: &mut W, stderr: &mut E) -> i32 {
                     stdout,
                     "These conversations are newer than the ones {old} knows. To resume one by hand:"
                 );
-                for (name, id) in returned.newer {
-                    let _ = writeln!(stdout, "  {name}: claude --resume {id}");
+                for one in returned.newer {
+                    let _ = writeln!(stdout, "  {}: claude --resume {}", one.name, one.id);
                 }
             }
             0
