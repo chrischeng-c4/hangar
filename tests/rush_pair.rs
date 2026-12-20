@@ -7,7 +7,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn repo_root() -> &'static Path {
@@ -183,7 +184,9 @@ impl Env {
             r##"#!/bin/bash
 case "$1" in
   metadata) echo '{}'; exit 0 ;;
-  build) echo "$PWD $*" >> "$HOME/cargo.log" ;;
+  build)
+    echo "$PWD $*" >> "$HOME/cargo.log"
+    if [ -e /dev/fd/9 ]; then echo "cargo fd9 open" >> "$HOME/cargo.log"; fi ;;
   *) exit 0 ;;
 esac
 target=""
@@ -210,7 +213,7 @@ exit 0
 
     /// Runs `scripts/bundle-app.sh` with `args` in this environment. The
     /// overrides of the caller's environment are removed first.
-    fn run(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+    fn command(&self, args: &[&str], extra: &[(&str, &str)]) -> Command {
         let path = format!(
             "{}:{}",
             self.stub_bin().display(),
@@ -233,7 +236,13 @@ exit 0
         for (key, value) in extra {
             cmd.env(key, value);
         }
-        cmd.output().expect("run bundle-app.sh")
+        cmd
+    }
+
+    fn run(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        self.command(args, extra)
+            .output()
+            .expect("run bundle-app.sh")
     }
 
     /// Runs `--prepare-rush` and returns the output.
@@ -715,32 +724,6 @@ fn a_rush_dir_with_a_broken_index_is_refused() {
 }
 
 #[test]
-fn a_second_install_says_that_another_one_is_running() {
-    let env = Env::new("lock");
-    env.write_pair("v0.3.3", &env.commits[0]);
-    fs::create_dir_all(env.cache.join(".lock")).unwrap();
-    // The lock names this test process, which is alive.
-    fs::write(env.cache.join(".lock/pid"), std::process::id().to_string()).unwrap();
-    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]);
-    assert!(!output.status.success());
-    assert!(
-        text(&output.stderr).contains("another install"),
-        "{}",
-        text(&output.stderr)
-    );
-    assert!(!env.kept(&env.commits[0]));
-}
-
-#[test]
-fn a_stale_lock_is_taken_over() {
-    let env = Env::new("stale-lock");
-    env.write_pair("v0.3.3", &env.commits[0]);
-    fs::create_dir_all(env.cache.join(".lock")).unwrap();
-    fs::write(env.cache.join(".lock/pid"), "999999").unwrap();
-    assert_ok(&env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]));
-}
-
-#[test]
 fn rush_is_built_with_locked() {
     let env = Env::new("locked");
     env.write_pair("v0.3.3", &env.commits[0]);
@@ -865,42 +848,271 @@ fn git_gets_the_proxy_and_certificate_variables_and_no_others() {
     }
 }
 
+// ---- Round 3: the lock is a file that the OS holds, and the build folder is made beside its final name ---
+
+/// Waits until `lock` is held by another process, and returns once it is.
+fn wait_until_held(lock: &Path) {
+    for _ in 0..200 {
+        let status = Command::new("/usr/bin/lockf")
+            .args(["-k", "-s", "-t", "0"])
+            .arg(lock)
+            .arg("true")
+            .status()
+            .expect("run lockf");
+        if !status.success() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the lock {} was never held", lock.display());
+}
+
+/// Another install's lock: a process that holds the Rush cache lock until it is released.
+struct Holder {
+    child: Child,
+}
+
+impl Holder {
+    fn hold(lock: &Path) -> Self {
+        let child = Command::new("/usr/bin/lockf")
+            .arg("-k")
+            .arg(lock)
+            .args(["sleep", "60"])
+            .spawn()
+            .expect("start lockf");
+        wait_until_held(lock);
+        Holder { child }
+    }
+
+    /// Kills the holder (SIGKILL) and the sleep it started. Only these two processes are stopped.
+    fn release(&mut self) {
+        let pid = self.child.id();
+        let sleeps = Command::new("pgrep")
+            .args(["-P", &pid.to_string()])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        for sleep_pid in sleeps.split_whitespace() {
+            let _ = Command::new("kill").args(["-9", sleep_pid]).status();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[test]
-fn a_lock_of_a_process_that_ps_lists_is_not_taken_over() {
-    // kill -0 fails for a process of another account, so the lock is judged with ps.
-    // The stub ps lists pid 999999 as alive, as it would for another account's process.
-    let env = Env::new("ps-lock");
+fn six_installs_at_once_all_succeed_and_leave_nothing_behind() {
+    let env = Env::new("parallel");
     env.write_pair("v0.3.3", &env.commits[0]);
-    write_executable(
-        &env.stub_bin().join("ps"),
-        "#!/bin/sh\ncase \" $* \" in *\" 999999 \"*) exit 0 ;; esac\nexit 1\n",
-    );
-    fs::create_dir_all(env.cache.join(".lock")).unwrap();
-    fs::write(env.cache.join(".lock/pid"), "999999").unwrap();
-    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]);
-    assert!(!output.status.success());
+    let rounds: usize = std::env::var("HANGAR_RACE_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    for round in 0..rounds {
+        let children: Vec<Child> = (0..6)
+            .map(|_| {
+                let mut cmd = env.command(&["--prepare-rush"], &[("HANGAR_RUSH_LOCK_WAIT", "120")]);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                cmd.spawn().expect("start install")
+            })
+            .collect();
+        for child in children {
+            let output = child.wait_with_output().expect("wait for install");
+            assert_ok(&output);
+            let folder = printed_folder(&output);
+            assert_eq!(
+                git(&folder, &["rev-parse", "HEAD"]),
+                env.commits[0],
+                "round {round}"
+            );
+            assert_eq!(
+                git(&folder, &["status", "--porcelain", "--ignored"]),
+                "",
+                "round {round}"
+            );
+        }
+        let mut entries: Vec<String> = fs::read_dir(env.cache.join("work"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["rush".to_string()], "round {round}");
+    }
+}
+
+#[test]
+fn a_killed_lock_holder_does_not_block_the_next_install() {
+    let env = Env::new("killed");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    fs::create_dir_all(&env.cache).unwrap();
+    let mut holder = Holder::hold(&env.cache.join(".lock"));
+    holder.release();
+    let started = Instant::now();
+    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "30")]);
+    assert_ok(&output);
     assert!(
-        text(&output.stderr).contains("another install"),
-        "{}",
-        text(&output.stderr)
-    );
-    assert!(
-        env.cache.join(".lock/pid").exists(),
-        "the live lock was removed"
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the install waited for a dead holder"
     );
 }
 
 #[test]
-fn a_stale_lock_is_taken_over_without_leftovers() {
-    let env = Env::new("stale-clean");
+fn a_held_lock_times_out_with_a_clear_message_and_touches_nothing() {
+    let env = Env::new("timeout");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    assert_ok(&env.prepare(&[]));
+    let folder = env.work_folder();
+    let head = git(&folder, &["rev-parse", "HEAD"]);
+    let lock = env.cache.join(".lock");
+    let mut holder = Holder::hold(&lock);
+    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "1")]);
+    holder.release();
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("another install is using the Rush cache"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(git(&folder, &["rev-parse", "HEAD"]), head);
+    assert!(folder.join(".git/hangar-made").exists());
+    assert!(env.kept(&env.commits[0]));
+    assert!(lock.exists(), "the lock file was removed");
+}
+
+#[test]
+fn a_lock_file_left_by_a_crashed_install_does_not_block_the_next_one() {
+    let env = Env::new("leftover-lock");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    fs::create_dir_all(&env.cache).unwrap();
+    fs::write(env.cache.join(".lock"), "").unwrap();
+    assert_ok(&env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]));
+}
+
+#[test]
+fn a_lock_that_is_a_folder_is_refused() {
+    let env = Env::new("lock-folder");
     env.write_pair("v0.3.3", &env.commits[0]);
     fs::create_dir_all(env.cache.join(".lock")).unwrap();
-    fs::write(env.cache.join(".lock/pid"), "999999").unwrap();
-    assert_ok(&env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]));
-    let leftovers: Vec<_> = fs::read_dir(&env.cache)
+    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("is not a file"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+#[test]
+fn a_lock_that_is_a_link_is_refused_and_its_target_is_untouched() {
+    let env = Env::new("lock-link");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let elsewhere = env.scratch.0.join("elsewhere");
+    fs::create_dir_all(&env.cache).unwrap();
+    fs::write(&elsewhere, "keep").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, env.cache.join(".lock")).unwrap();
+    let output = env.prepare(&[]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("is not a file"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "keep");
+}
+
+#[test]
+fn the_lock_file_stays_after_an_install() {
+    let env = Env::new("lock-stays");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    assert_ok(&env.prepare(&[]));
+    let names: Vec<String> = fs::read_dir(&env.cache)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with(".lock"))
         .collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert_eq!(names, vec![".lock".to_string()]);
+    assert!(env.cache.join(".lock").is_file());
+}
+
+#[test]
+fn a_leftover_new_folder_is_removed_by_the_next_install() {
+    let env = Env::new("leftover-new");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    fs::create_dir_all(env.cache.join("work/.new.abc/rush/.git")).unwrap();
+    assert_ok(&env.prepare(&[]));
+    assert!(!env.cache.join("work/.new.abc").exists());
+}
+
+#[test]
+fn a_link_named_like_a_leftover_is_not_followed() {
+    let env = Env::new("leftover-link");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let elsewhere = env.scratch.0.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("keep.txt"), "keep").unwrap();
+    fs::create_dir_all(env.cache.join("work")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, env.cache.join("work/.new.link")).unwrap();
+    assert_ok(&env.prepare(&[]));
+    assert_eq!(
+        fs::read_to_string(elsewhere.join("keep.txt")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn an_interrupted_clone_does_not_block_the_next_install() {
+    let env = Env::new("clone-cut");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let flag = env.scratch.0.join("fail-clone-once");
+    fs::write(&flag, "").unwrap();
+    // The first clone is cut off halfway: it leaves a partial folder and fails.
+    write_executable(
+        &env.stub_bin().join("git"),
+        &format!(
+            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\ncase \" $* \" in\n  *\" clone \"*)\n    if [ -e '{}' ]; then rm -f '{}'; mkdir -p \"$last/.git\"; exit 1; fi ;;\nesac\nexec '{}' \"$@\"\n",
+            flag.display(),
+            flag.display(),
+            real_git().display()
+        ),
+    );
+    assert!(!env.prepare(&[]).status.success());
+    let output = env.prepare(&[]);
+    assert_ok(&output);
+    assert_eq!(
+        git(&printed_folder(&output), &["rev-parse", "HEAD"]),
+        env.commits[0]
+    );
+}
+
+#[test]
+fn git_does_not_inherit_the_lock() {
+    let env = Env::new("git-fd");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let log = env.scratch.0.join("git-fd.log");
+    write_executable(
+        &env.stub_bin().join("git"),
+        &format!(
+            "#!/bin/sh\nif [ -e /dev/fd/9 ]; then echo \"open: $*\" >> '{}'; fi\nexec '{}' \"$@\"\n",
+            log.display(),
+            real_git().display()
+        ),
+    );
+    assert_ok(&env.prepare(&[]));
+    let seen = fs::read_to_string(&log).unwrap_or_default();
+    assert!(!seen.contains("open:"), "git inherited the lock:\n{seen}");
+}
+
+#[test]
+fn cargo_does_not_inherit_the_lock() {
+    let env = Env::new("cargo-fd");
+    env.write_pair("v0.3.3", &env.commits[0]);
+    let _ = build_with_rush(&env, "0.3.3", &env.commits[0], "false");
+    let log = fs::read_to_string(env.home.join("cargo.log")).unwrap();
+    assert!(!log.contains("cargo fd9 open"), "{log}");
 }
