@@ -9012,3 +9012,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod no_claude_tests {
+    use super::*;
+
+    fn after_a_look_that_finds_no_claude(id: Option<&str>) -> Session {
+        let mut session = Session::new("~", None, Program::Shell, Status::Idle);
+        session.live = Some(1);
+        session.claude_session_id = id.map(str::to_owned);
+        session.session_name = Some("Build room".to_owned());
+        let mut hangar = Hangar::new(vec![Workspace::new("home", vec![session])]);
+        hangar.session_changed(1, None, None, None, false);
+        hangar.workspaces[0].sessions[0].clone()
+    }
+
+    /// A first look tells every tab without Claude, also one that had none.
+    #[test]
+    fn a_tab_that_holds_no_conversation_keeps_its_name() {
+        let tab = after_a_look_that_finds_no_claude(None);
+        assert_eq!(tab.session_name.as_deref(), Some("Build room"));
+    }
+
+    #[test]
+    fn a_tab_whose_conversation_ended_loses_id_and_name() {
+        let tab = after_a_look_that_finds_no_claude(Some("conversation-1"));
+        assert_eq!((tab.claude_session_id, tab.session_name), (None, None));
+    }
+}
