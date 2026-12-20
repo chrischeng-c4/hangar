@@ -1,0 +1,221 @@
+//! `hangard` ends the programs of all tabs before it ends itself (issue #164).
+//!
+//! Each test starts the real program as a child process with its own `HOME`
+//! and socket, so no other `hangard` of this Mac is touched.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Barrier;
+use std::time::{Duration, Instant};
+
+use hangar::daemon::SpawnSessionRequest;
+use hangar::daemon_client::DaemonClient;
+use hangar::terminal::SpawnOptions;
+use hangar::SessionId;
+
+const PATIENCE: Duration = Duration::from_secs(20);
+/// How long a process that got SIGKILL may take to disappear. It is far less
+/// than the life of a program that was never killed.
+const REAPED: Duration = Duration::from_secs(2);
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A program that ignores the hangup and writes its process id to `$1`.
+const STUBBORN: &str = "trap '' HUP; echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; \
+                        while :; do /bin/sleep 0.2; done";
+
+struct Daemon {
+    dir: PathBuf,
+    socket: PathBuf,
+    child: Child,
+    pid_files: Vec<PathBuf>,
+}
+
+impl Daemon {
+    fn start() -> Self {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        // Short, because the path of a socket has a small limit.
+        let dir = PathBuf::from(format!("/tmp/hg-stop-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("pty.sock");
+        let child = Command::new(env!("CARGO_BIN_EXE_hangar"))
+            .args(["daemon", "serve", "--socket"])
+            .arg(&socket)
+            .env_clear()
+            .env("HOME", &dir)
+            .env("TMPDIR", &dir)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let daemon = Self {
+            dir,
+            socket,
+            child,
+            pid_files: Vec::new(),
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while DaemonClient::connect(&daemon.socket).is_err() {
+            assert!(Instant::now() < deadline, "hangard did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        daemon
+    }
+
+    fn client(&self) -> DaemonClient {
+        DaemonClient::connect(&self.socket).unwrap()
+    }
+
+    /// Opens a tab that runs `script`. `$1` in it is the file for the process
+    /// id of the program that must be gone later.
+    fn open(&mut self, script: &str) -> (SessionId, libc::pid_t) {
+        let file = self.dir.join(format!("pid-{}", self.pid_files.len()));
+        self.pid_files.push(file.clone());
+        let mut options = SpawnOptions::new("/bin/sh", "/")
+            .args(["-c", script, "sh", file.to_str().unwrap()])
+            .env("PATH", "/usr/bin:/bin");
+        options.inherit_env = false;
+        let request = SpawnSessionRequest::from_options("stop".into(), options, false);
+        let id = self.client().spawn_session(request).unwrap().id;
+        let deadline = Instant::now() + PATIENCE;
+        let pid = loop {
+            if let Some(pid) = read_pid(&file) {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the program did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        (id, pid)
+    }
+
+    /// Waits until `hangard` has ended and its socket is gone.
+    fn wait_for_end(&mut self) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "hangard did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(self.child.wait().unwrap().success());
+        assert!(!self.socket.exists(), "the socket is left");
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for pid in self.pid_files.iter().filter_map(|file| read_pid(file)) {
+            // SAFETY: plain system calls on a group that this test started.
+            unsafe {
+                if libc::getpgid(pid) == pid {
+                    libc::killpg(pid, libc::SIGKILL);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn read_pid(file: &std::path::Path) -> Option<libc::pid_t> {
+    fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
+fn alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn assert_gone(pids: &[libc::pid_t]) {
+    let deadline = Instant::now() + REAPED;
+    while pids.iter().any(|&pid| alive(pid)) {
+        assert!(
+            Instant::now() < deadline,
+            "programs still run after hangard ended: {:?}",
+            pids.iter().filter(|&&pid| alive(pid)).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_program_that_ignores_the_hangup_is_gone_with_hangard() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(STUBBORN);
+    daemon.client().shutdown().unwrap();
+    daemon.wait_for_end();
+    assert_gone(&[pid]);
+}
+
+#[test]
+fn a_foreground_job_that_ignores_the_hangup_is_gone_with_hangard() {
+    let mut daemon = Daemon::start();
+    // The shell gives the terminal to a job of its own group.
+    let script = format!(
+        "set -m; /bin/sh -c '{}' sh \"$1\"; :",
+        STUBBORN.replace('\'', "'\\''")
+    );
+    let (_, job) = daemon.open(&script);
+    // SAFETY: a plain system call.
+    let group = unsafe { libc::getpgid(job) };
+    assert_eq!(group, job, "the job has no group of its own");
+    daemon.client().shutdown().unwrap();
+    daemon.wait_for_end();
+    assert_gone(&[job]);
+}
+
+#[test]
+fn ten_stubborn_tabs_share_one_waiting_time() {
+    let mut daemon = Daemon::start();
+    let pids: Vec<_> = (0..10).map(|_| daemon.open(STUBBORN).1).collect();
+    let started = Instant::now();
+    daemon.client().shutdown().unwrap();
+    daemon.wait_for_end();
+    let took = started.elapsed();
+    assert_gone(&pids);
+    // One grace time is half a second, ten of them would be five.
+    assert!(took < Duration::from_secs(3), "the stop took {took:?}");
+}
+
+#[test]
+fn sigterm_waits_for_the_programs() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(STUBBORN);
+    // SAFETY: the child of this test.
+    unsafe { libc::kill(daemon.child.id() as libc::pid_t, libc::SIGTERM) };
+    daemon.wait_for_end();
+    assert_gone(&[pid]);
+}
+
+#[test]
+fn two_requests_at_once_both_wait_for_the_programs() {
+    let mut daemon = Daemon::start();
+    let pids: Vec<_> = (0..3).map(|_| daemon.open(STUBBORN).1).collect();
+    let clients = [daemon.client(), daemon.client()];
+    let barrier = Barrier::new(clients.len());
+    std::thread::scope(|scope| {
+        for client in &clients {
+            scope.spawn(|| {
+                barrier.wait();
+                client.shutdown().unwrap();
+            });
+        }
+    });
+    daemon.wait_for_end();
+    assert_gone(&pids);
+}
+
+#[test]
+fn a_tab_that_was_just_closed_is_gone_with_hangard() {
+    let mut daemon = Daemon::start();
+    let (id, pid) = daemon.open(STUBBORN);
+    let client = daemon.client();
+    client.close_session(id).unwrap();
+    client.shutdown().unwrap();
+    daemon.wait_for_end();
+    assert_gone(&[pid]);
+}
