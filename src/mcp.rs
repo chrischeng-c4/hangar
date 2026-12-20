@@ -752,7 +752,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "hangar_list_closed_tabs",
-            "description": "List recently closed tabs available to reopen (most recent first), including workspace, folder, session_name, claude_session_id, whether the live PTY is still parked, and seconds since close.",
+            "description": "List recently closed tabs available to reopen (most recent first), including workspace, folder, session_name, claude_session_id, waiting_claude_session_id (a conversation that was not resumed because it may still run), whether the live PTY is still parked, and seconds since close.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

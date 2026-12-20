@@ -496,6 +496,9 @@ fn saved_name(tab: &Value) -> String {
         .to_owned()
 }
 
+/// The fields of a saved tab that hold a conversation.
+const ID_FIELDS: [&str; 2] = ["claude_session_id", "waiting_claude_session_id"];
+
 /// Names every tab but one of those that still hold one id: only one of them
 /// will resume it.
 fn name_the_doubles(saved: &Value, missing: &mut Vec<String>) {
@@ -504,15 +507,27 @@ fn name_the_doubles(saved: &Value, missing: &mut Vec<String>) {
         .flat_map(|desk| desk["workspaces"].as_array().into_iter().flatten())
         .flat_map(|workspace| workspace["tabs"].as_array().into_iter().flatten())
         .collect();
-    // As the resume chooses: one that was not resuming comes first.
-    tabs.sort_by_key(|tab| tab["resume_pending"] == true);
+    // As the resume chooses: one that shows it comes before one that waits,
+    // and one that was not resuming comes first.
+    tabs.sort_by_key(|tab| {
+        (
+            !tab["claude_session_id"].is_string(),
+            tab["resume_pending"] == true,
+        )
+    });
     let mut held = HashSet::new();
     for tab in tabs {
-        let Some(id) = tab["claude_session_id"].as_str() else {
-            continue;
-        };
+        let mut ids: Vec<&str> = ID_FIELDS
+            .iter()
+            .filter_map(|key| tab[key].as_str())
+            .collect();
+        ids.dedup();
+        let mut double = false;
+        for id in ids {
+            double |= !held.insert(id);
+        }
         let name = saved_name(tab);
-        if !held.insert(id) && !missing.contains(&name) {
+        if double && !missing.contains(&name) {
             missing.push(name);
         }
     }
@@ -566,7 +581,7 @@ fn save_ids(
         };
         let place = places.get(&info.id);
         let tab = place.map(|&(d, w, t)| &desks[d]["workspaces"][w]["tabs"][t]);
-        let has_id = tab.is_some_and(|tab| tab["claude_session_id"].is_string());
+        let has_id = tab.is_some_and(|tab| ID_FIELDS.iter().any(|key| tab[key].is_string()));
         let reports_claude =
             info.status.as_ref().and_then(|s| s.app.as_deref()) == Some("claude-code");
         let name = |found: Option<&str>| {
@@ -618,10 +633,12 @@ fn save_ids(
         for (w, workspace) in list(&desk["workspaces"]).iter().enumerate() {
             for (t, tab) in list(&workspace["tabs"]).iter().enumerate() {
                 let place = (d, w, t);
-                let elsewhere = tab["claude_session_id"]
-                    .as_str()
-                    .and_then(|id| shown.get(id))
-                    .is_some_and(|&shown| shown != place);
+                let elsewhere = ID_FIELDS.iter().any(|key| {
+                    tab[key]
+                        .as_str()
+                        .and_then(|id| shown.get(id))
+                        .is_some_and(|&shown| shown != place)
+                });
                 if elsewhere && !writes.iter().any(|(p, _)| *p == place) {
                     writes.push((place, None));
                     // Nothing says that its own conversation is another one.
@@ -642,7 +659,16 @@ fn save_ids(
         let tab = &mut desk["workspaces"][w]["tabs"][t];
         let Some(claude) = claude else {
             if let Some(tab) = tab.as_object_mut() {
-                changed |= tab.remove("claude_session_id").is_some();
+                for key in ID_FIELDS {
+                    let elsewhere = tab
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .and_then(|id| shown.get(id))
+                        .is_some_and(|&shown| shown != (d, w, t));
+                    if elsewhere {
+                        changed |= tab.remove(key).is_some();
+                    }
+                }
             }
             continue;
         };
@@ -753,6 +779,20 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn doubles_across_both_fields() {
+        let saved = serde_json::json!({ "workspaces": [{ "tabs": [
+            { "folder": "/waits", "waiting_claude_session_id": "x" },
+            { "folder": "/shows", "claude_session_id": "x",
+              "waiting_claude_session_id": "x" },
+            { "folder": "/other", "claude_session_id": "y" },
+            { "folder": "/also-waits", "waiting_claude_session_id": "y" },
+        ] }] });
+        let mut missing = Vec::new();
+        name_the_doubles(&saved, &mut missing);
+        assert_eq!(missing, ["waits", "also-waits"]);
+    }
+
     fn scratch(label: &str) -> PathBuf {
         let dir = PathBuf::from(format!(
             "/tmp/hg-claude-scan-{}-{label}",
@@ -767,6 +807,7 @@ mod tests {
         ClaudeSessionInfo {
             id: id.to_owned(),
             name: name.map(str::to_owned),
+            resumed: None,
         }
     }
 
@@ -965,6 +1006,19 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Waits until the window was told and `slot` holds the session. A pass
+    /// that ran before the file was written tells that there is none first.
+    fn told_until(rx: &std::sync::mpsc::Receiver<SessionId>, slot: &Slot, missing: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert_eq!(rx.recv_timeout(left), Ok(1), "{missing}");
+            if value(slot) == Some(info("sess-a", None)) {
+                return;
+            }
+        }
+    }
+
     #[test]
     fn a_burst_of_requests_is_one_pass_and_a_later_change_is_caught() {
         // This process is the shell: the real process table has it as a root.
@@ -983,12 +1037,7 @@ mod tests {
         }
         // The change comes after the requests, with no request of its own.
         fs::write(dir.join(format!("{me}.json")), br#"{"sessionId":"sess-a"}"#).unwrap();
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(3)),
-            Ok(1),
-            "the trailing pass did not run"
-        );
-        assert_eq!(value(&a), Some(info("sess-a", None)));
+        told_until(&rx, &a, "the trailing pass did not run");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1007,8 +1056,7 @@ mod tests {
         lp.scanner().register(1, Arc::clone(&a));
         // No request at all.
         fs::write(dir.join(format!("{me}.json")), br#"{"sessionId":"sess-a"}"#).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(1));
-        assert_eq!(value(&a), Some(info("sess-a", None)));
+        told_until(&rx, &a, "no periodic pass found it");
         // Nothing changes, so the window is not woken again.
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
         fs::remove_dir_all(&dir).unwrap();

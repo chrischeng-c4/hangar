@@ -1,0 +1,1310 @@
+//! The guard of docs/rename.md 4.6, at each place that types `--resume`, and
+//! the waiting id. Every folder and process is made up.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use weave_desktop::testing::Harness;
+use weave_desktop::{Setup, WeaveApp};
+use weave_reactive::signal;
+
+use super::test::{set_places, Fake};
+use super::*;
+use crate::claude_session::ClaudeSessionInfo;
+use crate::daemon::{DaemonStatus, SessionInfo};
+use crate::sessions::Sessions;
+use crate::start_claude::Click;
+use crate::store::Saved;
+use crate::{
+    reopen_closed_tab_now, view_of, Clipboard, ClosedTab, Hangar, Launch, Program, Session, Shared,
+    Status, Workspace,
+};
+
+/// A home folder of its own, with made-up processes.
+struct Home {
+    root: PathBuf,
+    processes: Arc<Fake>,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        set_places(None);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+const PROFILE: &str = "0123456789abcdef0123456789abcdef";
+
+impl Home {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("hg-guard-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".claude/sessions")).unwrap();
+        fs::create_dir_all(root.join(".claude/projects/-p")).unwrap();
+        let home = Self {
+            root,
+            processes: Arc::default(),
+        };
+        set_places(Some(home.places()));
+        home
+    }
+
+    fn places(&self) -> Places {
+        Places {
+            sessions: Some(self.root.join(".claude/sessions")),
+            home: Some(self.root.clone()),
+            processes: self.processes.clone(),
+        }
+    }
+
+    fn guard(&self) -> Guard {
+        Guard::of(&self.places(), "default")
+    }
+
+    fn config(&self, folder: &str) -> PathBuf {
+        match folder {
+            "default" => self.root.join(".claude"),
+            name => self.root.join(format!("{name}/profiles/{PROFILE}/claude")),
+        }
+    }
+
+    /// The transcript of `id` in `folder`, written two minutes ago.
+    fn write(&self, folder: &str, id: &str, lines: &[String]) -> PathBuf {
+        let dir = self.config(folder).join("projects/-p");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{id}.jsonl"));
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        age(&path, 120);
+        path
+    }
+
+    fn said(&self, id: &str) -> PathBuf {
+        self.write("default", id, &[said("user")])
+    }
+
+    fn moved(&self, from: &str, to: &str) {
+        self.write("default", from, &[said("user"), moved(from, to)]);
+    }
+
+    /// A living process with a session file.
+    fn process(&self, folder: &str, pid: u32, body: &str, args: &[&str], cwd: Option<&str>) {
+        let dir = self.config(folder).join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{pid}.json")), body).unwrap();
+        self.running(pid, args, cwd);
+    }
+
+    /// A living process without a session file.
+    fn running(&self, pid: u32, args: &[&str], cwd: Option<&str>) {
+        let args = args.iter().map(|a| (*a).to_owned()).collect();
+        let entry = (args, cwd.map(PathBuf::from));
+        self.processes.0.lock().unwrap().insert(pid, entry);
+    }
+
+    /// A conversation that a living terminal has.
+    fn held(&self, id: &str) {
+        self.said(id);
+        let body = format!(r#"{{"sessionId":"{id}"}}"#);
+        self.process("default", 9001, &body, &["claude"], Some("/p"));
+    }
+
+    /// A conversation of which nothing can be told: a broken record.
+    fn unknown(&self, id: &str) {
+        let broken = r#"{"type":"continued-in"}"#.to_owned();
+        self.write("default", id, &[said("user"), broken]);
+    }
+}
+
+fn said(who: &str) -> String {
+    format!(r#"{{"type":"{who}","message":{{"content":"hi"}}}}"#)
+}
+
+fn moved(from: &str, to: &str) -> String {
+    format!(r#"{{"type":"continued-in","sessionId":"{from}","continuedInSessionId":"{to}"}}"#)
+}
+
+fn age(path: &Path, seconds: u64) {
+    stamp(path, SystemTime::now() - Duration::from_secs(seconds));
+}
+
+fn stamp(path: &Path, time: SystemTime) {
+    let file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+fn append(path: &Path, line: &str) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+fn end(answer: Answer) -> String {
+    match answer {
+        Answer::Free(free) => free.end,
+        other => panic!("not free: {other:?}"),
+    }
+}
+
+// The guard.
+
+#[test]
+fn a_conversation_that_nothing_has_is_free() {
+    let home = Home::new();
+    home.said("x");
+    assert_eq!(end(home.guard().ask("x")), "x");
+    // One with no transcript is as today: Claude says what it thinks of it.
+    assert_eq!(end(home.guard().ask("never-said")), "never-said");
+}
+
+#[test]
+fn x_is_saved_and_its_job_is_alive() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    let job = r#"{"sessionId":"y","kind":"bg","jobId":"j1"}"#;
+    home.process("default", 9001, job, &["claude"], Some("/p"));
+    assert_eq!(home.guard().ask("x"), Answer::Held);
+}
+
+#[test]
+fn y_is_saved_and_the_terminal_of_x_is_alive() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    home.process(
+        "default",
+        9001,
+        r#"{"sessionId":"x"}"#,
+        &["claude"],
+        Some("/p"),
+    );
+    assert_eq!(home.guard().ask("y"), Answer::Held);
+}
+
+#[test]
+fn a_job_that_was_started_from_the_chain_holds_it() {
+    let home = Home::new();
+    home.said("x");
+    home.said("other");
+    let job = r#"{"sessionId":"other","kind":"bg","jobId":"j1"}"#;
+    let args = ["claude", "--resume", "x"];
+    home.process("default", 9001, job, &args, Some("/q"));
+    assert_eq!(home.guard().ask("x"), Answer::Held);
+}
+
+#[test]
+fn a_surviving_child_of_an_old_shell_holds_its_conversation() {
+    let home = Home::new();
+    home.said("x");
+    // It has no session file yet, or writes none.
+    home.running(9001, &["claude", "--resume", "x"], Some("/p"));
+    assert_eq!(home.guard().ask("x"), Answer::Held);
+}
+
+#[test]
+fn a_session_file_of_a_process_that_is_gone_holds_nothing() {
+    let home = Home::new();
+    home.said("x");
+    let dir = home.config("default").join("sessions");
+    fs::write(dir.join("9001.json"), r#"{"sessionId":"x"}"#).unwrap();
+    fs::write(dir.join("9002.json"), "half").unwrap();
+    assert_eq!(end(home.guard().ask("x")), "x");
+    home.running(9002, &["claude"], Some("/p"));
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+}
+
+#[test]
+fn more_than_eight_moves_and_a_broken_record_are_unknown() {
+    let home = Home::new();
+    for n in 0..10 {
+        home.moved(&format!("m{n}"), &format!("m{}", n + 1));
+    }
+    home.said("m10");
+    assert_eq!(home.guard().ask("m0"), Answer::Unknown);
+    home.unknown("x");
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+    home.moved("y", "lost");
+    assert_eq!(home.guard().ask("y"), Answer::Unknown);
+}
+
+#[test]
+fn a_transcript_whose_end_says_nothing_is_unknown() {
+    let home = Home::new();
+    let noise = format!(r#"{{"type":"mode","note":"{}"}}"#, "n".repeat(1 << 20));
+    let lines: Vec<String> = std::iter::once(said("user"))
+        .chain(std::iter::repeat_n(noise, 5))
+        .collect();
+    home.write("default", "x", &lines);
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+}
+
+#[test]
+fn an_empty_process_table_and_an_unreadable_file_are_never_free() {
+    struct None_;
+    impl Processes for None_ {
+        fn table(&self) -> Vec<(u32, u32)> {
+            Vec::new()
+        }
+        fn args(&self, _: u32) -> Vec<String> {
+            Vec::new()
+        }
+        fn cwd(&self, _: u32) -> Option<PathBuf> {
+            None
+        }
+    }
+    let home = Home::new();
+    let path = home.said("x");
+    let folders = vec![home.config("default")];
+    assert_eq!(
+        Guard::new(folders, Arc::new(None_)).ask("x"),
+        Answer::Unknown
+    );
+    let none = fs::Permissions::from_mode(0o000);
+    let all = fs::Permissions::from_mode(0o755);
+    for locked in [
+        path,
+        home.config("default").join("projects"),
+        home.config("default").join("projects/-p"),
+        home.config("default").join("sessions"),
+    ] {
+        fs::set_permissions(&locked, none.clone()).unwrap();
+        let answer = home.guard().ask("x");
+        fs::set_permissions(&locked, all.clone()).unwrap();
+        assert_eq!(answer, Answer::Unknown, "{}", locked.display());
+    }
+}
+
+#[test]
+fn a_chain_across_the_old_and_the_new_folder_is_joined() {
+    let home = Home::new();
+    home.write(".hangar", "x", &[said("user"), moved("x", "y")]);
+    home.write(".rusterm", "y", &[said("user"), moved("y", "z")]);
+    home.write(".hangar", "z", &[said("user")]);
+    let mut guard = Guard::of(&home.places(), PROFILE);
+    assert_eq!(end(guard.ask("x")), "z");
+}
+
+#[test]
+fn a_copy_that_was_left_behind_is_no_second_end() {
+    let home = Home::new();
+    // The copy was made before the job moved on in the old folder.
+    home.write(".rusterm", "x", &[said("user")]);
+    home.write(".hangar", "x", &[said("user"), moved("x", "y")]);
+    home.write(".hangar", "y", &[said("user")]);
+    let mut guard = Guard::of(&home.places(), PROFILE);
+    assert_eq!(end(guard.ask("x")), "y");
+}
+
+#[test]
+fn two_ends_are_unknown() {
+    let home = Home::new();
+    home.write(".hangar", "x", &[said("user"), moved("x", "y")]);
+    home.write(".rusterm", "x", &[said("user"), moved("x", "z")]);
+    home.write(".hangar", "y", &[said("user")]);
+    home.write(".rusterm", "z", &[said("user")]);
+    let mut guard = Guard::of(&home.places(), PROFILE);
+    assert_eq!(guard.ask("x"), Answer::Unknown);
+}
+
+#[test]
+fn a_profile_whose_job_is_in_the_old_folder_is_held() {
+    let home = Home::new();
+    home.write(".rusterm", "x", &[said("user")]);
+    home.write(".hangar", "x", &[said("user")]);
+    let job = r#"{"sessionId":"x","kind":"bg","jobId":"j1"}"#;
+    home.process(".hangar", 9001, job, &["claude"], Some("/p"));
+    let mut guard = Guard::of(&home.places(), PROFILE);
+    assert_eq!(guard.ask("x"), Answer::Held);
+}
+
+#[test]
+fn what_the_old_folder_has_more_of_is_brought_before_the_resume() {
+    let home = Home::new();
+    home.write(".rusterm", "x", &[said("user")]);
+    home.write(".hangar", "x", &[said("user"), said("assistant")]);
+    home.write(".hangar", "only-old", &[said("user")]);
+    let into = home.config(".rusterm");
+    let mut guard = Guard::of(&home.places(), PROFILE);
+    for id in ["x", "only-old"] {
+        let Answer::Free(free) = guard.ask(id) else {
+            panic!("{id} is not free");
+        };
+        guard.bring(&into, &free.chain).unwrap();
+        let name = format!("projects/-p/{id}.jsonl");
+        assert_eq!(
+            fs::read(into.join(&name)).unwrap(),
+            fs::read(home.config(".hangar").join(&name)).unwrap()
+        );
+    }
+}
+
+/// An unsure Claude: its transcript says it moved to a session that is not
+/// there.
+fn unsure(home: &Home, cwd: Option<&str>) {
+    home.said("x");
+    home.moved("w", "lost");
+    home.process("default", 9001, r#"{"sessionId":"w"}"#, &["claude"], cwd);
+}
+
+#[test]
+fn an_unsure_claude_in_the_same_project_makes_it_unknown() {
+    let home = Home::new();
+    unsure(&home, Some("/p"));
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+}
+
+#[test]
+fn an_unsure_claude_in_another_project_does_not_matter() {
+    let home = Home::new();
+    unsure(&home, Some("/elsewhere"));
+    assert_eq!(end(home.guard().ask("x")), "x");
+}
+
+#[test]
+fn an_unsure_claude_without_a_folder_counts() {
+    let home = Home::new();
+    unsure(&home, None);
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+}
+
+// What was written lately is watched.
+
+#[test]
+fn only_a_recent_write_is_watched() {
+    let home = Home::new();
+    let path = home.said("x");
+    age(&path, 61);
+    let Answer::Free(old) = home.guard().ask("x") else {
+        panic!("not free");
+    };
+    assert_eq!(old.written, None);
+    age(&path, 1);
+    let Answer::Free(new) = home.guard().ask("x") else {
+        panic!("not free");
+    };
+    assert!(new.written.is_some());
+    assert_eq!(end(home.guard().confirm("x", &new)), "x");
+}
+
+#[test]
+fn a_transcript_that_changes_or_shrinks_or_is_of_the_future_is_unknown() {
+    let home = Home::new();
+    let path = home.said("x");
+    age(&path, 1);
+    let Answer::Free(free) = home.guard().ask("x") else {
+        panic!("not free");
+    };
+    append(&path, &said("assistant"));
+    assert_eq!(home.guard().confirm("x", &free), Answer::Unknown);
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let Answer::Free(free) = home.guard().ask("x") else {
+        panic!("not free");
+    };
+    fs::write(&path, format!("{}\n", said("user"))).unwrap();
+    stamp(&path, time);
+    assert_eq!(home.guard().confirm("x", &free), Answer::Unknown);
+    stamp(&path, SystemTime::now() + Duration::from_secs(600));
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+}
+
+#[test]
+fn a_write_after_the_holders_ended_is_unknown() {
+    let home = Home::new();
+    let path = home.said("x");
+    age(&path, 5);
+    let before = SystemTime::now() - Duration::from_secs(10);
+    let after = SystemTime::now() - Duration::from_secs(2);
+    assert_eq!(home.guard().holders_gone(before).ask("x"), Answer::Unknown);
+    let Answer::Free(free) = home.guard().holders_gone(after).ask("x") else {
+        panic!("not free");
+    };
+    // Nothing is left to watch for.
+    assert_eq!(free.written, None);
+}
+
+// The places that type `--resume`, and the waiting id.
+
+fn tab(claude: Option<&str>, waiting: Option<&str>) -> Session {
+    let program = if claude.is_some() {
+        Program::Claude
+    } else {
+        Program::Shell
+    };
+    let mut session = Session::new("~", None, program, Status::Idle);
+    session.session_name = Some("Build room".to_owned());
+    session.pinned = true;
+    session.claude_session_id = claude.map(str::to_owned);
+    session.waiting_claude_session_id = waiting.map(str::to_owned);
+    session
+}
+
+fn hangar(tabs: Vec<Session>) -> Hangar {
+    Hangar::new(vec![Workspace::new("home", tabs)])
+}
+
+type Ids = (Option<String>, Option<String>);
+
+fn ids(tab: &Session) -> Ids {
+    (
+        tab.claude_session_id.clone(),
+        tab.waiting_claude_session_id.clone(),
+    )
+}
+
+fn both(claude: Option<&str>, waiting: Option<&str>) -> Ids {
+    (claude.map(str::to_owned), waiting.map(str::to_owned))
+}
+
+type Kept = std::rc::Rc<std::cell::RefCell<Option<(Shared, std::rc::Rc<Sessions>)>>>;
+
+/// A window over `shown`. With `bin`, its shells run and find the `claude`
+/// there; without, they cannot be started.
+fn open(shown: Hangar, bin: Option<PathBuf>) -> (Harness, Shared, std::rc::Rc<Sessions>) {
+    let kept: Kept = Default::default();
+    let out = std::rc::Rc::clone(&kept);
+    let harness = Harness::open(1280., 800., move |wake| {
+        WeaveApp::new(
+            move || wake.wake(),
+            move |cx: &mut Setup| {
+                let (woken, _) = cx.channel();
+                let (answered, _) = cx.channel();
+                let (telemetry, _) = cx.channel();
+                let (sys, _) = cx.channel();
+                let launch = move || {
+                    let Some(bin) = bin.clone() else {
+                        return Err("no shell".to_owned());
+                    };
+                    let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+                    options.inherit_env = false;
+                    if bin.join("prompt.sh").exists() {
+                        options = options.args([bin.join("prompt.sh")]);
+                    }
+                    Ok(Launch {
+                        options,
+                        fallback: false,
+                    })
+                };
+                let sessions = std::rc::Rc::new(Sessions::new(
+                    launch,
+                    Clipboard::memory(),
+                    woken,
+                    answered,
+                    telemetry,
+                    sys,
+                    Arc::new(|_, _| {}),
+                ));
+                let state = signal(shown);
+                *out.borrow_mut() = Some((state, std::rc::Rc::clone(&sessions)));
+                view_of(cx, state, Some(sessions), None)
+            },
+        )
+    });
+    let (state, sessions) = kept.borrow().clone().unwrap();
+    (harness, state, sessions)
+}
+
+/// What the tabs hold after the resume of a launch.
+fn launched(tabs: Vec<Session>) -> Hangar {
+    let (_harness, _, sessions) = open(hangar(Vec::new()), None);
+    let mut shown = hangar(tabs);
+    shown.resume_saved_claude_tabs(&sessions);
+    shown
+}
+
+fn first(hangar: &Hangar) -> &Session {
+    &hangar.workspaces[0].sessions[0]
+}
+
+/// The tab is a plain shell that keeps `x`, with its name and pin.
+fn waits(tab: &Session, x: &str) {
+    assert_eq!(ids(tab), both(None, Some(x)));
+    assert_eq!(tab.program, Program::Shell);
+    assert!(!tab.resume_pending);
+    assert_eq!(tab.session_name.as_deref(), Some("Build room"));
+    assert!(tab.pinned);
+}
+
+#[test]
+fn a_cold_start_does_not_resume_a_held_conversation() {
+    let home = Home::new();
+    home.held("x");
+    waits(first(&launched(vec![tab(Some("x"), None)])), "x");
+    // Also at the next start, from the waiting id.
+    waits(first(&launched(vec![tab(None, Some("x"))])), "x");
+}
+
+#[test]
+fn a_cold_start_does_not_resume_an_unknown_one() {
+    let home = Home::new();
+    home.unknown("x");
+    waits(first(&launched(vec![tab(Some("x"), None)])), "x");
+}
+
+#[test]
+fn a_cold_start_resumes_a_waiting_id_that_is_free() {
+    let home = Home::new();
+    home.said("x");
+    let shown = launched(vec![tab(None, Some("x"))]);
+    assert_eq!(ids(first(&shown)), both(Some("x"), Some("x")));
+    assert!(first(&shown).resume_pending);
+}
+
+#[test]
+fn of_two_ids_the_newer_is_resumed_and_the_other_waits() {
+    let home = Home::new();
+    let old = home.said("old");
+    age(&old, 900);
+    home.said("new");
+    let shown = launched(vec![tab(Some("new"), Some("old"))]);
+    assert_eq!(ids(first(&shown)), both(Some("new"), Some("old")));
+    let shown = launched(vec![tab(Some("old"), Some("new"))]);
+    assert_eq!(ids(first(&shown)), both(Some("new"), Some("old")));
+}
+
+#[test]
+fn of_two_ids_none_is_lost_when_the_newer_is_held() {
+    let home = Home::new();
+    let old = home.said("old");
+    age(&old, 900);
+    home.held("new");
+    let shown = launched(vec![tab(Some("new"), Some("old"))]);
+    assert_eq!(ids(first(&shown)), both(Some("new"), Some("old")));
+    assert!(first(&shown).resume_pending);
+}
+
+#[test]
+fn the_end_of_the_chain_is_resumed_and_saved() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    let shown = launched(vec![tab(Some("x"), None)]);
+    assert_eq!(ids(first(&shown)), both(Some("y"), None));
+    let saved = serde_json::to_string(&shown.saved()).unwrap();
+    assert!(saved.contains(r#""claude_session_id":"y""#), "{saved}");
+}
+
+#[test]
+fn two_ids_with_one_end_resume_it_once() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    let shown = launched(vec![tab(Some("x"), None), tab(Some("y"), None)]);
+    let resumed: Vec<_> = shown.workspaces[0]
+        .sessions
+        .iter()
+        .filter_map(|s| s.claude_session_id.as_deref())
+        .collect();
+    assert_eq!(resumed, ["y"]);
+}
+
+fn closed(shown: &mut Hangar, session: Session) {
+    shown.closed_tabs.push(ClosedTab {
+        workspace_name: "home".to_owned(),
+        workspace_folder: None,
+        tab_index: 1,
+        session,
+        closed_at: Instant::now(),
+    });
+}
+
+/// Looks at what waits to be asked, and types what is free.
+fn asked(hangar: &mut Hangar, sessions: &Sessions) {
+    let pending = std::mem::take(&mut hangar.pending_resume);
+    hangar.resume_confirmed(crate::resume_once::look(pending), sessions);
+}
+
+/// Reopens a closed tab that holds `claude`, and returns it as it is after the
+/// guard was asked, with whether a `claude` was started in it.
+fn reopened(home: &Home, claude: Option<&str>, waiting: Option<&str>) -> (Session, bool) {
+    let (bin, log) = fake_claude(home);
+    let mut shown = hangar(vec![tab(None, None)]);
+    closed(&mut shown, tab(claude, waiting));
+    let (_harness, state, sessions) = open(shown, Some(bin));
+    let answer = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
+    // Nothing was typed when the answer was made.
+    assert!(!answer.resumed_claude);
+    assert!(answer.checking);
+    state.1.update(|h| asked(h, &sessions));
+    let tab = state.0.with(|h| {
+        let ws = &h.workspaces[0];
+        ws.sessions[ws.selected].clone()
+    });
+    (tab, !after_a_while(&log).is_empty())
+}
+
+#[test]
+fn a_reopened_tab_does_not_resume_a_held_conversation() {
+    let home = Home::new();
+    home.held("x");
+    let (tab, resumed) = reopened(&home, Some("x"), None);
+    assert!(!resumed);
+    assert_eq!(ids(&tab), both(None, Some("x")));
+}
+
+#[test]
+fn a_reopened_tab_does_not_resume_an_unknown_one() {
+    let home = Home::new();
+    home.unknown("x");
+    let (tab, resumed) = reopened(&home, Some("x"), None);
+    assert!(!resumed);
+    assert_eq!(ids(&tab), both(None, Some("x")));
+}
+
+#[test]
+fn waiting_id_comes_back_with_a_reopened_tab() {
+    let home = Home::new();
+    home.held("x");
+    let (tab, _) = reopened(&home, None, Some("x"));
+    assert_eq!(ids(&tab), both(None, Some("x")));
+}
+
+/// The line that the Resume button types now.
+fn pressed(claude: &str) -> Option<String> {
+    let shown = hangar(vec![tab(None, None)]);
+    let id = shown.workspaces[0].sessions[0].tab_id.clone();
+    crate::start_claude::resume_now(&shown, &id, claude).and_then(Click::line)
+}
+
+#[test]
+fn the_resume_button_does_not_type_a_held_conversation() {
+    let home = Home::new();
+    home.held("x");
+    assert_eq!(pressed("x"), None);
+}
+
+#[test]
+fn the_resume_button_does_not_type_an_unknown_one() {
+    let home = Home::new();
+    home.unknown("x");
+    assert_eq!(pressed("x"), None);
+}
+
+#[test]
+fn the_resume_button_types_the_end_of_the_chain() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    assert_eq!(pressed("x").as_deref(), Some("claude --resume y"));
+}
+
+fn after(mut shown: Hangar, exit: bool, claude: Option<ClaudeSessionInfo>) -> Hangar {
+    shown.workspaces[0].sessions[0].live = Some(1);
+    let exit = exit.then_some(crate::terminal::ExitStatus::Signal(1));
+    shown.session_changed(1, exit, None, claude.as_ref(), false);
+    shown
+}
+
+fn info(id: &str, resumed: Option<&str>) -> Option<ClaudeSessionInfo> {
+    Some(ClaudeSessionInfo {
+        id: id.to_owned(),
+        name: None,
+        resumed: resumed.map(str::to_owned),
+    })
+}
+
+#[test]
+fn waiting_id_survives_a_plain_shell() {
+    let _home = Home::new();
+    let shown = after(hangar(vec![tab(None, Some("x"))]), false, None);
+    assert_eq!(ids(first(&shown)), both(None, Some("x")));
+}
+
+#[test]
+fn waiting_id_survives_an_exit() {
+    let _home = Home::new();
+    let shown = after(hangar(vec![tab(Some("x"), Some("x"))]), true, None);
+    assert_eq!(ids(first(&shown)), both(None, Some("x")));
+}
+
+#[test]
+fn waiting_id_is_cleared_when_the_conversation_is_taken_up() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    let waiting = || hangar(vec![tab(None, Some("x"))]);
+    for (seen, left) in [("x", None), ("y", None), ("other", Some("x"))] {
+        let shown = after(waiting(), false, info(seen, None));
+        assert_eq!(ids(first(&shown)), both(Some(seen), left), "{seen}");
+    }
+}
+
+#[test]
+fn resume_then_clear_before_the_next_scan_clears_the_waiting_id() {
+    let _home = Home::new();
+    let shown = hangar(vec![tab(None, Some("x"))]);
+    let shown = after(shown, false, info("fresh", Some("x")));
+    assert_eq!(ids(first(&shown)), both(Some("fresh"), None));
+}
+
+#[test]
+fn waiting_id_stays_while_a_profile_was_not_seen_signed_in() {
+    let _home = Home::new();
+    let custom = || {
+        let mut shown = hangar(vec![tab(None, Some("x"))]);
+        shown.profile.id = PROFILE.to_owned();
+        shown
+    };
+    let shown = after(custom(), false, info("x", None));
+    assert_eq!(ids(first(&shown)), both(Some("x"), Some("x")));
+    let mut signed_in = custom();
+    signed_in.signed_in.insert(PROFILE.to_owned());
+    let shown = after(signed_in, false, info("x", None));
+    assert_eq!(ids(first(&shown)), both(Some("x"), None));
+}
+
+#[test]
+fn waiting_id_round_trips() {
+    let shown = hangar(vec![tab(None, Some("x")), tab(Some("y"), None)]);
+    let text = serde_json::to_string(&shown.saved()).unwrap();
+    let saved: Saved = serde_json::from_str(&text).unwrap();
+    let back = Hangar::restored(&saved, |_| "~".to_owned());
+    assert_eq!(ids(first(&back)), both(None, Some("x")));
+    assert_eq!(first(&back).program, Program::Shell);
+    assert_eq!(ids(&back.workspaces[0].sessions[1]), both(Some("y"), None));
+}
+
+fn restored(tab: &str) -> Hangar {
+    let text = format!(
+        r#"{{"version":1,"selected":0,"workspaces":[
+            {{"name":"a","folder":null,"selected":0,"tabs":[{tab}]}}]}}"#
+    );
+    let saved: Saved = serde_json::from_str(&text).unwrap();
+    Hangar::restored(&saved, |_| "~".to_owned())
+}
+
+#[test]
+fn a_file_without_the_waiting_id_loads() {
+    let shown = restored(r#"{"folder":"/","claude_session_id":"x"}"#);
+    assert_eq!(ids(first(&shown)), both(Some("x"), None));
+}
+
+#[test]
+fn unsafe_waiting_id_is_dropped() {
+    let shown = restored(r#"{"folder":"/","waiting_claude_session_id":"a; rm -rf /"}"#);
+    assert_eq!(ids(first(&shown)), both(None, None));
+}
+
+#[test]
+fn a_copied_tab_has_no_waiting_id() {
+    let mut shown = hangar(vec![tab(None, Some("x"))]);
+    let mut other = crate::ProfileState::default();
+    other.profile.id = PROFILE.to_owned();
+    shown.profiles.push(other);
+    shown.profile_index = 1;
+    shown.workspaces.clear();
+    assert_eq!(shown.copy_workspaces(0, &[0]), 1);
+    assert_eq!(ids(first(&shown)), both(None, None));
+}
+
+#[test]
+fn one_conversation_one_tab_with_a_waiting_one() {
+    let home = Home::new();
+    home.said("x");
+    // The tab that shows it comes before the one that waits for it.
+    let shown = launched(vec![tab(None, Some("x")), tab(Some("x"), None)]);
+    let tabs = &shown.workspaces[0].sessions;
+    assert_eq!(ids(&tabs[0]), both(None, None));
+    assert_eq!(ids(&tabs[1]), both(Some("x"), None));
+    assert!(shown.holds("x"));
+    assert!(hangar(vec![tab(None, Some("x"))]).holds("x"));
+    // Of two that wait, one.
+    let shown = launched(vec![tab(None, Some("x")), tab(None, Some("x"))]);
+    let tabs = &shown.workspaces[0].sessions;
+    assert_eq!(ids(&tabs[1]), both(None, None));
+}
+
+#[test]
+fn the_tab_that_leaves_forgets_both() {
+    let mut left = tab(Some("x"), Some("x"));
+    crate::resume_once::leave_the_conversation(&mut left);
+    assert_eq!(ids(&left), both(None, None));
+}
+
+#[test]
+fn a_tab_that_shows_it_takes_it_from_the_one_that_waits() {
+    let mut shown = hangar(vec![tab(Some("x"), None), tab(None, Some("x"))]);
+    shown.workspaces[0].sessions[0].live = Some(1);
+    assert!(shown.holds_elsewhere(1, "x"));
+    shown.claim_claude(1, "x", &|_| crate::stop_check::Seen::Runs(None));
+    assert_eq!(ids(&shown.workspaces[0].sessions[1]), both(None, None));
+    assert!(!shown.holds_elsewhere(1, "x"));
+}
+
+#[test]
+fn a_waiting_tab_is_not_missing() {
+    let mut shown = hangar(vec![tab(None, Some("x"))]);
+    shown.workspaces[0].sessions[0].live = Some(1);
+    assert!(shown.not_resumable(&[1]).names.is_empty());
+}
+
+#[test]
+fn the_count_includes_waiting_tabs() {
+    let shown = hangar(vec![tab(None, Some("x")), tab(None, None)]);
+    let counts = shown.saved_counts();
+    assert_eq!((counts.resumable, counts.others), (1, 1));
+}
+
+#[test]
+fn resume_is_not_offered_for_a_waiting_id() {
+    let shown = hangar(vec![tab(None, Some("x")), tab(None, None)]);
+    let other = shown.workspaces[0].sessions[1].tab_id.clone();
+    assert_eq!(crate::start_claude::open_elsewhere(&shown, &other), ["x"]);
+    let own = shown.workspaces[0].sessions[0].tab_id.clone();
+    assert!(crate::start_claude::open_elsewhere(&shown, &own).is_empty());
+}
+
+#[test]
+fn the_snapshot_has_the_waiting_id() {
+    let shown = hangar(vec![tab(None, Some("x"))]);
+    let snapshot = shown.daemon_layout().snapshot.unwrap().to_string();
+    assert!(
+        snapshot.contains(r#""waiting_claude_session_id":"x""#),
+        "{snapshot}"
+    );
+}
+
+#[test]
+fn tab_list_shows_the_waiting_id() {
+    let shown = hangar(vec![tab(None, Some("x"))]);
+    let (_harness, _, sessions) = open(hangar(Vec::new()), None);
+    let listed = crate::tab_info_json(&shown, &sessions, 0, 0).unwrap();
+    assert_eq!(listed["waiting_claude_session_id"], "x");
+    assert_eq!(listed["claude_session_id"], serde_json::Value::Null);
+}
+
+fn listed(tab_id: Option<String>) -> DaemonStatus {
+    DaemonStatus {
+        protocol_version: 2,
+        daemon_pid: 1,
+        uptime_secs: 0,
+        sessions: vec![SessionInfo {
+            binding: Default::default(),
+            id: 7,
+            tab_id,
+            workspace: "a".to_owned(),
+            folder: "/".into(),
+            branch: None,
+            fallback: None,
+            pid: None,
+            exit: None,
+            status: None,
+            user_input_seq: 0,
+        }],
+        layout: None,
+    }
+}
+
+fn kept(tab: &str) -> Saved {
+    let text = format!(
+        r#"{{"version":1,"selected":0,"workspaces":[
+            {{"name":"a","folder":null,"selected":0,"tabs":[{tab}]}}]}}"#
+    );
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn waiting_id_survives_a_reattach() {
+    let _home = Home::new();
+    let tab_id = "00000000-0000-4000-8000-000000000001";
+    let saved = kept(&format!(
+        r#"{{"tab_id":"{tab_id}","folder":"/","waiting_claude_session_id":"x"}}"#
+    ));
+    let (_harness, _, sessions) = open(hangar(Vec::new()), None);
+    let status = listed(Some(tab_id.to_owned()));
+    let shown = Hangar::reattach_from_daemon(&status, &sessions, Some(&saved));
+    assert_eq!(ids(first(&shown)), both(None, Some("x")));
+}
+
+#[test]
+fn a_waiting_tab_is_not_taken_by_folder() {
+    let _home = Home::new();
+    let saved = kept(r#"{"folder":"/","waiting_claude_session_id":"x"}"#);
+    let (_harness, _, sessions) = open(hangar(Vec::new()), None);
+    let shown = Hangar::reattach_from_daemon(&listed(None), &sessions, Some(&saved));
+    let tabs = &shown.workspaces[0].sessions;
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(ids(&tabs[0]), both(None, Some("x")));
+}
+
+// What waits for the second look.
+
+/// A `claude` that notes each start.
+fn fake_claude(home: &Home) -> (PathBuf, PathBuf) {
+    let bin = home.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let log = home.root.join("claude.log");
+    let fake = bin.join("claude");
+    let script = format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display());
+    fs::write(&fake, script).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, log)
+}
+
+fn started(log: &Path, count: usize) -> Vec<String> {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lines: Vec<String> = fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        if lines.len() >= count || Instant::now() > until {
+            return lines;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Gives the shells time to run what was typed, and says what `claude` got.
+fn after_a_while(log: &Path) -> Vec<String> {
+    std::thread::sleep(Duration::from_millis(700));
+    started(log, 0)
+}
+
+#[test]
+fn forty_conversations_written_just_now_are_all_resumed_after_one_wait() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    let tabs: Vec<Session> = (0..40)
+        .map(|n| {
+            let id = format!("c{n}");
+            age(&home.said(&id), 1);
+            tab(Some(&id), None)
+        })
+        .collect();
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(tabs);
+    // The window is not held up: nothing is waited for on this thread.
+    super::test::WAITS.with(|waits| waits.set(0));
+    shown.resume_saved_claude_tabs(&sessions);
+    assert_eq!(super::test::WAITS.with(std::cell::Cell::get), 0);
+    assert!(
+        after_a_while(&log).is_empty(),
+        "typed before the second look"
+    );
+    let pending = std::mem::take(&mut shown.pending_resume);
+    assert_eq!(pending.len(), 40);
+    let clock = Instant::now();
+    // Here, not on a thread of its own, so that the waits can be counted.
+    shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
+    assert_eq!(super::test::WAITS.with(std::cell::Cell::get), 1);
+    assert!(clock.elapsed() >= WATCH);
+    assert_eq!(started(&log, 40).len(), 40);
+}
+
+#[test]
+fn a_conversation_that_is_still_written_is_not_resumed() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    let path = home.said("x");
+    age(&path, 1);
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(vec![tab(Some("x"), None)]);
+    shown.resume_saved_claude_tabs(&sessions);
+    let pending = std::mem::take(&mut shown.pending_resume);
+    append(&path, &said("assistant"));
+    shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
+    waits(first(&shown), "x");
+    assert!(after_a_while(&log).is_empty());
+}
+
+#[test]
+fn an_old_conversation_is_typed_at_once() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    home.said("x");
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(vec![tab(Some("x"), None)]);
+    shown.resume_saved_claude_tabs(&sessions);
+    assert!(shown.pending_resume.is_empty());
+    assert_eq!(started(&log, 1), ["--resume x"]);
+}
+
+#[test]
+fn nothing_is_typed_into_a_tab_that_the_user_used_or_closed_while_it_waited() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    for id in ["typed", "closed"] {
+        age(&home.said(id), 1);
+    }
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(vec![tab(Some("typed"), None), tab(Some("closed"), None)]);
+    shown.resume_saved_claude_tabs(&sessions);
+    let pending = std::mem::take(&mut shown.pending_resume);
+    let used = shown.workspaces[0].sessions[0].live.unwrap();
+    let live = sessions.live(used).unwrap();
+    live.transport().write_user(b"l").unwrap();
+    shown.workspaces[0].sessions.remove(1);
+    shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
+    waits(first(&shown), "typed");
+    assert!(after_a_while(&log).is_empty());
+}
+
+#[test]
+fn the_resume_button_types_a_recent_conversation_after_the_watch() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    // A shell at a marked prompt that notes what is typed.
+    let prompt = format!(
+        "stty raw -echo\nprintf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\n\
+         exec cat >> {}\n",
+        log.display()
+    );
+    fs::write(bin.join("prompt.sh"), prompt).unwrap();
+    age(&home.said("x"), 1);
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(vec![tab(None, None)]);
+    let id = shown.workspaces[0].sessions[0].tab_id.clone();
+    let started = sessions.start_in(&id, None, Some("home"), true, &Default::default());
+    let live = sessions.live(started.live.unwrap()).unwrap();
+    let ask = crate::start_claude::start_worker(None, |_, _| {});
+    ask.send(crate::start_claude::Ask::Watch(Some(
+        crate::start_claude::Watch {
+            tab_id: id.clone(),
+            projects: None,
+            folder: None,
+            open: Vec::new(),
+            transport: live.transport().clone(),
+        },
+    )))
+    .unwrap();
+    shown.shell_panel.ask = Some(ask);
+    // The shell is at its prompt by then.
+    let until = Instant::now() + Duration::from_secs(10);
+    while live.transport().prompt() != crate::terminal::Prompt::Ready {
+        assert!(Instant::now() < until, "{:?}", live.transport().prompt());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let click = crate::start_claude::resume_now(&shown, &id, "x").unwrap();
+    let ask = shown.shell_panel.ask.clone().unwrap();
+    let later = crate::start_claude::Ask::Later(Box::new(click));
+    ask.send(later).unwrap();
+    assert!(
+        after_a_while(&log).is_empty(),
+        "typed before the second look"
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    let typed = || fs::read_to_string(&log).unwrap_or_default();
+    while !typed().contains("claude --resume x\r") {
+        assert!(Instant::now() < until, "{:?}", typed());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_reopened_tab_watches_a_recent_conversation_before_it_types() {
+    let home = Home::new();
+    age(&home.said("x"), 1);
+    let clock = Instant::now();
+    let (_, started) = reopened(&home, Some("x"), None);
+    assert!(started);
+    assert!(clock.elapsed() >= WATCH);
+}
+
+#[test]
+fn a_sign_in_that_is_confirmed_clears_the_waiting_id() {
+    let _home = Home::new();
+    let mut shown = hangar(vec![tab(Some("x"), Some("x")), tab(None, Some("y"))]);
+    shown.profile.id = PROFILE.to_owned();
+    shown.signed_in_answer(PROFILE.to_owned(), false);
+    assert!(shown.signed_in.is_empty());
+    shown.signed_in_answer(PROFILE.to_owned(), true);
+    let tabs = &shown.workspaces[0].sessions;
+    assert_eq!(ids(&tabs[0]), both(Some("x"), None));
+    assert_eq!(ids(&tabs[1]), both(None, Some("y")));
+}
+
+const OTHER: &str = "11111111-2222-4333-8444-555555555555";
+
+#[test]
+fn a_resume_of_another_profile_does_not_touch_a_default_tab() {
+    let home = Home::new();
+    home.said("x");
+    // Its session file is in the other profile's folder.
+    home.write(".hangar", OTHER, &[said("user")]);
+    let body = format!(r#"{{"sessionId":"{OTHER}"}}"#);
+    let args = ["claude", "--resume", OTHER];
+    home.process(".hangar", 9001, &body, &args, Some("/p"));
+    assert_eq!(end(home.guard().ask("x")), "x");
+}
+
+#[test]
+fn a_resume_that_has_no_session_file_yet_holds_only_what_it_opens() {
+    let home = Home::new();
+    home.said("x");
+    home.running(9001, &["claude", "--resume", OTHER], Some("/p"));
+    assert_eq!(end(home.guard().ask("x")), "x");
+    // What it opens went on to the asked conversation.
+    home.moved(OTHER, "x");
+    assert_eq!(home.guard().ask("x"), Answer::Held);
+    // A name or a search says nothing about which conversation it is.
+    home.running(9001, &["claude", "--resume", "my-work"], Some("/p"));
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+}
+
+#[test]
+fn a_tab_that_was_not_resumed_says_why_and_can_be_checked_again() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    // A shell at a marked prompt that notes what is typed.
+    let prompt = format!(
+        "stty raw -echo\nprintf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\n\
+         exec cat >> {}\n",
+        log.display()
+    );
+    fs::write(bin.join("prompt.sh"), prompt).unwrap();
+    home.held("x");
+    home.unknown("y");
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(vec![tab(Some("x"), None), tab(Some("y"), None)]);
+    shown.resume_saved_claude_tabs(&sessions);
+    let id = shown.workspaces[0].sessions[0].tab_id.clone();
+    let other = shown.workspaces[0].sessions[1].tab_id.clone();
+    assert_eq!(shown.not_resumed(&id), Some(("x", Why::Held)));
+    assert_eq!(shown.not_resumed(&other), Some(("y", Why::Unknown)));
+    assert!(shown.check_again(&id, &sessions));
+    asked(&mut shown, &sessions);
+    assert_eq!(shown.not_resumed(&id), Some(("x", Why::Held)));
+    home.processes.0.lock().unwrap().clear();
+    let live = shown.workspaces[0].sessions[0].live.unwrap();
+    let live = sessions.live(live).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while live.transport().prompt() != crate::terminal::Prompt::Ready {
+        assert!(Instant::now() < until, "{:?}", live.transport().prompt());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(shown.check_again(&id, &sessions));
+    asked(&mut shown, &sessions);
+    assert_eq!(shown.not_resumed(&id), None);
+    assert_eq!(ids(first(&shown)), both(Some("x"), Some("x")));
+    let until = Instant::now() + Duration::from_secs(10);
+    let typed = || fs::read_to_string(&log).unwrap_or_default();
+    while !typed().contains("claude --resume x\r") {
+        assert!(Instant::now() < until, "{:?}", typed());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!shown.check_again(&id, &sessions));
+}
+
+#[test]
+fn a_waiting_tab_that_was_attached_says_why_too() {
+    let home = Home::new();
+    home.held("x");
+    let mut running = tab(None, Some("x"));
+    running.live = Some(1);
+    let shown = launched(vec![running]);
+    let id = first(&shown).tab_id.clone();
+    assert_eq!(shown.not_resumed(&id), Some(("x", Why::Held)));
+}
+
+/// A conversation whose session file, with `body`, has the id of a process
+/// that runs: this one.
+fn file_of_this_process(home: &Home, body: &str) -> PathBuf {
+    let pid = std::process::id();
+    home.process("default", pid, body, &["claude"], Some("/p"));
+    let dir = home.config("default").join("sessions");
+    dir.join(format!("{pid}.json"))
+}
+
+/// The start of this process as `ps` writes it, in local time or in UTC.
+fn started_here(utc: bool) -> String {
+    let mut ps = std::process::Command::new("/bin/ps");
+    ps.args(["-o", "lstart=", "-p", &std::process::id().to_string()]);
+    ps.env("LC_ALL", "C");
+    if utc {
+        ps.env("TZ", "UTC");
+    }
+    let out = ps.output().unwrap().stdout;
+    String::from_utf8(out).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_session_file_of_an_earlier_process_with_the_same_id_holds_nothing() {
+    let home = Home::new();
+    home.said("x");
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.unwrap().as_millis();
+    let cases = [
+        (
+            r#""procStart":"Mon Jan  1 00:00:00 2001""#.to_owned(),
+            false,
+        ),
+        (format!(r#""procStart":"{}""#, started_here(false)), true),
+        (format!(r#""procStart":"{}""#, started_here(true)), true),
+        (r#""startedAt":1000000000001"#.to_owned(), false),
+        (format!(r#""startedAt":{now}"#), true),
+    ];
+    for (field, held) in cases {
+        file_of_this_process(&home, &format!(r#"{{"sessionId":"x",{field}}}"#));
+        let answer = home.guard().ask("x");
+        assert_eq!(answer == Answer::Held, held, "{field}: {answer:?}");
+    }
+    // One that cannot be understood: of this process while it is new.
+    let path = file_of_this_process(&home, "half");
+    assert_eq!(home.guard().ask("x"), Answer::Unknown);
+    stamp(
+        &path,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+    );
+    assert_eq!(end(home.guard().ask("x")), "x");
+}
+
+#[test]
+fn comparing_copies_reads_their_ends_only() {
+    let home = Home::new();
+    let line = said(&"u".repeat(1000));
+    let long: Vec<String> = std::iter::repeat_n(line.clone(), 300).collect();
+    for n in 0..60 {
+        let id = format!("c{n}");
+        home.write(".hangar", &id, &long);
+        home.write(".rusterm", &id, &long[..250]);
+    }
+    super::test::READ.with(|read| read.set(0));
+    let mut guard = Guard::of(&home.places(), PROFILE);
+    for n in 0..60 {
+        assert_eq!(end(guard.ask(&format!("c{n}"))), format!("c{n}"));
+    }
+    let read = super::test::READ.with(std::cell::Cell::get);
+    assert!(read > 0 && read <= 60 * 4 * 64 * 1024, "{read}");
+    // A copy that went on by itself differs at its end.
+    let mut own = long[..200].to_vec();
+    own.push(said("assistant"));
+    home.write(".rusterm", "c0", &own);
+    let mut guard = Guard::of(&home.places(), PROFILE);
+    assert_eq!(guard.ask("c0"), Answer::Unknown);
+}
+
+#[test]
+fn a_resume_typed_at_once_does_not_hold_the_tab_that_is_looked_at_again() {
+    let home = Home::new();
+    home.write("default", OTHER, &[said("user")]);
+    let recent = "22222222-2222-4333-8444-555555555555";
+    age(&home.said(recent), 1);
+    let mut guard = home.guard();
+    let Answer::Free(before) = guard.ask(recent) else {
+        panic!("not free");
+    };
+    // The first `claude` runs by the second look, with no session file yet.
+    home.running(9001, &["claude", "--resume", OTHER], Some("/p"));
+    assert_eq!(end(home.guard().confirm(recent, &before)), recent);
+}
+
+#[test]
+fn the_sign_in_is_asked_one_at_a_time_and_a_minute_after_a_no() {
+    let _home = Home::new();
+    let mut shown = hangar(vec![tab(None, None)]);
+    let now = Instant::now();
+    assert!(shown.may_ask_sign_in(PROFILE, now));
+    shown.sign_in_asked.insert(PROFILE.to_owned(), None);
+    assert!(!shown.may_ask_sign_in(PROFILE, now + Duration::from_secs(600)));
+    shown.signed_in_answer(PROFILE.to_owned(), false);
+    assert!(!shown.may_ask_sign_in(PROFILE, Instant::now() + Duration::from_secs(59)));
+    assert!(shown.may_ask_sign_in(PROFILE, Instant::now() + Duration::from_secs(61)));
+}

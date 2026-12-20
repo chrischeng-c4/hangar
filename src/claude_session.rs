@@ -34,6 +34,7 @@ use std::mem::{size_of, zeroed};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
@@ -54,6 +55,17 @@ const MOVE: &str = "continued-in";
 pub struct ClaudeSessionInfo {
     pub id: String,
     pub name: Option<String>,
+    /// What the terminal's process was told to resume, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<String>,
+}
+
+/// What is asked about live processes.
+pub(crate) trait Processes: Send + Sync {
+    /// The `(pid, ppid)` pairs. Empty when they were not read.
+    fn table(&self) -> Vec<(u32, u32)>;
+    fn args(&self, pid: u32) -> Vec<String>;
+    fn cwd(&self, pid: u32) -> Option<PathBuf>;
 }
 
 /// Validates that `id` is a safe Claude Code session identifier:
@@ -78,6 +90,28 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn set_test_sessions_dir(dir: Option<PathBuf>) {
     TEST_SESSIONS_DIR.with(|d| *d.borrow_mut() = dir);
+}
+
+/// The folder that a test of this thread set.
+#[cfg(test)]
+pub(crate) fn test_sessions_dir() -> Option<PathBuf> {
+    TEST_SESSIONS_DIR.with(|d| d.borrow().clone())
+}
+
+/// The processes of this Mac.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) struct Live;
+
+impl Processes for Live {
+    fn table(&self) -> Vec<(u32, u32)> {
+        list_pid_ppid()
+    }
+    fn args(&self, pid: u32) -> Vec<String> {
+        process_args(pid)
+    }
+    fn cwd(&self, pid: u32) -> Option<PathBuf> {
+        crate::folder::of_process(pid)
+    }
 }
 
 /// Default Claude Code sessions metadata directory (`$HOME/.claude/sessions`).
@@ -219,14 +253,43 @@ impl Folder {
     fn resumed_from(&self, job: &str, id: &str, args: &dyn Fn(u32) -> Vec<String>) -> bool {
         self.files.iter().any(|(&pid, file)| {
             matches!(file, Ok(Some(file)) if file.background && file.job.as_deref() == Some(job))
-                && resumed(&args(pid)).is_some_and(|from| {
-                    // By the id, or by the path of its transcript.
-                    let path = Path::new(&from);
-                    from == id
-                        || path.extension().is_some_and(|e| e == "jsonl")
-                            && path.file_stem().is_some_and(|stem| stem == id)
-                })
+                && resumed(&args(pid)).is_some_and(|from| names(&from, id))
         })
+    }
+
+    /// The session files of the processes in `alive`, without the spares.
+    /// `None` when the folder, or one of these files, cannot be read.
+    pub(crate) fn living(&self, alive: &HashSet<u32>) -> Option<Vec<Living>> {
+        if self.unreadable {
+            return None;
+        }
+        let mut found = Vec::new();
+        for (&pid, file) in self.files.iter().filter(|(pid, _)| alive.contains(pid)) {
+            match file {
+                Err(()) => return None,
+                Ok(Some(file)) if !file.spare => found.push(Living {
+                    pid,
+                    id: file.info.id.clone(),
+                    background: file.background,
+                    headless: file.headless,
+                }),
+                Ok(_) => {}
+            }
+        }
+        Some(found)
+    }
+
+    /// Whether the terminal of `pid` shows a conversation that cannot be told.
+    pub(crate) fn unsure(
+        &self,
+        pid: u32,
+        args: &dyn Fn(u32) -> Vec<String>,
+        transcripts: &mut Transcripts,
+    ) -> bool {
+        matches!(
+            detect(self, &[pid], args, transcripts),
+            Detection::Unsure(_)
+        )
     }
 
     /// The background jobs.
@@ -235,6 +298,37 @@ impl Folder {
             .values()
             .filter_map(|file| file.as_ref().ok()?.as_ref())
             .filter(|file| file.background && !file.spare)
+    }
+}
+
+/// Whether `from`, as `--resume` takes it, is the session `id`: the id, or
+/// the path of its transcript.
+pub(crate) fn names(from: &str, id: &str) -> bool {
+    let path = Path::new(from);
+    from == id
+        || path.extension().is_some_and(|e| e == "jsonl")
+            && path.file_stem().is_some_and(|stem| stem == id)
+}
+
+/// A session file of a living process.
+pub(crate) struct Living {
+    pub pid: u32,
+    pub id: String,
+    pub background: bool,
+    pub headless: bool,
+}
+
+/// Whether these are the arguments of a `claude` that opens a conversation
+/// that runs elsewhere or ran before.
+pub(crate) fn opens(args: &[String]) -> bool {
+    attached_to(args).is_some()
+}
+
+/// The session that a `claude` with these arguments was told to open.
+pub(crate) fn opened_session(args: &[String]) -> Option<String> {
+    match attached_to(args)? {
+        Target::Session(id) => Some(id),
+        Target::Job(_) => None,
     }
 }
 
@@ -261,9 +355,14 @@ fn session_file(sessions_dir: &Path, pid: u32) -> Result<Option<SessionFile>, ()
     let bytes = match read_small(&path, SESSION_FILE_LIMIT) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if of_an_earlier_process(&path, None, pid) => return Ok(None),
         Err(_) => return Err(()),
     };
-    let json = serde_json::from_slice::<Value>(&bytes).map_err(drop)?;
+    let json = serde_json::from_slice::<Value>(&bytes).ok();
+    if of_an_earlier_process(&path, json.as_ref(), pid) {
+        return Ok(None);
+    }
+    let json = json.ok_or(())?;
     let text = |key: &str| {
         json.get(key)
             .and_then(Value::as_str)
@@ -277,16 +376,11 @@ fn session_file(sessions_dir: &Path, pid: u32) -> Result<Option<SessionFile>, ()
     else {
         return Err(());
     };
-    let reused = text("procStart")
-        .zip(process_start(pid))
-        .is_some_and(|(written, real)| !same_start(written, real));
-    if reused {
-        return Ok(None);
-    }
     Ok(Some(SessionFile {
         info: ClaudeSessionInfo {
             id: id.to_owned(),
             name: text("name").map(str::to_owned),
+            resumed: None,
         },
         started_at: json.get("startedAt").and_then(Value::as_u64).unwrap_or(0),
         background: text("kind") == Some("bg"),
@@ -457,10 +551,21 @@ impl Transcripts {
     /// Where the conversation `id` went: `id` and every session after it.
     /// `parked` says that a move is known of. `None` when it cannot be told.
     fn moves(&mut self, projects: &Path, id: &str, parked: bool) -> Option<Vec<String>> {
+        self.follow(id, parked, &mut |this, id| Some(this.place(projects, id)))
+    }
+
+    /// As [`Self::moves`], with the transcript of a session where `place`
+    /// finds it. `place` gives `None` when it cannot be told.
+    pub(crate) fn follow(
+        &mut self,
+        id: &str,
+        parked: bool,
+        place: &mut dyn FnMut(&mut Self, &str) -> Option<Option<PathBuf>>,
+    ) -> Option<Vec<String>> {
         let mut chain = vec![id.to_owned()];
         loop {
             // Only the first can be without one: nothing was said in it yet.
-            let Some(path) = self.place(projects, &chain[chain.len() - 1]) else {
+            let Some(path) = place(self, &chain[chain.len() - 1])? else {
                 return Some(chain);
             };
             match self.tail(&path, false)? {
@@ -469,7 +574,7 @@ impl Transcripts {
                 Tail::Broken => return None,
                 Tail::Moved(next) => {
                     let again = chain.contains(&next) || chain.len() > MAX_MOVES;
-                    if again || self.place(projects, &next).is_none() {
+                    if again || place(self, &next)?.is_none() {
                         return None;
                     }
                     chain.push(next);
@@ -486,7 +591,7 @@ fn detect(
     args: &dyn Fn(u32) -> Vec<String>,
     transcripts: &mut Transcripts,
 ) -> Detection {
-    let mut own: Option<((u64, usize), &SessionFile)> = None;
+    let mut own: Option<((u64, usize), u32, &SessionFile)> = None;
     let mut helpers = Vec::new();
     let mut unreadable = false;
     for (idx, pid) in tree.iter().enumerate() {
@@ -499,13 +604,20 @@ fn detect(
             Some(Ok(Some(file))) if file.headless => helpers.push(file.info.id.clone()),
             Some(Ok(Some(file))) => {
                 let key = (file.started_at, idx);
-                if own.as_ref().is_none_or(|(prev, _)| key > *prev) {
-                    own = Some((key, file));
+                if own.as_ref().is_none_or(|(prev, ..)| key > *prev) {
+                    own = Some((key, *pid, file));
                 }
             }
         }
     }
-    if let Some((_, file)) = own {
+    if let Some((_, pid, file)) = own {
+        let resumed = opened_session(&args(pid));
+        let found = |info: ClaudeSessionInfo| {
+            Detection::Found(ClaudeSessionInfo {
+                resumed: resumed.clone(),
+                ..info
+            })
+        };
         let parked = file.parked.as_deref();
         let unsure = || Detection::Unsure(Some(file.info.clone()));
         let Some(chain) = transcripts.moves(&folder.projects, &file.info.id, parked.is_some())
@@ -519,7 +631,7 @@ fn detect(
             if renamed {
                 return unsure();
             }
-            return Detection::Found(file.info.clone());
+            return found(file.info.clone());
         }
         let elsewhere = folder.jobs().any(|job| {
             parked.is_some() && job.job.as_deref() == parked && !chain.contains(&job.info.id)
@@ -527,7 +639,7 @@ fn detect(
         return if elsewhere {
             unsure()
         } else {
-            Detection::Found(end_of(folder, &chain))
+            found(end_of(folder, &chain))
         };
     }
     // A terminal attached to a job writes no file of its own.
@@ -565,6 +677,7 @@ fn end_of(folder: &Folder, chain: &[String]) -> ClaudeSessionInfo {
         || ClaudeSessionInfo {
             id: id.clone(),
             name: None,
+            resumed: None,
         },
         |job| job.info.clone(),
     )
@@ -672,39 +785,25 @@ fn process_start(pid: u32) -> Option<i64> {
     }
 }
 
-/// Whether `written`, in the form `Mon Jan  1 00:00:00 2001`, is `real`. It is
-/// written in UTC; local time is accepted too. Another form says nothing.
-fn same_start(written: &str, real: i64) -> bool {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let parts: Vec<&str> = written.split_whitespace().collect();
-    let [_, month, day, time, year] = parts[..] else {
-        return true;
+/// Whether the session file at `path` was left by an earlier process that had
+/// the id `pid`. Its start time as written says so, else the time the session
+/// started, else, also for a file that cannot be read, the time it was written.
+fn of_an_earlier_process(path: &Path, json: Option<&Value>, pid: u32) -> bool {
+    let Some(start) = process_start(pid).and_then(|s| u64::try_from(s).ok()) else {
+        return false;
     };
-    let clock: Vec<c_int> = time.split(':').filter_map(|v| v.parse().ok()).collect();
-    let (Some(month), Ok(day), Ok(year), [hour, minute, second]) = (
-        MONTHS.iter().position(|m| *m == month),
-        day.parse::<c_int>(),
-        year.parse::<c_int>(),
-        &clock[..],
-    ) else {
-        return true;
-    };
-    // SAFETY: an all-zero `tm` is valid; each call gets its own copy.
-    let (utc, local) = unsafe {
-        let mut tm: libc::tm = zeroed();
-        tm.tm_year = year - 1900;
-        tm.tm_mon = month as c_int;
-        tm.tm_mday = day;
-        tm.tm_hour = *hour;
-        tm.tm_min = *minute;
-        tm.tm_sec = *second;
-        tm.tm_isdst = -1;
-        let (mut a, mut b) = (tm, tm);
-        (libc::timegm(&mut a), libc::mktime(&mut b))
-    };
-    [utc, local].iter().any(|&t| (t - real).abs() <= 1)
+    if let Some(written) = json.and_then(|j| j["procStart"].as_str()) {
+        return !crate::old_install::same_start(written, start * 1_000_000);
+    }
+    // In milliseconds since 1970; a smaller number is no time.
+    let millis = json
+        .and_then(|j| j["startedAt"].as_u64())
+        .filter(|millis| *millis > 1_000_000_000_000);
+    let then = millis.map(|millis| millis / 1000).or_else(|| {
+        let written = fs::metadata(path).ok()?.modified().ok()?;
+        Some(written.duration_since(UNIX_EPOCH).ok()?.as_secs())
+    });
+    then.is_some_and(|then| then + 2 < start)
 }
 
 /// Reads `<sessions_dir>/<pid>.json` for each PID in `pids` (ordered shallowest
@@ -1072,6 +1171,7 @@ mod tests {
         ClaudeSessionInfo {
             id: id.to_owned(),
             name: name.map(str::to_owned),
+            resumed: None,
         }
     }
 

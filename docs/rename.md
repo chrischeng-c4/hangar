@@ -378,18 +378,32 @@ The service and its jobs lead their own process groups. hangard signals only the
 The guard is therefore a new question to the code that follows conversations today (`Folder`, `Transcripts::moves`, `resumed_from`, `attached_to` in `src/claude_session.rs`), not a second implementation. For a saved id X:
 
 1. `chain(X)`: X and every session after it, by `moves()`, in **each** folder of the list below, then joined. A conversation can begin in the old profile folder and go on in the new one. Two folders that give two different ends: unknown. The guard calls `moves()` with `parked = true`. Then a transcript whose last part says nothing (`Tail::Beyond`) gives no answer; with `false` the code would take X itself as the end.
-2. For each living session file (process id and start time are checked as today) of each folder: its id, its own chain, and the id that its process was started with (`--resume`).
+2. For each living session file of each folder (a file of an earlier process with the same id says nothing: its `procStart` differs, or, without one, its `startedAt` or, also for a file that cannot be read, the time it was written is before the process started): its id, its own chain, and the id that its process was started with (`--resume`).
 3. The answer:
 
 | Answer | When | What happens |
 |---|---|---|
 | **Held** | A living process is in the chain of X, or X is in its chain, or a job was started from a member of the chain, or a terminal is attached to such a job | Not resumed, id kept |
-| **Unknown** | The chain cannot be followed (`moves()` gives nothing, a broken record, more than 8 moves), a session file or folder cannot be read, the process table is empty, **a living `claude` in the same project shows a conversation that cannot be told (`Detection::Unsure`)** (below), or a transcript of the chain was written in the last 60 s although no process is found | Not resumed, id kept |
+| **Unknown** | The chain cannot be followed (`moves()` gives nothing, a broken record, more than 8 moves), a session file or folder cannot be read, the process table is empty, **a living `claude` in the same project shows a conversation that cannot be told (`Detection::Unsure`)** (below), or somebody still writes a transcript of the chain (below) | Not resumed, id kept |
 | **Free** | Everything was read, and nothing of the above | The **end** of the chain is resumed, not X. The saved id and the waiting id of the tab become that end before the command is typed, so the next start does not begin at X again |
+
+A `claude` without a session file that was started with `--resume <id>` is known by that id: it holds that conversation and what came of it, and it is not "cannot be told" for any other. A name or a search word in place of the id says nothing, so it counts.
 
 **The same project** means: the working folder of the living process (`folder::of_process`), written by the rule of `encode_project_dir`, is the name of the project folder in which a transcript of the chain lies. If the working folder cannot be read, it counts as the same project. Tests: `an_unsure_claude_in_another_project_does_not_matter`, `an_unsure_claude_without_a_folder_counts`.
 
-A recent write only turns "free" into "unknown". No recent write proves nothing and is never used as a reason to resume.
+**Somebody still writes.** A recent write is not "unknown" by itself: at a normal restart, and in the move, `claude` has just saved every conversation before it ended, and all of them would stay closed. The question is whether somebody **still** writes:
+
+1. The process table, the session files, the chain and the `Unsure` rule decide first. "Held" or "unknown" from them is final.
+2. Only when they say "free" and a transcript of the chain was written in the last 60 s, the size and time of each transcript of the chain are noted. About 2 s later they are read again, and the processes are asked again. Any change, also a shorter file, is "unknown".
+3. All tabs share that one wait. It does not stop the window. A conversation that was written longer ago is resumed at once.
+4. A time in the future or a file that cannot be read is "unknown".
+5. Nothing is typed into a tab that was closed during the wait, in which the user has typed, or in which a `claude` already runs.
+
+The wait and the second look run off the thread that draws, as does the whole question for a click (reopen, Resume). Only the first look of a cold start runs before the window shows.
+
+The move knows when the recorded holders ended and passes that time to the guard: any write after it is "unknown", and nothing is watched.
+
+The cost: a writer that is silent for more than 2 s and has no process or session file that shows it is not seen. That takes a `claude` that the process table and both file rules miss, which is a smaller risk than conversations that do not come back after every restart. No recent write proves nothing and is never used as a reason to resume.
 
 **Which folders.** Sessions and transcripts of an old tab are in the **old** profile folder, also after the copy. The guard and step 5 get an explicit list of folders: `~/.claude`, `~/.hangar/profiles/<id>/claude` and `~/.rusterm/profiles/<id>/claude`. They do not use `Binding::config`, which names only the new place after the rename. The old folders stay in the list as long as they exist.
 
@@ -409,7 +423,7 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 | Place | Today | With the guard |
 |---|---|---|
 | `resume_saved_claude_tabs` (`src/lib.rs`), at a cold start | Only "another tab has it" | Held or unknown: shell, id kept |
-| `reopen_closed_tab_now` (`src/lib.rs`), also for `reopen_tab` of the command and MCP | Only `holds()` | The same; the answer says `resumed_claude: false` |
+| `reopen_closed_tab_now` (`src/lib.rs`), also for `reopen_tab` of the command and MCP | Only `holds()` | The same. The tab opens first and the guard is asked after: the answer says `resumed_claude: false` and `claude_resume: "checking"` |
 | `resume_now` (`src/start_claude.rs`), the Resume button | Only `open_elsewhere()` | Does not type |
 
 **How the id is kept.** Today a plain shell in a tab clears its saved id within seconds (`resolved_session_update`). A conversation that was not resumed would be forgotten. So a saved tab gets one more optional field, `waiting_claude_session_id`. The move writes every saved id there, also for the tabs that it resumes. Each place that handles ids today needs a rule for it:
@@ -433,6 +447,13 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 | Output of tabs and closed tabs (`lib.rs`, `mcp.rs`, `cli.rs`) | Shown as its own field | `tab_list_shows_the_waiting_id` |
 | Layout `snapshot` for rustermd (`lib.rs`) | Comes with `saved()`; nothing to write | `the_snapshot_has_the_waiting_id` |
 
+**For the hint in the tab** (its design follows). The window keeps for each tab that was not resumed the id and the reason, held or unknown (`Hangar::not_resumed`), and can ask again (`Hangar::check_again`), which types at an empty prompt only. The reason is of this run and is not saved.
+
+**What the guard does not see**
+
+- A `claude` that needs long to end after its terminal is gone, was not started with `--resume`, has removed its session file and writes nothing for 2 s. [#175](https://github.com/chrischeng-c4/hangar/issues/175) closes this: no tab is opened while the old hangard is still stopping.
+- A conversation that was opened inside a running `claude` with `/resume` has no record in the process arguments. It is seen only through the session file of that `claude`, which names it once Claude Code has written the change.
+
 **When a conversation was taken up.** The waiting id X of a tab is cleared when one of these is seen in that tab:
 
 - `detect` finds a member of the chain of X; or
@@ -440,7 +461,7 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 
 It is not cleared while the profile is not signed in (4.9), and not by another `claude` that the user starts in the tab. Test: `resume_then_clear_before_the_next_scan_clears_the_waiting_id`.
 
-An older build from `main` does not know the field and drops it when it saves. It reads another data folder after the rename, so this matters only for developers.
+An older build from `main` does not know the field and drops it when it saves: the conversations that waited are then not resumed by any later start. It reads another data folder after the rename, so this matters only for developers.
 
 Since Claude Code 2.1.285, `claude --resume` on a conversation that runs in the background opens the running session and no second copy ([resume a running background session](https://code.claude.com/docs/en/sessions#resume-a-running-background-session)). That is a second safety net, for an id that is itself running. The guard stays, because Rusterm does not know which version runs.
 
@@ -458,6 +479,8 @@ Possible as long as the old app and the old folder are there. The button "Open H
 6. The user opens Hangar. It opens the tabs of the moment of the move.
 
 After a return, the next start of Rusterm shows the first screen and copies anew.
+
+A build from `main` that saves in between drops the waiting ids (4.6), so those conversations are not in its file.
 
 **What is different afterwards**
 
@@ -558,7 +581,7 @@ The way back ends with step 2. Before that, the epic's criterion "one app in Spo
 
 Claude Code keeps the conversations below the configuration directory, at `projects/<project>/<id>.jsonl`, where `<project>` comes from the working folder ([where transcripts are stored](https://code.claude.com/docs/en/sessions#where-transcripts-are-stored)). The copy has the same files below the new directory, and the working folder of a tab does not change. So `claude --resume <id>` finds the conversation there. For each saved id of a profile whose file exists in the old folder, it must exist in the copy; if not, the move fails before a tab stops. A conversation that has no file in the old folder either was deleted before and does not stop the move.
 
-**A background conversation of a profile goes on in the old folder** and writes there after the copy. Its copy is then outdated. When the guard finds it free at a later start, Rusterm first compares the transcripts of its chain: if the copy is the exact beginning of the old file, the rest is copied; if they are different in another way, the answer is "unknown". Only then it is resumed from the new folder.
+**A background conversation of a profile goes on in the old folder** and writes there after the copy. Its copy is then outdated. When the guard finds it free at a later start, Rusterm first compares the transcripts of its chain: if the copy is the beginning of the old file, the longer file is copied over it; "beginning" is judged by the size and the first and last 64 KB of the shorter one. Reading both files whole would be gigabytes at each start. This misses two files that differ only in the middle. Claude Code only appends to a transcript, so two that went on apart differ at their ends; if they are different in another way, the answer is "unknown". Only then it is resumed from the new folder.
 
 Before the new sign-in, Claude Code shows `Not logged in · Please run /login` ([errors](https://code.claude.com/docs/en/errors#not-logged-in)). When the user signs in from another window with the same configuration directory, the session goes on by itself; before 2.1.286 on macOS it has to be started again. "Sign in" in the profile settings uses the same directory. **Not known:** whether Claude Code shows the conversation or first its sign-in screen, and whether it ends when the user cancels there.
 

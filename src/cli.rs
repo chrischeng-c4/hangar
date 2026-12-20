@@ -2430,10 +2430,13 @@ fn format_tab_reopen<W: Write>(result: &Value, out: &mut W) {
         .get("resumed_claude")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let checking = result["claude_resume"] == "checking";
     let mode = if revived {
         "live"
     } else if resumed {
         "resumed claude"
+    } else if checking {
+        "checking claude"
     } else {
         "cold"
     };
@@ -2483,9 +2486,14 @@ fn format_tab_closed<W: Write>(result: &Value, out: &mut W) {
             .filter(|s| !s.is_empty())
             .map(|id| format!("  (claude:{id})"))
             .unwrap_or_default();
+        let waiting_tag = entry
+            .get("waiting_claude_session_id")
+            .and_then(Value::as_str)
+            .map(|id| format!("  (waiting claude:{id})"))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "[{index}]  [{workspace}]  {state}  {secs}s ago{name_tag}  {folder}{claude_tag}"
+            "[{index}]  [{workspace}]  {state}  {secs}s ago{name_tag}  {folder}{claude_tag}{waiting_tag}"
         );
     }
 }
@@ -2849,5 +2857,21 @@ mod restart_command_tests {
     fn restart_is_a_command_of_the_cli() {
         let args = ["hangar".to_owned(), "restart".to_owned()];
         assert_eq!(parse_command(&args, None), Some(Ok(Command::Restart)));
+    }
+}
+
+#[cfg(test)]
+mod waiting_id_tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_tab_shows_its_waiting_id() {
+        let result = serde_json::json!({ "closed": [
+            { "index": 0, "workspace": "a", "folder": "/p",
+              "waiting_claude_session_id": "x" }] });
+        let mut out = Vec::new();
+        format_tab_closed(&result, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("(waiting claude:x)"), "{text}");
     }
 }

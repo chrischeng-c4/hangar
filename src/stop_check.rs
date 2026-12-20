@@ -97,8 +97,11 @@ fn sessions_of(hangar: &Hangar) -> impl Iterator<Item = (&str, &Session)> {
 impl Hangar {
     /// Whether a tab other than the one of `owner` has the conversation `id`.
     pub(crate) fn holds_elsewhere(&self, owner: SessionId, id: &str) -> bool {
-        sessions_of(self)
-            .any(|(_, s)| s.live != Some(owner) && s.claude_session_id.as_deref() == Some(id))
+        sessions_of(self).any(|(_, s)| {
+            s.live != Some(owner)
+                && (s.claude_session_id.as_deref() == Some(id)
+                    || s.waiting_claude_session_id.as_deref() == Some(id))
+        })
     }
 
     /// The conversation `id` runs in the tab of `owner`: no other tab keeps it.
@@ -109,6 +112,17 @@ impl Hangar {
         id: &str,
         seen: &dyn Fn(SessionId) -> Seen,
     ) {
+        for session in self
+            .profiles
+            .iter_mut()
+            .flat_map(|profile| &mut profile.workspaces)
+            .flat_map(|workspace| &mut workspace.sessions)
+            .filter(|s| s.live != Some(owner))
+        {
+            if session.waiting_claude_session_id.as_deref() == Some(id) {
+                session.waiting_claude_session_id = None;
+            }
+        }
         let others = self
             .profiles
             .iter_mut()
@@ -148,7 +162,8 @@ impl Hangar {
                 continue;
             };
             let unsure = unsure.contains(&live);
-            let without = s.claude_session_id.is_none();
+            // A tab that waits for its conversation has not lost it.
+            let without = s.claude_session_id.is_none() && s.waiting_claude_session_id.is_none();
             let claude = s.program == Program::Claude;
             let taken = also.contains(&s.tab_id.as_str());
             if (claude && (without || unsure)) || (unsure && without) || taken {
@@ -165,7 +180,7 @@ impl Hangar {
     /// How many saved tabs resume a conversation, and how many do not.
     pub(crate) fn saved_counts(&self) -> crate::daemon_upgrade::Saved {
         let resumable = sessions_of(self)
-            .filter(|(_, s)| s.claude_session_id.is_some())
+            .filter(|(_, s)| s.claude_session_id.is_some() || s.waiting_claude_session_id.is_some())
             .count();
         crate::daemon_upgrade::Saved {
             resumable,

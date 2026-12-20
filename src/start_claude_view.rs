@@ -19,7 +19,8 @@ use crate::look::{
 };
 use crate::sessions::{Sessions, Tab};
 use crate::start_claude::{
-    clean, open_elsewhere, propose, resume_now, start_line, start_worker, Ask, Facts, Recent, Watch,
+    clean, open_elsewhere, propose, resume_now, start_line, start_worker, Ask, Click, Facts,
+    Recent, Watch,
 };
 use crate::terminal::Prompt;
 use crate::view::{group, inline, medium, mono, symbol, tab_of, text, type_style, V};
@@ -78,6 +79,30 @@ fn typing(
             };
             // The holder of the terminal checks the prompt again, and writes.
             let _ = ask.send(Ask::Type(live.transport().clone(), line));
+            sessions.focus(Some(id));
+        }))
+}
+
+/// As [`typing`], for a line that the thread makes: it asks the guard first.
+fn resuming(
+    button: V,
+    off: bool,
+    asked: impl Fn() -> Option<Box<Click>> + 'static,
+    session: &Session,
+    app: &Hangar,
+    ui: &Ui,
+) -> V {
+    let parts = (ui.clone(), session.live, app.shell_panel.ask.clone());
+    let (false, (Some(sessions), Some(id), Some(ask))) = (off, parts) else {
+        return button;
+    };
+    button
+        .cursor(CursorStyle::Pointer)
+        .on_press(action(move || {
+            let Some(click) = asked() else {
+                return;
+            };
+            let _ = ask.send(Ask::Later(click));
             sessions.focus(Some(id));
         }))
 }
@@ -361,13 +386,12 @@ fn recent(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> Option<V> 
         )
         .children([medium("Resume", 12., color)]);
         let (tab, id) = (session.tab_id.clone(), id.clone());
-        let auth = session.auth_source;
         // Another tab may have opened the session since the list was made.
-        let line = move || {
-            let line = state.0.with(|hangar| resume_now(hangar, &tab, &id));
-            line.map(|line| auth.claude_line(&line))
+        let asked = move || {
+            let click = state.0.with(|hangar| resume_now(hangar, &tab, &id));
+            click.map(Box::new)
         };
-        let button = typing(button, off.is_some(), line, session, app, ui);
+        let button = resuming(button, off.is_some(), asked, session, app, ui);
         let label = group(
             "",
             Style::row().grow(1.).clip(true),

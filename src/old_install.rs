@@ -914,7 +914,7 @@ fn background_job(file: &Path, started_us: u64) -> Result<bool, ()> {
 
 /// Whether `written` can be the start time of the process. Claude Code writes
 /// it in UTC; local time is accepted too. Another form says nothing.
-fn same_start(written: &str, started_us: u64) -> bool {
+pub(crate) fn same_start(written: &str, started_us: u64) -> bool {
     let words = |text: &str| {
         text.split_whitespace()
             .map(str::to_owned)
