@@ -8,6 +8,13 @@ use std::path::Path;
 use serde_json::Value;
 
 const OLD: [&str; 3] = ["0.3.2", "0.3.3", "0.7.0"];
+/// The last commit before `build` and the protocol were added to `status`
+/// (version 0.2.0): a daemon of protocol 1, as it can still run.
+const FIRST: &str = "protocol-1";
+
+fn every() -> impl Iterator<Item = &'static str> {
+    OLD.into_iter().chain([FIRST])
+}
 
 fn recording(version: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -19,7 +26,7 @@ fn recording(version: &str) -> Value {
 
 #[test]
 fn the_process_of_the_daemon_can_be_told_for_sure() {
-    for version in OLD {
+    for version in every() {
         let r = recording(version);
         // Step 3 of 4.5: the peer of the socket, `status` and `daemon.pid`.
         assert_eq!(r["peer_pid_is_daemon_pid"], true, "{version}");
@@ -28,13 +35,13 @@ fn the_process_of_the_daemon_can_be_told_for_sure() {
     }
 }
 
+/// Section 4.5 says that protocol 2 begins with v0.3.3. Measured, 0.3.2
+/// has it too: what counts is `status`, not the version.
 #[test]
-fn only_protocol_2_knows_a_request_to_stop() {
-    let first = recording("0.3.2");
-    assert_eq!(first["protocol_version"], Value::Null);
-    assert_eq!(first["upgrade"]["prepare"]["ok"], false);
-    for version in ["0.3.3", "0.7.0"] {
+fn each_of_them_knows_a_request_to_stop() {
+    for version in OLD {
         let r = recording(version);
+        assert_eq!(r["built_version"], version);
         assert_eq!(r["protocol_version"], 2, "{version}");
         assert_eq!(r["upgrade"]["prepare"]["ok"], true, "{version}");
         assert_eq!(r["upgrade"]["shutdown"]["ok"], true, "{version}");
@@ -46,7 +53,7 @@ fn only_protocol_2_knows_a_request_to_stop() {
 
 #[test]
 fn sigterm_ends_each_one_and_keeps_the_counters() {
-    for version in OLD {
+    for version in every() {
         let r = recording(version);
         assert!(
             r["sigterm"]["gone_after_ms"].as_f64().unwrap() < 2000.0,
@@ -59,7 +66,7 @@ fn sigterm_ends_each_one_and_keeps_the_counters() {
 
 #[test]
 fn the_new_daemon_imports_only_from_a_stopped_one() {
-    for version in OLD {
+    for version in every() {
         let r = recording(version);
         assert_eq!(r["import_while_it_runs"]["import"], "locked", "{version}");
         assert_eq!(r["import_while_it_runs"]["calls"], 0, "{version}");
@@ -69,4 +76,15 @@ fn the_new_daemon_imports_only_from_a_stopped_one() {
         assert_eq!(after["calls"], r["calls_before"], "{version}");
         assert_eq!(after["source_unchanged"], true, "{version}");
     }
+}
+
+#[test]
+fn a_daemon_of_protocol_1_knows_no_request_to_stop() {
+    let r = recording(FIRST);
+    assert_eq!(r["protocol_version"], Value::Null);
+    assert_eq!(r["built_version"], Value::Null);
+    assert_eq!(r["upgrade"]["prepare"]["ok"], false);
+    assert_eq!(r["upgrade"]["shutdown"], Value::Null);
+    // It keeps only `stats.json`, so the import is of its runtime folder.
+    assert_eq!(r["import_source"], "runtime folder");
 }
