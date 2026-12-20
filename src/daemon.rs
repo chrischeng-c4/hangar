@@ -49,6 +49,10 @@ const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// alone keeps the shorter time of its terminal. The window that waits for a
 /// stop gives up after 30 seconds.
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// The longest a stop of all tabs may take. A program that cannot be reaped,
+/// for example one in an uninterruptible wait, would keep the daemon and its
+/// socket for ever.
+pub const STOP_LIMIT: Duration = STOP_GRACE.saturating_add(Duration::from_secs(10));
 /// Read/write timeout for synchronous RPC connections.
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1165,6 +1169,25 @@ impl DaemonState {
             .push(Arc::clone(&sub));
         sub
     }
+}
+
+/// Calls `overdue` when this process is still there `limit` after `stopping`
+/// first says that a stop has begun. A stop that finishes ends the process,
+/// and this thread with it.
+pub fn watch_stop(
+    stopping: impl Fn() -> bool + Send + 'static,
+    limit: Duration,
+    overdue: impl FnOnce() + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("hangard-stop-limit".into())
+        .spawn(move || {
+            while !stopping() {
+                thread::sleep(Duration::from_millis(50));
+            }
+            thread::sleep(limit);
+            overdue();
+        })
 }
 
 /// Running `hangard` Unix domain socket server.
