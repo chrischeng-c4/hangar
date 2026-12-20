@@ -901,7 +901,7 @@ impl Looks<'_> {
             let file = folder
                 .join("sessions")
                 .join(format!("{}.json", process.pid));
-            match background_job(&file, process.started_us) {
+            match background_job_again(&file, process.started_us) {
                 Ok(true) => return Look::LeftOut(Why::BackgroundJob),
                 Ok(false) => {}
                 Err(()) => unclear = true,
@@ -926,6 +926,19 @@ pub(crate) fn is_service(args: &[String]) -> bool {
         .is_some_and(|name| name == "claude")
         || program.contains("/claude/");
     claude && matches!(first.as_str(), "daemon" | "bg-pty-host" | "bg-spare")
+}
+
+/// The same, and a file that cannot be read is read again a few times within
+/// a second: Claude Code may be writing it at this moment.
+fn background_job_again(file: &Path, started_us: u64) -> Result<bool, ()> {
+    const TRIES: u32 = 10;
+    for attempt in 1..=TRIES {
+        match background_job(file, started_us) {
+            Err(()) if attempt < TRIES => std::thread::sleep(Duration::from_millis(100)),
+            other => return other,
+        }
+    }
+    Err(())
 }
 
 /// Whether the session file says that the process is a background job. A file

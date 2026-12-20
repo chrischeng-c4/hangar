@@ -38,6 +38,9 @@ const POLL: Duration = Duration::from_millis(100);
 const AGAIN: Duration = Duration::from_millis(200);
 const AGAIN_TIMES: usize = 5;
 
+#[cfg(all(feature = "trial-stops", not(debug_assertions)))]
+compile_error!("the feature `trial-stops` is for the trial and is not for a release build");
+
 /// The process table, with the working folder of a process.
 pub trait Machine: Processes + Send + Sync {
     fn cwd(&self, pid: u32) -> Option<PathBuf>;
@@ -437,8 +440,20 @@ struct State {
     unsure: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stop_accepted: bool,
+    /// The bytes of `Shutdown` went out, and no answer says what became of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stop_unanswered: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     processes: Vec<Entry>,
+    /// The checksum of `incoming/next.json`, the file of a second round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_sha256: Option<String>,
+    /// The step that `move-back` found, and returns to when it cannot go on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<Step>,
+    /// The original of a move that is over, for the way back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Original>,
     /// The checksum of each profile file that this move wrote and that Claude
     /// Code does not only append to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -601,13 +616,15 @@ impl Mover {
 
     pub fn cancel(&mut self) -> Screen {
         let Loaded::State(mut state) = self.load() else {
-            return Screen::Normal;
+            return self.show();
         };
         if state.step != Step::Confirm {
-            return Screen::Normal;
+            return self.show();
         }
         if state.again {
-            let _ = fs::remove_file(self.next_file());
+            if let Err(error) = self.settle_next(&mut state) {
+                return failed_after(error);
+            }
             state.step = Step::Commit;
             if let Err(error) = self.save(&state) {
                 return failed_after(error);
@@ -616,8 +633,15 @@ impl Mover {
             let tabs = status_of(&found).map_or(0, |(_, status)| live(status).count());
             return Screen::HangarOpened { tabs };
         }
-        self.reset();
+        if let Err(error) = self.reset() {
+            return failed_after(error);
+        }
         self.first_screen()
+    }
+
+    /// What a start shows now.
+    fn show(&mut self) -> Screen {
+        self.resume(&mut |_| {}).unwrap_or(Screen::Normal)
     }
 
     /// The conversations of the moved tabs, after [`Screen::Moved`].
@@ -663,7 +687,7 @@ impl Mover {
                 "programs of the old tabs have not ended".into(),
             ));
         }
-        let Some(original) = state.original.clone() else {
+        let Some(original) = state.original.clone().or_else(|| state.previous.clone()) else {
             return Err(Refusal::OldFile("nothing was set aside".into()));
         };
         let old = read_checked(&original.set_aside, &original.sha256)
@@ -677,42 +701,60 @@ impl Mover {
         if !held.is_empty() {
             return Err(Refusal::Conversations { held });
         }
-        let known: HashSet<String> = ids_of(&old).into_iter().map(|(_, id)| id).collect();
-        let newer = fs::read(self.file())
-            .map(|own| ids_of(&own))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, id)| !known.contains(id))
-            .map(|(name, id)| Conversation {
-                tab_id: None,
-                name,
-                profile: crate::profiles::DEFAULT.to_owned(),
-                id,
-                answer: Resume::Unknown,
-            })
-            .collect();
+        // What the new file, or the files of a move that did not end, have.
+        let known: HashSet<String> = ids_of(&old).into_iter().map(|c| c.id).collect();
+        let mut newer: Vec<Conversation> = Vec::new();
+        for place in [self.file(), self.incoming_file(), self.next_file()] {
+            for one in fs::read(place).map(|own| ids_of(&own)).unwrap_or_default() {
+                if !known.contains(&one.id) && !newer.iter().any(|n| n.id == one.id) {
+                    newer.push(one);
+                }
+            }
+        }
         let failed = |e: io::Error| Refusal::Failed(e.to_string());
+        let before = match state.step {
+            Step::MoveBack => state.before.unwrap_or(Step::Done),
+            step => step,
+        };
         state.format = 1;
+        state.before = Some(before);
         state.step = Step::MoveBack;
         self.save(&state).map_err(failed)?;
         let done = Ok(Returned { newer });
         if self.point(Step::MoveBack, Edge::Before).is_err() {
             return done;
         }
-        if self.file().exists() {
-            let name = format!("{FILE}.returned-to-{}", self.env.old_cli());
-            rename_new(&self.file(), &free_name(&self.env.data.join(name))).map_err(failed)?;
+        if let Err(error) = self.put_own_files_aside() {
+            state.step = before;
+            state.before = None;
+            let _ = self.save(&state);
+            return Err(failed(error));
         }
         if self.point(Step::MoveBack, Edge::Noted).is_err() {
             return done;
         }
         match self.restore(&mut state) {
             Ok(None) => {}
-            Ok(Some(screen)) => return Err(Refusal::Failed(format!("{screen:?}"))),
+            Ok(Some(Screen::FailedBefore { reason } | Screen::FailedAfter { reason })) => {
+                return Err(Refusal::Failed(reason))
+            }
+            Ok(Some(_)) => return Err(Refusal::Failed("the old app is open".into())),
             Err(Halt) => return done,
         }
         let _ = self.point(Step::MoveBack, Edge::After);
         done
+    }
+
+    /// Rusterm's file and the files of a move that did not end get a name that
+    /// says where they went. A file that is not there is not an error.
+    fn put_own_files_aside(&self) -> io::Result<()> {
+        let name = format!("{FILE}.returned-to-{}", self.env.old_cli());
+        for place in [self.file(), self.incoming_file(), self.next_file()] {
+            if fs::symlink_metadata(&place).is_ok() {
+                self.rename(&place, &free_name(&self.env.data.join(&name)))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn move_in(&mut self, confirmed: bool) -> Result<(), Refusal> {
@@ -734,6 +776,7 @@ impl Mover {
             let state = State {
                 format: 1,
                 step: Step::MoveIn,
+                previous: self.carried(),
                 ..State::default()
             };
             self.save(&state).map_err(failed)?;
@@ -741,13 +784,13 @@ impl Mover {
                 return Ok(());
             }
             let name = format!("{FILE}.before-move-{}", self.millis() / 1000);
-            rename_new(&self.file(), &free_name(&self.env.data.join(name))).map_err(failed)?;
+            self.rename(&self.file(), &free_name(&self.env.data.join(name)))
+                .map_err(failed)?;
             if self.point(Step::MoveIn, Edge::After).is_err() {
                 return Ok(());
             }
         }
-        self.reset();
-        Ok(())
+        self.reset().map_err(failed)
     }
 
     // ----- places --------------------------------------------------------
@@ -780,21 +823,46 @@ impl Mover {
     }
 
     fn save(&self, state: &State) -> io::Result<()> {
+        (self.env.fault)()?;
         crate::store::replace(
             &self.env.data.join("move.json"),
             &serde_json::to_vec_pretty(state)?,
         )
     }
 
+    /// A rename that never replaces a file.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        (self.env.fault)()?;
+        rename_new(from, to)
+    }
+
+    fn sync(&self, folder: &Path) -> io::Result<()> {
+        (self.env.fault)()?;
+        sync_folder(folder)
+    }
+
+    /// The original of the last move, for the way back, when no move is under
+    /// way.
+    fn carried(&self) -> Option<Original> {
+        match self.load() {
+            Loaded::State(state) => match state.step {
+                Step::Idle | Step::Done | Step::MoveIn => state.original.or(state.previous),
+                _ => state.previous,
+            },
+            _ => None,
+        }
+    }
+
     /// Back to the start, with no marks of what ended.
-    fn reset(&self) {
+    fn reset(&self) -> io::Result<()> {
         let state = State {
             format: 1,
+            previous: self.carried(),
             ..State::default()
         };
         // An old state left behind is looked at again, and recovery decides by
-        // what it finds.
-        let _ = self.save(&state);
+        // what it finds. Nobody says "done" when this did not work.
+        self.save(&state)
     }
 
     fn point(&self, step: Step, edge: Edge) -> Result<(), Halt> {
@@ -866,14 +934,45 @@ impl Mover {
         })
     }
 
+    /// Something of a move is left, and nothing says what: no file of Rusterm,
+    /// and a set-aside file with no old file beside it (with no `move.json`
+    /// also `incoming/` or `original/`).
+    fn leftovers(&self) -> bool {
+        if self.file().exists() {
+            return false;
+        }
+        let folder = self.env.old.file.parent().unwrap_or(Path::new("."));
+        let aside = !self.env.old.file.exists()
+            && fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&self.env.old.set_aside_name)
+                });
+        match self.load() {
+            Loaded::Missing => {
+                aside || self.incoming().exists() || self.env.data.join("original").exists()
+            }
+            Loaded::State(state) => matches!(state.step, Step::Idle | Step::Done) && aside,
+            Loaded::Broken => false,
+        }
+    }
+
     /// From the moment the old file is set aside until it is restored or the
     /// commit is done: `incoming/` is not deleted, nothing is copied anew and
-    /// there is no first screen. A state that cannot be read counts too.
+    /// there is no first screen. A state that cannot be read counts too. Every
+    /// entry asks this one question.
     fn under_way(&self) -> bool {
         match self.load() {
-            Loaded::Missing => false,
             Loaded::Broken => true,
-            Loaded::State(state) => state.original.is_some() && state.step != Step::Done,
+            Loaded::Missing => self.leftovers(),
+            Loaded::State(state) => {
+                (state.original.is_some() && !matches!(state.step, Step::Done | Step::Idle))
+                    || self.leftovers()
+            }
         }
     }
 
@@ -925,16 +1024,7 @@ impl Mover {
                 if self.file().exists() {
                     return Ok(Screen::Normal);
                 }
-                let folder = self.env.old.file.parent().unwrap_or(Path::new("."));
-                let set_aside = fs::read_dir(folder).into_iter().flatten().flatten();
-                let set_aside = !self.env.old.file.exists()
-                    && set_aside.into_iter().any(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .starts_with(&self.env.old.set_aside_name)
-                    });
-                if set_aside || self.incoming().exists() || self.env.data.join("original").exists()
-                {
+                if self.leftovers() {
                     return Ok(failed_after("move.json is missing"));
                 }
                 return Ok(self.first_screen());
@@ -945,11 +1035,15 @@ impl Mover {
             Step::Idle | Step::Done if self.file().exists() => Ok(Screen::Normal),
             Step::Idle => Ok(self.first_screen()),
             Step::Done => {
-                self.reset();
+                if let Err(error) = self.reset() {
+                    return Ok(failed_after(error));
+                }
                 Ok(self.first_screen())
             }
             Step::CopyFile | Step::Check | Step::Confirm | Step::CopyProfiles if !state.again => {
-                self.reset();
+                if let Err(error) = self.reset() {
+                    return Ok(failed_after(error));
+                }
                 Ok(self.first_screen())
             }
             Step::CopyFile | Step::Check | Step::Confirm | Step::CopyProfiles => {
@@ -965,17 +1059,27 @@ impl Mover {
                 None => Ok(self.first_screen()),
             },
             Step::MoveBack if self.file().exists() => {
-                state.step = Step::Done;
-                let _ = self.save(&state);
-                Ok(Screen::Normal)
+                // Nothing was done yet: back to the step before.
+                state.step = state.before.take().unwrap_or(Step::Done);
+                if let Err(error) = self.save(&state) {
+                    return Ok(failed_after(error));
+                }
+                self.resume(progress)
             }
-            Step::MoveBack => match self.restore(&mut state)? {
-                Some(screen) => Ok(screen),
-                None => Ok(self.first_screen()),
-            },
+            Step::MoveBack => {
+                if let Err(error) = self.put_own_files_aside() {
+                    return Ok(failed_after(error));
+                }
+                match self.restore(&mut state)? {
+                    Some(screen) => Ok(screen),
+                    None => Ok(self.first_screen()),
+                }
+            }
             Step::MoveIn => {
                 let kept = self.file().exists();
-                self.reset();
+                if let Err(error) = self.reset() {
+                    return Ok(failed_after(error));
+                }
                 Ok(if kept {
                     Screen::Normal
                 } else {
@@ -987,8 +1091,68 @@ impl Mover {
 
     /// The second round ends before its stop: the commit looks again.
     fn back_to_commit(&mut self, state: &mut State, progress: &mut Listener) -> Flow {
-        let _ = fs::remove_file(self.next_file());
+        if let Err(error) = self.settle_next(state) {
+            return Ok(failed_after(error));
+        }
         self.commit(state, true, progress)
+    }
+
+    /// The file of a second round that ends before its stop. Its tabs are kept
+    /// when it is whole and its hangard is gone: nobody can ask the hangard
+    /// again. Otherwise the commit asks again and the file is made anew.
+    fn settle_next(&self, state: &mut State) -> io::Result<()> {
+        let next = self.next_file();
+        if !next.exists() {
+            return Ok(());
+        }
+        let whole = state.next_sha256.is_some() && state.next_sha256 == sha_file(&next);
+        let gone = self.env.machine.list().is_some()
+            && state
+                .hangard
+                .is_none_or(|id| self.started(id.pid) != Some(id.started_us));
+        if whole && gone {
+            self.take_next(state)
+        } else {
+            let _ = fs::remove_file(next);
+            Ok(())
+        }
+    }
+
+    /// `next.json` takes the place of `incoming/workspaces.json`. The rename is
+    /// first: a crash between the two leaves a file that the commit knows.
+    fn take_next(&self, state: &mut State) -> io::Result<()> {
+        let next = self.next_file();
+        if !next.exists() {
+            return Ok(());
+        }
+        let sum = sha_file(&next);
+        if sum.is_none() || sum != state.next_sha256 {
+            let _ = fs::remove_file(&next);
+            return Ok(());
+        }
+        (self.env.fault)()?;
+        fs::rename(&next, self.incoming_file())?;
+        state.incoming_sha256 = sum;
+        self.save(state)
+    }
+
+    /// A file at the old place that `incoming/` does not hold.
+    fn newer_at_old_place(&self, incoming: &[u8]) -> Option<Saved> {
+        let theirs = parse(&fs::read(&self.env.old.file).ok()?)?;
+        let ours = parse(incoming)?;
+        (!holds(&ours, &theirs)).then_some(theirs)
+    }
+
+    /// What the second round starts from: `incoming/workspaces.json`, with what
+    /// a file at the old place has more.
+    fn round_source(&self) -> Result<Vec<u8>, String> {
+        let bytes = fs::read(self.incoming_file()).map_err(|e| e.to_string())?;
+        let Some(theirs) = self.newer_at_old_place(&bytes) else {
+            return Ok(bytes);
+        };
+        let mut ours = parse(&bytes).ok_or("the new file cannot be read")?;
+        merge(&mut ours, &theirs);
+        serde_json::to_vec_pretty(&ours).map_err(|e| e.to_string())
     }
 
     /// Interrupted before "stop sent" was written.
@@ -1001,7 +1165,7 @@ impl Mover {
             .as_ref()
             .is_some_and(|original| original.set_aside.exists() || !self.env.old.file.exists());
         if !renamed {
-            self.reset();
+            let _ = self.reset();
             return Ok(self.first_screen());
         }
         let found = self.find();
@@ -1026,6 +1190,11 @@ impl Mover {
         }
         let recorded = state.hangard;
         let alive = recorded.is_some_and(|id| self.started(id.pid) == Some(id.started_us));
+        // The bytes went out and nobody knows what became of them: it may be
+        // stopping, so nothing is restored and nothing is signalled.
+        if alive && state.stop_unanswered && !state.stop_accepted {
+            return self.stop_wait(state, progress);
+        }
         if alive && !state.stop_accepted {
             let found = self.find();
             let all_there = status_of(&found).is_some_and(|(pid, status)| {
@@ -1056,13 +1225,16 @@ impl Mover {
 
     fn begin(&mut self, progress: &mut Listener) -> Flow {
         match self.load() {
-            Loaded::Missing => {}
+            Loaded::Missing if !self.leftovers() => {}
             Loaded::State(state)
-                if matches!(state.step, Step::Idle | Step::Done)
-                    || (state.step == Step::Confirm && !state.again) => {}
+                if (matches!(state.step, Step::Idle | Step::Done)
+                    || (state.step == Step::Confirm && !state.again))
+                    && !self.leftovers() => {}
             _ => return self.resume(progress),
         }
-        self.reset();
+        if let Err(error) = self.reset() {
+            return Ok(failed_before(error));
+        }
         let screen = self.first_screen();
         if !matches!(
             screen,
@@ -1089,11 +1261,11 @@ impl Mover {
         }
         let found = self.find();
         let OldFile::Readable { bytes, .. } = &found.file else {
-            self.reset();
+            let _ = self.reset();
             return Ok(Screen::FileUnreadable);
         };
         if daemon_lives(&found) && status_of(&found).is_none() {
-            self.reset();
+            let _ = self.reset();
             return Ok(Screen::CannotReach);
         }
         state.hangard = status_of(&found).map(|(pid, _)| Id {
@@ -1105,7 +1277,7 @@ impl Mover {
         // with no file set aside.
         let _ = fs::remove_dir_all(self.incoming());
         if let Err(error) = private_folder(&self.incoming()) {
-            self.reset();
+            let _ = self.reset();
             return Ok(failed_before(error));
         }
         self.point(Step::CopyFile, Edge::After)?;
@@ -1118,7 +1290,7 @@ impl Mover {
         let checked = match self.prepare(bytes, &status, false, &self.incoming_file()) {
             Ok(checked) => checked,
             Err(error) => {
-                self.reset();
+                let _ = self.reset();
                 return Ok(failed_before(error));
             }
         };
@@ -1147,13 +1319,14 @@ impl Mover {
         if let Err(error) = self.enter(state, Step::Check, progress)? {
             return Ok(failed_after(error));
         }
-        let checked = fs::read(self.incoming_file())
-            .map_err(|e| e.to_string())
+        let checked = self
+            .round_source()
             .and_then(|bytes| self.prepare(&bytes, status, true, &self.next_file()));
         let checked = match checked {
             Ok(checked) => checked,
             Err(error) => return Ok(failed_after(error)),
         };
+        state.next_sha256 = sha_file(&self.next_file());
         self.point(Step::Check, Edge::After)?;
         self.ask_to_confirm(state, checked, changed, progress)
     }
@@ -1192,18 +1365,30 @@ impl Mover {
         let text = |e: &dyn std::fmt::Display| e.to_string();
         let document: serde_json::Value = serde_json::from_slice(source).map_err(|e| text(&e))?;
         let mut saved: Saved = serde_json::from_slice(source).map_err(|e| text(&e))?;
+        let mut already: HashMap<SessionId, (usize, usize, usize)> = HashMap::new();
         let matching = if all_new {
-            old_install::Matching {
-                new_tabs: live(status)
-                    .map(|s| old_install::Added {
+            // A session whose tab is in the file already is that tab, not a new
+            // one.
+            let have: HashMap<&str, (usize, usize, usize)> = tabs(&saved)
+                .filter_map(|(at, tab)| {
+                    Some((tab.tab_id.as_deref()?, (at.desk, at.workspace, at.tab)))
+                })
+                .collect();
+            let mut matching = old_install::Matching::default();
+            for s in live(status) {
+                match s.tab_id.as_deref().and_then(|id| have.get(id)) {
+                    Some(at) => {
+                        already.insert(s.id, *at);
+                    }
+                    None => matching.new_tabs.push(old_install::Added {
                         session: s.id,
                         profile: s.binding.profile_id.clone(),
                         workspace: s.workspace.clone(),
                         folder: s.folder.clone(),
-                    })
-                    .collect(),
-                ..old_install::Matching::default()
+                    }),
+                }
             }
+            matching
         } else {
             old_install::match_tabs(&document, status)
         };
@@ -1212,6 +1397,7 @@ impl Mover {
             .iter()
             .map(|m| (m.session, (m.tab.desk, m.tab.workspace, m.tab.tab)))
             .collect();
+        places.extend(already);
         for added in &matching.new_tabs {
             let info = status.sessions.iter().find(|s| s.id == added.session);
             places.insert(added.session, add_tab(&mut saved, added, info));
@@ -1219,6 +1405,7 @@ impl Mover {
         let before: HashMap<TabRef, String> = tabs(&saved)
             .filter_map(|(at, tab)| Some((at, tab.claude_session_id.clone()?)))
             .collect();
+        (self.env.fault)().map_err(|e| text(&e))?;
         crate::store::write(target, &saved).map_err(|e| text(&e))?;
 
         let machine = Arc::clone(&self.env.machine);
@@ -1259,14 +1446,19 @@ impl Mover {
             .collect();
         let unmatched: HashSet<TabRef> = matching.unmatched_tabs.iter().copied().collect();
         let mut unsure = Vec::new();
+        // An id that has no place left goes to a tab of its own.
+        let mut displaced: Vec<(TabRef, String, SavedTab)> = Vec::new();
         for (at, tab) in tabs_mut(&mut saved) {
             // An id that the check replaced and that runs nowhere else waits.
             if let Some(was) = before.get(&at) {
-                if tab.claude_session_id.as_ref() != Some(was)
-                    && !shown.contains(was)
-                    && tab.waiting_claude_session_id.is_none()
-                {
-                    tab.waiting_claude_session_id = Some(was.clone());
+                if tab.claude_session_id.as_ref() != Some(was) && !shown.contains(was) {
+                    match &tab.waiting_claude_session_id {
+                        None => tab.waiting_claude_session_id = Some(was.clone()),
+                        Some(waiting) if waiting != was => {
+                            displaced.push((at, was.clone(), tab.clone()));
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
             if unmatched.contains(&at) {
@@ -1275,12 +1467,25 @@ impl Mover {
                     if status.daemon_pid != 0 {
                         unsure.push(tab_name(tab));
                     }
-                    tab.waiting_claude_session_id.get_or_insert(id);
+                    match &tab.waiting_claude_session_id {
+                        None => tab.waiting_claude_session_id = Some(id),
+                        Some(waiting) if *waiting != id => {
+                            displaced.push((at, id, tab.clone()));
+                        }
+                        Some(_) => {}
+                    }
                 }
             } else if tab.waiting_claude_session_id.is_none() {
                 tab.waiting_claude_session_id = tab.claude_session_id.clone();
             }
         }
+        for (at, id, proto) in displaced {
+            push_displaced(&mut saved, at, &id, proto);
+        }
+        if !saved.valid() {
+            return Err("the copy would not be accepted".into());
+        }
+        (self.env.fault)().map_err(|e| text(&e))?;
         crate::store::write(target, &saved).map_err(|e| text(&e))?;
         let back = fs::read(target).map_err(|e| text(&e))?;
         if serde_json::from_slice::<Saved>(&back).ok().as_ref() != Some(&saved) {
@@ -1336,7 +1541,7 @@ impl Mover {
             return Ok(Some(failed_before(error)));
         }
         if let Err(error) = self.copy_profiles(state, true) {
-            self.reset();
+            let _ = self.reset();
             return Ok(Some(failed_before(error)));
         }
         self.point(Step::CopyProfiles, Edge::After)?;
@@ -1351,13 +1556,21 @@ impl Mover {
         if let Err(error) = self.enter(state, Step::SetAside, progress)? {
             return Ok(Some(failed_before(error)));
         }
+        // A window that is open now has the complete file in its memory, and
+        // writes it again when the user goes on.
+        let found = self.find();
+        if found.processes.is_none() || found.window_may_run() {
+            let _ = self.reset();
+            return Ok(Some(self.first_screen()));
+        }
         let bytes = fs::read(&self.env.old.file).unwrap_or_default();
         if state.source_sha256.as_deref() != Some(sha(&bytes).as_str()) {
             // It was written after step 4: all again.
-            self.reset();
+            let _ = self.reset();
             return Ok(Some(self.first_screen()));
         }
         let copy = || -> io::Result<PathBuf> {
+            (self.env.fault)()?;
             let folder = self.env.data.join("original");
             private_folder(&folder)?;
             let copy = free_name(&folder.join(format!("workspaces-{}.json", self.millis())));
@@ -1365,13 +1578,13 @@ impl Mover {
             if fs::read(&copy)? != bytes {
                 return Err(io::Error::other("the copy is different from the original"));
             }
-            sync_folder(&folder)?;
+            self.sync(&folder)?;
             Ok(copy)
         };
         let copy = match copy() {
             Ok(copy) => copy,
             Err(error) => {
-                self.reset();
+                let _ = self.reset();
                 return Ok(Some(failed_before(error)));
             }
         };
@@ -1383,15 +1596,37 @@ impl Mover {
             sha256: sha(&bytes),
         });
         if let Err(error) = self.save(state) {
-            self.reset();
+            let _ = self.reset();
             return Ok(Some(failed_before(error)));
         }
         self.point(Step::SetAside, Edge::Noted)?;
-        if let Err(error) =
-            rename_new(&self.env.old.file, &set_aside).and_then(|()| sync_folder(folder))
-        {
-            self.reset();
+        if let Err(error) = self.rename(&self.env.old.file, &set_aside) {
+            // Nothing was renamed.
+            let _ = self.reset();
             return Ok(Some(failed_before(error)));
+        }
+        if let Err(error) = self.sync(folder) {
+            // The rename worked: the file is aside, and the state says so.
+            return Ok(Some(match self.restore(state)? {
+                Some(screen) => screen,
+                None => failed_before(error),
+            }));
+        }
+        // A window that wrote between the read and the rename.
+        if read_checked(&set_aside, &sha(&bytes)).is_none() {
+            if !self.env.old.file.exists() {
+                let back = self
+                    .rename(&set_aside, &self.env.old.file)
+                    .and_then(|()| self.sync(folder));
+                if let Err(error) = back {
+                    return Ok(Some(failed_after(error)));
+                }
+                let _ = self.reset();
+                return Ok(Some(self.first_screen()));
+            }
+            return Ok(Some(failed_after(
+                "the old file changed while it was set aside",
+            )));
         }
         self.point(Step::SetAside, Edge::After)?;
         Ok(None)
@@ -1412,6 +1647,16 @@ impl Mover {
                 return self.back_to_commit(state, progress);
             }
             return Ok(window_is_open(&found));
+        }
+        // Rule 2 of 4.1: it is seen before the stop, not after it.
+        if self.file().exists() {
+            if state.again {
+                return self.back_to_commit(state, progress);
+            }
+            return match self.restore(state)? {
+                Some(screen) => Ok(screen),
+                None => Ok(Screen::OwnFileAppeared),
+            };
         }
         enum Difference {
             None,
@@ -1480,7 +1725,7 @@ impl Mover {
     /// Nothing was stopped, and nothing will be in this call.
     fn not_sent(&mut self, state: &mut State, reason: String, _: &mut Listener) -> Flow {
         if state.again {
-            let _ = fs::remove_file(self.next_file());
+            let _ = self.settle_next(state);
             state.processes.clear();
             state.step = Step::Commit;
             let _ = self.save(state);
@@ -1495,6 +1740,11 @@ impl Mover {
     /// Step 9b: the list is on the disk before `Shutdown` goes out.
     fn stop_send(&mut self, state: &mut State, progress: &mut Listener) -> Flow {
         if state.hangard.is_none() {
+            if state.again {
+                if let Err(error) = self.take_next(state) {
+                    return Ok(failed_after(error));
+                }
+            }
             return self.stop_rush(state, progress);
         }
         if let Err(error) = self.enter(state, Step::StopSend, progress)? {
@@ -1528,13 +1778,23 @@ impl Mover {
             })
             .collect();
         state.stop_accepted = false;
+        state.stop_unanswered = false;
         if let Err(error) = self.save(state) {
             state.processes.clear();
             return self.not_sent(state, error.to_string(), progress);
         }
         let pid = state.hangard.map_or(0, |id| id.pid);
-        match self.shutdown() {
+        // As soon as the bytes are out it is noted: a crash while the answer
+        // is awaited must not restore the file.
+        let mut out = state.clone();
+        out.stop_unanswered = true;
+        let sent = self.shutdown(&mut || {
+            let _ = self.save(&out);
+        });
+        state.stop_unanswered = matches!(sent, Sent::Unanswered | Sent::Accepted);
+        match sent {
             Sent::Accepted => {
+                state.stop_unanswered = false;
                 state.stop_accepted = true;
                 // Without this note the next start waits for a gone hangard.
                 let _ = self.save(state);
@@ -1542,11 +1802,13 @@ impl Mover {
             Sent::Unanswered => {}
             Sent::Nothing(reason) if self.started(pid).is_some() => {
                 state.processes.clear();
+                state.stop_unanswered = false;
                 return self.not_sent(state, reason, progress);
             }
             Sent::Nothing(_) => {}
             Sent::Refused(reason) => {
                 state.processes.clear();
+                state.stop_unanswered = false;
                 return self.not_sent(state, reason, progress);
             }
         }
@@ -1554,7 +1816,7 @@ impl Mover {
         self.stop_wait(state, progress)
     }
 
-    fn shutdown(&self) -> Sent {
+    fn shutdown(&self, written: &mut dyn FnMut()) -> Sent {
         let stream = match crate::peer::connect(&self.env.old.daemon_socket) {
             Ok(stream) => stream,
             Err(error) => return Sent::Nothing(error.to_string()),
@@ -1568,11 +1830,9 @@ impl Mover {
         match ready {
             Ok(0) => return Sent::Nothing("nothing was written".into()),
             Err(error) => return Sent::Nothing(error.to_string()),
-            Ok(written) => {
-                if to
-                    .write_all(&b"{\"op\":\"shutdown\"}\n"[written..])
-                    .is_err()
-                {
+            Ok(first) => {
+                written();
+                if to.write_all(&b"{\"op\":\"shutdown\"}\n"[first..]).is_err() {
                     return Sent::Unanswered;
                 }
             }
@@ -1670,20 +1930,17 @@ impl Mover {
         if let Err(error) = self.enter(state, Step::StopWait, progress)? {
             return Ok(failed_after(error));
         }
-        // The tabs of the second round are in the file from here on.
-        if state.again && self.next_file().exists() {
-            state.incoming_sha256 = sha_file(&self.next_file());
-            if let Err(error) = self
-                .save(state)
-                .and_then(|()| fs::rename(self.next_file(), self.incoming_file()))
-            {
-                return Ok(failed_after(error));
-            }
-        }
         if !self.gone_within(&state.processes, STOP_WAIT) {
             self.end_left(state);
             if !self.gone_within(&state.processes, KILL_WAIT) {
                 return Ok(Screen::StillStopping);
+            }
+        }
+        // The tabs of the second round are in the file from the moment that
+        // their hangard is gone, not before: it may still be stopping.
+        if state.again {
+            if let Err(error) = self.take_next(state) {
+                return Ok(failed_after(error));
             }
         }
         // Rounded up: what was written in the same millisecond is not later.
@@ -1745,14 +2002,34 @@ impl Mover {
             if count > 0 {
                 return self.check_again(state, pid, &status.clone(), false, progress);
             }
-            // It has no tab: nothing is lost when it stops.
-            let gone = matches!(self.shutdown(), Sent::Accepted | Sent::Unanswered)
+            // It has no tab: nothing is lost when it stops. A tab that came
+            // meanwhile is looked for once more, directly before.
+            self.point(Step::Commit, Edge::Noted)?;
+            let now = self.find();
+            if now.processes.is_none() || now.window_may_run() {
+                return Ok(opened);
+            }
+            match status_of(&now) {
+                Some((same, status)) if same == pid => {
+                    if live(status).count() > 0 {
+                        return self.check_again(state, pid, &status.clone(), false, progress);
+                    }
+                }
+                _ if daemon_lives(&now) => return Ok(opened),
+                _ => {}
+            }
+            let gone = matches!(self.shutdown(&mut || {}), Sent::Accepted | Sent::Unanswered)
                 && self.hangard_gone(pid);
             if !gone {
                 return Ok(opened);
             }
         }
-        if state.incoming_sha256 != sha_file(&self.incoming_file()) {
+        // A file at the old place with something that `incoming/` lacks.
+        if let Some(screen) = self.second_round_for_file(state, progress)? {
+            return Ok(screen);
+        }
+        let sum = sha_file(&self.incoming_file());
+        if sum != state.incoming_sha256 && sum != state.next_sha256 {
             return Ok(failed_after("the new file is not the one that was checked"));
         }
         if let Err(error) = self.copy_profiles(state, false) {
@@ -1761,14 +2038,21 @@ impl Mover {
         if let Err(error) = self.save(state) {
             return Ok(failed_after(error));
         }
-        match rename_new(&self.incoming_file(), &self.file()) {
+        // The copy can take long: a Hangar may have been opened meanwhile.
+        self.point(Step::Commit, Edge::Noted)?;
+        let found = self.find();
+        if found.processes.is_none() || found.window_may_run() || daemon_lives(&found) {
+            let count = status_of(&found).map_or(0, |(_, status)| live(status).count());
+            return Ok(Screen::HangarOpened { tabs: count });
+        }
+        match self.rename(&self.incoming_file(), &self.file()) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return Ok(Screen::OwnFileAppeared)
             }
             Err(error) => return Ok(failed_after(error)),
         }
-        if let Err(error) = sync_folder(&self.env.data) {
+        if let Err(error) = self.sync(&self.env.data) {
             return Ok(failed_after(error));
         }
         self.point(Step::Commit, Edge::After)?;
@@ -1777,6 +2061,40 @@ impl Mover {
             return Ok(failed_after(error));
         }
         Ok(report(state))
+    }
+
+    /// The old place holds a file with a tab, a pin or a conversation that the
+    /// new file lacks: a second round adds it, and the user confirms.
+    fn second_round_for_file(
+        &mut self,
+        state: &mut State,
+        progress: &mut Listener,
+    ) -> Result<Option<Screen>, Halt> {
+        let Ok(bytes) = fs::read(self.incoming_file()) else {
+            return Ok(None);
+        };
+        let Some(theirs) = self.newer_at_old_place(&bytes) else {
+            return Ok(None);
+        };
+        let Some(mut ours) = parse(&bytes) else {
+            return Ok(None);
+        };
+        merge(&mut ours, &theirs);
+        let written = (self.env.fault)()
+            .and_then(|()| crate::store::write(&self.next_file(), &ours).map_err(io::Error::other));
+        if let Err(error) = written {
+            return Ok(Some(failed_after(error)));
+        }
+        state.again = true;
+        state.hangard = None;
+        state.sessions.clear();
+        state.unsure.clear();
+        state.processes.clear();
+        state.stop_accepted = false;
+        state.stop_unanswered = false;
+        state.next_sha256 = sha_file(&self.next_file());
+        let checked = Checked::default();
+        Ok(Some(self.ask_to_confirm(state, checked, false, progress)?))
     }
 
     fn hangard_gone(&self, pid: u32) -> bool {
@@ -1814,30 +2132,55 @@ impl Mover {
             }
         }
         self.point(Step::Restore, Edge::After)?;
-        self.reset();
+        if let Err(error) = self.reset() {
+            return Ok(Some(failed_after(error)));
+        }
         Ok(None)
     }
 
+    /// The old file is to come back, and a file may stand in its place now. A
+    /// newer one is never put aside for an older one.
     fn put_back(&self, original: &Original) -> io::Result<()> {
         let file = &self.env.old.file;
         if read_checked(file, &original.sha256).is_some() {
             return Ok(());
         }
         let folder = file.parent().unwrap_or(Path::new("."));
+        let aside = read_checked(&original.set_aside, &original.sha256);
+        if let Some(theirs) = fs::read(file).ok().and_then(|bytes| parse(&bytes)) {
+            // The restore was done before: the file is the one that Hangar uses.
+            if aside.is_none() && !original.set_aside.exists() {
+                return Ok(());
+            }
+            let old = aside
+                .clone()
+                .or_else(|| read_checked(&original.copy, &original.sha256))
+                .and_then(|bytes| parse(&bytes))
+                .ok_or_else(|| io::Error::other("the copy of the old file is lost"))?;
+            if holds(&theirs, &old) {
+                return Ok(());
+            }
+            if !holds(&old, &theirs) {
+                return Err(io::Error::other(
+                    "the file of Hangar and the one that was set aside each have something that the other lacks",
+                ));
+            }
+        }
         if fs::symlink_metadata(file).is_ok() {
             let name = format!("{FILE}.{}-{}", self.env.old_cli(), self.millis() / 1000);
-            rename_new(file, &free_name(&folder.join(name)))?;
+            self.rename(file, &free_name(&folder.join(name)))?;
         }
-        if read_checked(&original.set_aside, &original.sha256).is_some() {
-            rename_new(&original.set_aside, file)?;
+        if aside.is_some() {
+            self.rename(&original.set_aside, file)?;
         } else {
             let bytes = read_checked(&original.copy, &original.sha256)
                 .ok_or_else(|| io::Error::other("the copy of the old file is lost"))?;
             let part = free_name(&folder.join(format!("{FILE}.restoring")));
+            (self.env.fault)()?;
             write_new(&part, &bytes)?;
-            rename_new(&part, file)?;
+            self.rename(&part, file)?;
         }
-        sync_folder(folder)
+        self.sync(folder)
     }
 
     // ----- profiles ------------------------------------------------------
@@ -1884,6 +2227,7 @@ impl Mover {
             return Err("there is not enough free space".into());
         }
         for one in plan {
+            (self.env.fault)().map_err(text)?;
             one.run(&mut state.copied).map_err(text)?;
         }
         Ok(())
@@ -2029,19 +2373,163 @@ fn tab_name(tab: &SavedTab) -> String {
     tab.session_name.clone().or_else(folder).unwrap_or_default()
 }
 
-/// The names and ids of a file.
-fn ids_of(bytes: &[u8]) -> Vec<(String, String)> {
-    let Ok(saved) = serde_json::from_slice::<Saved>(bytes) else {
+/// The conversations of a file, as the tabs name them.
+fn ids_of(bytes: &[u8]) -> Vec<Conversation> {
+    let Some(saved) = parse(bytes) else {
         return Vec::new();
     };
-    tabs(&saved)
-        .flat_map(|(_, tab)| {
-            [&tab.claude_session_id, &tab.waiting_claude_session_id]
-                .into_iter()
-                .flatten()
-                .map(|id| (tab_name(tab), id.clone()))
+    let desks = std::iter::once(&saved.active).chain(&saved.inactive);
+    desks
+        .flat_map(|desk| {
+            desk.workspaces.iter().flat_map(move |w| {
+                w.tabs.iter().flat_map(move |tab| {
+                    [&tab.claude_session_id, &tab.waiting_claude_session_id]
+                        .into_iter()
+                        .flatten()
+                        .map(move |id| Conversation {
+                            tab_id: tab.tab_id.clone(),
+                            name: tab_name(tab),
+                            profile: desk.profile.id.clone(),
+                            id: id.clone(),
+                            answer: Resume::Unknown,
+                        })
+                })
+            })
         })
         .collect()
+}
+
+fn parse(bytes: &[u8]) -> Option<Saved> {
+    serde_json::from_slice(bytes).ok()
+}
+
+fn tab_key(tab: &SavedTab) -> String {
+    tab.tab_id.clone().unwrap_or_else(|| {
+        format!(
+            "folder:{}",
+            tab.folder.clone().unwrap_or_default().display()
+        )
+    })
+}
+
+/// What a file says that is worth keeping: the conversations, the tabs that
+/// have one or a name or a pin, and the pins. A blank tab says nothing.
+fn items(saved: &Saved) -> HashSet<String> {
+    let mut all = HashSet::new();
+    for (_, tab) in tabs(saved) {
+        let key = tab_key(tab);
+        let ids = [&tab.claude_session_id, &tab.waiting_claude_session_id];
+        let ids: Vec<&String> = ids.into_iter().flatten().collect();
+        all.extend(ids.iter().map(|id| format!("id {id}")));
+        if tab.pinned {
+            all.insert(format!("pin {key}"));
+        }
+        if tab.pinned || !ids.is_empty() || tab.session_name.is_some() {
+            all.insert(format!("tab {key}"));
+        }
+        if let Some(name) = &tab.session_name {
+            all.insert(format!("name {key} {name}"));
+        }
+    }
+    all
+}
+
+/// `a` has everything that `b` says.
+fn holds(a: &Saved, b: &Saved) -> bool {
+    items(b).is_subset(&items(a))
+}
+
+/// An id that has no place in its tab: a tab of its own, with the same folder,
+/// at the end of the same workspace.
+fn push_displaced(saved: &mut Saved, at: TabRef, id: &str, proto: SavedTab) {
+    let mut tab = proto;
+    tab.tab_id = None;
+    tab.pinned = false;
+    tab.resume_pending = false;
+    tab.claude_session_id = None;
+    tab.waiting_claude_session_id = Some(id.to_owned());
+    let desk = match at.desk {
+        0 => &mut saved.active,
+        n => &mut saved.inactive[n - 1],
+    };
+    desk.workspaces[at.workspace].tabs.push(tab);
+}
+
+/// Adds to `target` what `newer` says that it lacks: its tabs, its pins, its
+/// names and its conversations. Nothing of `target` is dropped.
+fn merge(target: &mut Saved, newer: &Saved) {
+    let mut displaced: Vec<(TabRef, String, SavedTab)> = Vec::new();
+    for (at, tab) in tabs(newer) {
+        let key = tab_key(tab);
+        let ids = [&tab.claude_session_id, &tab.waiting_claude_session_id];
+        if !tab.pinned && tab.session_name.is_none() && ids.iter().all(|id| id.is_none()) {
+            continue;
+        }
+        if let Some((place, mine)) = tabs_mut(target).find(|(_, mine)| tab_key(mine) == key) {
+            mine.pinned |= tab.pinned;
+            if tab.session_name.is_some() {
+                mine.session_name.clone_from(&tab.session_name);
+            }
+            let theirs = [&tab.claude_session_id, &tab.waiting_claude_session_id];
+            let lacks = theirs.iter().flat_map(|id| id.iter()).any(|id| {
+                ![&mine.claude_session_id, &mine.waiting_claude_session_id]
+                    .contains(&&Some(id.clone()))
+            });
+            if lacks {
+                let first = tab
+                    .claude_session_id
+                    .clone()
+                    .or(tab.waiting_claude_session_id.clone());
+                let second = tab
+                    .waiting_claude_session_id
+                    .clone()
+                    .or(tab.claude_session_id.clone());
+                let mut gone: Vec<String> =
+                    [&mine.claude_session_id, &mine.waiting_claude_session_id]
+                        .into_iter()
+                        .flatten()
+                        .filter(|id| Some(*id) != first.as_ref() && Some(*id) != second.as_ref())
+                        .cloned()
+                        .collect();
+                gone.dedup();
+                mine.claude_session_id = first;
+                mine.waiting_claude_session_id = second;
+                for id in gone {
+                    displaced.push((place, id, mine.clone()));
+                }
+            }
+            continue;
+        }
+        let desk = if at.desk <= target.inactive.len() {
+            at.desk
+        } else {
+            0
+        };
+        let name = newer_workspace(newer, at).name.clone();
+        let into = match desk {
+            0 => &mut target.active,
+            n => &mut target.inactive[n - 1],
+        };
+        let space = into.workspaces.iter().position(|w| w.name == name);
+        let space = space.unwrap_or_else(|| {
+            let mut made = newer_workspace(newer, at).clone();
+            made.tabs.clear();
+            into.workspaces.push(made);
+            into.workspaces.len() - 1
+        });
+        into.workspaces[space].tabs.push(tab.clone());
+    }
+    for (at, id, proto) in displaced {
+        push_displaced(target, at, &id, proto);
+    }
+}
+
+fn newer_workspace(saved: &Saved, at: TabRef) -> &SavedWorkspace {
+    let desk = match at.desk {
+        0 => &saved.active,
+        n => &saved.inactive[n - 1],
+    };
+    &desk.workspaces[at.workspace]
 }
 
 /// Every tab, numbered as `old_install` numbers them.
@@ -2274,7 +2762,12 @@ fn plan_copy(
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (from, to) = (entry.path(), to.join(entry.file_name()));
-        let found = fs::symlink_metadata(&from)?;
+        let found = match fs::symlink_metadata(&from) {
+            Ok(found) => found,
+            // A temporary file that went away between the listing and now.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         let there = fs::symlink_metadata(&to).is_ok();
         if found.is_dir() {
             private_folder(&to)?;
@@ -2316,7 +2809,10 @@ impl Planned {
         name.push(".part");
         let part = free_name(Path::new(&name));
         // A clone on APFS.
-        fs::copy(&self.from, &part)?;
+        match fs::copy(&self.from, &part) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        };
         File::open(&part)?.sync_all()?;
         let same = compare(&part, &self.from)?;
         // A transcript can grow while it is copied.
