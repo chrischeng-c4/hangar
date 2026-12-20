@@ -56,12 +56,18 @@ server = socket.socket(socket.AF_UNIX)
 (root / "rpc.sock").unlink(missing_ok=True)
 server.bind(str(root / "rpc.sock"))
 server.listen()
-server.settimeout(60)
+# A signal that arrives just before a blocking accept is handled only after
+# it: wake up often.
+server.settimeout(0.1)
+until = time.monotonic() + 60
 note("started")
 prepared = False
 refusals = 0
-while True:
-    client, _ = server.accept()
+while time.monotonic() < until:
+    try:
+        client, _ = server.accept()
+    except socket.timeout:
+        continue
     with client:
         client.settimeout(5)
         line = client.makefile("rb").readline()
@@ -88,7 +94,9 @@ while True:
             reply.update(config.get("status", {}))
             if refusals:
                 reply.update(config.get("status_after_refusal", {}))
-        elif protocol != 2 or request.get("pid") != pid:
+        elif protocol != 2:
+            reply = {"ok": False, "error": "unknown op"}
+        elif request.get("pid") != pid:
             reply["ok"] = False
         elif op == "prepare_upgrade":
             # "busy" is how many times it is not idle yet; -1 is for ever.

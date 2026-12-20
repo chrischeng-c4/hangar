@@ -60,7 +60,7 @@ rush 0.7.0 ends with code 2 on an unknown option. The app passes `--import-state
 
 ### 1.4 While both exist
 
-- The old rush daemon **does not end with the old hangard**. Nothing in 0.6.2 stops it, and a daemon without `build` and `protocol_version` in `status` (protocol 1, "old", not an error; v0.3.3 and later have protocol 2) knows no request to stop. Section 4.5 says who stops it.
+- The old rush daemon **does not end with the old hangard**. Nothing in 0.6.2 stops it, and a daemon without `build` and `protocol_version` in `status` (protocol 1, "old", not an error; a daemon with protocol 2 says so in `build.protocol_version`, as 0.3.2 and later do) knows no request to stop. Section 4.5 says who stops it.
 - Old and new daemon may run at the same time in different runtime folders. They never share a state folder. The limit for heavy commands then counts twice, so the time is kept short.
 - The shims of old tabs are links to `~/.local/bin/rush`. After the install they run the new rush with the old set and the old daemon. This must keep working, from `/tmp/hangar-rush-<uid>` too.
 - Nobody removes `/tmp/hangar-rush-<uid>` while an old tab runs.
@@ -359,13 +359,13 @@ It does not end with hangard. Rusterm stops it in step 10, after hangard is gone
 
 1. The old hangard is gone, so it cannot start the daemon again. All old tabs are gone, because a write in progress is not waited for.
 2. No other program uses it: `status` shows no running command, and no process outside the old tabs has the old runtime folder as `RUSH_DAEMON_DIR`. A field of `status` that is missing counts as a running command. Only processes of this user are looked at, not the daemon itself and what it started.
-   - "Cannot be read" means that the read fails for a process that **still lives** (it is tried five times, because a process that changes its program fails for a moment), or that the list of processes cannot be read. Then the daemon counts as used.
+   - "Cannot be read" means that the read fails for a process that **still lives** (it is tried for a second, because a process that changes its program or ends fails for a moment), or that the list of processes cannot be read. Then the daemon counts as used.
    - macOS **hides the environment of its own programs** (`/bin/zsh`, `/bin/sleep` and others), without an error. Measured on 2026-12-20: about 600 of 1000 processes of the user. Were that "cannot be read", the daemon would never be stopped and nothing would ever be imported. A hidden environment therefore says nothing, and the processes are counted. The count is in the reason when the daemon stays, and in the log in every case.
    - A process with a hidden environment still counts when its arguments hold the old folder. One that hangs below a program with the old folder is covered, because that program counts.
    - Of an environment only `RUSH_DAEMON_DIR` is kept. Nothing else is recorded or printed, because it can hold secrets.
    - What can slip through: a system program without a readable parent that only has the folder in its environment. Its later commands run without the daemon: they work, without telemetry and without the limit.
 3. Rusterm connects to the old `rpc.sock` and reads the process id of the other side (`LOCAL_PEERPID`). It must be equal to `daemon_pid` in `status` and to `daemon.pid`, and the process must belong to the same user.
-4. Protocol 2 (v0.3.3 and later): `prepare_upgrade` and `shutdown_for_upgrade` with the process id. They need 10 s without work. If they fail, and always for protocol 1: `SIGTERM`. Never `SIGKILL`. The program file is not compared.
+4. Protocol 2 (`build.protocol_version` in `status`; the version number is not looked at, and 0.3.2 has it too): `prepare_upgrade` and `shutdown_for_upgrade` with the process id. They need 10 s without work, so an answer `busy` is asked again for up to 15 s. If they still fail, or fail for another reason, `status` is asked once more, and with no running command: `SIGTERM`. Protocol 1, which has no `build`, is the usual case on the Macs that are moved: always `SIGTERM`. Never `SIGKILL`. The program file is not compared.
 5. Rusterm waits until the process is gone and `daemon.lock` is free. Then the new daemon starts and imports.
 
 If one of these does not match, **no signal is sent**. The old daemon stays, the new one starts with an empty state, and the last screen says it. rush measured step 4 for protocol 1 in a temporary folder: it ended in about 0.1 s and the counters were saved.

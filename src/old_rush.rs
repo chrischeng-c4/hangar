@@ -38,8 +38,10 @@ const IMPORTS_SINCE: [u64; 3] = [0, 7, 1];
 /// Counters that are this much newer than the state were written by a daemon
 /// that keeps no state.
 const LATER: Duration = Duration::from_secs(60);
+/// The pause before a daemon that is not idle is asked again.
+const ASK_AGAIN: Duration = Duration::from_millis(500);
 /// How often a process that lives and cannot be read is tried.
-const READS: u32 = 5;
+const READS: u32 = 20;
 
 /// What became of the old rush daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,7 +167,7 @@ fn read_launch(table: &dyn Table, pid: u32) -> Result<Option<Launch>, ()> {
         if table.one(pid).is_none() {
             return Ok(None);
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(50));
     }
     Err(())
 }
@@ -260,17 +262,19 @@ fn try_stop(dir: &Path, table: &dyn Table, waits: Waits, hidden: &mut usize) -> 
     }
     unused(dir, pid, table, hidden)?;
 
-    let asked = status["build"]["protocol_version"] == 2 && {
-        let deadline = Instant::now() + waits.answer;
-        let accepts = |op: &str| {
-            ask(dir, &json!({"op": op, "pid": pid}), deadline)
-                .ok()
-                .flatten()
-                .is_some_and(|(from, reply)| from == pid && reply["ok"] == true)
-        };
-        // It refuses when it was not idle for 10 s.
-        accepts("prepare_upgrade") && accepts("shutdown_for_upgrade")
-    };
+    let mut asked = false;
+    if status["build"]["protocol_version"] == 2 {
+        asked = ask_to_stop(dir, pid, waits);
+        if !asked {
+            // The wait was long enough for a new command to start.
+            let deadline = Instant::now() + waits.answer;
+            match ask(dir, &json!({"op": "status"}), deadline)? {
+                None => return Ok(()),
+                Some((from, now)) if from == pid && idle(&now) => {}
+                Some(_) => return Err("it runs commands".into()),
+            }
+        }
+    }
     let same = || {
         table
             .one(pid)
@@ -292,6 +296,34 @@ fn try_stop(dir: &Path, table: &dyn Table, waits: Waits, hidden: &mut usize) -> 
         thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+/// Asks a daemon of protocol 2 to stop by its own request. It refuses while it
+/// was not idle for 10 s, so it is asked again for a limited time. `false` when
+/// it does not take the request.
+fn ask_to_stop(dir: &Path, pid: u32, waits: Waits) -> bool {
+    let until = Instant::now() + waits.idle;
+    loop {
+        let deadline = Instant::now() + waits.answer;
+        let reply = |op: &str| {
+            ask(dir, &json!({"op": op, "pid": pid}), deadline)
+                .ok()
+                .flatten()
+                .filter(|(from, _)| *from == pid)
+                .map_or(Value::Null, |(_, reply)| reply)
+        };
+        let mut answer = reply("prepare_upgrade");
+        if answer["ok"] == true {
+            answer = reply("shutdown_for_upgrade");
+            if answer["ok"] == true {
+                return true;
+            }
+        }
+        if answer["error"] != "busy" || Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(ASK_AGAIN);
+    }
 }
 
 /// Whether `status` shows that no command runs. What it does not say counts
@@ -344,7 +376,8 @@ fn unused(dir: &Path, daemon: u32, table: &dyn Table, hidden: &mut usize) -> Res
             Ok(None) => continue,
             Err(()) => {
                 user.get_or_insert(format!(
-                    "process {pid} cannot be read, so it may use the folder"
+                    "process {pid} ({}) cannot be read, so it may use the folder",
+                    process.name
                 ));
                 continue;
             }
@@ -424,7 +457,9 @@ fn exchange(stream: &UnixStream, request: &Value, deadline: Instant) -> io::Resu
     let mut from = BufReader::new(stream).take(ANSWER_LIMIT);
     let mut line = Vec::new();
     while !line.ends_with(b"\n") {
-        stream.set_read_timeout(Some(left()?))?;
+        // This fails when the daemon has already closed the connection. A read
+        // does not block then.
+        let _ = stream.set_read_timeout(Some(left()?));
         let buffer = from.fill_buf()?;
         if buffer.is_empty() {
             return Err(io::ErrorKind::UnexpectedEof.into());
