@@ -1066,14 +1066,8 @@ fn a_failed_write_sends_no_stop() {
     });
     let screen = drive(&mut sim.mover());
     fs::set_permissions(sim.data(), fs::Permissions::from_mode(0o700)).unwrap();
-    // The state could not be written back to idle: that is said, too.
-    assert!(
-        matches!(
-            screen,
-            Screen::FailedBefore { .. } | Screen::FailedAfter { .. }
-        ),
-        "{screen:?}"
-    );
+    // The file is back and `idle` cannot be written: the tabs were not moved.
+    assert!(matches!(screen, Screen::FailedBefore { .. }), "{screen:?}");
     assert_eq!(sim.world().stops_received, 0);
     assert_eq!(fs::read(sim.old_file()).unwrap(), before);
 }
@@ -2341,23 +2335,40 @@ fn a_tab_that_appears_at_the_last_check_of_the_second_round_is_moved_too() {
 
 // ----- the review of the data: a newer file never loses without a word -------
 
-/// Every tab that says something, every pin and every conversation of a file.
+/// Every tab that says something, every pin, name, setting and conversation,
+/// and every workspace with its name and pin. A tab is known by its conversation
+/// when it has one, as Rusterm matches it.
 fn items(document: &Value) -> BTreeSet<String> {
     let mut all = BTreeSet::new();
     let desks =
         std::iter::once(document).chain(document["inactive"].as_array().into_iter().flatten());
     for desk in desks {
         for space in desk["workspaces"].as_array().into_iter().flatten() {
+            if let Some(name) = space["name"].as_str() {
+                all.insert(format!("ws {name}"));
+                if space["pinned"].as_bool() == Some(true) {
+                    all.insert(format!("wspin {name}"));
+                }
+            }
             for tab in space["tabs"].as_array().into_iter().flatten() {
                 let ids = ["claude_session_id", "waiting_claude_session_id"];
                 let ids: Vec<&str> = ids.iter().filter_map(|key| tab[*key].as_str()).collect();
-                let key = tab["tab_id"].as_str().unwrap_or("?");
+                let key = ids
+                    .first()
+                    .map_or_else(|| tab["tab_id"].as_str().unwrap_or("?"), |id| *id);
                 let pinned = tab["pinned"].as_bool() == Some(true);
+                let named = tab["session_name"].is_string();
                 all.extend(ids.iter().map(|id| format!("id {id}")));
                 if pinned {
                     all.insert(format!("pin {key}"));
                 }
-                if pinned || !ids.is_empty() || tab["session_name"].is_string() {
+                if named {
+                    all.insert(format!("named {key}"));
+                }
+                if tab["auth_source"].is_string() {
+                    all.insert(format!("setting {key}"));
+                }
+                if pinned || !ids.is_empty() || named {
                     all.insert(format!("tab {key}"));
                 }
             }
@@ -2373,30 +2384,143 @@ fn items_of(path: &Path) -> BTreeSet<String> {
     serde_json::from_slice(&bytes).map_or_else(|_| BTreeSet::new(), |value| items(&value))
 }
 
-/// Hangar is opened, used and closed: a new pinned tab with a conversation. It
-/// writes a complete file when it has one, and otherwise only what is new.
+/// What the user does in the old app. Each of them writes a complete file, as
+/// Hangar 0.6.2 does when it is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Use {
+    /// A new pinned tab with a conversation.
+    Add,
+    /// A tab gets a name.
+    Rename,
+    /// `/clear`: a new id in the same tab.
+    Clear,
+    /// A pin is removed.
+    Unpin,
+    /// A tab moves to another workspace.
+    Move,
+    /// A workspace is added and another one is renamed and pinned.
+    Workspaces,
+    /// The tabs of a workspace change places.
+    Reorder,
+    /// A 0.3.0 hangard: the same tabs, new random `tab_id`s.
+    NewIds,
+    /// A fresh file with only the tabs that were attached: no pin, no name.
+    Fresh,
+}
+
+const USES: [Use; 9] = [
+    Use::Add,
+    Use::Rename,
+    Use::Clear,
+    Use::Unpin,
+    Use::Move,
+    Use::Workspaces,
+    Use::Reorder,
+    Use::NewIds,
+    Use::Fresh,
+];
+
 fn use_hangar(sim: &Sim) {
+    use_hangar_as(sim, Use::Add);
+}
+
+fn use_hangar_as(sim: &Sim, how: Use) {
     let mut document = fs::read(sim.old_file())
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(|value| !value["workspaces"].as_array().is_none_or(Vec::is_empty))
+        .or_else(|| {
+            fs::read(sim.aside())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        })
         .unwrap_or_else(|| {
             json!({ "version": 2, "selected": 0, "font_size": 15.0, "workspaces": [
                 { "name": "first", "folder": sim.work(), "selected": 0, "tabs": [] }
             ] })
         });
-    document["workspaces"][0]["tabs"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "tab_id": "h", "folder": sim.work(), "pinned": true,
-            "claude_session_id": conversation(8), "session_name": "by-hangar"
-        }));
+    let work = sim.work();
+    match how {
+        Use::Add => {
+            document["workspaces"][0]["tabs"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "tab_id": "h", "folder": work, "pinned": true,
+                    "claude_session_id": conversation(8), "session_name": "by-hangar"
+                }));
+            sim.transcript(8);
+        }
+        Use::Rename => {
+            for space in document["workspaces"].as_array_mut().unwrap() {
+                for tab in space["tabs"].as_array_mut().unwrap() {
+                    if tab["claude_session_id"].is_string() {
+                        tab["session_name"] = "renamed-in-hangar".into();
+                    }
+                }
+            }
+        }
+        Use::Clear => {
+            document["workspaces"][0]["tabs"][0]["claude_session_id"] = conversation(8).into();
+            sim.transcript(8);
+        }
+        Use::Unpin => {
+            for space in document["workspaces"].as_array_mut().unwrap() {
+                for tab in space["tabs"].as_array_mut().unwrap() {
+                    tab["pinned"] = json!(false);
+                }
+            }
+        }
+        Use::Move => {
+            let tab = document["workspaces"][0]["tabs"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+            document["workspaces"][1]["tabs"]
+                .as_array_mut()
+                .unwrap()
+                .push(tab);
+        }
+        Use::Workspaces => {
+            document["workspaces"][1]["name"] = "renamed-ws".into();
+            document["workspaces"][1]["pinned"] = json!(true);
+            document["workspaces"].as_array_mut().unwrap().push(
+                json!({ "name": "added-ws", "folder": work, "selected": 0, "tabs": [
+                    { "tab_id": "w", "folder": work }
+                ] }),
+            );
+        }
+        Use::Reorder => {
+            document["workspaces"][0]["tabs"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+        }
+        Use::NewIds => {
+            let mut n = 0;
+            for space in document["workspaces"].as_array_mut().unwrap() {
+                for tab in space["tabs"].as_array_mut().unwrap() {
+                    n += 1;
+                    tab["tab_id"] = format!("random-{n}").into();
+                }
+            }
+        }
+        Use::Fresh => {
+            for space in document["workspaces"].as_array_mut().unwrap() {
+                for tab in space["tabs"].as_array_mut().unwrap() {
+                    let object = tab.as_object_mut().unwrap();
+                    object.remove("pinned");
+                    object.remove("session_name");
+                    object.insert("tab_id".into(), format!("fresh-{}", object.len()).into());
+                }
+                space.as_object_mut().unwrap().remove("pinned");
+            }
+        }
+    }
     write(
         &sim.old_file(),
         serde_json::to_vec_pretty(&document).unwrap(),
     );
-    sim.transcript(8);
 }
 
 /// Where what the next start uses can be, when the move is not over.
@@ -2417,6 +2541,21 @@ fn settle(sim: &Sim, universe: &BTreeSet<String>, what: &str) {
             break;
         }
     }
+    // A screen that is a dead end fails the test: the way on is a move, a first
+    // screen, or a wait for a process.
+    assert!(
+        matches!(
+            screen,
+            Screen::Moved(_)
+                | Screen::Normal
+                | Screen::Found { .. }
+                | Screen::FoundNoTabs { .. }
+                | Screen::Confirm(_)
+                | Screen::StillStopping
+                | Screen::HangarOpened { .. }
+        ),
+        "{what}: {screen:?} is a dead end"
+    );
     let have = if sim.new_file().exists() {
         items_of(&sim.new_file())
     } else {
@@ -2430,48 +2569,146 @@ fn settle(sim: &Sim, universe: &BTreeSet<String>, what: &str) {
     assert!(lost.is_empty(), "{what}: {screen:?} lost {lost:?}");
 }
 
+/// The steps of a plain run, with the two ends of each.
+fn points() -> Vec<(Step, Edge)> {
+    Step::ALL
+        .iter()
+        .copied()
+        .filter(|step| {
+            !matches!(
+                step,
+                Step::Idle | Step::Done | Step::Restore | Step::MoveBack | Step::MoveIn
+            )
+        })
+        .flat_map(|step| [(step, Edge::Before), (step, Edge::After)])
+        .collect()
+}
+
+/// One run: an interruption, the old app is used, perhaps a second interruption
+/// at another point, and then Rusterm is started until it settles.
+fn one_run(
+    first: (Step, Edge),
+    alive: bool,
+    used: Option<Use>,
+    second: Option<(Step, Edge)>,
+    refused: bool,
+) {
+    let what = format!("{first:?} alive={alive} used={used:?} second={second:?} refused={refused}");
+    let sim = Sim::new();
+    if refused {
+        sim.world().on_stop = Some(OnStop::Refuse);
+    }
+    let mut universe = items_of(&sim.old_file());
+    sim.at(first.0, first.1, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    if !alive {
+        sim.hang_up();
+    }
+    if let Some(how) = used {
+        // Once the commit is done the old place is of no concern.
+        if sim.new_file().exists() {
+            return;
+        }
+        use_hangar_as(&sim, how);
+        universe.extend(items_of(&sim.old_file()));
+    }
+    if let Some((step, edge)) = second {
+        sim.at(step, edge, |_| false);
+        drive(&mut sim.mover());
+        sim.hooks.lock().unwrap().clear();
+    }
+    settle(&sim, &universe, &what);
+}
+
 #[test]
 fn no_interruption_loses_a_tab_a_pin_or_a_conversation() {
-    for &step in Step::ALL {
-        if matches!(
-            step,
-            Step::Idle | Step::Done | Step::Restore | Step::MoveBack | Step::MoveIn
-        ) {
-            continue;
+    let points = points();
+    for (n, &first) in points.iter().enumerate() {
+        for alive in [true, false] {
+            one_run(first, alive, None, None, false);
+            // A second interruption at another point, not the same one.
+            let other = points[(n + 3) % points.len()];
+            one_run(first, alive, None, Some(other), false);
+            one_run(first, alive, Some(Use::Add), Some(other), false);
         }
-        for edge in [Edge::Before, Edge::After] {
-            for alive in [true, false] {
-                for used in [false, true] {
-                    // Once the commit is done the old place is of no concern.
-                    if used && step == Step::Commit && edge == Edge::After {
-                        continue;
-                    }
-                    for twice in [false, true] {
-                        let what = format!(
-                            "{} {edge:?} alive={alive} used={used} twice={twice}",
-                            step.name()
-                        );
-                        let sim = Sim::new();
-                        let mut universe = items_of(&sim.old_file());
-                        sim.at(step, edge, |_| false);
-                        drive(&mut sim.mover());
-                        sim.hooks.lock().unwrap().clear();
-                        if !alive {
-                            sim.hang_up();
-                        }
-                        if used {
-                            use_hangar(&sim);
-                            universe.extend(items_of(&sim.old_file()));
-                        }
-                        if twice {
-                            sim.at(step, edge, |_| false);
-                            drive(&mut sim.mover());
-                            sim.hooks.lock().unwrap().clear();
-                        }
-                        settle(&sim, &universe, &what);
-                    }
-                }
+    }
+}
+
+#[test]
+fn every_change_in_the_old_app_is_carried_and_no_end_is_a_dead_end() {
+    for &first in &points() {
+        for alive in [true, false] {
+            for how in USES {
+                one_run(first, alive, Some(how), None, false);
             }
+        }
+    }
+}
+
+#[test]
+fn a_refused_stop_and_a_crash_in_the_restore_lose_nothing() {
+    for edge in [Edge::Before, Edge::After] {
+        for how in USES {
+            let sim = Sim::new();
+            sim.world().on_stop = Some(OnStop::Refuse);
+            let mut universe = items_of(&sim.old_file());
+            sim.at(Step::Restore, edge, |_| false);
+            drive(&mut sim.mover());
+            sim.hooks.lock().unwrap().clear();
+            use_hangar_as(&sim, how);
+            universe.extend(items_of(&sim.old_file()));
+            settle(&sim, &universe, &format!("restore {edge:?} {how:?}"));
+        }
+    }
+}
+
+#[test]
+fn hangar_used_after_the_commit_is_carried_by_the_way_back() {
+    for how in USES {
+        let sim = Sim::new();
+        let mut universe = items_of(&sim.old_file());
+        moved(&drive(&mut sim.mover()));
+        use_hangar_as(&sim, how);
+        universe.extend(items_of(&sim.old_file()));
+        let screen = sim.mover().move_back();
+        assert!(screen.is_ok(), "{how:?}: {screen:?}");
+        let have = items_of(&sim.old_file());
+        let lost: Vec<_> = universe.difference(&have).collect();
+        assert!(lost.is_empty(), "{how:?} lost {lost:?}");
+    }
+}
+
+#[test]
+fn a_crash_in_the_way_back_and_in_loses_nothing() {
+    for (step, edge) in [
+        (Step::MoveBack, Edge::Before),
+        (Step::MoveBack, Edge::After),
+        (Step::Restore, Edge::Before),
+        (Step::Restore, Edge::After),
+        (Step::MoveIn, Edge::Before),
+        (Step::MoveIn, Edge::After),
+    ] {
+        for how in [None, Some(Use::Add), Some(Use::Rename), Some(Use::NewIds)] {
+            let sim = Sim::new();
+            let mut universe = items_of(&sim.old_file());
+            moved(&drive(&mut sim.mover()));
+            sim.at(step, edge, |_| false);
+            let _ = sim.mover().move_back();
+            sim.hooks.lock().unwrap().clear();
+            if let Some(how) = how {
+                use_hangar_as(&sim, how);
+                universe.extend(items_of(&sim.old_file()));
+            }
+            let screen = drive(&mut sim.mover());
+            let mut have = items_of(&sim.old_file());
+            have.extend(items_of(&sim.new_file()));
+            have.extend(items_of(&sim.aside()));
+            let lost: Vec<_> = universe.difference(&have).collect();
+            assert!(
+                lost.is_empty(),
+                "{step:?} {edge:?} {how:?}: {screen:?} {lost:?}"
+            );
         }
     }
 }
@@ -2557,7 +2794,7 @@ fn a_newer_file_that_has_all_of_the_old_one_stays() {
 }
 
 #[test]
-fn two_files_that_each_have_something_are_both_kept_as_they_are() {
+fn two_files_that_each_have_something_are_merged_and_both_originals_kept() {
     let sim = set_aside_then(|_, mut document| {
         document["workspaces"][0]["tabs"][0]["claude_session_id"] = conversation(9).into();
         document
@@ -2565,10 +2802,75 @@ fn two_files_that_each_have_something_are_both_kept_as_they_are() {
     let newer = fs::read(sim.old_file()).unwrap();
     let older = fs::read(sim.aside()).unwrap();
     let screen = sim.mover().start(&mut silent);
-    assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
-    assert_eq!(fs::read(sim.old_file()).unwrap(), newer);
+    assert!(matches!(screen, Screen::Found { .. }), "{screen:?}");
+    let merged = items_of(&sim.old_file());
+    for id in [1, 9] {
+        assert!(merged.contains(&format!("id {}", conversation(id))), "{id}");
+    }
     assert_eq!(fs::read(sim.aside()).unwrap(), older);
+    let kept = fs::read_dir(sim.support("hangar"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("workspaces.json.hangar-")
+        })
+        .map(|entry| fs::read(entry.path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kept, vec![newer]);
     assert_eq!(sim.world().stops_received, 0);
+}
+
+#[test]
+fn a_restore_never_blocks_after_a_change_in_the_old_app() {
+    for how in USES {
+        let sim = set_aside_then(|_, document| document);
+        let universe = items_of(&sim.aside());
+        use_hangar_as(&sim, how);
+        let mut universe = universe;
+        universe.extend(items_of(&sim.old_file()));
+        let screen = sim.mover().start(&mut silent);
+        assert!(
+            matches!(screen, Screen::Found { .. } | Screen::FoundNoTabs { .. }),
+            "{how:?}: {screen:?}"
+        );
+        let have = items_of(&sim.old_file());
+        let lost: Vec<_> = universe.difference(&have).collect();
+        assert!(lost.is_empty(), "{how:?} lost {lost:?}");
+    }
+}
+
+#[test]
+fn a_merge_matches_tabs_by_conversation_and_makes_no_duplicates() {
+    for how in [Use::NewIds, Use::Fresh, Use::Rename, Use::Move] {
+        let sim = set_aside_then(|_, document| document);
+        use_hangar_as(&sim, how);
+        sim.mover().start(&mut silent);
+        let document = read_json(&sim.old_file());
+        let mut seen = BTreeSet::new();
+        for space in document["workspaces"].as_array().unwrap() {
+            for tab in space["tabs"].as_array().unwrap() {
+                if let Some(id) = tab["claude_session_id"].as_str() {
+                    assert!(seen.insert(id.to_owned()), "{how:?}: {id} twice");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_newer_name_wins_and_a_removed_pin_may_come_back() {
+    let sim = set_aside_then(|_, document| document);
+    use_hangar_as(&sim, Use::Rename);
+    sim.mover().start(&mut silent);
+    let text = fs::read_to_string(sim.old_file()).unwrap();
+    assert!(text.contains("renamed-in-hangar"));
+    let sim = set_aside_then(|_, document| document);
+    use_hangar_as(&sim, Use::Unpin);
+    sim.mover().start(&mut silent);
+    assert!(items_of(&sim.old_file()).contains(&format!("pin {}", conversation(3))));
 }
 
 #[test]
@@ -2587,21 +2889,56 @@ fn a_finished_restore_is_not_done_again_over_a_newer_file() {
 }
 
 #[test]
-fn a_file_of_hangar_at_the_commit_is_moved_in_a_second_round() {
+fn a_file_of_the_old_app_at_the_commit_is_merged_without_a_dialog() {
+    for how in USES {
+        let sim = Sim::new();
+        sim.at(Step::StopRush, Edge::Before, |_| false);
+        drive(&mut sim.mover());
+        sim.hooks.lock().unwrap().clear();
+        let mut universe = items_of(&sim.aside());
+        use_hangar_as(&sim, how);
+        universe.extend(items_of(&sim.old_file()));
+        let mut mover = sim.mover();
+        let screen = mover.start(&mut silent);
+        assert!(matches!(screen, Screen::Moved(_)), "{how:?}: {screen:?}");
+        let have = items_of(&sim.new_file());
+        let lost: Vec<_> = universe.difference(&have).collect();
+        assert!(lost.is_empty(), "{how:?} lost {lost:?}");
+    }
+}
+
+#[test]
+fn two_tabs_with_the_same_key_and_other_names_are_committed_once() {
     let sim = Sim::new();
     sim.at(Step::StopRush, Edge::Before, |_| false);
     drive(&mut sim.mover());
     sim.hooks.lock().unwrap().clear();
-    let mut universe = items_of(&sim.aside());
-    use_hangar(&sim);
-    universe.extend(items_of(&sim.old_file()));
-    let mut mover = sim.mover();
-    let screen = mover.start(&mut silent);
-    assert!(matches!(screen, Screen::Confirm(_)), "{screen:?}");
-    assert!(!sim.new_file().exists());
-    moved(&mover.confirm(&mut silent));
-    let have = items_of(&sim.new_file());
-    assert!(universe.is_subset(&have), "{universe:?} {have:?}");
+    let mut document = read_json(&sim.aside());
+    for name in ["one", "two"] {
+        document["workspaces"][1]["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "folder": sim.work(), "session_name": name }));
+    }
+    write(&sim.old_file(), document.to_string());
+    let screen = sim.mover().start(&mut silent);
+    assert!(matches!(screen, Screen::Moved(_)), "{screen:?}");
+    let text = fs::read_to_string(sim.new_file()).unwrap();
+    assert!(text.contains("\"one\"") && text.contains("\"two\""));
+}
+
+#[test]
+fn cancel_only_shows_a_screen_and_never_goes_on() {
+    let sim = Sim::new();
+    sim.at(Step::Commit, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    sim.hang_up();
+    let stops = sim.world().stops_received;
+    let screen = sim.mover().cancel();
+    assert_ne!(screen, Screen::Normal);
+    assert!(!sim.new_file().exists(), "{screen:?}");
+    assert_eq!(sim.world().stops_received, stops);
 }
 
 #[test]
@@ -2619,9 +2956,17 @@ fn the_way_back_from_an_unfinished_move_names_the_ids_of_the_new_file() {
     let returned = sim.mover().move_back().expect("back");
     assert!(returned.newer.iter().any(|one| one.id == conversation(7)));
     assert_eq!(
-        fs::read(sim.data().join("workspaces.json.returned-to-hangar")).unwrap(),
+        fs::read(
+            sim.data()
+                .join("workspaces.json.incoming-returned-to-hangar")
+        )
+        .unwrap(),
         incoming
     );
+    assert!(!sim
+        .data()
+        .join("workspaces.json.returned-to-hangar")
+        .exists());
 }
 
 #[test]
@@ -2857,4 +3202,75 @@ fn the_preview_channel_has_folders_of_its_own() {
     let socket = |name: &str| sockets.join(format!("{name}-{}.sock", own_uid()));
     assert_eq!(env.daemon_socket, socket("rusterm-preview-pty"));
     assert_eq!(env.control_socket, socket("rusterm-preview-ctl"));
+}
+
+#[test]
+fn the_way_back_gives_each_file_its_own_name() {
+    let sim = Sim::new();
+    let (sim2, _) = opened_with_a_tab();
+    drop(sim2);
+    sim.at(Step::Commit, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    write(&sim.new_file(), "{}");
+    write(&sim.data().join("incoming/next.json"), "{}");
+    let _ = sim.mover().move_back();
+    for name in [
+        "workspaces.json.returned-to-hangar",
+        "workspaces.json.incoming-returned-to-hangar",
+        "workspaces.json.next-returned-to-hangar",
+    ] {
+        assert!(sim.data().join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn a_window_that_opens_after_the_rename_is_found_before_the_stop() {
+    let sim = Sim::new();
+    sim.at(Step::SetAside, Edge::After, |sim| {
+        sim.open_hangar();
+        true
+    });
+    let mut mover = sim.mover();
+    mover.start(&mut silent);
+    mover.check(&mut silent);
+    let screen = mover.confirm(&mut silent);
+    assert!(
+        !matches!(screen, Screen::Moved(_) | Screen::Normal),
+        "{screen:?}"
+    );
+    assert_eq!(sim.world().stops_received, 0);
+}
+
+#[test]
+fn a_rusterm_file_deleted_by_hand_after_a_move_is_an_ordinary_start() {
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    fs::remove_file(sim.new_file()).unwrap();
+    let screen = sim.mover().start(&mut silent);
+    assert!(
+        !matches!(
+            screen,
+            Screen::FailedAfter { .. } | Screen::FailedBefore { .. }
+        ),
+        "{screen:?}"
+    );
+    assert!(sim.aside().exists());
+}
+
+#[test]
+fn many_unclear_session_files_are_read_again_together() {
+    let sim = Sim::new();
+    for n in 0..6 {
+        write(&sim.session_file(5000 + n), "{");
+    }
+    let started = std::time::Instant::now();
+    let mut mover = sim.mover();
+    mover.start(&mut silent);
+    mover.check(&mut silent);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(3500),
+        "{:?}",
+        started.elapsed()
+    );
 }
