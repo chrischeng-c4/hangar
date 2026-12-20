@@ -982,7 +982,9 @@ fn real_old_rush_is_stopped_and_its_state_imported() {
     let old = places.take("hangar");
     assert_eq!(old.stopped, Stopped::Stopped);
     let _ = daemon.0.wait();
-    assert_eq!(old.source.as_deref(), Some(dirs.daemon.as_path()));
+    // The folder itself, or its `state`: what the old version wrote last.
+    let source = old.source.as_deref().unwrap();
+    assert!(source.starts_with(&dirs.daemon), "{source:?}");
 
     fs::create_dir_all(places.home.join(".rusterm")).unwrap();
     let fresh = places.home.join(".rusterm/rush");
