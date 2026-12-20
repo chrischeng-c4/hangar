@@ -150,6 +150,26 @@ fn a_sweep_ends_only_what_runs_in_the_trial_folder() {
 }
 
 #[test]
+fn the_script_also_ends_what_left_its_parent_in_the_trial_folder() {
+    let trial = Scratch::new("left");
+    let pid_file = trial.0.join("pid");
+    let output = guards(
+        "cleanup_on_exit\n\
+         cleanup_sweep \"$1\"\n\
+         (cd \"$1\" && { /bin/sleep 60 >/dev/null 2>&1 & echo $! > \"$2\"; })\n\
+         false",
+        &[&trial.0, &pid_file],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let pid = fs::read_to_string(pid_file).unwrap();
+    let alive = Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .unwrap();
+    assert!(!alive.status.success(), "it still runs");
+}
+
+#[test]
 fn a_sweep_refuses_a_folder_that_is_no_temporary_folder() {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
     for folder in [Path::new("/"), home.as_path(), Path::new("/private/tmp")] {
