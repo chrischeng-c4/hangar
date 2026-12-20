@@ -3171,7 +3171,9 @@ fn window(
                 set_state.update(|hangar| {
                     let active = hangar.profile_index;
                     hangar.in_owner(id, |hangar| {
-                        let keep_claude = daemon_lost || hangar.quit_confirmed;
+                        let keep_claude = daemon_lost
+                            || hangar.quit_confirmed
+                            || woken_sessions.claude_unknown(id);
                         hangar.session_changed(
                             id,
                             exit,
@@ -8807,13 +8809,15 @@ mod tests {
         let window = |file: &PathBuf, sock: &PathBuf, bin: &PathBuf| {
             let (file, sock, launch) = (file.clone(), sock.clone(), shell(bin.clone()));
             move |wake: weave_desktop::testing::TestWake| {
-                live_app_auto_daemon(
+                let control = sock.with_file_name("ctl.sock");
+                live_app_with_daemon_and_control(
                     move || wake.wake(),
                     launch,
                     surface_platform::Clipboard::memory(),
                     Some(file),
                     Arc::new(notify::NoopNotifier),
                     sock,
+                    Some(control),
                 )
             }
         };

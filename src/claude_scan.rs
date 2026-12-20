@@ -3,18 +3,30 @@
 //!
 //! A tab that `hangard` runs has no terminal of its own in the window, so the
 //! window looks for the session from the shell's pid, on a background thread.
+//! A wake of a tab asks for a pass. That is not enough: a tab that is not shown
+//! wakes the window once and then no more, so a Claude that starts, or gets
+//! another session, after that would never be seen. So a pass is also made
+//! every [`PERIOD`], which walks only when a session file, a transcript that
+//! was read or the list of tabs changed. A wake walks too when none did and the
+//! last walk is [`PERIOD`] old: `claude attach` writes no file.
+//!
 //! A pass only changes a tab's value when the walk says something new. A value
 //! that cannot be read is kept, and so is every value while the daemon cannot
 //! be asked: a stopped or lost daemon ends the shells, and that is not Claude
 //! ending.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::claude_session::{self, ClaudeSessionInfo, Detection};
+use serde_json::Value;
+
+use crate::claude_session::{self, ClaudeSessionInfo, Detection, Folder, Transcripts};
+use crate::daemon::{DaemonStatus, SessionInfo};
+use crate::daemon_client::DaemonClient;
 use crate::live::SessionId;
 use crate::wake;
 
@@ -22,6 +34,8 @@ use crate::wake;
 /// wakes is one pass, and a wake that comes during the interval is served by
 /// one more pass after it.
 pub(crate) const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+/// The time between the passes that no wake asks for.
+const PERIOD: Duration = Duration::from_secs(5);
 
 /// The shell pid of each daemon session, or `None` when the daemon cannot be
 /// asked. One call serves a whole pass.
@@ -36,6 +50,46 @@ struct Target {
     slot: Slot,
     /// The session files of the tab's profile. `None` is the default folder.
     dir: Option<PathBuf>,
+    /// A pass could say what runs under this shell.
+    known: Arc<AtomicBool>,
+}
+
+/// A tab of one pass: its session, value, folder of session files, and mark.
+type Looked = (SessionId, Slot, Option<PathBuf>, Arc<AtomicBool>);
+
+/// What a pass depends on: the tabs, and the session files of their folders.
+#[derive(PartialEq)]
+struct Stamp {
+    tabs: Vec<SessionId>,
+    files: Vec<(PathBuf, u64, Option<SystemTime>)>,
+}
+
+/// What is kept from one pass to the next.
+#[derive(Default)]
+struct State {
+    /// The stamp of the last pass, if it could answer for every tab.
+    complete: Option<Stamp>,
+    walked: Option<Instant>,
+    transcripts: Transcripts,
+}
+
+/// What one pass said.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Pass {
+    /// The tabs whose value changed.
+    pub(crate) changed: Vec<SessionId>,
+    /// The tabs of which it could not say what runs in them.
+    pub(crate) unsure: Vec<SessionId>,
+}
+
+/// What [`Scanner::scan_within`] ends with.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ScanOutcome {
+    Done(Pass),
+    /// Nothing was changed, and a tab may have an id that is not saved.
+    TimedOut,
+    /// The daemon or the processes could not be asked: the same holds.
+    Unavailable,
 }
 
 /// The tabs to look at, and the walk that serves them.
@@ -45,7 +99,11 @@ pub(crate) struct Scanner {
     shells: Shells,
     table: Table,
     walks: AtomicUsize,
+    #[cfg(test)]
+    pass_threads: Mutex<Vec<std::thread::ThreadId>>,
     unreachable: AtomicBool,
+    /// Held over a pass, so that an older one cannot win.
+    state: Mutex<State>,
 }
 
 impl Scanner {
@@ -56,7 +114,10 @@ impl Scanner {
             shells,
             table,
             walks: AtomicUsize::new(0),
+            #[cfg(test)]
+            pass_threads: Mutex::default(),
             unreachable: AtomicBool::new(false),
+            state: Mutex::default(),
         }
     }
 
@@ -78,76 +139,215 @@ impl Scanner {
         self.targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(Target { session, slot, dir });
+            .push(Target {
+                session,
+                slot,
+                dir,
+                known: Arc::default(),
+            });
     }
 
-    /// One pass. Returns the tabs whose value changed.
-    pub(crate) fn scan(&self) -> Vec<SessionId> {
-        let tabs: Vec<(SessionId, Slot, Option<PathBuf>)> = {
-            let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
-            // Only the scanner holds the slot of a tab whose window view is gone.
-            targets.retain(|t| Arc::strong_count(&t.slot) > 1);
-            targets
-                .iter()
-                .map(|t| (t.session, Arc::clone(&t.slot), t.dir.clone()))
-                .collect()
-        };
-        if tabs.is_empty() {
-            return Vec::new();
-        }
-        // Asked first, also without files: a daemon that cannot be asked ends
-        // its shells, and then nothing is known.
-        let Some(shells) = (self.shells)() else {
-            self.unreachable.store(true, Ordering::SeqCst);
-            return Vec::new();
-        };
-        self.unreachable.store(false, Ordering::SeqCst);
+    /// The tabs that still have a view.
+    fn tabs(&self) -> Vec<Looked> {
         let default = self
             .dir
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let mut folders: BTreeMap<PathBuf, Vec<(SessionId, Slot)>> = BTreeMap::new();
-        for (session, slot, dir) in tabs {
-            if let Some(dir) = dir.or_else(|| default.clone()) {
-                folders.entry(dir).or_default().push((session, slot));
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        // Only the scanner holds the slot of a tab whose window view is gone.
+        targets.retain(|t| Arc::strong_count(&t.slot) > 1);
+        targets
+            .iter()
+            .map(|t| {
+                let dir = t.dir.clone().or_else(|| default.clone());
+                (t.session, Arc::clone(&t.slot), dir, Arc::clone(&t.known))
+            })
+            .collect()
+    }
+
+    fn stamp(tabs: &[Looked]) -> Stamp {
+        let mut dirs: Vec<&PathBuf> = tabs.iter().filter_map(|t| t.2.as_ref()).collect();
+        dirs.sort();
+        dirs.dedup();
+        let mut files = Vec::new();
+        for dir in dirs {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    let found = entry.metadata().ok();
+                    let len = found.as_ref().map_or(0, std::fs::Metadata::len);
+                    files.push((path, len, found.and_then(|m| m.modified().ok())));
+                }
+            }
+        }
+        files.sort();
+        Stamp {
+            tabs: tabs.iter().map(|t| t.0).collect(),
+            files,
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether everything a pass reads is as at the last complete one.
+    fn unchanged(&self, state: &State) -> bool {
+        !self.unreachable()
+            && state.complete.as_ref() == Some(&Self::stamp(&self.tabs()))
+            && state.transcripts.unchanged()
+    }
+
+    /// A pass that the timer asks for, with no event behind it. It does nothing
+    /// while the tabs and the files are as at the last complete pass.
+    pub(crate) fn periodic(&self) -> Vec<SessionId> {
+        let state = self.state();
+        if self.unchanged(&state) {
+            return Vec::new();
+        }
+        self.pass(state, None)
+            .map_or_else(Vec::new, |pass| pass.changed)
+    }
+
+    /// A pass that a wake asks for: as [`Self::periodic`], but it also walks
+    /// when the last walk is [`PERIOD`] old. Returns the tabs that changed.
+    pub(crate) fn scan(&self) -> Vec<SessionId> {
+        let state = self.state();
+        let fresh = state.walked.is_some_and(|at| at.elapsed() < PERIOD);
+        if fresh && self.unchanged(&state) {
+            return Vec::new();
+        }
+        self.pass(state, None)
+            .map_or_else(Vec::new, |pass| pass.changed)
+    }
+
+    /// Makes a pass on a thread of its own and returns at once. `done` is
+    /// called once, on another thread, when the pass is done or after `max`.
+    /// A pass that is late changes nothing: a later one does its work.
+    pub(crate) fn scan_within(
+        self: &Arc<Self>,
+        max: Duration,
+        done: impl FnOnce(ScanOutcome) + Send + 'static,
+    ) {
+        let scanner = Arc::clone(self);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + max;
+            let (tell, told) = mpsc::channel();
+            std::thread::spawn(move || {
+                let state = scanner.state();
+                let _ = tell.send(scanner.pass(state, Some(deadline)));
+            });
+            done(match told.recv_timeout(max) {
+                Ok(Some(pass)) => ScanOutcome::Done(pass),
+                Err(RecvTimeoutError::Timeout) => ScanOutcome::TimedOut,
+                Ok(None) if Instant::now() >= deadline => ScanOutcome::TimedOut,
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => ScanOutcome::Unavailable,
+            });
+        });
+    }
+
+    /// `None` when nothing could be asked, or when `deadline` passed before
+    /// the values were to be changed.
+    fn pass(&self, mut state: MutexGuard<'_, State>, deadline: Option<Instant>) -> Option<Pass> {
+        #[cfg(test)]
+        self.pass_threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(std::thread::current().id());
+        state.complete = None;
+        state.walked = Some(Instant::now());
+        state.transcripts.start_pass();
+        let tabs = self.tabs();
+        if tabs.is_empty() {
+            return Some(Pass::default());
+        }
+        // Taken first: a file written during the pass makes the next one walk.
+        let stamp = Self::stamp(&tabs);
+        // Asked first, also without files: a daemon that cannot be asked ends
+        // its shells, and then nothing is known.
+        let Some(shells) = (self.shells)() else {
+            self.unreachable.store(true, Ordering::SeqCst);
+            return None;
+        };
+        self.unreachable.store(false, Ordering::SeqCst);
+        let mut folders: BTreeMap<PathBuf, Vec<(SessionId, Slot, Arc<AtomicBool>)>> =
+            BTreeMap::new();
+        for (session, slot, dir, known) in tabs {
+            if let Some(dir) = dir {
+                folders.entry(dir).or_default().push((session, slot, known));
             }
         }
         // One process table for the whole pass, read only if a folder needs it.
         let mut edges = None;
-        let mut changed = Vec::new();
+        let mut found_all = Vec::new();
+        let mut all = true;
+        let mut asked = true;
         for (dir, tabs) in folders {
             let pids: Vec<u32> = tabs
                 .iter()
-                .map(|(session, _)| shells.get(session).copied().unwrap_or(0))
+                .map(|(session, ..)| shells.get(session).copied().unwrap_or(0))
                 .collect();
             let (walks, table) = (&self.walks, &self.table);
-            let found = claude_session::detect_trees_with(&pids, &dir, || {
+            let table = || {
                 edges
                     .get_or_insert_with(|| {
                         walks.fetch_add(1, Ordering::SeqCst);
                         table()
                     })
                     .clone()
-            });
-            let Some(found) = found else {
-                continue;
             };
-            for ((session, slot), detection) in tabs.into_iter().zip(found) {
-                let next = match detection {
-                    Detection::Found(info) => Some(info),
-                    Detection::Gone => None,
-                    // A file that cannot be read now may be read in the next pass.
-                    Detection::Unknown => continue,
-                };
-                let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                if *value != next {
-                    *value = next;
-                    changed.push(session);
-                }
+            let found = claude_session::detect_trees_in(
+                &pids,
+                &Folder::load(&dir),
+                table,
+                claude_session::process_args,
+                &mut state.transcripts,
+            );
+            match found {
+                Some(found) => found_all.extend(tabs.into_iter().zip(found)),
+                None => (all, asked) = (false, false),
             }
         }
-        changed
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return None;
+        }
+        let mut pass = Pass::default();
+        for ((session, slot, known), detection) in found_all {
+            let next = match detection {
+                Detection::Found(info) => Some(info),
+                Detection::Gone => None,
+                // What cannot be told now may be told in the next pass.
+                Detection::Unknown | Detection::Unsure(_) => {
+                    all = false;
+                    pass.unsure.push(session);
+                    continue;
+                }
+                // Its files say all there is until one of them changes.
+                Detection::Helpers(_) => {
+                    pass.unsure.push(session);
+                    continue;
+                }
+            };
+            let mut value = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if *value != next {
+                *value = next;
+                pass.changed.push(session);
+            }
+            // After the value: who reads "known" reads what it is known as.
+            known.store(true, Ordering::SeqCst);
+        }
+        state.complete = all.then_some(stamp);
+        asked.then_some(pass)
+    }
+
+    /// Whether nothing is known yet of the Claude of this tab.
+    pub(crate) fn unknown(&self, session: SessionId) -> bool {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|t| t.session == session && !t.known.load(Ordering::SeqCst))
     }
 
     /// Whether the last pass could not ask the daemon.
@@ -161,6 +361,15 @@ impl Scanner {
         self.walks.load(Ordering::SeqCst)
     }
 
+    /// Whether this thread ever made a pass itself.
+    #[cfg(test)]
+    pub(crate) fn scanned_here(&self) -> bool {
+        self.pass_threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&std::thread::current().id())
+    }
+
     /// Tabs registered and not yet forgotten.
     #[cfg(test)]
     pub(crate) fn tab_count(&self) -> usize {
@@ -171,28 +380,282 @@ impl Scanner {
     }
 }
 
-/// A scanner with its timer. A pass runs at most once in each [`SCAN_INTERVAL`],
-/// on the shared timer thread, and `on_change` is called for each tab that
+/// Writes into the workspaces `file` the Claude ids that it does not have yet
+/// for the tabs that the daemon at `socket` runs, within `max`. Nothing else of
+/// the file changes, and no id is taken away. For a window that has no state of
+/// these tabs, such as the one that offers to update `hangard`.
+///
+/// `Ok` names the Claude tabs that still have no id: empty means that all are
+/// saved. `Err` says why nothing could be checked, which is not the same.
+#[allow(dead_code)] // The update screen calls it in a change of its own.
+pub(crate) fn save_claude_ids(
+    socket: &Path,
+    file: &Path,
+    max: Duration,
+) -> Result<Vec<String>, String> {
+    let (socket, file) = (socket.to_owned(), file.to_owned());
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let run = || {
+            let status = DaemonClient::connect_any_version(&socket)
+                .and_then(|client| client.status())
+                .map_err(|e| format!("cannot ask hangard: {e}"))?;
+            let default = claude_session::default_sessions_dir().ok_or("HOME is not set")?;
+            let table: Table = Arc::new(claude_session::list_pid_ppid);
+            save_ids(&status, &file, &default, table)
+        };
+        let _ = done.send(run());
+    });
+    result
+        .recv_timeout(max)
+        .map_err(|_| "the Claude sessions were not checked in time".to_owned())?
+}
+
+/// Where a tab is in the file: desk, workspace and tab.
+type Place = (usize, usize, usize);
+
+/// The saved tab of each daemon session, by its tab id or its place in the
+/// layout. Never by a folder alone, which a shell can change: a wrong tab would
+/// resume another conversation.
+fn places(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> {
+    let mut found: HashMap<SessionId, Place> = HashMap::new();
+    let mut taken = HashSet::new();
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let folder_of = |info: &SessionInfo| Value::from(info.folder.to_string_lossy().into_owned());
+    for (d, desk) in desks.iter().enumerate() {
+        let profile = desk["profile"]["id"]
+            .as_str()
+            .unwrap_or(crate::profiles::DEFAULT);
+        let own: Vec<&SessionInfo> = status
+            .sessions
+            .iter()
+            .filter(|s| s.binding.profile_id == profile)
+            .collect();
+        for (w, workspace) in list(&desk["workspaces"]).iter().enumerate() {
+            let tabs = list(&workspace["tabs"]);
+            let name = workspace["name"].as_str();
+            let mut take = |session: SessionId, t: usize| {
+                if !found.contains_key(&session) && taken.insert((d, w, t)) {
+                    found.insert(session, (d, w, t));
+                }
+            };
+            // By the tab id.
+            for (t, tab) in tabs.iter().enumerate() {
+                let id = tab["tab_id"].as_str();
+                if let Some(s) = own
+                    .iter()
+                    .find(|s| id.is_some() && s.tab_id.as_deref() == id)
+                {
+                    take(s.id, t);
+                }
+            }
+            // By the place in the layout, for a daemon that keeps no tab ids.
+            let laid = status
+                .layout
+                .iter()
+                .filter(|_| d == 0)
+                .flat_map(|layout| &layout.workspaces)
+                .filter(|laid| Some(laid.name.as_str()) == name && laid.tabs.len() == tabs.len());
+            for laid in laid {
+                for (t, slot) in laid.tabs.iter().enumerate() {
+                    let session = own.iter().find(|s| slot.live == Some(s.id));
+                    if let Some(s) =
+                        session.filter(|s| s.tab_id.is_none() && folder_of(s) == tabs[t]["folder"])
+                    {
+                        take(s.id, t);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn save_ids(
+    status: &DaemonStatus,
+    file: &Path,
+    default_dir: &Path,
+    table: Table,
+) -> Result<Vec<String>, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
+    // Through a link, so that the link stays one.
+    let real = std::fs::canonicalize(file).map_err(|e| failed(&e))?;
+    let bytes = std::fs::read(file).map_err(|e| failed(&e))?;
+    let mut saved: Value = serde_json::from_slice(&bytes).map_err(|e| failed(&e))?;
+    let desks: Vec<&Value> = std::iter::once(&saved)
+        .chain(saved["inactive"].as_array().into_iter().flatten())
+        .collect();
+    let places = places(status, &desks);
+    let edges = table();
+    if edges.is_empty() {
+        return Err("cannot list the processes".into());
+    }
+    let mut missing = Vec::new();
+    let mut folders: HashMap<PathBuf, Folder> = HashMap::new();
+    let mut transcripts = Transcripts::default();
+    let mut changes: Vec<(Place, ClaudeSessionInfo, String)> = Vec::new();
+    for info in &status.sessions {
+        let dir = if info.binding.profile_id == crate::profiles::DEFAULT {
+            Some(default_dir.to_owned())
+        } else {
+            info.binding.directory().map(|dir| dir.join("sessions"))
+        };
+        let (Some(dir), Some(pid), None) = (dir, info.pid, info.exit) else {
+            continue;
+        };
+        let folder = folders
+            .entry(dir)
+            .or_insert_with_key(|dir| Folder::load(dir));
+        let Some(detection) = claude_session::detect_trees_in(
+            &[pid],
+            folder,
+            || edges.clone(),
+            claude_session::process_args,
+            &mut transcripts,
+        )
+        .and_then(|mut found| found.pop()) else {
+            continue;
+        };
+        let place = places.get(&info.id);
+        let tab = place.map(|&(d, w, t)| &desks[d]["workspaces"][w]["tabs"][t]);
+        let has_id = tab.is_some_and(|tab| tab["claude_session_id"].is_string());
+        let reports_claude =
+            info.status.as_ref().and_then(|s| s.app.as_deref()) == Some("claude-code");
+        let name = |found: Option<&str>| {
+            let folder = info.folder.file_name().map(|n| n.to_string_lossy());
+            tab.and_then(|tab| tab["session_name"].as_str())
+                .or(found)
+                .map(str::to_owned)
+                .or_else(|| folder.map(std::borrow::Cow::into_owned))
+                .unwrap_or_default()
+        };
+        match detection {
+            Detection::Found(claude) => match place {
+                Some(&place) => {
+                    let name = name(claude.name.as_deref());
+                    changes.push((place, claude, name));
+                }
+                None => missing.push(name(claude.name.as_deref())),
+            },
+            Detection::Unknown if !has_id => missing.push(name(None)),
+            Detection::Gone if reports_claude && !has_id => missing.push(name(None)),
+            // Claude runs there, and what it shows cannot be told.
+            Detection::Unsure(_) => missing.push(name(None)),
+            // In doubt unless the saved id is one that no helper has.
+            Detection::Helpers(ids) => {
+                let saved = tab.and_then(|tab| tab["claude_session_id"].as_str());
+                if saved.is_none_or(|saved| ids.iter().any(|id| id == saved)) {
+                    missing.push(name(None));
+                }
+            }
+            Detection::Unknown | Detection::Gone => {}
+        }
+    }
+    // One conversation is in one tab: the one that shows it keeps the id.
+    let mut shown: HashMap<&str, Place> = HashMap::new();
+    let mut writes: Vec<(Place, Option<&ClaudeSessionInfo>)> = Vec::new();
+    for (place, claude, name) in &changes {
+        if shown.contains_key(claude.id.as_str()) {
+            missing.push(name.clone());
+        } else {
+            shown.insert(&claude.id, *place);
+            writes.push((*place, Some(claude)));
+        }
+    }
+    for (d, desk) in desks.iter().enumerate() {
+        let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+        for (w, workspace) in list(&desk["workspaces"]).iter().enumerate() {
+            for (t, tab) in list(&workspace["tabs"]).iter().enumerate() {
+                let place = (d, w, t);
+                let elsewhere = tab["claude_session_id"]
+                    .as_str()
+                    .and_then(|id| shown.get(id))
+                    .is_some_and(|&shown| shown != place);
+                if elsewhere && !writes.iter().any(|(p, _)| *p == place) {
+                    writes.push((place, None));
+                }
+            }
+        }
+    }
+    drop(desks);
+    let mut changed = false;
+    for ((d, w, t), claude) in writes {
+        let desk = match d {
+            0 => &mut saved,
+            _ => &mut saved["inactive"][d - 1],
+        };
+        let tab = &mut desk["workspaces"][w]["tabs"][t];
+        let Some(claude) = claude else {
+            if let Some(tab) = tab.as_object_mut() {
+                changed |= tab.remove("claude_session_id").is_some();
+            }
+            continue;
+        };
+        if tab["claude_session_id"] != claude.id.as_str() {
+            tab["claude_session_id"] = claude.id.clone().into();
+            if let Some(name) = &claude.name {
+                tab["session_name"] = name.clone().into();
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        let bytes = serde_json::to_vec_pretty(&saved).map_err(|e| failed(&e))?;
+        crate::store::replace(&real, &bytes).map_err(|e| failed(&e))?;
+    }
+    Ok(missing)
+}
+
+/// A scanner with its thread. A pass runs there, at most once in each
+/// [`SCAN_INTERVAL`] when asked for, and `on_change` is called for each tab that
 /// changed.
 pub(crate) struct ScanLoop {
     scanner: Arc<Scanner>,
+    /// Dropped with the loop, which ends the thread.
     limiter: wake::Limiter,
 }
 
 impl ScanLoop {
     pub(crate) fn start(
         shells: Shells,
-        on_change: impl Fn(SessionId) + Send + Sync + 'static,
+        on_change: impl Fn(SessionId) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        Self::start_every(PERIOD, shells, on_change)
+    }
+
+    /// As [`Self::start`], with its own time between the periodic passes.
+    fn start_every(
+        period: Duration,
+        shells: Shells,
+        on_change: impl Fn(SessionId) + Send + 'static,
     ) -> std::io::Result<Self> {
         let scanner = Arc::new(Scanner::new(
             shells,
             Arc::new(claude_session::list_pid_ppid),
         ));
-        let pass = Arc::clone(&scanner);
+        let (ask, asked) = mpsc::channel::<()>();
+        let held: Weak<Scanner> = Arc::downgrade(&scanner);
+        std::thread::Builder::new()
+            .name("claude scan".to_owned())
+            .spawn(move || loop {
+                let wake = asked.recv_timeout(period);
+                if wake == Err(RecvTimeoutError::Disconnected) {
+                    break;
+                }
+                let Some(scanner) = held.upgrade() else {
+                    break;
+                };
+                let changed = match wake {
+                    Ok(()) => scanner.scan(),
+                    Err(_) => scanner.periodic(),
+                };
+                for session in changed {
+                    on_change(session);
+                }
+            })?;
+        // The limiter may call this on the caller's thread, so it only asks.
         let limiter = wake::Limiter::new(SCAN_INTERVAL, move || {
-            for session in pass.scan() {
-                on_change(session);
-            }
+            let _ = ask.send(());
         })?;
         Ok(Self { scanner, limiter })
     }
@@ -201,7 +664,8 @@ impl ScanLoop {
         &self.scanner
     }
 
-    /// Asks for a pass. Requests that come close together share one pass.
+    /// Asks for a pass and returns at once. Requests that come close together
+    /// share one pass.
     pub(crate) fn request(&self) {
         self.limiter.request();
     }
@@ -447,5 +911,467 @@ mod tests {
         );
         assert_eq!(value(&a), Some(info("sess-a", None)));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_file_that_no_output_follows_is_still_found() {
+        // A tab that is not shown wakes the window once, and then no more.
+        let me = std::process::id();
+        let dir = scratch("periodic");
+        let (tx, rx) = std::sync::mpsc::channel::<SessionId>();
+        let lp = ScanLoop::start_every(Duration::from_millis(100), daemon(&[(1, me)]), move |id| {
+            let _ = tx.send(id);
+        })
+        .unwrap();
+        lp.scanner().set_dir(dir.clone());
+        let a = slot(None);
+        lp.scanner().register(1, Arc::clone(&a));
+        // No request at all.
+        fs::write(dir.join(format!("{me}.json")), br#"{"sessionId":"sess-a"}"#).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(1));
+        assert_eq!(value(&a), Some(info("sess-a", None)));
+        // Nothing changes, so the window is not woken again.
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_periodic_pass_walks_only_when_the_session_files_or_tabs_changed() {
+        let dir = scratch("stable");
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200)]));
+        let a = slot(None);
+        scanner.register(1, Arc::clone(&a));
+        assert_eq!(scanner.periodic(), vec![1]);
+        for _ in 0..5 {
+            assert!(scanner.periodic().is_empty());
+        }
+        assert_eq!(scanner.walks(), 1, "stable tabs cost no walk");
+
+        // `/clear` in the same Claude: the file has another id.
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-after-clear"}"#).unwrap();
+        assert_eq!(scanner.periodic(), vec![1]);
+        let b = slot(None);
+        fs::write(dir.join("201.json"), br#"{"sessionId":"sess-b"}"#).unwrap();
+        scanner.register(2, Arc::clone(&b));
+        assert_eq!(scanner.periodic(), vec![2]);
+        assert_eq!(scanner.walks(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_scan_that_hangs_keeps_no_caller_waiting_and_ends_once_as_late() {
+        let dir = scratch("hang");
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (entered, hanging) = mpsc::channel::<()>();
+        let shells: Shells = Arc::new(move || {
+            let _ = entered.send(());
+            let _ = held.lock().unwrap().recv();
+            Some(HashMap::from([(1, 100)]))
+        });
+        let scanner = Arc::new(scanner_for(&dir, shells));
+        let a = slot(None);
+        scanner.register(1, Arc::clone(&a));
+        let (tx, rx) = mpsc::channel();
+
+        let began = Instant::now();
+        scanner.scan_within(Duration::from_millis(200), move |outcome| {
+            tx.send(outcome).unwrap();
+        });
+        assert!(began.elapsed() < Duration::from_millis(100));
+        hanging.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(ScanOutcome::TimedOut)
+        );
+
+        // The pass goes on after that. It changes nothing and says nothing.
+        release.send(()).unwrap();
+        drop(release);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected),
+            "done is called once"
+        );
+        let _wait = scanner.state.lock().unwrap();
+        assert_eq!(value(&a), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_scan_says_what_changed_and_what_it_could_not_tell() {
+        let dir = scratch("outcome");
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        fs::write(dir.join("201.json"), b"{").unwrap();
+        let end = |scanner: &Arc<Scanner>| {
+            let (tx, rx) = mpsc::channel();
+            scanner.scan_within(Duration::from_secs(5), move |outcome| {
+                tx.send(outcome).unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        };
+        let scanner = Arc::new(scanner_for(&dir, daemon(&[(1, 100), (2, 200)])));
+        let (a, b) = (slot(None), slot(None));
+        scanner.register(1, Arc::clone(&a));
+        scanner.register(2, Arc::clone(&b));
+        assert_eq!(
+            end(&scanner),
+            ScanOutcome::Done(Pass {
+                changed: vec![1],
+                unsure: vec![2],
+            })
+        );
+        let lost = Arc::new(scanner_for(&dir, lost_daemon()));
+        let c = slot(None);
+        lost.register(1, Arc::clone(&c));
+        assert_eq!(end(&lost), ScanOutcome::Unavailable);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_wake_walks_again_only_when_something_changed() {
+        let dir = scratch("wake-skip");
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(dir.join("projects/-p")).unwrap();
+        let talk = dir.join("projects/-p/fg.jsonl");
+        fs::write(&talk, "{\"type\":\"user\"}\n").unwrap();
+        fs::write(dir.join("projects/-p/job.jsonl"), "{}\n").unwrap();
+        fs::write(sessions.join("101.json"), br#"{"sessionId":"fg"}"#).unwrap();
+        let scanner = scanner_for(&sessions, daemon(&[(1, 100)]));
+        let a = slot(None);
+        scanner.register(1, Arc::clone(&a));
+        assert_eq!(scanner.scan(), vec![1]);
+        assert!(scanner.scan().is_empty());
+        assert_eq!(scanner.walks(), 1);
+        // The transcript counts too.
+        fs::write(
+            &talk,
+            "{\"type\":\"continued-in\",\"continuedInSessionId\":\"job\"}\n",
+        )
+        .unwrap();
+        assert_eq!(scanner.periodic(), vec![1]);
+        assert_eq!(value(&a), Some(info("job", None)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tab_is_unknown_until_a_pass_could_say_what_runs_in_it() {
+        let dir = scratch("unknown");
+        fs::write(dir.join("101.json"), b"{\"sessionId\":").unwrap();
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200)]));
+        let (a, b) = (slot(None), slot(None));
+        scanner.register(1, Arc::clone(&a));
+        scanner.register(2, Arc::clone(&b));
+        assert!(scanner.unknown(1) && scanner.unknown(2));
+        scanner.scan();
+        assert!(scanner.unknown(1), "a half written file says nothing");
+        assert!(!scanner.unknown(2));
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        scanner.scan();
+        assert!(!scanner.unknown(1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pass_puts_the_tabs_claude_over_a_headless_id_and_takes_nothing_for_one_alone() {
+        let dir = scratch("helpers");
+        fs::write(
+            dir.join("101.json"),
+            br#"{"sessionId":"sess-p","entrypoint":"sdk-cli"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("201.json"),
+            br#"{"sessionId":"sess-p2","entrypoint":"sdk-cli"}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("100.json"), br#"{"sessionId":"sess-parent"}"#).unwrap();
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200)]));
+        // Tab 1 had the wrong id already.
+        let (a, b) = (slot(Some(info("sess-p", None))), slot(None));
+        scanner.register(1, Arc::clone(&a));
+        scanner.register(2, Arc::clone(&b));
+        assert_eq!(scanner.scan(), vec![1]);
+        assert_eq!(value(&a), Some(info("sess-parent", None)));
+        assert_eq!(value(&b), None);
+        assert!(scanner.unknown(2), "a helper alone says nothing");
+        // Nothing to try again: the next timed pass does not walk.
+        assert!(scanner.periodic().is_empty());
+        assert_eq!(scanner.walks(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    mod save {
+        use super::*;
+        use crate::daemon::DaemonStatus;
+        use serde_json::{json, Value};
+        use std::path::Path;
+
+        /// A session as protocol 1 reports it: no tab id and no binding.
+        fn session(id: u64, pid: u32, folder: &str) -> Value {
+            json!({ "id": id, "workspace": "home", "folder": folder, "branch": null,
+                    "fallback": null, "pid": pid, "exit": null, "status": null,
+                    "user_input_seq": 0 })
+        }
+
+        fn status(sessions: Vec<Value>, layout: Option<Value>) -> DaemonStatus {
+            serde_json::from_value(json!({ "protocol_version": 1, "daemon_pid": 1,
+                "uptime_secs": 1, "sessions": sessions, "layout": layout }))
+            .unwrap()
+        }
+
+        fn layout(tabs: &[(&str, u64)]) -> Value {
+            let tabs: Vec<_> = tabs
+                .iter()
+                .map(|(folder, live)| json!({ "folder": folder, "live": live }))
+                .collect();
+            json!({ "selected": 0, "workspaces": [
+                { "name": "home", "folder": null, "selected": 0, "tabs": tabs }] })
+        }
+
+        fn write(dir: &Path, tabs: Value) -> std::path::PathBuf {
+            let file = dir.join("workspaces.json");
+            let saved = json!({ "version": 1, "selected": 0, "kept": { "as": "it was" },
+                "workspaces": [{ "name": "home", "folder": null, "selected": 0, "tabs": tabs }] });
+            fs::write(&file, saved.to_string()).unwrap();
+            file
+        }
+
+        fn tabs(file: &Path) -> Value {
+            let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            assert_eq!(saved["kept"], json!({ "as": "it was" }));
+            saved["workspaces"][0]["tabs"].clone()
+        }
+
+        fn claude(dir: &Path, pid: u32, id: &str) {
+            fs::write(
+                dir.join(format!("{pid}.json")),
+                json!({ "sessionId": id }).to_string(),
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn two_tabs_of_one_folder_get_their_own_ids_by_the_layout() {
+            let dir = scratch("save-layout");
+            claude(&dir, 101, "sess-a");
+            claude(&dir, 201, "sess-b");
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "pinned": true },
+                       { "folder": "/p", "claude_session_id": "sess-old" }]),
+            );
+            // The daemon lists them in the other order.
+            let status = status(
+                vec![session(2, 200, "/p"), session(1, 100, "/p")],
+                Some(layout(&[("/p", 1), ("/p", 2)])),
+            );
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(
+                tabs(&file),
+                json!([{ "folder": "/p", "pinned": true, "claude_session_id": "sess-a" },
+                       { "folder": "/p", "claude_session_id": "sess-b" }])
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_tab_that_cannot_be_told_apart_is_reported_and_not_guessed() {
+            let dir = scratch("save-guess");
+            claude(&dir, 101, "sess-a");
+            claude(&dir, 201, "sess-b");
+            claude(&dir, 301, "sess-c");
+            let before = json!([{ "folder": "/p" }, { "folder": "/p" }, { "folder": "/q" }]);
+            let file = write(&dir, before);
+            let status = status(
+                vec![
+                    session(1, 100, "/p"),
+                    session(2, 200, "/p"),
+                    session(3, 300, "/q"),
+                ],
+                None,
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            // A folder says nothing: a shell may have gone to another tab's.
+            assert_eq!(missing, ["p", "p", "q"]);
+            assert_eq!(
+                tabs(&file),
+                json!([{ "folder": "/p" }, { "folder": "/p" }, { "folder": "/q" }])
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn what_cannot_be_read_keeps_the_saved_id_and_a_claude_without_one_is_named() {
+            let dir = scratch("save-unreadable");
+            fs::write(dir.join("101.json"), b"{").unwrap();
+            fs::write(dir.join("201.json"), b"{").unwrap();
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "sess-kept" },
+                       { "folder": "/q", "session_name": "fix it" },
+                       { "folder": "/r", "claude_session_id": "sess-ended" }]),
+            );
+            let mut third = session(3, 300, "/r");
+            third["status"] = Value::Null;
+            let status = status(
+                vec![session(1, 100, "/p"), session(2, 200, "/q"), third],
+                Some(layout(&[("/p", 1), ("/q", 2), ("/r", 3)])),
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            assert_eq!(missing, ["fix it"]);
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "sess-kept");
+            // Only ids are added or changed; none is taken away.
+            assert_eq!(tabs(&file)[2]["claude_session_id"], "sess-ended");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        fn helper(dir: &Path, pid: u32, id: &str) {
+            fs::write(
+                dir.join(format!("{pid}.json")),
+                json!({ "sessionId": id, "entrypoint": "sdk-cli", "startedAt": 9 }).to_string(),
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn a_saved_headless_id_is_replaced_by_the_id_of_the_tabs_claude() {
+            let dir = scratch("save-wrong");
+            claude(&dir, 100, "sess-parent");
+            helper(&dir, 101, "sess-p");
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "sess-p" }]),
+            );
+            let status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "sess-parent");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_tab_with_only_a_headless_session_keeps_its_id_and_is_named_if_that_is_in_doubt() {
+            let dir = scratch("save-only-bg");
+            helper(&dir, 101, "sess-p1");
+            helper(&dir, 201, "sess-p2");
+            helper(&dir, 301, "sess-p3");
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "sess-p1" },
+                       { "folder": "/q", "claude_session_id": "sess-other" },
+                       { "folder": "/r" }]),
+            );
+            let status = status(
+                vec![
+                    session(1, 100, "/p"),
+                    session(2, 200, "/q"),
+                    session(3, 300, "/r"),
+                ],
+                Some(layout(&[("/p", 1), ("/q", 2), ("/r", 3)])),
+            );
+            let missing = save_ids(&status, &file, &dir, three_trees()).unwrap();
+            assert_eq!(missing, ["p", "r"]);
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "sess-p1");
+            assert_eq!(tabs(&file)[1]["claude_session_id"], "sess-other");
+            assert!(tabs(&file)[2]["claude_session_id"].is_null());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_saved_id_of_another_tabs_conversation_is_put_right_and_no_id_stays_twice() {
+            let root = scratch("save-twice");
+            let dir = root.join("sessions");
+            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(root.join("projects/-p")).unwrap();
+            fs::write(root.join("projects/-p/job.jsonl"), "{}").unwrap();
+            fs::write(
+                root.join("projects/-p/old.jsonl"),
+                json!({ "type": "continued-in", "continuedInSessionId": "job" }).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("201.json"),
+                json!({ "sessionId": "old", "parkedJobId": "j1" }).to_string(),
+            )
+            .unwrap();
+            // The job runs under the first tab, which has no Claude any more.
+            fs::write(
+                dir.join("101.json"),
+                json!({ "sessionId": "job", "kind": "bg", "jobId": "j1" }).to_string(),
+            )
+            .unwrap();
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "job" },
+                       { "folder": "/q", "claude_session_id": "old" },
+                       { "folder": "/r", "claude_session_id": "job" }]),
+            );
+            let status = status(
+                vec![session(1, 100, "/p"), session(2, 200, "/q")],
+                Some(layout(&[("/p", 1), ("/q", 2), ("/r", 0)])),
+            );
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert!(tabs(&file)[0]["claude_session_id"].is_null());
+            assert_eq!(tabs(&file)[1]["claude_session_id"], "job");
+            assert!(tabs(&file)[2]["claude_session_id"].is_null());
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn a_shell_that_went_to_another_tabs_folder_writes_nothing_there() {
+            let dir = scratch("save-cd");
+            claude(&dir, 101, "sess-a");
+            let before = json!([{ "folder": "/p", "claude_session_id": "sess-old" },
+                                { "folder": "/q", "claude_session_id": "sess-b" }]);
+            let file = write(&dir, before.clone());
+            // Only the first tab has a shell, and it is in the folder of the second.
+            let status = status(vec![session(1, 100, "/q")], None);
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(vec!["q".to_owned()])
+            );
+            assert_eq!(tabs(&file), before);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_workspaces_file_that_is_a_link_stays_one() {
+            let dir = scratch("save-link");
+            claude(&dir, 101, "sess-a");
+            let real = write(&dir, json!([{ "folder": "/p" }]));
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            assert_eq!(
+                save_ids(&status, &link, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(tabs(&real)[0]["claude_session_id"], "sess-a");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_file_that_cannot_be_read_is_an_error_and_not_all_saved() {
+            let dir = scratch("save-no-file");
+            let status = status(vec![session(1, 100, "/p")], None);
+            assert!(
+                save_ids(&status, &dir.join("none.json"), &dir, three_trees())
+                    .is_err_and(|why| why.contains("none.json"))
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

@@ -1,8 +1,10 @@
 //! Git never checks out or commits in the caller's checkout. Each write worker
 //! produces a commit on a detached worktree. Combine these with merge-tree, so
 //! a conflict cannot leave the source checkout in the middle of a merge.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::{error, process, Result};
@@ -12,10 +14,20 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// The returned text is a bounded tail. `seen` receives every stdout byte.
-fn observe(cwd: &Path, args: &[&str], mut seen: impl FnMut(&[u8])) -> Result<String> {
+fn observe(cwd: &Path, args: &[&str], seen: impl FnMut(&[u8])) -> Result<String> {
+    observe_in(cwd, args, &[], seen)
+}
+
+fn observe_in(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    mut seen: impl FnMut(&[u8]),
+) -> Result<String> {
     let mut cmd = process::command(Path::new("/usr/bin/git"), cwd);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .envs(env.iter().copied())
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -66,16 +78,58 @@ pub fn head(cwd: &Path) -> Result<String> {
     git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])
 }
 
+/// The lock of the worktree commands of one repository, by the real path of
+/// its common Git folder.
+fn worktree_lock(project: &Path) -> Result<Arc<Mutex<()>>> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let common = git(project, &["rev-parse", "--git-common-dir"])?;
+    let common = project.join(common).canonicalize().map_err(error)?;
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(locks.entry(common).or_default()))
+}
+
+/// The pauses before a worktree command is tried again, 750 ms in all.
+const RETRY_PAUSES: [u64; 4] = [50, 100, 200, 400];
+
+/// Runs `git worktree …`. Git reads the entries of all worktrees for `add` and
+/// `remove`, and fails while another command has made a `commondir` and not yet
+/// written it. So the commands of this process wait for each other, and one
+/// that meets a git of somebody else is tried again a few times. `unchanged`
+/// says that the failed command left nothing behind.
+fn worktree(project: &Path, args: &[&str], unchanged: impl Fn() -> bool) -> Result<()> {
+    let lock = worktree_lock(project)?;
+    let mut pauses = RETRY_PAUSES.iter();
+    loop {
+        let held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        // `LC_ALL`: the message below must not depend on the language.
+        let result = observe_in(project, args, &[("LC_ALL", "C")], |_| {});
+        drop(held);
+        let Err(why) = result else {
+            return Ok(());
+        };
+        match pauses.next() {
+            Some(&pause) if half_written(&why) && unchanged() => {
+                std::thread::sleep(Duration::from_millis(pause));
+            }
+            _ => return Err(why),
+        }
+    }
+}
+
+fn half_written(why: &str) -> bool {
+    why.contains("fatal: failed to read ") && why.contains("/commondir: ")
+}
+
 pub fn checkout(project: &Path, dir: &Path, base: &str) -> Result<()> {
     let path = dir.to_str().ok_or("Non UTF-8 worktree path")?;
     if dir.try_exists().map_err(error)? {
         return Err(format!("Refusing to reuse existing worktree {path}"));
     }
-    git(
+    worktree(
         project,
         &["worktree", "add", "--quiet", "--detach", path, base],
-    )?;
-    Ok(())
+        || !dir.exists(),
+    )
 }
 
 pub fn diff(dir: &Path, base: &str) -> Result<String> {
@@ -271,7 +325,7 @@ pub fn pin(project: &Path, run: &str, base: &str, head: &str, commit: &str) -> R
 /// Never force removal. Preserve failed or locally modified work for inspection.
 pub fn release(project: &Path, dir: &Path) {
     if let Some(path) = dir.to_str() {
-        let _ = git(project, &["worktree", "remove", path]);
+        let _ = worktree(project, &["worktree", "remove", path], || dir.exists());
     }
 }
 
@@ -367,5 +421,97 @@ mod tests {
             git(&r.0, &["rev-parse", "refs/hangar/hive/run"]).unwrap(),
             newer
         );
+    }
+
+    /// A worktree entry as another `git worktree add` leaves it for a moment:
+    /// `commondir` is there and still empty. Git then refuses every `add` and
+    /// `remove` of the repository.
+    fn half_written_entry(repo: &Path) -> PathBuf {
+        let entry = repo.join(".git/worktrees/half");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("gitdir"), "/nowhere/.git\n").unwrap();
+        fs::write(entry.join("commondir"), "").unwrap();
+        entry
+    }
+
+    fn gone_after(entry: PathBuf, wait: Duration) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            fs::remove_dir_all(entry).unwrap();
+        })
+    }
+
+    #[test]
+    fn a_half_written_entry_of_another_git_is_waited_out() {
+        let (r, base) = Repo::new();
+        let out = Repo::new().0;
+        let dir = out.0.join("tree");
+        let other = gone_after(half_written_entry(&r.0), Duration::from_millis(200));
+        checkout(&r.0, &dir, &base).unwrap();
+        other.join().unwrap();
+        assert_eq!(head(&dir).unwrap(), base);
+
+        let other = gone_after(half_written_entry(&r.0), Duration::from_millis(200));
+        release(&r.0, &dir);
+        other.join().unwrap();
+        assert!(!dir.exists(), "the worktree was not removed");
+    }
+
+    #[test]
+    fn a_half_written_entry_that_stays_is_reported_in_a_bounded_time() {
+        let (r, base) = Repo::new();
+        let out = Repo::new().0;
+        let dir = out.0.join("tree");
+        half_written_entry(&r.0);
+        let start = std::time::Instant::now();
+        let why = checkout(&r.0, &dir, &base).unwrap_err();
+        assert!(why.contains("half/commondir"), "{why}");
+        assert!(start.elapsed() < Duration::from_secs(10), "waited too long");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn worktree_commands_of_one_repository_wait_for_each_other() {
+        let (r, base) = Repo::new();
+        let out = Repo::new().0;
+        let linked = out.0.join("linked");
+        checkout(&r.0, &linked, &base).unwrap();
+        // The main checkout and a linked one are one repository.
+        let lock = worktree_lock(&linked).unwrap();
+        let held = lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (repo, dir, start) = (r.0.clone(), out.0.join("tree"), base.clone());
+        let waiting = std::thread::spawn(move || {
+            tx.send(checkout(&repo, &dir, &start)).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a worktree was added while the lock was held"
+        );
+        // Another repository does not wait.
+        let (elsewhere, its_base) = Repo::new();
+        checkout(&elsewhere.0, &out.0.join("other"), &its_base).unwrap();
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        waiting.join().unwrap();
+    }
+
+    #[test]
+    fn workers_that_start_together_all_get_their_worktree() {
+        let (r, base) = Repo::new();
+        let out = Repo::new().0;
+        for round in 0..20 {
+            std::thread::scope(|scope| {
+                for n in 0..4 {
+                    let dir = out.0.join(format!("{round}-{n}"));
+                    let (repo, base) = (&r.0, &base);
+                    scope.spawn(move || {
+                        checkout(repo, &dir, base).unwrap();
+                        release(repo, &dir);
+                        assert!(!dir.exists());
+                    });
+                }
+            });
+        }
     }
 }

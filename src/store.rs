@@ -350,9 +350,15 @@ pub(crate) fn write(file: &Path, saved: &Saved) -> io::Result<()> {
         version: VERSION,
         saved,
     };
-    let bytes = serde_json::to_vec_pretty(&document)?;
+    replace(file, &serde_json::to_vec_pretty(&document)?)
+}
+
+/// The step of [`write`] that puts `bytes` in the place of `file`, which is in a
+/// folder that exists.
+pub(crate) fn replace(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    let folder = file.parent().unwrap_or(Path::new("."));
     let temporary = with_suffix(file, &format!("{}.tmp", std::process::id()));
-    let result = fill(&temporary, &bytes).and_then(|()| fs::rename(&temporary, file));
+    let result = fill(&temporary, bytes).and_then(|()| fs::rename(&temporary, file));
     if result.is_err() {
         // The error of the write is the one to report.
         let _ = fs::remove_file(&temporary);
