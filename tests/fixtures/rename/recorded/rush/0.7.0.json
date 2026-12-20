@@ -1,0 +1,79 @@
+{
+ "built_version": "0.7.0",
+ "calls_before": 5,
+ "files_of_the_source": [
+  "history",
+  "state.json",
+  "state.lock"
+ ],
+ "gate_limit_before": 7,
+ "import_after_the_stop": {
+  "calls": 5,
+  "gate_limit": 7,
+  "import": "ok",
+  "source_unchanged": true
+ },
+ "import_source": "state folder",
+ "import_while_it_runs": {
+  "calls": 0,
+  "gate_limit": 7,
+  "import": "locked"
+ },
+ "lock_held_while_running": true,
+ "peer_pid_is_daemon_pid": true,
+ "pid_file_is_daemon_pid": true,
+ "protocol_version": 2,
+ "sigterm": {
+  "gone_after_ms": 43.5,
+  "lock_free": true
+ },
+ "status_keys": [
+  "active_commands",
+  "blocked_calls",
+  "build",
+  "candidate",
+  "daemon_pid",
+  "estimated_saved_cpu_us",
+  "fallback_bash_calls",
+  "fallback_sh_calls",
+  "fallback_zsh_calls",
+  "gate_active",
+  "gate_limit",
+  "gate_queued",
+  "history_skipped",
+  "http_pending",
+  "legacy",
+  "m1_no_shell_pct",
+  "m2_inproc_pct",
+  "ok",
+  "rush_daemon_calls",
+  "rush_ext_calls",
+  "rush_inproc_calls",
+  "sessions",
+  "state_ok",
+  "top_fallbacks",
+  "top_forms",
+  "total_calls",
+  "total_cpu_us",
+  "total_gate_wait_us",
+  "total_wall_us",
+  "upgrading",
+  "uptime_secs"
+ ],
+ "upgrade": {
+  "gone": true,
+  "gone_after_ms": 71.5,
+  "lock_free": true,
+  "prepare": {
+   "ok": true
+  },
+  "prepare_at_once": {
+   "error": "busy",
+   "ok": false
+  },
+  "shutdown": {
+   "ok": true
+  }
+ },
+ "version": "0.7.0"
+}

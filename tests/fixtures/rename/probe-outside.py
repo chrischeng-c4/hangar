@@ -6,7 +6,9 @@ import socket
 import sys
 import time
 
-paths = [f"/tmp/hangar-probe-{sys.argv[1]}.sock", f"/tmp/rt-probe-{sys.argv[1]}.sock"]
+# 65537 is _CS_DARWIN_USER_TEMP_DIR.
+paths = [f"/tmp/hangar-probe-{sys.argv[1]}.sock", f"/tmp/rt-probe-{sys.argv[1]}.sock",
+         f"{os.path.realpath(os.confstr(65537))}/hangar-probe-{sys.argv[1]}.sock"]
 servers = []
 for path in paths:
     server = socket.socket(socket.AF_UNIX)
@@ -17,7 +19,9 @@ for path in paths:
         client.connect(path)
     client, _ = server.accept()
     client.close()
-print("ready", flush=True)
+# A terminal of this process stands for one of the user.
+master, slave = os.openpty()
+print("ready", os.ttyname(slave), flush=True)
 try:
     time.sleep(120)
 finally:

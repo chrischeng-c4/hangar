@@ -8,10 +8,22 @@ makes them again.
 
 - The old programs run below a new folder in `/private/tmp`, with their own
   `HOME` and sockets, from an empty environment, under `sandbox.sb`: writes
-  and Unix sockets only in that folder, signals only inside the sandbox, no
-  read of an installation. `probe.py` shows this with made-up names before
-  anything old is started. This is needed because 0.3.0 has a fixed rush folder
+  and Unix sockets only in that folder, of the terminals only those the trial
+  makes, signals only inside the sandbox, no
+  service of the system (keychain, clipboard, window server, preferences),
+  nothing of the real home folder and none of the temporary folders of the app.
+  This is needed because 0.3.0 has a fixed rush folder
   (`/tmp/hangar-rush-<uid>`); it also gets no `rush` program.
+- `probe.py` shows the rules before anything old is started: with made-up names
+  on a made-up home folder, then on the real path of `HOME`, where it only asks
+  for the refusal and tries to make files with invented names.
+- After an error, Ctrl-C or `SIGTERM` the script ends its own processes and
+  removes what it made (`guards.sh`). `sweep.py` ends what still works in the
+  trial folder, also what left its parent. `KEEP_TRIAL=1` keeps the folder.
+- The network is needed once, for the clone of rush from GitHub.
+- A clone in the work folder is used only when it is a clone of this repository
+  and has no changes. `tests/rename_trial.rs` covers these guards, and
+  `tests/rename_recordings.rs` what the recordings say.
 - The window of 0.6.2 is its library in the `Harness` of Weave
   (`record_window.rs`). No window is opened.
 - `claude` is a stand-in. `workspaces-v1.json` has invented names and folders:
@@ -19,6 +31,34 @@ makes them again.
 
 In the recordings `@CASE@` and `@ROOT@` stand for folders of the run. Process
 ids, tab ids made by the run and times differ from run to run.
+
+## The old rush daemons (`recorded/rush/`)
+
+`rush_trial.py` starts an old daemon with its folder below the trial folder,
+gives it some calls and a gate limit, stops it, and lets rush 0.7.1 import its
+records. `protocol-1` is commit `69cce19`, the last one before
+`status` got `build`: a daemon of that age can still run after many installs.
+Its version, 0.2.0, is from the `Cargo.toml` of the commit; the recording has
+no version of the daemon, because its `status` says none.
+
+| | protocol-1 | 0.3.2, 0.3.3, 0.7.0 |
+| --- | --- | --- |
+| `status.build.protocol_version` | no `build` | 2 |
+| `prepare_upgrade` | refused | accepted after 10 s without work |
+| Records | `stats.json` in the runtime folder | `state/` |
+| Import while it runs | `locked` | `locked` |
+| Import after its stop | `ok` | `ok` |
+
+So what counts is `status`, not the version number. Section 4.5 of
+`docs/rename.md` says that protocol 2 begins with v0.3.3; 0.3.2 has it too.
+
+## What a move changed
+
+`compare.py <before> <after>` names each difference in tabs, pins, order,
+workspaces, settings and conversation ids between two `workspaces.json`, and
+with the log of the stand-in each conversation that was resumed twice, or while
+a process still had it open. It exits with 1 when there is one.
+`tests/rename_compare.rs` covers it.
 
 ## The old file (`*-daemon-*-file-*.json`)
 

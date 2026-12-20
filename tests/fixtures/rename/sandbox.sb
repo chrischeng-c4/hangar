@@ -1,6 +1,7 @@
 ;; The old programs run under this profile (sandbox-exec), so that they cannot
 ;; reach an installation of the Mac even when a path is fixed in their code.
-;; Parameters: ROOT, the temporary folder of the trial; HOME, the real home.
+;; Parameters: ROOT, the temporary folder of the trial; HOME, the real path of
+;; the real home folder.
 (version 1)
 (allow default)
 
@@ -10,7 +11,19 @@
   (subpath (param "ROOT"))
   (literal "/dev/null")
   (literal "/dev/ptmx")
-  (regex #"^/dev/tty"))
+  ;; The controlling terminal. The script starts a new session, so it is
+  ;; only ever one of the trial.
+  (literal "/dev/tty"))
+
+;; Of the other terminals only those that the trial makes: the system marks
+;; what is opened through /dev/ptmx in this sandbox. No terminal of the user,
+;; also not to read what is typed there.
+(deny file-read* file-write* (regex #"^/dev/ttys"))
+(allow pseudo-tty)
+(allow file-read* file-write*
+  (require-all
+    (regex #"^/dev/ttys")
+    (extension "com.apple.sandbox.pty")))
 
 ;; Unix sockets below the trial folder, no other network.
 (deny network*)
@@ -23,19 +36,18 @@
 (allow signal (target self))
 (allow signal (target same-sandbox))
 
-;; Never read, list or write what belongs to the installation or the user.
+;; No service of the system: no keychain, clipboard, window server, other app
+;; or preferences. The old programs run without any.
+(deny mach-lookup)
+(deny mach-register)
+
+;; Nothing of the home folder: not the installation, its Hive channel or its
+;; caches, and nothing else of the user. Nor the temporary folders of the app.
 (deny file-read* file-write*
-  (subpath (string-append (param "HOME") "/.claude"))
-  (literal (string-append (param "HOME") "/.claude.json"))
-  (subpath (string-append (param "HOME") "/.hangar"))
-  (subpath (string-append (param "HOME") "/Library/Application Support/hangar"))
-  (subpath (string-append (param "HOME") "/Library/Application Support/hangar-preview"))
-  (subpath (string-append (param "HOME") "/Library/Application Support/Rush"))
-  (subpath (string-append (param "HOME") "/Library/Keychains"))
-  (subpath (string-append (param "HOME") "/.local/bin"))
-  (subpath (string-append (param "HOME") "/Applications"))
-  (regex #"^/private/tmp/hangar-")
-  (regex #"^/tmp/hangar-"))
+  (subpath (param "HOME"))
+  (regex #"^/private/tmp/(\.)?(hangar|rusterm)")
+  (regex #"^/tmp/(\.)?(hangar|rusterm)")
+  (regex #"^/private/var/folders/[^/]+/[^/]+/T/(\.)?(hangar|rusterm)"))
 
 ;; Nothing that could reach the desktop, the keychain or the login items.
 (deny process-exec
