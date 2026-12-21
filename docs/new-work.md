@@ -1,0 +1,91 @@
+# New work: `rusterm wt new` and the skill `/rusterm:new-wt`
+
+Issue: #203. Code: `src/new_work.rs`.
+
+One command makes a new worktree on a new branch, opens a tab in it and starts an agent there.
+
+```text
+rusterm wt new <name> [--ws <ws>] [--branch <br>] [--base <ref>]
+               [--agent claude] [--model <model>] [--session-name <name>]
+               [--prompt <text> | --prompt-file <file>] [--bg] [--json]
+```
+
+The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `agent`, `model`, `session_name`, `prompt`, `prompt_file` and `background`.
+
+The name of the command and of the skill may still change. The words of the command are constants in `src/new_work.rs`; the name of the skill is its folder in `plugin/skills/`.
+
+## Which repository
+
+The first rule that applies:
+
+1. The repository of the command's current folder, when it belongs to the workspace: the workspace folder is inside one of its checkouts, or its main checkout is inside the workspace folder. So a linked worktree and a workspace with several repositories work.
+2. The repository of the workspace folder.
+3. None: an error, and nothing is made.
+
+A repository that is not related to the workspace is never used. "Inside" compares real paths, links resolved, part by part, so `~/repos/rush-x` is not inside `~/repos/rush`. The output, `--json` and the errors name the repository that was used, because with `--ws` from a folder of another repository rule 2 applies.
+
+For the MCP tool the current folder is that of the `rusterm mcp` process.
+
+## Branch and base
+
+- The branch is `<name>`, or `--branch`.
+- With `--base <ref>`, nothing is fetched.
+- Without it, `main` is fetched from `origin` and the branch starts at `origin/main`. A fetch that fails, or takes longer than 60 seconds, is an error and nothing is made: starting from an old `main` without saying so is what this command is there to avoid. A repository without any remote uses its local `main`. A repository with remotes but none called `origin` needs `--base`.
+- git never asks for a password here (`GIT_TERMINAL_PROMPT=0`, ssh in batch mode): nobody sees the question.
+- The new branch tracks nothing, so a plain `git push` cannot reach `main`.
+
+## Always new
+
+The folder and the branch must not exist. The command looks first, then claims the folder itself before git fills it (git would accept an empty folder of somebody else), and lets git create the branch (`git worktree add -b`), which fails when it exists. `rusterm tab open --worktree` stays the command that can reuse a worktree.
+
+The place is the worktree layout of the workspace, as for `tab open`.
+
+## Where the work happens
+
+git runs in the command process, not in the app: a fetch can take long and the app answers the control socket on the thread that draws. The app only lists workspaces and tabs, opens the tab and reports it.
+
+## The first task
+
+`tab open --cmd` types a line into the shell. A task typed that way would be read by the shell, and a terminal cuts a long line before the shell reads it. So the task is not typed:
+
+1. The command writes the arguments of the agent to a file in a private folder (`0700`) under `$TMPDIR`.
+2. It types a short fixed line: `'<rusterm>' wt exec '<folder>'`.
+3. `wt exec`, in the tab, reads the file, removes it, and replaces itself with the agent (`exec`). The task is one argument, byte for byte, whatever it holds, in every shell.
+
+When the command gives up, it removes the folder, so a line that the shell reads late starts nothing.
+
+Limits, checked before anything is made:
+
+- The task is at most 256 KiB and holds no NUL byte.
+- A task that is one lowercase ASCII word is refused: `claude` reads `claude -- mcp` as its command `mcp`, also after `--`.
+
+## The agent
+
+Only `claude`. Its arguments are `--name=<session name>`, `--model=<model>` when given, `--append-system-prompt <brief>`, then `--` and the task.
+
+- **Brief.** Rush adds the [start text](agent-context.md) to a `claude` that it starts, but not when the line has a task, and this `claude` is not started by Rush. So `wt exec` adds it, once. `RUSTERM_AGENT_CONTEXT=0` turns it off.
+- **Profiles.** A tab with an own sign-in source starts `$RUSTERM_CLAUDE`, as the app does for its other lines.
+- **Program.** `claude` is looked up in the `PATH` of the tab. A shell alias or function called `claude` is not used.
+- **Session name.** `<workspace>:<name>` (#75), or `--session-name`. When an open tab has the name, a number is added.
+
+## When it returns
+
+It returns when the agent runs: the app sees `claude` in the tab, or the agent's process is still there after 5 seconds. A new folder can make Claude Code ask whether to trust it; the command cannot see that question, so look at the tab. After 60 seconds without an agent it gives up.
+
+An error after the worktree was made says what exists: the worktree, the branch and the tab. Nothing is removed.
+
+## The skill comes with Rusterm
+
+The plugin `rusterm`, with the skill `new-wt`, is in `plugin/` of this repository and is built into the program. Nobody installs it.
+
+Decided, not built yet (the setting waits for the approval of its [artboard](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-App-settings-claude-skills)):
+
+- Each new tab gets `CLAUDE_CODE_PLUGIN_DIRS` with a folder that Rusterm owns in its data folder. A value of the user is kept, ours is appended. No argument is added to `claude`, rush needs no change, and it works in every shell. `--plugin-dir` of the user still works.
+- The variable is in the [official list of environment variables](https://code.claude.com/docs/en/env-vars): `:` between paths, absolute or `~` paths, Claude Code 2.1.280 or later. An older version ignores it and starts as before.
+- The app writes the plugin into the folder at each start, so an update or a move of the app needs nothing. The switch "off" empties the folder. It acts on every `claude` started afterwards, also in a tab that is already open.
+- An `env` block in the user's `settings.json` that sets the same variable wins over the tab's value.
+- Nothing is written to `~/.claude`, and a session outside Rusterm does not get the skill.
+
+## Not in this
+
+Removing worktrees, Codex and agy, a button in the app (#75).
