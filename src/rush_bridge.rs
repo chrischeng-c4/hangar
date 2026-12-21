@@ -681,15 +681,16 @@ pub(crate) fn ensure_daemon(runtime_dir: &Path, rush_program: &Path) {
     if UnixStream::connect(&sock).is_ok() || open_fifo_wronly_nonblock(&fifo).is_ok() {
         return;
     }
-    let spawned = Command::new(rush_program)
+    let mut command = Command::new(rush_program);
+    command
         .arg("--daemon")
         .arg("--dir")
         .arg(runtime_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    match spawned {
+        .stderr(Stdio::null());
+    crate::open_files::restore(&mut command);
+    match command.spawn() {
         // Wait for it on a thread of its own, so that it leaves no zombie.
         Ok(mut child) => {
             let _ = thread::Builder::new()

@@ -83,6 +83,7 @@ pub fn run(
     if cancel.load(Ordering::Acquire) {
         return Err("Cancelled".into());
     }
+    crate::open_files::restore(cmd);
     let mut child = cmd
         .process_group(0)
         .stdin(Stdio::piped())
