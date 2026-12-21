@@ -372,7 +372,9 @@ def old_app_stays_open(name):
         stderr=subprocess.DEVNULL)
     trial.started.append(window)
     trial.wait_for("window", lambda: os.path.exists(case.path + "/c.sock"))
-    not_moved(case, "Found { tabs: 31, window: Open")
+    # The old app that is open saves its own file, which `old_app_saved`
+    # compares below.
+    not_moved(case, "Found { tabs: 31, window: Open", may_write=(case.old,))
     check(window.poll() is None, "the old window closed too early")
     check(window.wait(timeout=60) == 0, "the old window failed")
     case.old_app_saved()
@@ -431,8 +433,9 @@ def slow(name):
     case.moved()
 
 
-def not_moved(case, screen):
-    """This start changes nothing, and ends no tab."""
+def not_moved(case, screen, may_write=()):
+    """This start changes nothing, and ends no tab. The files in `may_write`
+    are written by somebody else meanwhile."""
     folders = [f"{case.path}/{NEW_DATA}", os.path.dirname(case.old)]
 
     def files():
@@ -446,7 +449,8 @@ def not_moved(case, screen):
     check(f"screen: {screen}" in said, "another screen:", said[-600:])
     after = files()
     changed = [p for p in set(before) | set(after)
-               if before.get(p) != after.get(p) and not p.endswith(".lock")]
+               if before.get(p) != after.get(p) and not p.endswith(".lock")
+               and not (p in may_write and p in after)]
     check(not changed, "files changed:", changed)
     check(claudes(case.path) == running and len(running) == 30,
           "a claude ended")
