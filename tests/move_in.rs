@@ -88,6 +88,8 @@ struct World {
     rush_left: Option<String>,
     /// The folder that the stop of the old rush daemon names.
     rush_source: Option<PathBuf>,
+    /// The first write after the next stop of the rush daemon fails.
+    fail_after_rush_stop: bool,
     /// Run at each sleep of the clock.
     on_sleep: Option<Box<dyn FnMut() + Send>>,
 }
@@ -515,6 +517,9 @@ impl Sim {
             stop_rush: Arc::new(move || {
                 let mut world = rush.lock().unwrap();
                 world.rush_stops += 1;
+                if std::mem::take(&mut world.fail_after_rush_stop) {
+                    world.fail_in = Some(0);
+                }
                 let stopped = world
                     .rush_left
                     .clone()
@@ -3660,4 +3665,167 @@ fn the_second_round_stops_the_daemon_that_the_opened_hangar_started() {
     };
     assert_eq!(sim.world().rush_stops, 2);
     assert_eq!(report.old_rush().source(), Some(Path::new("/old/rush-2")));
+}
+
+// ----- fourth review --------------------------------------------------------
+
+/// A move that stands in `stop_send` with no list, with these marks.
+fn cancel_at_stop_send(mark: &str) -> Screen {
+    let sim = Sim::new();
+    sim.at(Step::StopSend, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    let mut state = sim.state();
+    assert_eq!(state["step"], "stop_send");
+    state.as_object_mut().unwrap().remove("processes");
+    state[mark] = json!(true);
+    write(&sim.data().join("move.json"), state.to_string());
+    sim.mover().cancel()
+}
+
+#[test]
+fn cancel_after_the_stop_was_sent_does_not_say_that_the_tabs_were_not_moved() {
+    for mark in ["stop_unanswered", "stop_accepted", "again"] {
+        let screen = cancel_at_stop_send(mark);
+        assert!(
+            !matches!(screen, Screen::FailedBefore { .. }),
+            "{mark}: {screen:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_save_after_the_stop_is_said_and_the_stop_is_done_again() {
+    let sim = Sim::new();
+    sim.world().rush_source = Some("/old/rush".into());
+    sim.world().fail_after_rush_stop = true;
+    let screen = drive(&mut sim.mover());
+    assert!(matches!(screen, Screen::FailedAfter { .. }), "{screen:?}");
+    let Screen::Moved(report) = drive(&mut sim.mover()) else {
+        panic!("not moved")
+    };
+    assert_eq!(sim.world().rush_stops, 2);
+    assert_eq!(report.old_rush().source(), Some(Path::new("/old/rush")));
+}
+
+#[test]
+fn a_daemon_that_is_left_running_in_the_second_round_is_reported() {
+    let (sim, _) = opened_with_a_tab();
+    sim.world().rush_left = Some("busy".into());
+    let Screen::Moved(report) = drive(&mut sim.mover()) else {
+        panic!("not moved")
+    };
+    assert_eq!(sim.world().rush_stops, 2);
+    assert_eq!(report.rush_left.as_deref(), Some("busy"));
+}
+
+#[test]
+fn an_env_on_a_temporary_folder_looks_only_there_for_the_old_rush_daemon() {
+    let sim = Sim::new();
+    let tmp = sim.root.0.join("s");
+    let env = Env::of_this_mac(
+        &names::NEW,
+        &names::OLD,
+        false,
+        &sim.home(),
+        &tmp,
+        own_uid(),
+    )
+    .unwrap();
+    // Checked first: nothing below may run with another folder.
+    assert_eq!(env.tmp, tmp);
+    let folder = tmp.join(format!("hangar-rush-{}", own_uid()));
+    write(&folder.join("stats.json"), "{}");
+    let rush = (env.stop_rush)();
+    assert_eq!(rush.source(), Some(folder.as_path()));
+}
+
+#[test]
+fn the_rush_result_is_kept_after_done_until_the_import_is_noted() {
+    let sim = Sim::new();
+    sim.world().rush_left = Some("busy".into());
+    sim.world().rush_source = Some("/old/rush".into());
+    moved(&drive(&mut sim.mover()));
+    // The next start after a file of Rusterm was deleted by hand resets.
+    fs::remove_file(sim.new_file()).unwrap();
+    sim.mover().start(&mut silent);
+    let pending = sim.mover().pending_import().expect("not noted yet");
+    assert_eq!(pending.source(), Some(Path::new("/old/rush")));
+    assert_eq!(pending.stopped, Stopped::LeftRunning("busy".into()));
+    sim.mover().note_import().unwrap();
+    assert!(sim.mover().pending_import().is_none());
+    assert!(sim.state().get("rush_source").is_none());
+    assert!(sim.state().get("rush_left").is_none());
+}
+
+#[test]
+fn a_new_move_keeps_an_import_that_was_not_noted() {
+    let sim = Sim::new();
+    sim.world().rush_source = Some("/old/rush".into());
+    moved(&drive(&mut sim.mover()));
+    sim.open_hangar();
+    sim.close_hangar();
+    sim.mover().move_in(true).unwrap();
+    // The old daemon is gone: the second stop names no folder.
+    sim.world().rush_source = None;
+    let Screen::Moved(report) = drive(&mut sim.mover()) else {
+        panic!("not moved")
+    };
+    assert_eq!(report.old_rush().source(), Some(Path::new("/old/rush")));
+}
+
+/// A file for the old place that is valid and cannot be merged with the file
+/// that was set aside: two profiles would have the same name.
+fn not_mergeable(sim: &Sim) -> Vec<u8> {
+    let mut theirs = read_json(&sim.aside());
+    theirs["inactive"][0]["profile"]["id"] = "fedcba9876543210fedcba9876543210".into();
+    theirs["workspaces"][0]["tabs"][0]["session_name"] = "by-hangar".into();
+    serde_json::to_vec_pretty(&theirs).unwrap()
+}
+
+fn with_two_profiles() -> Sim {
+    let sim = Sim::new();
+    write(
+        &sim.old_file(),
+        serde_json::to_vec_pretty(&with_profiles(&sim, 0)).unwrap(),
+    );
+    sim
+}
+
+#[test]
+fn a_commit_that_cannot_merge_names_the_file_that_was_kept() {
+    let sim = with_two_profiles();
+    sim.at(Step::Commit, Edge::Before, |sim| {
+        write(&sim.old_file(), not_mergeable(sim));
+        true
+    });
+    let Screen::Moved(report) = drive(&mut sim.mover()) else {
+        panic!("not moved")
+    };
+    assert_eq!(report.unmerged, Some(sim.old_file()));
+}
+
+#[test]
+fn the_way_back_that_cannot_merge_names_the_file_that_was_kept() {
+    let sim = with_two_profiles();
+    moved(&drive(&mut sim.mover()));
+    let theirs = not_mergeable(&sim);
+    write(&sim.old_file(), &theirs);
+    let returned = sim.mover().move_back().unwrap();
+    let kept = returned.unmerged.expect("a file was kept");
+    assert_eq!(fs::read(kept).unwrap(), theirs);
+}
+
+#[test]
+fn a_restore_that_cannot_merge_says_which_file_was_kept() {
+    let sim = with_two_profiles();
+    sim.world().on_stop = Some(OnStop::Refuse);
+    sim.at(Step::StopSend, Edge::Before, |sim| {
+        write(&sim.old_file(), not_mergeable(sim));
+        true
+    });
+    let Screen::FailedBefore { reason } = drive(&mut sim.mover()) else {
+        panic!("the stop was refused")
+    };
+    assert!(reason.contains("workspaces.json.hangar-"), "{reason}");
 }
