@@ -127,6 +127,7 @@ fn listen(socket: &Path, reply: Option<Value>) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             if let Some(reply) = &reply {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let mut line = String::new();
                 let _ = BufReader::new(&stream).read_line(&mut line);
                 // Only a question for the status is answered.
@@ -386,6 +387,37 @@ fn a_daemon_that_answers_gives_its_status_and_process() {
 }
 
 #[test]
+fn an_answer_is_kept_when_the_daemon_closes_at_once() {
+    let scratch = Scratch::new();
+    let old = scratch.old();
+    let pid = std::process::id();
+    // Longer than the buffers, so that the end is closed while it is read.
+    let folder = format!("/{}", "x".repeat(1 << 20));
+    let reply = status_json(pid, vec![session(1, "w", &folder)], vec![]);
+    let listener = UnixListener::bind(&old.daemon_socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let _ = writeln!(stream, "{reply}");
+        }
+    });
+    for _ in 0..20 {
+        let found = find(&old, &Table::default(), Duration::from_secs(10));
+        assert!(
+            matches!(found.daemon, Daemon::Answers { .. }),
+            "{:?}",
+            match found.daemon {
+                Daemon::Silent(why) => why,
+                _ => "other".to_owned(),
+            }
+        );
+    }
+}
+
+#[test]
 fn a_daemon_that_names_another_process_is_not_believed() {
     let scratch = Scratch::new();
     let old = scratch.old();
@@ -499,6 +531,48 @@ fn the_first_argument_says_what_a_process_is() {
             (15, Role::Command),
         ]
     );
+}
+
+/// Up to 0.6.2 every argument that is not one of its commands opened a window.
+#[test]
+fn only_a_command_of_the_old_version_is_no_window() {
+    let window: &[&[&str]] = &[
+        &["--list"],
+        &["--sample"],
+        &["--smoke"],
+        &["-psn_0_1"],
+        &["-NSDocumentRevisionsDebugMode", "YES"],
+        &["--restart"],
+        &["restart"],
+        &["serve"],
+    ];
+    let command: &[&[&str]] = &[
+        &["mcp"],
+        &["tab", "list"],
+        &["ws", "list"],
+        &["workspace", "list"],
+        &["msg", "a"],
+        &["config"],
+        &["tty", "--", "true"],
+        &["help"],
+        &["--help"],
+        &["-h"],
+        &["version"],
+        &["--version"],
+        &["-V"],
+        &["daemon", "status"],
+        &["daemon", "stop"],
+        &["daemon"],
+    ];
+    for (list, role) in [(window, Role::Window), (command, Role::Command)] {
+        for args in list {
+            let mut table = Table::default();
+            let mut all = vec!["/x/hangar"];
+            all.extend_from_slice(args);
+            table.add(20, 1, &all);
+            assert_eq!(roles(&table), [(20, role)], "{args:?}");
+        }
+    }
 }
 
 #[test]
@@ -1306,4 +1380,29 @@ fn a_folder_that_is_not_utf_8_is_matched_by_its_bytes() {
     );
     status.layout.as_mut().unwrap().workspaces[0].tabs[0].folder = Some(folder);
     assert_eq!(pairs(&match_tabs(&file, &status)), [(0, 0, 1)].into());
+}
+
+#[test]
+fn a_session_file_that_is_written_while_it_is_read_is_read_again() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("home/.claude/sessions/2000.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::write(file, "{}").unwrap();
+    });
+    let mut table = Table::default();
+    table.add(1000, 1, &["/x/hangar", "daemon", "serve"]);
+    table.add(2000, 1000, &["/usr/local/bin/claude"]);
+    let status = status_json(1000, vec![session(1000, "w", "/f")], vec![]);
+    let mut status: DaemonStatus = serde_json::from_value(status).unwrap();
+    status.sessions[0].pid = Some(2000);
+    let list = stop_list(&scratch.old(), 1000, &status, &table).unwrap();
+    writer.join().unwrap();
+    assert!(
+        list.processes.iter().all(|p| !p.wait_only),
+        "{:?}",
+        list.processes
+    );
 }

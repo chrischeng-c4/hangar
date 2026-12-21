@@ -1644,3 +1644,20 @@ fn a_tab_is_an_external_client_of_another_instance() {
     assert_eq!(requests[2]["params"]["caller_workspace"], "mine");
     assert_eq!(requests[3]["params"]["caller"], 12);
 }
+
+#[test]
+fn a_missing_home_is_said_in_a_sentence() {
+    for command in ["move-in", "move-back"] {
+        let done = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+            .arg(command)
+            .env_remove("HOME")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(done.status.code(), Some(1), "{command}");
+        assert_eq!(
+            String::from_utf8(done.stderr).unwrap(),
+            format!("{} {command}: HOME is not set.\n", hangar::names::CLI)
+        );
+    }
+}

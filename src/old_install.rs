@@ -370,7 +370,12 @@ fn status_of(stream: &UnixStream, wait: Duration) -> io::Result<(u32, DaemonStat
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        stream.set_read_timeout(Some(left))?;
+        // EINVAL says that the other end is closed. What it sent is still
+        // there, and a read returns at once.
+        match stream.set_read_timeout(Some(left)) {
+            Err(error) if error.kind() != io::ErrorKind::InvalidInput => return Err(error),
+            _ => {}
+        }
         let buffer = from.fill_buf()?;
         if buffer.is_empty() {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -430,15 +435,34 @@ fn running(old: &Old, processes: &dyn Processes) -> Option<Vec<Running>> {
     Some(found)
 }
 
+/// The commands of 0.6.2 and earlier. Those versions open a window for every
+/// argument that is none of these.
+const OLD_COMMANDS: &[&str] = &[
+    "daemon",
+    "help",
+    "--help",
+    "-h",
+    "version",
+    "--version",
+    "-V",
+    "tty",
+    "mcp",
+    "config",
+    "msg",
+    "ws",
+    "workspace",
+    "tab",
+];
+
 fn role(args: Option<&[String]>) -> Role {
     let Some([_, rest @ ..]) = args else {
         return Role::Unknown;
     };
     let word = |at: usize| rest.get(at).map(String::as_str);
     match (word(0), word(1)) {
-        (None | Some("--restart"), _) => Role::Window,
         (Some("daemon"), Some("serve")) => Role::Daemon,
-        _ => Role::Command,
+        (Some(first), _) if OLD_COMMANDS.contains(&first) => Role::Command,
+        _ => Role::Window,
     }
 }
 
@@ -780,6 +804,7 @@ pub fn stop_list(
         old,
         table: &table,
         processes,
+        first_unclear: std::cell::Cell::new(None),
     };
     for info in status.sessions.iter().filter(|s| s.exit.is_none()) {
         // Only a child of the background program is a tab program: another one
@@ -838,6 +863,9 @@ struct Looks<'a> {
     old: &'a Old,
     table: &'a HashMap<u32, &'a Process>,
     processes: &'a dyn Processes,
+    /// When the first file that could not be read was met. All files that
+    /// cannot be read are read again together, up to a second after it.
+    first_unclear: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 impl Looks<'_> {
@@ -871,13 +899,35 @@ impl Looks<'_> {
         }
     }
 
+    /// A file that cannot be read is read again a few times, but for all files
+    /// together no longer than about a second: Claude Code may be writing it
+    /// at this moment.
+    fn job_again(&self, file: &Path, started_us: u64) -> Result<bool, ()> {
+        const LIMIT: Duration = Duration::from_secs(1);
+        loop {
+            let seen = background_job(file, started_us);
+            if seen.is_ok() {
+                return seen;
+            }
+            let first = self.first_unclear.get().unwrap_or_else(|| {
+                let now = std::time::Instant::now();
+                self.first_unclear.set(Some(now));
+                now
+            });
+            if first.elapsed() >= LIMIT {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn one(&self, process: &Process) -> Look {
         let mut unclear = false;
         for folder in &self.old.claude_folders {
             let file = folder
                 .join("sessions")
                 .join(format!("{}.json", process.pid));
-            match background_job(&file, process.started_us) {
+            match self.job_again(&file, process.started_us) {
                 Ok(true) => return Look::LeftOut(Why::BackgroundJob),
                 Ok(false) => {}
                 Err(()) => unclear = true,
