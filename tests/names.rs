@@ -136,7 +136,7 @@ fn every_name_value_is_in_the_names_module() {
 
 /// The files that are about the old app: they read, move or try its
 /// installation, or test that. `names.rs` holds both sets of names.
-const ABOUT_THE_OLD_APP: [&str; 21] = [
+const ABOUT_THE_OLD_APP: [&str; 22] = [
     "scripts/rename-code.py",
     // Saves the records of a rush daemon that the old app started.
     "scripts/rush-migrate.py",
@@ -159,6 +159,8 @@ const ABOUT_THE_OLD_APP: [&str; 21] = [
     "tests/rename_rush.rs",
     "tests/rename_standin.rs",
     "tests/rename_trial.rs",
+    // The trial of the move from the old app.
+    "tests/trial_move.rs",
 ];
 
 /// What other files may say: a file and the words in it.
@@ -218,6 +220,25 @@ fn old_names(root: &Path, dir: &str, wrong: &mut Vec<String>) {
     }
 }
 
+/// The files outside `src/` that are compiled into the program as text: what
+/// the program says to agents.
+fn texts_in_the_program(dir: &Path) -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(texts_in_the_program(&path));
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap_or_default();
+        for rest in source.split("include_str!(\"").skip(1) {
+            let name = rest.split('"').next().unwrap();
+            found.insert(name.trim_start_matches("../").to_owned());
+        }
+    }
+    found
+}
+
 /// The rename is complete, also in comments (docs/rename.md, 2.7).
 #[test]
 fn the_old_name_is_only_where_the_old_app_is_meant() {
@@ -228,13 +249,17 @@ fn the_old_name_is_only_where_the_old_app_is_meant() {
         "Cargo.lock",
         "Cargo.toml",
         "build.rs",
-        "docs/agent-context.md",
         "rush.pair",
         "scripts",
         "src",
         "tests",
     ] {
         old_names(root, top, &mut wrong);
+    }
+    let texts = texts_in_the_program(&root.join("src"));
+    assert!(texts.contains("docs/agent-guide.md"), "{texts:?}");
+    for text in texts {
+        old_names(root, &text, &mut wrong);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     for (file, words) in ALLOWED {
