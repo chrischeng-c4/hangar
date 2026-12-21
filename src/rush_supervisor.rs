@@ -21,16 +21,17 @@ fn rpc(dir: &Path, op: &str, pid: u32) -> bool {
         .is_some_and(|v| v["ok"] == true)
 }
 fn start(dir: &Path, path: &Path, sha: &str, candidate: bool) -> bool {
-    let Ok(mut child) = Command::new(path)
+    let mut command = Command::new(path);
+    command
         .arg("--daemon")
         .args(candidate.then_some("--candidate"))
         .arg("--dir")
         .arg(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    crate::open_files::restore(&mut command);
+    let Ok(mut child) = command.spawn() else {
         return false;
     };
     let until = Instant::now() + Duration::from_secs(5);

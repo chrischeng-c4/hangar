@@ -83,6 +83,7 @@ pub fn run(
     if cancel.load(Ordering::Acquire) {
         return Err("Cancelled".into());
     }
+    crate::open_files::restore(cmd);
     let mut child = cmd
         .process_group(0)
         .stdin(Stdio::piped())
@@ -213,6 +214,43 @@ fn clean(text: &str, limit: usize, tabs: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_worker_keeps_the_limit_of_open_files_that_hangard_got() {
+        const NAME: &str =
+            "hive::process::tests::a_worker_keeps_the_limit_of_open_files_that_hangard_got";
+        const INNER: &str = "OPEN_FILES_TEST_INNER";
+        // The limit belongs to the whole process, so this runs in its own.
+        if std::env::var_os(INNER).is_none() {
+            let out = Command::new("/bin/sh")
+                .args(["-c", "ulimit -Sn 256 && exec \"$0\" --exact \"$1\""])
+                .arg(std::env::current_exe().unwrap())
+                .arg(NAME)
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        crate::open_files::raise().unwrap();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the pointer is to a valid `rlimit`.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        assert_eq!(limit.rlim_cur, 1_024, "raised for this process");
+
+        let mut c = command(Path::new("/bin/sh"), Path::new("/"));
+        c.args(["-c", "ulimit -Sn"]);
+        let cancel = AtomicBool::new(false);
+        let out = run(&mut c, &[], Duration::from_secs(5), &cancel, |_, _| {}).unwrap();
+
+        assert_eq!(out.stdout.trim(), "256");
+    }
     #[test]
     fn bounds_output_drains_both_pipes_and_never_drops_stdin() {
         let mut c = command(Path::new("/bin/sh"), Path::new("/"));

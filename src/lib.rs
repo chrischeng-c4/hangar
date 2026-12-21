@@ -47,6 +47,7 @@ mod new_workspace;
 pub mod notify;
 pub mod old_install;
 pub mod old_rush;
+pub mod open_files;
 mod opening;
 pub mod peer;
 mod picker;

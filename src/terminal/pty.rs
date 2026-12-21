@@ -166,6 +166,7 @@ pub(super) fn spawn(options: &SpawnOptions, size: Size) -> io::Result<(File, Fil
             Ok(())
         });
     }
+    crate::open_files::restore(&mut command);
     let child = command.spawn()?;
     Ok((File::from(master), File::from(slave), Process::new(child)))
 }
