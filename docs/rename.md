@@ -847,7 +847,7 @@ Tests come first in each one. New logic and mechanical renaming are never in the
 | Where | What it does |
 |---|---|
 | Identifiers | `hangard` becomes `rustermd`, `Hangar` becomes `Rusterm`, also inside longer names. If the new name is in the file already, it stops and changes nothing |
-| Comments | The words `Hangar` and `hangard`, and `hangar` outside of backquotes. A path, a variable, a file name or a command stays until 9 changes the value itself, so a comment is right in each commit. "Hangar 0.6.2" and "old hangard" stay |
+| Comments | The words `Hangar` and `hangard`, and `hangar` outside of backquotes. A path, a variable, a file name, a command or a name that is also a string (`hangard_protocol`) stays until 9 changes the value itself, so a comment is right in each commit. "Hangar 0.6.2" and "old hangard" stay |
 | Strings | Stay, with two exceptions that follow an identifier: a name that a format string takes from the code (`{hangar}`), and the path of a renamed test (`tests::…`). Each one is printed |
 | Fields of a type that is written to a file (`Serialize`, `Deserialize`) | It stops: the name of the field is a value |
 | Files of the old installation: `old_*.rs`, `move_*.rs` in `src/` and `tests/` | `Hangar` means the old app there. Only the crate path, the type `Hangar` and a variable of this type change. A name that such a file shares with another one (`HangarRuns`) stays in both |
