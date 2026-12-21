@@ -773,6 +773,8 @@ The move has a window of its own (`src/move_view.rs`). One thread holds the `Mov
 | No file, and no trace of the old installation | The same |
 | Anything else | The window of the move |
 
+**Small windows.** The artboards are 1280 by 800. In a smaller window the screen scrolls, and the buttons of the dialog stay in sight.
+
 **Buttons that turn on by themselves.** While a screen waits for something outside (the old window is open, or a conversation keeps "Open Hangar" off), the thread looks again about once a second. Nothing else is looked at again without a press.
 
 **Steps 12 and 13.** `commit` writes `after: "service"` to `move.json` together with `done`. Each value is written when the thing before it is finished:

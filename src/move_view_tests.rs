@@ -3,10 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use surface::TextMeasurer;
+use surface_app::Runtime;
+use surface_wgpu::TextSystem;
 use weave_desktop::testing::Harness;
 use weave_desktop::{action, WeaveApp};
 
@@ -32,6 +36,7 @@ struct Script(Arc<Mutex<Inner>>);
 struct Inner {
     screens: Vec<(Vec<Step>, Screen)>,
     seen: Seen,
+    stops: usize,
     asked: Vec<&'static str>,
     services: Vec<Result<(), String>>,
     due: bool,
@@ -100,6 +105,9 @@ impl Work for Script {
     fn seen(&mut self, _: &Page) -> Seen {
         self.0.lock().unwrap().seen.clone()
     }
+    fn stops(&self) -> usize {
+        self.0.lock().unwrap().stops
+    }
     fn service_is_due(&self) -> bool {
         self.0.lock().unwrap().due
     }
@@ -141,7 +149,11 @@ fn open(script: &Script) -> Harness {
 
 /// The visible texts in their order. A button counts once.
 fn texts(harness: &Harness) -> Vec<String> {
-    let dom = harness.runtime().dom();
+    texts_of(harness.runtime())
+}
+
+fn texts_of(runtime: &Runtime<WeaveApp>) -> Vec<String> {
+    let dom = runtime.dom();
     let mut all: Vec<String> = Vec::new();
     let mut stack = vec![dom.by_id("window").expect("window node")];
     while let Some(id) = stack.pop() {
@@ -196,7 +208,6 @@ fn found(window: Window) -> Screen {
 fn around() -> Around {
     Around {
         running: Some(9),
-        moving: 9,
         resumable: 4,
         others: 5,
         unanswered: None,
@@ -208,6 +219,13 @@ fn seen(back: Back) -> Seen {
         around: around(),
         back,
     }
+}
+
+/// After the stop: no tab runs in the old app.
+fn stopped(back: Back) -> Seen {
+    let mut seen = seen(back);
+    seen.around.running = Some(0);
+    seen
 }
 
 fn confirmation() -> Confirmation {
@@ -227,7 +245,11 @@ fn held(profile: Option<(&str, &str)>) -> Back {
     }])
 }
 
-fn shown(name: &str) -> Harness {
+/// The size of the artboards.
+const WHOLE: (f32, f32) = (1280., 800.);
+
+/// The app that shows an artboard. "Rename-checking" also needs a press.
+fn app_for(name: &str, size: (f32, f32), wake: impl Fn() + Send + Sync + 'static) -> WeaveApp {
     let (screen, seen) = match name {
         "Rename-found" | "Rename-checking" => (found(Window::Closed), seen(Back::Refused)),
         "Rename-found-hangar-open" => (found(Window::Open), seen(Back::Refused)),
@@ -264,12 +286,12 @@ fn shown(name: &str) -> Harness {
         "Rename-file-missing" => (Screen::FileMissing, seen(Back::Refused)),
         "Rename-still-stopping" => (Screen::StillStopping, seen(Back::Refused)),
         "Rename-hangar-opened" => (Screen::HangarOpened { tabs: 2 }, seen(Back::Refused)),
-        "Rename-own-file-appeared" => (Screen::OwnFileAppeared, seen(Back::Free)),
-        "Rename-failed-after" => (Screen::Normal, seen(Back::Free)),
-        "Rename-failed-after-background" => (Screen::Normal, seen(held(None))),
+        "Rename-own-file-appeared" => (Screen::OwnFileAppeared, stopped(Back::Free)),
+        "Rename-failed-after" => (Screen::Normal, stopped(Back::Free)),
+        "Rename-failed-after-background" => (Screen::Normal, stopped(held(None))),
         "Rename-failed-after-profile" => (
             Screen::Normal,
-            seen(held(Some(("Work", "~/.hangar/profiles/3f2a…/claude")))),
+            stopped(held(Some(("Work", "~/.hangar/profiles/3f2a…/claude")))),
         ),
         "Rename-progress" => (Screen::Normal, seen(Back::Refused)),
         "Rename-done" | "Rename-done-not-resumed" => {
@@ -290,17 +312,14 @@ fn shown(name: &str) -> Harness {
                     ..Arrived::default()
                 }
             };
-            return Harness::open(1280., 800., move |wake| {
-                WeaveApp::new(
-                    move || wake.wake(),
-                    move |_| move || arrived_view(&NEW, &arrived, action(|| {})),
-                )
+            return WeaveApp::new(wake, move |_| {
+                move || arrived_view(&NEW, &arrived, size, action(|| {}))
             });
         }
         other => panic!("no state for the artboard {other}"),
     };
     let script = Script::new([screen]).seen(seen);
-    let (_keep, hold): (Sender<()>, _) = channel();
+    let (keep, hold): (Sender<()>, _) = channel();
     script.set(|inner| {
         // The background program is still to be started, and does not.
         inner.due = name.starts_with("Rename-failed-after");
@@ -316,13 +335,136 @@ fn shown(name: &str) -> Harness {
             inner.hold = None;
         }
     });
-    let mut harness = open(&script);
+    // `check` waits for it until the test ends.
+    std::mem::forget(keep);
+    app_with(wake, &NEW, script)
+}
+
+fn shown(name: &str) -> Harness {
+    let mut harness = Harness::open(1280., 800., |wake| {
+        app_for(name, WHOLE, move || wake.wake())
+    });
     until(&mut harness, "the first screen", |h| texts(h).len() > 3);
     if name == "Rename-checking" {
         press(&mut harness, "move-stop");
     }
-    std::mem::forget(_keep);
     harness
+}
+
+/// A window with the real fonts. The harness has cells in place of letters, so
+/// it cannot tell whether a text fits.
+struct Real {
+    runtime: Runtime<WeaveApp>,
+    fonts: TextSystem,
+    size: (f32, f32),
+}
+
+impl Real {
+    fn open(name: &str, size: (f32, f32)) -> Self {
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake = Arc::clone(&woken);
+        let app = if name == "Rename-progress" {
+            WeaveApp::new(
+                || {},
+                move |_| move || progress_view(&NEW, Doing::Step(Step::StopWait), 9, size),
+            )
+        } else {
+            app_for(name, size, move || wake.store(true, Ordering::Release))
+        };
+        let mut fonts = TextSystem::default();
+        for font in crate::fonts() {
+            fonts.add_font(font);
+        }
+        let runtime = Runtime::new(app).expect("a window");
+        let mut real = Self {
+            runtime,
+            fonts,
+            size,
+        };
+        real.runtime.set_viewport(size.0, size.1).expect("a view");
+        for _ in 0..500 {
+            if woken.swap(false, Ordering::AcqRel) {
+                real.runtime.wake().expect("a view");
+            }
+            real.draw();
+            if texts_of(&real.runtime).len() > 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if name == "Rename-checking" {
+            real.runtime.activate("move-stop").expect("a button");
+        }
+        real.draw();
+        real
+    }
+
+    fn draw(&mut self) {
+        for _ in 0..4 {
+            self.runtime
+                .render_extended(self.size.0, self.size.1, &mut self.fonts)
+                .expect("a frame");
+        }
+    }
+
+    /// Each text that is cut, too wide for what it is in, or drawn twice. In
+    /// a small window a text may be further down in a part that scrolls.
+    fn wrong(&mut self) -> Vec<String> {
+        let dom = self.runtime.dom();
+        let bounds = |id: surface::NodeId| {
+            self.runtime.computed().expect("a layout").nodes[id.index()].bounds
+        };
+        let mut wrong = Vec::new();
+        let mut left = vec![(dom.by_id("window").unwrap(), Vec::new())];
+        while let Some((id, outer)) = left.pop() {
+            let node = dom.get(id).unwrap();
+            let at = bounds(id);
+            let mut within = outer.clone();
+            within.push((at, true));
+            if self.size != WHOLE && node.style().clip {
+                within.iter_mut().for_each(|(_, all)| *all = false);
+            }
+            left.extend(dom.children(id).map(|child| (child, within.clone())));
+            let style = node.style().text_style();
+            let wide = Some(at.width + 0.5);
+            let outside = outer.iter().any(|(outer, all)| {
+                at.x < outer.x - 0.5
+                    || at.x + at.width > outer.x + outer.width + 0.5
+                    || *all
+                        && (at.y < outer.y - 0.5 || at.y + at.height > outer.y + outer.height + 0.5)
+            });
+            if outside {
+                wrong.push(format!("outside of its box, {at:?}: {}", node.name()));
+            }
+            let height = match (node.text_value(), node.spans()) {
+                (Some(_), Some(_)) => {
+                    wrong.push(format!("drawn twice: {}", node.name()));
+                    continue;
+                }
+                (Some(text), None) => self.fonts.measure_text(text, &style, wide).1,
+                (None, Some(spans)) => self.fonts.measure_spans(spans, &style, wide).1,
+                (None, None) => continue,
+            };
+            if height > at.height + 0.5 {
+                wrong.push(format!("cut, {height} in {at:?}: {}", node.name()));
+            }
+        }
+        wrong
+    }
+}
+
+#[test]
+fn every_text_of_a_screen_can_be_read() {
+    let mut wrong = Vec::new();
+    for size in [WHOLE, (640., 480.), (400., 300.)] {
+        for name in artboards().keys() {
+            let mut real = Real::open(name, size);
+            assert!(texts_of(&real.runtime).len() > 3, "{name} is not shown");
+            let all = real.wrong();
+            wrong.extend(all.iter().map(|what| format!("{name}, {size:?}: {what}")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -353,7 +495,7 @@ fn the_steps_are_shown_while_they_are_done() {
         let mut harness = Harness::open(1280., 800., move |wake| {
             WeaveApp::new(
                 move || wake.wake(),
-                move |_| move || progress_view(&NEW, doing, 9),
+                move |_| move || progress_view(&NEW, doing, 9, WHOLE),
             )
         });
         harness.draw();
@@ -370,7 +512,7 @@ fn the_steps_are_shown_while_they_are_done() {
     let mut without = Harness::open(1280., 800., move |wake| {
         WeaveApp::new(
             move || wake.wake(),
-            move |_| move || progress_view(&NEW, Doing::Service, 0),
+            move |_| move || progress_view(&NEW, Doing::Service, 0, WHOLE),
         )
     });
     without.draw();
@@ -502,7 +644,7 @@ fn open_hangar_is_off_while_a_conversation_runs_and_turns_on_by_itself() {
     let script = Script::new([Screen::FailedAfter {
         reason: "the new file is missing".into(),
     }])
-    .seen(seen(held(None)));
+    .seen(stopped(held(None)));
     let mut window = open(&script);
     until(&mut window, "failed", |h| says(h, "did not finish"));
     assert!(!is_on(&mut window, "move-open-old"));
@@ -510,9 +652,7 @@ fn open_hangar_is_off_while_a_conversation_runs_and_turns_on_by_itself() {
         &window,
         "Your tabs were stopped, but Rusterm did not open them yet: the new file is missing."
     ));
-    let mut free = seen(Back::Free);
-    free.around.running = Some(0);
-    script.set(|inner| inner.seen = free);
+    script.set(|inner| inner.seen = stopped(Back::Free));
     until(&mut window, "free", |h| says(h, "Do not do both."));
     assert!(is_on(&mut window, "move-open-old"));
     assert_eq!(script.count("start"), 1, "looking does not go on");
@@ -618,7 +758,6 @@ fn one_and_many_are_written_right() {
     let mut one = seen(Back::Refused);
     one.around = Around {
         running: Some(1),
-        moving: 1,
         resumable: 1,
         others: 1,
         unanswered: None,
@@ -709,7 +848,7 @@ fn a_file_that_could_not_be_merged_is_named_in_the_report() {
                         unmerged: Some(PathBuf::from("/x/kept.json")),
                         ..Arrived::default()
                     };
-                    arrived_view(&NEW, &arrived, action(|| {}))
+                    arrived_view(&NEW, &arrived, (1280., 800.), action(|| {}))
                 }
             },
         )

@@ -1378,12 +1378,12 @@ fn the_report_of_the_move_is_in_place_of_the_tabs_until_it_was_seen() {
     });
     harness.draw();
     let has = |harness: &Harness, id: &str| harness.runtime().dom().by_id(id).is_some();
-    assert!(!has(&harness, "tabs"));
+    assert!(!has(&harness, "workspace-0"));
     harness
         .runtime_mut()
         .activate("move-show")
         .expect("Show my tabs");
     harness.draw();
-    assert!(has(&harness, "tabs"));
+    assert!(has(&harness, "workspace-0"));
     assert!(!has(&harness, "move-show"));
 }

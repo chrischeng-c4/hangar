@@ -170,6 +170,10 @@ pub trait Processes {
     fn args(&self, pid: u32) -> Option<Vec<String>>;
     /// The program file of `pid`.
     fn program(&self, pid: u32) -> Option<PathBuf>;
+    /// Waits before a file is read again.
+    fn pause(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
 }
 
 /// What a process of the old program does, by its first argument.
@@ -804,7 +808,7 @@ pub fn stop_list(
         old,
         table: &table,
         processes,
-        first_unclear: std::cell::Cell::new(None),
+        pauses_left: std::cell::Cell::new(PAUSES),
     };
     for info in status.sessions.iter().filter(|s| s.exit.is_none()) {
         // Only a child of the background program is a tab program: another one
@@ -863,10 +867,14 @@ struct Looks<'a> {
     old: &'a Old,
     table: &'a HashMap<u32, &'a Process>,
     processes: &'a dyn Processes,
-    /// When the first file that could not be read was met. All files that
-    /// cannot be read are read again together, up to a second after it.
-    first_unclear: std::cell::Cell<Option<std::time::Instant>>,
+    /// All files that cannot be read share these, so many of them hold nothing
+    /// up for longer than one.
+    pauses_left: std::cell::Cell<u32>,
 }
+
+/// About a second for all files together.
+const PAUSES: u32 = 10;
+const PAUSE: Duration = Duration::from_millis(100);
 
 impl Looks<'_> {
     /// Looks at `process` and at its parents below the tab program.
@@ -903,21 +911,16 @@ impl Looks<'_> {
     /// together no longer than about a second: Claude Code may be writing it
     /// at this moment.
     fn job_again(&self, file: &Path, started_us: u64) -> Result<bool, ()> {
-        const LIMIT: Duration = Duration::from_secs(1);
         loop {
             let seen = background_job(file, started_us);
             if seen.is_ok() {
                 return seen;
             }
-            let first = self.first_unclear.get().unwrap_or_else(|| {
-                let now = std::time::Instant::now();
-                self.first_unclear.set(Some(now));
-                now
-            });
-            if first.elapsed() >= LIMIT {
+            let Some(left) = self.pauses_left.get().checked_sub(1) else {
                 return seen;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+            };
+            self.pauses_left.set(left);
+            self.processes.pause(PAUSE);
         }
     }
 
@@ -1140,10 +1143,34 @@ impl Processes for MacProcesses {
 
 /// The variables of a tab of the old app. A start from such a tab with `open`
 /// inherits them, and they would name the old socket.
+#[must_use]
 pub fn inherited(
-    _names: impl IntoIterator<Item = std::ffi::OsString>,
-    _current: &Names,
-    _old: &Names,
+    names: impl IntoIterator<Item = std::ffi::OsString>,
+    current: &Names,
+    old: &Names,
 ) -> Vec<std::ffi::OsString> {
-    vec!["?".into()]
+    if current == old {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .filter(|name| name.to_string_lossy().starts_with(old.var_prefix))
+        .collect()
+}
+
+/// Whether the background program of the old app is a parent of `pid`: it was
+/// started in an old tab, and would end with it.
+#[must_use]
+pub fn runs_in_old_tab(old: &Old, processes: &dyn Processes, pid: u32) -> bool {
+    let table = processes.list().unwrap_or_default();
+    let parent = |pid| table.iter().find(|p| p.pid == pid).map(|p| p.ppid);
+    // The table was read once, so a circle in it would never end.
+    std::iter::successors(parent(pid), |pid| parent(*pid))
+        .take(table.len())
+        .any(|pid| {
+            processes
+                .program(pid)
+                .is_some_and(|file| file.file_name() == Some(old.program.as_ref()))
+                && role(processes.args(pid).as_deref()) == Role::Daemon
+        })
 }

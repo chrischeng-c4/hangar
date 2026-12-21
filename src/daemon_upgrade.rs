@@ -137,6 +137,12 @@ fn stop_within(socket: &Path, limit: Duration) -> Result<(), String> {
     Ok(())
 }
 
+/// The app bundle that has the program `exe`.
+pub(crate) fn bundle_of(exe: &Path) -> Option<&Path> {
+    exe.ancestors()
+        .find(|path| path.extension().is_some_and(|e| e == "app"))
+}
+
 /// Opens this version of Hangar again, which starts its own hangard.
 ///
 /// `false` when it could not be started.
@@ -145,10 +151,7 @@ pub(crate) fn relaunch() -> bool {
         return false;
     };
     // `open -n` keeps the identity of the app bundle.
-    let bundle = exe
-        .ancestors()
-        .find(|path| path.extension().is_some_and(|e| e == "app"));
-    let started = match bundle {
+    let started = match bundle_of(&exe) {
         Some(bundle) => Command::new("/usr/bin/open").arg("-n").arg(bundle).spawn(),
         None => Command::new(&exe).args(std::env::args_os().skip(1)).spawn(),
     };

@@ -151,6 +151,9 @@ impl Processes for Machinery {
     fn program(&self, pid: u32) -> Option<PathBuf> {
         self.world().programs.get(&pid).cloned()
     }
+    fn pause(&self, time: Duration) {
+        self.sleep(time);
+    }
 }
 
 impl Machine for Machinery {
@@ -213,7 +216,10 @@ type Hook = Box<dyn FnMut(&Sim) -> bool + Send>;
 
 #[derive(Clone)]
 struct Sim {
-    root: Arc<Scratch>,
+    root: PathBuf,
+    /// Removes `root` with the last one that has it. The thread that listens
+    /// never ends, so it has none.
+    _scratch: Option<Arc<Scratch>>,
     world: Shared,
     hooks: Arc<Mutex<Vec<(Step, Edge, Hook)>>>,
 }
@@ -259,7 +265,8 @@ impl Sim {
         fs::create_dir_all(root.join("s")).unwrap();
         fs::create_dir_all(root.join("home/work")).unwrap();
         let sim = Self {
-            root: Arc::new(Scratch(root)),
+            _scratch: Some(Arc::new(Scratch(root.clone()))),
+            root,
             world: Arc::default(),
             hooks: Arc::default(),
         };
@@ -306,7 +313,7 @@ impl Sim {
         self.world.lock().unwrap()
     }
     fn home(&self) -> PathBuf {
-        self.root.0.join("home")
+        self.root.join("home")
     }
     fn work(&self) -> String {
         self.home().join("work").to_string_lossy().into_owned()
@@ -332,7 +339,6 @@ impl Sim {
     }
     fn socket(&self) -> PathBuf {
         self.root
-            .0
             .join("s")
             .join(format!("hangar-pty-{}.sock", own_uid()))
     }
@@ -405,7 +411,10 @@ impl Sim {
     fn listen(&self) {
         let _ = fs::remove_file(self.socket());
         let listener = UnixListener::bind(self.socket()).unwrap();
-        let sim = self.clone();
+        let sim = Self {
+            _scratch: None,
+            ..self.clone()
+        };
         std::thread::spawn(move || {
             let mut held = Vec::new();
             for stream in listener.incoming() {
@@ -496,7 +505,7 @@ impl Sim {
             &names::OLD,
             false,
             &self.home(),
-            &self.root.0.join("s"),
+            &self.root.join("s"),
             own_uid(),
         )
         .unwrap();
@@ -508,9 +517,9 @@ impl Sim {
             home: self.home(),
             data: self.data(),
             program: "rusterm".into(),
-            daemon_socket: self.root.0.join("s/new-pty.sock"),
-            control_socket: self.root.0.join("s/new-ctl.sock"),
-            tmp: self.root.0.join("s"),
+            daemon_socket: self.root.join("s/new-pty.sock"),
+            control_socket: self.root.join("s/new-ctl.sock"),
+            tmp: self.root.join("s"),
             machine: machine.clone(),
             signals: machine.clone(),
             clock: machine.clone(),
@@ -2252,7 +2261,7 @@ fn the_adapters_of_the_mac_answer_and_end_only_what_they_are_given() {
         &names::OLD,
         true,
         &sim.home(),
-        &sim.root.0.join("s"),
+        &sim.root.join("s"),
         own_uid(),
     )
     .expect("two installations");
@@ -2778,6 +2787,38 @@ fn no_failed_write_sync_or_rename_loses_a_tab() {
     }
 }
 
+/// The two kinds of trouble in one run: the program ends at each point, and a
+/// write of the next start fails.
+fn a_crash_and_then_a_failed_write(nth: usize) {
+    for (step, edge) in points() {
+        let what = format!("{} {edge:?}, then failure {nth}", step.name());
+        let sim = Sim::new();
+        let universe = items_of(&sim.old_file());
+        sim.at(step, edge, |_| false);
+        drive(&mut sim.mover());
+        sim.hooks.lock().unwrap().clear();
+        sim.world().fail_in = Some(nth);
+        drive(&mut sim.mover());
+        sim.world().fail_in = None;
+        settle(&sim, &universe, &what);
+    }
+}
+
+#[test]
+fn a_crash_and_then_an_early_failed_write_lose_no_tab() {
+    a_crash_and_then_a_failed_write(0);
+}
+
+#[test]
+fn a_crash_and_then_a_failed_write_lose_no_tab() {
+    a_crash_and_then_a_failed_write(2);
+}
+
+#[test]
+fn a_crash_and_then_a_late_failed_write_lose_no_tab() {
+    a_crash_and_then_a_failed_write(5);
+}
+
 #[test]
 fn a_window_opened_at_the_dialog_keeps_the_old_name() {
     let sim = Sim::new();
@@ -3229,7 +3270,7 @@ fn a_tab_that_appears_just_before_the_empty_hangard_is_stopped_is_asked_about() 
 #[test]
 fn the_preview_channel_has_folders_of_its_own() {
     let sim = Sim::new();
-    let sockets = sim.root.0.join("s");
+    let sockets = sim.root.join("s");
     let env = Env::of_this_mac(
         &names::NEW,
         &names::OLD,
@@ -3306,19 +3347,28 @@ fn a_rusterm_file_deleted_by_hand_after_a_move_is_an_ordinary_start() {
 
 #[test]
 fn many_unclear_session_files_are_read_again_together() {
-    let sim = Sim::new();
-    for n in 0..6 {
-        write(&sim.session_file(5000 + n), "{");
-    }
-    let started = std::time::Instant::now();
-    let mut mover = sim.mover();
-    mover.start(&mut silent);
-    mover.check(&mut silent);
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(3500),
-        "{:?}",
-        started.elapsed()
-    );
+    // The clock is the one of the simulation, so this counts the readings.
+    let waited = |files: u32| {
+        let sim = Sim::new();
+        for pid in (920..920 + files).map(made) {
+            {
+                let mut world = sim.world();
+                let member = world.add(pid, claude(1), &["/bin/sleep"]);
+                member.pgid = claude(1);
+                member.sid = shell(1);
+            }
+            write(&sim.session_file(pid), "{");
+        }
+        let mut mover = sim.mover();
+        mover.start(&mut silent);
+        mover.check(&mut silent);
+        mover.confirm(&mut silent);
+        let waited = sim.world().elapsed;
+        waited
+    };
+    let (none, one) = (waited(0), waited(1));
+    assert!(one >= none + Duration::from_secs(1), "{none:?} {one:?}");
+    assert_eq!(waited(6), one, "six files take as long as one");
 }
 
 // ----- the third review ----------------------------------------------------
@@ -3739,7 +3789,7 @@ fn a_daemon_that_is_left_running_in_the_second_round_is_reported() {
 #[test]
 fn an_env_on_a_temporary_folder_looks_only_there_for_the_old_rush_daemon() {
     let sim = Sim::new();
-    let tmp = sim.root.0.join("s");
+    let tmp = sim.root.join("s");
     let env = Env::of_this_mac(
         &names::NEW,
         &names::OLD,
@@ -4103,7 +4153,7 @@ fn window(begun: Begin) -> Harness {
         panic!("no window of the move");
     };
     Harness::open(1280., 800., move |wake| {
-        app(move || wake.wake(), &names::NEW, moving)
+        app(move || wake.wake(), &names::NEW, *moving)
     })
 }
 
@@ -4119,7 +4169,11 @@ fn until(window: &mut Harness, what: &str, mut done: impl FnMut(&Harness) -> boo
 }
 
 fn press(window: &mut Harness, id: &str) {
-    until(window, id, |w| w.runtime().dom().by_id(id).is_some());
+    until(window, id, |w| {
+        let dom = w.runtime().dom();
+        dom.by_id(id)
+            .is_some_and(|node| !dom.get(node).unwrap().is_disabled())
+    });
     window.runtime_mut().activate(id).expect(id);
 }
 
@@ -4196,6 +4250,8 @@ fn open_hangar_restores_the_old_file_before_it_opens_it() {
     assert!(!sim.old_file().exists());
     let (log, down) = (Log::default(), Arc::new(Mutex::new(true)));
     let mut shown = window(start(&sim, &log, &down));
+    // The process of this test is the real one: `ME` would be a second Rusterm.
+    sim.world().end(ME);
     press(&mut shown, "move-open-old");
     until(&mut shown, "the old app", |_| {
         said(&log).contains(&"old app".into())
@@ -4337,8 +4393,8 @@ fn what_a_screen_says_beside_its_own_values() {
     assert_eq!((around.resumable, around.others), (3, 1));
     assert_eq!(around.unanswered, None);
     moved(&drive(&mut sim.mover()));
-    let around = sim.mover().around();
-    assert_eq!((around.running, around.moving), (Some(0), 4));
+    assert_eq!(sim.mover().around().running, Some(0));
+    assert_eq!(sim.mover().moving(), 4);
 
     let sim = Sim::new();
     sim.world().silent = usize::MAX;
@@ -4417,4 +4473,23 @@ fn start_without_them_changes_nothing_of_the_old_app() {
     assert_eq!(mover.start(&mut silent), Screen::Normal);
     assert_eq!(all_files(&sim.support("hangar")), old);
     assert_eq!(sim.world().stops_received, 0);
+}
+
+/// Another answer than the window gives would open Rusterm again and again.
+#[test]
+fn what_is_left_of_the_old_app_alone_is_an_ordinary_start() {
+    let sim = Sim::new();
+    let program = hangard_pid();
+    fs::rename(sim.old_file(), sim.aside()).unwrap();
+    fs::remove_file(sim.socket()).unwrap();
+    sim.world().end(program);
+    let command = sim.hangar_program();
+    sim.world().add(made(906), 1, &[&command, "mcp"]);
+    write(
+        &sim.data().join("move.json"),
+        r#"{"format":1,"step":"idle"}"#,
+    );
+    let mut mover = sim.mover();
+    assert_eq!(mover.start(&mut silent), Screen::Normal);
+    assert!(!mover.needs_window());
 }

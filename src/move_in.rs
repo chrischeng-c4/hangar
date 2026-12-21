@@ -205,8 +205,6 @@ pub enum After {
 pub struct Around {
     /// The tabs that run in the old app. `None` when it does not answer.
     pub running: Option<usize>,
-    /// The tabs that the move stops or stopped.
-    pub moving: usize,
     /// The saved tabs with a conversation, and those without one.
     pub resumable: usize,
     pub others: usize,
@@ -358,6 +356,31 @@ pub struct Mover {
 }
 
 impl Env {
+    /// The move of the running program. `None` without an old installation,
+    /// also for the Hive preview, which has files of its own.
+    ///
+    /// # Errors
+    ///
+    /// The home folder is not known.
+    pub fn of_this_installation() -> Result<Option<Self>, &'static str> {
+        use crate::names::{CLI_HIVE, CLI_PREVIEW, CURRENT};
+        let channel = crate::instance_name();
+        if channel == CLI_HIVE {
+            return Ok(None);
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .ok_or("HOME is not set.")?;
+        Ok(Self::of_this_mac(
+            &CURRENT,
+            &OLD,
+            channel == CLI_PREVIEW,
+            Path::new(&home),
+            Path::new("/tmp"),
+            crate::peer::own_uid(),
+        ))
+    }
+
     /// `None` when `current` has the old names: there is no old installation,
     /// and `move-in` and `move-back` refuse.
     pub fn of_this_mac(
@@ -555,6 +578,23 @@ struct State {
     /// The last file that could not be merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unmerged: Option<PathBuf>,
+    /// What is still due once the move is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<After>,
+    /// The records of the old rush daemon were not taken over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    statistics_lost: bool,
+}
+
+impl State {
+    fn report(&self) -> Report {
+        Report {
+            sign_in_again: self.sign_in_again,
+            rush_left: self.rush_left.clone(),
+            rush_source: self.rush_source.clone(),
+            unmerged: self.unmerged.clone().filter(|kept| kept.exists()),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -603,7 +643,7 @@ enum Loaded {
 struct Halt;
 
 type Flow = Result<Screen, Halt>;
-type Listener = dyn FnMut(Progress);
+type Listener<'a> = dyn FnMut(Progress) + 'a;
 
 /// What step 5 found.
 #[derive(Default)]
@@ -612,6 +652,9 @@ struct Checked {
     no_id: Vec<String>,
     unsure: Vec<String>,
     unchecked: Option<String>,
+    resumable: usize,
+    others: usize,
+    background: Vec<String>,
     /// The name of the tab of each session.
     names: HashMap<SessionId, String>,
 }
@@ -819,55 +862,165 @@ impl Mover {
     ///
     /// `move.json` cannot be written.
     pub fn note_import(&mut self) -> io::Result<()> {
+        self.note(false)
+    }
+
+    /// The same, and the records of the old daemon were not taken over: the
+    /// report says it.
+    ///
+    /// # Errors
+    ///
+    /// `move.json` cannot be written.
+    pub fn note_lost_import(&mut self) -> io::Result<()> {
+        self.note(true)
+    }
+
+    fn note(&mut self, lost: bool) -> io::Result<()> {
         let Loaded::State(mut state) = self.load() else {
             return Ok(());
         };
         state.rush_left = None;
         state.rush_source = None;
+        state.statistics_lost |= lost;
         self.save(&state)
     }
 
-    /// Whether a start has to show the window of the move.
+    /// Whether a start has to show the window of the move. Asks an old program
+    /// at most once: the window asks again without holding up anything.
     pub fn needs_window(&self) -> bool {
-        false
+        // The same answer as the window gives: another one would open Rusterm
+        // again and again.
+        let anything = || self.screen_of(&self.look()) != Screen::Normal;
+        match self.load() {
+            Loaded::Broken => true,
+            _ if self.leftovers() => true,
+            Loaded::Missing => !self.file().exists() && anything(),
+            Loaded::State(state) => match state.step {
+                Step::Idle | Step::Done if self.file().exists() => {
+                    state.after == Some(After::Service)
+                }
+                Step::Idle | Step::Done => anything(),
+                _ => true,
+            },
+        }
     }
 
+    /// What a screen says beside its own values. Asks an old program once.
     pub fn around(&self) -> Around {
-        Around::default()
+        let found = self.look();
+        let running = match status_of(&found) {
+            Some((_, status)) => Some(live(status).count()),
+            None if daemon_lives(&found) || found.processes.is_none() => None,
+            None => Some(0),
+        };
+        let saved = match &found.file {
+            OldFile::Readable { bytes, .. } => serde_json::from_slice::<Saved>(bytes).ok(),
+            _ => None,
+        };
+        let (resumable, others) = saved.as_ref().map_or((0, 0), counts);
+        Around {
+            running,
+            resumable,
+            others,
+            unanswered: matches!(found.daemon, Daemon::Silent(_))
+                .then(|| self.env.answer_limit.as_secs()),
+        }
     }
 
-    /// Why `move_back` would refuse now.
+    /// The tabs that the move stops or stopped.
+    pub fn moving(&self) -> usize {
+        match self.load() {
+            Loaded::State(state) => state.sessions.len(),
+            _ => 0,
+        }
+    }
+
+    /// Why `move_back` would refuse now. Changes nothing.
     ///
     /// # Errors
     ///
     /// The refusal of `move_back`.
     pub fn way_back(&self) -> Result<(), Refusal> {
-        Ok(())
+        self.can_go_back().map(|_| ())
     }
 
-    /// The name of the profile `id` in the old file.
-    pub fn profile_name(&self, _id: &str) -> Option<String> {
-        None
+    /// The name of the profile `id` in the old file, or in the one of Rusterm.
+    pub fn profile_name(&self, id: &str) -> Option<String> {
+        let aside = match self.load() {
+            Loaded::State(state) => state.original.or(state.previous),
+            _ => None,
+        };
+        let places = [
+            Some(self.env.old.file.clone()),
+            aside.map(|original| original.copy),
+            Some(self.file()),
+        ];
+        places.into_iter().flatten().find_map(|file| {
+            let saved: Saved = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+            std::iter::once(&saved.active)
+                .chain(&saved.inactive)
+                .find(|desk| desk.profile.id == id)
+                .map(|desk| desk.profile.name.clone())
+        })
     }
 
+    /// What is due after the move. `None` once the report was seen.
     pub fn after(&self) -> Option<After> {
-        None
+        match self.load() {
+            Loaded::State(state) if state.step == Step::Done && self.file().exists() => state.after,
+            _ => None,
+        }
     }
 
     /// # Errors
     ///
     /// `move.json` cannot be written.
-    pub fn set_after(&mut self, _after: Option<After>) -> io::Result<()> {
-        Ok(())
+    pub fn set_after(&mut self, after: Option<After>) -> io::Result<()> {
+        let Loaded::State(mut state) = self.load() else {
+            return Ok(());
+        };
+        state.after = after;
+        if after.is_none() {
+            state.statistics_lost = false;
+        }
+        self.save(&state)
     }
 
-    /// "Start without them": an empty file of Rusterm.
+    /// What the move has to report, and whether the records of rush were lost.
+    pub fn report(&self) -> (Report, bool) {
+        match self.load() {
+            Loaded::State(state) => (state.report(), state.statistics_lost),
+            _ => (Report::default(), false),
+        }
+    }
+
+    /// When the old tabs were gone.
+    pub fn ended(&self) -> Option<SystemTime> {
+        match self.load() {
+            Loaded::State(state) => state
+                .ended_ms
+                .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
+            _ => None,
+        }
+    }
+
+    /// "Start without them": the file of a first start. Nothing of the old app
+    /// changes.
     ///
     /// # Errors
     ///
     /// The file exists or cannot be written.
     pub fn start_without(&mut self) -> io::Result<()> {
-        Ok(())
+        (self.env.fault)()?;
+        // Whole or not at all: an unfinished file would be a damaged one.
+        let fresh = self.env.data.join(format!("{FILE}.first"));
+        let _ = fs::remove_file(&fresh);
+        crate::store::write(&fresh, &crate::Hangar::first_start().saved())?;
+        rename_new(&fresh, &self.file())
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&fresh);
+            })
+            .and_then(|()| self.sync(&self.env.data))
     }
 
     /// The conversations of the moved tabs, after [`Screen::Moved`].
@@ -875,17 +1028,13 @@ impl Mover {
         let Ok(bytes) = fs::read(self.file()) else {
             return Vec::new();
         };
-        let gone = match self.load() {
-            Loaded::State(state) => state
-                .ended_ms
-                .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
-            _ => None,
-        };
-        self.ask(&bytes, gone)
+        self.ask(&bytes, self.ended())
     }
 
-    pub fn move_back(&mut self) -> Result<Returned, Refusal> {
-        let mut state = match self.load() {
+    /// All that has to be true before `move_back` changes anything: the state,
+    /// and the bytes of the old file.
+    fn can_go_back(&self) -> Result<(State, Vec<u8>), Refusal> {
+        let state = match self.load() {
             Loaded::State(state) => *state,
             Loaded::Missing => State::default(),
             Loaded::Broken => return Err(Refusal::Failed("move.json cannot be read".into())),
@@ -937,6 +1086,11 @@ impl Mover {
         if !held.is_empty() {
             return Err(Refusal::Conversations { held });
         }
+        Ok((state, old))
+    }
+
+    pub fn move_back(&mut self) -> Result<Returned, Refusal> {
+        let (mut state, old) = self.can_go_back()?;
         // What the new file, or the files of a move that did not end, have.
         let known: HashSet<String> = ids_of(&old).into_iter().map(|c| c.id).collect();
         let mut newer: Vec<Conversation> = Vec::new();
@@ -1166,14 +1320,19 @@ impl Mover {
     // ----- looking -------------------------------------------------------
 
     /// What is there. A late answer is asked again for a limited time.
+    /// One look, that asks an old program once.
+    fn look(&self) -> Found {
+        old_install::find(
+            &self.env.old,
+            self.env.machine.as_ref(),
+            self.env.answer_wait,
+        )
+    }
+
     fn find(&self) -> Found {
         let mut waited = Duration::ZERO;
         loop {
-            let found = old_install::find(
-                &self.env.old,
-                self.env.machine.as_ref(),
-                self.env.answer_wait,
-            );
+            let found = self.look();
             if !matches!(found.daemon, Daemon::Silent(_)) || waited >= self.env.answer_limit {
                 return found;
             }
@@ -1253,7 +1412,10 @@ impl Mover {
         if self.under_way() {
             return failed_after("a move is under way");
         }
-        let found = self.find();
+        self.screen_of(&self.find())
+    }
+
+    fn screen_of(&self, found: &Found) -> Screen {
         if matches!(found.daemon, Daemon::NotOurs(_))
             || matches!(found.control, old_install::Control::NotOurs(_))
         {
@@ -1265,7 +1427,7 @@ impl Mover {
         if found.cannot_reach_daemon() || found.processes.is_none() {
             return Screen::CannotReach;
         }
-        let status = status_of(&found).map(|(_, status)| status);
+        let status = status_of(found).map(|(_, status)| status);
         let mut tabs = status.map_or(0, |status| live(status).count());
         let document = match &found.file {
             OldFile::Readable { document, .. } => document,
@@ -1639,7 +1801,9 @@ impl Mover {
             no_id: checked.no_id,
             unsure: checked.unsure,
             unchecked: checked.unchecked,
-            ..Confirmation::default()
+            resumable: checked.resumable,
+            others: checked.others,
+            background: checked.background,
         }))
     }
 
@@ -1786,8 +1950,10 @@ impl Mover {
             no_id,
             unsure,
             unchecked,
+            background: self.in_background(&saved),
             ..Checked::default()
         };
+        (checked.resumable, checked.others) = counts(&saved);
         for info in live(status) {
             let tab = places.get(&info.id).and_then(|&(d, w, t)| {
                 tabs(&saved).find(|(at, _)| (at.desk, at.workspace, at.tab) == (d, w, t))
@@ -2274,21 +2440,14 @@ impl Mover {
         if let Err(error) = self.enter(state, Step::Commit, progress)? {
             return Ok(failed_after(error));
         }
-        let report = |state: &State| {
-            Screen::Moved(Report {
-                sign_in_again: state.sign_in_again,
-                rush_left: state.rush_left.clone(),
-                rush_source: state.rush_source.clone(),
-                unmerged: state.unmerged.clone().filter(|kept| kept.exists()),
-            })
-        };
         match (self.incoming_file().exists(), self.file().exists()) {
             (false, true) => {
                 state.step = Step::Done;
+                state.after = Some(After::Service);
                 if let Err(error) = self.save(state) {
                     return Ok(failed_after(error));
                 }
-                return Ok(report(state));
+                return Ok(Screen::Moved(state.report()));
             }
             (true, true) => return Ok(Screen::OwnFileAppeared),
             (false, false) => return Ok(failed_after("the new file is missing")),
@@ -2364,10 +2523,11 @@ impl Mover {
         }
         self.point(Step::Commit, Edge::After)?;
         state.step = Step::Done;
+        state.after = Some(After::Service);
         if let Err(error) = self.save(state) {
             return Ok(failed_after(error));
         }
-        Ok(report(state))
+        Ok(Screen::Moved(state.report()))
     }
 
     /// The old place holds a file that adds something to `incoming/`: the
@@ -2564,6 +2724,30 @@ impl Mover {
     // ----- conversations -------------------------------------------------
 
     /// What the guard says about each saved id of the file `bytes`.
+    fn places(&self) -> Places {
+        Places {
+            sessions: Some(self.env.home.join(".claude/sessions")),
+            home: Some(self.env.home.clone()),
+            processes: Arc::new(Asked(Arc::clone(&self.env.machine))),
+        }
+    }
+
+    /// The names of the tabs whose conversation a background job has. The tabs
+    /// themselves still hold theirs.
+    fn in_background(&self, saved: &Saved) -> Vec<String> {
+        let places = self.places();
+        let mut names = Vec::new();
+        for desk in std::iter::once(&saved.active).chain(&saved.inactive) {
+            let mut guard = Guard::of(&places, &desk.profile.id);
+            for tab in desk.workspaces.iter().flat_map(|w| &w.tabs) {
+                if ids_in(tab).any(|id| guard.runs_in_background(id)) {
+                    names.push(tab_name(tab));
+                }
+            }
+        }
+        names
+    }
+
     fn ask(&self, bytes: &[u8], gone: Option<SystemTime>) -> Vec<Conversation> {
         let Ok(saved) = serde_json::from_slice::<Saved>(bytes) else {
             return Vec::new();
@@ -2586,11 +2770,7 @@ impl Mover {
                 }
             }
         }
-        let places = Places {
-            sessions: Some(self.env.home.join(".claude/sessions")),
-            home: Some(self.env.home.clone()),
-            processes: Arc::new(Asked(Arc::clone(&self.env.machine))),
-        };
+        let places = self.places();
         let guard = |profile: &str| {
             let guard = Guard::of(&places, profile);
             match gone {
@@ -2687,6 +2867,13 @@ fn window_is_open(found: &Found) -> Screen {
             Window::Open
         },
     }
+}
+
+/// The tabs with a conversation, also one that waits, and those without.
+fn counts(saved: &Saved) -> (usize, usize) {
+    let (with, without): (Vec<_>, Vec<_>) =
+        tabs(saved).partition(|(_, tab)| ids_in(tab).count() > 0);
+    (with.len(), without.len())
 }
 
 fn folder_name(folder: &Path) -> String {
