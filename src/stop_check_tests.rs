@@ -1,5 +1,8 @@
 use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use weave_desktop::testing::Harness;
@@ -8,6 +11,7 @@ use weave_reactive::signal;
 
 use super::*;
 use crate::claude_scan::Pass;
+use crate::daemon_client::DaemonClient;
 use crate::Clipboard;
 use crate::{view_of, ProfileState, Program, QuitDialog, Session, Status, Workspace};
 
@@ -144,6 +148,119 @@ fn missing(names: &[&str], doubt: bool) -> Missing {
 
 type Kept = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
 
+/// A window connected to a daemon that counts the requests to stop. It
+/// refuses them, or takes them and ends a second later.
+fn open_connected(tag: &str, refuses: bool) -> (Harness, Shared, Rc<Sessions>, Arc<AtomicUsize>) {
+    let socket = std::path::PathBuf::from(format!("/tmp/hg-q-{}-{tag}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let stops = Arc::new(AtomicUsize::new(0));
+    let (count, path) = (Arc::clone(&stops), socket.clone());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (count, path) = (Arc::clone(&count), path.clone());
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stream.try_clone().unwrap());
+                for line in reader.lines().map_while(Result::ok) {
+                    let answer = if line.contains("\"hello\"") {
+                        serde_json::json!({"kind":"hello",
+                            "protocol_version":crate::daemon::DAEMON_PROTOCOL_VERSION,
+                            "daemon_pid":1,"uptime_secs":1,"session_count":0})
+                    } else if line.contains("\"subscribe\"") {
+                        // Without it the window does not take it for hangard.
+                        serde_json::json!({"kind":"ok"})
+                    } else if line.contains("\"shutdown\"") {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        if refuses {
+                            serde_json::json!({"kind":"error","message":"no"})
+                        } else {
+                            let _ = writeln!(stream, r#"{{"kind":"shutdown_ack"}}"#);
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            std::fs::remove_file(&path).unwrap();
+                            continue;
+                        }
+                    } else {
+                        serde_json::json!({"kind":"error","message":"unknown"})
+                    };
+                    let _ = writeln!(stream, "{answer}");
+                }
+            });
+        }
+    });
+    let client = Arc::new(DaemonClient::connect(&socket).unwrap());
+    let kept: Kept = Rc::default();
+    let out = Rc::clone(&kept);
+    let mut harness = Harness::open(1280., 800., move |wake| {
+        WeaveApp::new(
+            move || wake.wake(),
+            move |cx: &mut Setup| {
+                let (woken, _) = cx.channel();
+                let (answered, _) = cx.channel();
+                let (telemetry, _) = cx.channel();
+                let (sys, _) = cx.channel();
+                let sessions = Rc::new(Sessions::new_with_daemon(
+                    || Err("no shell".to_owned()),
+                    Clipboard::memory(),
+                    woken,
+                    answered,
+                    telemetry,
+                    sys,
+                    Arc::new(|_, _| {}),
+                    Some(client),
+                ));
+                let state = signal(asked(Stop::Quit, Check::Clean, None));
+                let (answer, answers) = cx.channel();
+                hear_stops(answer);
+                let ended = Rc::clone(&sessions);
+                cx.receive(answers, move |result| stopped(state, &ended, result));
+                *out.borrow_mut() = Some((state, Rc::clone(&sessions)));
+                view_of(cx, state, Some(sessions), None)
+            },
+        )
+    });
+    harness.draw();
+    let (state, sessions) = kept.borrow().clone().unwrap();
+    (harness, state, sessions, stops)
+}
+
+fn pump(harness: &mut Harness, mut done: impl FnMut(&mut Harness) -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done(harness) {
+        assert!(std::time::Instant::now() < until, "{}", text_of(harness));
+        let _ = harness.take_wake(std::time::Duration::from_millis(20));
+        harness.draw();
+    }
+}
+
+#[test]
+fn stop_all_and_quit_sends_one_stop_and_closes_after_it() {
+    let (mut harness, state, sessions, stops) = open_connected("once", false);
+    proceed(state, &sessions, Stop::Quit);
+    proceed(state, &sessions, Stop::Quit);
+    confirm(state, &sessions);
+    cancel(state, &sessions);
+    assert!(ask_of(state).is_some_and(|ask| ask.stopping));
+    assert!(!harness.runtime_mut().take_close());
+    pump(&mut harness, |h| h.runtime_mut().take_close());
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+    assert!(ask_of(state).is_none());
+}
+
+#[test]
+fn a_refused_stop_keeps_the_window() {
+    let (mut harness, state, sessions, _) = open_connected("refused", true);
+    proceed(state, &sessions, Stop::Quit);
+    pump(&mut harness, |_| {
+        ask_of(state).is_some_and(|ask| ask.failed.is_some())
+    });
+    harness.draw();
+    assert!(!harness.runtime_mut().take_close(), "closed without a stop");
+    assert!(text_of(&harness).contains("Could not stop hangard: no"));
+    assert!(state.0.with(|h| !h.quit_confirmed));
+    cancel(state, &sessions);
+    assert!(ask_of(state).is_none());
+}
+
 fn open(hangar: Hangar) -> (Harness, Shared, Rc<Sessions>) {
     let kept: Kept = Rc::default();
     let out = Rc::clone(&kept);
@@ -183,6 +300,8 @@ fn asked(stop: Stop, check: Check, then: Option<Check>) -> Hangar {
         then,
         seq: 7,
         unsaved: None,
+        stopping: false,
+        failed: None,
     });
     shown
 }

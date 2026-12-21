@@ -1552,7 +1552,7 @@ pub(crate) fn restart_ask(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     });
     let unsaved = ask.unsaved.as_deref();
     Some(match ask.stop {
-        Stop::Quit => quit_check_dialog(app, &ask.check, unsaved, &cancel, confirm),
+        Stop::Quit => quit_check_dialog(app, ask, &cancel, confirm),
         Stop::Update { tabs } => crate::daemon_upgrade::stop_dialog(
             Some(tabs),
             Some(app.saved_counts()),
@@ -1657,8 +1657,7 @@ fn question(
 /// ⌘Q "stop all and quit" while it checks, or with what it found.
 fn quit_check_dialog(
     app: &Hangar,
-    check: &crate::stop_check::Check,
-    unsaved: Option<&str>,
+    ask: &crate::stop_check::Ask,
     cancel: &dyn Fn() -> weave_desktop::Action,
     confirm: Option<weave_desktop::Action>,
 ) -> V {
@@ -1675,20 +1674,28 @@ fn quit_check_dialog(
             ON_SURFACE_VARIANT,
         ),
     ];
-    if let Some((line, color)) = crate::stop_check::line_zh(check) {
-        children.push(medium(&line, 13., color));
+    if ask.stopping {
+        // As "Stop all and update": no buttons while it stops.
+        children.push(medium(crate::daemon_upgrade::STOPPING, 13., PRIMARY));
+    } else {
+        if let Some((line, color)) = crate::stop_check::line_zh(&ask.check) {
+            children.push(medium(&line, 13., color));
+        }
+        if let Some(reason) = ask.unsaved.as_deref() {
+            children.push(medium(&crate::stop_check::unsaved_zh(reason), 13., WAITING));
+        }
+        if let Some(error) = &ask.failed {
+            children.push(medium(error, 13., ERROR));
+        }
+        children.push(inline(
+            8.,
+            [
+                spacer(),
+                cancel_button("stop-cancel", cancel()),
+                stop_button("stop-confirm", label, confirm),
+            ],
+        ));
     }
-    if let Some(reason) = unsaved {
-        children.push(medium(&crate::stop_check::unsaved_zh(reason), 13., WAITING));
-    }
-    children.push(inline(
-        8.,
-        [
-            spacer(),
-            cancel_button("stop-cancel", cancel()),
-            stop_button("stop-confirm", label, confirm),
-        ],
-    ));
     question(
         app,
         "stop-dialog",

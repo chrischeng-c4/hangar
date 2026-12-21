@@ -24,9 +24,8 @@ use crate::claude_session;
 use crate::daemon::{DaemonResponse, DaemonStatus};
 use crate::names::{Names, NEW, OLD};
 use crate::old_install::{self, Daemon, Found, Kind, Old, OldFile, Processes, Role, TabRef};
-use crate::old_rush::Stopped;
+use crate::old_rush::{OldRush, Stopped};
 use crate::resume_guard::{Answer, Guard, Places, WATCH};
-use crate::rush_bridge::RushDirs;
 use crate::store::{Saved, SavedDesk, SavedTab, SavedWorkspace};
 use crate::SessionId;
 
@@ -141,7 +140,7 @@ pub struct Env {
     pub disk: Arc<dyn Disk>,
     /// All of step 10: the old rush daemon is stopped and its records are
     /// taken over, before anything starts a new one. It can take long.
-    pub stop_rush: Arc<dyn Fn() -> Stopped + Send + Sync>,
+    pub stop_rush: Arc<dyn Fn() -> OldRush + Send + Sync>,
     pub stops: Stops,
     /// Asked before each write, sync and rename of the move: an error stands
     /// for one of the disk.
@@ -221,6 +220,21 @@ pub struct Report {
     pub sign_in_again: bool,
     /// Why the old rush daemon was left running: its records are lost.
     pub rush_left: Option<String>,
+    /// The folder of the old rush daemon that the new one imports from.
+    pub rush_source: Option<PathBuf>,
+}
+
+impl Report {
+    /// What the stop of the old rush daemon returned. The caller that starts the
+    /// new daemon gives it to `old_rush::start_importing`, so that the import
+    /// cannot be left out or come after another start.
+    pub fn old_rush(&self) -> OldRush {
+        let stopped = match &self.rush_left {
+            Some(reason) => Stopped::LeftRunning(reason.clone()),
+            None => Stopped::Stopped,
+        };
+        OldRush::restore(stopped, self.rush_source.clone())
+    }
 }
 
 /// Where the work is, for the screens "checking" and "progress".
@@ -300,7 +314,7 @@ impl Env {
             current.cli.to_owned()
         };
         let mac = Arc::new(Mac);
-        let rush = RushDirs::for_channel(home, &found.program);
+        let (rush_home, channel) = (home.to_owned(), found.program.clone());
         Some(Self {
             old: found,
             home: home.to_owned(),
@@ -312,7 +326,9 @@ impl Env {
             signals: mac.clone(),
             clock: mac.clone(),
             disk: mac,
-            stop_rush: Arc::new(move || crate::old_rush::stop_old_rush(&rush)),
+            stop_rush: Arc::new(move || {
+                crate::old_rush::stop_old_rush(&rush_home, Path::new("/tmp"), &channel)
+            }),
             stops: trial_stops(),
             fault: Arc::new(|| Ok(())),
             answer_wait: Duration::from_secs(3),
@@ -465,6 +481,14 @@ struct State {
     ended_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rush_left: Option<String>,
+    /// The folder that the new daemon imports from. Saved with the result of
+    /// the stop before anything else: once the daemon is gone, a second stop
+    /// cannot see which folder it used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rush_source: Option<PathBuf>,
+    /// The stop of the old rush daemon was done and its result is saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rush_done: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1395,6 +1419,8 @@ impl Mover {
         progress: &mut Listener,
     ) -> Flow {
         state.again = true;
+        // The Hangar that was opened may have started a daemon of its own.
+        state.rush_done = false;
         state.processes.clear();
         state.stop_accepted = false;
         state.hangard = Some(Id {
@@ -2041,10 +2067,23 @@ impl Mover {
         if let Err(error) = self.enter(state, Step::StopRush, progress)? {
             return Ok(failed_after(error));
         }
-        state.rush_left = match (self.env.stop_rush)() {
-            Stopped::Stopped => None,
-            Stopped::LeftRunning(reason) => Some(reason),
-        };
+        // The result is saved before anything else: a second stop of a daemon
+        // that is gone cannot see which folder it used.
+        if !state.rush_done {
+            let old = (self.env.stop_rush)();
+            state.rush_left = match &old.stopped {
+                Stopped::Stopped => None,
+                Stopped::LeftRunning(reason) => Some(reason.clone()),
+            };
+            state.rush_source = old
+                .source()
+                .map(Path::to_owned)
+                .or_else(|| state.rush_source.take());
+            state.rush_done = true;
+            if let Err(error) = self.save(state) {
+                return Ok(failed_after(error));
+            }
+        }
         self.point(Step::StopRush, Edge::After)?;
         self.commit(state, false, progress)
     }
@@ -2058,6 +2097,7 @@ impl Mover {
             Screen::Moved(Report {
                 sign_in_again: state.sign_in_again,
                 rush_left: state.rush_left.clone(),
+                rush_source: state.rush_source.clone(),
             })
         };
         match (self.incoming_file().exists(), self.file().exists()) {

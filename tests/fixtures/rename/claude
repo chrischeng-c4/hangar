@@ -1,9 +1,11 @@
 #!/Library/Developer/CommandLineTools/usr/bin/python3 -IB
 """A stand-in for Claude Code. It writes the session file and the transcript
-that Hangar reads, accepts --resume and notes each start in $STANDIN_LOG.
+that Hangar reads, accepts --resume and notes each start in $STANDIN_LOG, with
+the processes that have the conversation open at that moment.
 
-With a file $HOME/.standin/save_on_hangup, it takes 2 seconds after SIGHUP to
-write $HOME/.standin/saved, and ends then.
+With a file $HOME/.standin/save_on_hangup, it takes some seconds after SIGHUP
+(2, or the number in the file) to write its transcript and
+$HOME/.standin/saved, and ends then.
 
 With a file $HOME/.standin/background/<id>, it moves that conversation to the
 background: a `continued-in` record, and a job in its own process group
@@ -41,13 +43,35 @@ def transcript(ident, record):
         file.write(json.dumps(record) + "\n")
 
 
+def open_in(ident):
+    """The live processes whose session file names this conversation."""
+    folder = os.path.join(CLAUDE, "sessions")
+    found = []
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        try:
+            with open(os.path.join(folder, name)) as file:
+                session = json.load(file)
+            if session["sessionId"] != ident:
+                continue
+            os.kill(session["pid"], 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            pass
+        except (OSError, ValueError, KeyError):
+            continue
+        found.append(session["pid"])
+    return sorted(found)
+
+
 def main():
     args = sys.argv[1:]
     resumed = args[1] if len(args) > 1 and args[0] == "--resume" else None
     ident = resumed or str(uuid.uuid4())
     with open(os.environ["STANDIN_LOG"], "a") as log:
         log.write(json.dumps({"pid": os.getpid(), "resume": resumed,
-                              "session": ident}) + "\n")
+                              "session": ident, "open": open_in(ident)})
+                  + "\n")
     path = session_file(os.getpid(), ident, kind="interactive", entrypoint="cli")
     transcript(ident, {"type": "user", "sessionId": ident,
                        "message": {"role": "user", "content": "hello"}})
@@ -62,10 +86,16 @@ def main():
         session_file(job.pid, job_id, kind="bg", jobId=job_id[:8])
         transcript(job_id, {"type": "user", "sessionId": job_id})
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    if os.path.exists(os.path.join(HOME, ".standin", "save_on_hangup")):
+    asked = os.path.join(HOME, ".standin", "save_on_hangup")
+    if os.path.exists(asked):
+        with open(asked) as file:
+            seconds = float(file.read().strip() or 2)
+
         def save(*_):
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
-            time.sleep(2)
+            time.sleep(seconds)
+            transcript(ident, {"type": "user", "sessionId": ident,
+                               "message": {"role": "user", "content": "saved"}})
             open(os.path.join(HOME, ".standin", "saved"), "w").close()
             sys.exit(0)
         signal.signal(signal.SIGHUP, save)

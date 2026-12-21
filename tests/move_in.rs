@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime};
 use hangar::move_in::*;
 use hangar::names;
 use hangar::old_install::{Old, Process, Processes};
-use hangar::old_rush::Stopped;
+use hangar::old_rush::{OldRush, Stopped};
 use serde_json::{json, Value};
 
 const PROFILE: &str = "0123456789abcdef0123456789abcdef";
@@ -86,6 +86,8 @@ struct World {
     fail_in: Option<usize>,
     /// Why the old rush daemon stays.
     rush_left: Option<String>,
+    /// The folder that the stop of the old rush daemon names.
+    rush_source: Option<PathBuf>,
     /// Run at each sleep of the clock.
     on_sleep: Option<Box<dyn FnMut() + Send>>,
 }
@@ -513,10 +515,11 @@ impl Sim {
             stop_rush: Arc::new(move || {
                 let mut world = rush.lock().unwrap();
                 world.rush_stops += 1;
-                world
+                let stopped = world
                     .rush_left
                     .clone()
-                    .map_or(Stopped::Stopped, Stopped::LeftRunning)
+                    .map_or(Stopped::Stopped, Stopped::LeftRunning);
+                OldRush::restore(stopped, world.rush_source.clone())
             }),
             stops: Arc::new(move |step, edge| {
                 let mut hooks = std::mem::take(&mut *sim.hooks.lock().unwrap());
@@ -3589,4 +3592,72 @@ fn cancel_before_the_stop_says_that_the_tabs_were_not_moved() {
     let screen = sim.mover().cancel();
     assert!(matches!(screen, Screen::FailedBefore { .. }), "{screen:?}");
     assert!(sim.aside().exists());
+}
+
+// ----- the old rush daemon: the result of the stop is kept ------------------
+
+#[test]
+fn the_folder_of_the_old_rush_daemon_is_saved_and_carried_to_the_result() {
+    let sim = Sim::new();
+    sim.world().rush_source = Some("/old/rush".into());
+    let report = match drive(&mut sim.mover()) {
+        Screen::Moved(report) => report,
+        other => panic!("{other:?}"),
+    };
+    let rush = report.old_rush();
+    assert_eq!(rush.source(), Some(Path::new("/old/rush")));
+    assert_eq!(rush.stopped, Stopped::Stopped);
+    assert_eq!(sim.state()["rush_source"], "/old/rush");
+}
+
+#[test]
+fn a_daemon_that_was_left_running_is_carried_with_its_folder() {
+    let sim = Sim::new();
+    sim.world().rush_left = Some("busy".into());
+    sim.world().rush_source = Some("/old/rush".into());
+    let Screen::Moved(report) = drive(&mut sim.mover()) else {
+        panic!("not moved")
+    };
+    let rush = report.old_rush();
+    assert_eq!(rush.stopped, Stopped::LeftRunning("busy".into()));
+    assert_eq!(rush.source(), Some(Path::new("/old/rush")));
+}
+
+#[test]
+fn a_stop_that_is_saved_is_not_done_again_after_an_interruption() {
+    let sim = Sim::new();
+    sim.world().rush_source = Some("/old/rush".into());
+    sim.at(Step::StopRush, Edge::After, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    let Screen::Moved(report) = drive(&mut sim.mover()) else {
+        panic!("not moved")
+    };
+    assert_eq!(sim.world().rush_stops, 1);
+    assert_eq!(report.old_rush().source(), Some(Path::new("/old/rush")));
+}
+
+#[test]
+fn a_stop_that_was_not_saved_is_done_again() {
+    let sim = Sim::new();
+    sim.world().rush_source = Some("/old/rush".into());
+    sim.at(Step::StopRush, Edge::Before, |_| false);
+    drive(&mut sim.mover());
+    sim.hooks.lock().unwrap().clear();
+    let Screen::Moved(report) = drive(&mut sim.mover()) else {
+        panic!("not moved")
+    };
+    assert_eq!(sim.world().rush_stops, 1);
+    assert_eq!(report.old_rush().source(), Some(Path::new("/old/rush")));
+}
+
+#[test]
+fn the_second_round_stops_the_daemon_that_the_opened_hangar_started() {
+    let (sim, _) = opened_with_a_tab();
+    sim.world().rush_source = Some("/old/rush-2".into());
+    let Screen::Moved(report) = drive(&mut sim.mover()) else {
+        panic!("not moved")
+    };
+    assert_eq!(sim.world().rush_stops, 2);
+    assert_eq!(report.old_rush().source(), Some(Path::new("/old/rush-2")));
 }

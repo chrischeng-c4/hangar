@@ -17,15 +17,15 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
 
-use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
+use crate::daemon_client::{
+    claim_reopen, release_reopen, still_ending_within, DaemonClient, CLIENT_IO_TIMEOUT,
+    STOP_TIMEOUT,
+};
 use crate::look::*;
 use crate::stop_check::{Check, Missing};
 use crate::view::{group, inline, medium, pad, spacer, symbol, text, V};
 
 const WIDTH: f32 = 600.;
-
-/// How long the old hangard may take to stop all its tabs.
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What can be known about the tabs. `None` is a number that nothing gave.
 #[derive(Clone)]
@@ -96,12 +96,25 @@ fn gone(socket: &Path) -> bool {
 
 /// Stops the old daemon and waits until its socket is gone.
 pub(crate) fn stop(socket: &Path) -> Result<(), String> {
+    stop_within(socket, STOP_TIMEOUT)
+}
+
+/// What the window says while it waits for [`stop`].
+pub(crate) const STOPPING: &str = concat!(
+    "Stopping ",
+    crate::names::daemon!(),
+    "… This can take up to 30 seconds."
+);
+
+fn stop_within(socket: &Path, limit: Duration) -> Result<(), String> {
     if gone(socket) {
         return Ok(());
     }
     let failed = |err: std::io::Error| format!("Could not stop {DAEMON}: {err}");
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    let sent = DaemonClient::connect_any_version(socket).and_then(|client| client.shutdown());
+    // Counted from when the request to stop goes out.
+    let mut deadline = Instant::now() + limit;
+    let sent = DaemonClient::connect_any_version(socket)
+        .and_then(|client| client.shutdown_noting(|| deadline = Instant::now() + limit));
     // A refusal is final. A lost or late answer is not: a daemon that is busy
     // stopping its tabs may give none.
     match sent {
@@ -125,9 +138,11 @@ pub(crate) fn stop(socket: &Path) -> Result<(), String> {
 }
 
 /// Opens this version of Hangar again, which starts its own hangard.
-pub(crate) fn relaunch() {
+///
+/// `false` when it could not be started.
+pub(crate) fn relaunch() -> bool {
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return false;
     };
     // `open -n` keeps the identity of the app bundle.
     let bundle = exe
@@ -137,9 +152,10 @@ pub(crate) fn relaunch() {
         Some(bundle) => Command::new("/usr/bin/open").arg("-n").arg(bundle).spawn(),
         None => Command::new(&exe).args(std::env::args_os().skip(1)).spawn(),
     };
-    if let Err(err) = started {
+    if let Err(err) = &started {
         eprintln!("{CLI}: could not reopen: {err}");
     }
+    started.is_ok()
 }
 
 pub(crate) fn app(
@@ -600,15 +616,7 @@ fn view(
         ),
     ];
     if now.stopping {
-        body.push(text(
-            concat!(
-                "Stopping ",
-                crate::names::daemon!(),
-                "… This can take up to 30 seconds."
-            ),
-            13.,
-            PRIMARY,
-        ));
+        body.push(text(STOPPING, 13., PRIMARY));
     }
     if let Some(error) = &now.error {
         body.push(text(error, 13., ERROR));
@@ -642,6 +650,163 @@ fn view(
             ),
     )
     .children(children)
+}
+
+/// The window while the previous hangard, or a program of its tabs, is still
+/// ending. It opens no tab; when they have ended it opens Hangar again. After
+/// `limit` it says what to do.
+pub(crate) fn still_stopping(
+    wake: impl Fn() + Send + Sync + 'static,
+    socket: PathBuf,
+    relaunch: impl Fn() -> bool + 'static,
+    limit: Duration,
+) -> WeaveApp {
+    WeaveApp::new(wake, move |cx| {
+        cx.title(crate::names::APP);
+        let close: Close = Rc::default();
+        let attached = Rc::clone(&close);
+        cx.attach_queue(move |queue: Queue<Action>| {
+            *attached.borrow_mut() = Some(Box::new(move || queue.close()));
+        });
+        let late = signal(false);
+        let (told, results) = cx.channel::<Waited>();
+        let watched = socket.clone();
+        std::thread::spawn(move || {
+            let mut deadline = Some(Instant::now() + limit);
+            while still_ending_within(&watched, limit) {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    deadline = None;
+                    told.send(Waited::Late);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            told.send(Waited::Gone);
+        });
+        let close_window = {
+            let close = Rc::clone(&close);
+            action(move || {
+                if let Some(close) = &*close.borrow() {
+                    close();
+                }
+            })
+        };
+        // The watching thread and "Check again" may both see the end, and so
+        // may another waiting window.
+        let opened = Cell::new(false);
+        let claimed = socket.clone();
+        let failed = late.1;
+        let go_on = Rc::new(move || {
+            if !opened.replace(true) {
+                // Another window reopens it, or nothing could.
+                if claim_reopen(&claimed) && !relaunch() {
+                    // This one stays, so that it can be tried again.
+                    release_reopen(&claimed);
+                    opened.set(false);
+                    failed.set(true);
+                    return;
+                }
+                if let Some(close) = &*close.borrow() {
+                    close();
+                }
+            }
+        });
+        let again = {
+            let go_on = Rc::clone(&go_on);
+            action(move || {
+                if !still_ending_within(&socket, limit) {
+                    go_on();
+                }
+            })
+        };
+        cx.receive(results, move |waited| match waited {
+            Waited::Late => late.1.set(true),
+            Waited::Gone => go_on(),
+        });
+        move || waiting_view(late.0.get(), &close_window, &again)
+    })
+}
+
+/// What the watching thread of [`still_stopping`] reports.
+enum Waited {
+    Late,
+    Gone,
+}
+
+fn waiting_view(late: bool, close_window: &Action, again: &Action) -> V {
+    let explanation = |words: &str| text(words, 14., ON_SURFACE_VARIANT);
+    let buttons = std::iter::once(pill(
+        "stopping-close",
+        "Close window",
+        SECONDARY_CONTAINER,
+        ON_SECONDARY_CONTAINER,
+        close_window.clone(),
+    ))
+    .chain(late.then(|| {
+        pill(
+            "stopping-again",
+            "Check again",
+            PRIMARY,
+            SURFACE_LOWEST,
+            again.clone(),
+        )
+    }));
+    let below = if late {
+        concat!(
+            "If it stays like this, restart your Mac and open ",
+            crate::names::app!(),
+            " again."
+        )
+        .to_owned()
+    } else {
+        format!("This can take up to {} seconds.", STOP_TIMEOUT.as_secs())
+    };
+    let body = [
+        group(
+            "",
+            Style::row().height(Length::Px(56.)),
+            [group(
+                "",
+                Style::row()
+                    .width(Length::Px(56.))
+                    .height(Length::Px(56.))
+                    .radius(20.)
+                    .align(Align::Center)
+                    .justify(Align::Center)
+                    .background(SECONDARY_CONTAINER),
+                [symbol(
+                    "stopping-icon",
+                    MaterialSymbol::HourglassEmpty,
+                    ON_SECONDARY_CONTAINER,
+                )],
+            )],
+        ),
+        medium("Your tabs are still ending", 22., ON_SURFACE),
+        explanation(concat!(
+            crate::names::app!(),
+            " was told to stop all tabs, and not all of their programs have ended yet."
+        )),
+        explanation(concat!(
+            crate::names::app!(),
+            " opens your tabs by itself when they have ended."
+        )),
+        inline(10., buttons),
+        text(&below, 12., ON_SURFACE_VARIANT),
+    ];
+    View::new(
+        Node::new(Role::Window, crate::names::APP)
+            .id("window")
+            .styled(
+                Style::column()
+                    .background(SURFACE)
+                    .align(Align::Center)
+                    .justify(Align::Center),
+            ),
+    )
+    .children([group(
+        "",
+        Style::column().width(Length::Px(WIDTH)).gap(18.),
+        body,
+    )])
 }
 
 /// Why the window has no connection to hangard.
@@ -942,5 +1107,75 @@ mod tests {
         assert!(!reopened.get());
         press(&mut harness, "upgrade-dialog-confirm");
         until(&mut harness, |_| reopened.get());
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_window_that_cannot_reopen_stays_and_gives_up_its_claim() {
+        use weave_desktop::testing::Harness;
+        let socket = PathBuf::from(format!("/tmp/hg-again-{}.sock", std::process::id()));
+        let claim = PathBuf::from(format!("{}.reopen", socket.display()));
+        let _ = std::fs::remove_file(&claim);
+        let tried = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, path) = (std::sync::Arc::clone(&tried), socket.clone());
+        // Nothing is recorded: the window goes on at once.
+        let mut window = Harness::open(1280., 800., move |wake| {
+            still_stopping(
+                move || wake.wake(),
+                path,
+                move || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    false
+                },
+                Duration::from_secs(30),
+            )
+        });
+        let tried = || tried.load(std::sync::atomic::Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(20);
+        while tried() < 1 {
+            assert!(Instant::now() < until, "it never tried");
+            let _ = window.take_wake(Duration::from_millis(20));
+            window.draw();
+        }
+        window.draw();
+        assert!(!window.runtime_mut().take_close(), "nothing opens Hangar");
+        assert!(!claim.exists(), "no other window can take over");
+        window.runtime_mut().activate("stopping-again").unwrap();
+        window.draw();
+        assert_eq!(tried(), 2);
+    }
+
+    /// The time of the look before the stop is not taken from the stop.
+    #[test]
+    fn the_time_limit_starts_with_the_request_to_stop() {
+        let socket = PathBuf::from(format!("/tmp/hg-limit-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let path = socket.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stream.try_clone().unwrap());
+                    for line in reader.lines().map_while(Result::ok) {
+                        if line.contains("\"status\"") {
+                            std::thread::sleep(Duration::from_secs(2));
+                            let _ = writeln!(stream, r#"{{"kind":"error","message":"busy"}}"#);
+                        } else {
+                            let _ = writeln!(stream, r#"{{"kind":"shutdown_ack"}}"#);
+                            std::thread::sleep(Duration::from_millis(2500));
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(stop_within(&socket, Duration::from_secs(4)), Ok(()));
     }
 }
