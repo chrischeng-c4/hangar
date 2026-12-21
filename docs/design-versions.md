@@ -14,33 +14,41 @@ A copy of the whole canvas works (tried on 2026-12-21), but only as an archive: 
 
 ## Three states
 
-Each artboard is on a page whose name gives its state.
+Each artboard is on a page whose name gives its state. The state follows `main`, not the releases: what a release showed is in its snapshot in git.
 
 | State | Pages | What is on them |
 |---|---|---|
-| **Current** | `Current: …`, one per area (Main window, Dialogs, Shell states, Telemetry and agents, Profiles, App lifecycle) | What `main` and the latest release show |
-| **Next** | `Next <version>: <epic>`, for example `Next 0.7.1: Rename to Rusterm` | Approved screens that are not released yet |
-| **Archive** | `Archive` | Screens that were replaced or removed. The title says why and names the last version that used it, for example `(archived: removed in #62, last in 0.4.0)` |
+| **Current** | `Current: …`, one per area (Main window, Dialogs, Shell states, Telemetry and agents, Profiles, App lifecycle) | What `main` shows |
+| **Next** | `Next <version>: <epic>`, for example `Next 0.7.1: Rename to Rusterm` | Screens that are not built on `main` yet: approved, or waiting for approval |
+| **Archive** | `Archive` | Screens that were replaced, removed or never built. The title gives the reason, for example `(archived: removed in #62, last in 0.4.0)` or `(archived: never built, replaced by a button in App settings, #127)` |
 
 `Explorations` holds comparisons that were never meant as a screen.
 
 Rules:
 
-- A new screen starts on a Next page. The user approves it there (step 3 of `AGENTS.md`).
-- An artboard is never deleted. A replaced one moves to Archive, with its link unchanged.
+- A new screen starts on a Next page, with `(waiting for approval)` at the end of its title. When the user approves it (step 3 of `AGENTS.md`), that mark is removed.
+- The pull request that builds a screen moves its artboard from Next to the Current page of its area, and the artboard it replaces to Archive. The pull request says so, with the canvas version id after the move.
+- An approved screen that is dropped before it is built goes to Archive as `never built`, with the reason.
+- An artboard is never deleted. A moved one keeps its link.
 - No two artboards on one page overlap.
 - Approvals are recorded in the document of the feature in `docs/`, with the artboard links, as today.
 
 ## At a release that changes a screen
 
-A release that changes nothing on the screen skips these steps and says so in its notes.
+A release that changes nothing on the screen skips these steps and says so in its notes. Because the pull requests already moved their artboards, Current shows the release when its tag is set on `main`.
 
-1. Move the released artboards from their Next page to the Current page of their area. Move the ones they replace to Archive, with the version in the title.
-2. Save the canvas, and write its version id in the release notes: `Design: Rusterm Design, version <id>`. The id is in the result of each save, and `get_artifact` gives it.
+1. Check that Current matches the tag: no built screen is left on a Next page, and no Current artboard shows something that the release does not have.
+2. Write the canvas version id in the release notes: `Design: Rusterm Design, version <id>`. `get_artifact` gives it.
 3. Read the source of every Current artboard and `project/canvas.json` from the canvas, and commit them under `design/<tag>/`, for example `design/v0.7.1/`, with their paths unchanged. This is the snapshot: the `.dc.html` files are the exact screens, and a diff between two tags shows what changed. They need the Claude Design runtime to render, so they are not previews.
 4. Optional: export the Current pages as PNG with Share › Export in the canvas, by hand, and add them to the same folder.
 
-Tried on 2026-12-21: the 84 artboards and `canvas.json` read as 85 files, 1.5 MB, with the same sha256 as the canvas. The artboards use no uploaded pictures or fonts, only Google Fonts, so the source is complete.
+A snapshot is history. It is never rewritten later, and the test for old names of the rename (`docs/rename.md` 2.7) does not search `design/v*/`.
+
+Tried on 2026-12-21: the 84 artboards and `canvas.json` read as 85 files, 1.41 MB, with the same sha256 as the canvas. The artboards use no uploaded pictures or fonts, only Google Fonts, so the source is complete.
+
+## The name in the artboards
+
+Many Current artboards show the name Hangar. Rename 10 (#162) replaces it with Rusterm in the Current and Next artboards where it names this app, before the release of 0.7.1, so that `design/v0.7.1/` shows what 0.7.1 shows. Where an artboard names the old installation, for example "Hangar tabs found", it stays. Archive artboards are not rewritten.
 
 ## History
 
