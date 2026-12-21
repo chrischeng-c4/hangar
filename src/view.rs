@@ -221,7 +221,7 @@ pub(crate) fn icon_button(id: &str, name: &str, diameter: f32, artwork: Material
     icon_button_colored(id, name, diameter, artwork, ON_SURFACE_VARIANT)
 }
 
-fn icon_button_colored(
+pub(crate) fn icon_button_colored(
     id: &str,
     name: &str,
     diameter: f32,
@@ -1145,6 +1145,10 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
             if let Some(strip) = auto_nudge_strip(session, state) {
                 parts.extend(strip);
             }
+            let notice = state
+                .0
+                .with(|hangar| crate::resume_notice::view(hangar, session, state, ui));
+            parts.extend(notice.into_iter().flatten());
             let body = Live::view(&live, session.tty_parent.is_none(), move || {
                 state.0.with(|hangar| hangar.filter_focused.set(false));
             });
@@ -1165,7 +1169,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
 
 /// Wraps a full-width MD3 `BannerView` inside Hangar's 8px horizontal inset
 /// above the terminal pane so `width: 100%` never overflows the side margins.
-fn banner_inset(banner: V) -> [V; 2] {
+pub(crate) fn banner_inset(banner: V) -> [V; 2] {
     let wrap = View::new(
         Node::new(Role::Group, "")
             .styled(Style::column().grow(1.))

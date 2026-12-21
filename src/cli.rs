@@ -287,24 +287,14 @@ fn execute_parsed<W: Write, E: Write>(
 fn mover(command: &str) -> Result<crate::move_in::Mover, String> {
     use crate::move_in::{Env, Mover};
     let refused = |why: &str| format!("{CLI} {command}: {why}");
-    let preview = crate::instance_name() == crate::names::CLI_PREVIEW;
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .ok_or_else(|| refused("HOME is not set."))?;
-    let env = Env::of_this_mac(
-        &crate::names::CURRENT,
-        &crate::names::OLD,
-        preview,
-        Path::new(&home),
-        Path::new("/tmp"),
-        crate::peer::own_uid(),
-    )
-    .ok_or_else(|| refused("there is no old installation to move from."))?;
+    let env = Env::of_this_installation()
+        .map_err(refused)?
+        .ok_or_else(|| refused("there is no old installation to move from."))?;
     Mover::open(env).map_err(|error| refused(&open_refusal(&error)))
 }
 
 /// The app holds the lock, or its window or background program runs.
-const RUNS: &str = concat!(crate::names::app!(), " is still running. Quit it first.");
+pub(crate) const RUNS: &str = concat!(crate::names::app!(), " is still running. Quit it first.");
 
 /// Why the move could not be opened.
 pub fn open_refusal(why: &crate::move_in::OpenError) -> String {
@@ -316,7 +306,7 @@ pub fn open_refusal(why: &crate::move_in::OpenError) -> String {
 }
 
 /// Why `move-in` or `move-back` changed nothing.
-fn refusal(why: &crate::move_in::Refusal) -> String {
+pub(crate) fn refusal(why: &crate::move_in::Refusal) -> String {
     use crate::move_in::Refusal;
     let old = crate::names::OLD.app;
     match why {

@@ -1406,3 +1406,21 @@ fn a_session_file_that_is_written_while_it_is_read_is_read_again() {
         list.processes
     );
 }
+
+/// A tab that was opened with `open` hands its variables on.
+#[test]
+fn the_variables_of_the_old_app_are_forgotten() {
+    use hangar::names::{NEW, OLD};
+    let all = [
+        "HANGAR_SOCKET",
+        "HANGAR_SESSION_ID",
+        "PATH",
+        "RUSTERM_SOCKET",
+    ];
+    let given = || all.iter().map(std::ffi::OsString::from);
+    assert_eq!(
+        hangar::old_install::inherited(given(), &NEW, &OLD),
+        ["HANGAR_SOCKET", "HANGAR_SESSION_ID"]
+    );
+    assert!(hangar::old_install::inherited(given(), &OLD, &OLD).is_empty());
+}

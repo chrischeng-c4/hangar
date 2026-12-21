@@ -272,6 +272,7 @@ impl Folder {
                     id: file.info.id.clone(),
                     background: file.background,
                     headless: file.headless,
+                    job: file.job.clone(),
                 }),
                 Ok(_) => {}
             }
@@ -316,6 +317,8 @@ pub(crate) struct Living {
     pub id: String,
     pub background: bool,
     pub headless: bool,
+    /// The id of a background job.
+    pub job: Option<String>,
 }
 
 /// Whether these are the arguments of a `claude` that opens a conversation
@@ -774,7 +777,7 @@ pub(crate) fn process_args(pid: u32) -> Vec<String> {
 }
 
 /// When this process started, in seconds since 1970.
-fn process_start(pid: u32) -> Option<i64> {
+pub(crate) fn process_start(pid: u32) -> Option<i64> {
     let pid = c_int::try_from(pid).ok()?;
     // SAFETY: an all-zero `proc_bsdinfo` is valid, and its size is passed.
     unsafe {
@@ -785,9 +788,28 @@ fn process_start(pid: u32) -> Option<i64> {
     }
 }
 
+/// When the Mac started, in seconds since 1970.
+pub(crate) fn mac_start() -> Option<u64> {
+    // SAFETY: an all-zero `timeval` is valid, and its size is passed.
+    unsafe {
+        let mut time: libc::timeval = zeroed();
+        let mut size = size_of::<libc::timeval>();
+        let read = libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            (&raw mut time).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        );
+        (read == 0).then(|| u64::try_from(time.tv_sec).ok())?
+    }
+}
+
 /// Whether the session file at `path` was left by an earlier process that had
-/// the id `pid`. Its start time as written says so, else the time the session
-/// started, else, also for a file that cannot be read, the time it was written.
+/// the id `pid`. Its start time as written says so. Without one, the time the
+/// session started, else, also for a file that cannot be read, the time it was
+/// written, but only from before the start of the Mac: these are not exact, and
+/// a conversation that runs must not count as gone.
 fn of_an_earlier_process(path: &Path, json: Option<&Value>, pid: u32) -> bool {
     let Some(start) = process_start(pid).and_then(|s| u64::try_from(s).ok()) else {
         return false;
@@ -803,7 +825,7 @@ fn of_an_earlier_process(path: &Path, json: Option<&Value>, pid: u32) -> bool {
         let written = fs::metadata(path).ok()?.modified().ok()?;
         Some(written.duration_since(UNIX_EPOCH).ok()?.as_secs())
     });
-    then.is_some_and(|then| then + 2 < start)
+    then.is_some_and(|then| then + 2 < start && mac_start().is_some_and(|boot| then < boot))
 }
 
 /// Reads `<sessions_dir>/<pid>.json` for each PID in `pids` (ordered shallowest

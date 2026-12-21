@@ -154,6 +154,9 @@ pub(crate) struct Guard {
     lookup: Lookup,
     transcripts: Transcripts,
     holders_gone: Option<SystemTime>,
+    /// After the answer "held": the background job that has it, and its
+    /// configuration folder. `None` is another process.
+    pub(crate) job: Option<(String, PathBuf)>,
 }
 
 /// Finds the transcripts, and says when that cannot be done.
@@ -335,12 +338,12 @@ impl Guard {
             },
             transcripts: Transcripts::default(),
             holders_gone: None,
+            job: None,
         }
     }
 
     /// For the move: the time the recorded holders ended. What is written
     /// after it has another writer.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn holders_gone(mut self, at: SystemTime) -> Self {
         self.holders_gone = Some(at);
         self
@@ -363,6 +366,7 @@ impl Guard {
     }
 
     pub(crate) fn ask(&mut self, id: &str) -> Answer {
+        self.job = None;
         self.look(id).unwrap_or(Answer::Unknown)
     }
 
@@ -377,21 +381,30 @@ impl Guard {
         }
         let chain = self.chain(id, true)?;
         let in_chain = |from: &str| chain.iter().any(|id| names(from, id));
-        for (_, process) in &living {
-            if chain.contains(&process.id) {
-                return Some(Answer::Held);
+        // The terminal that sent it to the background can still be open. The job
+        // is named then: it has the conversation, and it can be attached.
+        let mut held = false;
+        for (at, process) in &living {
+            // An older version may write no id: then it is not said which.
+            let job = process.job.clone().unwrap_or_default();
+            let job = process
+                .background
+                .then(|| (job, self.lookup.configs[*at].clone()));
+            // A job that was started from the chain counts, and a conversation
+            // that went on from a process to the asked one.
+            let has = chain.contains(&process.id)
+                || process.background
+                    && opened_session(&self.args(process.pid)).is_some_and(|from| in_chain(&from))
+                || self
+                    .chain(&process.id, false)
+                    .is_some_and(|own| own.iter().any(|other| other == id));
+            if has {
+                held = true;
+                self.job = job.or_else(|| self.job.take());
             }
-            // A job that was started from the chain.
-            if process.background
-                && opened_session(&self.args(process.pid)).is_some_and(|from| in_chain(&from))
-            {
-                return Some(Answer::Held);
-            }
-            // The conversation went on from a process to the asked one.
-            let own = self.chain(&process.id, false);
-            if own.is_some_and(|own| own.iter().any(|other| other == id)) {
-                return Some(Answer::Held);
-            }
+        }
+        if held {
+            return Some(Answer::Held);
         }
         // A process without a session file: attached, or only just started.
         let without: Vec<u32> = self
@@ -464,6 +477,27 @@ impl Guard {
             chain,
             written,
         }))
+    }
+
+    /// Whether a background job of Claude Code has the conversation `id`.
+    pub(crate) fn runs_in_background(&mut self, id: &str) -> bool {
+        if !is_valid_session_id(id) {
+            return false;
+        }
+        let mut jobs = Vec::new();
+        for folder in &self.folders {
+            let living = folder.living(&self.alive).unwrap_or_default();
+            jobs.extend(living.into_iter().filter(|process| process.background));
+        }
+        let chain = self.chain(id, true).unwrap_or_else(|| vec![id.to_owned()]);
+        jobs.iter().any(|job| {
+            chain.contains(&job.id)
+                || opened_session(&self.args(job.pid))
+                    .is_some_and(|from| chain.iter().any(|id| names(&from, id)))
+                || self
+                    .chain(&job.id, false)
+                    .is_some_and(|own| own.iter().any(|other| other == id))
+        })
     }
 
     /// Whether `pid` is unsure in each of the folders `at`.
@@ -545,4 +579,4 @@ impl Guard {
 
 #[cfg(test)]
 #[path = "resume_guard_tests.rs"]
-mod tests;
+pub(crate) mod tests;

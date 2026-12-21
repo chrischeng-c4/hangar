@@ -376,7 +376,7 @@ An interruption between 2 and 3 leaves no `workspaces.json`, and the next start 
 | `stop_rush` | Step 10. The result of `old_rush::stop_old_rush` (whether it stopped, why it did not, and the folder to import from) is written to `move.json` as `rush_left`, `rush_source` and `rush_done`, in one synced step, before step 11. `rush_left` and `rush_source` stay there after `done`, also through a new move, until the result of the import is noted (`Mover::pending_import`, `Mover::note_import`). Its failure is noted and does not stop the move | `commit` | |
 | `commit` | Step 11: look; a file at the old place is merged into `incoming/` (below); copy changed profile files again; look again; compare the checksum of `incoming/workspaces.json`; rename it | `done` | An old window or hangard: stays, "Hangar was opened". Rusterm's file exists: stays, "found workspaces". Neither file, or another checksum: "The move did not finish" |
 | `restore` | Give the old file its name back (the rules below) | `idle` | A window lives: waits. A file cannot be read or written: the failure screen with the reason. The file is back but `idle` cannot be written: "Your tabs were not moved" with the reason |
-| `done` | Steps 12 and 13 are the window's | | |
+| `done` | Steps 12 and 13 are the window's. `after` says what is still due (5.0) | | |
 | `move_back` | Note the step before. Rename Rusterm's file to `….returned-to-hangar`, `incoming/workspaces.json` to `….incoming-returned-to-hangar` and `incoming/next.json` to `….next-returned-to-hangar`, as far as they exist, then `restore` | `idle` | A rename fails: back to the step before |
 | `move_in` | Rename Rusterm's file to `….before-move-<time>`. `original` stays until a new move replaces it | `idle` | |
 
@@ -491,7 +491,7 @@ The service and its jobs lead their own process groups. hangard signals only the
 The guard is therefore a new question to the code that follows conversations today (`Folder`, `Transcripts::moves`, `resumed_from`, `attached_to` in `src/claude_session.rs`), not a second implementation. For a saved id X:
 
 1. `chain(X)`: X and every session after it, by `moves()`, in **each** folder of the list below, then joined. A conversation can begin in the old profile folder and go on in the new one. Two folders that give two different ends: unknown. The guard calls `moves()` with `parked = true`. Then a transcript whose last part says nothing (`Tail::Beyond`) gives no answer; with `false` the code would take X itself as the end.
-2. For each living session file of each folder (a file of an earlier process with the same id says nothing: its `procStart` differs, or, without one, its `startedAt` or, also for a file that cannot be read, the time it was written is before the process started): its id, its own chain, and the id that its process was started with (`--resume`).
+2. For each living session file of each folder (a file of an earlier process with the same id says nothing: its `procStart` differs, or, without one, its `startedAt` or, also for a file that cannot be read, the time it was written is before the process **and before the start of the Mac**: process ids begin anew then. Claude Code 2.1.353 always writes `procStart`, so the second rule is only a safeguard, and a file that is a few seconds off counts as one of a living process): its id, its own chain, and the id that its process was started with (`--resume`).
 3. The answer:
 
 | Answer | When | What happens |
@@ -560,7 +560,9 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 | Output of tabs and closed tabs (`lib.rs`, `mcp.rs`, `cli.rs`) | Shown as its own field | `tab_list_shows_the_waiting_id` |
 | Layout `snapshot` for rustermd (`lib.rs`) | Comes with `saved()`; nothing to write | `the_snapshot_has_the_waiting_id` |
 
-**For the hint in the tab** (its design follows). The window keeps for each tab that was not resumed the id and the reason, held or unknown (`Hangar::not_resumed`), and can ask again (`Hangar::check_again`), which types at an empty prompt only. The reason is of this run and is not saved.
+**For the hint in the tab** (5.1). The window keeps for each tab that was not resumed the id and the reason (`src/resume_notice.rs`). A check only asks (`Hangar::check_again`). "Resume" asks again and then types at an empty prompt (`Hangar::resume_again`). The reason is of this run and is not saved.
+
+**One conversation, two presses.** Two checks can run side by side and both say "free" before a `claude` runs. So the end of the chain is reserved for one tab right before the line is typed, and for 30 s after it: by then the process shows who has it. Another tab gets "still open somewhere else". A line that was not typed gives the reservation back.
 
 **What the guard does not see**
 
@@ -759,6 +761,55 @@ The reason in the second line of "Your tabs were not moved" can also be, approve
 
 The lines of the check (no saved id, may not be resumed, could not check) are the approved ones of [restart-window.md](restart-window.md), with Rusterm as the name.
 
+### 5.0 How the screens are run
+
+The move has a window of its own (`src/move_view.rs`). One thread holds the `Mover` and does the work, so the window always draws. The window shows what this thread reports and sends it the buttons.
+
+**Before a window opens.** A build with the old names looks at nothing and starts as always. Otherwise the program takes `move.lock`:
+
+| Found | Then |
+|---|---|
+| Another Rusterm holds the lock | Its window comes to the front, and this start ends |
+| The program was started below the old hangard (4.4) | It starts itself again with `open -n` and ends. A build that is not in an app bundle cannot do this: it says so and ends |
+| Rusterm has its file, and nothing of a move is left | The lock is released; a start as always |
+| No file, and no trace of the old installation | The same |
+| The lock or its folder cannot be opened | When Rusterm has its file and nothing of a move is due: a start as always. Else the window of the move with the reason. An empty Rusterm would write a file of its own, and the tabs would never be offered again |
+| `HOME` is not set | The start ends with code 1: there is no place to look, or to keep a file |
+| Anything else | The window of the move |
+
+**Small windows.** The artboards are 1280 by 800. In a smaller window the screen scrolls, and the buttons of the dialog stay in sight.
+
+**Buttons that turn on by themselves.** While a screen waits for something outside (the old window is open, or a conversation keeps "Open Hangar" off), the thread looks again about once a second. Nothing else is looked at again without a press. A move that was confirmed and waits for the old window goes on by itself when that window is closed; the steps are shown from the stop on.
+
+**Steps 12 and 13.** `commit` writes `after: "service"` to `move.json` together with `done`. Each value is written when the thing before it is finished:
+
+| `after` | What is due |
+|---|---|
+| `service` | The window of the move imports the records of rush (`old_rush::start_importing`), notes the result, and **then** starts rustermd. rustermd starts the rush daemon with its first tab, so no other order is possible |
+| `tabs` | The window of the move releases the lock, opens Rusterm again and closes. That Rusterm writes `report` and opens the tabs. The guard gets the time at which the old holders ended (4.6), and only at this one start: later writes are the user's own |
+| `report` | The main window shows "Your tabs are now in Rusterm" in place of the tabs, until "Show my tabs". No key reaches a tab until then. Closing the window asks as always, over the report |
+| nothing | A start as always |
+
+A crash at any point goes on from the value that is written. When rustermd does not start, "The move did not finish" appears, and "Try again" begins with `service`.
+
+**"Open Hangar" is on only when `move-back` would do it now.** The same check answers both (`Mover::way_back`), so there is no case in which a button promises more than the command. When the old hangard still runs tabs, the screen says that they are still running, not that they were stopped.
+
+**"Start without them"** writes an empty file of Rusterm and opens Rusterm again. Nothing of Hangar changes, and `move-in` can move later (4.10).
+
+**Texts that are not drawn.** They are made from approved ones for states that the artboards do not show:
+
+| Where | Text |
+|---|---|
+| Rename-progress, before and after the stop | "Stop 9 tabs", "9 tabs stopped". Without running tabs the line is missing |
+| Rename-failed-after, another reason than rustermd | "Your tabs were stopped, but Rusterm did not open them yet: \<reason>." |
+| Rename-failed-after, tabs still run in Hangar | "Rusterm did not open your tabs yet: \<reason>." with the green line "**9 tabs are still running.** Closing this window does not stop them." |
+| Rename-failed-after, and nothing is known of the tabs | The same sentence, "Rusterm did not open your tabs yet: \<reason>.", without a line about the tabs |
+| Rename-own-file-appeared, and the tabs run or cannot be counted | "Rusterm did not open your tabs yet.", with the green line when they run |
+| A failure before the stop, and the old file still has its other name | Not "Your tabs were not moved", which sends the user to Hangar, but the sentence for what is known of the tabs. The name of the file decides, not `move.json` (4.3.1, `restore`) |
+| "Start without them" did not work | "The move did not finish", "Rusterm did not open your tabs yet: \<reason>.", "Close window", "Try again" |
+| Rename-done | The sentence of 4.7 about a file that could not be merged, as a gray line |
+| Everywhere | The plural of each line about a conversation, and the singular of each line about tabs |
+
 ### 5.1 The notice in a tab whose conversation was not resumed
 
 Approved by the user on 2026-12-20. It is for **every** start, not only for the move: a tab whose conversation is held or unknown (4.6) becomes a plain shell, and the window has to say so.
@@ -783,12 +834,17 @@ It is the notice bar that a tab already has (`BannerView`, the place of "rush wa
 
 **No button opens a conversation that may still run.** "Resume" appears only after the answer "free", and the guard is asked again when it is pressed. For the other states there is only a command to copy. The command for "unknown" can open a second copy when the user is wrong; without it, a conversation that can never be told would have no way back.
 
-What the code needs for it:
+How it works:
 
-- "Held" says who holds the conversation: the job id and its folder, or another process. The session file of a job has `jobId`, which `claude_session.rs` reads already.
-- A window that attaches to tabs that run on asks the guard for the waiting ones in the background. Otherwise the notice is missing after a restart of the window.
-- "Resume" in the Inspector shows this notice in the tab when the guard refuses. Today nothing visible happens.
-- The command is never cut off, also in a narrow window. First show with the test harness, at 900 px and with a real profile id, that the text of `BannerView` wraps and that the bar grows with it. The sources of Surface suggest it; nobody ran it. If it does not, Hangar builds this bar itself from the same colors and sizes.
+- "Held" says who holds the conversation: the job id and its folder (`jobId` in the session file), or another process.
+- A window that attaches to tabs that run on asks the guard for the waiting ones too, so the notice is there after a restart of the window. A conversation that was written in the last minute is watched first, in the background, and its notice comes then.
+- "Resume" in the Inspector shows this notice in the tab when the guard refuses. The tab does not keep that conversation: it was only asked for, and the next start does not resume it there.
+- When a job and the terminal that sent it to the background are both open, the job is named.
+- "Resume" types only when the tab is still open after the look. A check copies no transcript into a profile.
+- The window looks for a Claude in the folder of the profile only. After `claude attach` with another folder, the notice stays until it is dismissed.
+- A check changes nothing else in the tab, whatever runs there. "Resume" is off then, with the reason.
+- When the user typed into a tab before its free conversation was resumed at the start, the notice says that it can be resumed.
+- The command is never cut off, also in a narrow window. The text of `BannerView` does not give up width, so only its box is used and the content is laid out in `src/resume_notice.rs`. `a_long_command_wraps` checks that layout with the real fonts, a real profile id and three widths. In a very narrow window the buttons go below the text.
 
 Tests: `a_held_conversation_shows_the_attach_command`, `a_job_of_a_profile_names_its_folder`, `a_holder_that_is_no_job_is_not_called_background`, `an_unknown_conversation_has_no_resume_button`, `resume_asks_the_guard_again`, `a_dismissed_notice_comes_back_at_the_next_start`, `the_notice_goes_when_the_conversation_is_taken_up`, `a_reattached_waiting_tab_shows_the_notice`, `a_long_command_wraps`, `an_unsafe_id_gives_no_command`, `a_refused_resume_in_the_inspector_shows_the_notice`, and one that runs the copied line in rush, zsh and bash with a stand-in for `claude`, which must see the whole expanded path in `CLAUDE_CONFIG_DIR`: once with a plain folder and once with a space and a quote in it.
 

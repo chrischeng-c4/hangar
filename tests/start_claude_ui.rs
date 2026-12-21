@@ -215,6 +215,11 @@ fn a_recent_session_is_listed_and_resumed() {
         "Resume fix/cart-total"
     );
     shell.window.press("inspector-resume-0");
+    // The window looks whether the tab is still open before the line is typed.
+    let log = shell.log.clone();
+    shell.window.wait("a typed line", |_| {
+        std::fs::read_to_string(&log).is_ok_and(|read| read.contains("0d "))
+    });
     assert_eq!(shell.line(), hex("claude --resume abc-123\r"));
 }
 
