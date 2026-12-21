@@ -854,7 +854,7 @@ Tests come first in each one. New logic and mechanical renaming are never in the
 | `tests/fixtures/` | Not read. `record_window.rs` is built inside a clone of 0.6.2 by the trial |
 | `Cargo.toml`, `Cargo.lock`, `tests/hangar_ui.rs` | Package `rusterm`, with `[[bin]] name = "hangar"`; the file gets the new name |
 
-Everything is computed before the first file is written. The script prints each comment that still has the old name, as the list for 9. The script and `tests/rename_code.rs` are removed in 10; until then both are on the list of the test for old names.
+Everything is computed before the first file is written. The script prints each comment that still has the old name, as the list for 9. A few of them say "an old hangard" and mean the previous background program of this app, not the old installation; 9 changes those. The script and `tests/rename_code.rs` are removed in 10; until then both are on the list of the test for old names.
 
 **The old app's behavior is pinned early.** The first part of T builds 0.6.2 from its tag and the hangard of 0.3.0 from its commit, and records each line of the table "Why the old file is set aside" and the answers to `Status` and `Shutdown`, and which programs live on after the stop. These recordings are the fixtures of 3 and 5. So the dangerous assumptions are tested before code depends on them. This has already corrected one: the old hangard does not end every program of its tabs (4.2).
 

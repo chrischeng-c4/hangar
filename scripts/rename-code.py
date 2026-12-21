@@ -92,22 +92,35 @@ def type_names(found):
     for i, text in enumerate(texts):
         if text not in ("struct", "enum") or found[at[i]][0] != "ident":
             continue
-        # The attributes before it, back to the end of the item before.
-        start = i
-        while start and texts[start - 1] not in (";", "}", "{"):
-            start -= 1
-        # An attribute can hold braces, but `derive` does not.
-        head = " ".join(texts[start:i])
-        written = re.search(r"derive \([^)]*\b(Serialize|Deserialize)\b", head) is not None
+        # The attributes before it: back over `pub` and each whole `#[…]`.
+        head, j = [], i - 1
+        while j >= 0:
+            if texts[j] == "]":
+                end, depth = j, 0
+                while j >= 0:
+                    depth += (texts[j] == "]") - (texts[j] == "[")
+                    if not depth:
+                        break
+                    j -= 1
+                if texts[j - 1] != "#":
+                    break
+                head += texts[j:end]
+                j -= 2
+            elif texts[j] in ("pub", "(", ")", "crate", "super", "self", "in", ":"):
+                j -= 1
+            else:
+                break
+        written = "derive" in head and bool({"Serialize", "Deserialize"} & set(head))
         # The body starts at the first bracket that is not in the generics.
-        j, angle, where = i + 1, 0, False
+        j, angle, square, where = i + 1, 0, 0, False
         while j < len(texts):
             where |= texts[j] == "where"
+            square += (texts[j] == "[") - (texts[j] == "]")
             if texts[j] == "<":
                 angle += 1
             elif texts[j] == ">" and texts[j - 1] != "-":
                 angle -= 1
-            elif not angle and (texts[j] in "{;" or (texts[j] == "(" and not where)):
+            elif not angle and not square and (texts[j] in "{;" or (texts[j] == "(" and not where)):
                 break
             j += 1
         depth = 0
@@ -274,10 +287,8 @@ def plan(root):
         }
         for taken in sorted(set(local.values()) & idents[name]):
             raise Refused(f"{name}: the name {taken} exists already")
-        if not old:
-            for i, field, written in type_names(found):
-                if field not in local:
-                    continue
+        for i, field, written in type_names(found):
+            if field in local and (not old or i in at):
                 if written:
                     raise Refused(f"{name}: the name {field} is written to a file, so it is a value")
                 line = 1 + sum(t.count("\n") for _, t in found[:i])
