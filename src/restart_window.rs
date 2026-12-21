@@ -35,7 +35,7 @@ pub(crate) fn current_bundle() -> Option<PathBuf> {
 
 /// The build as the plist names it: `<version>+<short sha>`.
 pub(crate) fn current_build() -> String {
-    let sha = crate::build_info::HANGAR.git_sha.unwrap_or("");
+    let sha = crate::build_info::RUSTERM.git_sha.unwrap_or("");
     let short = match sha.get(..7) {
         Some(short) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => short,
         _ => "unknown",
@@ -177,7 +177,7 @@ pub(crate) type Pending = (
 /// The result of a restart that runs on a worker thread.
 pub(crate) struct Done {
     pub result: Result<String, String>,
-    /// hangard was stopped, whether the restart went on or not.
+    /// rustermd was stopped, whether the restart went on or not.
     stopped: bool,
     pending: Option<Pending>,
 }
@@ -386,7 +386,7 @@ pub(crate) struct Plan {
     /// Tabs would end, so the restart needs the user's yes.
     pub needs_confirm: bool,
     pub confirmed: bool,
-    /// The hangard to stop first.
+    /// The rustermd to stop first.
     pub stop: Option<PathBuf>,
 }
 
@@ -422,7 +422,7 @@ pub(crate) fn run_restart_as(
             .unwrap_or_default()
             .as_secs(),
         needs_confirm: plan.needs_confirm,
-        stops_hangard: plan.stop.is_some(),
+        stops_rustermd: plan.stop.is_some(),
         start_timeout,
     };
     let confirm = || plan.confirmed;
@@ -558,7 +558,7 @@ pub(crate) fn confirm_would_end((_, set_state): crate::Shared) {
     start_as(plan, None);
 }
 
-/// The user confirmed: stop hangard and restart into the installed build.
+/// The user confirmed: stop rustermd and restart into the installed build.
 pub(crate) fn confirm_stop_all(
     (_, set_state): crate::Shared,
     sessions: &std::rc::Rc<crate::sessions::Sessions>,
@@ -625,7 +625,7 @@ pub(crate) fn answer(done: Done) -> bool {
     }
 }
 
-/// A build to offer: its name, and whether hangard has to be stopped for it.
+/// A build to offer: its name, and whether rustermd has to be stopped for it.
 type Offer = (String, bool);
 
 /// Looks for an offer again and again until `tell` says that nobody listens.

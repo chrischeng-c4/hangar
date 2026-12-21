@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hangar::cli::{help_text, parse_command, run_with_io, Command, HelpTopic};
-use hangar::control::{client_socket_path, ControlResponse, ControlServer};
-use hangar::mcp;
+use rusterm::cli::{help_text, parse_command, run_with_io, Command, HelpTopic};
+use rusterm::control::{client_socket_path, ControlResponse, ControlServer};
+use rusterm::mcp;
 use serde_json::{json, Value};
 
 static SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -996,7 +996,7 @@ fn control_server_handles_utf8_json_oversized_disconnect_and_active_socket() {
     assert!(big_resp.contains("exceeds maximum length"));
 
     // `cli::send_request` error paths: missing socket, abrupt EOF, and `ok: false` without error msg.
-    assert!(hangar::cli::send_request(
+    assert!(rusterm::cli::send_request(
         std::path::Path::new("/tmp/hg-nonexistent-ctl-xyz.sock"),
         "workspace.list",
         json!({})
@@ -1025,11 +1025,11 @@ fn control_server_handles_utf8_json_oversized_disconnect_and_active_socket() {
         }
     });
     assert!(
-        hangar::cli::send_request(&eof_sock, "workspace.list", json!({}))
+        rusterm::cli::send_request(&eof_sock, "workspace.list", json!({}))
             .unwrap_err()
             .contains("closed")
     );
-    assert!(hangar::cli::send_request(&eof_sock, "workspace.list", json!({})).is_err());
+    assert!(rusterm::cli::send_request(&eof_sock, "workspace.list", json!({})).is_err());
     eof_thread.join().unwrap();
     let _ = std::fs::remove_file(&eof_sock);
 

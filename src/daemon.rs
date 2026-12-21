@@ -1,7 +1,7 @@
-//! `hangard`: background PTY & session owner over a `0600` Unix domain socket
+//! `rustermd`: background PTY & session owner over a `0600` Unix domain socket
 //! (`/tmp/hangar-pty-<uid>.sock`, overridable via `HANGAR_PTY_SOCKET`).
 //!
-//! `hangard` owns all PTY master FDs, `Terminal` screen/scrollback state,
+//! `rustermd` owns all PTY master FDs, `Terminal` screen/scrollback state,
 //! OSC 7501 status tracking, `user_input_seq`, and `RushBridge` supervision so
 //! `Hangar.app` can detach, upgrade, or restart with zero `SIGHUP` and seamless
 //! re-attach.
@@ -9,7 +9,7 @@
 //! Shared [`DaemonState`] exposes an `Arc<DaemonState>` extension boundary
 //! (`list_sessions`, `get_transport`, `status_notifier` `Condvar`, and
 //! `add_event_listener`) so Control Plane (`#34`) and auto-nudge (`#36`) plug
-//! directly into `hangard`.
+//! directly into `rustermd`.
 
 use crate::names::{CLI, DAEMON};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +42,7 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 
 /// Minimum interval between status notifications per session.
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
-/// Write timeout for subscriber push sockets so a stalled GUI never blocks `hangard`.
+/// Write timeout for subscriber push sockets so a stalled GUI never blocks `rustermd`.
 const SUBSCRIBER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the programs get to end when all tabs are stopped, before they
 /// are killed. Claude needs about two seconds to save. A tab that is closed
@@ -142,7 +142,7 @@ impl WireSpawnOptions {
     }
 }
 
-/// Parameters to spawn a new session inside `hangard`.
+/// Parameters to spawn a new session inside `rustermd`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnSessionRequest {
     pub binding: crate::profiles::Binding,
@@ -201,7 +201,7 @@ pub struct DaemonWorkspaceLayout {
     pub tabs: Vec<DaemonTabLayout>,
 }
 
-/// Full GUI workspace/tab layout held by `hangard` across detach/re-attach.
+/// Full GUI workspace/tab layout held by `rustermd` across detach/re-attach.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonLayout {
     /// All profiles and settings, in the same order as the flattened live slots.
@@ -211,7 +211,7 @@ pub struct DaemonLayout {
     pub workspaces: Vec<DaemonWorkspaceLayout>,
 }
 
-/// Handshake response from `hangard`.
+/// Handshake response from `rustermd`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloInfo {
     pub protocol_version: u32,
@@ -539,7 +539,7 @@ impl Subscriber {
     }
 }
 
-/// Shared, thread-safe state owned by `hangard`.
+/// Shared, thread-safe state owned by `rustermd`.
 ///
 /// Designed as the central extension hook so Control Plane (`#34`) and
 /// auto-nudge (`#36`) attach directly onto `Arc<DaemonState>` without
@@ -760,7 +760,7 @@ impl DaemonState {
         }
     }
 
-    /// Spawns a new PTY session owned by `hangard`.
+    /// Spawns a new PTY session owned by `rustermd`.
     pub fn spawn_session(
         self: &Arc<Self>,
         req: SpawnSessionRequest,
@@ -788,7 +788,7 @@ impl DaemonState {
                 ),
             });
         }
-        // Unconditionally inject Hangar session identity & control socket env.
+        // Unconditionally inject Rusterm session identity & control socket env.
         // A CLI launched in a tab should submit to the daemon owning that tab,
         // even when it was started with --socket or inherit_env is false.
         if let Some(socket) = self.hive_socket.get().filter(|_| crate::hive::enabled()) {
@@ -1190,7 +1190,7 @@ pub fn watch_stop(
         })
 }
 
-/// Running `hangard` Unix domain socket server.
+/// Running `rustermd` Unix domain socket server.
 pub struct DaemonServer {
     socket_path: PathBuf,
     state: Arc<DaemonState>,
@@ -1198,12 +1198,12 @@ pub struct DaemonServer {
 }
 
 impl DaemonServer {
-    /// Starts `hangard` listening on `socket_path` with `0600` permissions.
+    /// Starts `rustermd` listening on `socket_path` with `0600` permissions.
     pub fn start(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         Self::start_with_state(socket_path, Arc::new(DaemonState::new()))
     }
 
-    /// Starts `hangard` using a caller-constructed [`Arc<DaemonState>`] so
+    /// Starts `rustermd` using a caller-constructed [`Arc<DaemonState>`] so
     /// additional subsystems (e.g. Control Plane `#34`, auto-nudge `#36`) can
     /// share the same daemon state.
     pub fn start_with_state(

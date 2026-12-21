@@ -7,8 +7,8 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hangar::start_claude::start_line;
-use hangar::terminal::{Prompt, SpawnOptions, Terminal};
+use rusterm::start_claude::start_line;
+use rusterm::terminal::{Prompt, SpawnOptions, Terminal};
 
 const NAMES: &[&str] = &[
     "hangar:issue-74",

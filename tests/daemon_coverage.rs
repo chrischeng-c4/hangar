@@ -1,4 +1,4 @@
-//! Comprehensive behavioral tests for `hangard` (`src/daemon.rs`,
+//! Comprehensive behavioral tests for `rustermd` (`src/daemon.rs`,
 //! `src/daemon_client.rs`, `src/main.rs` CLI dispatch, `src/sessions.rs`, and
 //! `src/lib.rs` daemon re-attach + Quit Choice Dialog).
 //!
@@ -15,14 +15,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hangar::daemon::{
+use rusterm::daemon::{
     DaemonLayout, DaemonServer, DaemonTabLayout, DaemonWorkspaceLayout, SpawnSessionRequest,
     DAEMON_PROTOCOL_VERSION,
 };
-use hangar::daemon_client::{DaemonClient, DaemonSessionTransport};
-use hangar::terminal::{Position, SpawnOptions};
-use hangar::transport::SessionTransport;
-use hangar::Launch;
+use rusterm::daemon_client::{DaemonClient, DaemonSessionTransport};
+use rusterm::terminal::{Position, SpawnOptions};
+use rusterm::transport::SessionTransport;
+use rusterm::Launch;
 use support::{alive, pid_on, sh as support_sh, wait_until_gone, PATIENCE};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
@@ -149,14 +149,14 @@ fn daemon_rpc_operations_error_paths_and_transport_methods() {
 
     // Acknowledge OSC 7501 Done -> Idle.
     let deadline = Instant::now() + PATIENCE;
-    while transport.program_status().1.map(|s| s.state) != Some(hangar::terminal::State::Done) {
+    while transport.program_status().1.map(|s| s.state) != Some(rusterm::terminal::State::Done) {
         assert!(Instant::now() < deadline, "Done status never arrived");
         std::thread::sleep(Duration::from_millis(10));
     }
     transport.acknowledge_status();
     assert_eq!(
         transport.program_status().1.map(|s| s.state),
-        Some(hangar::terminal::State::Idle)
+        Some(rusterm::terminal::State::Idle)
     );
 
     // Resize via transport trait.
@@ -276,7 +276,7 @@ fn daemon_reattach_restores_layout_placeholders_and_extra_cli_sessions() {
 
     let sock_gui = sock.clone();
     let mut h = Harness::open(1100., 680., move |wake| {
-        hangar::live_app_with_daemon(
+        rusterm::live_app_with_daemon(
             move || wake.wake(),
             move || {
                 Ok(Launch {
@@ -286,7 +286,7 @@ fn daemon_reattach_restores_layout_placeholders_and_extra_cli_sessions() {
             },
             Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             sock_gui.clone(),
         )
     });
@@ -325,12 +325,12 @@ fn in_process_quit_dialog_and_daemon_launch_error_paths() {
     let server = DaemonServer::start(&sock).expect("start daemon");
     let sock_clone = sock.clone();
     let mut h_fail = Harness::open(1000., 600., move |wake| {
-        hangar::live_app_with_daemon(
+        rusterm::live_app_with_daemon(
             move || wake.wake(),
             || Err("simulated launch failure".to_owned()),
             Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             sock_clone.clone(),
         )
     });
@@ -345,7 +345,7 @@ fn in_process_quit_dialog_and_daemon_launch_error_paths() {
     // 2. In-process `live_app` intercepts `close_requested` when live session exists
     //    and `quit-stop-all` terminates the session cleanly.
     let mut h_inproc = Harness::open(1000., 600., move |wake| {
-        hangar::live_app(
+        rusterm::live_app(
             move || wake.wake(),
             || {
                 Ok(Launch {
@@ -500,7 +500,7 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
 
 #[test]
 fn daemon_folder_change_subscriber_shutdown_and_drop_cleanup() {
-    use hangar::daemon::{DaemonPush, DaemonState};
+    use rusterm::daemon::{DaemonPush, DaemonState};
     use std::sync::atomic::AtomicBool;
 
     let sock = iso_sock("drop-folder");
@@ -551,7 +551,7 @@ fn daemon_folder_change_subscriber_shutdown_and_drop_cleanup() {
     assert!(state.spawn_session(sh_req("ws", "echo no")).is_err());
 
     // `shell_launch()` resolves the default shell in `$HOME` (or returns a clean error).
-    let _ = hangar::shell_launch();
+    let _ = rusterm::shell_launch();
 
     // `hangar daemon serve --socket=/nonexistent/...` fails cleanly with non-zero exit code.
     let bin = env!("CARGO_BIN_EXE_hangar");

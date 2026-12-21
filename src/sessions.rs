@@ -105,7 +105,7 @@ fn parse_picked_path(raw: &str) -> Option<PathBuf> {
 
 /// The window closes. In-process programs (both active and soft-closed/parked)
 /// are told to end before any is waited for, so that ones that ignore SIGHUP
-/// cost half a second together, not each. When backed by `hangard`, dropping
+/// cost half a second together, not each. When backed by `rustermd`, dropping
 /// detaches cleanly without sending SIGHUP.
 impl Drop for Sessions {
     fn drop(&mut self) {
@@ -189,19 +189,19 @@ pub(crate) struct Sessions {
     font_size: Cell<f32>,
     /// Local Unix-domain-socket control plane server, when active.
     control_server: Option<ControlServer>,
-    /// Optional connection to a `hangard` background PTY daemon.
+    /// Optional connection to a `rustermd` background PTY daemon.
     daemon: Option<DaemonRuntime>,
-    /// Pending inline Auto-Ask notices pushed by `hangard` awaiting GUI pickup.
+    /// Pending inline Auto-Ask notices pushed by `rustermd` awaiting GUI pickup.
     auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>>,
     /// Finds the Claude session of the daemon-backed tabs.
     claude_scan: Option<ScanLoop>,
     /// The tabs of which nothing was known at their last sync.
     claude_unread: RefCell<HashSet<SessionId>>,
-    /// Set while the last question to `hangard` failed because it is gone.
+    /// Set while the last question to `rustermd` failed because it is gone.
     daemon_lost: Cell<bool>,
 }
 
-/// Whether an error means that `hangard` is gone, and not one answer of it.
+/// Whether an error means that `rustermd` is gone, and not one answer of it.
 fn daemon_gone(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{
         BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected, NotFound,
@@ -383,7 +383,7 @@ impl Sessions {
         }
     }
 
-    /// Takes any pending Auto-Ask notice pushed by `hangard` for `id`.
+    /// Takes any pending Auto-Ask notice pushed by `rustermd` for `id`.
     pub fn take_auto_nudge_notice(&self, id: SessionId) -> Option<AutoNudgeNotice> {
         self.auto_nudge_notices.lock().ok()?.remove(&id)
     }
@@ -436,7 +436,7 @@ impl Sessions {
         }
     }
 
-    /// Syncs the resolved per-session Auto-Ask enabled state to `hangard`.
+    /// Syncs the resolved per-session Auto-Ask enabled state to `rustermd`.
     pub fn sync_auto_nudge(&self, global: bool, sessions: Vec<(SessionId, bool)>) {
         if let Some(daemon) = &self.daemon {
             let _ = daemon.client.set_auto_nudge(Some(global), sessions);
@@ -586,7 +586,7 @@ impl Sessions {
     }
 
     /// Explicitly terminates all live sessions: sends `daemon.shutdown` when
-    /// connected to `hangard`, or terminates and reaps all in-process sessions.
+    /// connected to `rustermd`, or terminates and reaps all in-process sessions.
     pub fn shutdown_all(&self) {
         if let Some(daemon) = &self.daemon {
             let _ = daemon.client.shutdown();
@@ -791,7 +791,7 @@ impl Sessions {
         if let Some(folder) = folder {
             launch.options.cwd = folder.to_path_buf();
         }
-        // Unconditionally inject Hangar session identity & control-plane socket
+        // Unconditionally inject Rusterm session identity & control-plane socket
         // into every spawned PTY (including `$SHELL` fallback).
         if let Some(socket) = self.control_socket() {
             if !launch

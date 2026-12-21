@@ -271,8 +271,8 @@ impl RushDirs {
     }
 }
 
-/// A shim folder that hangar made, now or in an earlier version.
-fn is_hangar_shims(path: &Path, shims: &Path) -> bool {
+/// A shim folder that rusterm made, now or in an earlier version.
+fn is_rusterm_shims(path: &Path, shims: &Path) -> bool {
     let legacy = path.ends_with("shims")
         && path
             .parent()
@@ -282,12 +282,12 @@ fn is_hangar_shims(path: &Path, shims: &Path) -> bool {
     path == shims || legacy
 }
 
-/// `path` without the hangar shim folders, and whether it had any.
+/// `path` without the rusterm shim folders, and whether it had any.
 fn without_shims(path: &OsStr, shims: &Path) -> (OsString, bool) {
     let all: Vec<PathBuf> = std::env::split_paths(path).collect();
     let kept: Vec<&PathBuf> = all
         .iter()
-        .filter(|entry| !is_hangar_shims(entry, shims))
+        .filter(|entry| !is_rusterm_shims(entry, shims))
         .collect();
     if kept.len() == all.len() {
         return (path.to_os_string(), false);
@@ -297,8 +297,8 @@ fn without_shims(path: &OsStr, shims: &Path) -> (OsString, bool) {
     (joined, true)
 }
 
-/// Keeps a fallback tab clear of hangar shim settings that `inherited` names,
-/// for example when hangar itself was started from a rush tab. Settings of
+/// Keeps a fallback tab clear of rusterm shim settings that `inherited` names,
+/// for example when rusterm itself was started from a rush tab. Settings of
 /// the user stay.
 pub(crate) fn fallback_env(
     options: &mut SpawnOptions,
@@ -310,11 +310,11 @@ pub(crate) fn fallback_env(
         inherited(name).is_some_and(|value| {
             Path::new(&value)
                 .parent()
-                .is_some_and(|parent| is_hangar_shims(parent, &shims))
+                .is_some_and(|parent| is_rusterm_shims(parent, &shims))
         })
     };
     let shim_dir =
-        inherited("RUSH_SHIM_DIR").is_some_and(|value| is_hangar_shims(Path::new(&value), &shims));
+        inherited("RUSH_SHIM_DIR").is_some_and(|value| is_rusterm_shims(Path::new(&value), &shims));
     if ours("CLAUDE_CODE_SHELL_PREFIX") {
         options.env_remove.push("CLAUDE_CODE_SHELL_PREFIX".into());
     }
@@ -1280,7 +1280,7 @@ mod repair_tests {
         // Set only to take inherited shim folders out, when there are any.
         for (_, path) in options.env.iter().filter(|(k, _)| k == "PATH") {
             assert!(
-                std::env::split_paths(path).all(|entry| !is_hangar_shims(&entry, &dirs.shims()))
+                std::env::split_paths(path).all(|entry| !is_rusterm_shims(&entry, &dirs.shims()))
             );
         }
     }
@@ -1313,7 +1313,7 @@ mod repair_tests {
     }
 
     #[test]
-    fn a_fallback_tab_drops_inherited_hangar_shim_settings() {
+    fn a_fallback_tab_drops_inherited_rusterm_shim_settings() {
         let dirs = RushDirs::under("/rt");
         let mut options = SpawnOptions::new("rush", "/");
 

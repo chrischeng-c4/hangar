@@ -204,7 +204,7 @@ pub(crate) fn finish(
         return;
     };
     let was_shown = state.with(|h| h.shown_live() == Some(id));
-    let remove = |h: &mut crate::Hangar| {
+    let remove = |h: &mut crate::Rusterm| {
         let Some((wi, ti)) = find_session_location(h, id) else {
             return;
         };
@@ -238,7 +238,7 @@ pub(crate) fn finish(
     }
     sessions.hard_close(id);
     if was_shown {
-        sessions.show(state.with(crate::Hangar::shown_live));
+        sessions.show(state.with(crate::Rusterm::shown_live));
     }
     if let Some(status) = exit {
         job.respond(crate::exit_json(Some(status)));
@@ -247,7 +247,7 @@ pub(crate) fn finish(
 
 #[cfg(test)]
 mod tests {
-    use crate::{Hangar, Program, Session, Status, Workspace};
+    use crate::{Program, Rusterm, Session, Status, Workspace};
 
     #[test]
     fn daemon_keeps_only_the_caller_while_tty_is_open() {
@@ -321,7 +321,7 @@ mod tests {
         tty.tty_parent = Some(0);
         let mut other = Session::new("other", None, Program::Shell, Status::Idle);
         other.live = Some(1);
-        let mut app = Hangar::new(vec![Workspace::new("w", vec![tty, other, parent])]);
+        let mut app = Rusterm::new(vec![Workspace::new("w", vec![tty, other, parent])]);
         assert!(app.set_session_pinned(0, 0, true).is_none());
         let saved = app.saved();
         let daemon = app.daemon_layout();

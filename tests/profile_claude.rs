@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use hangar::daemon::DaemonServer;
+use rusterm::daemon::DaemonServer;
 use serde_json::{json, Value};
 use weave_desktop::testing::Harness;
 
@@ -150,7 +150,7 @@ fn rpc(window: &mut Harness, socket: &Path, method: &str, params: Value) -> Resu
     ));
     let method = method.to_owned();
     let client =
-        std::thread::spawn(move || hangar::control::send_request(&control, &method, params));
+        std::thread::spawn(move || rusterm::control::send_request(&control, &method, params));
     while !client.is_finished() {
         window.draw();
         let _ = window.take_wake(Duration::from_millis(20));

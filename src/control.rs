@@ -1,4 +1,4 @@
-//! Local Unix-domain-socket control plane for Hangar.
+//! Local Unix-domain-socket control plane for Rusterm.
 //!
 //! Wire protocol: newline-delimited JSON over a `0600` Unix domain socket
 //! (default `/tmp/hangar-ctl-<euid>.sock`, overridable via `HANGAR_SOCKET` on

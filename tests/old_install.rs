@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use hangar::daemon::DaemonStatus;
-use hangar::names;
-use hangar::old_install::*;
-use hangar::SessionId;
+use rusterm::daemon::DaemonStatus;
+use rusterm::names;
+use rusterm::old_install::*;
+use rusterm::SessionId;
 use serde_json::{json, Value};
 
 const WAIT: Duration = Duration::from_millis(500);
@@ -1410,7 +1410,7 @@ fn a_session_file_that_is_written_while_it_is_read_is_read_again() {
 /// A tab that was opened with `open` hands its variables on.
 #[test]
 fn the_variables_of_the_old_app_are_forgotten() {
-    use hangar::names::{NEW, OLD};
+    use rusterm::names::{NEW, OLD};
     let all = [
         "HANGAR_SOCKET",
         "HANGAR_SESSION_ID",
@@ -1419,8 +1419,8 @@ fn the_variables_of_the_old_app_are_forgotten() {
     ];
     let given = || all.iter().map(std::ffi::OsString::from);
     assert_eq!(
-        hangar::old_install::inherited(given(), &NEW, &OLD),
+        rusterm::old_install::inherited(given(), &NEW, &OLD),
         ["HANGAR_SOCKET", "HANGAR_SESSION_ID"]
     );
-    assert!(hangar::old_install::inherited(given(), &OLD, &OLD).is_empty());
+    assert!(rusterm::old_install::inherited(given(), &OLD, &OLD).is_empty());
 }

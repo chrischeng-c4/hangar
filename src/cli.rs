@@ -1,5 +1,5 @@
 //! Zero-dependency CLI frontend and Unix-socket client for controlling a
-//! running Hangar instance.
+//! running Rusterm instance.
 //!
 //! When invoked without a recognized subcommand (for example `hangar`,
 //! `hangar --sample`, or `hangar --smoke`), [`maybe_run`] returns `None` so
@@ -26,7 +26,7 @@ pub fn default_socket_path() -> PathBuf {
     crate::control::default_socket_path()
 }
 
-/// Resolves the Hangar control socket path from `HANGAR_SOCKET` (when set and
+/// Resolves the Rusterm control socket path from `HANGAR_SOCKET` (when set and
 /// non-empty) or falls back to [`default_socket_path`].
 pub fn socket_path() -> PathBuf {
     crate::control::client_socket_path()
@@ -40,7 +40,7 @@ fn env_default_workspace() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Sends a single newline-delimited JSON-RPC request over the Hangar control
+/// Sends a single newline-delimited JSON-RPC request over the Rusterm control
 /// Unix socket and returns the `result` value on success.
 pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
     let mut stream = crate::peer::connect(socket).map_err(|err| match err.kind() {
@@ -228,13 +228,13 @@ fn execute_parsed<W: Write, E: Write>(
             0
         }
         Ok(Command::Version { json }) => {
-            use crate::build_info::{components, rush_for_query, version_json, HANGAR};
+            use crate::build_info::{components, rush_for_query, version_json, RUSTERM};
             let rush = rush_for_query();
             if json {
                 let info = version_json(rush.as_deref(), crate::daemon::DAEMON_PROTOCOL_VERSION);
                 let _ = writeln!(stdout, "{info}");
             } else {
-                let _ = writeln!(stdout, "{CLI} {}", HANGAR);
+                let _ = writeln!(stdout, "{CLI} {}", RUSTERM);
                 if let (Some(tag), Some(sha)) = (
                     option_env!(crate::names::var!("RUSH_TAG")),
                     option_env!(crate::names::var!("RUSH_SHA")),

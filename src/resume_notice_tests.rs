@@ -12,11 +12,11 @@ use weave_desktop::{action, WeaveApp};
 
 use super::*;
 use crate::profiles::{AuthSource, Binding, DEFAULT};
-use crate::resume_guard::tests::{both, fake_claude, first, hangar, ids, open, said, tab, Home};
+use crate::resume_guard::tests::{both, fake_claude, first, ids, open, rusterm, said, tab, Home};
 use crate::resume_guard::tests::{moved, PROFILE};
 use crate::resume_guard::Guard;
 use crate::terminal::Prompt;
-use crate::{Hangar, Program, Shared};
+use crate::{Program, Rusterm, Shared};
 
 const JOB: &str = r#"{"sessionId":"x","kind":"bg","jobId":"j1"}"#;
 
@@ -272,7 +272,7 @@ fn prompt_shell(home: &Home) -> (PathBuf, PathBuf) {
 /// A window that started with these tabs.
 fn window(home: &Home, tabs: Vec<crate::Session>) -> (Harness, Shared, Rc<Sessions>, PathBuf) {
     let (bin, log) = prompt_shell(home);
-    let (mut harness, state, sessions) = open(hangar(tabs), Some(bin));
+    let (mut harness, state, sessions) = open(rusterm(tabs), Some(bin));
     state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
     redraw(&mut harness);
     (harness, state, sessions, log)
@@ -409,7 +409,7 @@ fn two_tabs_that_resume_one_conversation_type_it_once() {
     let home = Home::new();
     home.moved("x", "y");
     home.said("y");
-    let mut shown = hangar(vec![tab(None, None), tab(None, None)]);
+    let mut shown = rusterm(vec![tab(None, None), tab(None, None)]);
     let tabs: Vec<String> = shown.workspaces[0]
         .sessions
         .iter()
@@ -479,8 +479,8 @@ fn a_dismissed_notice_comes_back_at_the_next_start() {
     let (mut window, state, ..) = window(&home, vec![tab(Some("x"), None)]);
     press(&mut window, "resume-notice-dismiss");
     assert!(!has(&window, "resume-notice"));
-    let saved = state.0.with(Hangar::saved);
-    let again = Hangar::restored(&saved, |path| path.display().to_string());
+    let saved = state.0.with(Rusterm::saved);
+    let again = Rusterm::restored(&saved, |path| path.display().to_string());
     let (bin, _) = prompt_shell(&home);
     let (mut window, state, sessions) = open(again, Some(bin));
     state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
@@ -523,14 +523,14 @@ fn a_reattached_waiting_tab_shows_the_notice() {
     home.held("x");
     let mut tabs = vec![tab(None, Some("x")), tab(None, Some("free"))];
     let (bin, _) = prompt_shell(&home);
-    let (mut window, state, sessions) = open(hangar(Vec::new()), Some(bin));
+    let (mut window, state, sessions) = open(rusterm(Vec::new()), Some(bin));
     // Their shells run on.
     for tab in &mut tabs {
         let started = sessions.start_in(&tab.tab_id, None, Some("home"), true, &binding(DEFAULT));
         tab.live = started.live;
     }
     state.1.update(|h| {
-        *h = hangar(tabs);
+        *h = rusterm(tabs);
         h.resume_saved_claude_tabs(&sessions);
     });
     redraw(&mut window);
@@ -546,12 +546,12 @@ fn a_conversation_written_just_now_is_watched_before_it_is_called_free() {
     crate::resume_guard::tests::age(&home.said("x"), 1);
     let mut waiting = tab(None, Some("x"));
     let (bin, _) = prompt_shell(&home);
-    let (mut window, state, sessions) = open(hangar(Vec::new()), Some(bin));
+    let (mut window, state, sessions) = open(rusterm(Vec::new()), Some(bin));
     let started = sessions.start_in(&waiting.tab_id, None, Some("home"), true, &binding(DEFAULT));
     waiting.live = started.live;
     let clock = Instant::now();
     state.1.update(|h| {
-        *h = hangar(vec![waiting]);
+        *h = rusterm(vec![waiting]);
         h.resume_saved_claude_tabs(&sessions);
     });
     redraw(&mut window);
@@ -668,7 +668,7 @@ fn the_end_of_the_chain_is_resumed_from_the_notice() {
 // ----- answers that come later -----------------------------------------------------
 
 /// A press whose answer is on its way.
-fn asked(h: &mut Hangar, kind: Kind, sessions: &Sessions) -> Told {
+fn asked(h: &mut Rusterm, kind: Kind, sessions: &Sessions) -> Told {
     let (id, live) = (first(h).tab_id.clone(), first(h).live);
     let click = h.click(&id, "x").unwrap();
     let transport = Some(sessions.live(live.unwrap()).unwrap().transport().clone());
@@ -741,7 +741,7 @@ fn a_late_answer_brings_no_notice_back() {
 fn a_check_copies_nothing_into_a_profile() {
     let home = Home::new();
     home.said("x");
-    let mut shown = hangar(vec![tab(None, Some("x"))]);
+    let mut shown = rusterm(vec![tab(None, Some("x"))]);
     shown.profile.id = PROFILE.to_owned();
     let id = first(&shown).tab_id.clone();
     let press = |kind| Press::new(kind, shown.click(&id, "x").unwrap(), None, None);

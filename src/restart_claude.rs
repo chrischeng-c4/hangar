@@ -28,9 +28,9 @@ pub(crate) fn missing_line(missing: &Missing) -> Option<String> {
 /// The tabs that end when the window closes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WouldEnd {
-    /// Private terminals, which never run in hangard.
+    /// Private terminals, which never run in rustermd.
     pub private: usize,
-    /// Tabs that run in the window because no hangard is reachable.
+    /// Tabs that run in the window because no rustermd is reachable.
     pub in_window: usize,
 }
 
@@ -84,7 +84,7 @@ mod tests {
     }
 
     #[test]
-    fn with_hangard_only_private_terminals_end() {
+    fn with_rustermd_only_private_terminals_end() {
         assert_eq!(
             would_end(true, 9, 2),
             WouldEnd {
@@ -96,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn without_hangard_every_tab_ends() {
+    fn without_rustermd_every_tab_ends() {
         assert_eq!(
             would_end(false, 3, 1),
             WouldEnd {

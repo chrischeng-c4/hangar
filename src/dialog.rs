@@ -1,5 +1,5 @@
 //! The "New workspace" dialog: Surface's basic dialog and outlined text
-//! fields in the colors of hangar.
+//! fields in the colors of rusterm.
 
 use crate::names::{APP, CLI, DAEMON};
 use std::path::PathBuf;
@@ -25,14 +25,14 @@ use crate::look::{
 use crate::new_workspace::{Form, FOLDER_FIELD};
 use crate::store::FeatureFlag;
 use crate::view::{gap, group, inline, medium, mono, pad, spacer, symbol, text, V};
-use crate::{Hangar, QuickTabPicker, SessionId, Shared, Ui, Workspace};
+use crate::{QuickTabPicker, Rusterm, SessionId, Shared, Ui, Workspace};
 
 const ROW_HEIGHT: f32 = 36.;
 /// The rows in sight; the list scrolls to the others.
 const ROWS_IN_SIGHT: usize = 5;
 
-/// Hangar's shared Material 3 desktop theme (`Density::Compact`,
-/// `TargetMode::Auto`, `MotionScheme::Expressive`) with Hangar's dark palette.
+/// Rusterm's shared Material 3 desktop theme (`Density::Compact`,
+/// `TargetMode::Auto`, `MotionScheme::Expressive`) with Rusterm's dark palette.
 pub(crate) fn desktop_theme() -> &'static DesktopTheme {
     static THEME: OnceLock<DesktopTheme> = OnceLock::new();
     THEME.get_or_init(|| {
@@ -61,7 +61,7 @@ pub(crate) fn desktop_theme() -> &'static DesktopTheme {
     })
 }
 
-/// Surface's dark theme with the colors and Compact desktop defaults of hangar.
+/// Surface's dark theme with the colors and Compact desktop defaults of rusterm.
 pub(crate) fn theme() -> &'static Theme {
     desktop_theme().theme()
 }
@@ -114,8 +114,8 @@ pub(crate) fn workspace_dialog(
             }
             match press.key {
                 Key::ArrowDown | Key::ArrowUp => {
-                    let has_rows = state.0.with(|hangar| {
-                        hangar
+                    let has_rows = state.0.with(|rusterm| {
+                        rusterm
                             .form
                             .as_ref()
                             .is_some_and(|form| form.completion().is_some())
@@ -128,8 +128,8 @@ pub(crate) fn workspace_dialog(
                     Some(action(move || crate::choose_folder(state, &ui, forward)))
                 }
                 Key::Tab => {
-                    let path = state.0.with(|hangar| {
-                        let form = hangar.form.as_ref()?;
+                    let path = state.0.with(|rusterm| {
+                        let form = rusterm.form.as_ref()?;
                         form.completion().filter(|path| path != &form.folder)
                     })?;
                     let ui = keyed_ui.clone();
@@ -184,8 +184,8 @@ pub(crate) fn workspace_dialog(
         OutlinedTextFieldOptions::new("workspace-name", "Name", &name),
         move |text| {
             action(move || {
-                state.1.update(|hangar| {
-                    if let Some(form) = &mut hangar.form {
+                state.1.update(|rusterm| {
+                    if let Some(form) = &mut rusterm.form {
                         form.name = Some(text.clone());
                     }
                 });
@@ -245,8 +245,8 @@ pub(crate) fn workspace_dialog(
         ],
     ));
     if let Some(ws_idx) = form.editing {
-        let preview = state.0.with(|hangar| {
-            let folder = hangar.workspaces.get(ws_idx)?.folder.as_deref()?;
+        let preview = state.0.with(|rusterm| {
+            let folder = rusterm.workspaces.get(ws_idx)?.folder.as_deref()?;
             worktree_preview(folder, form.layout)
         });
         if let Some(preview) = preview {
@@ -256,14 +256,17 @@ pub(crate) fn workspace_dialog(
                 ON_SURFACE_VARIANT,
             ));
         }
-        let (ws_flag, subtitle) = state.0.with(|hangar| {
-            let ws_flag = hangar
+        let (ws_flag, subtitle) = state.0.with(|rusterm| {
+            let ws_flag = rusterm
                 .workspaces
                 .get(ws_idx)
                 .map_or(FeatureFlag::Inherit, |ws| ws.features.auto_nudge);
             (
                 ws_flag,
-                inheritance(hangar, hangar.profile.resolve(hangar.features.auto_nudge)),
+                inheritance(
+                    rusterm,
+                    rusterm.profile.resolve(rusterm.features.auto_nudge),
+                ),
             )
         });
         let section_label = View::new(
@@ -538,8 +541,8 @@ pub(crate) fn quick_tab_picker(
             wt_opts,
             move |text| {
                 action(move || {
-                    state.1.update(|hangar| {
-                        if let Some(picker) = &mut hangar.quick_tab_picker {
+                    state.1.update(|rusterm| {
+                        if let Some(picker) = &mut rusterm.quick_tab_picker {
                             picker.new_worktree_name.clone_from(&text);
                             picker.error = None;
                         }
@@ -706,7 +709,7 @@ fn list(form: &Form, state: Shared, ui: &Ui) -> V {
 /// Material 3 Quit Choice Dialog (`⌘Q` / window close) aligned with Stitch
 /// screen `2fd783aba7f2439891285dff2286e494` (`Hangar Material: Quit & Daemon
 /// Detach Dialog`).
-pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+pub(crate) fn quit_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let dialog = app.quit_dialog.as_ref()?;
     let sessions = ui.as_ref()?;
 
@@ -935,7 +938,7 @@ pub(crate) fn quit_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     )
 }
 
-fn inheritance(app: &Hangar, (on, source): (bool, crate::AutoNudgeSource)) -> String {
+fn inheritance(app: &Rusterm, (on, source): (bool, crate::AutoNudgeSource)) -> String {
     let scope = match source {
         crate::AutoNudgeSource::Profile => app.profile.name.as_str(),
         crate::AutoNudgeSource::Workspace => "Workspace",
@@ -1021,11 +1024,11 @@ fn feature_flag_card(title: &str, subtitle: &str, segments: V) -> V {
     .children([header, segments])
 }
 
-fn build_versions(app: &Hangar) -> V {
+fn build_versions(app: &Rusterm) -> V {
     let rush = app.rush_version.as_deref();
-    use crate::build_info::{components, HANGAR};
+    use crate::build_info::{components, RUSTERM};
 
-    let rows = std::iter::once((crate::names::APP, HANGAR))
+    let rows = std::iter::once((crate::names::APP, RUSTERM))
         .chain(components(rush))
         .map(|(name, version)| {
             inline(
@@ -1091,7 +1094,7 @@ fn build_versions(app: &Hangar) -> V {
 
 /// App Settings dialog (`⌘,` / sidebar `Settings`) — Stitch screen
 /// `050e7fceadef428a8b91bb43dd44de2a`. Shows feature flags and build versions.
-pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+pub(crate) fn app_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     if !app.app_settings_open {
         return None;
     }
@@ -1255,7 +1258,7 @@ pub(crate) fn app_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Optio
 
 /// Tab Settings dialog — Stitch screen `46a99edcc08c43b6a79539a6b09f7a21`.
 /// Displays Session Title + scalable `FEATURE FLAGS` list (`Inherit | On | Off`).
-pub(crate) fn tab_settings_dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+pub(crate) fn tab_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     if !app.tab_settings_open {
         return None;
     }
@@ -1392,7 +1395,7 @@ fn restart_press(state: Shared, ui: &Ui) -> weave_desktop::Action {
 
 /// The update notice: one line under the tab strip, above the terminal. It is
 /// shown when a newer build is installed and was not dismissed with "Later".
-pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+pub(crate) fn update_notice(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let build = app.update_build.clone()?;
     let needs_stop = app.update_needs_stop;
     let version = build.split('+').next().unwrap_or_default().to_owned();
@@ -1495,7 +1498,7 @@ pub(crate) fn update_notice(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
 }
 
 /// Why the last restart did not finish, with a way to close the line.
-pub(crate) fn restart_error(app: &Hangar, state: Shared) -> Option<V> {
+pub(crate) fn restart_error(app: &Rusterm, state: Shared) -> Option<V> {
     let reason = app.restart_error.clone()?;
     let (_, set_state) = state;
     let dismiss = View::new(
@@ -1537,7 +1540,7 @@ pub(crate) fn restart_error(app: &Hangar, state: Shared) -> Option<V> {
 }
 
 /// The question of a restart: tabs would end, or every tab has to stop.
-pub(crate) fn restart_ask(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+pub(crate) fn restart_ask(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     use crate::stop_check::{self, Check, Stop};
     let sessions = ui.as_ref()?;
     let ask = app.restart_ask.as_ref()?;
@@ -1615,7 +1618,7 @@ fn cancel_button(id: &str, press: weave_desktop::Action) -> V {
 
 /// A centred question of the window, with its backdrop.
 fn question(
-    app: &Hangar,
+    app: &Rusterm,
     id: &str,
     title: &str,
     children: Vec<V>,
@@ -1656,7 +1659,7 @@ fn question(
 
 /// ⌘Q "stop all and quit" while it checks, or with what it found.
 fn quit_check_dialog(
-    app: &Hangar,
+    app: &Rusterm,
     ask: &crate::stop_check::Ask,
     cancel: &dyn Fn() -> weave_desktop::Action,
     confirm: Option<weave_desktop::Action>,
@@ -1707,7 +1710,7 @@ fn quit_check_dialog(
 }
 
 fn would_end_dialog(
-    app: &Hangar,
+    app: &Rusterm,
     ending: crate::restart_claude::WouldEnd,
     check: &crate::stop_check::Check,
     cancel: &dyn Fn() -> weave_desktop::Action,

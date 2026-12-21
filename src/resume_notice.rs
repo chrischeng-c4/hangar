@@ -25,7 +25,7 @@ use crate::start_claude_view::reason;
 use crate::terminal::Prompt;
 use crate::transport::SessionTransport;
 use crate::view::{banner_inset, group, icon_button_colored, medium, pad, type_style, V};
-use crate::{Hangar, Program, Session, Shared, Ui};
+use crate::{Program, Rusterm, Session, Shared, Ui};
 
 /// What is known of the conversation of a notice.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,7 +332,7 @@ impl Line {
     }
 }
 
-impl Hangar {
+impl Rusterm {
     fn tab(&self, tab_id: &str) -> Option<(&crate::ProfileState, &Session)> {
         self.profiles.iter().find_map(|desk| {
             let mut tabs = desk.workspaces.iter().flat_map(|w| &w.sessions);
@@ -702,7 +702,7 @@ fn button(id: &str, label: &str, color: Color, press: Option<Action>) -> V {
 }
 
 /// The notice above the terminal of the tab.
-pub(crate) fn view(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> Option<[V; 2]> {
+pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> Option<[V; 2]> {
     let notice = app
         .notice(&session.tab_id)
         .filter(|notice| !notice.dismissed)?;

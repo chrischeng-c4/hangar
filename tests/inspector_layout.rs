@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use hangar::{Hangar, Program, Session, Status, Workspace};
+use rusterm::{Program, Rusterm, Session, Status, Workspace};
 use surface::{Rect, TextMeasurer as _};
 use surface_app::{Event, Runtime};
 use surface_wgpu::TextSystem;
@@ -22,13 +22,13 @@ impl Window {
     fn open(size: (f32, f32), program: Program, fill: impl FnOnce(&mut Session)) -> Self {
         let mut session = Session::new("~/dev/app", Some("main"), program, Status::Waiting);
         fill(&mut session);
-        let mut hangar = Hangar::new(vec![Workspace::new("home", vec![session])]);
-        hangar.inspector_open = true;
+        let mut rusterm = Rusterm::new(vec![Workspace::new("home", vec![session])]);
+        rusterm.inspector_open = true;
         let mut fonts = TextSystem::default();
-        for font in hangar::fonts() {
+        for font in rusterm::fonts() {
             fonts.add_font(font);
         }
-        let runtime = Runtime::new(hangar::app(|| {}, hangar)).expect("a window");
+        let runtime = Runtime::new(rusterm::app(|| {}, rusterm)).expect("a window");
         let mut window = Self {
             runtime,
             fonts,
@@ -61,7 +61,7 @@ impl Window {
         let mut left = vec![dom.by_id(id).unwrap_or_else(|| panic!("no {id}"))];
         let mut found = Vec::new();
         let mut fonts = TextSystem::default();
-        for font in hangar::fonts() {
+        for font in rusterm::fonts() {
             fonts.add_font(font);
         }
         while let Some(node) = left.pop() {
@@ -218,15 +218,15 @@ fn columns(runtime: &Runtime<WeaveApp>) -> Option<u32> {
 #[test]
 fn a_terminal_beside_the_panel_has_60_columns_or_more() {
     let launch = || {
-        Ok(hangar::Launch {
-            options: hangar::terminal::SpawnOptions::new("/bin/sh", "/").args(["-c", "read x"]),
+        Ok(rusterm::Launch {
+            options: rusterm::terminal::SpawnOptions::new("/bin/sh", "/").args(["-c", "read x"]),
             fallback: false,
         })
     };
-    let app = hangar::live_app(|| {}, launch, surface_platform::Clipboard::memory());
+    let app = rusterm::live_app(|| {}, launch, surface_platform::Clipboard::memory());
     let mut runtime = Runtime::new(app).expect("a window");
     let mut fonts = TextSystem::default();
-    for font in hangar::fonts() {
+    for font in rusterm::fonts() {
         fonts.add_font(font);
     }
     let mut settle = |runtime: &mut Runtime<WeaveApp>, width: f32| {

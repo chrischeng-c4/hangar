@@ -1,4 +1,4 @@
-//! The prompt of a tab of `hangard` (#75): the daemon checks and writes, on a
+//! The prompt of a tab of `rustermd` (#75): the daemon checks and writes, on a
 //! socket of its own. An older daemon is a stub.
 
 use std::io::{BufRead, BufReader, Write};
@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hangar::daemon::{DaemonServer, SpawnSessionRequest};
-use hangar::daemon_client::{DaemonClient, DaemonSessionTransport};
-use hangar::terminal::{Prompt, SpawnOptions};
-use hangar::transport::SessionTransport;
+use rusterm::daemon::{DaemonServer, SpawnSessionRequest};
+use rusterm::daemon_client::{DaemonClient, DaemonSessionTransport};
+use rusterm::terminal::{Prompt, SpawnOptions};
+use rusterm::transport::SessionTransport;
 
 const SCRIPT: &str = "stty raw -echo
 printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'

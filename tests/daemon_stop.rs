@@ -1,7 +1,7 @@
-//! `hangard` ends the programs of all tabs before it ends itself (issue #164).
+//! `rustermd` ends the programs of all tabs before it ends itself (issue #164).
 //!
 //! Each test starts the real program as a child process with its own `HOME`
-//! and socket, so no other `hangard` of this Mac is touched.
+//! and socket, so no other `rustermd` of this Mac is touched.
 
 use std::fs;
 use std::path::PathBuf;
@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
-use hangar::daemon::SpawnSessionRequest;
-use hangar::daemon_client::DaemonClient;
-use hangar::terminal::SpawnOptions;
-use hangar::SessionId;
+use rusterm::daemon::SpawnSessionRequest;
+use rusterm::daemon_client::DaemonClient;
+use rusterm::terminal::SpawnOptions;
+use rusterm::SessionId;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 /// How long a process that got SIGKILL may take to disappear. It is far less
@@ -108,7 +108,7 @@ impl Daemon {
         (id, pid)
     }
 
-    /// Waits until `hangard` has ended and its socket is gone.
+    /// Waits until `rustermd` has ended and its socket is gone.
     fn wait_for_end(&mut self) {
         let deadline = Instant::now() + PATIENCE;
         while self.child.try_wait().unwrap().is_none() {
@@ -158,7 +158,7 @@ fn assert_gone(pids: &[libc::pid_t]) {
 }
 
 #[test]
-fn a_program_that_ignores_the_hangup_is_gone_with_hangard() {
+fn a_program_that_ignores_the_hangup_is_gone_with_rustermd() {
     let mut daemon = Daemon::start();
     let (_, pid) = daemon.open(STUBBORN);
     daemon.client().shutdown().unwrap();
@@ -167,7 +167,7 @@ fn a_program_that_ignores_the_hangup_is_gone_with_hangard() {
 }
 
 #[test]
-fn a_foreground_job_that_ignores_the_hangup_is_gone_with_hangard() {
+fn a_foreground_job_that_ignores_the_hangup_is_gone_with_rustermd() {
     let mut daemon = Daemon::start();
     // The shell gives the terminal to a job of its own group.
     let script = format!(
@@ -228,7 +228,7 @@ fn two_requests_at_once_both_wait_for_the_programs() {
 }
 
 #[test]
-fn a_tab_that_was_just_closed_is_gone_with_hangard() {
+fn a_tab_that_was_just_closed_is_gone_with_rustermd() {
     let mut daemon = Daemon::start();
     let (id, pid) = daemon.open(STUBBORN);
     let client = daemon.client();
@@ -324,19 +324,19 @@ fn daemon_stop_of_the_command_line_returns_after_the_programs() {
 fn a_second_sigterm_does_not_cut_the_stop_short() {
     let mut daemon = Daemon::start();
     let (_, pid) = daemon.open(&as_job(SAVES));
-    let hangard = daemon.child.id() as libc::pid_t;
+    let rustermd = daemon.child.id() as libc::pid_t;
     // SAFETY: the child of this test.
-    unsafe { libc::kill(hangard, libc::SIGTERM) };
+    unsafe { libc::kill(rustermd, libc::SIGTERM) };
     std::thread::sleep(Duration::from_millis(300));
     // SAFETY: as above; it is not reaped yet, so the id is still its own.
-    unsafe { libc::kill(hangard, libc::SIGTERM) };
+    unsafe { libc::kill(rustermd, libc::SIGTERM) };
     daemon.wait_for_end();
     assert_eq!(daemon.saved(0), "complete\n");
     assert_gone(&[pid]);
 }
 
 #[test]
-fn a_second_hangard_cannot_start_while_the_first_stops() {
+fn a_second_rustermd_cannot_start_while_the_first_stops() {
     let mut daemon = Daemon::start();
     let (_, pid) = daemon.open(&as_job(SAVES));
     daemon.client().shutdown().unwrap();

@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hangar::Launch;
+use rusterm::Launch;
 use support::{Routed, Window, PATIENCE};
 use surface_app::{EditKey, Event, Key, Modifiers};
 
@@ -32,7 +32,7 @@ fn home() -> &'static PathBuf {
         );
         std::fs::write(project.join("abc-123.jsonl"), lines).unwrap();
         std::env::set_var("HOME", &home);
-        // Never the control socket of a running Hangar.
+        // Never the control socket of a running Rusterm.
         std::env::set_var("HANGAR_SOCKET", home.join("ctl.sock"));
         home
     })

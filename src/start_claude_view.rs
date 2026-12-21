@@ -24,7 +24,7 @@ use crate::start_claude::{
 };
 use crate::terminal::Prompt;
 use crate::view::{group, inline, medium, mono, symbol, tab_of, text, type_style, V};
-use crate::{Hangar, Program, Session, Shared, Ui, Workspace};
+use crate::{Program, Rusterm, Session, Shared, Ui, Workspace};
 use weave_desktop::{action, Setup};
 use weave_reactive::{effect, ReadSignal, WriteSignal};
 
@@ -64,7 +64,7 @@ fn typing(
     off: bool,
     line: impl Fn() -> Option<String> + 'static,
     session: &Session,
-    app: &Hangar,
+    app: &Rusterm,
     ui: &Ui,
 ) -> V {
     let parts = (ui.clone(), session.live, app.shell_panel.ask.clone());
@@ -95,13 +95,13 @@ fn resuming(button: V, off: bool, listed: &str, session: &Session, state: Shared
         .on_press(action(move || {
             state
                 .1
-                .update(|hangar| hangar.resume_listed(&tab, &listed, &sessions));
+                .update(|rusterm| rusterm.resume_listed(&tab, &listed, &sessions));
             sessions.focus(Some(id));
         }))
 }
 
 /// The session names of the other open tabs, and whose tab has `name`.
-fn others<'a>(app: &'a Hangar, session: &Session) -> Vec<(&'a str, &'a Session)> {
+fn others<'a>(app: &'a Rusterm, session: &Session) -> Vec<(&'a str, &'a Session)> {
     app.workspaces
         .iter()
         .flat_map(|workspace| &workspace.sessions)
@@ -123,7 +123,7 @@ fn heading(title: &str) -> V {
     medium(title, 11., ON_SURFACE_VARIANT)
 }
 
-fn name_field(app: &Hangar, session: &Session, shown: &str, state: Shared) -> V {
+fn name_field(app: &Rusterm, session: &Session, shown: &str, state: Shared) -> V {
     let chord = app.shell_panel.chord_in_field.clone();
     let tab = session.tab_id.clone();
     let field = View::new(
@@ -146,8 +146,8 @@ fn name_field(app: &Hangar, session: &Session, shown: &str, state: Shared) -> V 
     })
     .on_input(move |typed| {
         let tab = tab.clone();
-        crate::change(state.1, move |hangar| {
-            hangar.shell_panel.names.insert(tab.clone(), clean(&typed));
+        crate::change(state.1, move |rusterm| {
+            rusterm.shell_panel.names.insert(tab.clone(), clean(&typed));
         })
     })
     .center_single_line_text();
@@ -171,7 +171,7 @@ fn name_field(app: &Hangar, session: &Session, shown: &str, state: Shared) -> V 
 }
 
 /// The lines that say where a number of the name comes from.
-fn number_note(base: &str, app: &Hangar, session: &Session) -> V {
+fn number_note(base: &str, app: &Rusterm, session: &Session) -> V {
     let holder = others(app, session)
         .into_iter()
         .find(|(name, _)| name.to_lowercase() == base.to_lowercase())
@@ -217,7 +217,7 @@ fn number_note(base: &str, app: &Hangar, session: &Session) -> V {
     ])
 }
 
-fn start(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
+fn start(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
     let facts = app.shell_panel.facts.get(&session.tab_id);
     let workspace = app
         .current()
@@ -326,7 +326,7 @@ fn age(modified: SystemTime, now: SystemTime) -> String {
     }
 }
 
-fn recent(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> Option<V> {
+fn recent(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> Option<V> {
     let facts = app.shell_panel.facts.get(&session.tab_id)?;
     if facts.recent.is_empty() {
         return None;
@@ -398,7 +398,7 @@ fn recent(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> Option<V> 
 }
 
 /// The parts for `session`: none unless it is a shell tab with its shell.
-pub(crate) fn parts(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> Vec<V> {
+pub(crate) fn parts(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> Vec<V> {
     let fallback_or_running = matches!(tab_of(session, ui), Some(Tab::Running { .. }));
     if session.program != Program::Shell
         || session.exit.is_some()
@@ -415,8 +415,8 @@ pub(crate) fn parts(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> 
 /// Tells the thread which shell tab the panel shows, and takes what it finds.
 pub(crate) fn watch(
     cx: &mut Setup,
-    state: ReadSignal<Hangar>,
-    set_state: WriteSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
+    set_state: WriteSignal<Rusterm>,
     sessions: &Rc<Sessions>,
 ) {
     let (found, facts) = cx.channel::<(String, Facts)>();
@@ -425,27 +425,30 @@ pub(crate) fn watch(
     let ask = start_worker(projects, move |tab, facts| {
         found.send((tab, facts));
     });
-    set_state.update(|hangar| hangar.shell_panel.ask = Some(ask.clone()));
+    set_state.update(|rusterm| rusterm.shell_panel.ask = Some(ask.clone()));
     let sessions = Rc::clone(sessions);
     let watched = RefCell::new(None::<Watch>);
     effect(move || {
-        let shown = state.with(|hangar| {
+        let shown = state.with(|rusterm| {
             // "Resume" of the notice needs the prompt too.
             let noticed = || {
-                hangar.current().and_then(Workspace::current).filter(|tab| {
-                    hangar
-                        .notice(&tab.tab_id)
-                        .is_some_and(|notice| notice.state == State::Free)
-                })
+                rusterm
+                    .current()
+                    .and_then(Workspace::current)
+                    .filter(|tab| {
+                        rusterm
+                            .notice(&tab.tab_id)
+                            .is_some_and(|notice| notice.state == State::Free)
+                    })
             };
-            let session = hangar
+            let session = rusterm
                 .inspected()
                 .or_else(noticed)
                 .filter(|s| s.program == Program::Shell && s.exit.is_none())?;
-            let open = open_elsewhere(hangar, &session.tab_id);
+            let open = open_elsewhere(rusterm, &session.tab_id);
             // `Default` uses the worker's folder.
             let binding = crate::profiles::Binding {
-                profile_id: hangar.profile.id.clone(),
+                profile_id: rusterm.profile.id.clone(),
                 auth_source: session.auth_source,
             };
             Some((
@@ -453,7 +456,7 @@ pub(crate) fn watch(
                 session.path.clone(),
                 session.live?,
                 open,
-                (!hangar.profile.native()).then_some(binding),
+                (!rusterm.profile.native()).then_some(binding),
             ))
         });
         let next = shown.and_then(|(tab_id, folder, live, open, binding)| {
@@ -473,8 +476,8 @@ pub(crate) fn watch(
         }
     });
     cx.receive(facts, move |(tab, facts)| {
-        set_state.update(|hangar| {
-            hangar.shell_panel.facts.insert(tab, facts);
+        set_state.update(|rusterm| {
+            rusterm.shell_panel.facts.insert(tab, facts);
         });
     });
 }

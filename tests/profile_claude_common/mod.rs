@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use hangar::terminal::SpawnOptions;
-use hangar::Launch;
+use rusterm::terminal::SpawnOptions;
+use rusterm::Launch;
 use serde_json::{json, Value};
 use surface_app::Event;
 use surface_platform::Clipboard;
@@ -77,7 +77,7 @@ pub fn open(file: &Path, socket: &Path, script: &str) -> Harness {
         socket.file_stem().unwrap().to_string_lossy()
     ));
     let mut window = Harness::open(1280., 800., move |wake| {
-        hangar::live_app_with_daemon_and_control(
+        rusterm::live_app_with_daemon_and_control(
             move || wake.wake(),
             move || {
                 Ok(Launch {
@@ -89,7 +89,7 @@ pub fn open(file: &Path, socket: &Path, script: &str) -> Harness {
             },
             Clipboard::memory(),
             Some(file.clone()),
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             socket.clone(),
             Some(control.clone()),
         )

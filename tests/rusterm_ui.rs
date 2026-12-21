@@ -6,7 +6,7 @@ mod support;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use hangar::{Hangar, Launch, Program, Session, Status, Workspace};
+use rusterm::{Launch, Program, Rusterm, Session, Status, Workspace};
 use serde_json::{json, Value};
 use support::{alive, pid_on, sh, wait_until_gone, Scratch, Window, PATIENCE};
 use surface_app::{EditKey, Event, Key, KeyPress, Modifiers};
@@ -15,9 +15,9 @@ use weave_desktop::testing::Harness;
 const WIDTH: f32 = 1280.;
 const HEIGHT: f32 = 800.;
 
-fn open_sample(hangar: Hangar) -> Harness {
+fn open_sample(rusterm: Rusterm) -> Harness {
     let mut harness = Harness::open(WIDTH, HEIGHT, move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     harness.draw();
     harness.draw();
@@ -74,9 +74,9 @@ fn retype(harness: &mut Harness, text: &str) {
     harness.draw();
 }
 
-fn sample_three() -> Hangar {
+fn sample_three() -> Rusterm {
     let at = |folder: &str, status| Session::new(folder, None, Program::Claude, status);
-    Hangar::new(vec![
+    Rusterm::new(vec![
         Workspace::new(
             "alpha",
             vec![at("~/a1", Status::Running), at("~/a2", Status::Waiting)],

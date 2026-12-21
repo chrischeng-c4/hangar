@@ -1,9 +1,9 @@
-//! hangar: a terminal for running many AI coding agents side by side.
+//! rusterm: a terminal for running many AI coding agents side by side.
 //!
 //! A profile owns named workspaces, each containing terminal sessions.
 //! A workspace can point to any folder, including a group of repositories.
 //!
-//! Weave is the framework and Surface is the component library. [`Hangar`] is
+//! Weave is the framework and Surface is the component library. [`Rusterm`] is
 //! plain data with no signals; [`app`] puts it in one Weave signal, and the
 //! view reads that signal.
 
@@ -423,19 +423,19 @@ fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorksp
 
 /// The settings of the app that the file keeps: the global Auto-Ask setting,
 /// the font size and whether the Inspector is open.
-fn apply_saved_app_settings(hangar: &mut Hangar, saved: &Saved) {
-    hangar.features = saved.features;
-    hangar.inspector_open = saved.inspector_open;
+fn apply_saved_app_settings(rusterm: &mut Rusterm, saved: &Saved) {
+    rusterm.features = saved.features;
+    rusterm.inspector_open = saved.inspector_open;
     if let Some(font_size) = saved.font_size {
-        hangar.set_font_size(font_size);
+        rusterm.set_font_size(font_size);
     }
 }
 
 /// Sorts the selected profile's workspaces. `selected` must be right before.
-fn apply_desk_sort(hangar: &mut Hangar, sort: SortOrder) {
-    hangar.workspace_sort = sort;
-    hangar.normalize_pinned_workspaces();
-    hangar.apply_workspace_sort();
+fn apply_desk_sort(rusterm: &mut Rusterm, sort: SortOrder) {
+    rusterm.workspace_sort = sort;
+    rusterm.normalize_pinned_workspaces();
+    rusterm.apply_workspace_sort();
 }
 
 /// A tab of the file that has no live session yet, with its settings and the
@@ -664,7 +664,7 @@ pub struct Session {
     pub reported: bool,
     /// Since when `status` is what it is. `None` without a report.
     pub status_since: Option<Instant>,
-    /// Inline notice shown when Hangar auto-nudged this Claude Code tab (#36).
+    /// Inline notice shown when Rusterm auto-nudged this Claude Code tab (#36).
     pub auto_nudge_notice: Option<auto_nudge::AutoNudgeNotice>,
     /// Per-tab feature flag overrides (all default to `Inherit`).
     pub features: FeatureOverrides,
@@ -1083,7 +1083,7 @@ pub(crate) struct QuitDialog {
     pub daemon_pid: Option<u32>,
 }
 
-pub struct Hangar {
+pub struct Rusterm {
     hive: Option<hive_view::Panel>,
     hive_link: Option<hive_view::Link>,
     panel: profile_view::Panel,
@@ -1124,7 +1124,7 @@ pub struct Hangar {
     pub(crate) quit_dialog: Option<QuitDialog>,
     /// The installed build the update notice offers, while it is open.
     pub(crate) update_build: Option<String>,
-    /// Whether that build needs every tab in hangard to stop first.
+    /// Whether that build needs every tab in rustermd to stop first.
     pub(crate) update_needs_stop: bool,
     /// The question a restart asks, while it is open.
     pub(crate) restart_ask: Option<stop_check::Ask>,
@@ -1136,9 +1136,9 @@ pub struct Hangar {
     pub(crate) holders_gone: Option<std::time::SystemTime>,
     /// True once the user confirmed quitting via the Quit Choice Dialog.
     quit_confirmed: bool,
-    /// Whether this window is connected to a live `hangard` background daemon.
+    /// Whether this window is connected to a live `rustermd` background daemon.
     pub daemon_connected: bool,
-    /// PID of the connected `hangard` daemon, if any.
+    /// PID of the connected `rustermd` daemon, if any.
     pub daemon_pid: Option<u32>,
     /// The size of the window.
     window: (f32, f32),
@@ -1200,17 +1200,17 @@ pub struct Hangar {
 /// The size of the window until the host says another.
 const WINDOW: (f32, f32) = (1000., 640.);
 
-impl Default for Hangar {
+impl Default for Rusterm {
     /// Sample data, for [`app`]. [`live_app`] does not use it.
     fn default() -> Self {
-        let mut hangar = Self::new(sample::workspaces());
-        hangar.telemetry = Some(sample::telemetry());
-        hangar.sys_metrics = Some(sample::sys_metrics());
-        hangar
+        let mut rusterm = Self::new(sample::workspaces());
+        rusterm.telemetry = Some(sample::telemetry());
+        rusterm.sys_metrics = Some(sample::sys_metrics());
+        rusterm
     }
 }
 
-impl Hangar {
+impl Rusterm {
     pub fn new(workspaces: Vec<Workspace>) -> Self {
         Self {
             hive: None,
@@ -1609,7 +1609,7 @@ impl Hangar {
     }
 
     /// Collects `(global_default, vec![(session_id, effective_enabled)])` for
-    /// syncing to `hangard`.
+    /// syncing to `rustermd`.
     fn auto_nudge_sync_payload(&self) -> (bool, Vec<(SessionId, bool)>) {
         let mut sessions = Vec::new();
         for profile in &self.profiles {
@@ -1780,7 +1780,7 @@ impl Hangar {
     /// Closes the workspace at `index` and returns its live session IDs for
     /// termination. Pinned workspaces cannot be closed directly until unpinned.
     /// When the last workspace is closed, creates a fresh default `~` workspace
-    /// with one shell session so Hangar is never empty.
+    /// with one shell session so Rusterm is never empty.
     pub fn close_workspace(&mut self, index: usize) -> Vec<SessionId> {
         if index >= self.workspaces.len() || self.workspaces[index].pinned {
             return Vec::new();
@@ -1834,7 +1834,7 @@ impl Hangar {
         self.set_font_size(FONT_SIZE_DEFAULT)
     }
 
-    /// Workspace & tab layout synced to `hangard` so a future GUI re-attach
+    /// Workspace & tab layout synced to `rustermd` so a future GUI re-attach
     /// restores exact workspace ordering, selection, and live session IDs.
     fn daemon_layout(&self) -> DaemonLayout {
         DaemonLayout {
@@ -1862,7 +1862,7 @@ impl Hangar {
     }
 
     /// Reconstructs workspaces and seamlessly re-attaches all live sessions
-    /// currently owned by `hangard`. The settings of the file are applied
+    /// currently owned by `rustermd`. The settings of the file are applied
     /// before the window exists, so nothing is saved without them.
     fn reattach_from_daemon(
         status: &DaemonStatus,
@@ -1882,22 +1882,22 @@ impl Hangar {
         let base = snapshot
             .as_ref()
             .or_else(|| layout.is_none().then_some(kept).flatten());
-        let mut hangar = match base {
+        let mut rusterm = match base {
             Some(saved) => {
                 // A snapshot keeps the order that the window showed, also where
                 // a sort by name or status would now give another one.
                 let sort = snapshot.is_none();
-                let mut hangar =
+                let mut rusterm =
                     Self::restore_profiles(saved, |path| sessions.shown_folder(path), sort);
-                hangar.attach_listed(sessions, layout, &mut by_id);
-                hangar.attach_unlisted(sessions, by_id, None, layout.is_none());
-                hangar
+                rusterm.attach_listed(sessions, layout, &mut by_id);
+                rusterm.attach_unlisted(sessions, by_id, None, layout.is_none());
+                rusterm
             }
             None => Self::from_layout(layout, sessions, kept, by_id),
         };
-        hangar.daemon_connected = true;
-        hangar.daemon_pid = Some(status.daemon_pid);
-        hangar
+        rusterm.daemon_connected = true;
+        rusterm.daemon_pid = Some(status.daemon_pid);
+        rusterm
     }
 
     /// Attaches the live sessions of the listed tabs, by tab id, in the
@@ -2101,34 +2101,34 @@ impl Hangar {
         if let Some(layout) = layout {
             selected = layout.selected;
         }
-        let mut hangar = Self::new(workspaces);
+        let mut rusterm = Self::new(workspaces);
         if let Some(kept) = desk {
-            hangar.profile = kept.profile.clone();
-            hangar.filter.clone_from(&kept.filter);
-            hangar.workspace_sort = kept.workspace_sort;
+            rusterm.profile = kept.profile.clone();
+            rusterm.filter.clone_from(&kept.filter);
+            rusterm.workspace_sort = kept.workspace_sort;
         }
         // The other profiles of the file, with their live sessions.
         if let Some(kept) = kept {
             let mut all = Self::restored(kept, |path| sessions.shown_folder(path));
             all.profiles.retain(|p| !p.profile.native());
             let shown = kept.profile_index;
-            all.profiles.insert(0, hangar.profiles.remove(0));
-            hangar.profiles = all.profiles;
-            hangar.profile_index = shown.min(hangar.profiles.len() - 1);
-            hangar.attach_listed(sessions, None, &mut by_id);
+            all.profiles.insert(0, rusterm.profiles.remove(0));
+            rusterm.profiles = all.profiles;
+            rusterm.profile_index = shown.min(rusterm.profiles.len() - 1);
+            rusterm.attach_listed(sessions, None, &mut by_id);
         }
         // Sessions added after the layout are last in their workspace, so they
         // are also the least recent; the order is set once the list is complete.
-        hangar.attach_unlisted(sessions, by_id, desk, false);
-        let shown = hangar.profile_index;
-        hangar.profile_index = 0;
-        hangar.selected = selected.min(hangar.workspaces.len().saturating_sub(1));
-        hangar.profile_index = shown;
-        hangar.order_profiles();
+        rusterm.attach_unlisted(sessions, by_id, desk, false);
+        let shown = rusterm.profile_index;
+        rusterm.profile_index = 0;
+        rusterm.selected = selected.min(rusterm.workspaces.len().saturating_sub(1));
+        rusterm.profile_index = shown;
+        rusterm.order_profiles();
         if let Some(saved) = kept {
-            apply_saved_app_settings(&mut hangar, saved);
+            apply_saved_app_settings(&mut rusterm, saved);
         }
-        hangar
+        rusterm
     }
 
     /// What a window without a file shows: one workspace with one shell.
@@ -2202,20 +2202,20 @@ impl Hangar {
     }
 
     fn restore_profiles(saved: &Saved, shown: impl Fn(&Path) -> String, sort: bool) -> Self {
-        let mut hangar = Self::restore_desk(&saved.active, &shown, sort);
+        let mut rusterm = Self::restore_desk(&saved.active, &shown, sort);
         for (index, next) in saved.inactive.iter().enumerate() {
             let mut other = Self::restore_desk(next, &shown, sort);
-            hangar.activity_clock = hangar.activity_clock.max(other.activity_clock);
+            rusterm.activity_clock = rusterm.activity_clock.max(other.activity_clock);
             let dest = if index < saved.profile_index {
                 index
             } else {
                 index + 1
             };
-            hangar.profiles.insert(dest, other.profiles.remove(0));
+            rusterm.profiles.insert(dest, other.profiles.remove(0));
         }
-        hangar.profile_index = saved.profile_index.min(hangar.profiles.len() - 1);
-        apply_saved_app_settings(&mut hangar, saved);
-        hangar
+        rusterm.profile_index = saved.profile_index.min(rusterm.profiles.len() - 1);
+        apply_saved_app_settings(&mut rusterm, saved);
+        rusterm
     }
     fn restore_desk(saved: &SavedDesk, shown: &impl Fn(&Path) -> String, sort: bool) -> Self {
         let tab = |saved: &SavedTab| {
@@ -2251,26 +2251,26 @@ impl Hangar {
         };
         let mut workspaces: Vec<Workspace> = saved.workspaces.iter().map(workspace).collect();
         let clock = order_as_listed(&mut workspaces, sort);
-        let mut hangar = Self::new(workspaces);
-        hangar.profile = saved.profile.clone();
-        hangar.filter.clone_from(&saved.filter);
-        let source = hangar.profile.source;
-        if !hangar.profile.native() {
-            for t in hangar.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+        let mut rusterm = Self::new(workspaces);
+        rusterm.profile = saved.profile.clone();
+        rusterm.filter.clone_from(&saved.filter);
+        let source = rusterm.profile.source;
+        if !rusterm.profile.native() {
+            for t in rusterm.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
                 if t.auth_source == AuthSource::Native {
                     t.auth_source = source
                 }
             }
         }
-        hangar.activity_clock = clock;
-        hangar.selected = saved
+        rusterm.activity_clock = clock;
+        rusterm.selected = saved
             .selected
-            .min(hangar.workspaces.len().saturating_sub(1));
-        hangar.workspace_sort = saved.workspace_sort;
+            .min(rusterm.workspaces.len().saturating_sub(1));
+        rusterm.workspace_sort = saved.workspace_sort;
         if sort {
-            apply_desk_sort(&mut hangar, saved.workspace_sort);
+            apply_desk_sort(&mut rusterm, saved.workspace_sort);
         }
-        hangar
+        rusterm
     }
 
     /// Starts the shell of the shown tab, if it has none. Every way to show a
@@ -2825,7 +2825,7 @@ fn step(index: usize, count: usize, forward: bool) -> usize {
 }
 
 /// The state of the window, as the actions read and change it.
-type Shared = (ReadSignal<Hangar>, WriteSignal<Hangar>);
+type Shared = (ReadSignal<Rusterm>, WriteSignal<Rusterm>);
 
 /// The running sessions. `None` when the window shows sample data.
 type Ui = Option<Rc<Sessions>>;
@@ -2851,7 +2851,7 @@ pub fn prepare_restart(
     restart_window::prepare(token, restart_window::channel_dir(home.as_deref()))
 }
 
-/// The window of a new Hangar that could not finish a restart: it says why and
+/// The window of a new Rusterm that could not finish a restart: it says why and
 /// starts nothing.
 pub fn restart_failed_app(wake: impl Fn() + Send + Sync + 'static, reason: String) -> WeaveApp {
     daemon_upgrade::unreachable(
@@ -2862,8 +2862,8 @@ pub fn restart_failed_app(wake: impl Fn() + Send + Sync + 'static, reason: Strin
     )
 }
 
-pub fn app(wake: impl Fn() + Send + Sync + 'static, hangar: Hangar) -> WeaveApp {
-    WeaveApp::new(wake, |cx| view_of(cx, signal(hangar), None, None))
+pub fn app(wake: impl Fn() + Send + Sync + 'static, rusterm: Rusterm) -> WeaveApp {
+    WeaveApp::new(wake, |cx| view_of(cx, signal(rusterm), None, None))
 }
 
 /// The shell to start in a new tab.
@@ -2932,7 +2932,7 @@ pub fn live_app(
 
 /// [`live_app`] that keeps its workspaces and tabs in `file`. Like
 /// [`live_app`], it serves no control socket, so an embedded or test window
-/// never takes the installed Hangar's address.
+/// never takes the installed Rusterm's address.
 pub fn live_app_at(
     wake: impl Fn() + Send + Sync + 'static,
     launch: impl Fn() -> Result<Launch, String> + 'static,
@@ -3025,7 +3025,7 @@ pub fn live_app_with_notifier(
     )
 }
 
-/// [`live_app`] connected to an existing `hangard` daemon at `socket_path`
+/// [`live_app`] connected to an existing `rustermd` daemon at `socket_path`
 /// (re-attaching live sessions on startup and detaching cleanly on exit).
 pub fn live_app_with_daemon(
     wake: impl Fn() + Send + Sync + 'static,
@@ -3048,7 +3048,7 @@ pub fn live_app_with_daemon(
 }
 
 /// [`live_app_with_daemon`] with the control socket given by the caller, so
-/// that a test can use its own socket and not the one of the user's Hangar.
+/// that a test can use its own socket and not the one of the user's Rusterm.
 pub fn live_app_with_daemon_and_control(
     wake: impl Fn() + Send + Sync + 'static,
     launch: impl Fn() -> Result<Launch, String> + 'static,
@@ -3073,7 +3073,7 @@ pub fn live_app_with_daemon_and_control(
     )
 }
 
-/// [`live_app`] that connects to or auto-spawns `hangard` at `socket_path`,
+/// [`live_app`] that connects to or auto-spawns `rustermd` at `socket_path`,
 /// falling back to in-process sessions if the daemon cannot be started.
 pub fn live_app_auto_daemon(
     wake: impl Fn() + Send + Sync + 'static,
@@ -3097,7 +3097,7 @@ pub fn live_app_after_move(
     socket_path: PathBuf,
     arrival: Option<Box<move_view::Arrival>>,
 ) -> WeaveApp {
-    // The opt-in preview launcher runs alongside an installed Hangar. Never
+    // The opt-in preview launcher runs alongside an installed Rusterm. Never
     // restore live sessions from its layout or claim its GUI control socket.
     let preview = std::env::var_os(crate::names::var!("HIVE_PREVIEW")).as_deref()
         == Some(std::ffi::OsStr::new("1"));
@@ -3121,7 +3121,7 @@ pub fn live_app_after_move(
         return waiting(wake, socket_path);
     }
     let mut connected = DaemonClient::connect_or_spawn(&socket_path);
-    // A busy hangard may answer the second time.
+    // A busy rustermd may answer the second time.
     if connected
         .as_ref()
         .is_err_and(|err| !err.to_string().contains("protocol version mismatch"))
@@ -3198,8 +3198,8 @@ pub fn live_app_after_move(
     )
 }
 
-/// The window that [`live_app_auto_daemon`] shows for a hangard of another
-/// protocol, with the step that reopens Hangar given by the caller.
+/// The window that [`live_app_auto_daemon`] shows for a rustermd of another
+/// protocol, with the step that reopens Rusterm given by the caller.
 pub fn daemon_upgrade_app(
     wake: impl Fn() + Send + Sync + 'static,
     socket_path: PathBuf,
@@ -3210,7 +3210,7 @@ pub fn daemon_upgrade_app(
 }
 
 /// The window that [`live_app_auto_daemon`] shows while the previous hangard is
-/// still stopping, with the step that reopens Hangar and the time limit given
+/// still stopping, with the step that reopens Rusterm and the time limit given
 /// by the caller.
 pub fn still_stopping_app(
     wake: impl Fn() + Send + Sync + 'static,
@@ -3368,39 +3368,41 @@ fn window(
             .unwrap_or_default();
         let kept_for_dedupe = kept.clone();
         let daemon_status = sessions.daemon_status();
-        let mut hangar = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
-            Hangar::reattach_from_daemon(&status, &sessions, kept.as_ref())
+        let mut rusterm = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
+            Rusterm::reattach_from_daemon(&status, &sessions, kept.as_ref())
         } else {
             let mut h = match kept {
-                Some(saved) => Hangar::restored(&saved, |path| sessions.shown_folder(path)),
-                None => Hangar::first_start(),
+                Some(saved) => Rusterm::restored(&saved, |path| sessions.shown_folder(path)),
+                None => Rusterm::first_start(),
             };
             h.daemon_connected = sessions.is_daemon_connected();
             h.daemon_pid = sessions.daemon_pid();
             h
         };
-        hangar.panel.tx = Some(profile_tx);
+        rusterm.panel.tx = Some(profile_tx);
         let (resume_tx, watched) = cx.channel();
-        hangar.resume_tx = Some(resume_tx);
+        rusterm.resume_tx = Some(resume_tx);
         let (notice_tx, noticed) = cx.channel();
-        hangar.notice_tx = Some(notice_tx);
+        rusterm.notice_tx = Some(notice_tx);
         let (sign_in_tx, signed_in) = cx.channel();
-        hangar.sign_in_tx = Some(sign_in_tx);
-        hangar.hive_link = hive_link;
-        sessions.set_font_size(hangar.font_size);
-        hangar.holders_gone = move_view::take_ended();
-        hangar.resume_saved_claude_tabs(&sessions);
-        hangar.start_shown(&sessions);
-        move_view::arrive(&mut hangar);
-        let first = hangar.shown_live();
+        rusterm.sign_in_tx = Some(sign_in_tx);
+        rusterm.hive_link = hive_link;
+        sessions.set_font_size(rusterm.font_size);
+        rusterm.holders_gone = move_view::take_ended();
+        rusterm.resume_saved_claude_tabs(&sessions);
+        rusterm.start_shown(&sessions);
+        move_view::arrive(&mut rusterm);
+        let first = rusterm.shown_live();
         if sessions.is_daemon_connected() {
-            sessions.save_daemon_layout(hangar.daemon_layout());
+            sessions.save_daemon_layout(rusterm.daemon_layout());
         }
         let (rush_results, versions) = cx.channel();
-        hangar.rush_results = Some(rush_results);
-        hangar.restart_error =
-            restart_window::attach_on_arrival(&kept_tabs, restart_window::tab_ids(&hangar.saved()));
-        let (state, set_state) = signal(hangar);
+        rusterm.rush_results = Some(rush_results);
+        rusterm.restart_error = restart_window::attach_on_arrival(
+            &kept_tabs,
+            restart_window::tab_ids(&rusterm.saved()),
+        );
+        let (state, set_state) = signal(rusterm);
         let resume_sessions = Rc::clone(&sessions);
         cx.receive(watched, move |found| {
             set_state.update(|h| h.resume_confirmed(found, &resume_sessions));
@@ -3464,7 +3466,7 @@ fn window(
         let asked_key = RefCell::new(None::<(PathBuf, Option<String>)>);
         let asking = Rc::clone(&pulls);
         effect(move || {
-            let key = state.with(Hangar::pull_key);
+            let key = state.with(Rusterm::pull_key);
             if *asked_key.borrow() != key {
                 let line = key.as_ref().and_then(|(folder, branch)| {
                     asking.borrow_mut().ask(folder, branch.as_deref())
@@ -3475,7 +3477,7 @@ fn window(
         });
         let answering = Rc::clone(&pulls);
         cx.receive(wakes, move |()| {
-            let key = state.with(Hangar::pull_key);
+            let key = state.with(Rusterm::pull_key);
             let line = key
                 .as_ref()
                 .and_then(|(folder, branch)| answering.borrow_mut().ask(folder, branch.as_deref()));
@@ -3514,7 +3516,7 @@ fn window(
             let nudge_sessions = Rc::clone(&sessions);
             let last_flags = RefCell::new(None);
             effect(move || {
-                let next = state.with(Hangar::auto_nudge_sync_payload);
+                let next = state.with(Rusterm::auto_nudge_sync_payload);
                 if last_flags.borrow().as_ref() != Some(&next) {
                     last_flags.replace(Some(next.clone()));
                     nudge_sessions.sync_auto_nudge(next.0, next.1);
@@ -3523,7 +3525,7 @@ fn window(
             let layout_sessions = Rc::clone(&sessions);
             let last_layout = std::cell::RefCell::new(None::<DaemonLayout>);
             effect(move || {
-                let next = state.with(Hangar::daemon_layout);
+                let next = state.with(Rusterm::daemon_layout);
                 let mut last = last_layout.borrow_mut();
                 if last.as_ref() != Some(&next) {
                     *last = Some(next.clone());
@@ -3536,7 +3538,7 @@ fn window(
             // Saver when the persisted workspace/tab state actually changed.
             let last = std::cell::RefCell::new(kept_for_dedupe);
             effect(move || {
-                let next = state.with(|hangar| next_if_changed(&mut last.borrow_mut(), hangar));
+                let next = state.with(|rusterm| next_if_changed(&mut last.borrow_mut(), rusterm));
                 if let Some(next) = next {
                     saver.save(next);
                 }
@@ -3559,7 +3561,7 @@ fn window(
             };
             // Only rebuild `CellGrid` for the currently displayed tab. Hidden
             // tabs refresh on demand when switched back into view.
-            if state.with(|hangar| hangar.shown_live() == Some(id)) {
+            if state.with(|rusterm| rusterm.shown_live() == Some(id)) {
                 live.refresh();
                 // The answer of a search can arrive with a wake.
                 let matched = live.search_count();
@@ -3587,10 +3589,10 @@ fn window(
             let path = live.folder();
             let branch = live.branch();
             // Most wakes are for output, and change nothing of the window.
-            if state.with(|hangar| hangar.is_elsewhere(id, &path, branch.as_deref())) {
+            if state.with(|rusterm| rusterm.is_elsewhere(id, &path, branch.as_deref())) {
                 let folder = woken_sessions.shown_folder(&path);
-                set_state.update(|hangar| {
-                    hangar.in_owner(id, |h| h.session_moved(id, path, folder, branch))
+                set_state.update(|rusterm| {
+                    rusterm.in_owner(id, |h| h.session_moved(id, path, folder, branch))
                 });
             }
             let (exit, report) = live.program_status();
@@ -3600,19 +3602,19 @@ fn window(
             let claude_info = live.claude_session();
             let nudge_notice = woken_sessions.take_auto_nudge_notice(id);
             if nudge_notice.is_some()
-                || state.with(|hangar| {
-                    hangar.is_outdated(id, exit, report.as_ref(), claude_info.as_ref())
+                || state.with(|rusterm| {
+                    rusterm.is_outdated(id, exit, report.as_ref(), claude_info.as_ref())
                 })
             {
                 let mut pending = None;
                 let daemon_lost = woken_sessions.daemon_unreachable();
-                set_state.update(|hangar| {
-                    let active = hangar.profile_index;
-                    hangar.in_owner(id, |hangar| {
+                set_state.update(|rusterm| {
+                    let active = rusterm.profile_index;
+                    rusterm.in_owner(id, |rusterm| {
                         let keep_claude = daemon_lost
-                            || hangar.quit_confirmed
+                            || rusterm.quit_confirmed
                             || woken_sessions.claude_unknown(id);
-                        hangar.session_changed(
+                        rusterm.session_changed(
                             id,
                             exit,
                             report.as_ref(),
@@ -3620,14 +3622,14 @@ fn window(
                             keep_claude,
                         );
                         if let Some(notice) = nudge_notice {
-                            if let Some(session) = hangar.live_session(id) {
+                            if let Some(session) = rusterm.live_session(id) {
                                 session.auto_nudge_notice = Some(notice);
                             }
                         }
-                        let background = active != hangar.profile_index;
-                        let name = hangar.profile.name.clone();
-                        let is_active = !background && hangar.shown_live() == Some(id);
-                        if let Some(session) = hangar.live_session(id) {
+                        let background = active != rusterm.profile_index;
+                        let name = rusterm.profile.name.clone();
+                        let is_active = !background && rusterm.shown_live() == Some(id);
+                        if let Some(session) = rusterm.live_session(id) {
                             let mut tracker = notify_tracker.borrow_mut();
                             if notify::os_notifications_enabled() {
                                 tracker.set_window_focused(notify::app_is_active());
@@ -3638,7 +3640,7 @@ fn window(
                                 if background {
                                     n.title = format!("{APP} · {name}");
                                     n.body = format!("Session · {}", session.status.label());
-                                } else if hangar.profiles.len() > 1 {
+                                } else if rusterm.profiles.len() > 1 {
                                     n.title = format!("{name} · {}", n.title);
                                 }
                             }
@@ -3666,22 +3668,22 @@ fn window(
             take_answer((state, set_state), &asked, answer)
         });
         cx.receive(telemetry_rx, move |snapshot| {
-            set_state.update(|hangar| {
-                hangar.telemetry = Some(snapshot);
+            set_state.update(|rusterm| {
+                rusterm.telemetry = Some(snapshot);
             });
         });
         cx.receive(profile_rx, move |reply| {
             set_state.update(|h| profile_view::receive(h, reply))
         });
         cx.receive(hive_rx, move |reply| {
-            set_state.update(|hangar| hive_view::receive(hangar, reply));
+            set_state.update(|rusterm| hive_view::receive(rusterm, reply));
         });
         let reap_sessions = Rc::clone(&sessions);
         cx.receive(sys_rx, move |snapshot| {
             reap_sessions.reap_expired_parked(Instant::now());
-            set_state.update(|hangar| {
-                hangar.sys_metrics = Some(snapshot);
-                hive_view::refresh_if_open(hangar);
+            set_state.update(|rusterm| {
+                rusterm.sys_metrics = Some(snapshot);
+                hive_view::refresh_if_open(rusterm);
             });
         });
         let ctl_sessions = Rc::clone(&sessions);
@@ -3696,8 +3698,8 @@ fn window(
 
 /// Returns the new [`Saved`] snapshot only when it differs from `last`,
 /// avoiding redundant background `Saver` traffic on transient UI/status updates.
-fn next_if_changed(last: &mut Option<Saved>, hangar: &Hangar) -> Option<Saved> {
-    let next = hangar.saved();
+fn next_if_changed(last: &mut Option<Saved>, rusterm: &Rusterm) -> Option<Saved> {
+    let next = rusterm.saved();
     if last.as_ref() == Some(&next) {
         return None;
     }
@@ -3706,20 +3708,20 @@ fn next_if_changed(last: &mut Option<Saved>, hangar: &Hangar) -> Option<Saved> {
 }
 
 #[cfg(test)]
-fn apply_wake_for_test(hangar: &mut Hangar, id: SessionId, live: &live::Live) {
-    if hangar.shown_live() == Some(id) {
+fn apply_wake_for_test(rusterm: &mut Rusterm, id: SessionId, live: &live::Live) {
+    if rusterm.shown_live() == Some(id) {
         live.refresh();
     }
     let path = live.folder();
     let branch = live.branch();
-    if hangar.is_elsewhere(id, &path, branch.as_deref()) {
+    if rusterm.is_elsewhere(id, &path, branch.as_deref()) {
         let folder = path.display().to_string();
-        hangar.session_moved(id, path, folder, branch);
+        rusterm.session_moved(id, path, folder, branch);
     }
     let (exit, report) = (live.exit(), live.status());
     let claude_info = live.claude_session();
-    if hangar.is_outdated(id, exit, report.as_ref(), claude_info.as_ref()) {
-        hangar.session_changed(id, exit, report.as_ref(), claude_info.as_ref(), false);
+    if rusterm.is_outdated(id, exit, report.as_ref(), claude_info.as_ref()) {
+        rusterm.session_changed(id, exit, report.as_ref(), claude_info.as_ref(), false);
     }
 }
 
@@ -3750,7 +3752,7 @@ fn keeper(file: PathBuf) -> (Option<Saved>, Option<Saver>) {
 
 fn view_of(
     cx: &mut Setup,
-    (state, set_state): (ReadSignal<Hangar>, WriteSignal<Hangar>),
+    (state, set_state): (ReadSignal<Rusterm>, WriteSignal<Rusterm>),
     ui: Ui,
     first: Option<SessionId>,
 ) -> impl Fn() -> view::V {
@@ -3768,7 +3770,7 @@ fn view_of(
         crate::names::APP
     });
     let focus_queue: FocusQueue = Rc::new(RefCell::new(None));
-    let strip = state.with(|hangar| hangar.strip_ctl.clone());
+    let strip = state.with(|rusterm| rusterm.strip_ctl.clone());
     let reveal_queue = Rc::clone(&focus_queue);
     let last = RefCell::new(None);
     effect(move || {
@@ -3803,12 +3805,12 @@ fn view_of(
     let geo_strip = strip.clone();
     cx.node_geometry_changed(["tabs", "selected-tab-bounds"], move |id, geo| {
         let (workspace, moves, current_fade) =
-            state.with(|hangar| (hangar.selected, hangar.moves, hangar.strip_fade));
+            state.with(|rusterm| (rusterm.selected, rusterm.moves, rusterm.strip_fade));
         let Some(fade) = geo_strip.geometry_changed(id, geo, workspace, moves) else {
             return false;
         };
         if fade != current_fade {
-            set_state.update(|hangar| hangar.strip_fade = fade);
+            set_state.update(|rusterm| rusterm.strip_fade = fade);
             return true;
         }
         false
@@ -3818,9 +3820,9 @@ fn view_of(
         if let Some(sessions) = &sized {
             sessions.set_viewport(width, height);
         }
-        let changed = state.with(|hangar| hangar.window != (width, height));
+        let changed = state.with(|rusterm| rusterm.window != (width, height));
         if changed {
-            set_state.update(|hangar| hangar.window = (width, height));
+            set_state.update(|rusterm| rusterm.window = (width, height));
         }
         changed
     });
@@ -3830,7 +3832,7 @@ fn view_of(
         if state.with(|h| h.restart_ask.as_ref().is_some_and(|ask| ask.stopping)) {
             return CloseDecision::Cancel;
         }
-        if state.with(|hangar| hangar.quit_confirmed) {
+        if state.with(|rusterm| rusterm.quit_confirmed) {
             return CloseDecision::Allow;
         }
         let Some(sessions) = &close_ui else {
@@ -3851,11 +3853,11 @@ fn view_of(
         }
         let daemon_connected = sessions.is_daemon_connected();
         let daemon_pid = sessions.daemon_pid();
-        set_state.update(|hangar| {
-            hangar.tab_list = false;
-            hangar.picker = None;
-            hangar.form = None;
-            hangar.quit_dialog = Some(QuitDialog {
+        set_state.update(|rusterm| {
+            rusterm.tab_list = false;
+            rusterm.picker = None;
+            rusterm.form = None;
+            rusterm.quit_dialog = Some(QuitDialog {
                 live_sessions,
                 daemon_connected,
                 daemon_pid,
@@ -3867,29 +3869,29 @@ fn view_of(
     let shortcut_focus = Rc::clone(&focus_queue);
     cx.shortcuts(move || shortcuts(state, set_state, &shortcut_ui, &shortcut_focus));
     move || {
-        state.with(|hangar| match &hangar.arrived {
+        state.with(|rusterm| match &rusterm.arrived {
             Some(arrived) => move_view::arrived_view(
                 &names::CURRENT,
                 arrived,
-                hangar.window,
+                rusterm.window,
                 show_tabs(set_state, &ui),
-                dialog::quit_dialog(hangar, (state, set_state), &ui)
+                dialog::quit_dialog(rusterm, (state, set_state), &ui)
                     .into_iter()
-                    .chain(dialog::restart_ask(hangar, (state, set_state), &ui)),
+                    .chain(dialog::restart_ask(rusterm, (state, set_state), &ui)),
             ),
-            None => view::window(hangar, (state, set_state), &ui),
+            None => view::window(rusterm, (state, set_state), &ui),
         })
     }
 }
 
 /// "Show my tabs" of the report.
-fn show_tabs(set_state: WriteSignal<Hangar>, ui: &Ui) -> Action {
+fn show_tabs(set_state: WriteSignal<Rusterm>, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
-        set_state.update(|hangar| {
-            hangar.arrived = None;
-            shown = hangar.shown_live();
+        set_state.update(|rusterm| {
+            rusterm.arrived = None;
+            shown = rusterm.shown_live();
         });
         move_view::report_was_seen();
         if let Some(sessions) = &ui {
@@ -3900,19 +3902,19 @@ fn show_tabs(set_state: WriteSignal<Hangar>, ui: &Ui) -> Action {
 
 pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>) {
     let mut shown = None;
-    set_state.update(|hangar| {
-        hangar.quit_dialog = None;
-        shown = hangar.shown_live();
+    set_state.update(|rusterm| {
+        rusterm.quit_dialog = None;
+        shown = rusterm.shown_live();
     });
     sessions.focus(shown);
 }
 
 pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
-    set_state.update(|hangar| {
-        hangar.quit_dialog = None;
-        hangar.quit_confirmed = true;
+    set_state.update(|rusterm| {
+        rusterm.quit_dialog = None;
+        rusterm.quit_confirmed = true;
     });
-    // The tabs run on in hangard, so nothing is lost by closing at once.
+    // The tabs run on in rustermd, so nothing is lost by closing at once.
     sessions.close_window();
 }
 
@@ -3926,46 +3928,48 @@ pub(crate) fn apply_claude((state, set_state): Shared, sessions: &Rc<Sessions>, 
     let keep = sessions.daemon_unreachable()
         || state.with(|h| h.quit_confirmed)
         || sessions.claude_unknown(id);
-    set_state.update(|hangar| {
-        hangar.in_owner(id, |h| {
+    set_state.update(|rusterm| {
+        rusterm.in_owner(id, |h| {
             h.session_changed(id, exit, report.as_ref(), claude.as_ref(), keep);
         });
     });
 }
 
 /// An action that applies one change to the state.
-fn change(state: WriteSignal<Hangar>, apply: impl Fn(&mut Hangar) + 'static) -> Action {
-    action(move || state.update(|hangar| apply(hangar)))
+fn change(state: WriteSignal<Rusterm>, apply: impl Fn(&mut Rusterm) + 'static) -> Action {
+    action(move || state.update(|rusterm| apply(rusterm)))
 }
 
 /// Applies `apply`, and then gives the keyboard to the terminal that is shown.
-fn show(state: WriteSignal<Hangar>, ui: &Ui, apply: impl FnOnce(&mut Hangar)) {
+fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) {
     let mut previous = None;
     let mut shown = None;
     let mut search_query = None;
-    state.update(|hangar| {
-        previous = hangar.shown_live();
+    state.update(|rusterm| {
+        previous = rusterm.shown_live();
         let before = (
-            hangar.selected,
-            hangar.current().map(|w| (w.selected, w.sessions.len())),
+            rusterm.selected,
+            rusterm.current().map(|w| (w.selected, w.sessions.len())),
         );
-        apply(hangar);
+        apply(rusterm);
         if let Some(sessions) = ui {
-            hangar.start_shown(sessions);
+            rusterm.start_shown(sessions);
         }
-        hangar.moves += 1;
-        hangar.filter_focused.set(false);
+        rusterm.moves += 1;
+        rusterm.filter_focused.set(false);
         let after = (
-            hangar.selected,
-            hangar.current().map(|w| (w.selected, w.sessions.len())),
+            rusterm.selected,
+            rusterm.current().map(|w| (w.selected, w.sessions.len())),
         );
         if before == after {
-            hangar.strip_ctl.reveal_now(hangar.selected, hangar.moves);
+            rusterm
+                .strip_ctl
+                .reveal_now(rusterm.selected, rusterm.moves);
         }
-        shown = hangar.shown_live();
-        if hangar.search_open && shown != previous {
-            search_query = Some(hangar.search_query.clone());
-            hangar.search_match = (0, 0);
+        shown = rusterm.shown_live();
+        if rusterm.search_open && shown != previous {
+            search_query = Some(rusterm.search_query.clone());
+            rusterm.search_match = (0, 0);
         }
     });
     if let Some(sessions) = ui {
@@ -3975,7 +3979,7 @@ fn show(state: WriteSignal<Hangar>, ui: &Ui, apply: impl FnOnce(&mut Hangar)) {
             }
             if let Some(next_live) = shown.and_then(|id| sessions.live(id)) {
                 let matched = next_live.set_search(&query);
-                state.update(|hangar| hangar.search_match = matched);
+                state.update(|rusterm| rusterm.search_match = matched);
             }
         }
         sessions.focus(shown);
@@ -3983,7 +3987,7 @@ fn show(state: WriteSignal<Hangar>, ui: &Ui, apply: impl FnOnce(&mut Hangar)) {
 }
 
 /// An action that changes which session is shown.
-fn select(state: WriteSignal<Hangar>, ui: &Ui, apply: impl Fn(&mut Hangar) + 'static) -> Action {
+fn select(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl Fn(&mut Rusterm) + 'static) -> Action {
     let ui = ui.clone();
     action(move || show(state, &ui, &apply))
 }
@@ -3992,31 +3996,31 @@ fn select(state: WriteSignal<Hangar>, ui: &Ui, apply: impl Fn(&mut Hangar) + 'st
 /// whatever the filter hides. It does nothing, and leaves the keyboard where
 /// it is, when there is none.
 fn select_workspace_at(
-    state: ReadSignal<Hangar>,
-    set_state: WriteSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
+    set_state: WriteSignal<Rusterm>,
     ui: &Ui,
     index: usize,
 ) -> Action {
     let ui = ui.clone();
     action(move || {
-        if state.with(|hangar| index < hangar.workspaces.len()) {
-            show(set_state, &ui, |hangar| hangar.select_workspace(index));
+        if state.with(|rusterm| index < rusterm.workspaces.len()) {
+            show(set_state, &ui, |rusterm| rusterm.select_workspace(index));
         }
     })
 }
 
 /// Opens the "New workspace" dialog and immediately lists initial folders.
 pub(crate) fn open_workspace_dialog((_, set_state): Shared, sessions: &Sessions) {
-    set_state.update(|hangar| {
-        hangar.tab_list = false;
-        hangar.tab_menu = None;
-        hangar.workspace_menu = None;
-        hangar.workspace_sort_menu = false;
-        let return_focus_to = hangar
+    set_state.update(|rusterm| {
+        rusterm.tab_list = false;
+        rusterm.tab_menu = None;
+        rusterm.workspace_menu = None;
+        rusterm.workspace_sort_menu = false;
+        let return_focus_to = rusterm
             .filter_focused
             .get()
             .then(|| "workspace-filter".to_owned());
-        hangar
+        rusterm
             .form
             .get_or_insert_with(|| Form::with_return_focus(return_focus_to));
     });
@@ -4039,9 +4043,9 @@ pub(crate) fn open_workspace_settings_for(
     let ui = ui.clone();
     action(move || {
         let mut initial = None;
-        set_state.update(|hangar| {
-            let index = target_index.unwrap_or(hangar.selected);
-            let Some(workspace) = hangar.workspaces.get(index) else {
+        set_state.update(|rusterm| {
+            let index = target_index.unwrap_or(rusterm.selected);
+            let Some(workspace) = rusterm.workspaces.get(index) else {
                 return;
             };
             let home = ui
@@ -4061,18 +4065,18 @@ pub(crate) fn open_workspace_settings_for(
             };
             let name = workspace.name.clone();
             let layout = workspace.worktree_layout;
-            let return_focus_to = hangar
+            let return_focus_to = rusterm
                 .filter_focused
                 .get()
                 .then(|| "workspace-filter".to_owned());
             initial = Some(folder.clone());
-            hangar.tab_list = false;
-            hangar.tab_menu = None;
-            hangar.workspace_menu = None;
-            hangar.workspace_sort_menu = false;
+            rusterm.tab_list = false;
+            rusterm.tab_menu = None;
+            rusterm.workspace_menu = None;
+            rusterm.workspace_sort_menu = false;
             let mut form = Form::for_edit(index, folder, name, return_focus_to);
             form.layout = layout;
-            hangar.form = Some(form);
+            rusterm.form = Some(form);
         });
         if let (Some(sessions), Some(text)) = (&ui, initial) {
             sessions.list(text);
@@ -4085,7 +4089,7 @@ pub(crate) fn browse_workspace_folder((state, _): Shared, ui: &Ui) {
     let Some(sessions) = ui else {
         return;
     };
-    let Some(text) = state.with(|hangar| hangar.form.as_ref().map(|form| form.folder.clone()))
+    let Some(text) = state.with(|rusterm| rusterm.form.as_ref().map(|form| form.folder.clone()))
     else {
         return;
     };
@@ -4098,8 +4102,8 @@ fn type_folder((_, set_state): Shared, ui: &Ui, text: String) {
     if let Some(sessions) = ui {
         sessions.list(text.clone());
     }
-    set_state.update(|hangar| {
-        if let Some(form) = &mut hangar.form {
+    set_state.update(|rusterm| {
+        if let Some(form) = &mut rusterm.form {
             form.type_folder(text);
         }
     });
@@ -4110,8 +4114,8 @@ fn take_folder((_, set_state): Shared, ui: &Ui, path: String) {
     if let Some(sessions) = ui {
         sessions.list(path.clone());
     }
-    set_state.update(|hangar| {
-        if let Some(form) = &mut hangar.form {
+    set_state.update(|rusterm| {
+        if let Some(form) = &mut rusterm.form {
             form.take_folder(path);
         }
     });
@@ -4128,8 +4132,8 @@ fn browse_into_folder((_, set_state): Shared, ui: &Ui, path: String) {
     if let Some(sessions) = ui {
         sessions.list_inside(path.clone());
     }
-    set_state.update(|hangar| {
-        if let Some(form) = &mut hangar.form {
+    set_state.update(|rusterm| {
+        if let Some(form) = &mut rusterm.form {
             form.take_folder(path);
         }
     });
@@ -4142,8 +4146,8 @@ fn browse_into_folder((_, set_state): Shared, ui: &Ui, path: String) {
 /// Steps the highlighted folder row in the workspace dialog.
 pub(crate) fn choose_folder((_, set_state): Shared, ui: &Ui, forward: bool) {
     let mut chosen = None;
-    set_state.update(|hangar| {
-        if let Some(form) = &mut hangar.form {
+    set_state.update(|rusterm| {
+        if let Some(form) = &mut rusterm.form {
             form.choose(forward);
             chosen = form.chosen();
         }
@@ -4158,9 +4162,9 @@ fn close_workspace_dialog((_, set_state): Shared, ui: &Ui) {
     // Not a move of the user: a strip that was scrolled stays.
     let mut shown = None;
     let mut restore = None;
-    set_state.update(|hangar| {
-        restore = hangar.form.take().and_then(|form| form.return_focus_to);
-        shown = hangar.shown_live();
+    set_state.update(|rusterm| {
+        restore = rusterm.form.take().and_then(|form| form.return_focus_to);
+        shown = rusterm.shown_live();
     });
     if let Some(sessions) = ui {
         if let Some(id) = restore {
@@ -4175,9 +4179,9 @@ fn close_workspace_dialog((_, set_state): Shared, ui: &Ui) {
 fn submit_workspace((state, set_state): Shared, ui: &Ui) {
     match ui {
         Some(sessions) => {
-            set_state.update(|hangar| {
+            set_state.update(|rusterm| {
                 // One look at a time: a second submit while it goes on adds nothing.
-                if let Some(form) = hangar.form.as_mut().filter(|form| !form.checking) {
+                if let Some(form) = rusterm.form.as_mut().filter(|form| !form.checking) {
                     form.error = None;
                     form.checking = true;
                     sessions.check(form.folder.clone());
@@ -4188,8 +4192,8 @@ fn submit_workspace((state, set_state): Shared, ui: &Ui) {
             // Sample mode (no background checker thread): validate synchronously
             // when editing workspace settings.
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            let check = state.with(|hangar| {
-                let form = hangar.form.as_ref()?;
+            let check = state.with(|rusterm| {
+                let form = rusterm.form.as_ref()?;
                 let index = form.editing?;
                 Some((index, form.folder.clone()))
             });
@@ -4198,16 +4202,16 @@ fn submit_workspace((state, set_state): Shared, ui: &Ui) {
             };
             match new_workspace::usable(&text, home.as_deref()) {
                 Ok(folder) => {
-                    set_state.update(|hangar| {
-                        if let Some(form) = hangar.form.take() {
+                    set_state.update(|rusterm| {
+                        if let Some(form) = rusterm.form.take() {
                             let final_name = form.name_for(&folder);
-                            hangar.update_workspace(index, Some(folder), Some(&final_name));
+                            rusterm.update_workspace(index, Some(folder), Some(&final_name));
                         }
                     });
                 }
                 Err(reason) => {
-                    set_state.update(|hangar| {
-                        if let Some(form) = &mut hangar.form {
+                    set_state.update(|rusterm| {
+                        if let Some(form) = &mut rusterm.form {
                             form.error = Some(reason);
                             form.checking = false;
                         }
@@ -4222,21 +4226,26 @@ fn submit_workspace((state, set_state): Shared, ui: &Ui) {
 /// there is dropped.
 fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answer) {
     let fits = |text: &str| {
-        state.with(|hangar| hangar.form.as_ref().is_some_and(|form| form.folder == text))
+        state.with(|rusterm| {
+            rusterm
+                .form
+                .as_ref()
+                .is_some_and(|form| form.folder == text)
+        })
     };
     match answer {
         Answer::Listed { text, rows } => {
             if fits(&text) {
-                set_state.update(|hangar| {
-                    if let Some(form) = &mut hangar.form {
+                set_state.update(|rusterm| {
+                    if let Some(form) = &mut rusterm.form {
                         form.list_arrived(rows);
                     }
                 });
             }
         }
         Answer::Checked { text, folder } => {
-            let editing = state.with(|hangar| {
-                hangar
+            let editing = state.with(|rusterm| {
+                rusterm
                     .form
                     .as_ref()
                     .filter(|form| form.folder == text && form.checking)
@@ -4252,8 +4261,8 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
                         save_workspace_settings((state, set_state), sessions, index, &folder)
                     }
                 },
-                Err(reason) => set_state.update(|hangar| {
-                    if let Some(form) = &mut hangar.form {
+                Err(reason) => set_state.update(|rusterm| {
+                    if let Some(form) = &mut rusterm.form {
                         form.error = Some(reason);
                         form.checking = false;
                     }
@@ -4261,7 +4270,7 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
             }
         }
         Answer::Picked(path) => {
-            if state.with(|hangar| hangar.form.is_some()) {
+            if state.with(|rusterm| rusterm.form.is_some()) {
                 let formatted = sessions.shown_folder(&path);
                 let ui = Some(Rc::clone(sessions));
                 browse_into_folder((state, set_state), &ui, formatted);
@@ -4272,7 +4281,8 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
 
 /// Closes the dialog and shows a new workspace with one shell in `folder`.
 fn create_workspace((state, set_state): Shared, sessions: &Rc<Sessions>, folder: &Path) {
-    let Some(ws_name) = state.with(|hangar| hangar.form.as_ref().map(|form| form.name_for(folder)))
+    let Some(ws_name) =
+        state.with(|rusterm| rusterm.form.as_ref().map(|form| form.name_for(folder)))
     else {
         return;
     };
@@ -4284,16 +4294,16 @@ fn create_workspace((state, set_state): Shared, sessions: &Rc<Sessions>, folder:
         &state.with(|h| h.profile.binding()),
     );
     let ui = Some(Rc::clone(sessions));
-    show(set_state, &ui, |hangar| {
-        let Some(form) = hangar.form.take() else {
+    show(set_state, &ui, |rusterm| {
+        let Some(form) = rusterm.form.take() else {
             return;
         };
         let mut workspace = Workspace::new(&form.name_for(folder), vec![session]);
         workspace.folder = Some(folder.to_path_buf());
         workspace.worktree_layout = form.layout;
-        hangar.add_workspace(workspace);
+        rusterm.add_workspace(workspace);
         // So that the side bar shows it.
-        hangar.filter.clear();
+        rusterm.filter.clear();
     });
 }
 
@@ -4306,16 +4316,16 @@ fn save_workspace_settings(
     folder: &Path,
 ) {
     let mut shown = None;
-    set_state.update(|hangar| {
-        let Some(form) = hangar.form.take() else {
+    set_state.update(|rusterm| {
+        let Some(form) = rusterm.form.take() else {
             return;
         };
         let final_name = form.name_for(folder);
-        if let Some(ws) = hangar.workspaces.get_mut(index) {
+        if let Some(ws) = rusterm.workspaces.get_mut(index) {
             ws.worktree_layout = form.layout;
         }
-        hangar.update_workspace(index, Some(folder.to_path_buf()), Some(&final_name));
-        shown = hangar.shown_live();
+        rusterm.update_workspace(index, Some(folder.to_path_buf()), Some(&final_name));
+        shown = rusterm.shown_live();
     });
     sessions.focus(shown);
 }
@@ -4361,7 +4371,7 @@ fn open_tab_as((state, set_state): Shared, ui: &Ui, source: Option<AuthSource>) 
             return;
         }
         let session = new_session(&ui, folder, ws_name.as_deref(), binding);
-        show(set_state, &ui, |hangar| hangar.open_session(session));
+        show(set_state, &ui, |rusterm| rusterm.open_session(session));
     })
 }
 
@@ -4369,8 +4379,8 @@ fn open_tab_as((state, set_state): Shared, ui: &Ui, source: Option<AuthSource>) 
 pub(crate) fn open_quick_tab_picker((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        let info = state.with(|hangar| {
-            let ws = hangar.current()?;
+        let info = state.with(|rusterm| {
+            let ws = rusterm.current()?;
             let root = ws
                 .folder
                 .clone()
@@ -4388,7 +4398,7 @@ pub(crate) fn open_quick_tab_picker((state, set_state): Shared, ui: &Ui) -> Acti
                     Some((id, canonical_or_self(&path)))
                 })
                 .collect();
-            Some((hangar.selected, ws.name.clone(), root, open_paths))
+            Some((rusterm.selected, ws.name.clone(), root, open_paths))
         });
         let Some((workspace_index, workspace_name, root, open_paths)) = info else {
             return;
@@ -4400,9 +4410,9 @@ pub(crate) fn open_quick_tab_picker((state, set_state): Shared, ui: &Ui) -> Acti
             .iter()
             .filter_map(|(id, path)| (*path == root_canon).then_some(*id))
             .collect();
-        set_state.update(|hangar| {
-            hangar.tab_list = false;
-            hangar.quick_tab_picker = Some(QuickTabPicker {
+        set_state.update(|rusterm| {
+            rusterm.tab_list = false;
+            rusterm.quick_tab_picker = Some(QuickTabPicker {
                 workspace_index,
                 workspace_name,
                 discovery,
@@ -4417,9 +4427,9 @@ pub(crate) fn open_quick_tab_picker((state, set_state): Shared, ui: &Ui) -> Acti
 /// Closes the Quick Tab Picker and returns focus to the active terminal.
 pub(crate) fn close_quick_tab_picker((_, set_state): Shared, ui: &Ui) {
     let mut shown = None;
-    set_state.update(|hangar| {
-        hangar.quick_tab_picker = None;
-        shown = hangar.shown_live();
+    set_state.update(|rusterm| {
+        rusterm.quick_tab_picker = None;
+        shown = rusterm.shown_live();
     });
     if let Some(sessions) = ui {
         sessions.focus(shown);
@@ -4435,14 +4445,14 @@ pub(crate) fn pick_quick_tab_target(
     target: PathBuf,
     existing_session_id: Option<SessionId>,
 ) {
-    let context = state.with(|hangar| {
-        let picker = hangar.quick_tab_picker.as_ref()?;
-        let ws_idx = if picker.workspace_index < hangar.workspaces.len() {
+    let context = state.with(|rusterm| {
+        let picker = rusterm.quick_tab_picker.as_ref()?;
+        let ws_idx = if picker.workspace_index < rusterm.workspaces.len() {
             picker.workspace_index
         } else {
-            hangar.selected
+            rusterm.selected
         };
-        let ws = hangar.workspaces.get(ws_idx)?;
+        let ws = rusterm.workspaces.get(ws_idx)?;
         let existing_tab = existing_session_id
             .and_then(|sid| ws.sessions.iter().position(|s| s.live == Some(sid)));
         Some((ws_idx, ws.name.clone(), existing_tab))
@@ -4452,10 +4462,10 @@ pub(crate) fn pick_quick_tab_target(
         return;
     };
     if let Some(tab_idx) = existing_tab {
-        show(set_state, ui, |hangar| {
-            hangar.quick_tab_picker = None;
-            hangar.select_workspace(ws_idx);
-            hangar.select_session(tab_idx);
+        show(set_state, ui, |rusterm| {
+            rusterm.quick_tab_picker = None;
+            rusterm.select_workspace(ws_idx);
+            rusterm.select_session(tab_idx);
         });
     } else {
         let session = new_session(
@@ -4464,10 +4474,10 @@ pub(crate) fn pick_quick_tab_target(
             Some(&ws_name),
             state.with(|h| h.profile.binding()),
         );
-        show(set_state, ui, |hangar| {
-            hangar.quick_tab_picker = None;
-            hangar.select_workspace(ws_idx);
-            hangar.open_session(session);
+        show(set_state, ui, |rusterm| {
+            rusterm.quick_tab_picker = None;
+            rusterm.select_workspace(ws_idx);
+            rusterm.open_session(session);
         });
     }
 }
@@ -4475,14 +4485,14 @@ pub(crate) fn pick_quick_tab_target(
 /// Creates a sibling git worktree from the Quick Tab Picker's "New worktree"
 /// input and opens a new tab in it.
 pub(crate) fn create_quick_tab_worktree((state, set_state): Shared, ui: &Ui) {
-    let info = state.with(|hangar| {
-        let picker = hangar.quick_tab_picker.as_ref()?;
-        let ws_idx = if picker.workspace_index < hangar.workspaces.len() {
+    let info = state.with(|rusterm| {
+        let picker = rusterm.quick_tab_picker.as_ref()?;
+        let ws_idx = if picker.workspace_index < rusterm.workspaces.len() {
             picker.workspace_index
         } else {
-            hangar.selected
+            rusterm.selected
         };
-        let ws_name = hangar
+        let ws_name = rusterm
             .workspaces
             .get(ws_idx)
             .map(|w| w.name.clone())
@@ -4499,8 +4509,8 @@ pub(crate) fn create_quick_tab_worktree((state, set_state): Shared, ui: &Ui) {
     };
     let name = raw_name.trim().to_owned();
     if name.is_empty() {
-        set_state.update(|hangar| {
-            if let Some(picker) = &mut hangar.quick_tab_picker {
+        set_state.update(|rusterm| {
+            if let Some(picker) = &mut rusterm.quick_tab_picker {
                 picker.error = Some("Worktree name must not be empty".to_owned());
             }
         });
@@ -4520,15 +4530,15 @@ pub(crate) fn create_quick_tab_worktree((state, set_state): Shared, ui: &Ui) {
                 Some(&ws_name),
                 state.with(|h| h.profile.binding()),
             );
-            show(set_state, ui, |hangar| {
-                hangar.quick_tab_picker = None;
-                hangar.select_workspace(ws_idx);
-                hangar.open_session(session);
+            show(set_state, ui, |rusterm| {
+                rusterm.quick_tab_picker = None;
+                rusterm.select_workspace(ws_idx);
+                rusterm.open_session(session);
             });
         }
         Err(err) => {
-            set_state.update(|hangar| {
-                if let Some(picker) = &mut hangar.quick_tab_picker {
+            set_state.update(|rusterm| {
+                if let Some(picker) = &mut rusterm.quick_tab_picker {
                     picker.error = Some(err);
                 }
             });
@@ -4597,18 +4607,18 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         }
         let mut closed_ctx = None;
         let mut empty = false;
-        set_state.update(|hangar| {
-            hangar.tab_menu = None;
-            let Some(workspace) = hangar.current() else {
+        set_state.update(|rusterm| {
+            rusterm.tab_menu = None;
+            let Some(workspace) = rusterm.current() else {
                 return;
             };
             let tab_index = index.unwrap_or(workspace.selected);
             let ws_name = workspace.name.clone();
             let ws_folder = workspace.folder.clone();
-            if let Some(session) = hangar.close_session(tab_index) {
+            if let Some(session) = rusterm.close_session(tab_index) {
                 closed_ctx = Some((ws_name, ws_folder, tab_index, session));
             }
-            empty = hangar.current().is_some_and(|w| w.sessions.is_empty());
+            empty = rusterm.current().is_some_and(|w| w.sessions.is_empty());
         });
         let Some((ws_name, ws_folder, tab_index, mut closed)) = closed_ctx else {
             return;
@@ -4626,8 +4636,8 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
             }
         }
         let mut evicted = None;
-        set_state.update(|hangar| {
-            evicted = hangar.push_closed_tab(ClosedTab {
+        set_state.update(|rusterm| {
+            evicted = rusterm.push_closed_tab(ClosedTab {
                 workspace_name: ws_name,
                 workspace_folder: ws_folder,
                 tab_index,
@@ -4648,9 +4658,9 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
                 state.with(|h| h.profile.binding()),
             )
         });
-        show(set_state, &ui, |hangar| {
+        show(set_state, &ui, |rusterm| {
             if let Some(session) = next {
-                hangar.open_session(session);
+                rusterm.open_session(session);
             }
         });
     })
@@ -4669,16 +4679,16 @@ pub(crate) struct ReopenedTab {
     pub(crate) checking: bool,
 }
 
-fn resolve_closed_tab_workspace(hangar: &Hangar, entry: &ClosedTab) -> usize {
+fn resolve_closed_tab_workspace(rusterm: &Rusterm, entry: &ClosedTab) -> usize {
     if let Some(folder) = entry.workspace_folder.as_deref() {
-        if let Some(pos) = hangar
+        if let Some(pos) = rusterm
             .workspaces
             .iter()
             .position(|w| w.folder.as_deref() == Some(folder) && w.name == entry.workspace_name)
         {
             return pos;
         }
-        if let Some(pos) = hangar
+        if let Some(pos) = rusterm
             .workspaces
             .iter()
             .position(|w| w.folder.as_deref() == Some(folder))
@@ -4686,16 +4696,16 @@ fn resolve_closed_tab_workspace(hangar: &Hangar, entry: &ClosedTab) -> usize {
             return pos;
         }
     }
-    if let Some(pos) = hangar
+    if let Some(pos) = rusterm
         .workspaces
         .iter()
         .position(|w| w.name == entry.workspace_name)
     {
         return pos;
     }
-    hangar
+    rusterm
         .selected
-        .min(hangar.workspaces.len().saturating_sub(1))
+        .min(rusterm.workspaces.len().saturating_sub(1))
 }
 
 /// Reopens the most recently closed tab across workspaces (LIFO):
@@ -4707,29 +4717,29 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
         sessions.reap_expired_parked(Instant::now());
     }
     let mut popped = None;
-    set_state.update(|hangar| {
-        if hangar.closed_tabs.is_empty() || hangar.workspaces.is_empty() {
+    set_state.update(|rusterm| {
+        if rusterm.closed_tabs.is_empty() || rusterm.workspaces.is_empty() {
             return;
         }
-        hangar.tab_list = false;
-        hangar.tab_menu = None;
-        hangar.workspace_menu = None;
-        hangar.workspace_sort_menu = false;
-        hangar.picker = None;
-        hangar.quick_tab_picker = None;
-        popped = hangar.closed_tabs.pop();
+        rusterm.tab_list = false;
+        rusterm.tab_menu = None;
+        rusterm.workspace_menu = None;
+        rusterm.workspace_sort_menu = false;
+        rusterm.picker = None;
+        rusterm.quick_tab_picker = None;
+        popped = rusterm.closed_tabs.pop();
     });
     let Some(mut entry) = popped else {
         return Err("no closed tabs to reopen".to_owned());
     };
 
     let (ws_idx, ws_name, ws_folder) = state
-        .with(|hangar| {
-            if hangar.workspaces.is_empty() {
+        .with(|rusterm| {
+            if rusterm.workspaces.is_empty() {
                 return None;
             }
-            let idx = resolve_closed_tab_workspace(hangar, &entry);
-            let ws = &hangar.workspaces[idx];
+            let idx = resolve_closed_tab_workspace(rusterm, &entry);
+            let ws = &rusterm.workspaces[idx];
             Some((idx, ws.name.clone(), ws.folder.clone()))
         })
         .ok_or_else(|| "no workspace available".to_owned())?;
@@ -4834,12 +4844,12 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
     let mut final_ws_name = ws_name.clone();
     let mut final_tab_idx = 0;
 
-    show(set_state, ui, |hangar| {
-        hangar.watch_for_writers(std::mem::take(&mut pending));
-        let seq = hangar.next_activity_seq();
+    show(set_state, ui, |rusterm| {
+        rusterm.watch_for_writers(std::mem::take(&mut pending));
+        let seq = rusterm.next_activity_seq();
         restored_session.last_active_seq = seq;
-        hangar.selected = ws_idx.min(hangar.workspaces.len().saturating_sub(1));
-        if let Some(ws) = hangar.current_mut() {
+        rusterm.selected = ws_idx.min(rusterm.workspaces.len().saturating_sub(1));
+        if let Some(ws) = rusterm.current_mut() {
             let insert_at = tab_index.clamp(ws.pinned_count(), ws.sessions.len());
             ws.sessions.insert(insert_at, restored_session);
             ws.selected = insert_at;
@@ -4847,9 +4857,9 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
             ws.apply_tab_sort();
             final_tab_idx = ws.selected;
         }
-        hangar.apply_workspace_sort();
-        final_ws_idx = hangar.selected;
-        final_ws_name = hangar
+        rusterm.apply_workspace_sort();
+        final_ws_idx = rusterm.selected;
+        final_ws_name = rusterm
             .workspaces
             .get(final_ws_idx)
             .map(|w| w.name.clone())
@@ -4881,14 +4891,14 @@ pub(crate) fn reopen_closed_tab(shared: Shared, ui: &Ui) -> Action {
 }
 
 /// Opens the right-click context menu for the tab at `index`.
-fn open_tab_menu(set_state: WriteSignal<Hangar>, index: usize, position: (f32, f32)) -> Action {
+fn open_tab_menu(set_state: WriteSignal<Rusterm>, index: usize, position: (f32, f32)) -> Action {
     action(move || {
-        set_state.update(|hangar| {
-            hangar.tab_list = false;
-            hangar.workspace_menu = None;
-            hangar.workspace_sort_menu = false;
-            hangar.picker = None;
-            hangar.tab_menu = Some(TabContextMenu { index, position });
+        set_state.update(|rusterm| {
+            rusterm.tab_list = false;
+            rusterm.workspace_menu = None;
+            rusterm.workspace_sort_menu = false;
+            rusterm.picker = None;
+            rusterm.tab_menu = Some(TabContextMenu { index, position });
         });
     })
 }
@@ -4896,20 +4906,20 @@ fn open_tab_menu(set_state: WriteSignal<Hangar>, index: usize, position: (f32, f
 /// Opens the App Settings dialog (`⌘,` / sidebar `Settings`).
 pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
     action(move || {
-        set_state.update(|hangar| {
-            hangar.tab_list = false;
-            hangar.tab_menu = None;
-            hangar.workspace_menu = None;
-            hangar.workspace_sort_menu = false;
-            hangar.picker = None;
-            hangar.tab_settings_open = false;
-            hangar.hive = None;
-            if !hangar.app_settings_open {
-                hangar.app_settings_open = true;
-                if let Some(results) = hangar.rush_results.clone() {
-                    hangar.rush_query += 1;
-                    let query = hangar.rush_query;
-                    hangar.rush_version = std::thread::Builder::new()
+        set_state.update(|rusterm| {
+            rusterm.tab_list = false;
+            rusterm.tab_menu = None;
+            rusterm.workspace_menu = None;
+            rusterm.workspace_sort_menu = false;
+            rusterm.picker = None;
+            rusterm.tab_settings_open = false;
+            rusterm.hive = None;
+            if !rusterm.app_settings_open {
+                rusterm.app_settings_open = true;
+                if let Some(results) = rusterm.rush_results.clone() {
+                    rusterm.rush_query += 1;
+                    let query = rusterm.rush_query;
+                    rusterm.rush_version = std::thread::Builder::new()
                         .name("rush version".into())
                         .spawn(move || {
                             results.send((query, build_info::rush_version()));
@@ -4924,28 +4934,28 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
 
 /// Closes the App Settings dialog and returns focus to the terminal.
 pub(crate) fn close_app_settings((state, set_state): Shared, ui: &Ui) {
-    set_state.update(|hangar| hangar.app_settings_open = false);
+    set_state.update(|rusterm| rusterm.app_settings_open = false);
     if let Some(sessions) = ui {
-        sessions.focus(state.with(Hangar::shown_live));
+        sessions.focus(state.with(Rusterm::shown_live));
     }
 }
 
-/// Updates the Global (App-level) Auto-Ask default (`On` / `Off`) and syncs to `hangard`.
+/// Updates the Global (App-level) Auto-Ask default (`On` / `Off`) and syncs to `rustermd`.
 pub(crate) fn set_global_auto_nudge((_, set_state): Shared, _ui: &Ui, enabled: bool) {
-    set_state.update(|hangar| {
-        hangar.features.auto_nudge = enabled;
+    set_state.update(|rusterm| {
+        rusterm.features.auto_nudge = enabled;
     });
 }
 
-/// Updates a Workspace's Auto-Ask override (`Inherit` / `On` / `Off`) and syncs to `hangard`.
+/// Updates a Workspace's Auto-Ask override (`Inherit` / `On` / `Off`) and syncs to `rustermd`.
 pub(crate) fn set_workspace_auto_nudge(
     (_, set_state): Shared,
     _ui: &Ui,
     ws_idx: usize,
     flag: FeatureFlag,
 ) {
-    set_state.update(|hangar| {
-        if let Some(ws) = hangar.workspaces.get_mut(ws_idx) {
+    set_state.update(|rusterm| {
+        if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
             ws.features.auto_nudge = flag;
         }
     });
@@ -4954,27 +4964,27 @@ pub(crate) fn set_workspace_auto_nudge(
 /// Opens the Tab Settings dialog for the active tab.
 pub(crate) fn open_tab_settings((_, set_state): Shared, _ui: &Ui) -> Action {
     action(move || {
-        set_state.update(|hangar| {
-            hangar.tab_list = false;
-            hangar.tab_menu = None;
-            hangar.workspace_menu = None;
-            hangar.workspace_sort_menu = false;
-            hangar.picker = None;
-            hangar.app_settings_open = false;
-            hangar.tab_settings_open = true;
+        set_state.update(|rusterm| {
+            rusterm.tab_list = false;
+            rusterm.tab_menu = None;
+            rusterm.workspace_menu = None;
+            rusterm.workspace_sort_menu = false;
+            rusterm.picker = None;
+            rusterm.app_settings_open = false;
+            rusterm.tab_settings_open = true;
         });
     })
 }
 
 /// Closes the Tab Settings dialog and returns focus to the terminal.
 pub(crate) fn close_tab_settings((state, set_state): Shared, ui: &Ui) {
-    set_state.update(|hangar| hangar.tab_settings_open = false);
+    set_state.update(|rusterm| rusterm.tab_settings_open = false);
     if let Some(sessions) = ui {
-        sessions.focus(state.with(Hangar::shown_live));
+        sessions.focus(state.with(Rusterm::shown_live));
     }
 }
 
-/// Updates a Tab's Auto-Ask override (`Inherit` / `On` / `Off`) and syncs to `hangard`.
+/// Updates a Tab's Auto-Ask override (`Inherit` / `On` / `Off`) and syncs to `rustermd`.
 pub(crate) fn set_tab_auto_nudge(
     (_, set_state): Shared,
     _ui: &Ui,
@@ -4982,8 +4992,8 @@ pub(crate) fn set_tab_auto_nudge(
     tab_idx: usize,
     flag: FeatureFlag,
 ) {
-    set_state.update(|hangar| {
-        if let Some(session) = hangar
+    set_state.update(|rusterm| {
+        if let Some(session) = rusterm
             .workspaces
             .get_mut(ws_idx)
             .and_then(|ws| ws.sessions.get_mut(tab_idx))
@@ -4997,8 +5007,8 @@ pub(crate) fn set_tab_auto_nudge(
 /// Dismisses the active tab's inline auto-nudge notice strip (#36).
 pub(crate) fn dismiss_auto_nudge_notice((_, set_state): Shared) -> Action {
     action(move || {
-        set_state.update(|hangar| {
-            if let Some(session) = hangar.current_mut().and_then(Workspace::current_mut) {
+        set_state.update(|rusterm| {
+            if let Some(session) = rusterm.current_mut().and_then(Workspace::current_mut) {
                 session.auto_nudge_notice = None;
             }
         });
@@ -5010,9 +5020,9 @@ pub(crate) fn dismiss_auto_nudge_notice((_, set_state): Shared) -> Action {
 fn close_tab_menu((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        set_state.update(|hangar| hangar.tab_menu = None);
+        set_state.update(|rusterm| rusterm.tab_menu = None);
         if let Some(sessions) = &ui {
-            sessions.focus(state.with(Hangar::shown_live));
+            sessions.focus(state.with(Rusterm::shown_live));
         }
     })
 }
@@ -5022,9 +5032,9 @@ fn close_tab_menu((state, set_state): Shared, ui: &Ui) -> Action {
 fn toggle_pin_tab((_, set_state): Shared, ui: &Ui, index: usize) -> Action {
     let ui = ui.clone();
     action(move || {
-        show(set_state, &ui, |hangar| {
-            hangar.tab_menu = None;
-            hangar.toggle_session_pinned(index);
+        show(set_state, &ui, |rusterm| {
+            rusterm.tab_menu = None;
+            rusterm.toggle_session_pinned(index);
         });
     })
 }
@@ -5033,10 +5043,10 @@ fn toggle_pin_tab((_, set_state): Shared, ui: &Ui, index: usize) -> Action {
 fn move_tab_at((_, set_state): Shared, ui: &Ui, index: usize, delta: isize) -> Action {
     let ui = ui.clone();
     action(move || {
-        show(set_state, &ui, |hangar| {
-            hangar.tab_menu = None;
-            let ws_idx = hangar.selected;
-            hangar.move_session(ws_idx, index, delta);
+        show(set_state, &ui, |rusterm| {
+            rusterm.tab_menu = None;
+            let ws_idx = rusterm.selected;
+            rusterm.move_session(ws_idx, index, delta);
         });
     })
 }
@@ -5045,11 +5055,11 @@ fn move_tab_at((_, set_state): Shared, ui: &Ui, index: usize, delta: isize) -> A
 pub(crate) fn move_selected_tab((_, set_state): Shared, ui: &Ui, delta: isize) -> Action {
     let ui = ui.clone();
     action(move || {
-        show(set_state, &ui, |hangar| {
-            let ws_idx = hangar.selected;
-            if let Some(ws) = hangar.workspaces.get(ws_idx) {
+        show(set_state, &ui, |rusterm| {
+            let ws_idx = rusterm.selected;
+            if let Some(ws) = rusterm.workspaces.get(ws_idx) {
                 let tab_idx = ws.selected;
-                hangar.move_session(ws_idx, tab_idx, delta);
+                rusterm.move_session(ws_idx, tab_idx, delta);
             }
         });
     })
@@ -5058,26 +5068,26 @@ pub(crate) fn move_selected_tab((_, set_state): Shared, ui: &Ui, delta: isize) -
 /// Sets the tab sort order for the currently selected workspace.
 fn set_current_tab_sort((_, set_state): Shared, order: SortOrder) -> Action {
     action(move || {
-        set_state.update(|hangar| {
-            let ws_idx = hangar.selected;
-            hangar.set_tab_sort(ws_idx, order);
+        set_state.update(|rusterm| {
+            let ws_idx = rusterm.selected;
+            rusterm.set_tab_sort(ws_idx, order);
         });
     })
 }
 
 /// Opens the right-click context menu for the workspace at `index`.
 fn open_workspace_menu(
-    set_state: WriteSignal<Hangar>,
+    set_state: WriteSignal<Rusterm>,
     index: usize,
     position: (f32, f32),
 ) -> Action {
     action(move || {
-        set_state.update(|hangar| {
-            hangar.tab_list = false;
-            hangar.tab_menu = None;
-            hangar.workspace_sort_menu = false;
-            hangar.picker = None;
-            hangar.workspace_menu = Some(WorkspaceContextMenu { index, position });
+        set_state.update(|rusterm| {
+            rusterm.tab_list = false;
+            rusterm.tab_menu = None;
+            rusterm.workspace_sort_menu = false;
+            rusterm.picker = None;
+            rusterm.workspace_menu = Some(WorkspaceContextMenu { index, position });
         });
     })
 }
@@ -5086,9 +5096,9 @@ fn open_workspace_menu(
 fn close_workspace_menu((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        set_state.update(|hangar| hangar.workspace_menu = None);
+        set_state.update(|rusterm| rusterm.workspace_menu = None);
         if let Some(sessions) = &ui {
-            sessions.focus(state.with(Hangar::shown_live));
+            sessions.focus(state.with(Rusterm::shown_live));
         }
     })
 }
@@ -5097,9 +5107,9 @@ fn close_workspace_menu((state, set_state): Shared, ui: &Ui) -> Action {
 fn toggle_pin_workspace((_, set_state): Shared, ui: &Ui, index: usize) -> Action {
     let ui = ui.clone();
     action(move || {
-        show(set_state, &ui, |hangar| {
-            hangar.workspace_menu = None;
-            hangar.toggle_workspace_pinned(index);
+        show(set_state, &ui, |rusterm| {
+            rusterm.workspace_menu = None;
+            rusterm.toggle_workspace_pinned(index);
         });
     })
 }
@@ -5109,10 +5119,10 @@ fn move_workspace_at((_, set_state): Shared, ui: &Ui, index: usize, delta: isize
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
-        set_state.update(|hangar| {
-            hangar.workspace_menu = None;
-            hangar.move_workspace(index, delta);
-            shown = hangar.shown_live();
+        set_state.update(|rusterm| {
+            rusterm.workspace_menu = None;
+            rusterm.move_workspace(index, delta);
+            shown = rusterm.shown_live();
         });
         if let Some(sessions) = &ui {
             sessions.focus(shown);
@@ -5123,12 +5133,12 @@ fn move_workspace_at((_, set_state): Shared, ui: &Ui, index: usize, delta: isize
 /// Toggles the sidebar workspace sort popover menu.
 fn toggle_workspace_sort_menu((_, set_state): Shared) -> Action {
     action(move || {
-        set_state.update(|hangar| {
-            hangar.tab_list = false;
-            hangar.tab_menu = None;
-            hangar.workspace_menu = None;
-            hangar.picker = None;
-            hangar.workspace_sort_menu = !hangar.workspace_sort_menu;
+        set_state.update(|rusterm| {
+            rusterm.tab_list = false;
+            rusterm.tab_menu = None;
+            rusterm.workspace_menu = None;
+            rusterm.picker = None;
+            rusterm.workspace_sort_menu = !rusterm.workspace_sort_menu;
         });
     })
 }
@@ -5137,9 +5147,9 @@ fn toggle_workspace_sort_menu((_, set_state): Shared) -> Action {
 fn close_workspace_sort_menu((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        set_state.update(|hangar| hangar.workspace_sort_menu = false);
+        set_state.update(|rusterm| rusterm.workspace_sort_menu = false);
         if let Some(sessions) = &ui {
-            sessions.focus(state.with(Hangar::shown_live));
+            sessions.focus(state.with(Rusterm::shown_live));
         }
     })
 }
@@ -5149,10 +5159,10 @@ fn set_workspace_sort_action((_, set_state): Shared, ui: &Ui, order: SortOrder) 
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
-        set_state.update(|hangar| {
-            hangar.workspace_sort_menu = false;
-            hangar.set_workspace_sort(order);
-            shown = hangar.shown_live();
+        set_state.update(|rusterm| {
+            rusterm.workspace_sort_menu = false;
+            rusterm.set_workspace_sort(order);
+            shown = rusterm.shown_live();
         });
         if let Some(sessions) = &ui {
             sessions.focus(shown);
@@ -5165,9 +5175,9 @@ fn set_workspace_sort_action((_, set_state): Shared, ui: &Ui, order: SortOrder) 
 fn close_tab_list((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        set_state.update(|hangar| hangar.tab_list = false);
+        set_state.update(|rusterm| rusterm.tab_list = false);
         if let Some(sessions) = &ui {
-            sessions.focus(state.with(Hangar::shown_live));
+            sessions.focus(state.with(Rusterm::shown_live));
         }
     })
 }
@@ -5176,16 +5186,16 @@ fn close_tab_list((state, set_state): Shared, ui: &Ui) -> Action {
 fn toggle_picker((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        let is_open = state.with(|hangar| hangar.picker.is_some());
+        let is_open = state.with(|rusterm| rusterm.picker.is_some());
         if is_open {
             close_picker((state, set_state), &ui);
         } else {
-            set_state.update(|hangar| {
-                hangar.tab_list = false;
-                hangar.tab_menu = None;
-                hangar.workspace_menu = None;
-                hangar.workspace_sort_menu = false;
-                hangar.picker = Some(picker::Picker::default());
+            set_state.update(|rusterm| {
+                rusterm.tab_list = false;
+                rusterm.tab_menu = None;
+                rusterm.workspace_menu = None;
+                rusterm.workspace_sort_menu = false;
+                rusterm.picker = Some(picker::Picker::default());
             });
         }
     })
@@ -5194,9 +5204,9 @@ fn toggle_picker((state, set_state): Shared, ui: &Ui) -> Action {
 /// Closes the "Go to tab" modal and returns keyboard focus to the terminal.
 pub(crate) fn close_picker((_, set_state): Shared, ui: &Ui) {
     let mut shown = None;
-    set_state.update(|hangar| {
-        hangar.picker = None;
-        shown = hangar.shown_live();
+    set_state.update(|rusterm| {
+        rusterm.picker = None;
+        shown = rusterm.shown_live();
     });
     if let Some(sessions) = ui {
         sessions.focus(shown);
@@ -5206,12 +5216,12 @@ pub(crate) fn close_picker((_, set_state): Shared, ui: &Ui) {
 /// Moves the chosen row in the "Go to tab" modal and scrolls it into view.
 pub(crate) fn step_picker((_, set_state): Shared, ui: &Ui, forward: bool) {
     let mut target = None;
-    set_state.update(|hangar| {
-        let count = hangar
+    set_state.update(|rusterm| {
+        let count = rusterm
             .picker
             .as_ref()
-            .map_or(0, |p| p.matches(&hangar.workspaces).len());
-        if let Some(picker) = &mut hangar.picker {
+            .map_or(0, |p| p.matches(&rusterm.workspaces).len());
+        if let Some(picker) = &mut rusterm.picker {
             picker.step(count, forward);
             target = picker.selected_index(count);
         }
@@ -5223,9 +5233,9 @@ pub(crate) fn step_picker((_, set_state): Shared, ui: &Ui, forward: bool) {
 
 /// Confirms the chosen row in the "Go to tab" modal.
 pub(crate) fn confirm_picker((state, set_state): Shared, ui: &Ui) {
-    let selected = state.with(|hangar| {
-        let picker = hangar.picker.as_ref()?;
-        let matches = picker.matches(&hangar.workspaces);
+    let selected = state.with(|rusterm| {
+        let picker = rusterm.picker.as_ref()?;
+        let matches = picker.matches(&rusterm.workspaces);
         let index = picker.selected_index(matches.len())?;
         let m = &matches[index];
         Some((m.workspace_index, m.session_index))
@@ -5242,10 +5252,10 @@ pub(crate) fn select_picker_match(
     workspace_index: usize,
     session_index: usize,
 ) {
-    show(set_state, ui, |hangar| {
-        hangar.picker = None;
-        hangar.select_workspace(workspace_index);
-        hangar.select_session(session_index);
+    show(set_state, ui, |rusterm| {
+        rusterm.picker = None;
+        rusterm.select_workspace(workspace_index);
+        rusterm.select_session(session_index);
     });
 }
 
@@ -5259,11 +5269,11 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
         // A shell that did not start is tried again where it was to start.
         let (folder, ws_name) = match sessions.tab(id) {
             Some(Tab::Failed(_)) => {
-                state.with(|hangar| (hangar.path_of(id), hangar.workspace_name_of(id)))
+                state.with(|rusterm| (rusterm.path_of(id), rusterm.workspace_name_of(id)))
             }
-            _ => state.with(|hangar| (hangar.folder_of(id), hangar.workspace_name_of(id))),
+            _ => state.with(|rusterm| (rusterm.folder_of(id), rusterm.workspace_name_of(id))),
         };
-        let tab = state.with(|hangar| hangar.tab_id_of(id));
+        let tab = state.with(|rusterm| rusterm.tab_id_of(id));
         sessions.close(id);
         let binding = state.with(|h| {
             let mut b = h.profile.binding();
@@ -5279,8 +5289,8 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             true,
             &binding,
         );
-        show(set_state, &ui, |hangar| {
-            if let Some(session) = hangar.live_session(id) {
+        show(set_state, &ui, |rusterm| {
+            if let Some(session) = rusterm.live_session(id) {
                 let pinned = session.pinned;
                 let features = session.features;
                 *session = next;
@@ -5297,11 +5307,11 @@ fn set_inspector((_, set_state): Shared, ui: &Ui, open: Option<bool>) -> Action 
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
-        set_state.update(|hangar| {
-            if hangar.inspector_fits() {
-                hangar.inspector_open = open.unwrap_or(!hangar.inspector_open);
+        set_state.update(|rusterm| {
+            if rusterm.inspector_fits() {
+                rusterm.inspector_open = open.unwrap_or(!rusterm.inspector_open);
             }
-            shown = hangar.shown_live();
+            shown = rusterm.shown_live();
         });
         if let Some(sessions) = &ui {
             sessions.focus(shown);
@@ -5323,11 +5333,11 @@ fn toggle_telemetry((state, set_state): Shared, ui: &Ui) -> Action {
     action(move || {
         let mut open = false;
         let mut shown = None;
-        set_state.update(|hangar| {
-            hangar.telemetry_open = !hangar.telemetry_open;
-            hangar.telemetry_scroll = 0;
-            open = hangar.telemetry_open;
-            shown = hangar.shown_live();
+        set_state.update(|rusterm| {
+            rusterm.telemetry_open = !rusterm.telemetry_open;
+            rusterm.telemetry_scroll = 0;
+            open = rusterm.telemetry_open;
+            shown = rusterm.shown_live();
         });
         if let Some(sessions) = &ui {
             sessions.set_telemetry_open(open);
@@ -5344,9 +5354,9 @@ pub(crate) fn close_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
-        set_state.update(|hangar| {
-            hangar.telemetry_open = false;
-            shown = hangar.shown_live();
+        set_state.update(|rusterm| {
+            rusterm.telemetry_open = false;
+            shown = rusterm.shown_live();
         });
         if let Some(sessions) = &ui {
             sessions.set_telemetry_open(false);
@@ -5360,8 +5370,8 @@ fn adjust_gate((_, set_state): Shared, ui: &Ui, delta: i32) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut next_limit = None;
-        set_state.update(|hangar| {
-            let snap = hangar.telemetry.get_or_insert_with(Default::default);
+        set_state.update(|rusterm| {
+            let snap = rusterm.telemetry.get_or_insert_with(Default::default);
             let current = snap.gate_limit.max(1) as i32;
             let updated = (current + delta).clamp(1, 64) as usize;
             snap.gate_limit = updated;
@@ -5378,8 +5388,8 @@ fn toggle_debug_trace((_, set_state): Shared, ui: &Ui, session_id: String) -> Ac
     let ui = ui.clone();
     action(move || {
         let mut next_enabled = false;
-        set_state.update(|hangar| {
-            let snap = hangar.telemetry.get_or_insert_with(Default::default);
+        set_state.update(|rusterm| {
+            let snap = rusterm.telemetry.get_or_insert_with(Default::default);
             if let Some(entry) = snap.sessions.iter_mut().find(|s| s.id == session_id) {
                 entry.debug_trace = !entry.debug_trace;
                 next_enabled = entry.debug_trace;
@@ -5403,8 +5413,8 @@ fn toggle_debug_trace((_, set_state): Shared, ui: &Ui, session_id: String) -> Ac
 fn reset_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        set_state.update(|hangar| {
-            if let Some(snap) = &mut hangar.telemetry {
+        set_state.update(|rusterm| {
+            if let Some(snap) = &mut rusterm.telemetry {
                 snap.total_calls = 0;
                 snap.rush_inproc_calls = 0;
                 snap.rush_daemon_calls = 0;
@@ -5422,7 +5432,7 @@ fn reset_telemetry((_, set_state): Shared, ui: &Ui) -> Action {
                 snap.top_forms.clear();
                 snap.top_fallbacks.clear();
             }
-            hangar.telemetry_scroll = 0;
+            rusterm.telemetry_scroll = 0;
         });
         if let Some(sessions) = &ui {
             sessions.reset_stats();
@@ -5435,10 +5445,10 @@ pub(crate) fn move_selected_workspace((_, set_state): Shared, ui: &Ui, delta: is
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
-        set_state.update(|hangar| {
-            let index = hangar.selected;
-            hangar.move_workspace(index, delta);
-            shown = hangar.shown_live();
+        set_state.update(|rusterm| {
+            let index = rusterm.selected;
+            rusterm.move_workspace(index, delta);
+            shown = rusterm.shown_live();
         });
         if let Some(sessions) = &ui {
             sessions.focus(shown);
@@ -5462,23 +5472,23 @@ pub(crate) fn request_close_workspace_at(
 ) -> Action {
     let ui = ui.clone();
     action(move || {
-        let decision = state.with(|hangar| {
-            let index = target_index.unwrap_or(hangar.selected);
-            let workspace = hangar.workspaces.get(index)?;
+        let decision = state.with(|rusterm| {
+            let index = target_index.unwrap_or(rusterm.selected);
+            let workspace = rusterm.workspaces.get(index)?;
             if workspace.pinned {
                 return None;
             }
             Some((index, workspace.active_count() > 0))
         });
-        set_state.update(|hangar| {
-            hangar.workspace_menu = None;
+        set_state.update(|rusterm| {
+            rusterm.workspace_menu = None;
         });
         let Some((index, has_active)) = decision else {
             return;
         };
         if has_active {
-            set_state.update(|hangar| {
-                hangar.close_confirm = Some(index);
+            set_state.update(|rusterm| {
+                rusterm.close_confirm = Some(index);
             });
         } else {
             perform_close_workspace(set_state, &ui, index);
@@ -5489,9 +5499,9 @@ pub(crate) fn request_close_workspace_at(
 /// Cancels the close-workspace confirmation dialog.
 pub(crate) fn cancel_close_workspace((_, set_state): Shared, ui: &Ui) {
     let mut shown = None;
-    set_state.update(|hangar| {
-        hangar.close_confirm = None;
-        shown = hangar.shown_live();
+    set_state.update(|rusterm| {
+        rusterm.close_confirm = None;
+        shown = rusterm.shown_live();
     });
     if let Some(sessions) = ui {
         sessions.focus(shown);
@@ -5500,16 +5510,16 @@ pub(crate) fn cancel_close_workspace((_, set_state): Shared, ui: &Ui) {
 
 /// Confirms closing the workspace pending confirmation.
 pub(crate) fn confirm_close_workspace((state, set_state): Shared, ui: &Ui) {
-    let Some(index) = state.with(|hangar| hangar.close_confirm) else {
+    let Some(index) = state.with(|rusterm| rusterm.close_confirm) else {
         return;
     };
     perform_close_workspace(set_state, ui, index);
 }
 
-fn perform_close_workspace(set_state: WriteSignal<Hangar>, ui: &Ui, index: usize) {
+fn perform_close_workspace(set_state: WriteSignal<Rusterm>, ui: &Ui, index: usize) {
     let mut to_close = Vec::new();
-    set_state.update(|hangar| {
-        to_close = hangar.close_workspace(index);
+    set_state.update(|rusterm| {
+        to_close = rusterm.close_workspace(index);
     });
     if let Some(sessions) = ui {
         for id in to_close {
@@ -5528,15 +5538,15 @@ fn open_search((_, set_state): Shared, ui: &Ui, focus: &FocusQueue) -> Action {
         let mut query = String::new();
         let mut shown = None;
         let mut telemetry_open = false;
-        set_state.update(|hangar| {
-            hangar.search_open = true;
-            query.clone_from(&hangar.search_query);
-            shown = hangar.shown_live();
-            telemetry_open = hangar.telemetry_open;
+        set_state.update(|rusterm| {
+            rusterm.search_open = true;
+            query.clone_from(&rusterm.search_query);
+            shown = rusterm.shown_live();
+            telemetry_open = rusterm.telemetry_open;
         });
         if let Some(live) = ui.as_ref().and_then(|s| shown.and_then(|id| s.live(id))) {
             let matched = live.set_search(&query);
-            set_state.update(|hangar| hangar.search_match = matched);
+            set_state.update(|rusterm| rusterm.search_match = matched);
         }
         if !telemetry_open {
             focus_node(&focus, "terminal-search-input");
@@ -5547,16 +5557,16 @@ fn open_search((_, set_state): Shared, ui: &Ui, focus: &FocusQueue) -> Action {
 /// Updates the terminal search query and runs `set_search` on the current tab.
 pub(crate) fn update_search_query((_, set_state): Shared, ui: &Ui, text: String) {
     let mut shown = None;
-    set_state.update(|hangar| {
-        hangar.search_query.clone_from(&text);
-        shown = hangar.shown_live();
+    set_state.update(|rusterm| {
+        rusterm.search_query.clone_from(&text);
+        shown = rusterm.shown_live();
         if text.is_empty() {
-            hangar.search_match = (0, 0);
+            rusterm.search_match = (0, 0);
         }
     });
     if let Some(live) = ui.as_ref().and_then(|s| shown.and_then(|id| s.live(id))) {
         let matched = live.set_search(&text);
-        set_state.update(|hangar| hangar.search_match = matched);
+        set_state.update(|rusterm| rusterm.search_match = matched);
     }
 }
 
@@ -5565,13 +5575,13 @@ pub(crate) fn update_search_query((_, set_state): Shared, ui: &Ui, text: String)
 pub(crate) fn step_search((state, set_state): Shared, ui: &Ui, forward: bool) -> Action {
     let ui = ui.clone();
     action(move || {
-        let (open, shown) = state.with(|hangar| (hangar.search_open, hangar.shown_live()));
+        let (open, shown) = state.with(|rusterm| (rusterm.search_open, rusterm.shown_live()));
         if !open {
             return;
         }
         if let Some(live) = ui.as_ref().and_then(|s| shown.and_then(|id| s.live(id))) {
             let matched = live.step_search(forward);
-            set_state.update(|hangar| hangar.search_match = matched);
+            set_state.update(|rusterm| rusterm.search_match = matched);
         }
     })
 }
@@ -5582,10 +5592,10 @@ pub(crate) fn close_search((_, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
-        set_state.update(|hangar| {
-            hangar.search_open = false;
-            hangar.search_match = (0, 0);
-            shown = hangar.shown_live();
+        set_state.update(|rusterm| {
+            rusterm.search_open = false;
+            rusterm.search_match = (0, 0);
+            shown = rusterm.shown_live();
         });
         if let Some(sessions) = &ui {
             if let Some(live) = shown.and_then(|id| sessions.live(id)) {
@@ -5598,12 +5608,12 @@ pub(crate) fn close_search((_, set_state): Shared, ui: &Ui) -> Action {
 
 /// Adjusts terminal font size (`zoom_in`, `zoom_out`, or `zoom_reset`) and
 /// applies it to all live tabs.
-fn apply_zoom((_, set_state): Shared, ui: &Ui, apply: fn(&mut Hangar) -> f32) -> Action {
+fn apply_zoom((_, set_state): Shared, ui: &Ui, apply: fn(&mut Rusterm) -> f32) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut size = FONT_SIZE_DEFAULT;
-        set_state.update(|hangar| {
-            size = apply(hangar);
+        set_state.update(|rusterm| {
+            size = apply(rusterm);
         });
         if let Some(sessions) = &ui {
             sessions.set_font_size(size);
@@ -5615,18 +5625,18 @@ fn apply_zoom((_, set_state): Shared, ui: &Ui, apply: fn(&mut Hangar) -> f32) ->
 fn clear_terminal((state, set_state): Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        let (shown, search_open, query) = state.with(|hangar| {
+        let (shown, search_open, query) = state.with(|rusterm| {
             (
-                hangar.shown_live(),
-                hangar.search_open,
-                hangar.search_query.clone(),
+                rusterm.shown_live(),
+                rusterm.search_open,
+                rusterm.search_query.clone(),
             )
         });
         if let Some(live) = ui.as_ref().and_then(|s| shown.and_then(|id| s.live(id))) {
             live.clear_scrollback();
             if search_open {
                 let matched = live.set_search(&query);
-                set_state.update(|hangar| hangar.search_match = matched);
+                set_state.update(|rusterm| rusterm.search_match = matched);
             }
         }
     })
@@ -5635,8 +5645,8 @@ fn clear_terminal((state, set_state): Shared, ui: &Ui) -> Action {
 /// The keys of the window. Command and a digit selects a workspace; Command
 /// and an arrow, or Command, Shift and a bracket, moves between tabs.
 fn shortcuts(
-    state: ReadSignal<Hangar>,
-    set_state: WriteSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
+    set_state: WriteSignal<Rusterm>,
     ui: &Ui,
     focus: &FocusQueue,
 ) -> Vec<Shortcut<Action>> {
@@ -5653,7 +5663,7 @@ fn shortcuts(
         ..command
     };
     let key = |text: &str| Key::Character(text.to_owned());
-    let to = |apply: fn(&mut Hangar)| select(set_state, ui, apply);
+    let to = |apply: fn(&mut Rusterm)| select(set_state, ui, apply);
     let shared = (state, set_state);
     // The tabs are behind the report: a key would change what nobody sees.
     if state.with(|h| h.arrived.is_some()) {
@@ -5685,9 +5695,9 @@ fn shortcuts(
         ];
     }
     let mut shortcuts = vec![
-        Shortcut::new(key("j"), command, to(Hangar::select_next_waiting)),
-        Shortcut::new(key("j"), command_shift, to(Hangar::select_waiting_any)),
-        Shortcut::new(key("J"), command_shift, to(Hangar::select_waiting_any)),
+        Shortcut::new(key("j"), command, to(Rusterm::select_next_waiting)),
+        Shortcut::new(key("j"), command_shift, to(Rusterm::select_waiting_any)),
+        Shortcut::new(key("J"), command_shift, to(Rusterm::select_waiting_any)),
         Shortcut::new(key("p"), command, toggle_picker(shared, ui)),
         Shortcut::new(key("t"), command, open_tab(shared, ui)),
         Shortcut::new(key("t"), command_shift, reopen_closed_tab(shared, ui)),
@@ -5699,33 +5709,33 @@ fn shortcuts(
         Shortcut::new(key("g"), command, step_search(shared, ui, true)),
         Shortcut::new(key("g"), command_shift, step_search(shared, ui, false)),
         Shortcut::new(key("G"), command_shift, step_search(shared, ui, false)),
-        Shortcut::new(key("="), command, apply_zoom(shared, ui, Hangar::zoom_in)),
-        Shortcut::new(key("+"), command, apply_zoom(shared, ui, Hangar::zoom_in)),
+        Shortcut::new(key("="), command, apply_zoom(shared, ui, Rusterm::zoom_in)),
+        Shortcut::new(key("+"), command, apply_zoom(shared, ui, Rusterm::zoom_in)),
         Shortcut::new(
             key("="),
             command_shift,
-            apply_zoom(shared, ui, Hangar::zoom_in),
+            apply_zoom(shared, ui, Rusterm::zoom_in),
         ),
         Shortcut::new(
             key("+"),
             command_shift,
-            apply_zoom(shared, ui, Hangar::zoom_in),
+            apply_zoom(shared, ui, Rusterm::zoom_in),
         ),
-        Shortcut::new(key("-"), command, apply_zoom(shared, ui, Hangar::zoom_out)),
+        Shortcut::new(key("-"), command, apply_zoom(shared, ui, Rusterm::zoom_out)),
         Shortcut::new(
             key("0"),
             command,
-            apply_zoom(shared, ui, Hangar::zoom_reset),
+            apply_zoom(shared, ui, Rusterm::zoom_reset),
         ),
         Shortcut::new(key("k"), command, clear_terminal(shared, ui)),
         Shortcut::new(key(","), command, open_app_settings(shared, ui)),
         Shortcut::new(key("i"), command, toggle_inspector(shared, ui)),
         Shortcut::new(key("m"), command_shift, toggle_telemetry(shared, ui)),
         Shortcut::new(key("M"), command_shift, toggle_telemetry(shared, ui)),
-        Shortcut::new(Key::ArrowLeft, command, to(Hangar::previous_tab)),
-        Shortcut::new(Key::ArrowRight, command, to(Hangar::next_tab)),
-        Shortcut::new(Key::ArrowUp, command, to(Hangar::previous_workspace)),
-        Shortcut::new(Key::ArrowDown, command, to(Hangar::next_workspace)),
+        Shortcut::new(Key::ArrowLeft, command, to(Rusterm::previous_tab)),
+        Shortcut::new(Key::ArrowRight, command, to(Rusterm::next_tab)),
+        Shortcut::new(Key::ArrowUp, command, to(Rusterm::previous_workspace)),
+        Shortcut::new(Key::ArrowDown, command, to(Rusterm::next_workspace)),
         Shortcut::new(
             Key::ArrowLeft,
             command_shift,
@@ -5759,26 +5769,28 @@ fn shortcuts(
         shortcuts.push(Shortcut::new(
             key(previous),
             command_shift,
-            to(Hangar::previous_tab),
+            to(Rusterm::previous_tab),
         ));
         shortcuts.push(Shortcut::new(
             key(next),
             command_shift,
-            to(Hangar::next_tab),
+            to(Rusterm::next_tab),
         ));
     }
     // Fallback when focus is outside a text field. The terminal's own
     // hidden IME field handles clipboard chords in Live::input_view.
     // Not while the session name field has the chord.
-    if state.with(|hangar| {
-        !hangar.has_modal_open() && !hangar.search_open && !hangar.shell_panel.chord_in_field.take()
+    if state.with(|rusterm| {
+        !rusterm.has_modal_open()
+            && !rusterm.search_open
+            && !rusterm.shell_panel.chord_in_field.take()
     }) {
         let ui_copy = ui.clone();
         shortcuts.push(Shortcut::new(
             key("c"),
             command,
             action(move || {
-                if let (Some(sessions), Some(id)) = (&ui_copy, state.with(Hangar::shown_live)) {
+                if let (Some(sessions), Some(id)) = (&ui_copy, state.with(Rusterm::shown_live)) {
                     if let Some(live) = sessions.live(id) {
                         live.copy();
                     }
@@ -5790,7 +5802,7 @@ fn shortcuts(
             key("v"),
             command,
             action(move || {
-                if let (Some(sessions), Some(id)) = (&ui_paste, state.with(Hangar::shown_live)) {
+                if let (Some(sessions), Some(id)) = (&ui_paste, state.with(Rusterm::shown_live)) {
                     if let Some(live) = sessions.live(id) {
                         live.paste();
                     }
@@ -5801,20 +5813,20 @@ fn shortcuts(
     // Only bind Escape as an application shortcut when a non-modal overlay
     // (telemetry or search bar) is open and no modal dialog is active; when a
     // modal dialog is open, Escape must pass through to Surface's Event::Cancel.
-    if state
-        .with(|hangar| !hangar.has_modal_open() && (hangar.telemetry_open || hangar.search_open))
-    {
+    if state.with(|rusterm| {
+        !rusterm.has_modal_open() && (rusterm.telemetry_open || rusterm.search_open)
+    }) {
         let ui = ui.clone();
         shortcuts.push(Shortcut::new(
             Key::Escape,
             Modifiers::default(),
             action(move || {
-                let (close_telemetry_now, close_search_now) = state.with(|hangar| {
-                    if hangar.has_modal_open() {
+                let (close_telemetry_now, close_search_now) = state.with(|rusterm| {
+                    if rusterm.has_modal_open() {
                         (false, false)
-                    } else if hangar.telemetry_open {
+                    } else if rusterm.telemetry_open {
                         (true, false)
-                    } else if hangar.search_open {
+                    } else if rusterm.search_open {
                         (false, true)
                     } else {
                         (false, false)
@@ -5822,9 +5834,9 @@ fn shortcuts(
                 });
                 if close_telemetry_now {
                     let mut shown = None;
-                    set_state.update(|hangar| {
-                        hangar.telemetry_open = false;
-                        shown = hangar.shown_live();
+                    set_state.update(|rusterm| {
+                        rusterm.telemetry_open = false;
+                        shown = rusterm.shown_live();
                     });
                     if let Some(sessions) = &ui {
                         sessions.set_telemetry_open(false);
@@ -5832,10 +5844,10 @@ fn shortcuts(
                     }
                 } else if close_search_now {
                     let mut shown = None;
-                    set_state.update(|hangar| {
-                        hangar.search_open = false;
-                        hangar.search_match = (0, 0);
-                        shown = hangar.shown_live();
+                    set_state.update(|rusterm| {
+                        rusterm.search_open = false;
+                        rusterm.search_match = (0, 0);
+                        shown = rusterm.shown_live();
                     });
                     if let Some(sessions) = &ui {
                         if let Some(live) = shown.and_then(|id| sessions.live(id)) {
@@ -5920,12 +5932,12 @@ fn handle_control_request(
 }
 
 /// The profile of the tab that `params` name by its stable id.
-fn named_profile(hangar: &Hangar, params: &serde_json::Value) -> Option<usize> {
+fn named_profile(rusterm: &Rusterm, params: &serde_json::Value) -> Option<usize> {
     ["session_id", "target", "to"].iter().find_map(|key| {
         let TabRef::Id(id) = TabRef::parse(params.get(key)?.as_str()?.trim())? else {
             return None;
         };
-        hangar.profiles.iter().position(|profile| {
+        rusterm.profiles.iter().position(|profile| {
             profile
                 .workspaces
                 .iter()
@@ -5970,7 +5982,7 @@ fn scoped_control(
     }
     // Focusing a tab shows it, so the window goes to its profile.
     if method == "tab.focus" && params.get("_caller").is_none() {
-        if shared.0.with(Hangar::has_modal_open) {
+        if shared.0.with(Rusterm::has_modal_open) {
             return Err("Close the current dialog before switching profiles".to_owned());
         }
         show(shared.1, &Some(sessions.clone()), |h| {
@@ -5984,7 +5996,7 @@ fn scoped_control(
         let result = dispatch_control(shared, sessions, method, params);
         shared.1.update(|h| h.profile_index = current);
         sessions.background_request.set(false);
-        sessions.show(shared.0.with(Hangar::shown_live));
+        sessions.show(shared.0.with(Rusterm::shown_live));
         result
     })
 }
@@ -6076,8 +6088,8 @@ fn dispatch_control(
 }
 
 /// The place of the tab with the stable id `id`.
-fn find_tab(hangar: &Hangar, id: &str) -> Option<(usize, usize)> {
-    hangar
+fn find_tab(rusterm: &Rusterm, id: &str) -> Option<(usize, usize)> {
+    rusterm
         .workspaces
         .iter()
         .enumerate()
@@ -6119,9 +6131,9 @@ fn resolve_tab_refs(
             _ => continue,
         };
         let (ws_idx, tab_idx, live) = state
-            .with(|hangar| {
-                let (ws_idx, tab_idx) = find_tab(hangar, &id)?;
-                let live = hangar.workspaces[ws_idx].sessions[tab_idx].live;
+            .with(|rusterm| {
+                let (ws_idx, tab_idx) = find_tab(rusterm, &id)?;
+                let live = rusterm.workspaces[ws_idx].sessions[tab_idx].live;
                 Some((ws_idx, tab_idx, live))
             })
             .ok_or_else(|| format!("no tab with id {id}"))?;
@@ -6131,10 +6143,10 @@ fn resolve_tab_refs(
             // It has no messages, and reading them starts nothing.
             None if method == "msg.history" => SessionId::MAX,
             None => {
-                let (path, ws_name, binding) = state.with(|hangar| {
-                    let ws = &hangar.workspaces[ws_idx];
+                let (path, ws_name, binding) = state.with(|rusterm| {
+                    let ws = &rusterm.workspaces[ws_idx];
                     let tab = &ws.sessions[tab_idx];
-                    let mut binding = hangar.profile.binding();
+                    let mut binding = rusterm.profile.binding();
                     binding.auth_source = tab.auth_source;
                     (tab.path.clone(), ws.name.clone(), binding)
                 });
@@ -6143,11 +6155,11 @@ fn resolve_tab_refs(
                 let number = started
                     .live
                     .ok_or_else(|| "failed to start the tab".to_owned())?;
-                set_state.update(|hangar| {
-                    let slot = &mut hangar.workspaces[ws_idx].sessions[tab_idx];
+                set_state.update(|rusterm| {
+                    let slot = &mut rusterm.workspaces[ws_idx].sessions[tab_idx];
                     apply_started_session(slot, started);
                 });
-                let (global, map) = state.with(Hangar::auto_nudge_sync_payload);
+                let (global, map) = state.with(Rusterm::auto_nudge_sync_payload);
                 sessions.sync_auto_nudge(global, map);
                 number
             }
@@ -6183,8 +6195,8 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn workspace_info_json(hangar: &Hangar, index: usize) -> Option<serde_json::Value> {
-    let ws = hangar.workspaces.get(index)?;
+fn workspace_info_json(rusterm: &Rusterm, index: usize) -> Option<serde_json::Value> {
+    let ws = rusterm.workspaces.get(index)?;
     let kind = ws
         .folder
         .as_deref()
@@ -6192,9 +6204,9 @@ fn workspace_info_json(hangar: &Hangar, index: usize) -> Option<serde_json::Valu
     Some(serde_json::json!({
         "index": index,
         "name": ws.name,
-        "profile_id":hangar.profile.id,
+        "profile_id":rusterm.profile.id,
         "folder": ws.folder.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        "selected": hangar.selected == index,
+        "selected": rusterm.selected == index,
         "pinned": ws.pinned,
         "tab_sort": ws.tab_sort.as_str(),
         "auto_nudge": ws.features.auto_nudge.as_str(),
@@ -6209,14 +6221,14 @@ fn workspace_info_json(hangar: &Hangar, index: usize) -> Option<serde_json::Valu
 }
 
 fn tab_info_json(
-    hangar: &Hangar,
+    rusterm: &Rusterm,
     sessions: &Sessions,
     ws_idx: usize,
     tab_idx: usize,
 ) -> Option<serde_json::Value> {
-    let ws = hangar.workspaces.get(ws_idx)?;
+    let ws = rusterm.workspaces.get(ws_idx)?;
     let session = ws.sessions.get(tab_idx)?;
-    let active = hangar.selected == ws_idx && ws.selected == tab_idx;
+    let active = rusterm.selected == ws_idx && ws.selected == tab_idx;
 
     let (
         path,
@@ -6278,10 +6290,10 @@ fn tab_info_json(
         }
     };
 
-    let (auto_nudge_effective, auto_nudge_source) = hangar.resolve_auto_nudge(ws_idx, tab_idx);
+    let (auto_nudge_effective, auto_nudge_source) = rusterm.resolve_auto_nudge(ws_idx, tab_idx);
     Some(serde_json::json!({
         "session_id": session.live,
-        "profile_id":hangar.profile.id,
+        "profile_id":rusterm.profile.id,
         "auth_source":session.auth_source,
         "tab_id": session.tab_id,
         "workspace": ws.name,
@@ -6307,27 +6319,27 @@ fn tab_info_json(
 }
 
 fn resolve_workspace_index(
-    hangar: &Hangar,
+    rusterm: &Rusterm,
     selector: Option<&serde_json::Value>,
 ) -> Result<usize, String> {
     let Some(val) = selector.filter(|v| !v.is_null()) else {
-        return (hangar.selected < hangar.workspaces.len())
-            .then_some(hangar.selected)
+        return (rusterm.selected < rusterm.workspaces.len())
+            .then_some(rusterm.selected)
             .ok_or_else(|| "no workspace available".to_owned());
     };
     if let Some(idx) = val.as_u64() {
         let idx = usize::try_from(idx).map_err(|_| format!("invalid workspace index: {idx}"))?;
-        if idx < hangar.workspaces.len() {
+        if idx < rusterm.workspaces.len() {
             return Ok(idx);
         }
         return Err(format!("workspace index {idx} out of range"));
     }
     if let Some(name) = val.as_str() {
-        if let Some(pos) = hangar.workspaces.iter().position(|w| w.name == name) {
+        if let Some(pos) = rusterm.workspaces.iter().position(|w| w.name == name) {
             return Ok(pos);
         }
         if let Ok(idx) = name.parse::<usize>() {
-            if idx < hangar.workspaces.len() {
+            if idx < rusterm.workspaces.len() {
                 return Ok(idx);
             }
         }
@@ -6336,8 +6348,8 @@ fn resolve_workspace_index(
     Err("workspace selector must be a name string or 0-based index".to_owned())
 }
 
-fn find_session_location(hangar: &Hangar, session_id: SessionId) -> Option<(usize, usize)> {
-    for (ws_idx, ws) in hangar.workspaces.iter().enumerate() {
+fn find_session_location(rusterm: &Rusterm, session_id: SessionId) -> Option<(usize, usize)> {
+    for (ws_idx, ws) in rusterm.workspaces.iter().enumerate() {
         for (tab_idx, session) in ws.sessions.iter().enumerate() {
             if session.live == Some(session_id) {
                 return Some((ws_idx, tab_idx));
@@ -6388,12 +6400,12 @@ fn expand_dir_path(
         .map_err(|err| format!("cannot resolve {}: {err}", expanded.display()))
 }
 
-fn rpc_workspace_list(state: ReadSignal<Hangar>) -> Result<serde_json::Value, String> {
-    let (workspace_sort, workspaces) = state.with(|hangar| {
-        let workspaces: Vec<serde_json::Value> = (0..hangar.workspaces.len())
-            .filter_map(|i| workspace_info_json(hangar, i))
+fn rpc_workspace_list(state: ReadSignal<Rusterm>) -> Result<serde_json::Value, String> {
+    let (workspace_sort, workspaces) = state.with(|rusterm| {
+        let workspaces: Vec<serde_json::Value> = (0..rusterm.workspaces.len())
+            .filter_map(|i| workspace_info_json(rusterm, i))
             .collect();
-        (hangar.workspace_sort.as_str(), workspaces)
+        (rusterm.workspace_sort.as_str(), workspaces)
     });
     Ok(serde_json::json!({
         "workspace_sort": workspace_sort,
@@ -6451,19 +6463,19 @@ fn rpc_workspace_create(
     let mut new_index = 0;
 
     if select {
-        show(set_state, &ui, |hangar| {
+        show(set_state, &ui, |rusterm| {
             let mut workspace = Workspace::new(&name, vec![session]);
             workspace.worktree_layout = layout;
             workspace.folder = Some(folder.clone());
-            hangar.add_workspace(workspace);
-            hangar.filter.clear();
-            new_index = hangar.selected;
+            rusterm.add_workspace(workspace);
+            rusterm.filter.clear();
+            new_index = rusterm.selected;
         });
         sessions.show(session_id);
     } else {
         let mut shown = None;
-        set_state.update(|hangar| {
-            let seq = hangar.next_activity_seq();
+        set_state.update(|rusterm| {
+            let seq = rusterm.next_activity_seq();
             let mut workspace = Workspace::new(&name, vec![session]);
             workspace.worktree_layout = layout;
             workspace.folder = Some(folder.clone());
@@ -6471,18 +6483,18 @@ fn rpc_workspace_create(
             for s in &mut workspace.sessions {
                 s.last_active_seq = seq;
             }
-            let pushed = hangar.workspaces.len();
-            hangar.workspaces.push(workspace);
-            new_index = hangar
+            let pushed = rusterm.workspaces.len();
+            rusterm.workspaces.push(workspace);
+            new_index = rusterm
                 .apply_workspace_sort_tracking(Some(pushed))
                 .unwrap_or(pushed);
-            shown = hangar.shown_live();
+            shown = rusterm.shown_live();
         });
         sessions.show(shown);
     }
 
     let mut info = state
-        .with(|hangar| workspace_info_json(hangar, new_index))
+        .with(|rusterm| workspace_info_json(rusterm, new_index))
         .ok_or_else(|| "created workspace not found".to_owned())?;
     if let Some(obj) = info.as_object_mut() {
         obj.insert("session_id".to_owned(), serde_json::json!(session_id));
@@ -6495,7 +6507,7 @@ fn rpc_workspace_update(
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let index = state.with(|hangar| resolve_workspace_index(hangar, params.get("workspace")))?;
+    let index = state.with(|rusterm| resolve_workspace_index(rusterm, params.get("workspace")))?;
     let new_folder = match params.get("folder") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(raw)) => Some(expand_dir_path(raw, sessions.home(), None)?),
@@ -6522,18 +6534,18 @@ fn rpc_workspace_update(
     }
 
     let mut next_index = index;
-    set_state.update(|hangar| {
+    set_state.update(|rusterm| {
         if let Some(value) = layout {
-            hangar.workspaces[index].worktree_layout = value;
+            rusterm.workspaces[index].worktree_layout = value;
         }
         if let Some(flag) = new_auto_nudge {
-            if let Some(ws) = hangar.workspaces.get_mut(index) {
+            if let Some(ws) = rusterm.workspaces.get_mut(index) {
                 ws.features.auto_nudge = flag;
             }
         }
         if new_folder.is_some() || new_name.is_some() {
             if let Some(moved) =
-                hangar.update_workspace_tracking(index, new_folder.clone(), new_name)
+                rusterm.update_workspace_tracking(index, new_folder.clone(), new_name)
             {
                 next_index = moved;
             }
@@ -6541,7 +6553,7 @@ fn rpc_workspace_update(
     });
 
     state
-        .with(|hangar| workspace_info_json(hangar, next_index))
+        .with(|rusterm| workspace_info_json(rusterm, next_index))
         .ok_or_else(|| "updated workspace not found".to_owned())
 }
 
@@ -6554,17 +6566,17 @@ fn rpc_workspace_select(
         .get("workspace")
         .filter(|v| !v.is_null())
         .ok_or_else(|| "missing required parameter 'workspace'".to_owned())?;
-    let index = state.with(|hangar| resolve_workspace_index(hangar, Some(selector)))?;
+    let index = state.with(|rusterm| resolve_workspace_index(rusterm, Some(selector)))?;
     let ui = Some(Rc::clone(sessions));
     let mut final_index = index;
-    show(set_state, &ui, |hangar| {
-        hangar.select_workspace(index);
-        final_index = hangar.selected;
+    show(set_state, &ui, |rusterm| {
+        rusterm.select_workspace(index);
+        final_index = rusterm.selected;
     });
-    let shown = state.with(Hangar::shown_live);
+    let shown = state.with(Rusterm::shown_live);
     sessions.show(shown);
     state
-        .with(|hangar| workspace_info_json(hangar, final_index))
+        .with(|rusterm| workspace_info_json(rusterm, final_index))
         .ok_or_else(|| "selected workspace not found".to_owned())
 }
 
@@ -6618,21 +6630,21 @@ fn rpc_workspace_pin(
             None => return Err("'pinned' must be a boolean".to_owned()),
         },
     };
-    let (index, current_pinned) = state.with(|hangar| {
-        let idx = resolve_workspace_index(hangar, params.get("workspace"))?;
-        Ok::<_, String>((idx, hangar.workspaces[idx].pinned))
+    let (index, current_pinned) = state.with(|rusterm| {
+        let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
+        Ok::<_, String>((idx, rusterm.workspaces[idx].pinned))
     })?;
     let target_pinned = requested.unwrap_or(!current_pinned);
     let mut next_index = index;
-    set_state.update(|hangar| {
-        if let Some(moved) = hangar.set_workspace_pinned(index, target_pinned) {
+    set_state.update(|rusterm| {
+        if let Some(moved) = rusterm.set_workspace_pinned(index, target_pinned) {
             next_index = moved;
         }
     });
-    let shown = state.with(Hangar::shown_live);
+    let shown = state.with(Rusterm::shown_live);
     sessions.show(shown);
     state
-        .with(|hangar| workspace_info_json(hangar, next_index))
+        .with(|rusterm| workspace_info_json(rusterm, next_index))
         .ok_or_else(|| "workspace not found".to_owned())
 }
 
@@ -6642,11 +6654,11 @@ fn rpc_workspace_move(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let (delta_arg, index_arg) = parse_move_spec(params)?;
-    let (ws_idx, delta) = state.with(|hangar| {
-        let idx = resolve_workspace_index(hangar, params.get("workspace"))?;
-        let pinned_count = hangar.pinned_workspace_count();
-        let len = hangar.workspaces.len();
-        let is_pinned = hangar.workspaces[idx].pinned;
+    let (ws_idx, delta) = state.with(|rusterm| {
+        let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
+        let pinned_count = rusterm.pinned_workspace_count();
+        let len = rusterm.workspaces.len();
+        let is_pinned = rusterm.workspaces[idx].pinned;
         let delta = match (delta_arg, index_arg) {
             (Some(d), None) => d,
             (None, Some(target)) => {
@@ -6673,18 +6685,18 @@ fn rpc_workspace_move(
 
     let mut moved = false;
     let mut final_idx = ws_idx;
-    set_state.update(|hangar| {
-        if hangar.move_workspace(ws_idx, delta) {
+    set_state.update(|rusterm| {
+        if rusterm.move_workspace(ws_idx, delta) {
             moved = true;
             final_idx = ws_idx.checked_add_signed(delta).unwrap_or(ws_idx);
         }
     });
-    let shown = state.with(Hangar::shown_live);
+    let shown = state.with(Rusterm::shown_live);
     sessions.show(shown);
     let mut info = state
-        .with(|hangar| workspace_info_json(hangar, final_idx))
+        .with(|rusterm| workspace_info_json(rusterm, final_idx))
         .ok_or_else(|| "workspace not found".to_owned())?;
-    let ws_sort = state.with(|hangar| hangar.workspace_sort.as_str());
+    let ws_sort = state.with(|rusterm| rusterm.workspace_sort.as_str());
     if let Some(obj) = info.as_object_mut() {
         obj.insert("moved".to_owned(), serde_json::json!(moved));
         obj.insert("workspace_sort".to_owned(), serde_json::json!(ws_sort));
@@ -6698,14 +6710,14 @@ fn rpc_workspace_sort(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let order = parse_sort_order_param(params)?;
-    set_state.update(|hangar| {
-        hangar.set_workspace_sort(order);
+    set_state.update(|rusterm| {
+        rusterm.set_workspace_sort(order);
     });
-    let shown = state.with(Hangar::shown_live);
+    let shown = state.with(Rusterm::shown_live);
     sessions.show(shown);
-    let workspaces: Vec<serde_json::Value> = state.with(|hangar| {
-        (0..hangar.workspaces.len())
-            .filter_map(|i| workspace_info_json(hangar, i))
+    let workspaces: Vec<serde_json::Value> = state.with(|rusterm| {
+        (0..rusterm.workspaces.len())
+            .filter_map(|i| workspace_info_json(rusterm, i))
             .collect()
     });
     Ok(serde_json::json!({
@@ -6716,13 +6728,13 @@ fn rpc_workspace_sort(
 }
 
 fn rpc_workspace_discover(
-    state: ReadSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (ws_index, ws_name, root, open_paths) = state.with(|hangar| {
-        let idx = resolve_workspace_index(hangar, params.get("workspace"))?;
-        let ws = &hangar.workspaces[idx];
+    let (ws_index, ws_name, root, open_paths) = state.with(|rusterm| {
+        let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
+        let ws = &rusterm.workspaces[idx];
         let root = ws
             .folder
             .clone()
@@ -6776,22 +6788,22 @@ fn enrich_discovery(discovery: &mut discover::Discovery, open_paths: &[(SessionI
 }
 
 fn rpc_tab_list(
-    state: ReadSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let ws_filter = params.get("workspace").filter(|v| !v.is_null());
-    let tabs = state.with(|hangar| {
+    let tabs = state.with(|rusterm| {
         let indices: Vec<usize> = if let Some(sel) = ws_filter {
-            vec![resolve_workspace_index(hangar, Some(sel))?]
+            vec![resolve_workspace_index(rusterm, Some(sel))?]
         } else {
-            (0..hangar.workspaces.len()).collect()
+            (0..rusterm.workspaces.len()).collect()
         };
         let mut out = Vec::new();
         for ws_idx in indices {
-            let tab_count = hangar.workspaces[ws_idx].sessions.len();
+            let tab_count = rusterm.workspaces[ws_idx].sessions.len();
             for tab_idx in 0..tab_count {
-                if let Some(info) = tab_info_json(hangar, sessions, ws_idx, tab_idx) {
+                if let Some(info) = tab_info_json(rusterm, sessions, ws_idx, tab_idx) {
                     out.push(info);
                 }
             }
@@ -6806,9 +6818,9 @@ fn rpc_tab_open(
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (ws_idx, ws_name, ws_folder) = state.with(|hangar| {
-        let idx = resolve_workspace_index(hangar, params.get("workspace"))?;
-        let ws = &hangar.workspaces[idx];
+    let (ws_idx, ws_name, ws_folder) = state.with(|rusterm| {
+        let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
+        let ws = &rusterm.workspaces[idx];
         Ok::<_, String>((idx, ws.name.clone(), ws.folder.clone()))
     })?;
 
@@ -6876,8 +6888,8 @@ fn rpc_tab_open(
 
     if reuse_existing {
         if let Some(ref want_cwd) = target_cwd {
-            let existing = state.with(|hangar| {
-                let ws = hangar.workspaces.get(ws_idx)?;
+            let existing = state.with(|rusterm| {
+                let ws = rusterm.workspaces.get(ws_idx)?;
                 ws.sessions.iter().enumerate().find_map(|(tab_idx, s)| {
                     if s.tty_parent.is_some() || s.auth_source != binding.auth_source {
                         return None;
@@ -6895,8 +6907,9 @@ fn rpc_tab_open(
                 let session_id = if let Some(id) = existing_live {
                     id
                 } else {
-                    let tab = state
-                        .with(|hangar| hangar.workspaces[ws_idx].sessions[tab_idx].tab_id.clone());
+                    let tab = state.with(|rusterm| {
+                        rusterm.workspaces[ws_idx].sessions[tab_idx].tab_id.clone()
+                    });
                     let started =
                         sessions.start_in(&tab, Some(want_cwd), Some(&ws_name), focus, &binding);
                     let new_id = started
@@ -6906,8 +6919,8 @@ fn rpc_tab_open(
                         sessions.close(new_id);
                         return Err(err.to_string());
                     }
-                    set_state.update(|hangar| {
-                        if let Some(slot) = hangar
+                    set_state.update(|rusterm| {
+                        if let Some(slot) = rusterm
                             .workspaces
                             .get_mut(ws_idx)
                             .and_then(|w| w.sessions.get_mut(tab_idx))
@@ -6920,10 +6933,10 @@ fn rpc_tab_open(
 
                 let mut final_tab_idx = tab_idx;
                 if focus {
-                    show(set_state, &ui, |hangar| {
-                        let seq = hangar.next_activity_seq();
-                        hangar.selected = ws_idx;
-                        if let Some(ws) = hangar.workspaces.get_mut(ws_idx) {
+                    show(set_state, &ui, |rusterm| {
+                        let seq = rusterm.next_activity_seq();
+                        rusterm.selected = ws_idx;
+                        if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
                             ws.selected = tab_idx;
                             ws.last_active_seq = seq;
                             if let Some(s) = ws.sessions.get_mut(tab_idx) {
@@ -6932,11 +6945,11 @@ fn rpc_tab_open(
                             ws.apply_tab_sort();
                             final_tab_idx = ws.selected;
                         }
-                        hangar.apply_workspace_sort();
+                        rusterm.apply_workspace_sort();
                     });
                     sessions.show(Some(session_id));
                 } else {
-                    let shown = state.with(Hangar::shown_live);
+                    let shown = state.with(Rusterm::shown_live);
                     sessions.show(shown);
                 }
 
@@ -7004,34 +7017,34 @@ fn rpc_tab_open(
     let mut session = session;
     let mut new_tab_idx = 0;
     if focus {
-        show(set_state, &ui, |hangar| {
-            let seq = hangar.next_activity_seq();
+        show(set_state, &ui, |rusterm| {
+            let seq = rusterm.next_activity_seq();
             session.last_active_seq = seq;
-            if let Some(ws) = hangar.workspaces.get_mut(ws_idx) {
+            if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
                 ws.last_active_seq = seq;
                 let pushed = ws.sessions.len();
                 ws.sessions.push(session);
                 ws.selected = pushed;
                 ws.apply_tab_sort();
                 new_tab_idx = ws.selected;
-                hangar.selected = ws_idx;
+                rusterm.selected = ws_idx;
             }
-            hangar.apply_workspace_sort();
+            rusterm.apply_workspace_sort();
         });
         sessions.show(Some(session_id));
     } else {
         let mut shown = None;
-        set_state.update(|hangar| {
-            let seq = hangar.next_activity_seq();
+        set_state.update(|rusterm| {
+            let seq = rusterm.next_activity_seq();
             session.last_active_seq = seq;
-            if let Some(ws) = hangar.workspaces.get_mut(ws_idx) {
+            if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
                 ws.last_active_seq = seq;
                 let pushed = ws.sessions.len();
                 ws.sessions.push(session);
                 new_tab_idx = ws.apply_tab_sort_tracking(Some(pushed)).unwrap_or(pushed);
             }
-            hangar.apply_workspace_sort();
-            shown = hangar.shown_live();
+            rusterm.apply_workspace_sort();
+            shown = rusterm.shown_live();
         });
         sessions.show(shown);
     }
@@ -7056,13 +7069,13 @@ fn rpc_tab_focus(
 ) -> Result<serde_json::Value, String> {
     let session_id = required_session_id(params)?;
     let (ws_idx, tab_idx) = state
-        .with(|hangar| find_session_location(hangar, session_id))
+        .with(|rusterm| find_session_location(rusterm, session_id))
         .ok_or_else(|| format!("session {session_id} not found"))?;
     let ui = Some(Rc::clone(sessions));
-    show(set_state, &ui, |hangar| {
-        let seq = hangar.next_activity_seq();
-        hangar.selected = ws_idx;
-        if let Some(ws) = hangar.workspaces.get_mut(ws_idx) {
+    show(set_state, &ui, |rusterm| {
+        let seq = rusterm.next_activity_seq();
+        rusterm.selected = ws_idx;
+        if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
             ws.selected = tab_idx;
             ws.last_active_seq = seq;
             if let Some(s) = ws.sessions.get_mut(tab_idx) {
@@ -7070,13 +7083,13 @@ fn rpc_tab_focus(
             }
             ws.apply_tab_sort();
         }
-        hangar.apply_workspace_sort();
+        rusterm.apply_workspace_sort();
     });
     sessions.show(Some(session_id));
     state
-        .with(|hangar| {
-            let (ws_idx, tab_idx) = find_session_location(hangar, session_id)?;
-            tab_info_json(hangar, sessions, ws_idx, tab_idx)
+        .with(|rusterm| {
+            let (ws_idx, tab_idx) = find_session_location(rusterm, session_id)?;
+            tab_info_json(rusterm, sessions, ws_idx, tab_idx)
         })
         .ok_or_else(|| format!("session {session_id} not found"))
 }
@@ -7088,10 +7101,10 @@ fn rpc_tab_move(
 ) -> Result<serde_json::Value, String> {
     let session_id = required_session_id(params)?;
     let (delta_arg, index_arg) = parse_move_spec(params)?;
-    let (ws_idx, tab_idx, delta, was_selected_ws) = state.with(|hangar| {
-        let (ws_idx, tab_idx) = find_session_location(hangar, session_id)
+    let (ws_idx, tab_idx, delta, was_selected_ws) = state.with(|rusterm| {
+        let (ws_idx, tab_idx) = find_session_location(rusterm, session_id)
             .ok_or_else(|| format!("session {session_id} not found"))?;
-        let ws = &hangar.workspaces[ws_idx];
+        let ws = &rusterm.workspaces[ws_idx];
         let pinned_count = ws.pinned_count();
         let len = ws.sessions.len();
         let is_pinned = ws.sessions[tab_idx].pinned;
@@ -7115,26 +7128,26 @@ fn rpc_tab_move(
             }
             _ => unreachable!(),
         };
-        Ok::<_, String>((ws_idx, tab_idx, delta, hangar.selected == ws_idx))
+        Ok::<_, String>((ws_idx, tab_idx, delta, rusterm.selected == ws_idx))
     })?;
 
     let mut moved = false;
     if was_selected_ws {
         let ui = Some(Rc::clone(sessions));
-        show(set_state, &ui, |hangar| {
-            moved = hangar.move_session(ws_idx, tab_idx, delta);
+        show(set_state, &ui, |rusterm| {
+            moved = rusterm.move_session(ws_idx, tab_idx, delta);
         });
     } else {
-        set_state.update(|hangar| {
-            moved = hangar.move_session(ws_idx, tab_idx, delta);
+        set_state.update(|rusterm| {
+            moved = rusterm.move_session(ws_idx, tab_idx, delta);
         });
     }
 
     let (mut info, tab_sort) = state
-        .with(|hangar| {
-            let (ws_idx, tab_idx) = find_session_location(hangar, session_id)?;
-            let info = tab_info_json(hangar, sessions, ws_idx, tab_idx)?;
-            let sort = hangar.workspaces[ws_idx].tab_sort.as_str();
+        .with(|rusterm| {
+            let (ws_idx, tab_idx) = find_session_location(rusterm, session_id)?;
+            let info = tab_info_json(rusterm, sessions, ws_idx, tab_idx)?;
+            let sort = rusterm.workspaces[ws_idx].tab_sort.as_str();
             Some((info, sort))
         })
         .ok_or_else(|| format!("session {session_id} not found"))?;
@@ -7151,24 +7164,24 @@ fn rpc_tab_sort(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let order = parse_sort_order_param(params)?;
-    let (ws_idx, was_selected_ws) = state.with(|hangar| {
-        let idx = resolve_workspace_index(hangar, params.get("workspace"))?;
-        Ok::<_, String>((idx, hangar.selected == idx))
+    let (ws_idx, was_selected_ws) = state.with(|rusterm| {
+        let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
+        Ok::<_, String>((idx, rusterm.selected == idx))
     })?;
     if was_selected_ws {
         let ui = Some(Rc::clone(sessions));
-        show(set_state, &ui, |hangar| {
-            hangar.set_tab_sort(ws_idx, order);
+        show(set_state, &ui, |rusterm| {
+            rusterm.set_tab_sort(ws_idx, order);
         });
     } else {
-        set_state.update(|hangar| {
-            hangar.set_tab_sort(ws_idx, order);
+        set_state.update(|rusterm| {
+            rusterm.set_tab_sort(ws_idx, order);
         });
     }
-    let (ws_name, tabs) = state.with(|hangar| {
-        let ws = &hangar.workspaces[ws_idx];
+    let (ws_name, tabs) = state.with(|rusterm| {
+        let ws = &rusterm.workspaces[ws_idx];
         let tabs: Vec<serde_json::Value> = (0..ws.sessions.len())
-            .filter_map(|tab_idx| tab_info_json(hangar, sessions, ws_idx, tab_idx))
+            .filter_map(|tab_idx| tab_info_json(rusterm, sessions, ws_idx, tab_idx))
             .collect();
         (ws.name.clone(), tabs)
     });
@@ -7198,10 +7211,10 @@ fn rpc_tab_pin(
         },
     };
     let (ws_idx, tab_idx, current_pinned, was_selected_ws) = state
-        .with(|hangar| {
-            let (ws_idx, tab_idx) = find_session_location(hangar, session_id)?;
-            let pinned = hangar.workspaces[ws_idx].sessions[tab_idx].pinned;
-            Some((ws_idx, tab_idx, pinned, hangar.selected == ws_idx))
+        .with(|rusterm| {
+            let (ws_idx, tab_idx) = find_session_location(rusterm, session_id)?;
+            let pinned = rusterm.workspaces[ws_idx].sessions[tab_idx].pinned;
+            Some((ws_idx, tab_idx, pinned, rusterm.selected == ws_idx))
         })
         .ok_or_else(|| format!("session {session_id} not found"))?;
     let target_pinned = requested.unwrap_or(!current_pinned);
@@ -7209,20 +7222,20 @@ fn rpc_tab_pin(
     let mut next_idx = tab_idx;
     if was_selected_ws {
         let ui = Some(Rc::clone(sessions));
-        show(set_state, &ui, |hangar| {
-            if let Some(moved) = hangar.set_session_pinned(ws_idx, tab_idx, target_pinned) {
+        show(set_state, &ui, |rusterm| {
+            if let Some(moved) = rusterm.set_session_pinned(ws_idx, tab_idx, target_pinned) {
                 next_idx = moved;
             }
         });
     } else {
-        set_state.update(|hangar| {
-            if let Some(moved) = hangar.set_session_pinned(ws_idx, tab_idx, target_pinned) {
+        set_state.update(|rusterm| {
+            if let Some(moved) = rusterm.set_session_pinned(ws_idx, tab_idx, target_pinned) {
                 next_idx = moved;
             }
         });
     }
     state
-        .with(|hangar| tab_info_json(hangar, sessions, ws_idx, next_idx))
+        .with(|rusterm| tab_info_json(rusterm, sessions, ws_idx, next_idx))
         .ok_or_else(|| format!("session {session_id} not found"))
 }
 
@@ -7246,15 +7259,15 @@ fn rpc_tab_close(
     }
     sessions.reap_expired_parked(Instant::now());
     let (ws_idx, tab_idx, ws_name, ws_folder, was_selected_ws, is_pinned) = state
-        .with(|hangar| {
-            let (ws_idx, tab_idx) = find_session_location(hangar, session_id)?;
-            let ws = &hangar.workspaces[ws_idx];
+        .with(|rusterm| {
+            let (ws_idx, tab_idx) = find_session_location(rusterm, session_id)?;
+            let ws = &rusterm.workspaces[ws_idx];
             Some((
                 ws_idx,
                 tab_idx,
                 ws.name.clone(),
                 ws.folder.clone(),
-                hangar.selected == ws_idx,
+                rusterm.selected == ws_idx,
                 ws.sessions[tab_idx].pinned,
             ))
         })
@@ -7265,8 +7278,8 @@ fn rpc_tab_close(
 
     let mut closed = None;
     let mut empty = false;
-    set_state.update(|hangar| {
-        if let Some(ws) = hangar.workspaces.get_mut(ws_idx) {
+    set_state.update(|rusterm| {
+        if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
             if tab_idx < ws.sessions.len() {
                 closed = Some(ws.sessions.remove(tab_idx));
                 if tab_idx < ws.selected {
@@ -7291,8 +7304,8 @@ fn rpc_tab_close(
             }
         }
         let mut evicted = None;
-        set_state.update(|hangar| {
-            evicted = hangar.push_closed_tab(ClosedTab {
+        set_state.update(|rusterm| {
+            evicted = rusterm.push_closed_tab(ClosedTab {
                 workspace_name: ws_name.clone(),
                 workspace_folder: ws_folder.clone(),
                 tab_index: tab_idx,
@@ -7318,22 +7331,22 @@ fn rpc_tab_close(
     });
     let ui = Some(Rc::clone(sessions));
     if was_selected_ws {
-        show(set_state, &ui, |hangar| {
-            if let (Some(ws), Some(session)) = (hangar.workspaces.get_mut(ws_idx), replacement) {
+        show(set_state, &ui, |rusterm| {
+            if let (Some(ws), Some(session)) = (rusterm.workspaces.get_mut(ws_idx), replacement) {
                 ws.sessions.push(session);
                 ws.selected = ws.sessions.len() - 1;
             }
         });
-        let shown = state.with(Hangar::shown_live);
+        let shown = state.with(Rusterm::shown_live);
         sessions.show(shown);
     } else {
         let mut shown = None;
-        set_state.update(|hangar| {
-            if let (Some(ws), Some(session)) = (hangar.workspaces.get_mut(ws_idx), replacement) {
+        set_state.update(|rusterm| {
+            if let (Some(ws), Some(session)) = (rusterm.workspaces.get_mut(ws_idx), replacement) {
                 ws.sessions.push(session);
                 ws.selected = ws.sessions.len() - 1;
             }
-            shown = hangar.shown_live();
+            shown = rusterm.shown_live();
         });
         sessions.show(shown);
     }
@@ -7364,13 +7377,13 @@ fn rpc_tab_reopen(shared: Shared, sessions: &Rc<Sessions>) -> Result<serde_json:
 }
 
 fn rpc_tab_closed(
-    state: ReadSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
 ) -> Result<serde_json::Value, String> {
     let now = Instant::now();
     sessions.reap_expired_parked(now);
-    let closed: Vec<serde_json::Value> = state.with(|hangar| {
-        hangar
+    let closed: Vec<serde_json::Value> = state.with(|rusterm| {
+        rusterm
             .closed_tabs
             .iter()
             .rev()
@@ -7381,7 +7394,7 @@ fn rpc_tab_closed(
                 serde_json::json!({
                     "index": index,
                     "workspace": entry.workspace_name,
-                    "profile_id":hangar.profile.id,
+                    "profile_id":rusterm.profile.id,
                     "auth_source":entry.session.auth_source,
                     "folder": entry.session.folder,
                     "path": entry.session.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -7398,12 +7411,12 @@ fn rpc_tab_closed(
 }
 
 fn resolve_target_session(
-    hangar: &Hangar,
+    rusterm: &Rusterm,
     params: &serde_json::Value,
 ) -> Result<(usize, usize, SessionId), String> {
     if let Some(id) = params.get("session_id").and_then(serde_json::Value::as_u64) {
         let (ws_idx, tab_idx) =
-            find_session_location(hangar, id).ok_or_else(|| format!("session {id} not found"))?;
+            find_session_location(rusterm, id).ok_or_else(|| format!("session {id} not found"))?;
         return Ok((ws_idx, tab_idx, id));
     }
     let Some(target) = params
@@ -7414,12 +7427,12 @@ fn resolve_target_session(
     else {
         let id = required_session_id(params)?;
         let (ws_idx, tab_idx) =
-            find_session_location(hangar, id).ok_or_else(|| format!("session {id} not found"))?;
+            find_session_location(rusterm, id).ok_or_else(|| format!("session {id} not found"))?;
         return Ok((ws_idx, tab_idx, id));
     };
     if let Ok(id) = target.parse::<u64>() {
         let (ws_idx, tab_idx) =
-            find_session_location(hangar, id).ok_or_else(|| format!("session {id} not found"))?;
+            find_session_location(rusterm, id).ok_or_else(|| format!("session {id} not found"))?;
         return Ok((ws_idx, tab_idx, id));
     }
     let caller_ws = params
@@ -7432,7 +7445,7 @@ fn resolve_target_session(
         None => (caller_ws, target),
     };
     let mut matches: Vec<(usize, usize, SessionId, String)> = Vec::new();
-    for (ws_idx, ws) in hangar.workspaces.iter().enumerate() {
+    for (ws_idx, ws) in rusterm.workspaces.iter().enumerate() {
         if let Some(filter) = ws_filter {
             if ws.name != filter {
                 continue;
@@ -7481,11 +7494,11 @@ fn rpc_config_auto_nudge(
         Some(_) => return Err("parameter 'enabled' must be 'on' or 'off'".to_owned()),
     };
     if let Some(enabled) = updated {
-        set_state.update(|hangar| {
-            hangar.features.auto_nudge = enabled;
+        set_state.update(|rusterm| {
+            rusterm.features.auto_nudge = enabled;
         });
     }
-    let current = state.with(|hangar| hangar.features.auto_nudge);
+    let current = state.with(|rusterm| rusterm.features.auto_nudge);
     Ok(serde_json::json!({ "auto_nudge": current }))
 }
 
@@ -7501,10 +7514,10 @@ fn rpc_tab_auto_nudge(
     let flag = FeatureFlag::parse(raw_mode)
         .ok_or_else(|| "parameter 'mode' must be 'inherit', 'on', or 'off'".to_owned())?;
     let (ws_idx, tab_idx, session_id) =
-        state.with(|hangar| resolve_target_session(hangar, params))?;
+        state.with(|rusterm| resolve_target_session(rusterm, params))?;
     sessions.check_control_access(session_id)?;
-    set_state.update(|hangar| {
-        if let Some(session) = hangar
+    set_state.update(|rusterm| {
+        if let Some(session) = rusterm
             .workspaces
             .get_mut(ws_idx)
             .and_then(|ws| ws.sessions.get_mut(tab_idx))
@@ -7512,7 +7525,7 @@ fn rpc_tab_auto_nudge(
             session.features.auto_nudge = flag;
         }
     });
-    let (effective, source) = state.with(|hangar| hangar.resolve_auto_nudge(ws_idx, tab_idx));
+    let (effective, source) = state.with(|rusterm| rusterm.resolve_auto_nudge(ws_idx, tab_idx));
     Ok(serde_json::json!({
         "session_id": session_id,
         "auto_nudge": flag.as_str(),
@@ -7546,7 +7559,7 @@ fn msg_hub() -> &'static std::sync::Mutex<MessageHub> {
 }
 
 fn rpc_msg_send(
-    state: ReadSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
@@ -7577,10 +7590,10 @@ fn rpc_msg_send(
         .filter(|s| !s.is_empty());
 
     let targets: Vec<(SessionId, String)> = if to == "@all" {
-        state.with(|hangar| {
+        state.with(|rusterm| {
             let ws = caller_ws
-                .and_then(|name| hangar.workspaces.iter().find(|w| w.name == name))
-                .or_else(|| hangar.current());
+                .and_then(|name| rusterm.workspaces.iter().find(|w| w.name == name))
+                .or_else(|| rusterm.current());
             let Some(ws) = ws else {
                 return Vec::new();
             };
@@ -7601,9 +7614,9 @@ fn rpc_msg_send(
             "target": to,
             "caller_workspace": caller_ws,
         });
-        let (ws_idx, _, id) = state.with(|hangar| resolve_target_session(hangar, &lookup))?;
+        let (ws_idx, _, id) = state.with(|rusterm| resolve_target_session(rusterm, &lookup))?;
         sessions.check_control_access(id)?;
-        let ws_name = state.with(|hangar| hangar.workspaces[ws_idx].name.clone());
+        let ws_name = state.with(|rusterm| rusterm.workspaces[ws_idx].name.clone());
         vec![(id, ws_name)]
     };
 
@@ -7692,33 +7705,33 @@ fn rpc_msg_history(
 }
 
 fn rpc_tab_status(
-    state: ReadSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     // A tab with no shell is still named by its id.
-    let cold = state.with(|hangar| {
+    let cold = state.with(|rusterm| {
         let raw = params.get("session_id").or_else(|| params.get("target"))?;
         let id = tab_id::normalized(raw.as_str()?.trim())?;
-        let (ws_idx, tab_idx) = find_tab(hangar, &id)?;
-        tab_info_json(hangar, sessions, ws_idx, tab_idx)
+        let (ws_idx, tab_idx) = find_tab(rusterm, &id)?;
+        tab_info_json(rusterm, sessions, ws_idx, tab_idx)
     });
     if let Some(info) = cold {
         return Ok(info);
     }
     let (ws_idx, tab_idx, session_id) =
-        state.with(|hangar| resolve_target_session(hangar, params))?;
+        state.with(|rusterm| resolve_target_session(rusterm, params))?;
     state
-        .with(|hangar| tab_info_json(hangar, sessions, ws_idx, tab_idx))
+        .with(|rusterm| tab_info_json(rusterm, sessions, ws_idx, tab_idx))
         .ok_or_else(|| format!("session {session_id} not found"))
 }
 
 fn rpc_tab_read(
-    state: ReadSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (_, _, session_id) = state.with(|hangar| resolve_target_session(hangar, params))?;
+    let (_, _, session_id) = state.with(|rusterm| resolve_target_session(rusterm, params))?;
     sessions.check_control_access(session_id)?;
     let live = sessions
         .live(session_id)
@@ -7739,11 +7752,11 @@ fn rpc_tab_read(
 }
 
 fn rpc_tab_send(
-    state: ReadSignal<Hangar>,
+    state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (_, _, session_id) = state.with(|hangar| resolve_target_session(hangar, params))?;
+    let (_, _, session_id) = state.with(|rusterm| resolve_target_session(rusterm, params))?;
     sessions.check_control_access(session_id)?;
     let text = params
         .get("text")
@@ -7781,8 +7794,8 @@ mod tests {
         Session::new("~/dev/repo", Some("main"), Program::Claude, status)
     }
 
-    fn hangar() -> Hangar {
-        Hangar::new(vec![
+    fn rusterm() -> Rusterm {
+        Rusterm::new(vec![
             Workspace::new(
                 "alpha",
                 vec![session(Status::Running), session(Status::Waiting)],
@@ -7796,10 +7809,10 @@ mod tests {
     }
 
     /// `hangar` with the Inspector open, in a window with room for it.
-    fn inspecting(mut hangar: Hangar) -> Hangar {
-        hangar.window = (1280., 800.);
-        hangar.inspector_open = true;
-        hangar
+    fn inspecting(mut rusterm: Rusterm) -> Rusterm {
+        rusterm.window = (1280., 800.);
+        rusterm.inspector_open = true;
+        rusterm
     }
 
     #[test]
@@ -7819,11 +7832,11 @@ mod tests {
 
     #[test]
     fn closing_a_tab_keeps_the_selected_one_selected() {
-        let names = |app: &Hangar| {
+        let names = |app: &Rusterm| {
             let workspace = &app.workspaces[0];
             (workspace.sessions.len(), workspace.selected)
         };
-        let mut app = hangar();
+        let mut app = rusterm();
         app.open_session(session(Status::Done));
         assert_eq!(names(&app), (3, 2));
         assert!(app.close_session(9).is_none());
@@ -7890,7 +7903,7 @@ mod tests {
             font_size: None,
             features: GlobalFeatureFlags::default(),
         };
-        let app = Hangar::restored(&saved, |path| path.display().to_string());
+        let app = Rusterm::restored(&saved, |path| path.display().to_string());
         let tabs = &app.workspaces[0].sessions;
         let shown: Vec<_> = tabs.iter().map(|s| (s.name(), s.status, s.live)).collect();
         assert_eq!(
@@ -7902,7 +7915,7 @@ mod tests {
 
     #[test]
     fn selection_ignores_indexes_out_of_range() {
-        let mut app = hangar();
+        let mut app = rusterm();
         app.select_workspace(9);
         app.select_session(9);
         assert_eq!((app.selected, app.workspaces[0].selected), (0, 0));
@@ -7910,7 +7923,7 @@ mod tests {
 
     #[test]
     fn each_workspace_remembers_its_tab() {
-        let mut app = hangar();
+        let mut app = rusterm();
         app.select_session(1);
         app.select_workspace(2);
         app.select_workspace(0);
@@ -7919,8 +7932,8 @@ mod tests {
 
     #[test]
     fn next_waiting_crosses_workspaces_and_wraps() {
-        let mut app = hangar();
-        let at = |app: &Hangar| (app.selected, app.workspaces[app.selected].selected);
+        let mut app = rusterm();
+        let at = |app: &Rusterm| (app.selected, app.workspaces[app.selected].selected);
         app.select_next_waiting();
         assert_eq!(at(&app), (0, 1));
         app.select_next_waiting();
@@ -7931,15 +7944,15 @@ mod tests {
 
     #[test]
     fn next_waiting_does_nothing_when_no_session_waits() {
-        let mut app = Hangar::new(vec![Workspace::new("only", vec![session(Status::Done)])]);
+        let mut app = Rusterm::new(vec![Workspace::new("only", vec![session(Status::Done)])]);
         app.select_next_waiting();
         assert_eq!(app.selected, 0);
-        Hangar::new(Vec::new()).select_next_waiting();
+        Rusterm::new(Vec::new()).select_next_waiting();
     }
 
     #[test]
     fn workspace_steps_wrap_in_both_directions() {
-        let mut app = hangar();
+        let mut app = rusterm();
         app.previous_workspace();
         assert_eq!(app.selected, 2);
         app.next_workspace();
@@ -7948,7 +7961,7 @@ mod tests {
 
     #[test]
     fn filter_hides_rows_without_changing_indexes() {
-        let mut app = hangar();
+        let mut app = rusterm();
         app.filter = " GAM ".into();
         assert_eq!(app.visible(), vec![2]);
         app.filter = String::new();
@@ -7957,21 +7970,21 @@ mod tests {
 
     #[test]
     fn counts_add_up_across_workspaces() {
-        let app = hangar();
+        let app = rusterm();
         assert_eq!(app.count(Status::Waiting), 2);
         assert_eq!(app.count(Status::Running), 1);
         assert_eq!(app.count(Status::Done), 1);
     }
 
-    fn runtime(hangar: Hangar) -> Runtime<WeaveApp> {
-        Runtime::new(app(|| {}, hangar)).expect("the view is valid")
+    fn runtime(rusterm: Rusterm) -> Runtime<WeaveApp> {
+        Runtime::new(app(|| {}, rusterm)).expect("the view is valid")
     }
 
     /// Three workspaces in which every session has its own folder, so the
     /// view tells which one is shown.
-    fn shown_hangar() -> Hangar {
+    fn shown_rusterm() -> Rusterm {
         let at = |folder: &str, status| Session::new(folder, None, Program::Shell, status);
-        Hangar::new(vec![
+        Rusterm::new(vec![
             Workspace::new(
                 "alpha",
                 vec![at("~/a1", Status::Running), at("~/a2", Status::Waiting)],
@@ -8014,7 +8027,7 @@ mod tests {
 
     #[test]
     fn sample_data_has_no_workspace_to_make() {
-        let mut ui = runtime(shown_hangar());
+        let mut ui = runtime(shown_rusterm());
         ui.activate("new-workspace").ok();
         assert!(ui.dom().by_id("new-workspace-dialog").is_none());
     }
@@ -8037,9 +8050,9 @@ mod tests {
                     sys_tx,
                     Arc::new(|_, _| {}),
                 );
-                let mut hangar = shown_hangar();
-                hangar.form = Some(form);
-                view_of(cx, signal(hangar), Some(Rc::new(sessions)), None)
+                let mut rusterm = shown_rusterm();
+                rusterm.form = Some(form);
+                view_of(cx, signal(rusterm), Some(Rc::new(sessions)), None)
             },
         );
         Runtime::new(app).expect("the view is valid")
@@ -8089,13 +8102,13 @@ mod tests {
 
     #[test]
     fn view_builds_a_runtime() {
-        assert_eq!(runtime(Hangar::default()).app().title(), "Hangar");
-        runtime(Hangar::new(Vec::new()));
+        assert_eq!(runtime(Rusterm::default()).app().title(), "Hangar");
+        runtime(Rusterm::new(Vec::new()));
     }
 
     #[test]
     fn presses_select_workspaces_and_tabs() {
-        let mut ui = runtime(shown_hangar());
+        let mut ui = runtime(shown_rusterm());
         assert_eq!(shown(&ui), "shell in ~/a1");
         ui.activate("session-1").unwrap();
         assert_eq!(shown(&ui), "shell in ~/a2");
@@ -8107,7 +8120,7 @@ mod tests {
 
     #[test]
     fn command_j_shows_the_next_waiting_session() {
-        let mut ui = runtime(shown_hangar());
+        let mut ui = runtime(shown_rusterm());
         for expected in ["~/a2", "~/g2", "~/a2"] {
             assert!(chord(&mut ui, "j", false));
             assert_eq!(shown(&ui), format!("shell in {expected}"));
@@ -8128,7 +8141,7 @@ mod tests {
 
     #[test]
     fn command_digits_select_workspaces() {
-        let mut ui = runtime(shown_hangar());
+        let mut ui = runtime(shown_rusterm());
         assert!(chord(&mut ui, "3", false));
         assert_eq!(shown(&ui), "shell in ~/g1");
         assert!(chord(&mut ui, "2", false));
@@ -8142,7 +8155,7 @@ mod tests {
 
     #[test]
     fn command_arrows_step_tabs_and_workspaces() {
-        let mut ui = runtime(shown_hangar());
+        let mut ui = runtime(shown_rusterm());
         for (key, expected) in [
             (Key::ArrowRight, "~/a2"),
             (Key::ArrowRight, "~/a1"),
@@ -8161,7 +8174,7 @@ mod tests {
 
     #[test]
     fn command_shift_brackets_step_tabs() {
-        let mut ui = runtime(shown_hangar());
+        let mut ui = runtime(shown_rusterm());
         for (previous, next) in [("[", "]"), ("{", "}")] {
             assert!(chord(&mut ui, previous, true));
             assert_eq!(shown(&ui), "shell in ~/a2");
@@ -8174,19 +8187,19 @@ mod tests {
     #[test]
     fn tab_steps_go_around_more_than_nine_tabs() {
         let tabs = (0..12).map(|_| session(Status::Idle)).collect();
-        let mut app = Hangar::new(vec![Workspace::new("many", tabs)]);
+        let mut app = Rusterm::new(vec![Workspace::new("many", tabs)]);
         app.previous_tab();
         assert_eq!(app.workspaces[0].selected, 11);
         app.next_tab();
         assert_eq!(app.workspaces[0].selected, 0);
-        let mut none = Hangar::new(Vec::new());
+        let mut none = Rusterm::new(Vec::new());
         none.next_tab();
         none.previous_tab();
     }
 
     #[test]
     fn a_digit_counts_the_workspaces_the_filter_hides() {
-        let mut ui = runtime(shown_hangar());
+        let mut ui = runtime(shown_rusterm());
         ui.activate("workspace-filter").unwrap();
         ui.dispatch(Event::Text("gam".into())).unwrap();
         assert!(chord(&mut ui, "2", false));
@@ -8200,7 +8213,7 @@ mod tests {
 
     #[test]
     fn the_bar_shows_the_keys_in_order() {
-        let ui = runtime(shown_hangar());
+        let ui = runtime(shown_rusterm());
         let dom = ui.dom();
         let mut left = vec![dom.by_id("status-bar").expect("the bar")];
         let mut texts = Vec::new();
@@ -8235,7 +8248,7 @@ mod tests {
 
     #[test]
     fn typing_in_the_filter_hides_rows_and_keeps_the_shortcuts() {
-        let mut ui = runtime(shown_hangar());
+        let mut ui = runtime(shown_rusterm());
         assert_eq!(rows(&ui), ["alpha", "beta", "Gamma"]);
         ui.activate("workspace-filter").unwrap();
         ui.dispatch(Event::Text("gam".into())).unwrap();
@@ -8266,7 +8279,7 @@ mod tests {
         live.set_visible(false);
         let before = live.redraw_count();
         // Simulate receiving a wake for a hidden session: must not rebuild CellGrid.
-        let mut hangar = Hangar::new(vec![Workspace::new(
+        let mut rusterm = Rusterm::new(vec![Workspace::new(
             "w",
             vec![
                 {
@@ -8281,15 +8294,15 @@ mod tests {
                 },
             ],
         )]);
-        hangar.workspaces[0].selected = 1; // tab 0 is hidden!
-        apply_wake_for_test(&mut hangar, 0, &live);
+        rusterm.workspaces[0].selected = 1; // tab 0 is hidden!
+        apply_wake_for_test(&mut rusterm, 0, &live);
         assert_eq!(
             live.redraw_count(),
             before,
             "hidden tab must not rebuild CellGrid on wake"
         );
-        assert_eq!(hangar.workspaces[0].sessions[0].status, Status::Running);
-        assert_eq!(hangar.workspaces[0].sessions[0].program, Program::Claude);
+        assert_eq!(rusterm.workspaces[0].sessions[0].status, Status::Running);
+        assert_eq!(rusterm.workspaces[0].sessions[0].program, Program::Claude);
         // Switching back to tab 0 refreshes its grid on demand.
         live.set_visible(true);
         assert!(live.redraw_count() > before);
@@ -8297,45 +8310,48 @@ mod tests {
 
     #[test]
     fn transient_changes_do_not_trigger_redundant_saves() {
-        let mut hangar = shown_hangar();
-        let mut last = Some(hangar.saved());
+        let mut rusterm = shown_rusterm();
+        let mut last = Some(rusterm.saved());
         // Filters belong to the selected profile, including across a restart.
-        hangar.filter = "gam".into();
-        let filtered = next_if_changed(&mut last, &hangar).unwrap();
-        assert_eq!(Hangar::restored(&filtered, |_| String::new()).filter, "gam");
+        rusterm.filter = "gam".into();
+        let filtered = next_if_changed(&mut last, &rusterm).unwrap();
+        assert_eq!(
+            Rusterm::restored(&filtered, |_| String::new()).filter,
+            "gam"
+        );
         // Transient UI/metrics updates must not trigger a save.
-        assert!(next_if_changed(&mut last, &hangar).is_none());
-        hangar.window = (1200., 800.);
-        assert!(next_if_changed(&mut last, &hangar).is_none());
-        hangar.workspaces[0].sessions[0].progress = Some(50);
-        assert!(next_if_changed(&mut last, &hangar).is_none());
-        hangar.sys_metrics = Some(SystemMetrics::default());
-        assert!(next_if_changed(&mut last, &hangar).is_none());
+        assert!(next_if_changed(&mut last, &rusterm).is_none());
+        rusterm.window = (1200., 800.);
+        assert!(next_if_changed(&mut last, &rusterm).is_none());
+        rusterm.workspaces[0].sessions[0].progress = Some(50);
+        assert!(next_if_changed(&mut last, &rusterm).is_none());
+        rusterm.sys_metrics = Some(SystemMetrics::default());
+        assert!(next_if_changed(&mut last, &rusterm).is_none());
         // Real status/summary/claude_session_id transitions trigger one save,
         // and repeating with no change triggers none.
-        hangar.workspaces[0].sessions[0].status = Status::Done;
-        assert!(next_if_changed(&mut last, &hangar).is_some());
-        assert!(next_if_changed(&mut last, &hangar).is_none());
-        hangar.workspaces[0].sessions[0].task_summary = Some("Shipped PR".to_owned());
-        assert!(next_if_changed(&mut last, &hangar).is_some());
-        assert!(next_if_changed(&mut last, &hangar).is_none());
-        hangar.workspaces[0].sessions[0].claude_session_id =
+        rusterm.workspaces[0].sessions[0].status = Status::Done;
+        assert!(next_if_changed(&mut last, &rusterm).is_some());
+        assert!(next_if_changed(&mut last, &rusterm).is_none());
+        rusterm.workspaces[0].sessions[0].task_summary = Some("Shipped PR".to_owned());
+        assert!(next_if_changed(&mut last, &rusterm).is_some());
+        assert!(next_if_changed(&mut last, &rusterm).is_none());
+        rusterm.workspaces[0].sessions[0].claude_session_id =
             Some("550e8400-e29b-41d4-a716-446655440000".to_owned());
-        assert!(next_if_changed(&mut last, &hangar).is_some());
-        assert!(next_if_changed(&mut last, &hangar).is_none());
-        hangar.workspaces[0].sessions[0].session_name = Some("qa:console".to_owned());
-        assert!(next_if_changed(&mut last, &hangar).is_some());
-        assert!(next_if_changed(&mut last, &hangar).is_none());
+        assert!(next_if_changed(&mut last, &rusterm).is_some());
+        assert!(next_if_changed(&mut last, &rusterm).is_none());
+        rusterm.workspaces[0].sessions[0].session_name = Some("qa:console".to_owned());
+        assert!(next_if_changed(&mut last, &rusterm).is_some());
+        assert!(next_if_changed(&mut last, &rusterm).is_none());
         // Persistent change (selecting another tab) triggers one save.
-        hangar.select_session(1);
-        assert!(next_if_changed(&mut last, &hangar).is_some());
+        rusterm.select_session(1);
+        assert!(next_if_changed(&mut last, &rusterm).is_some());
         // Repeating with no change triggers no save.
-        assert!(next_if_changed(&mut last, &hangar).is_none());
+        assert!(next_if_changed(&mut last, &rusterm).is_none());
     }
 
     #[test]
     fn rename_workspace_trims_and_falls_back_to_folder_or_tilde() {
-        let mut app = hangar();
+        let mut app = rusterm();
         app.workspaces[0].folder = Some(PathBuf::from("/Users/dev/checkout/api-gateway"));
         app.workspaces[1].folder = None;
 
@@ -8361,10 +8377,10 @@ mod tests {
 
     #[test]
     fn move_workspace_reorders_and_tracks_selected_workspace() {
-        fn names(app: &Hangar) -> Vec<&str> {
+        fn names(app: &Rusterm) -> Vec<&str> {
             app.workspaces.iter().map(|w| w.name.as_str()).collect()
         }
-        let mut app = hangar();
+        let mut app = rusterm();
         assert_eq!(app.selected, 0);
 
         // Bounds & no-op checks.
@@ -8390,8 +8406,8 @@ mod tests {
     }
 
     #[test]
-    fn close_workspace_returns_live_ids_and_never_leaves_hangar_empty() {
-        let mut app = hangar();
+    fn close_workspace_returns_live_ids_and_never_leaves_rusterm_empty() {
+        let mut app = rusterm();
         app.workspaces[0].sessions[0].live = Some(10);
         app.workspaces[0].sessions[1].live = Some(11);
         app.workspaces[1].sessions[0].live = Some(20);
@@ -8425,7 +8441,7 @@ mod tests {
 
     #[test]
     fn font_size_zoom_clamps_and_persists_only_when_non_default() {
-        let mut app = shown_hangar();
+        let mut app = shown_rusterm();
         assert_eq!(app.font_size, FONT_SIZE_DEFAULT);
         assert_eq!(app.saved().font_size, None);
 
@@ -8451,7 +8467,7 @@ mod tests {
         // Restore clamps out-of-range saved values.
         let mut saved = app.saved();
         saved.font_size = Some(42.0);
-        let restored = Hangar::restored(&saved, |p| p.display().to_string());
+        let restored = Rusterm::restored(&saved, |p| p.display().to_string());
         assert_eq!(restored.font_size, FONT_SIZE_MAX);
     }
 
@@ -8528,7 +8544,7 @@ mod tests {
     #[test]
     fn failed_status_has_distinct_label_and_is_included_in_command_j_cycle() {
         assert_eq!(Status::Failed.label(), "Failed");
-        let mut hangar = Hangar::new(vec![Workspace::new(
+        let mut rusterm = Rusterm::new(vec![Workspace::new(
             "api",
             vec![
                 Session::new("~/a", None, Program::Shell, Status::Idle),
@@ -8536,14 +8552,14 @@ mod tests {
                 Session::new("~/c", None, Program::Codex, Status::Waiting),
             ],
         )]);
-        assert_eq!(hangar.count(Status::Failed), 1);
-        assert_eq!(hangar.count(Status::Waiting), 1);
-        hangar.select_next_waiting();
-        assert_eq!(hangar.workspaces[0].selected, 1, "⌘J visits Failed tab");
-        hangar.select_next_waiting();
-        assert_eq!(hangar.workspaces[0].selected, 2, "⌘J visits Waiting tab");
-        hangar.select_next_waiting();
-        assert_eq!(hangar.workspaces[0].selected, 1, "⌘J wraps back to Failed");
+        assert_eq!(rusterm.count(Status::Failed), 1);
+        assert_eq!(rusterm.count(Status::Waiting), 1);
+        rusterm.select_next_waiting();
+        assert_eq!(rusterm.workspaces[0].selected, 1, "⌘J visits Failed tab");
+        rusterm.select_next_waiting();
+        assert_eq!(rusterm.workspaces[0].selected, 2, "⌘J visits Waiting tab");
+        rusterm.select_next_waiting();
+        assert_eq!(rusterm.workspaces[0].selected, 1, "⌘J wraps back to Failed");
     }
 
     #[test]
@@ -8594,7 +8610,7 @@ mod tests {
 
     #[test]
     fn close_session_refuses_pinned_tabs_until_unpinned() {
-        let mut app = Hangar::new(vec![Workspace::new(
+        let mut app = Rusterm::new(vec![Workspace::new(
             "api",
             vec![
                 Session::new("~/a", None, Program::Shell, Status::Idle),
@@ -8679,7 +8695,7 @@ mod tests {
             font_size: None,
             features: GlobalFeatureFlags::default(),
         };
-        let app = Hangar::restored(&saved, |p| p.display().to_string());
+        let app = Rusterm::restored(&saved, |p| p.display().to_string());
         let ws = &app.workspaces[0];
         let names: Vec<_> = ws.sessions.iter().map(|s| (s.name(), s.pinned)).collect();
         assert_eq!(names, [("b", true), ("c", true), ("a", false)]);
@@ -8741,7 +8757,7 @@ mod tests {
             font_size: None,
             features: GlobalFeatureFlags::default(),
         };
-        let app = Hangar::restored(&saved, |p| p.display().to_string());
+        let app = Rusterm::restored(&saved, |p| p.display().to_string());
         let tabs = &app.workspaces[0].sessions;
         assert_eq!(tabs[0].program, Program::Claude);
         assert_eq!(tabs[0].status, Status::Waiting);
@@ -8769,12 +8785,12 @@ mod tests {
         s.resume_pending = true;
         s.restored_status_pending = true;
 
-        let mut hangar = Hangar::new(vec![Workspace::new("w", vec![s])]);
+        let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![s])]);
 
         // 1. Early shell prompt wake before Claude boots: must NOT wipe restored state or session_name.
-        assert!(!hangar.is_outdated(7, None, None, None));
-        hangar.session_changed(7, None, None, None, false);
-        let tab = &hangar.workspaces[0].sessions[0];
+        assert!(!rusterm.is_outdated(7, None, None, None));
+        rusterm.session_changed(7, None, None, None, false);
+        let tab = &rusterm.workspaces[0].sessions[0];
         assert_eq!(tab.claude_session_id.as_deref(), Some("uuid-resume-1"));
         assert_eq!(tab.session_name.as_deref(), Some("qa:console"));
         assert_eq!(tab.program, Program::Claude);
@@ -8789,9 +8805,9 @@ mod tests {
             name: None,
             resumed: None,
         };
-        assert!(hangar.is_outdated(7, None, None, Some(&resumed_info)));
-        hangar.session_changed(7, None, None, Some(&resumed_info), false);
-        let tab = &hangar.workspaces[0].sessions[0];
+        assert!(rusterm.is_outdated(7, None, None, Some(&resumed_info)));
+        rusterm.session_changed(7, None, None, Some(&resumed_info), false);
+        let tab = &rusterm.workspaces[0].sessions[0];
         assert!(!tab.resume_pending);
         assert_eq!(tab.claude_session_id.as_deref(), Some("uuid-resume-1"));
         assert_eq!(tab.session_name.as_deref(), Some("qa:console"));
@@ -8803,9 +8819,9 @@ mod tests {
             name: Some("qa:billing".to_owned()),
             resumed: None,
         };
-        assert!(hangar.is_outdated(7, None, None, Some(&renamed_info)));
-        hangar.session_changed(7, None, None, Some(&renamed_info), false);
-        let tab = &hangar.workspaces[0].sessions[0];
+        assert!(rusterm.is_outdated(7, None, None, Some(&renamed_info)));
+        rusterm.session_changed(7, None, None, Some(&renamed_info), false);
+        let tab = &rusterm.workspaces[0].sessions[0];
         assert_eq!(tab.session_name.as_deref(), Some("qa:billing"));
         assert_eq!(tab.display_name(), "qa:billing");
 
@@ -8819,9 +8835,9 @@ mod tests {
             progress: None,
             subtasks: 0,
         };
-        assert!(hangar.is_outdated(7, None, Some(&working), Some(&renamed_info)));
-        hangar.session_changed(7, None, Some(&working), Some(&renamed_info), false);
-        let tab = &hangar.workspaces[0].sessions[0];
+        assert!(rusterm.is_outdated(7, None, Some(&working), Some(&renamed_info)));
+        rusterm.session_changed(7, None, Some(&working), Some(&renamed_info), false);
+        let tab = &rusterm.workspaces[0].sessions[0];
         assert_eq!(tab.program, Program::Claude);
         assert_eq!(tab.status, Status::Running);
         assert_eq!(tab.task_summary.as_deref(), Some("Running tests"));
@@ -8830,9 +8846,9 @@ mod tests {
 
         // 4. User exits Claude back to shell prompt (no <pid>.json, no OSC 7501) ->
         //    clears claude_session_id and session_name so next launch will not auto-resume.
-        assert!(hangar.is_outdated(7, None, None, None));
-        hangar.session_changed(7, None, None, None, false);
-        let tab = &hangar.workspaces[0].sessions[0];
+        assert!(rusterm.is_outdated(7, None, None, None));
+        rusterm.session_changed(7, None, None, None, false);
+        let tab = &rusterm.workspaces[0].sessions[0];
         assert_eq!(tab.program, Program::Shell);
         assert_eq!(tab.status, Status::Idle);
         assert_eq!(tab.task_summary, None);
@@ -8861,7 +8877,7 @@ mod tests {
         let tab = |name: &str, status: Status| {
             Session::new(&format!("~/ws/{name}"), None, Program::Claude, status)
         };
-        let mut app = Hangar::new(vec![Workspace::new(
+        let mut app = Rusterm::new(vec![Workspace::new(
             "test-platform",
             vec![
                 tab("test-platform", Status::Idle),
@@ -8877,7 +8893,7 @@ mod tests {
         app.select_session(2); // "qa-10"
         assert_eq!(app.workspaces[0].pinned_count(), 2);
 
-        fn names(app: &Hangar) -> Vec<&str> {
+        fn names(app: &Rusterm) -> Vec<&str> {
             app.workspaces[0]
                 .sessions
                 .iter()
@@ -8937,13 +8953,13 @@ mod tests {
 
     #[test]
     fn strict_pin_partition_and_sort_for_workspaces_protect_pinned_and_track_recent() {
-        let mut app = Hangar::new(vec![
+        let mut app = Rusterm::new(vec![
             Workspace::new("qa-10", vec![session(Status::Idle)]),
             Workspace::new("devops", vec![session(Status::Done)]),
             Workspace::new("qa-2", vec![session(Status::Waiting)]),
             Workspace::new("qa-1", vec![session(Status::Failed)]),
         ]);
-        fn names(app: &Hangar) -> Vec<&str> {
+        fn names(app: &Rusterm) -> Vec<&str> {
             app.workspaces.iter().map(|w| w.name.as_str()).collect()
         }
 
@@ -9069,14 +9085,14 @@ mod tests {
         }))
         .unwrap();
 
-        let hangar = Hangar::restored(&saved, |path| path.display().to_string());
+        let rusterm = Rusterm::restored(&saved, |path| path.display().to_string());
 
-        assert_eq!(hangar.saved(), saved);
+        assert_eq!(rusterm.saved(), saved);
     }
 
     #[test]
     fn three_tier_auto_nudge_inheritance_matrix_and_persistence() {
-        let mut app = hangar();
+        let mut app = rusterm();
         // Default: Global=false, WS=Inherit, Tab=Inherit -> (false, Global)
         assert_eq!(
             app.resolve_auto_nudge(0, 0),
@@ -9112,7 +9128,7 @@ mod tests {
         app.workspaces[0].features.auto_nudge = FeatureFlag::Off;
         app.workspaces[0].sessions[0].features.auto_nudge = FeatureFlag::On;
         let saved = app.saved();
-        let restored = Hangar::restored(&saved, |p| p.display().to_string());
+        let restored = Rusterm::restored(&saved, |p| p.display().to_string());
         assert!(restored.features.auto_nudge);
         assert_eq!(restored.workspaces[0].features.auto_nudge, FeatureFlag::Off);
         assert_eq!(
@@ -9127,7 +9143,7 @@ mod tests {
 
     #[test]
     fn app_and_tab_settings_dialogs_open_and_toggle_flags() {
-        let mut rt = Runtime::new(app(|| {}, inspecting(hangar()))).unwrap();
+        let mut rt = Runtime::new(app(|| {}, inspecting(rusterm()))).unwrap();
         // Open App Settings via sidebar Settings button.
         rt.activate("app-settings-button").unwrap();
         assert!(rt.dom().by_id("app-settings-dialog").is_some());
@@ -9233,7 +9249,7 @@ mod tests {
         );
         w1.last_active_seq = 5;
         w2.last_active_seq = 10;
-        let mut sorted_app = Hangar::new(vec![w1, w2]);
+        let mut sorted_app = Rusterm::new(vec![w1, w2]);
         sorted_app.workspace_sort = SortOrder::Recent;
         sorted_app.apply_workspace_sort();
         assert_eq!(sorted_app.workspaces[0].name, "w2");
@@ -9249,7 +9265,7 @@ mod tests {
             vec![Session::new("/tmp/b", None, Program::Shell, Status::Idle)],
         );
         ws_b.folder = Some(PathBuf::from("/tmp/b"));
-        let mut h = Hangar::new(vec![ws_a, ws_b]);
+        let mut h = Rusterm::new(vec![ws_a, ws_b]);
         h.selected = 1;
         let mk_closed = |name: &str, folder: Option<&str>| ClosedTab {
             workspace_name: name.into(),
@@ -9282,7 +9298,7 @@ mod tests {
         s.block_kind = Some(BlockKind::Question);
         s.progress = Some(75);
         s.task_summary = None;
-        let mut app_badges = Hangar::new(vec![
+        let mut app_badges = Rusterm::new(vec![
             Workspace::new("ws0", vec![s]),
             Workspace::new(
                 "ws1",
@@ -9311,7 +9327,7 @@ mod tests {
         rt.activate("workspace-menu-move-down").unwrap();
 
         // Sample-mode Workspace Settings confirm with an invalid folder hits the sync error branch.
-        let mut rt2 = Runtime::new(app(|| {}, hangar())).unwrap();
+        let mut rt2 = Runtime::new(app(|| {}, rusterm())).unwrap();
         rt2.activate("rename-workspace").unwrap();
         rt2.dispatch(surface_app::Event::Text(
             "/nonexistent-hangar-folder-xyz".into(),
@@ -9330,25 +9346,25 @@ mod tests {
         s.live = Some(3);
         s.claude_session_id = Some("uuid-keep-1".to_owned());
         s.session_name = Some("keep".to_owned());
-        let mut hangar = Hangar::new(vec![Workspace::new("w", vec![s])]);
+        let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![s])]);
 
         // The shell ended and nothing is known, while the window keeps going.
-        hangar.session_changed(3, None, None, None, true);
-        let tab = &hangar.workspaces[0].sessions[0];
+        rusterm.session_changed(3, None, None, None, true);
+        let tab = &rusterm.workspaces[0].sessions[0];
         assert_eq!(tab.claude_session_id.as_deref(), Some("uuid-keep-1"));
         assert_eq!(tab.session_name.as_deref(), Some("keep"));
 
-        hangar.session_changed(3, Some(ExitStatus::Signal(1)), None, None, true);
+        rusterm.session_changed(3, Some(ExitStatus::Signal(1)), None, None, true);
         assert_eq!(
-            hangar.workspaces[0].sessions[0]
+            rusterm.workspaces[0].sessions[0]
                 .claude_session_id
                 .as_deref(),
             Some("uuid-keep-1")
         );
 
         // Without the guard the same update clears the id.
-        hangar.session_changed(3, None, None, None, false);
-        assert_eq!(hangar.workspaces[0].sessions[0].claude_session_id, None);
+        rusterm.session_changed(3, None, None, None, false);
+        assert_eq!(rusterm.workspaces[0].sessions[0].claude_session_id, None);
     }
 
     /// The Claude id of a tab goes from detection to `workspaces.json`, stays
@@ -9518,9 +9534,9 @@ mod no_claude_tests {
         session.live = Some(1);
         session.claude_session_id = id.map(str::to_owned);
         session.session_name = Some("Build room".to_owned());
-        let mut hangar = Hangar::new(vec![Workspace::new("home", vec![session])]);
-        hangar.session_changed(1, None, None, None, false);
-        hangar.workspaces[0].sessions[0].clone()
+        let mut rusterm = Rusterm::new(vec![Workspace::new("home", vec![session])]);
+        rusterm.session_changed(1, None, None, None, false);
+        rusterm.workspaces[0].sessions[0].clone()
     }
 
     /// A first look tells every tab without Claude, also one that had none.

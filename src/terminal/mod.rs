@@ -2,16 +2,16 @@
 //! not depend on the UI framework.
 //!
 //! VT parsing and screen state come from `alacritty_terminal` (Apache-2.0,
-//! maintained with Alacritty, about a dozen small crates), so hangar does not
+//! maintained with Alacritty, about a dozen small crates), so rusterm does not
 //! write its own. Its PTY layer is not used: it cannot clear the inherited
 //! environment, it ignores a working folder that does not exist, it exits the
 //! whole process when a resize fails, and closing it waits without a limit
 //! for a program that ignores SIGHUP. `portable-pty` would add a second
-//! dependency tree for what hangar, a macOS app, does with a few `libc` calls.
+//! dependency tree for what rusterm, a macOS app, does with a few `libc` calls.
 //! No `alacritty_terminal` type appears outside this module.
 //!
 //! ```no_run
-//! use hangar::terminal::{default_shell, SpawnOptions, Terminal};
+//! use rusterm::terminal::{default_shell, SpawnOptions, Terminal};
 //!
 //! let options = SpawnOptions::new(default_shell()?.program, "/tmp").size(120, 40);
 //! let terminal = Terminal::spawn(options, || { /* ask for a new frame */ })?;
@@ -68,11 +68,11 @@ pub struct SpawnOptions {
     /// The working folder.
     pub cwd: PathBuf,
     /// Variables set for the program. They win over inherited ones and over
-    /// `TERM`, `COLORTERM`, `TERM_PROGRAM`, `PWD` and `LC_CTYPE` set by hangar.
+    /// `TERM`, `COLORTERM`, `TERM_PROGRAM`, `PWD` and `LC_CTYPE` set by rusterm.
     pub env: Vec<(OsString, OsString)>,
     /// Inherited variables the program does not get.
     pub env_remove: Vec<OsString>,
-    /// Start from hangar's own environment. When false, the program gets
+    /// Start from rusterm's own environment. When false, the program gets
     /// only `env` and the terminal variables.
     pub inherit_env: bool,
     pub columns: u16,

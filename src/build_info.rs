@@ -28,7 +28,7 @@ impl fmt::Display for Version<'_> {
     }
 }
 
-pub(crate) const HANGAR: Version<'static> = Version {
+pub(crate) const RUSTERM: Version<'static> = Version {
     version: Some(env!("CARGO_PKG_VERSION")),
     git_sha: Some(env!(crate::names::var!("GIT_SHA"))),
 };
@@ -172,15 +172,15 @@ pub(crate) fn rush_for_query() -> Option<String> {
     rush_for_query_with(skip, rush_version)
 }
 
-/// The JSON of `hangar --version --json`: the build and the hangard protocol.
-pub(crate) fn version_json(rush: Option<&str>, hangard_protocol: u32) -> serde_json::Value {
+/// The JSON of `hangar --version --json`: the build and the rustermd protocol.
+pub(crate) fn version_json(rush: Option<&str>, rustermd_protocol: u32) -> serde_json::Value {
     let mut info = serde_json::json!({
         "name": crate::names::CLI,
-        "version": HANGAR.version,
-        "git_sha": HANGAR.git_sha,
+        "version": RUSTERM.version,
+        "git_sha": RUSTERM.git_sha,
         "expected_rush_sha": option_env!(crate::names::var!("RUSH_SHA")),
         "expected_rush_tag": option_env!(crate::names::var!("RUSH_TAG")),
-        "hangard_protocol": hangard_protocol,
+        "hangard_protocol": rustermd_protocol,
     });
     for (name, version) in components(rush) {
         info[name.to_ascii_lowercase()] = serde_json::json!(version);
@@ -195,8 +195,8 @@ pub(crate) fn version_json(rush: Option<&str>, hangard_protocol: u32) -> serde_j
     info
 }
 
-/// Reads what an installed Hangar reports with `--version --json`, without
-/// starting its window: the build and the hangard protocol. A program that
+/// Reads what an installed Rusterm reports with `--version --json`, without
+/// starting its window: the build and the rustermd protocol. A program that
 /// does not answer in time, exits with an error or reports no protocol is
 /// `None`.
 pub(crate) fn probe_installed(path: &std::path::Path) -> Option<crate::restart::InstalledBuild> {
@@ -298,7 +298,7 @@ mod version_query_tests {
     use super::*;
 
     #[test]
-    fn the_version_json_names_the_hangard_protocol() {
+    fn the_version_json_names_the_rustermd_protocol() {
         let json = version_json(None, 2);
         assert_eq!(json["hangard_protocol"], 2);
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));

@@ -6,7 +6,7 @@ mod support;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use hangar::Launch;
+use rusterm::Launch;
 use serde_json::{json, Value};
 use support::{sh, Scratch, Window};
 

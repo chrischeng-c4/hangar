@@ -1,4 +1,4 @@
-//! What the UI reads: an immutable picture of the screen, in hangar's own types.
+//! What the UI reads: an immutable picture of the screen, in rusterm's own types.
 
 use std::sync::Arc;
 

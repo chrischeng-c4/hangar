@@ -1,4 +1,4 @@
-//! Hangar and its dependencies are built in. Rush is resolved at runtime.
+//! Rusterm and its dependencies are built in. Rush is resolved at runtime.
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -99,7 +99,7 @@ fn dependency_versions_match_the_resolved_packages() {
 
 /// The versions of issue 133. Surface corrects how text is drawn from here on.
 #[test]
-fn weave_and_surface_are_at_least_the_versions_of_hangar_0_7() {
+fn weave_and_surface_are_at_least_the_versions_of_rusterm_0_7() {
     let info: Value = serde_json::from_str(&run(&["version", "--json"])).unwrap();
     for (key, at_least) in [("weave", (0, 10, 0)), ("surface", (0, 1, 139))] {
         let version = info[key]["version"].as_str().unwrap();
@@ -210,7 +210,7 @@ fn never_runs_a_login_fallback_another_shell_or_an_agent_prefix() {
 }
 
 #[test]
-fn failing_noisy_or_slow_rush_does_not_break_hangar_version() {
+fn failing_noisy_or_slow_rush_does_not_break_rusterm_version() {
     let f = Fixture::new("failures");
     for script in [
         "echo rush 1.2.3; echo private >&2; exit 7",

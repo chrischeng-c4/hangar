@@ -38,12 +38,12 @@ impl Drop for Scratch {
 
 /// Runs the script with its home and its stage folder in `scratch`, and no
 /// program to find in the build folders. Returns what it wrote to stderr.
-fn run(scratch: &Scratch, arguments: &[&str], hangar: &Path, rush: &Path) -> String {
+fn run(scratch: &Scratch, arguments: &[&str], rusterm: &Path, rush: &Path) -> String {
     let output = Command::new("/bin/bash")
         .arg(script())
         .args(arguments)
         .env("HOME", &scratch.0)
-        .env("HANGAR_TARGET_DIR", hangar)
+        .env("HANGAR_TARGET_DIR", rusterm)
         .env("RUSH_TARGET_DIR", rush)
         .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test")
         .output()
@@ -57,10 +57,10 @@ fn run(scratch: &Scratch, arguments: &[&str], hangar: &Path, rush: &Path) -> Str
 }
 
 /// The app-only run that stops at the missing program when `hangar` is fine.
-fn staged(scratch: &Scratch, hangar: &Path) -> String {
+fn staged(scratch: &Scratch, rusterm: &Path) -> String {
     let stage = scratch.0.join("stage");
     let arguments = ["--skip-build", "--stage-dir", stage.to_str().unwrap()];
-    run(scratch, &arguments, hangar, &scratch.0.join("rush"))
+    run(scratch, &arguments, rusterm, &scratch.0.join("rush"))
 }
 
 #[test]

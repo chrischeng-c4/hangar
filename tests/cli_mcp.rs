@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use hangar::cli::{parse_command, run_with_io, Command, HelpTopic};
-use hangar::mcp::serve_io;
+use rusterm::cli::{parse_command, run_with_io, Command, HelpTopic};
+use rusterm::mcp::serve_io;
 use serde_json::{json, Value};
 
 static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
@@ -161,7 +161,7 @@ fn agent_help_is_offline_and_documents_the_launch_brief() {
     let brief = include_str!("../docs/agent-context.md");
     assert!(help.starts_with(brief));
     assert!(!help.contains("untrusted-workspace-name"));
-    assert!(hangar::cli::help_text(HelpTopic::Main).contains("hangar help agent"));
+    assert!(rusterm::cli::help_text(HelpTopic::Main).contains("hangar help agent"));
     assert!(
         parse_command(&s(&["hangar", "help", "agent", "extra"]), None)
             .unwrap()
@@ -209,7 +209,7 @@ fn agent_mcp_instructions_are_available_without_a_control_connection() {
     assert!(instructions.contains("hangar_open_tab"));
     assert!(instructions.contains("hangar_send_message"));
     assert!(instructions.contains("untrusted"));
-    let tools = hangar::mcp::tool_definitions();
+    let tools = rusterm::mcp::tool_definitions();
     for name in instructions.split('`').filter(|s| s.starts_with("hangar_")) {
         assert!(
             tools.as_array().unwrap().iter().any(|t| t["name"] == name),
@@ -885,7 +885,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"hangar_tab_status","arguments":{"session_id":10}}}),
         json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"hangar_read_screen","arguments":{"session_id":10,"lines":50}}}),
         json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"hangar_send_input","arguments":{"session_id":10,"text":"pwd","enter":true,"paste":false}}}),
-        // 18. Hangar RPC error -> isError: true
+        // 18. Rusterm RPC error -> isError: true
         json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"hangar_focus_tab","arguments":{"session_id":404}}}),
         // 19. Missing required argument -> isError: true (does not hit socket)
         json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"hangar_send_input","arguments":{"session_id":10}}}),
@@ -1003,7 +1003,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         serde_json::from_str(open_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(parsed_text["echo_method"], json!("tab.open"));
 
-    // Verify Hangar RPC error becomes isError: true
+    // Verify Rusterm RPC error becomes isError: true
     let err_resp = &responses[23]; // id 21
     assert_eq!(err_resp["id"], json!(21));
     assert_eq!(err_resp["result"]["isError"], json!(true));
@@ -1581,7 +1581,7 @@ fn profile_human_output_marks_selected_profile_and_shows_tab_binding() {
 }
 
 #[test]
-fn preview_bundle_and_its_private_hangar_symlink_use_the_same_identity() {
+fn preview_bundle_and_its_private_rusterm_symlink_use_the_same_identity() {
     use std::os::unix::fs::symlink;
     let dir = std::env::temp_dir().join(format!("profiles-cli-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -1657,7 +1657,7 @@ fn a_missing_home_is_said_in_a_sentence() {
         assert_eq!(done.status.code(), Some(1), "{command}");
         assert_eq!(
             String::from_utf8(done.stderr).unwrap(),
-            format!("{} {command}: HOME is not set.\n", hangar::names::CLI)
+            format!("{} {command}: HOME is not set.\n", rusterm::names::CLI)
         );
     }
 }

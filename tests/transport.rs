@@ -12,14 +12,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hangar::terminal::{
+use rusterm::terminal::{
     BlockKind, Cell as TermCell, CellFlags, Color, Cursor, CursorShape, ExitStatus, KeyboardFlags,
     Position, ProgramStatus, Size, Snapshot, SpawnOptions, State, Terminal,
 };
-use hangar::transport::{
+use rusterm::transport::{
     default_control_socket_path, resolve_control_socket_path, InProcessTransport, SessionTransport,
 };
-use hangar::Launch;
+use rusterm::Launch;
 use support::{sh as support_sh, Window};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -133,7 +133,7 @@ fn snapshot_and_program_status_roundtrip_json() {
         alternate_scroll: false,
         bracketed_paste: true,
         application_cursor: true,
-        mouse_mode: hangar::terminal::MouseMode::None,
+        mouse_mode: rusterm::terminal::MouseMode::None,
         sgr_mouse: false,
         links: Vec::new(),
         above: Default::default(),
@@ -406,7 +406,7 @@ fn control_socket_path_respects_env_override_and_defaults_to_uid_path() {
 }
 
 #[test]
-fn sessions_unconditionally_injects_hangar_env_vars_even_on_fallback() {
+fn sessions_unconditionally_injects_rusterm_env_vars_even_on_fallback() {
     let expected_sock = default_control_socket_path();
     let script = concat!(
         "printf 'ENV|SOCK=%s|WS=%s|ID=%s|END\\n' ",
@@ -441,7 +441,7 @@ fn sessions_unconditionally_injects_hangar_env_vars_even_on_fallback() {
 
 #[test]
 fn empty_control_input() {
-    use hangar::transport::{InProcessTransport, SessionTransport};
+    use rusterm::transport::{InProcessTransport, SessionTransport};
 
     let mut opts = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", "cat"]);
     opts.inherit_env = false;

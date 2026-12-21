@@ -1,5 +1,5 @@
 //! Client & [`SessionTransport`] implementation for connecting `Hangar.app`
-//! (or CLI subcommands) to a running `hangard` daemon over UDS.
+//! (or CLI subcommands) to a running `rustermd` daemon over UDS.
 //!
 //! Dropping [`DaemonSessionTransport`] or [`DaemonClient`] closes only the UDS
 //! client connection and NEVER sends `SIGHUP` or terminates daemon-owned PTYs.
@@ -43,17 +43,17 @@ const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
 /// hangard is stopping.
 const STILL_STOPPING: &str = concat!(crate::names::daemon!(), " is still stopping");
 
-// A hangard that is stopping accepts no connection, so from outside it looks
+// A rustermd that is stopping accepts no connection, so from outside it looks
 // like one that hangs. The client that stops it therefore writes, before the
 // request goes out, what has to end: one `daemon pid start-time` line and one
 // `program pid start-time` line for each program of a tab and each `claude`
 // below them that ends with its tab.
 
-/// How long a tab program that outlives hangard is waited for, from the stop.
+/// How long a tab program that outlives rustermd is waited for, from the stop.
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(30);
-/// For this long after the stop a hangard that answers may still get it.
+/// For this long after the stop a rustermd that answers may still get it.
 const SETTLE: Duration = Duration::from_secs(2);
-/// How long a hangard that serves may take to say hello.
+/// How long a rustermd that serves may take to say hello.
 const PROBE: Duration = Duration::from_millis(300);
 /// A claim to reopen is for the windows of one stop.
 const CLAIM: Duration = Duration::from_secs(10);
@@ -70,11 +70,11 @@ fn record_path(socket: &Path) -> PathBuf {
 
 #[derive(Default)]
 struct Record {
-    hangard: Option<Process>,
+    rustermd: Option<Process>,
     programs: Vec<Process>,
 }
 
-/// What a stop of the hangard with this status has to end.
+/// What a stop of the rustermd with this status has to end.
 fn to_end(status: &DaemonStatus) -> Record {
     // An in-process server of a test ends nothing but itself.
     if status.daemon_pid == std::process::id() {
@@ -124,7 +124,7 @@ fn to_end(status: &DaemonStatus) -> Record {
         }
     }
     Record {
-        hangard: MacProcesses.one(status.daemon_pid),
+        rustermd: MacProcesses.one(status.daemon_pid),
         programs: programs.into_values().collect(),
     }
 }
@@ -144,10 +144,10 @@ fn is_claude(process: &Process, sessions: Option<&Path>) -> bool {
 }
 
 fn write_record(socket: &Path, record: &Record) -> io::Result<()> {
-    let Some(hangard) = &record.hangard else {
+    let Some(rustermd) = &record.rustermd else {
         return Ok(());
     };
-    let mut text = format!("daemon {} {}\n", hangard.pid, hangard.started_us);
+    let mut text = format!("daemon {} {}\n", rustermd.pid, rustermd.started_us);
     for process in &record.programs {
         text.push_str(&format!("program {} {}\n", process.pid, process.started_us));
     }
@@ -162,7 +162,7 @@ fn write_record(socket: &Path, record: &Record) -> io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
-/// Whether a hangard at `socket` answers a greeting, as one that serves does.
+/// Whether a rustermd at `socket` answers a greeting, as one that serves does.
 fn answers(socket: &Path) -> bool {
     let greeted = || -> io::Result<()> {
         let mut conn = RpcConn::connect(socket)?;
@@ -189,9 +189,9 @@ fn age(found: &fs::Metadata) -> Duration {
         })
 }
 
-/// Whether a hangard at `socket` was told to stop and has not ended, or ended
+/// Whether a rustermd at `socket` was told to stop and has not ended, or ended
 /// and a program of its tabs has not, less than `limit` after the stop. No
-/// other hangard may start and no tab may open then.
+/// other rustermd may start and no tab may open then.
 pub(crate) fn still_ending_within(socket: &Path, limit: Duration) -> bool {
     let path = record_path(socket);
     // Only a file that this user wrote counts.
@@ -220,7 +220,7 @@ pub(crate) fn still_ending_within(socket: &Path, limit: Duration) -> bool {
             _ => {}
         }
     }
-    // A hangard that someone else started meanwhile is used as usual.
+    // A rustermd that someone else started meanwhile is used as usual.
     if programs && age < limit {
         return UnixStream::connect(socket).is_err();
     }
@@ -246,12 +246,12 @@ pub(crate) fn still_ending_after(socket: &Path, moment: Duration) -> bool {
     false
 }
 
-/// A window that could not open Hangar gives its claim up.
+/// A window that could not open Rusterm gives its claim up.
 pub(crate) fn release_reopen(socket: &Path) {
     let _ = fs::remove_file(beside(socket, ".reopen"));
 }
 
-/// Of the windows that waited for one stop, only the first may open Hangar.
+/// Of the windows that waited for one stop, only the first may open Rusterm.
 pub(crate) fn claim_reopen(socket: &Path) -> bool {
     let path = beside(socket, ".reopen");
     let old = fs::symlink_metadata(&path).is_ok_and(|found| age(&found) > CLAIM);
@@ -330,17 +330,17 @@ impl Drop for SubscriptionHandle {
     }
 }
 
-/// Thread-safe client connected to a `hangard` PTY daemon over UDS.
+/// Thread-safe client connected to a `rustermd` PTY daemon over UDS.
 pub struct DaemonClient {
     socket_path: PathBuf,
     conn: Mutex<RpcConn>,
-    /// It was said in the log that this `hangard` misses a request.
+    /// It was said in the log that this `rustermd` misses a request.
     unsupported_noted: AtomicBool,
     search_failure_noted: AtomicBool,
 }
 
 impl DaemonClient {
-    /// Connects to an existing `hangard` at `socket_path` and validates the
+    /// Connects to an existing `rustermd` at `socket_path` and validates the
     /// protocol version handshake.
     pub fn connect(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref().to_path_buf();
@@ -375,7 +375,7 @@ impl DaemonClient {
         })
     }
 
-    /// Connects to `hangard` at `socket_path`, spawning a detached background
+    /// Connects to `rustermd` at `socket_path`, spawning a detached background
     /// `hangar daemon serve --socket <socket_path>` process if none is running.
     pub fn connect_or_spawn(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref();
@@ -406,7 +406,7 @@ impl DaemonClient {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: `setsid` is async-signal-safe and detaches `hangard` into its
+        // SAFETY: `setsid` is async-signal-safe and detaches `rustermd` into its
         // own session so GUI exit never signals the daemon.
         unsafe {
             cmd.pre_exec(|| {
@@ -813,7 +813,7 @@ impl DaemonClient {
     }
 
     fn send_shutdown(&self, only_answering: bool, sent: impl FnOnce()) -> io::Result<()> {
-        // Asked first, because a hangard that stops answers nothing. It has
+        // Asked first, because a rustermd that stops answers nothing. It has
         // its own connection, so a late answer cannot be taken for the ack.
         let status = RpcConn::connect(&self.socket_path)
             .and_then(|mut conn| conn.call(&DaemonRequest::Status));
@@ -851,7 +851,7 @@ impl DaemonClient {
     }
 
     /// Opens a dedicated subscription stream that pushes coalesced wake and
-    /// telemetry events from `hangard` to `on_push`.
+    /// telemetry events from `rustermd` to `on_push`.
     pub fn subscribe(
         &self,
         on_push: impl Fn(DaemonPush) + Send + 'static,
@@ -958,7 +958,7 @@ fn empty_snapshot() -> Snapshot {
     }
 }
 
-/// [`SessionTransport`] backed by a remote `hangard` daemon over UDS.
+/// [`SessionTransport`] backed by a remote `rustermd` daemon over UDS.
 ///
 /// Dropping this handle detaches cleanly without sending `SIGHUP` or closing
 /// the remote session.
@@ -1135,7 +1135,7 @@ impl SessionTransport for DaemonSessionTransport {
         self.client.clear_scrollback(self.id).unwrap_or(false)
     }
 
-    /// Rebuilds the line from the screen that is shown, so a `hangard` that
+    /// Rebuilds the line from the screen that is shown, so a `rustermd` that
     /// is already running needs no new request. `None` for a line that is
     /// not in view.
     fn logical_line(&self, line: usize) -> Option<LogicalLine> {
@@ -1562,9 +1562,9 @@ mod stop_record_tests {
         (child, process)
     }
 
-    fn record(hangard: &Process, programs: &[Process]) -> Record {
+    fn record(rustermd: &Process, programs: &[Process]) -> Record {
         Record {
-            hangard: Some(hangard.clone()),
+            rustermd: Some(rustermd.clone()),
             programs: programs.to_vec(),
         }
     }
@@ -1586,7 +1586,7 @@ mod stop_record_tests {
     }
 
     #[test]
-    fn no_hangard_is_started_while_a_recorded_process_lives() {
+    fn no_rustermd_is_started_while_a_recorded_process_lives() {
         let socket = socket("lives");
         let (mut child, process) = living();
         write_record(&socket, &record(&process, &[])).unwrap();
@@ -1619,7 +1619,7 @@ mod stop_record_tests {
     }
 
     #[test]
-    fn a_program_is_waited_for_until_the_limit_unless_a_new_hangard_listens() {
+    fn a_program_is_waited_for_until_the_limit_unless_a_new_rustermd_listens() {
         let socket = socket("new");
         let (mut child, process) = living();
         let write = || {
@@ -1687,7 +1687,7 @@ mod stop_record_tests {
     fn a_record_from_ahead_of_the_clock_is_an_old_one() {
         let socket = socket("ahead");
         let (mut child, process) = living();
-        // A hangard that serves.
+        // A rustermd that serves.
         let listener = UnixListener::bind(&socket).unwrap();
         let server = thread::spawn(move || {
             let mut stream = accept(&listener);
@@ -1702,7 +1702,7 @@ mod stop_record_tests {
         assert!(!still_ending(&socket), "a serving hangard is shut out");
         server.join().unwrap();
         let _ = fs::remove_file(&socket);
-        // A program that outlived its hangard.
+        // A program that outlived its rustermd.
         write_record(
             &socket,
             &record(&ended(&process), std::slice::from_ref(&process)),
@@ -1804,11 +1804,11 @@ mod stop_record_tests {
         }
     }
 
-    /// A hangard that ends while it is asked is not an answer: the client goes
+    /// A rustermd that ends while it is asked is not an answer: the client goes
     /// on and starts one. Here the "program" it starts is this test binary,
     /// which cannot serve, so the error is that nothing is there.
     #[test]
-    fn a_hangard_that_ends_while_asked_is_replaced() {
+    fn a_rustermd_that_ends_while_asked_is_replaced() {
         let socket = socket("closes");
         let listener = UnixListener::bind(&socket).unwrap();
         let path = socket.clone();

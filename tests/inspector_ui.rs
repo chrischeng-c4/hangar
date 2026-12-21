@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use hangar::Launch;
+use rusterm::Launch;
 use serde_json::{json, Value};
 use support::{sh, Scratch, Window, PATIENCE};
 use surface_app::{Key, Modifiers};

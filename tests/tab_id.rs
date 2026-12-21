@@ -1,5 +1,5 @@
 //! Issue #57: every tab has a stable id (`HANGAR_TAB_ID`) and its environment
-//! says which Hangar version runs it.
+//! says which Rusterm version runs it.
 
 mod support;
 
@@ -12,12 +12,12 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hangar::cli::run_with_io;
-use hangar::control::send_request;
-use hangar::daemon::{DaemonLayout, DaemonServer, SpawnSessionRequest};
-use hangar::daemon_client::DaemonClient;
-use hangar::terminal::SpawnOptions;
-use hangar::Launch;
+use rusterm::cli::run_with_io;
+use rusterm::control::send_request;
+use rusterm::daemon::{DaemonLayout, DaemonServer, SpawnSessionRequest};
+use rusterm::daemon_client::DaemonClient;
+use rusterm::terminal::SpawnOptions;
+use rusterm::Launch;
 use serde_json::{json, Value};
 use support::PATIENCE;
 use surface_platform::Clipboard;
@@ -77,7 +77,7 @@ impl Window {
         let _ = fs::remove_file(&socket);
         let for_app = socket.clone();
         let harness = Harness::open(1000., 600., move |wake| {
-            hangar::live_app_with_control(
+            rusterm::live_app_with_control(
                 move || wake.wake(),
                 launch,
                 Clipboard::memory(),
@@ -478,7 +478,7 @@ fn the_mcp_tools_accept_the_uuid() {
         let socket = window.socket.clone();
         let raw = window.pump(move || {
             let mut out = Vec::new();
-            hangar::mcp::serve_io(Cursor::new(input.into_bytes()), &mut out, &socket).unwrap();
+            rusterm::mcp::serve_io(Cursor::new(input.into_bytes()), &mut out, &socket).unwrap();
             String::from_utf8(out).unwrap()
         });
         let response: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
@@ -572,12 +572,12 @@ fn a_layout_without_ids_takes_them_from_the_file() {
 
     let gui = Harness::open(1000., 600., move |wake| {
         let control = socket.with_extension("ctl");
-        hangar::live_app_with_daemon_and_control(
+        rusterm::live_app_with_daemon_and_control(
             move || wake.wake(),
             || Ok(shell()),
             Clipboard::memory(),
             Some(file),
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             socket,
             Some(control),
         )
@@ -599,12 +599,12 @@ fn the_id_survives_a_gui_that_attaches_to_the_daemon_again() {
     let attach = || {
         let socket = socket.clone();
         Harness::open(1000., 600., move |wake| {
-            hangar::live_app_with_daemon(
+            rusterm::live_app_with_daemon(
                 move || wake.wake(),
                 || Ok(shell()),
                 Clipboard::memory(),
                 None,
-                Arc::new(hangar::notify::NoopNotifier),
+                Arc::new(rusterm::notify::NoopNotifier),
                 socket,
             )
         })
@@ -637,9 +637,9 @@ fn the_id_survives_a_gui_that_attaches_to_the_daemon_again() {
         .expect("write");
     let deadline = Instant::now() + PATIENCE;
     let transport =
-        hangar::daemon_client::DaemonSessionTransport::new(Arc::clone(&client), session);
+        rusterm::daemon_client::DaemonSessionTransport::new(Arc::clone(&client), session);
     loop {
-        use hangar::transport::SessionTransport;
+        use rusterm::transport::SessionTransport;
         let lines = transport.tail_lines(100);
         if lines
             .iter()

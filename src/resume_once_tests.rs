@@ -22,15 +22,15 @@ fn tab(name: &str, id: &str) -> Session {
     session
 }
 
-fn hangar(tabs: Vec<Session>) -> Hangar {
-    Hangar::new(vec![Workspace::new("home", tabs)])
+fn rusterm(tabs: Vec<Session>) -> Rusterm {
+    Rusterm::new(vec![Workspace::new("home", tabs)])
 }
 
 type Held = (Option<String>, Option<String>, bool);
 
 /// Id, name and whether it is resuming, of each tab.
-fn held(hangar: &Hangar) -> Vec<Held> {
-    hangar.workspaces[0]
+fn held(rusterm: &Rusterm) -> Vec<Held> {
+    rusterm.workspaces[0]
         .sessions
         .iter()
         .map(|s| {
@@ -55,7 +55,7 @@ type Kept = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
 
 /// A window over `shown` whose shells cannot be started: what a tab holds
 /// does not depend on them.
-fn open(shown: Hangar) -> (Harness, Shared, Rc<Sessions>) {
+fn open(shown: Rusterm) -> (Harness, Shared, Rc<Sessions>) {
     let kept: Kept = Rc::default();
     let out = Rc::clone(&kept);
     let harness = Harness::open(1280., 800., move |wake| {
@@ -86,9 +86,9 @@ fn open(shown: Hangar) -> (Harness, Shared, Rc<Sessions>) {
 }
 
 /// What the tabs hold after the resume of a launch.
-fn launched(tabs: Vec<Session>) -> Hangar {
-    let (_harness, _, sessions) = open(hangar(Vec::new()));
-    let mut shown = hangar(tabs);
+fn launched(tabs: Vec<Session>) -> Rusterm {
+    let (_harness, _, sessions) = open(rusterm(Vec::new()));
+    let mut shown = rusterm(tabs);
     shown.resume_saved_claude_tabs(&sessions);
     shown
 }
@@ -137,13 +137,13 @@ fn tabs_with_their_own_conversations_resume_as_before() {
 fn a_stop_names_the_tab_that_will_not_get_the_conversation() {
     let (mut a, mut b) = (tab("a", "x"), tab("b", "x"));
     (a.live, b.live) = (Some(1), Some(2));
-    let missing = hangar(vec![a, b]).not_resumable(&[]);
+    let missing = rusterm(vec![a, b]).not_resumable(&[]);
     assert_eq!((missing.names, missing.doubt), (vec!["b".to_owned()], true));
 }
 
 #[test]
 fn a_reopened_tab_does_not_resume_a_conversation_that_is_open() {
-    let mut shown = hangar(vec![tab("a", "x")]);
+    let mut shown = rusterm(vec![tab("a", "x")]);
     shown.closed_tabs.push(ClosedTab {
         workspace_name: "home".to_owned(),
         workspace_folder: None,

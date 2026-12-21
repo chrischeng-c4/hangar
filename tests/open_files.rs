@@ -1,8 +1,8 @@
-//! `hangard` opens many tabs under the limit of open files that macOS gives
+//! `rustermd` opens many tabs under the limit of open files that macOS gives
 //! an app, and does not pass its own higher limit on (issue #192).
 //!
 //! Each test starts the real program as a child process with its own `HOME`
-//! and socket, so no other `hangard` of this Mac is touched.
+//! and socket, so no other `rustermd` of this Mac is touched.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -11,9 +11,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use hangar::daemon::SpawnSessionRequest;
-use hangar::daemon_client::DaemonClient;
-use hangar::terminal::SpawnOptions;
+use rusterm::daemon::SpawnSessionRequest;
+use rusterm::daemon_client::DaemonClient;
+use rusterm::terminal::SpawnOptions;
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -30,7 +30,7 @@ struct Daemon {
 }
 
 impl Daemon {
-    /// Starts `hangard` after the shell command `limit`.
+    /// Starts `rustermd` after the shell command `limit`.
     fn start(limit: &str) -> Self {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         // Short, because the path of a socket has a small limit.
@@ -106,7 +106,7 @@ fn limits_in(file: &Path) -> String {
     .to_owned()
 }
 
-/// What a program sees that was started like `hangard`, but without it.
+/// What a program sees that was started like `rustermd`, but without it.
 fn limits_after(limit: &str) -> String {
     let out = Command::new("/bin/sh")
         .arg("-c")
@@ -142,7 +142,7 @@ fn a_hundred_tabs_run_under_the_limit_of_an_app() {
 }
 
 #[test]
-fn the_rush_daemon_keeps_the_limit_that_hangard_got() {
+fn the_rush_daemon_keeps_the_limit_that_rustermd_got() {
     let daemon = Daemon::start("ulimit -Sn 256");
     let told = daemon.dir.join("rush-limits");
     let rush = daemon.dir.join("rush");
@@ -170,7 +170,7 @@ fn the_rush_daemon_keeps_the_limit_that_hangard_got() {
 }
 
 #[test]
-fn a_limit_that_cannot_be_raised_is_reported_and_hangard_runs() {
+fn a_limit_that_cannot_be_raised_is_reported_and_rustermd_runs() {
     let daemon = Daemon::start("ulimit -Hn 256 -Sn 256");
     let client = DaemonClient::connect(&daemon.socket).unwrap();
 

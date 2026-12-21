@@ -564,7 +564,7 @@ impl Live {
         self.transport.program_status()
     }
 
-    /// Updates cached folder and git branch (used when backed by `hangard`).
+    /// Updates cached folder and git branch (used when backed by `rustermd`).
     pub fn update_location(&self, folder: PathBuf, branch: Option<String>) {
         *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = folder;
         *self.branch.lock().unwrap_or_else(PoisonError::into_inner) = branch;
@@ -907,7 +907,7 @@ impl Live {
 
     /// Searches scrollback and screen for `query`, scrolls to the latest match,
     /// highlights all matches, and returns `(current_1based, total)`. For a
-    /// tab of `hangard` the answer comes later: until then this is what was
+    /// tab of `rustermd` the answer comes later: until then this is what was
     /// shown before.
     pub fn set_search(&self, query: &str) -> (usize, usize) {
         if query.is_empty() {
@@ -1101,7 +1101,7 @@ impl Live {
         if cmd.trim().is_empty() || cmd.chars().any(char::is_control) {
             return;
         }
-        // An agent following the Hangar guide may suggest the wrapper itself.
+        // An agent following the Rusterm guide may suggest the wrapper itself.
         if cmd
             .split_ascii_whitespace()
             .take(3)

@@ -1,4 +1,4 @@
-//! Hangar talks only to a socket of its own user. Every socket is a temporary
+//! Rusterm talks only to a socket of its own user. Every socket is a temporary
 //! one. A test has one user, so the comparisons are called with another uid.
 
 mod support;
@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use hangar::daemon::DaemonServer;
-use hangar::daemon_client::DaemonClient;
+use rusterm::daemon::DaemonServer;
+use rusterm::daemon_client::DaemonClient;
 use serde_json::json;
 use support::sh;
 use surface_app::Application;
@@ -31,8 +31,8 @@ fn me() -> u32 {
 fn a_path_of_another_user_is_refused() {
     let socket = temporary("owner.sock");
     let _listener = UnixListener::bind(&socket).unwrap();
-    hangar::peer::check_path(&socket, me()).unwrap();
-    let error = hangar::peer::check_path(&socket, me() + 1).unwrap_err();
+    rusterm::peer::check_path(&socket, me()).unwrap();
+    let error = rusterm::peer::check_path(&socket, me() + 1).unwrap_err();
     assert!(
         error.to_string().contains("belongs to another user"),
         "{error}"
@@ -48,9 +48,9 @@ fn a_symbolic_link_and_a_file_are_refused() {
     let _listener = UnixListener::bind(&socket).unwrap();
     symlink(&socket, &link).unwrap();
     std::fs::write(&file, "").unwrap();
-    let error = hangar::peer::check_path(&link, me()).unwrap_err();
+    let error = rusterm::peer::check_path(&link, me()).unwrap_err();
     assert!(error.to_string().contains("is a symbolic link"), "{error}");
-    let error = hangar::peer::check_path(&file, me()).unwrap_err();
+    let error = rusterm::peer::check_path(&file, me()).unwrap_err();
     assert!(error.to_string().contains("is not a socket"), "{error}");
     for path in [socket, link, file] {
         let _ = std::fs::remove_file(path);
@@ -60,8 +60,8 @@ fn a_symbolic_link_and_a_file_are_refused() {
 #[test]
 fn a_peer_of_another_user_is_refused() {
     let (near, _far) = UnixStream::pair().unwrap();
-    hangar::peer::check_peer(&near, Path::new("x"), me()).unwrap();
-    let error = hangar::peer::check_peer(&near, Path::new("x"), me() + 1).unwrap_err();
+    rusterm::peer::check_peer(&near, Path::new("x"), me()).unwrap();
+    let error = rusterm::peer::check_peer(&near, Path::new("x"), me() + 1).unwrap_err();
     assert!(
         error.to_string().contains("runs as another user"),
         "{error}"
@@ -69,7 +69,7 @@ fn a_peer_of_another_user_is_refused() {
 }
 
 #[test]
-fn no_client_follows_a_link_to_a_hangard() {
+fn no_client_follows_a_link_to_a_rustermd() {
     let socket = temporary("daemon.sock");
     let link = temporary("daemon-link.sock");
     let server = DaemonServer::start(&socket).unwrap();
@@ -92,17 +92,17 @@ fn no_request_is_sent_over_a_link_to_a_control_socket() {
     let link = temporary("ctl-link.sock");
     let seen = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&seen);
-    let _server = hangar::control::ControlServer::start(socket.clone(), move |envelope| {
+    let _server = rusterm::control::ControlServer::start(socket.clone(), move |envelope| {
         count.fetch_add(1, Ordering::SeqCst);
-        let _ = envelope.reply.send(hangar::control::ControlResponse::ok(
+        let _ = envelope.reply.send(rusterm::control::ControlResponse::ok(
             envelope.request.id.clone(),
             json!(true),
         ));
     })
     .unwrap();
     symlink(&socket, &link).unwrap();
-    assert!(hangar::control::send_request(&link, "ping", json!({})).is_err());
-    assert!(hangar::cli::send_request(&link, "ping", json!({})).is_err());
+    assert!(rusterm::control::send_request(&link, "ping", json!({})).is_err());
+    assert!(rusterm::cli::send_request(&link, "ping", json!({})).is_err());
     assert_eq!(seen.load(Ordering::SeqCst), 0);
     let _ = std::fs::remove_file(&link);
 }
@@ -113,18 +113,18 @@ fn refuses(path: PathBuf) {
     let launched = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&launched);
     let mut harness = Harness::open(1000., 600., move |wake| {
-        hangar::live_app_auto_daemon(
+        rusterm::live_app_auto_daemon(
             move || wake.wake(),
             move || {
                 count.fetch_add(1, Ordering::SeqCst);
-                Ok(hangar::Launch {
+                Ok(rusterm::Launch {
                     options: sh("read line"),
                     fallback: false,
                 })
             },
             surface_platform::Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             path.clone(),
         )
     });
@@ -180,7 +180,7 @@ fn the_window_does_not_fall_back_when_the_socket_path_is_a_file() {
 }
 
 #[test]
-fn hangard_does_not_replace_a_link_at_its_socket_path() {
+fn rustermd_does_not_replace_a_link_at_its_socket_path() {
     let file = temporary("serve-file.sock");
     let link = temporary("serve-link.sock");
     std::fs::write(&file, "keep").unwrap();
@@ -194,18 +194,18 @@ fn hangard_does_not_replace_a_link_at_its_socket_path() {
 }
 
 #[test]
-fn the_window_says_how_long_it_waited_for_a_silent_hangard() {
+fn the_window_says_how_long_it_waited_for_a_silent_rustermd() {
     let socket = temporary("silent.sock");
     // It takes connections, up to the backlog, and answers none.
     let _listener = UnixListener::bind(&socket).unwrap();
     let path = socket.clone();
     let harness = Harness::open(1000., 600., move |wake| {
-        hangar::live_app_auto_daemon(
+        rusterm::live_app_auto_daemon(
             move || wake.wake(),
             || Err("no shell starts here".to_owned()),
             surface_platform::Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             path.clone(),
         )
     });
@@ -230,7 +230,7 @@ fn the_window_says_how_long_it_waited_for_a_silent_hangard() {
 }
 
 /// `daemon status` and `daemon stop` name the reason. The socket is always
-/// given, so that no run can reach the hangard of the user.
+/// given, so that no run can reach the rustermd of the user.
 #[test]
 fn the_daemon_commands_say_why_they_do_not_connect() {
     let socket = temporary("cli.sock");

@@ -18,7 +18,7 @@ pub enum MouseEventKind {
 
 /// The bytes for a key press, or `None` when the press is not for the
 /// program here: plain text, which arrives as committed text so that input
-/// methods work, and Command chords, which belong to hangar.
+/// methods work, and Command chords, which belong to rusterm.
 ///
 /// When Kitty keyboard disambiguation is active, modified Enter/Tab/Backspace/
 /// Escape/Space/ASCII keys are encoded as CSI u (`ESC [ code ; mods u`).
@@ -133,7 +133,7 @@ pub fn encode(
             return None;
         }
         // Surface will add keys; they are not for the program until
-        // hangar knows their codes.
+        // rusterm knows their codes.
         _ => return None,
     };
     Some(text.into_bytes())

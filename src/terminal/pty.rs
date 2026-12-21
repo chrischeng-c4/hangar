@@ -82,7 +82,7 @@ fn command(options: &SpawnOptions) -> Command {
     let mut command = Command::new(&options.program);
     command.args(&options.args).current_dir(&options.cwd);
     if options.inherit_env {
-        // These describe the terminal hangar itself was started from.
+        // These describe the terminal rusterm itself was started from.
         for name in ["COLUMNS", "LINES", "TERMCAP", "TMUX", "TMUX_PANE", "STY"] {
             command.env_remove(name);
         }
@@ -97,9 +97,9 @@ fn command(options: &SpawnOptions) -> Command {
         // `LC_*` can be passed over ssh with `SendEnv`.
         .env("LC_TERMINAL", crate::names::CLI)
         .env("LC_TERMINAL_VERSION", env!("CARGO_PKG_VERSION"))
-        // The inherited one names the folder hangar was started in.
+        // The inherited one names the folder rusterm was started in.
         .env("PWD", &options.cwd);
-    // The Hive preview launcher sets this for itself alone: a Hangar started
+    // The Hive preview launcher sets this for itself alone: a Rusterm started
     // from one of its tabs must use its own data folder.
     command.env_remove(crate::names::var!("HIVE_PREVIEW"));
     for name in &options.env_remove {
@@ -171,7 +171,7 @@ pub(super) fn spawn(options: &SpawnOptions, size: Size) -> io::Result<(File, Fil
     Ok((File::from(master), File::from(slave), Process::new(child)))
 }
 
-/// The program hangar started. It leads its own session and process group.
+/// The program rusterm started. It leads its own session and process group.
 /// Dropping it before it was reaped kills and reaps it.
 pub(super) struct Process {
     child: Child,
@@ -285,7 +285,7 @@ impl Drop for Process {
 }
 
 pub(super) fn signal_group(group: libc::pid_t, signal: libc::c_int) {
-    // Group 0 and 1 would reach far more than what hangar started.
+    // Group 0 and 1 would reach far more than what rusterm started.
     if group > 1 {
         // SAFETY: a plain system call.
         unsafe { libc::killpg(group, signal) };

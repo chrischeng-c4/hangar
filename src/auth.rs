@@ -592,7 +592,7 @@ fn launch() -> Result<(), String> {
 }
 
 // The helper must be invoked directly by the official CLI, through a pipe.
-// Do not turn the Hangar CLI into an unrestricted credential export command.
+// Do not turn the Rusterm CLI into an unrestricted credential export command.
 fn helper_parent() -> bool {
     use std::os::unix::ffi::OsStrExt;
     let mut path = [0u8; 4096];

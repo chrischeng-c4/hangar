@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::Duration;
 
-use hangar::terminal::{ExitStatus, Snapshot, SpawnOptions, State, Terminal};
+use rusterm::terminal::{ExitStatus, Snapshot, SpawnOptions, State, Terminal};
 
 /// Far above what one run needs, so a loaded machine does not fail it.
 const PATIENCE: Duration = Duration::from_secs(60);

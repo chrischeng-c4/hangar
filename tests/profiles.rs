@@ -1,13 +1,13 @@
-use hangar::{
+use rusterm::{
     profiles::{AuthSource, Binding},
-    AutoNudgeSource, FeatureFlag, Hangar, Program, Session, Status, Workspace,
+    AutoNudgeSource, FeatureFlag, Program, Rusterm, Session, Status, Workspace,
 };
 use surface::Rect;
 use surface_app::Event;
 use weave_desktop::testing::Harness;
 
-fn model(n: usize) -> Hangar {
-    Hangar::new(
+fn model(n: usize) -> Rusterm {
+    Rusterm::new(
         (0..n)
             .map(|i| {
                 let path = format!("/tmp/project-{i}");
@@ -21,9 +21,9 @@ fn model(n: usize) -> Hangar {
             .collect(),
     )
 }
-fn open(h: Hangar, height: f32) -> Harness {
+fn open(h: Rusterm, height: f32) -> Harness {
     let mut w = Harness::open(1000., height, move |wake| {
-        hangar::app(move || wake.wake(), h)
+        rusterm::app(move || wake.wake(), h)
     });
     w.draw();
     w.draw();
@@ -143,7 +143,7 @@ fn profiles_are_peers_copy_settings_only_and_remember_selection() {
     h.filter = "test".into();
     h.workspaces[1].sessions[0].status = Status::Waiting;
     h.workspaces[2].pinned = true;
-    h.workspaces[2].worktree_layout = hangar::discover::WorktreeLayout::Alongside;
+    h.workspaces[2].worktree_layout = rusterm::discover::WorktreeLayout::Alongside;
     let index = h.add_profile(" Work ").unwrap();
     assert!(h.add_profile("work").is_err());
     h.select_profile(index);
@@ -153,7 +153,7 @@ fn profiles_are_peers_copy_settings_only_and_remember_selection() {
     assert_eq!(h.copy_workspaces(0, &[1, 2]), 0);
     assert_eq!(
         h.workspaces[0].worktree_layout,
-        hangar::discover::WorktreeLayout::Alongside
+        rusterm::discover::WorktreeLayout::Alongside
     );
     assert!(h.workspaces[0].pinned);
     for tab in h.workspaces.iter().flat_map(|w| &w.sessions) {
@@ -339,7 +339,7 @@ fn said(w: &Harness, words: &str) -> bool {
 }
 /// A window with the selected profile `Work`, whose tab has `source` while the
 /// profile's new tabs use OAuth.
-fn work(source: AuthSource) -> Hangar {
+fn work(source: AuthSource) -> Rusterm {
     let mut h = model(1);
     let index = h.add_profile("Work").unwrap();
     h.select_profile(index);
@@ -416,7 +416,7 @@ fn focus(w: &Harness, id: &str) {
     assert_eq!(w.runtime().focused(), Some(id));
 }
 
-fn with(names: &[&str]) -> Hangar {
+fn with(names: &[&str]) -> Rusterm {
     let mut h = model(1);
     for name in names {
         h.add_profile(name).unwrap();

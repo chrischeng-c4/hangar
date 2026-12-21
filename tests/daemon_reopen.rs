@@ -1,7 +1,7 @@
 //! Opening the app while the old `hangard` is still stopping (issue #175).
 //!
 //! Each test starts the real program as a child process with its own `HOME`
-//! and socket, so no other `hangard` of this Mac is touched.
+//! and socket, so no other `rustermd` of this Mac is touched.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use hangar::daemon::SpawnSessionRequest;
-use hangar::daemon_client::DaemonClient;
-use hangar::terminal::SpawnOptions;
+use rusterm::daemon::SpawnSessionRequest;
+use rusterm::daemon_client::DaemonClient;
+use rusterm::terminal::SpawnOptions;
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -112,7 +112,7 @@ impl Daemon {
     }
 
     /// Opens a tab with a `claude` below its shell, in a process group of its
-    /// own, as a job of an interactive shell has: hangard ends without it.
+    /// own, as a job of an interactive shell has: rustermd ends without it.
     /// `script` is the file name of the stand-in, which is its first argument.
     fn open_claude(&self, script: &str, args: &str, seconds: u32) -> libc::pid_t {
         fs::write(self.dir.join(script), CLAUDE).unwrap();
@@ -145,7 +145,7 @@ impl Daemon {
         }
     }
 
-    /// A new hangard at the same socket.
+    /// A new rustermd at the same socket.
     fn serve_again(&mut self) {
         self.child = serve(&self.dir, &self.socket);
         let deadline = Instant::now() + PATIENCE;
@@ -201,7 +201,7 @@ fn app(socket: &Path) -> (Harness, Arc<AtomicUsize>) {
     let (count, socket) = (Arc::clone(&launched), socket.to_path_buf());
     let mut window = Harness::open(1280., 800., move |wake| {
         let count = Arc::clone(&count);
-        hangar::live_app_auto_daemon(
+        rusterm::live_app_auto_daemon(
             move || wake.wake(),
             move || {
                 count.fetch_add(1, Ordering::SeqCst);
@@ -209,7 +209,7 @@ fn app(socket: &Path) -> (Harness, Arc<AtomicUsize>) {
             },
             Clipboard::system(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             socket.clone(),
         )
     });
@@ -279,13 +279,13 @@ fn a_reopen_while_a_claude_of_a_tab_lives_opens_no_tabs() {
 }
 
 /// The waiting window with a time limit of its own, and how often it asked to
-/// open Hangar again.
+/// open Rusterm again.
 fn waiting(socket: &Path, limit: Duration) -> (Harness, Arc<AtomicUsize>) {
     let relaunched = Arc::new(AtomicUsize::new(0));
     let (count, socket) = (Arc::clone(&relaunched), socket.to_path_buf());
     let mut window = Harness::open(1280., 800., move |wake| {
         let count = Arc::clone(&count);
-        hangar::still_stopping_app(
+        rusterm::still_stopping_app(
             move || wake.wake(),
             socket.clone(),
             move || {
@@ -323,9 +323,9 @@ fn it_goes_on_by_itself_once_after_the_old_programs_have_ended() {
     assert!(window.runtime_mut().take_close());
 }
 
-/// The time limit and the second screen are for a hangard that does not end.
+/// The time limit and the second screen are for a rustermd that does not end.
 #[test]
-fn after_the_limit_a_hangard_that_still_lives_is_said() {
+fn after_the_limit_a_rustermd_that_still_lives_is_said() {
     let daemon = Daemon::start();
     daemon.open("/bin/sh", &["-c", STUBBORN, "sh"]);
     daemon.stop();
@@ -381,10 +381,10 @@ fn the_service_and_the_jobs_of_claude_are_not_waited_for() {
 }
 
 #[test]
-fn a_record_beside_a_hangard_that_serves_does_not_block() {
+fn a_record_beside_a_rustermd_that_serves_does_not_block() {
     let daemon = Daemon::start();
     daemon.open("/bin/sh", &["-c", STUBBORN, "sh"]);
-    let process = hangar::old_install::MacProcesses
+    let process = rusterm::old_install::MacProcesses
         .one(daemon.child.id())
         .unwrap();
     fs::write(
@@ -465,19 +465,19 @@ fn the_conversation_of_a_program_that_lives_on_is_not_resumed() {
     let home = daemon.dir.clone();
     let mut window = Harness::open(1280., 800., move |wake| {
         let home = home.clone();
-        hangar::live_app_auto_daemon(
+        rusterm::live_app_auto_daemon(
             move || wake.wake(),
             move || {
                 let mut options = SpawnOptions::new("/bin/sh", &home).env("PATH", "/usr/bin:/bin");
                 options.inherit_env = false;
-                Ok(hangar::Launch {
+                Ok(rusterm::Launch {
                     options,
                     fallback: false,
                 })
             },
             Clipboard::system(),
             Some(kept.clone()),
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             socket.clone(),
         )
     });
@@ -518,16 +518,16 @@ fn press_until(window: &mut Harness, words: &str) {
     }
 }
 
-/// The quit dialog of a window over a real hangard, and "stop all" pressed
-/// after `held` was done to hangard.
+/// The quit dialog of a window over a real rustermd, and "stop all" pressed
+/// after `held` was done to rustermd.
 fn press_stop_all(daemon: &Daemon, held: bool) -> Harness {
     let (mut window, _) = app(&daemon.socket);
     assert!(!window.runtime_mut().request_close().unwrap());
     window.draw();
     if held {
-        // What the window still has to draw is drawn first: it asks hangard
+        // What the window still has to draw is drawn first: it asks rustermd
         // for the screen on the thread that draws, stop or no stop, and so
-        // freezes with a hangard that does not answer (#174). Only the stop
+        // freezes with a rustermd that does not answer (#174). Only the stop
         // itself is looked at here.
         let quiet = Instant::now() + Duration::from_secs(2);
         while Instant::now() < quiet {
@@ -546,7 +546,7 @@ fn press_stop_all(daemon: &Daemon, held: bool) -> Harness {
 }
 
 #[test]
-fn stop_all_and_quit_closes_once_hangard_has_stopped() {
+fn stop_all_and_quit_closes_once_rustermd_has_stopped() {
     let daemon = Daemon::start();
     let pid = daemon.open("/bin/sh", &["-c", STUBBORN, "sh"]);
     let mut window = press_stop_all(&daemon, false);
@@ -561,7 +561,7 @@ fn stop_all_and_quit_closes_once_hangard_has_stopped() {
 }
 
 #[test]
-fn a_hangard_that_does_not_answer_traps_nobody_and_stops_nothing_later() {
+fn a_rustermd_that_does_not_answer_traps_nobody_and_stops_nothing_later() {
     let daemon = Daemon::start();
     let pid = daemon.open("/bin/sh", &["-c", STUBBORN, "sh"]);
     let pressed = Instant::now();

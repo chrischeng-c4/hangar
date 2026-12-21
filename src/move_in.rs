@@ -1015,7 +1015,7 @@ impl Mover {
         // Whole or not at all: an unfinished file would be a damaged one.
         let fresh = self.env.data.join(format!("{FILE}.first"));
         let _ = fs::remove_file(&fresh);
-        crate::store::write(&fresh, &crate::Hangar::first_start().saved())?;
+        crate::store::write(&fresh, &crate::Rusterm::first_start().saved())?;
         rename_new(&fresh, &self.file())
             .inspect_err(|_| {
                 let _ = fs::remove_file(&fresh);

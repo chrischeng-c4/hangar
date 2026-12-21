@@ -267,17 +267,17 @@ fn a_click_types_nothing_for_a_session_that_is_open_in_another_tab() {
                  "claude_session_id":"abc-1"}]}]}"#,
     )
     .expect("a saved state");
-    let mut hangar = crate::Hangar::restored(&saved, |_| "~".to_owned());
+    let mut rusterm = crate::Rusterm::restored(&saved, |_| "~".to_owned());
     let shell = "00000000-0000-4000-8000-000000000001";
     let holder = "00000000-0000-4000-8000-000000000002";
-    assert_eq!(open_elsewhere(&hangar, shell), ["abc-1"]);
-    assert!(resume_now(&hangar, shell, "abc-1").is_none());
-    assert!(resume_now(&hangar, shell, "abc-2").is_some());
+    assert_eq!(open_elsewhere(&rusterm, shell), ["abc-1"]);
+    assert!(resume_now(&rusterm, shell, "abc-1").is_none());
+    assert!(resume_now(&rusterm, shell, "abc-2").is_some());
     // The tab that holds it is not another tab for itself.
-    assert!(open_elsewhere(&hangar, holder).is_empty());
-    hangar.workspaces[1].sessions[0].claude_session_id = None;
-    assert!(open_elsewhere(&hangar, shell).is_empty());
-    let line = resume_now(&hangar, shell, "abc-1")
+    assert!(open_elsewhere(&rusterm, holder).is_empty());
+    rusterm.workspaces[1].sessions[0].claude_session_id = None;
+    assert!(open_elsewhere(&rusterm, shell).is_empty());
+    let line = resume_now(&rusterm, shell, "abc-1")
         .and_then(|click| click.line().ok())
         .map(|(_, line)| line);
     assert_eq!(line.as_deref(), Some("claude --resume abc-1"));

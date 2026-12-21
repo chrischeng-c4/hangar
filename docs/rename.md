@@ -153,7 +153,7 @@ The app writes **no** setting, hook or shell file of Claude Code, Codex, agy or 
 |---|---|---|
 | Crate and library `hangar` | `rusterm` | Every integration test imports it |
 | Comparisons with a literal channel name (`instance_name() == "hangar-preview"` in `auth.rs`, `build_info.rs`, `lib.rs`, `restart_window.rs`) | from the names module | A missed one would silently treat Preview as stable |
-| Types and modules: `Hangar`, `hangard` in names, comments and test names | `Rusterm`, `rustermd` | About 2000 lines in `src` and 1000 in `tests`. Thread names too (`hangar-store`, `hangard-*`) |
+| Types and modules: `Hangar`, `hangard` in names, comments and test names | `Rusterm`, `rustermd` | About 2000 lines in `src` and 1000 in `tests`. Thread names (`hangar-store`, `hangard-*`) are strings, so 9 changes them |
 | `scripts/*.sh`, `scripts/hive-preview`, `scripts/rush-migrate.py`, CI job, `rush.pair` | new names | `rush.pair` must be v0.7.1 |
 | Signing identity `Hangar Local Signing` | **proposal: keep** | It also signs rush. A new certificate would change the signature of rush and lose its grants too. Nobody sees the name except in the keychain |
 | `README.md`, `AGENTS.md`, `docs/`, `skills/hangar/` | new names, `skills/rusterm/` | The history stays: closed issues, tags, commit messages |
@@ -888,7 +888,7 @@ Tests come first in each one. New logic and mechanical renaming are never in the
 | 6 | New logic | The old rush daemon (4.5) behind that interface, and `--import-state` | new `src/old_rush.rs`; `src/rush_supervisor.rs` | 3 |
 | 7 | New logic | The screens, written with the values of `names.rs`, and the start from an old tab (4.4). A build with the old names never shows them (below) | new `src/move_view.rs`, `src/move_view_tests.rs`; `src/lib.rs`, `src/main.rs` | 5, 6, approved screens |
 | 8 | Mechanical | Library, types, modules, comments, test names. The program keeps its name: `[[bin]] name = "hangar"`. **No value, no visible text, no file name of the program changes** | nearly all of `src/` and `tests/`, `Cargo.toml`, `Cargo.lock`, `build.rs` | 1 to 7, **alone** |
-| 9 | **The switch** | New values in `names.rs` and in the scripts, name of the program, MCP names, protocol fields, version 0.7.1, `rush.pair` v0.7.1, CI. The list of allowed old names as a test, for `src/`, `tests/`, `scripts/` | `src/names.rs`, `Cargo.toml`, `Cargo.lock`, `rush.pair`, `scripts/`, `.github/workflows/`, `src/mcp.rs`, `src/build_info.rs`, the tests that name a value or `CARGO_BIN_EXE_hangar` | 8, **rush v0.7.1 released**, the trial on this branch passed; **alone** |
+| 9 | **The switch** | New values in `names.rs` and in the scripts, thread names, the paths, variables and commands in comments, name of the program, MCP names, protocol fields, version 0.7.1, `rush.pair` v0.7.1, CI. The list of allowed old names as a test, for `src/`, `tests/`, `scripts/` | `src/names.rs`, `Cargo.toml`, `Cargo.lock`, `rush.pair`, `scripts/`, `.github/workflows/`, `src/mcp.rs`, `src/build_info.rs`, the tests that name a value or `CARGO_BIN_EXE_hangar` | 8, **rush v0.7.1 released**, the trial on this branch passed; **alone** |
 | 10 | Documents | README, AGENTS, skill folder, other documents. On the canvas, the Current and Next artboards show Rusterm where they name this app (2.7). The test for old names then covers all tracked files | `README.md`, `AGENTS.md`, `docs/`, `skills/`, `design/`, the list of the test | 9 |
 | T | Trial | Section 8 as a script. Its first part, the behavior of the real 0.6.2, comes early | new `scripts/try-rename.sh`, new `tests/fixtures/` | first part: none. Second part: 7, the correction of #164, and rush v0.7.1 or a candidate of it by commit |
 
@@ -897,6 +897,20 @@ Tests come first in each one. New logic and mechanical renaming are never in the
 **A build that still has the old names must not find itself.** Between 3 and 9 the program is called `hangar` and uses the old folder. When the current names equal the old-installation names, the search returns "nothing" before it looks at a file, a socket or a process, and `move-in` and `move-back` refuse. Test in 3, 5 and 7: `with_old_values_nothing_is_found`.
 
 **While 8 is open, nothing else is merged**, also no fix. If a fix cannot wait, it is merged first, and 8 is made again: its replacements are a script in the pull request, so it is run again on the new `main` and not merged by hand. 9 is small after 1, 2 and 8, and has the same freeze. The branch of 9 is prepared before rush v0.7.1 is out; it is merged only after it.
+
+**What the script of 8 does.** `scripts/rename-code.py [folder]` reads the Rust files as tokens, so that it can tell code, comments and strings apart. It finds its targets when it runs and has no list of places. A reviewer runs it on the parent commit and compares the result.
+
+| Where | What it does |
+|---|---|
+| Identifiers | `hangard` becomes `rustermd`, `Hangar` becomes `Rusterm`, also inside longer names. If the new name is in the file already, it stops and changes nothing |
+| Comments | The words `Hangar`, `hangard` and `hangar`, and names of the code. What names a value stays until 9 changes the value itself: a path, a variable, a file name, a command or other text in backquotes, text in quotes, a name that is also a string (`hangard_protocol`), "Hangar Preview". What means the old app or the history stays for good: "Hangar 0.6.2", "an older Hangar", "Hangar Material" |
+| Strings | Stay, with two exceptions that follow an identifier: a name that a format string takes from the code (`{hangar}`), and the path of a renamed test (`tests::…`). Each one is printed, and so is a string that has the name of a renamed function in another form |
+| Fields and variants of a type that is written to a file (`Serialize`, `Deserialize`) | It stops: the name is a value. Fields and variants of other types change and are printed, because `Debug` can show them |
+| Files of the old installation: `old_*.rs`, `move_*.rs` in `src/` and `tests/` | `Hangar` means the old app there. Only the crate path, the type `Hangar` and a variable of this type change. A name that such a file shares with another one (`HangarRuns`) stays in both |
+| `tests/fixtures/` | Not read. `record_window.rs` is built inside a clone of 0.6.2 by the trial |
+| `Cargo.toml`, `Cargo.lock`, `tests/hangar_ui.rs` | Package `rusterm`, with `[[bin]] name = "hangar"`; the file gets the new name |
+
+Everything is computed before the first file is written. The script prints each comment that still has the old name, as the list for 9. A few of them say "an old hangard" and mean the previous background program of this app, not the old installation; 9 changes those. The script and `tests/rename_code.rs` are removed in 10; until then both are on the list of the test for old names.
 
 **The old app's behavior is pinned early.** The first part of T builds 0.6.2 from its tag and the hangard of 0.3.0 from its commit, and records each line of the table "Why the old file is set aside" and the answers to `Status` and `Shutdown`, and which programs live on after the stop. These recordings are the fixtures of 3 and 5. So the dangerous assumptions are tested before code depends on them. This has already corrected one: the old hangard does not end every program of its tabs (4.2).
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::inspector::{elapsed, fits, next_change, one_line, Ticker};
 use crate::terminal::{ProgramStatus, State};
-use crate::{Hangar, Program, Session, Status, Workspace};
+use crate::{Program, Rusterm, Session, Status, Workspace};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -24,61 +24,61 @@ fn report(state: State, app: &str) -> ProgramStatus {
 }
 
 /// A window with one shell tab, and the clock that the test moves.
-fn clocked() -> (Hangar, Rc<Cell<Instant>>) {
+fn clocked() -> (Rusterm, Rc<Cell<Instant>>) {
     let mut session = Session::new("~/dev/a", None, Program::Shell, Status::Idle);
     session.live = Some(0);
-    let mut hangar = Hangar::new(vec![Workspace::new("w", vec![session])]);
+    let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![session])]);
     let now = Rc::new(Cell::new(Instant::now()));
     let read = Rc::clone(&now);
-    hangar.clock = Rc::new(move || read.get());
-    (hangar, now)
+    rusterm.clock = Rc::new(move || read.get());
+    (rusterm, now)
 }
 
-fn shown(hangar: &Hangar) -> &Session {
-    &hangar.workspaces[0].sessions[0]
+fn shown(rusterm: &Rusterm) -> &Session {
+    &rusterm.workspaces[0].sessions[0]
 }
 
 #[test]
 fn status_since_changes_only_on_status_change() {
-    let (mut hangar, now) = clocked();
+    let (mut rusterm, now) = clocked();
     let start = now.get();
-    assert!(!shown(&hangar).reported);
-    assert_eq!(shown(&hangar).status_since, None);
+    assert!(!shown(&rusterm).reported);
+    assert_eq!(shown(&rusterm).status_since, None);
 
     let working = report(State::Working, "claude-code");
-    hangar.session_changed(0, None, Some(&working), None, false);
-    assert!(shown(&hangar).reported);
-    assert_eq!(shown(&hangar).status_since, Some(start));
+    rusterm.session_changed(0, None, Some(&working), None, false);
+    assert!(shown(&rusterm).reported);
+    assert_eq!(shown(&rusterm).status_since, Some(start));
 
     // The same state again, with other words, keeps the time.
     now.set(start + 90 * SECOND);
     let mut again = working.clone();
     again.title = Some("Other words".to_owned());
-    hangar.session_changed(0, None, Some(&again), None, false);
-    assert_eq!(shown(&hangar).status_since, Some(start));
+    rusterm.session_changed(0, None, Some(&again), None, false);
+    assert_eq!(shown(&rusterm).status_since, Some(start));
 
-    hangar.session_changed(
+    rusterm.session_changed(
         0,
         None,
         Some(&report(State::Blocked, "claude-code")),
         None,
         false,
     );
-    assert_eq!(shown(&hangar).status_since, Some(start + 90 * SECOND));
+    assert_eq!(shown(&rusterm).status_since, Some(start + 90 * SECOND));
 
     // Without a report there is no state and no time.
-    hangar.session_changed(0, None, None, None, false);
-    assert!(!shown(&hangar).reported);
-    assert_eq!(shown(&hangar).status_since, None);
+    rusterm.session_changed(0, None, None, None, false);
+    assert!(!shown(&rusterm).reported);
+    assert_eq!(shown(&rusterm).status_since, None);
 }
 
 #[test]
 fn a_first_report_of_idle_is_a_change_of_the_window() {
     // Idle is also what a shell without a report has, so the report itself
     // has to count.
-    let (hangar, _now) = clocked();
+    let (rusterm, _now) = clocked();
     let idle = report(State::Idle, "");
-    assert!(hangar.is_outdated(0, None, Some(&idle), None));
+    assert!(rusterm.is_outdated(0, None, Some(&idle), None));
 }
 
 #[test]

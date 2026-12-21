@@ -1,18 +1,18 @@
 //! Harness tests for the Rush Telemetry & Gate Control UI, Context Row, and
 //! fixed-slot topology virtualization.
 
-use hangar::rush_bridge::{FallbackTelemetry, FormTelemetry, SessionTelemetry, TelemetrySnapshot};
-use hangar::sys_metrics::{MemoryPressure, SessionMetrics, SystemMetrics};
-use hangar::Hangar;
+use rusterm::rush_bridge::{FallbackTelemetry, FormTelemetry, SessionTelemetry, TelemetrySnapshot};
+use rusterm::sys_metrics::{MemoryPressure, SessionMetrics, SystemMetrics};
+use rusterm::Rusterm;
 use surface_app::{Event, Key, KeyPress, Modifiers};
 use weave_desktop::testing::Harness;
 
 const WIDTH: f32 = 1280.;
 const HEIGHT: f32 = 800.;
 
-fn open_sample(hangar: Hangar) -> Harness {
+fn open_sample(rusterm: Rusterm) -> Harness {
     let mut harness = Harness::open(WIDTH, HEIGHT, move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     harness.draw();
     harness.draw();
@@ -104,7 +104,7 @@ fn snapshot_with_forms(form_count: usize, fallback_count: usize) -> TelemetrySna
 
 #[test]
 fn top_capsule_toggles_telemetry_panel_and_context_row_shows_metadata() {
-    let mut harness = open_sample(Hangar::default());
+    let mut harness = open_sample(Rusterm::default());
     harness
         .runtime_mut()
         .activate("inspector-toggle-btn")
@@ -173,7 +173,7 @@ fn top_capsule_toggles_telemetry_panel_and_context_row_shows_metadata() {
 
 #[test]
 fn escape_closes_the_open_telemetry_panel() {
-    let mut harness = open_sample(Hangar::default());
+    let mut harness = open_sample(Rusterm::default());
     harness.runtime_mut().activate("rush-capsule").unwrap();
     harness.draw();
     harness.draw();
@@ -194,10 +194,10 @@ fn escape_closes_the_open_telemetry_panel() {
 fn telemetry_panel_maintains_constant_dom_topology_across_row_counts_and_scrolling() {
     let mut counts = Vec::new();
     for (forms, fallbacks) in [(0, 0), (5, 2), (10, 5), (100, 12)] {
-        let mut hangar = Hangar::default();
-        hangar.telemetry = Some(snapshot_with_forms(forms, fallbacks));
-        hangar.telemetry_open = true;
-        let harness = open_sample(hangar);
+        let mut rusterm = Rusterm::default();
+        rusterm.telemetry = Some(snapshot_with_forms(forms, fallbacks));
+        rusterm.telemetry_open = true;
+        let harness = open_sample(rusterm);
         let dom = harness.runtime().dom();
         for slot in 0..10 {
             assert!(
@@ -220,10 +220,10 @@ fn telemetry_panel_maintains_constant_dom_topology_across_row_counts_and_scrolli
     );
 
     // Scrolling the 100-row table must also keep the exact same node count while updating row text.
-    let mut hangar = Hangar::default();
-    hangar.telemetry = Some(snapshot_with_forms(100, 5));
-    hangar.telemetry_open = true;
-    let mut harness = open_sample(hangar);
+    let mut rusterm = Rusterm::default();
+    rusterm.telemetry = Some(snapshot_with_forms(100, 5));
+    rusterm.telemetry_open = true;
+    let mut harness = open_sample(rusterm);
     let before_count = subtree_node_count(&harness, "telemetry-panel");
     assert!(texts(&harness).contains("cmd-form-000 <arg>"));
 
@@ -257,9 +257,9 @@ fn telemetry_panel_maintains_constant_dom_topology_across_row_counts_and_scrolli
 
 #[test]
 fn gate_steppers_reset_and_debug_toggle_update_state() {
-    let mut hangar = Hangar::default();
-    hangar.telemetry_open = true;
-    let mut harness = open_sample(hangar);
+    let mut rusterm = Rusterm::default();
+    rusterm.telemetry_open = true;
+    let mut harness = open_sample(rusterm);
 
     harness.runtime_mut().activate("gate-inc").unwrap();
     harness.draw();
@@ -319,9 +319,9 @@ fn sys_capsule_adaptive_format_toggle_and_fixed_topology() {
         (14.0, 49.6, "CPU 38% · Mem 46.2G · Disk 49.6G"),
         (42.0, 49.6, "CPU 38% · Mem 46.2G · GPU 42% · Disk 49.6G"),
     ] {
-        let mut hangar = Hangar::default();
-        hangar.sys_metrics = Some(sample_sys_metrics(1, gpu, disk_gb));
-        let harness = open_sample(hangar);
+        let mut rusterm = Rusterm::default();
+        rusterm.sys_metrics = Some(sample_sys_metrics(1, gpu, disk_gb));
+        let harness = open_sample(rusterm);
         assert!(
             harness.runtime().dom().by_id("sys-capsule").is_some(),
             "sys-capsule must exist in top bar"
@@ -339,7 +339,7 @@ fn sys_capsule_adaptive_format_toggle_and_fixed_topology() {
     );
 
     // Clicking sys-capsule toggles telemetry-panel open and closed.
-    let mut harness = open_sample(Hangar::default());
+    let mut harness = open_sample(Rusterm::default());
     harness.runtime_mut().activate("sys-capsule").unwrap();
     harness.draw();
     assert!(harness.runtime().dom().by_id("telemetry-panel").is_some());
@@ -352,11 +352,11 @@ fn sys_capsule_adaptive_format_toggle_and_fixed_topology() {
 fn context_row_and_telemetry_panel_hardware_and_fixed_six_session_rows() {
     let mut counts = Vec::new();
     for session_count in [0, 3, 6, 50] {
-        let mut hangar = Hangar::default();
-        hangar.sys_metrics = Some(sample_sys_metrics(session_count, 14.0, 49.6));
-        hangar.telemetry_open = true;
-        hangar.inspector_open = true;
-        let harness = open_sample(hangar);
+        let mut rusterm = Rusterm::default();
+        rusterm.sys_metrics = Some(sample_sys_metrics(session_count, 14.0, 49.6));
+        rusterm.telemetry_open = true;
+        rusterm.inspector_open = true;
+        let harness = open_sample(rusterm);
         let all = texts(&harness);
         assert!(all.contains("Host CPU"), "missing Host CPU card:\n{all}");
         assert!(all.contains("Apple GPU"), "missing Apple GPU card:\n{all}");

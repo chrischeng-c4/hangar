@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use hangar::move_in::*;
-use hangar::names;
-use hangar::old_install::{Old, Process, Processes};
-use hangar::old_rush::{OldRush, Stopped};
+use rusterm::move_in::*;
+use rusterm::names;
+use rusterm::old_install::{Old, Process, Processes};
+use rusterm::old_rush::{OldRush, Stopped};
 use serde_json::{json, Value};
 
 const PROFILE: &str = "0123456789abcdef0123456789abcdef";
@@ -681,7 +681,7 @@ fn with_old_values_nothing_is_found() {
     for command in ["move-in", "move-back"] {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = hangar::cli::run_with_io(
+        let code = rusterm::cli::run_with_io(
             &["hangar".into(), command.into()],
             Path::new("/nonexistent/control.sock"),
             None,
@@ -3921,7 +3921,7 @@ impl BufRead for Late<'_> {
 /// Exit code, output and errors of `move-in` with an answer.
 fn say_move_in(mover: &mut Mover, yes: bool, input: &mut impl BufRead) -> (i32, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = hangar::cli::move_in_with(mover, yes, input, &mut out, &mut err);
+    let code = rusterm::cli::move_in_with(mover, yes, input, &mut out, &mut err);
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -3931,7 +3931,7 @@ fn say_move_in(mover: &mut Mover, yes: bool, input: &mut impl BufRead) -> (i32, 
 
 fn say_move_back(mover: &mut Mover) -> (i32, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = hangar::cli::move_back_with(mover, &mut out, &mut err);
+    let code = rusterm::cli::move_back_with(mover, &mut out, &mut err);
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -4070,7 +4070,7 @@ fn a_running_rusterm_is_said_with_one_text() {
     let _first = sim.mover();
     let busy = Mover::open(sim.env()).err().expect("the lock is held");
     assert!(matches!(busy, OpenError::Busy { .. }));
-    assert_eq!(hangar::cli::open_refusal(&busy), text);
+    assert_eq!(rusterm::cli::open_refusal(&busy), text);
     // The background program answers.
     let sim = Sim::new();
     let _held = UnixListener::bind(sim.env().daemon_socket).unwrap();
@@ -4081,8 +4081,8 @@ fn a_running_rusterm_is_said_with_one_text() {
 
 // ----- the window of the move and the starts after it (5.0) -----------------
 
-use hangar::move_view::{app, begin, Begin, Outside};
-use hangar::old_rush::Import;
+use rusterm::move_view::{app, begin, Begin, Outside};
+use rusterm::old_rush::Import;
 use weave_desktop::testing::Harness;
 
 /// This program in the process table: a start from Finder.
@@ -4407,24 +4407,24 @@ fn the_report_keeps_the_keys_from_the_tabs_and_the_window_can_be_closed() {
         panic!("no report");
     };
     let socket = sim.root.join("s/pty.sock");
-    let server = hangar::daemon::DaemonServer::start(&socket).expect("a background program");
+    let server = rusterm::daemon::DaemonServer::start(&socket).expect("a background program");
     let at = socket.clone();
     let mut window = Harness::open(1280., 800., move |wake| {
-        hangar::live_app_after_move(
+        rusterm::live_app_after_move(
             move || wake.wake(),
             || {
-                let mut options = hangar::terminal::SpawnOptions::new("/bin/sh", "/")
+                let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", "/")
                     .args(["-c", "echo ready; exec cat"])
                     .env("PATH", "/usr/bin:/bin");
                 options.inherit_env = false;
-                Ok(hangar::Launch {
+                Ok(rusterm::Launch {
                     options,
                     fallback: false,
                 })
             },
             surface_platform::Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             at,
             Some(arrival),
         )
@@ -4686,8 +4686,8 @@ fn a_start_without_a_home_folder_ends_only_with_the_new_names() {
     const INSIDE: &str = "RUSTERM_TEST_WITHOUT_HOME";
     if std::env::var_os(INSIDE).is_some() {
         assert!(std::env::var_os("HOME").is_none());
-        let begun = hangar::move_view::at_start();
-        if hangar::names::CURRENT == hangar::names::OLD {
+        let begun = rusterm::move_view::at_start();
+        if rusterm::names::CURRENT == rusterm::names::OLD {
             assert!(matches!(begun, Begin::Usual(None)));
         } else {
             assert!(matches!(begun, Begin::End(1)));

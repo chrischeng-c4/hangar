@@ -45,7 +45,7 @@ pub(crate) struct Panel {
 }
 pub(crate) struct Reply(String, AuthSource, bool, Result<&'static str, String>);
 
-fn go(h: &mut Hangar, page: Page) {
+fn go(h: &mut Rusterm, page: Page) {
     let p = &mut h.panel;
     p.page = page;
     p.note.clear();
@@ -69,7 +69,7 @@ fn close(state: Shared, ui: &Ui) -> Action {
     action(move || {
         state.1.update(|h| go(h, Page::Closed));
         if let Some(s) = &ui {
-            s.focus(state.0.with(Hangar::shown_live))
+            s.focus(state.0.with(Rusterm::shown_live))
         }
     })
 }
@@ -106,7 +106,7 @@ fn shown_path(id: &str) -> String {
     format!("~/.{CLI}/profiles/{id}/claude")
 }
 
-pub(crate) fn switcher(app: &Hangar, state: Shared, ui: &Ui) -> V {
+pub(crate) fn switcher(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let mut items = Vec::new();
     let hidden: usize = app
         .profiles
@@ -271,7 +271,7 @@ fn menu_row(id: &str, label: &str, art: Option<MaterialSymbol>, checked: bool, p
     .on_press(press)
 }
 
-fn menu(app: &Hangar, state: Shared, ui: &Ui) -> V {
+fn menu(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let mut rows: Vec<V> = app
         .profiles
         .iter()
@@ -316,7 +316,7 @@ fn menu(app: &Hangar, state: Shared, ui: &Ui) -> V {
         .modal_initial_focus(format!("profile-pick-{}", app.profile_index))
 }
 
-pub(crate) fn empty(app: &Hangar, state: Shared, ui: &Ui) -> V {
+pub(crate) fn empty(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let mut buttons = vec![
         button(
             "empty-connect",
@@ -363,7 +363,7 @@ pub(crate) fn empty(app: &Hangar, state: Shared, ui: &Ui) -> V {
         ],
     )
 }
-fn fail(h: &mut Hangar, message: impl Into<String>) {
+fn fail(h: &mut Rusterm, message: impl Into<String>) {
     h.panel.note = message.into();
     h.panel.error = true;
 }
@@ -498,7 +498,7 @@ fn submit_name(state: Shared, ui: &Ui) -> Action {
         }
     })
 }
-fn name_form(app: &Hangar, state: Shared, ui: &Ui) -> Vec<V> {
+fn name_form(app: &Rusterm, state: Shared, ui: &Ui) -> Vec<V> {
     let ui = ui.clone();
     let field = dialog::theme().outlined_text_field_with_submit(
         OutlinedTextFieldOptions::new("profile-name", "Profile name", &app.panel.name),
@@ -517,7 +517,7 @@ fn name_form(app: &Hangar, state: Shared, ui: &Ui) -> Vec<V> {
     ));
     rows
 }
-fn copy_form(app: &Hangar, state: Shared) -> Vec<V> {
+fn copy_form(app: &Rusterm, state: Shared) -> Vec<V> {
     let from = app.panel.from;
     let Some(source) = app.profiles.get(from) else {
         return vec![];
@@ -655,7 +655,7 @@ fn copy_selected(state: Shared, ui: &Ui) -> Action {
         }
     })
 }
-fn auth_job(h: &mut Hangar, method: AuthSource, job: Job) {
+fn auth_job(h: &mut Rusterm, method: AuthSource, job: Job) {
     let Some(tx) = h.panel.tx.clone() else {
         fail(h, "Unavailable in sample mode.");
         return;
@@ -676,7 +676,7 @@ fn auth_job(h: &mut Hangar, method: AuthSource, job: Job) {
         tx.send(Reply(binding.profile_id, method, removed, result));
     });
 }
-pub(crate) fn receive(h: &mut Hangar, reply: Reply) {
+pub(crate) fn receive(h: &mut Rusterm, reply: Reply) {
     let Reply(id, method, removed, result) = reply;
     h.panel.busy = None;
     let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == id) else {
@@ -743,7 +743,7 @@ pub(crate) fn finish_login(state: Shared, s: &Sessions, success: bool) {
             )
         }
     });
-    s.show(state.0.with(Hangar::shown_live))
+    s.show(state.0.with(Rusterm::shown_live))
 }
 pub(crate) fn cancel_login(state: Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
@@ -754,7 +754,7 @@ pub(crate) fn cancel_login(state: Shared, ui: &Ui) -> Action {
     })
 }
 
-fn settings(h: &Hangar, s: Shared, ui: &Ui) -> Vec<V> {
+fn settings(h: &Rusterm, s: Shared, ui: &Ui) -> Vec<V> {
     let mut rows = vec![inline(
         8.,
         [
@@ -1024,7 +1024,7 @@ fn remove_profile(state: Shared, ui: &Ui) -> Action {
         })
     })
 }
-pub(crate) fn dialog_view(h: &Hangar, s: Shared, ui: &Ui) -> Option<V> {
+pub(crate) fn dialog_view(h: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
     let page = h.panel.page;
     let dismiss = || close(s, ui);
     let back = || open(s, Page::Settings);
@@ -1199,7 +1199,7 @@ pub(crate) fn dialog_view(h: &Hangar, s: Shared, ui: &Ui) -> Option<V> {
             }),
     )
 }
-pub(crate) fn login_view(app: &Hangar, s: Shared, ui: &Ui) -> Option<V> {
+pub(crate) fn login_view(app: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
     let live = ui.as_ref()?.live(app.panel.login?)?;
     let title = format!("Claude Code sign-in · {}", app.profile.name);
     Some(
@@ -1283,7 +1283,7 @@ mod tests {
 
     #[test]
     fn credential_replies_stay_with_their_profile_and_never_change_existing_billing() {
-        let mut h = Hangar::default();
+        let mut h = Rusterm::default();
         let work = h.add_profile("Work").unwrap();
         let id = h.profiles[work].profile.id.clone();
         let verified = |source| Reply(id.clone(), source, false, Ok("verified"));

@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use hangar::daemon::DaemonServer;
+use rusterm::daemon::DaemonServer;
 
 #[path = "profile_claude_common/mod.rs"]
 mod common;
@@ -26,7 +26,7 @@ fn a_reattach_over_a_half_written_session_file_takes_no_saved_id_away() {
     drop(window);
 
     // Claude is writing its file at the moment the window attaches.
-    let status = hangar::daemon_client::DaemonClient::connect(&socket)
+    let status = rusterm::daemon_client::DaemonClient::connect(&socket)
         .and_then(|client| client.status())
         .unwrap();
     for pid in status.sessions.iter().filter_map(|s| s.pid) {

@@ -219,7 +219,7 @@ pub(crate) fn needs_probe(plist_build: &str, running_build: &str) -> bool {
 }
 
 /// What the update notice shows for `installed`, given the running window and
-/// hangard and the build the user dismissed with "Later".
+/// rustermd and the build the user dismissed with "Later".
 pub(crate) fn notice_for(
     installed: &InstalledBuild,
     running_build: &str,
@@ -361,8 +361,8 @@ pub(crate) struct OldWindow<'a> {
     pub now_secs: u64,
     /// True when some tab would end: the user is asked first.
     pub needs_confirm: bool,
-    /// True when the protocol differs: hangard is stopped before the restart.
-    pub stops_hangard: bool,
+    /// True when the protocol differs: rustermd is stopped before the restart.
+    pub stops_rustermd: bool,
     pub start_timeout: Duration,
 }
 
@@ -376,7 +376,7 @@ pub(crate) enum Refusal {
     NotStarted,
 }
 
-/// The old window's side: asks, stops hangard when the protocol differs,
+/// The old window's side: asks, stops rustermd when the protocol differs,
 /// writes `requested`, opens the new window and waits for `started`. Nothing
 /// is stopped before the user confirms, and a failure leaves the old window
 /// and its tabs as they were.
@@ -392,7 +392,7 @@ pub(crate) fn request_restart(
     if window.needs_confirm && !confirm() {
         return Err(Refusal::Cancelled);
     }
-    if window.stops_hangard {
+    if window.stops_rustermd {
         stop().map_err(Refusal::StopFailed)?;
     }
     let marker = begin(
@@ -990,7 +990,7 @@ mod tests {
             token,
             now_secs: now,
             needs_confirm: false,
-            stops_hangard: false,
+            stops_rustermd: false,
             start_timeout: Duration::from_millis(150),
         }
     }
@@ -1026,7 +1026,7 @@ mod tests {
         let dir = scratch("flow-cancel");
         let mut w = window(&dir, "tok", 1_700_000_100);
         w.needs_confirm = true;
-        w.stops_hangard = true;
+        w.stops_rustermd = true;
         let mut stopped = false;
         let mut opened = false;
         let result = request_restart(
@@ -1048,10 +1048,10 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_stop_of_hangard_restarts_nothing() {
+    fn a_failed_stop_of_rustermd_restarts_nothing() {
         let dir = scratch("flow-stop");
         let mut w = window(&dir, "tok", 1_700_000_100);
-        w.stops_hangard = true;
+        w.stops_rustermd = true;
         let mut opened = false;
         let result = request_restart(
             w,

@@ -21,7 +21,7 @@
 //! - `claude attach`, and `claude --resume` of a running job, write no file.
 //! - The service is one process for all jobs, under whichever tab started it.
 //!   It and its jobs lead their own process groups, so closing a tab or
-//!   stopping `hangard`, which signal groups of the terminal, leaves them.
+//!   stopping `rustermd`, which signal groups of the terminal, leaves them.
 //! - `claude -p` writes a file with an `entrypoint` of `sdk-cli`.
 
 use std::collections::hash_map::DefaultHasher;
