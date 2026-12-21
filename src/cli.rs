@@ -290,7 +290,7 @@ fn mover(command: &str) -> Result<crate::move_in::Mover, String> {
     let preview = crate::instance_name() == crate::names::CLI_PREVIEW;
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
-        .ok_or_else(|| refused("HOME is not set"))?;
+        .ok_or_else(|| refused("HOME is not set."))?;
     let env = Env::of_this_mac(
         &crate::names::CURRENT,
         &crate::names::OLD,
@@ -303,11 +303,14 @@ fn mover(command: &str) -> Result<crate::move_in::Mover, String> {
     Mover::open(env).map_err(|error| refused(&open_refusal(&error)))
 }
 
+/// The app holds the lock, or its window or background program runs.
+const RUNS: &str = concat!(crate::names::app!(), " is still running. Quit it first.");
+
 /// Why the move could not be opened.
 pub fn open_refusal(why: &crate::move_in::OpenError) -> String {
     use crate::move_in::OpenError;
     match why {
-        OpenError::Busy { .. } => format!("{APP} is open. Quit it first."),
+        OpenError::Busy { .. } => RUNS.to_owned(),
         OpenError::Failed(why) => why.clone(),
     }
 }
@@ -318,7 +321,7 @@ fn refusal(why: &crate::move_in::Refusal) -> String {
     let old = crate::names::OLD.app;
     match why {
         Refusal::OldNames => "there is no old installation to move from.".to_owned(),
-        Refusal::RustermRuns => format!("{APP} is still running. Quit it first."),
+        Refusal::RustermRuns => RUNS.to_owned(),
         Refusal::HangarRuns { tabs } if tabs.is_empty() => {
             format!("{old} is still open. Quit it first.")
         }
@@ -328,7 +331,7 @@ fn refusal(why: &crate::move_in::Refusal) -> String {
         Refusal::Conversations { held } => {
             let names: Vec<&str> = held.iter().map(|c| c.name.as_str()).collect();
             let mut text = format!(
-                "{} Claude conversation(s) still run in the background: {}. {old} would open them a second time.\nTo use {old} again, first end them with claude agents.",
+                "{} Claude conversation(s) still run in the background: {}. {old} would open them a second time.\nTo use {old} again, first end them: run claude agents.",
                 held.len(),
                 names.join(", "),
             );
@@ -374,7 +377,8 @@ pub fn move_in_with<R: io::BufRead, W: Write, E: Write>(
     if result == Err(Refusal::NotConfirmed) {
         let _ = write!(
             stdout,
-            "The tabs that were made in {APP} are not merged. Its file is set aside, not deleted.\nMove in again? [y/N] "
+            "{APP}'s own tabs are not merged. Its file is set aside as {}, not deleted.\nMove in now? [y/N] ",
+            mover.set_aside_name().display()
         );
         let _ = stdout.flush();
         let mut answer = String::new();

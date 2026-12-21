@@ -249,7 +249,7 @@ fn saved_rush(left: Option<&str>, source: Option<PathBuf>) -> OldRush {
 #[must_use]
 pub fn unmerged_note(kept: &Path) -> String {
     format!(
-        "A file of {} could not be merged. It is kept as {}.",
+        "{}'s tab file could not be merged. It is kept as {}.",
         OLD.app,
         kept.display()
     )
@@ -321,6 +321,8 @@ enum Added {
 /// The holder of `move.lock`.
 pub struct Mover {
     env: Env,
+    /// The name that the question of `move-in` gave, until it is used.
+    before_move: Option<PathBuf>,
     _lock: File,
 }
 
@@ -661,7 +663,11 @@ impl Mover {
         lock.set_len(0)
             .and_then(|()| write!(lock, "{}", std::process::id()))
             .map_err(failed)?;
-        Ok(Self { env, _lock: lock })
+        Ok(Self {
+            env,
+            before_move: None,
+            _lock: lock,
+        })
     }
 
     /// A start of Rusterm: goes on after an interruption (4.3), or looks for
@@ -925,6 +931,18 @@ impl Mover {
         Ok(())
     }
 
+    /// The name that `move_in` gives to the file of Rusterm. It stays the same
+    /// until it is used, so that the question can say it.
+    pub fn set_aside_name(&mut self) -> PathBuf {
+        if let Some(name) = &self.before_move {
+            return name.clone();
+        }
+        let name = format!("{FILE}.before-move-{}", self.millis() / 1000);
+        let name = free_name(&self.env.data.join(name));
+        self.before_move = Some(name.clone());
+        name
+    }
+
     pub fn move_in(&mut self, confirmed: bool) -> Result<(), Refusal> {
         if self.rusterm_runs() {
             return Err(Refusal::RustermRuns);
@@ -949,9 +967,10 @@ impl Mover {
             if self.point(Step::MoveIn, Edge::Before).is_err() {
                 return Ok(());
             }
-            let name = format!("{FILE}.before-move-{}", self.millis() / 1000);
-            self.rename(&self.file(), &free_name(&self.env.data.join(name)))
-                .map_err(failed)?;
+            let name = self.set_aside_name();
+            self.before_move = None;
+            // Never over a file: the rename fails when the name is taken.
+            self.rename(&self.file(), &name).map_err(failed)?;
             if self.point(Step::MoveIn, Edge::After).is_err() {
                 return Ok(());
             }
