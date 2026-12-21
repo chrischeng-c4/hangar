@@ -42,6 +42,8 @@ struct Inner {
     due: bool,
     /// `check` waits here, so that a test can press while it runs.
     hold: Option<Receiver<()>>,
+    /// The work waits here after it told a step.
+    after_step: Option<Receiver<()>>,
     relaunch_fails: bool,
     old_refuses: bool,
     without_fails: bool,
@@ -83,8 +85,14 @@ impl Script {
                 inner.screens[0].clone()
             }
         };
+        let wait = (!told.is_empty())
+            .then(|| self.0.lock().unwrap().after_step.take())
+            .flatten();
         for step in told {
             steps(Progress { step });
+        }
+        if let Some(wait) = wait {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
         }
         screen
     }
@@ -349,7 +357,9 @@ fn shown(name: &str) -> Harness {
     let mut harness = Harness::open(1280., 800., |wake| {
         app_for(name, WHOLE, move || wake.wake())
     });
-    until(&mut harness, "the first screen", |h| texts(h).len() > 3);
+    until(&mut harness, "the first screen", |h| {
+        texts(h).len() > 3 && (name == "Rename-progress" || !says(h, "Moving your tabs"))
+    });
     if name == "Rename-checking" {
         press(&mut harness, "move-stop");
     }
@@ -392,7 +402,9 @@ impl Real {
                 real.runtime.wake().expect("a view");
             }
             real.draw();
-            if texts_of(&real.runtime).len() > 3 {
+            let shown = texts_of(&real.runtime);
+            let steps = shown.iter().any(|text| text == "Moving your tabs");
+            if shown.len() > 3 && (name == "Rename-progress" || !steps) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -615,7 +627,9 @@ fn a_move_that_ends_while_the_old_window_is_waited_for_goes_on() {
 fn a_look_shows_the_steps_only_from_the_stop_on() {
     for (step, told) in [(Step::LastCheck, false), (Step::StopSend, true)] {
         let script = Script::new([]).seen(seen(Back::Refused));
+        let (go, wait) = channel();
         script.set(|inner| {
+            inner.after_step = Some(wait);
             inner.screens = vec![
                 (Vec::new(), found(Window::Open)),
                 (vec![step], found(Window::Open)),
@@ -624,12 +638,17 @@ fn a_look_shows_the_steps_only_from_the_stop_on() {
         });
         let mut window = open(&script);
         until(&mut window, "found", |h| says(h, "Hangar is still open."));
-        let mut moving = false;
-        until(&mut window, "looked again", |h| {
-            moving |= says(h, "Moving your tabs");
-            script.count("start") >= 3
-        });
-        assert_eq!(moving, told, "{step:?}");
+        until(&mut window, "looked again", |_| script.count("start") == 2);
+        if told {
+            until(&mut window, "the steps", |h| says(h, "Moving your tabs"));
+        } else {
+            for _ in 0..20 {
+                window.draw();
+                assert!(!says(&window, "Moving your tabs"), "{step:?}");
+                window.take_wake(Duration::from_millis(5));
+            }
+        }
+        go.send(()).unwrap();
         // The page is there again, although it is the same as before.
         until(&mut window, "found", |h| says(h, "Hangar is still open."));
     }

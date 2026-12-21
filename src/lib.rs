@@ -1313,6 +1313,7 @@ impl Hangar {
             || self.workspace_menu.is_some()
             || self.workspace_sort_menu
             || self.picker.is_some()
+            || self.arrived.is_some()
     }
 
     fn next_activity_seq(&mut self) -> u64 {
@@ -2124,13 +2125,13 @@ impl Hangar {
         hangar
     }
 
-    /// What of this is there again after a restart.
     /// What a window without a file shows: one workspace with one shell.
     pub(crate) fn first_start() -> Self {
         let home = Session::new("~", None, Program::Shell, Status::Idle);
         Self::new(vec![Workspace::new("home", vec![home])])
     }
 
+    /// What of this is there again after a restart.
     pub(crate) fn saved(&self) -> Saved {
         let font_size =
             ((self.font_size - FONT_SIZE_DEFAULT).abs() > f32::EPSILON).then_some(self.font_size);
@@ -3835,15 +3836,30 @@ fn view_of(
                 &names::CURRENT,
                 arrived,
                 hangar.window,
-                action(move || {
-                    set_state.update(|h| h.arrived = None);
-                    move_view::report_was_seen();
-                }),
-                [],
+                show_tabs(set_state, &ui),
+                dialog::quit_dialog(hangar, (state, set_state), &ui)
+                    .into_iter()
+                    .chain(dialog::restart_ask(hangar, (state, set_state), &ui)),
             ),
             None => view::window(hangar, (state, set_state), &ui),
         })
     }
+}
+
+/// "Show my tabs" of the report.
+fn show_tabs(set_state: WriteSignal<Hangar>, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut shown = None;
+        set_state.update(|hangar| {
+            hangar.arrived = None;
+            shown = hangar.shown_live();
+        });
+        move_view::report_was_seen();
+        if let Some(sessions) = &ui {
+            sessions.focus(shown);
+        }
+    })
 }
 
 pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>) {
@@ -5604,6 +5620,10 @@ fn shortcuts(
     let key = |text: &str| Key::Character(text.to_owned());
     let to = |apply: fn(&mut Hangar)| select(set_state, ui, apply);
     let shared = (state, set_state);
+    // The tabs are behind the report: a key would change what nobody sees.
+    if state.with(|h| h.arrived.is_some()) {
+        return Vec::new();
+    }
     if let Some(id) = state.with(|h| h.panel.login) {
         let live = ui.as_ref().and_then(|s| s.live(id));
         let copy = live.clone();

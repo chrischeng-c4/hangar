@@ -45,6 +45,8 @@ pub(crate) enum Page {
     Screen(Screen),
     /// The background program of Rusterm did not start.
     NoService,
+    /// "Start without them" did not work. No tab was moved or stopped.
+    NotOpened(String),
 }
 
 /// A conversation that keeps "Open Hangar" off.
@@ -135,9 +137,15 @@ impl Moving {
     }
 
     fn with(&mut self, work: impl FnOnce(&mut Mover) -> Screen) -> Screen {
-        match self.mover() {
-            Ok(mover) => work(mover),
-            Err(reason) => Screen::FailedAfter { reason },
+        let mover = match self.mover() {
+            Ok(mover) => mover,
+            Err(reason) => return Screen::FailedAfter { reason },
+        };
+        match work(mover) {
+            // The old file has its other name still, so the old app is no way
+            // on, as that screen says it is.
+            Screen::FailedBefore { reason } if mover.under_way() => Screen::FailedAfter { reason },
+            screen => screen,
         }
     }
 }
@@ -271,9 +279,14 @@ pub fn begin(
     let mover = match Mover::open(env.clone()) {
         Ok(mover) => mover,
         Err(OpenError::Busy { pid }) => return Begin::End(i32::from(!pid.is_some_and(raise))),
-        Err(OpenError::Failed(why)) => {
-            eprintln!("{CLI}: cannot look for an old installation: {why}");
-            return Begin::Usual(None);
+        // An empty Rusterm would write a file of its own, and the tabs would
+        // never be offered again. The window tries again and says why.
+        Err(OpenError::Failed(_)) => {
+            return Begin::Window(Box::new(Moving {
+                mover: None,
+                env,
+                outside,
+            }))
         }
     };
     if mover.needs_window() {
@@ -284,10 +297,14 @@ pub fn begin(
 
 /// The start of this installation, before its window opens.
 pub fn at_start() -> Begin {
-    let env = Env::of_this_installation().unwrap_or_else(|why| {
-        eprintln!("{CLI}: cannot look for an old installation: {why}");
-        None
-    });
+    let env = match Env::of_this_installation() {
+        Ok(env) => env,
+        // Without a home folder there is no place for a window's file either.
+        Err(why) => {
+            eprintln!("{CLI}: cannot look for an old installation: {why}");
+            return Begin::End(1);
+        }
+    };
     begin(
         env,
         Outside::of_this_mac(),
@@ -476,23 +493,30 @@ fn run(mut work: impl Work, asks: &Receiver<(u64, Ask)>, tell: &dyn Fn(Told)) {
                 Some(page) => (seq, page),
                 None => return tell(Told::Leave),
             },
-            // The old window is waited for: the move may go back to its first
-            // screen now. Everything else is only looked at.
+            // The old window is waited for. A move that was confirmed can go on
+            // to its end now. Everything else is only looked at.
             (None, Some((seq, Page::Screen(screen), _))) if window_is_open(screen) => {
-                (*seq, Page::Screen(work.start(&mut |_| {})))
+                let seq = *seq;
+                let told = std::cell::Cell::new(false);
+                let steps = |what| {
+                    if matches!(&what, Told::At(_, doing, _) if from_the_stop_on(*doing)) {
+                        told.set(true);
+                        tell(what);
+                    }
+                };
+                let page = answer(&mut work, seq, Ask::Start, &steps);
+                if told.get() {
+                    // The steps took the place of the page.
+                    shown = None;
+                }
+                match page {
+                    Some(page) => (seq, page),
+                    None => return tell(Told::Leave),
+                }
             }
             (None, Some((seq, page, _))) => (*seq, page.clone()),
             (None, None) => continue,
         };
-        if page == Page::Screen(Screen::Normal) {
-            // The old app went away while its window was waited for.
-            match leave(&mut work) {
-                Some(page) => tell(Told::Now(seq, page, Seen::default())),
-                None => return tell(Told::Leave),
-            }
-            shown = None;
-            continue;
-        }
         let seen = work.seen(&page);
         let now = (seq, page, seen);
         if shown.as_ref() != Some(&now) {
@@ -514,16 +538,25 @@ fn answer(work: &mut impl Work, seq: u64, ask: Ask, tell: &dyn Fn(Told)) -> Opti
                 count = 0;
                 work.confirm(&mut |now| at(Doing::Step(now.step), 0))
             }
+            // They ended by themselves: there is nothing to stop, and the first
+            // screen says so.
+            Screen::Confirm(asked) if asked.tabs == 0 => work.cancel(),
             screen => screen,
         },
         Ask::Confirm => work.confirm(&mut |now| at(Doing::Step(now.step), count)),
         Ask::Cancel => work.cancel(),
-        Ask::OpenOld => return work.open_old(),
-        Ask::StartWithout => match work.start_without() {
-            Ok(()) => return leave(work),
-            Err(reason) => return Some(Page::Screen(Screen::FailedBefore { reason })),
+        Ask::OpenOld => match work.open_old()? {
+            Page::Screen(screen) => screen,
+            page => return Some(page),
         },
+        Ask::StartWithout => {
+            return match work.start_without() {
+                Ok(()) => (!work.leave()).then(|| Page::NotOpened(NOT_AGAIN.into())),
+                Err(reason) => Some(Page::NotOpened(reason)),
+            }
+        }
     };
+    // Neither of the two is ever a page: another program goes on.
     let moved = matches!(screen, Screen::Moved(_));
     if !moved && screen != Screen::Normal {
         return Some(Page::Screen(screen));
@@ -542,10 +575,12 @@ fn answer(work: &mut impl Work, seq: u64, ask: Ask, tell: &dyn Fn(Told)) -> Opti
 fn leave(work: &mut impl Work) -> Option<Page> {
     (!work.leave()).then(|| {
         Page::Screen(Screen::FailedAfter {
-            reason: "it could not be opened again".into(),
+            reason: NOT_AGAIN.into(),
         })
     })
 }
+
+const NOT_AGAIN: &str = "it could not be opened again";
 
 fn window_is_open(screen: &Screen) -> bool {
     matches!(
@@ -668,6 +703,15 @@ fn shows(doing: Doing) -> bool {
     }
 }
 
+/// A look that nobody pressed for shows these only: before them it may end
+/// where it began, each second.
+fn from_the_stop_on(doing: Doing) -> bool {
+    match doing {
+        Doing::Step(step) => rank(step) >= rank(Step::StopSend),
+        Doing::Service | Doing::Tabs => true,
+    }
+}
+
 /// The place of a step in the move. The steps before the confirmation and
 /// those of the way back have none.
 fn rank(step: Step) -> usize {
@@ -745,6 +789,7 @@ fn view(names: &Names, shown: &Shown, size: (f32, f32), press: &Press) -> V {
         ),
         Page::Screen(screen) => (stopped(names, screen, seen, press), None),
         Page::NoService => (no_service(names, seen, press), None),
+        Page::NotOpened(reason) => (not_opened(names, reason, seen, press), None),
     };
     frame(names, size, body, dialog)
 }
@@ -1284,13 +1329,12 @@ fn stopped(names: &Names, screen: &Screen, seen: &Seen, press: &Press) -> Vec<V>
         Screen::HangarOpened { tabs } => hangar_opened(names, *tabs, press),
         Screen::OwnFileAppeared => own_file_appeared(names, seen, press),
         Screen::FailedAfter { reason } => {
-            let reason = reason.trim_end_matches('.');
             let new = names.app;
-            let why = match running(seen) {
-                Some(_) => format!("{new} did not open your tabs yet: {reason}."),
-                None => {
-                    format!("Your tabs were stopped, but {new} did not open them yet: {reason}.")
-                }
+            let why = if seen.around.running == Some(0) {
+                let reason = reason.trim_end_matches('.');
+                format!("Your tabs were stopped, but {new} did not open them yet: {reason}.")
+            } else {
+                not_yet(new, reason)
             };
             not_finished(&why, seen, press)
         }
@@ -1301,6 +1345,26 @@ fn stopped(names: &Names, screen: &Screen, seen: &Seen, press: &Press) -> Vec<V>
         | Screen::FoundNoTabs { .. }
         | Screen::Confirm(_) => Vec::new(),
     }
+}
+
+/// Says nothing about a stop.
+fn not_yet(new: &str, reason: &str) -> String {
+    let reason = reason.trim_end_matches('.');
+    format!("{new} did not open your tabs yet: {reason}.")
+}
+
+fn not_opened(names: &Names, reason: &str, seen: &Seen, press: &Press) -> Vec<V> {
+    let mut body = error_heading("The move did not finish");
+    body.push(explanation(&not_yet(names.app, reason)));
+    body.extend(running(seen).map(|count| lines([still_running(count)])));
+    body.push(inline(
+        10.,
+        [
+            close_button(press),
+            again("Try again", press, || Ask::Start),
+        ],
+    ));
+    body
 }
 
 fn error_heading(words: &str) -> Vec<V> {
@@ -1479,11 +1543,16 @@ fn own_file_appeared(names: &Names, seen: &Seen, press: &Press) -> Vec<V> {
         line(DONE, "", KEPT),
     ];
     said.extend(held_line(&seen.back));
+    // It can appear before the stop too.
+    let running = running(seen);
+    said.extend(running.map(still_running));
     let mut body = error_heading("The move did not finish");
     body.extend([
-        explanation(&format!(
-            "Your tabs were stopped, but {new} did not open them yet."
-        )),
+        explanation(&if running.is_some() {
+            format!("{new} did not open your tabs yet.")
+        } else {
+            format!("Your tabs were stopped, but {new} did not open them yet.")
+        }),
         lines(said),
         old_or_again(seen, press),
         small(&format!(
@@ -1510,6 +1579,9 @@ fn not_finished(why: &str, seen: &Seen, press: &Press) -> Vec<V> {
     let mut said = Vec::new();
     if let Some(count) = running(seen) {
         said.push(still_running(count));
+    } else if seen.around.running.is_none() {
+        // Nothing is known of the old app.
+        said.extend(held_line(&seen.back));
     } else {
         said.push(line(DONE, &format!("{old} still works."), KEPT));
         said.extend(match &seen.back {
@@ -1522,7 +1594,11 @@ fn not_finished(why: &str, seen: &Seen, press: &Press) -> Vec<V> {
         });
     }
     let mut body = error_heading("The move did not finish");
-    body.extend([explanation(why), lines(said), old_or_again(seen, press)]);
+    body.push(explanation(why));
+    if !said.is_empty() {
+        body.push(lines(said));
+    }
+    body.push(old_or_again(seen, press));
     if seen.back == Back::Free {
         body.push(small(&format!(
             "{old} reopens your tabs. A tab with a saved Claude session ID runs claude --resume. \

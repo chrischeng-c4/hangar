@@ -365,7 +365,8 @@ impl Env {
     pub fn of_this_installation() -> Result<Option<Self>, &'static str> {
         use crate::names::{CLI_HIVE, CLI_PREVIEW, CURRENT};
         let channel = crate::instance_name();
-        if channel == CLI_HIVE {
+        // The old names look at nothing, also not at the home folder.
+        if channel == CLI_HIVE || CURRENT == OLD {
             return Ok(None);
         }
         let home = std::env::var_os("HOME")
@@ -1319,7 +1320,6 @@ impl Mover {
 
     // ----- looking -------------------------------------------------------
 
-    /// What is there. A late answer is asked again for a limited time.
     /// One look, that asks an old program once.
     fn look(&self) -> Found {
         old_install::find(
@@ -1329,6 +1329,7 @@ impl Mover {
         )
     }
 
+    /// What is there. A late answer is asked again for a limited time.
     fn find(&self) -> Found {
         let mut waited = Duration::ZERO;
         loop {
@@ -1397,7 +1398,7 @@ impl Mover {
     /// commit is done: `incoming/` is not deleted, nothing is copied anew and
     /// there is no first screen. A state that cannot be read counts too. Every
     /// entry asks this one question.
-    fn under_way(&self) -> bool {
+    pub(crate) fn under_way(&self) -> bool {
         match self.load() {
             Loaded::Broken => true,
             Loaded::Missing => self.leftovers(),
@@ -2723,7 +2724,6 @@ impl Mover {
 
     // ----- conversations -------------------------------------------------
 
-    /// What the guard says about each saved id of the file `bytes`.
     fn places(&self) -> Places {
         Places {
             sessions: Some(self.env.home.join(".claude/sessions")),
@@ -2748,6 +2748,7 @@ impl Mover {
         names
     }
 
+    /// What the guard says about each saved id of the file `bytes`.
     fn ask(&self, bytes: &[u8], gone: Option<SystemTime>) -> Vec<Conversation> {
         let Ok(saved) = serde_json::from_slice::<Saved>(bytes) else {
             return Vec::new();

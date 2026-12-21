@@ -771,11 +771,12 @@ The move has a window of its own (`src/move_view.rs`). One thread holds the `Mov
 | The program was started below the old hangard (4.4) | It starts itself again with `open -n` and ends. A build that is not in an app bundle cannot do this: it says so and ends |
 | Rusterm has its file, and nothing of a move is left | The lock is released; a start as always |
 | No file, and no trace of the old installation | The same |
+| The lock or its folder cannot be opened | The window of the move with the reason. An empty Rusterm would write a file of its own, and the tabs would never be offered again |
 | Anything else | The window of the move |
 
 **Small windows.** The artboards are 1280 by 800. In a smaller window the screen scrolls, and the buttons of the dialog stay in sight.
 
-**Buttons that turn on by themselves.** While a screen waits for something outside (the old window is open, or a conversation keeps "Open Hangar" off), the thread looks again about once a second. Nothing else is looked at again without a press.
+**Buttons that turn on by themselves.** While a screen waits for something outside (the old window is open, or a conversation keeps "Open Hangar" off), the thread looks again about once a second. Nothing else is looked at again without a press. A move that was confirmed and waits for the old window goes on by itself when that window is closed; the steps are shown from the stop on.
 
 **Steps 12 and 13.** `commit` writes `after: "service"` to `move.json` together with `done`. Each value is written when the thing before it is finished:
 
@@ -783,7 +784,7 @@ The move has a window of its own (`src/move_view.rs`). One thread holds the `Mov
 |---|---|
 | `service` | The window of the move imports the records of rush (`old_rush::start_importing`), notes the result, and **then** starts rustermd. rustermd starts the rush daemon with its first tab, so no other order is possible |
 | `tabs` | The window of the move releases the lock, opens Rusterm again and closes. That Rusterm writes `report` and opens the tabs. The guard gets the time at which the old holders ended (4.6), and only at this one start: later writes are the user's own |
-| `report` | The main window shows "Your tabs are now in Rusterm" in place of the tabs, until "Show my tabs" |
+| `report` | The main window shows "Your tabs are now in Rusterm" in place of the tabs, until "Show my tabs". No key reaches a tab until then. Closing the window asks as always, over the report |
 | nothing | A start as always |
 
 A crash at any point goes on from the value that is written. When rustermd does not start, "The move did not finish" appears, and "Try again" begins with `service`.
@@ -799,6 +800,9 @@ A crash at any point goes on from the value that is written. When rustermd does 
 | Rename-progress, before and after the stop | "Stop 9 tabs", "9 tabs stopped". Without running tabs the line is missing |
 | Rename-failed-after, another reason than rustermd | "Your tabs were stopped, but Rusterm did not open them yet: \<reason>." |
 | Rename-failed-after, tabs still run in Hangar | "Rusterm did not open your tabs yet: \<reason>." with the green line "**9 tabs are still running.** Closing this window does not stop them." |
+| Rename-failed-after, and nothing is known of the tabs | The same sentence, "Rusterm did not open your tabs yet: \<reason>.", without a line about the tabs |
+| Rename-own-file-appeared before the stop | "Rusterm did not open your tabs yet." and the same green line |
+| "Start without them" did not work | "The move did not finish", "Rusterm did not open your tabs yet: \<reason>.", "Close window", "Try again" |
 | Rename-done | The sentence of 4.7 about a file that could not be merged, as a gray line |
 | Everywhere | The plural of each line about a conversation, and the singular of each line about tabs |
 
