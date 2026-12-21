@@ -561,7 +561,7 @@ impl Sim {
     }
 
     fn mover(&self) -> Mover {
-        Mover::open(self.env()).expect("the lock is free")
+        open_released(self).expect("the lock is free")
     }
 
     /// An old window is opened, and writes a file when there is none.
@@ -579,6 +579,21 @@ impl Sim {
     fn close_hangar(&self) {
         self.world().end(made(9000));
     }
+}
+
+/// Opens a move whose lock was released. While another test of this program
+/// starts a child, that child has a copy of every open file until it runs its
+/// own program. So a lock that was just released can look held for a moment.
+fn open_released(sim: &Sim) -> Result<Mover, OpenError> {
+    let mut opened = Mover::open(sim.env());
+    for _ in 0..200 {
+        if !matches!(opened, Err(OpenError::Busy { .. })) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        opened = Mover::open(sim.env());
+    }
+    opened
 }
 
 fn silent(_: Progress) {}
@@ -2064,7 +2079,8 @@ fn a_program_started_while_the_lock_is_held_does_not_keep_it() {
         .spawn()
         .unwrap();
     drop(mover);
-    let again = Mover::open(sim.env());
+    // The child sleeps for longer than this waits.
+    let again = open_released(&sim);
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(again.is_ok());
