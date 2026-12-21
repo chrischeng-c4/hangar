@@ -16,7 +16,7 @@ use weave_desktop::{action, WeaveApp};
 
 use crate::move_in::{Around, Confirmation, Progress, Screen, Step, Window};
 use crate::move_view::*;
-use crate::names::{CURRENT, NEW, OLD};
+use crate::names::{NEW, OLD};
 
 #[derive(serde::Deserialize)]
 struct Artboards {
@@ -1030,7 +1030,7 @@ fn outside() -> Outside {
 #[test]
 fn with_old_values_nothing_is_found() {
     let env = crate::move_in::Env::of_this_mac(
-        &CURRENT,
+        &OLD,
         &OLD,
         false,
         &PathBuf::from("/nonexistent"),

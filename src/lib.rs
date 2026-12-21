@@ -7808,7 +7808,7 @@ mod tests {
         ])
     }
 
-    /// `hangar` with the Inspector open, in a window with room for it.
+    /// `rusterm` with the Inspector open, in a window with room for it.
     fn inspecting(mut rusterm: Rusterm) -> Rusterm {
         rusterm.window = (1280., 800.);
         rusterm.inspector_open = true;
@@ -7817,9 +7817,9 @@ mod tests {
 
     #[test]
     fn the_hive_preview_launcher_has_its_own_data_folder() {
-        assert_eq!(super::channel("hangar", false), "hangar");
-        assert_eq!(super::channel("hangar", true), "hangar-hive");
-        assert_eq!(super::channel("hangar-preview", false), "hangar-preview");
+        assert_eq!(super::channel("rusterm", false), "rusterm");
+        assert_eq!(super::channel("rusterm", true), "rusterm-hive");
+        assert_eq!(super::channel("rusterm-preview", false), "rusterm-preview");
     }
 
     #[test]
@@ -8090,10 +8090,10 @@ mod tests {
         for kind in ["ctl", "pty"] {
             assert_eq!(
                 instance_socket(
-                    format!("/tmp/hangar-preview-{kind}-{uid}.sock").into(),
+                    format!("/tmp/rusterm-preview-{kind}-{uid}.sock").into(),
                     kind
                 ),
-                PathBuf::from(format!("/tmp/hangar-{kind}-{uid}.sock"))
+                PathBuf::from(format!("/tmp/rusterm-{kind}-{uid}.sock"))
             );
             let custom = PathBuf::from("/tmp/private-test.sock");
             assert_eq!(instance_socket(custom.clone(), kind), custom);
@@ -8102,7 +8102,7 @@ mod tests {
 
     #[test]
     fn view_builds_a_runtime() {
-        assert_eq!(runtime(Rusterm::default()).app().title(), "Hangar");
+        assert_eq!(runtime(Rusterm::default()).app().title(), "Rusterm");
         runtime(Rusterm::new(Vec::new()));
     }
 
@@ -9030,7 +9030,7 @@ mod tests {
             sock.clone(),
         );
         let rt = Runtime::new(weave_app).unwrap();
-        assert!(rt.dom().by_id("hangard-badge").is_some());
+        assert!(rt.dom().by_id("rustermd-badge").is_some());
         assert!(rt.dom().by_id("workspace-0").is_some());
         drop(rt);
 
@@ -9330,7 +9330,7 @@ mod tests {
         let mut rt2 = Runtime::new(app(|| {}, rusterm())).unwrap();
         rt2.activate("rename-workspace").unwrap();
         rt2.dispatch(surface_app::Event::Text(
-            "/nonexistent-hangar-folder-xyz".into(),
+            "/nonexistent-rusterm-folder-xyz".into(),
         ))
         .unwrap();
         rt2.activate("workspace-settings-dialog-confirm").unwrap();
@@ -9404,7 +9404,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let file = base.join("workspaces.json");
-        let sock = base.join("hangard.sock");
+        let sock = base.join("rustermd.sock");
         claude_session::set_test_sessions_dir(Some(claude_dir.clone()));
 
         fn shell(bin: PathBuf) -> impl Fn() -> Result<crate::Launch, String> + 'static {

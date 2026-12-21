@@ -22,7 +22,7 @@ const PREVIEW: &str = "inspector-start-command";
 fn home() -> &'static PathBuf {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
     HOME.get_or_init(|| {
-        let home = std::env::temp_dir().join(format!("hangar-start-ui-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("rusterm-start-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let project = home.join(".claude/projects/-");
         std::fs::create_dir_all(&project).unwrap();
@@ -33,7 +33,7 @@ fn home() -> &'static PathBuf {
         std::fs::write(project.join("abc-123.jsonl"), lines).unwrap();
         std::env::set_var("HOME", &home);
         // Never the control socket of a running Rusterm.
-        std::env::set_var("HANGAR_SOCKET", home.join("ctl.sock"));
+        std::env::set_var("RUSTERM_SOCKET", home.join("ctl.sock"));
         home
     })
 }

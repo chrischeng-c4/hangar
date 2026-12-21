@@ -1,6 +1,6 @@
 //! Phase 1 tests for `SessionTransport`, `InProcessTransport`, `Snapshot` /
 //! `ProgramStatus` serialization, `Terminal::tail_lines`,
-//! `Terminal::bracketed_paste_enabled`, `send_control_input`, and `HANGAR_*`
+//! `Terminal::bracketed_paste_enabled`, `send_control_input`, and `RUSTERM_*`
 //! environment injection.
 
 mod support;
@@ -127,7 +127,7 @@ fn snapshot_and_program_status_roundtrip_json() {
             blinking: true,
         }),
         cursor_cell: Some((1, 0)),
-        title: Some(Arc::from("hangar-test")),
+        title: Some(Arc::from("rusterm-test")),
         bells: 3,
         alternate_screen: true,
         alternate_scroll: false,
@@ -390,8 +390,8 @@ fn in_process_transport_trait_methods_work_through_dyn_trait() {
 
 #[test]
 fn control_socket_path_respects_env_override_and_defaults_to_uid_path() {
-    let custom = resolve_control_socket_path(Some(OsStr::new("/tmp/custom-hangar-ctl.sock")));
-    assert_eq!(custom, PathBuf::from("/tmp/custom-hangar-ctl.sock"));
+    let custom = resolve_control_socket_path(Some(OsStr::new("/tmp/custom-rusterm-ctl.sock")));
+    assert_eq!(custom, PathBuf::from("/tmp/custom-rusterm-ctl.sock"));
 
     let empty = resolve_control_socket_path(Some(OsStr::new("")));
     let default = resolve_control_socket_path(None);
@@ -401,7 +401,7 @@ fn control_socket_path_respects_env_override_and_defaults_to_uid_path() {
     let uid = unsafe { libc::geteuid() };
     assert_eq!(
         default,
-        PathBuf::from(format!("/tmp/hangar-ctl-{uid}.sock"))
+        PathBuf::from(format!("/tmp/rusterm-ctl-{uid}.sock"))
     );
 }
 
@@ -410,7 +410,7 @@ fn sessions_unconditionally_injects_rusterm_env_vars_even_on_fallback() {
     let expected_sock = default_control_socket_path();
     let script = concat!(
         "printf 'ENV|SOCK=%s|WS=%s|ID=%s|END\\n' ",
-        "\"$HANGAR_SOCKET\" \"$HANGAR_WORKSPACE\" \"$HANGAR_SESSION_ID\"; read x"
+        "\"$RUSTERM_SOCKET\" \"$RUSTERM_WORKSPACE\" \"$RUSTERM_SESSION_ID\"; read x"
     );
     let next = Cell::new(0usize);
     let mut window = Window::launching(move || {
@@ -428,7 +428,7 @@ fn sessions_unconditionally_injects_rusterm_env_vars_even_on_fallback() {
     );
     window.see(&expected_first);
 
-    // Second tab in same workspace gets ID=1 and same HANGAR_WORKSPACE & HANGAR_SOCKET.
+    // Second tab in same workspace gets ID=1 and same RUSTERM_WORKSPACE & RUSTERM_SOCKET.
     window.chord("t");
     let expected_second = format!(
         "ENV|SOCK={}|WS=home|ID=1|END",

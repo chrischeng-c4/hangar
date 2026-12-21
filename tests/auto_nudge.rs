@@ -13,14 +13,14 @@ use surface_app::Runtime;
 
 fn temp_sock(label: &str) -> PathBuf {
     PathBuf::from(format!(
-        "/tmp/hangar-nudge-{label}-{}.sock",
+        "/tmp/rusterm-nudge-{label}-{}.sock",
         std::process::id()
     ))
 }
 
 fn temp_projects_dir(label: &str) -> PathBuf {
     let dir = PathBuf::from(format!(
-        "/tmp/hangar-claude-proj-{label}-{}",
+        "/tmp/rusterm-claude-proj-{label}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -152,7 +152,7 @@ fn user_input_during_debounce_cancels_pending_nudge() {
 
 #[test]
 fn gui_context_row_auto_ask_pill_toggles_and_shows_inline_nudge_notice() {
-    let mut session = Session::new("~/dev/hangar", Some("main"), Program::Claude, Status::Done);
+    let mut session = Session::new("~/dev/rusterm", Some("main"), Program::Claude, Status::Done);
     session.auto_nudge_notice = Some(AutoNudgeNotice {
         reason: "explicit_choice_prompt".into(),
         debounce_ms: 1500,

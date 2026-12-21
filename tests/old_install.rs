@@ -246,7 +246,7 @@ fn with_old_values_nothing_is_found() {
     for preview in [false, true] {
         assert_eq!(
             Old::new(
-                &names::CURRENT,
+                &names::OLD,
                 &names::OLD,
                 preview,
                 &scratch.0.join("home"),

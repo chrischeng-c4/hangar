@@ -3029,7 +3029,7 @@ mod restart_command_tests {
 
     #[test]
     fn restart_is_a_command_of_the_cli() {
-        let args = ["hangar".to_owned(), "restart".to_owned()];
+        let args = ["rusterm".to_owned(), "restart".to_owned()];
         assert_eq!(parse_command(&args, None), Some(Ok(Command::Restart)));
     }
 }

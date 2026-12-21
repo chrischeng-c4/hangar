@@ -144,7 +144,7 @@ fn stop_all(harness: &mut Harness) {
 fn resuming_tabs_keep_their_conversation_through_close_stop_and_restart() {
     let scratch = support::Scratch::new("restart-attach");
     let home = std::fs::canonicalize(&scratch.0).unwrap();
-    let channel = home.join("Library/Application Support/hangar");
+    let channel = home.join("Library/Application Support/rusterm");
     std::fs::create_dir_all(&channel).unwrap();
     let file = channel.join("workspaces.json");
     let start = expected(&home.to_string_lossy());

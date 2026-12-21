@@ -40,7 +40,7 @@ impl Daemon {
         let child = Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("{limit} && exec \"$0\" \"$@\""))
-            .arg(env!("CARGO_BIN_EXE_hangar"))
+            .arg(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", "serve", "--socket"])
             .arg(&socket)
             .env_clear()
@@ -54,7 +54,7 @@ impl Daemon {
             .spawn()
             .unwrap();
         let daemon = Self { dir, socket, child };
-        wait_for("hangard did not start", || {
+        wait_for("rustermd did not start", || {
             DaemonClient::connect(&daemon.socket).ok()
         });
         daemon

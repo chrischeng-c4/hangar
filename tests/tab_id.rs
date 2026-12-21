@@ -1,4 +1,4 @@
-//! Issue #57: every tab has a stable id (`HANGAR_TAB_ID`) and its environment
+//! Issue #57: every tab has a stable id (`RUSTERM_TAB_ID`) and its environment
 //! says which Rusterm version runs it.
 
 mod support;
@@ -34,7 +34,7 @@ impl TempDir {
     fn new(label: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("hangar-tab-id-{label}-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-tab-id-{label}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(fs::canonicalize(&dir).expect("canonicalize temp dir"))
@@ -152,15 +152,15 @@ impl Window {
             "tab.send",
             json!({
                 "session_id": tab,
-                "text": "printf '%s\\n' \"a=$HANGAR_TAB_ID\" \"b=$TERM_PROGRAM\" \
+                "text": "printf '%s\\n' \"a=$RUSTERM_TAB_ID\" \"b=$TERM_PROGRAM\" \
                          \"c=$TERM_PROGRAM_VERSION\" \"d=$LC_TERMINAL\" \"e=$LC_TERMINAL_VERSION\"",
             }),
         );
         for line in [
             format!("a={id}"),
-            "b=hangar".to_owned(),
+            "b=rusterm".to_owned(),
             format!("c={VERSION}"),
-            "d=hangar".to_owned(),
+            "d=rusterm".to_owned(),
             format!("e={VERSION}"),
         ] {
             self.see(tab, &line);
@@ -422,41 +422,41 @@ fn the_cli_shows_and_accepts_the_uuid() {
         })
     };
 
-    let (code, out, err) = cli(&mut window, &["hangar", "tab", "status", &id, "--json"]);
+    let (code, out, err) = cli(&mut window, &["rusterm", "tab", "status", &id, "--json"]);
     assert_eq!(code, Some(0), "{err}");
     let status: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(status["session_id"], json!(number));
     assert_eq!(status["tab_id"], json!(id));
 
-    let (code, out, _) = cli(&mut window, &["hangar", "tab", "status", &id]);
+    let (code, out, _) = cli(&mut window, &["rusterm", "tab", "status", &id]);
     assert_eq!(code, Some(0));
     assert!(out.contains(&format!("tab_id: {id}")), "{out}");
 
-    let (code, out, _) = cli(&mut window, &["hangar", "tab", "list", "--json"]);
+    let (code, out, _) = cli(&mut window, &["rusterm", "tab", "list", "--json"]);
     assert_eq!(code, Some(0));
     let list: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(list["tabs"][1]["tab_id"], json!(id));
 
     for args in [
-        &["hangar", "tab", "send", &id, "echo cli-$((2+3))"][..],
-        &["hangar", "tab", "read", &id],
-        &["hangar", "tab", "focus", &id],
-        &["hangar", "tab", "move", &id, "--left"],
-        &["hangar", "tab", "pin", &id],
-        &["hangar", "tab", "unpin", &id],
-        &["hangar", "msg", "send", &id, "# hello"],
-        &["hangar", "msg", "history", "--session", &id],
-        &["hangar", "tab", "close", &id],
+        &["rusterm", "tab", "send", &id, "echo cli-$((2+3))"][..],
+        &["rusterm", "tab", "read", &id],
+        &["rusterm", "tab", "focus", &id],
+        &["rusterm", "tab", "move", &id, "--left"],
+        &["rusterm", "tab", "pin", &id],
+        &["rusterm", "tab", "unpin", &id],
+        &["rusterm", "msg", "send", &id, "# hello"],
+        &["rusterm", "msg", "history", "--session", &id],
+        &["rusterm", "tab", "close", &id],
     ] {
         let (code, _, err) = cli(&mut window, args);
         assert_eq!(code, Some(0), "{args:?}: {err}");
     }
 
-    let (code, _, err) = cli(&mut window, &["hangar", "tab", "send", UNKNOWN, "x"]);
+    let (code, _, err) = cli(&mut window, &["rusterm", "tab", "send", UNKNOWN, "x"]);
     assert_ne!(code, Some(0));
     assert!(err.contains(&format!("no tab with id {UNKNOWN}")), "{err}");
 
-    let (code, _, err) = cli(&mut window, &["hangar", "tab", "status", "nonsense"]);
+    let (code, _, err) = cli(&mut window, &["rusterm", "tab", "status", "nonsense"]);
     assert_ne!(code, Some(0));
     assert!(err.contains("nonsense"), "{err}");
 }
@@ -497,25 +497,28 @@ fn the_mcp_tools_accept_the_uuid() {
         arguments
     };
     for (tool, arguments) in [
-        ("hangar_tab_status", by_id(json!({}))),
-        ("hangar_read_screen", by_id(json!({}))),
-        ("hangar_send_input", by_id(json!({ "text": "true" }))),
-        ("hangar_focus_tab", by_id(json!({}))),
-        ("hangar_move_tab", by_id(json!({ "delta": -1 }))),
-        ("hangar_pin_tab", by_id(json!({ "pinned": true }))),
-        ("hangar_pin_tab", by_id(json!({ "pinned": false }))),
-        ("hangar_wait_session", by_id(json!({}))),
-        ("hangar_set_tab_auto_nudge", by_id(json!({ "mode": "off" }))),
+        ("rusterm_tab_status", by_id(json!({}))),
+        ("rusterm_read_screen", by_id(json!({}))),
+        ("rusterm_send_input", by_id(json!({ "text": "true" }))),
+        ("rusterm_focus_tab", by_id(json!({}))),
+        ("rusterm_move_tab", by_id(json!({ "delta": -1 }))),
+        ("rusterm_pin_tab", by_id(json!({ "pinned": true }))),
+        ("rusterm_pin_tab", by_id(json!({ "pinned": false }))),
+        ("rusterm_wait_session", by_id(json!({}))),
         (
-            "hangar_send_message",
+            "rusterm_set_tab_auto_nudge",
+            by_id(json!({ "mode": "off" })),
+        ),
+        (
+            "rusterm_send_message",
             json!({ "to": id, "message": "# hi" }),
         ),
-        ("hangar_message_history", by_id(json!({}))),
-        ("hangar_close_tab", by_id(json!({}))),
+        ("rusterm_message_history", by_id(json!({}))),
+        ("rusterm_close_tab", by_id(json!({}))),
     ] {
         let (failed, text) = call(&mut window, tool, arguments);
         assert!(!failed, "{tool}: {text}");
-        if tool == "hangar_tab_status" {
+        if tool == "rusterm_tab_status" {
             let status: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(status["session_id"], json!(number));
             assert_eq!(status["tab_id"], json!(id));
@@ -524,19 +527,19 @@ fn the_mcp_tools_accept_the_uuid() {
 
     let (failed, text) = call(
         &mut window,
-        "hangar_tab_status",
+        "rusterm_tab_status",
         json!({ "session_id": UNKNOWN }),
     );
     assert!(failed && text.contains("no tab with id"), "{text}");
     let (failed, text) = call(
         &mut window,
-        "hangar_tab_status",
+        "rusterm_tab_status",
         json!({ "session_id": "nonsense" }),
     );
     assert!(failed && text.contains("session_id"), "{text}");
 }
 
-/// An older `hangard` keeps a layout without tab ids.
+/// An older `rustermd` keeps a layout without tab ids.
 #[test]
 fn a_layout_without_ids_takes_them_from_the_file() {
     let tmp = TempDir::new("old-daemon");
@@ -633,7 +636,7 @@ fn the_id_survives_a_gui_that_attaches_to_the_daemon_again() {
 
     let session = status()["sessions"][0]["id"].as_u64().unwrap();
     client
-        .write_user(session, b"echo \"tab:$HANGAR_TAB_ID\"\r")
+        .write_user(session, b"echo \"tab:$RUSTERM_TAB_ID\"\r")
         .expect("write");
     let deadline = Instant::now() + PATIENCE;
     let transport =
@@ -660,7 +663,7 @@ fn a_temporary_tty_tab_has_its_id_in_its_environment() {
     let mut window = Window::open(None);
     let socket = window.socket.clone();
     let params = json!({
-        "argv": ["/bin/sh", "-c", "printf '%s\n' \"$HANGAR_TAB_ID\" > \"$0\"; read x", out],
+        "argv": ["/bin/sh", "-c", "printf '%s\n' \"$RUSTERM_TAB_ID\" > \"$0\"; read x", out],
         "cwd": "/tmp",
     });
     let waiter = thread::spawn(move || send_request(&socket, "tty.run", params));

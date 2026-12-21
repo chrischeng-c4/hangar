@@ -60,7 +60,8 @@ impl Scratch {
     fn new(name: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("hangar-pr-{name}-{}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rusterm-pr-{name}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -1417,7 +1418,7 @@ fn output_files_are_readable_only_by_the_user() {
     wait_for_file(&gh.dir.join("pid"));
 
     // While the program runs, its output files exist in the temporary folder.
-    let prefix = format!("hangar-pr-{}-", std::process::id());
+    let prefix = format!("rusterm-pr-{}-", std::process::id());
     let files: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))

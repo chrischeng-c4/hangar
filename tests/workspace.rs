@@ -914,7 +914,7 @@ fn clicking_a_parent_folder_row_drills_into_subfolders_and_creates() {
     let scratch = Scratch::new("drill-down");
     let repos = scratch.folder("repos");
     std::fs::create_dir(repos.join("billing-web")).unwrap();
-    std::fs::create_dir(repos.join("hangar")).unwrap();
+    std::fs::create_dir(repos.join("rusterm")).unwrap();
 
     let mut window = open_dialog();
     window.type_text(&at(&scratch, ""));
@@ -929,7 +929,7 @@ fn clicking_a_parent_folder_row_drills_into_subfolders_and_creates() {
         &mut window,
         &[
             at(&scratch, "repos/billing-web"),
-            at(&scratch, "repos/hangar"),
+            at(&scratch, "repos/rusterm"),
         ],
     );
 

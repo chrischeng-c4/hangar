@@ -71,7 +71,7 @@ fn tab_focus_until(h: &mut Harness, target: &str) {
 
 #[test]
 fn settings_segmented_controls_use_compact_md3_with_roving_keyboard_and_checked_state() {
-    let session = Session::new("~/dev/hangar", Some("main"), Program::Claude, Status::Idle);
+    let session = Session::new("~/dev/rusterm", Some("main"), Program::Claude, Status::Idle);
     let rusterm = Rusterm::new(vec![Workspace::new("devops", vec![session])]);
     let mut h = Harness::open(1024., 680., move |wake| {
         rusterm::app(move || wake.wake(), rusterm)
@@ -297,7 +297,7 @@ fn context_menus_flip_within_viewport_near_right_and_bottom_edges_and_support_ty
 
 #[test]
 fn md3_banners_render_auto_nudge_and_dismiss_cleanly() {
-    let mut session = Session::new("~/dev/hangar", Some("main"), Program::Claude, Status::Done);
+    let mut session = Session::new("~/dev/rusterm", Some("main"), Program::Claude, Status::Done);
     session.auto_nudge_notice = Some(AutoNudgeNotice {
         reason: "explicit_choice_prompt".into(),
         debounce_ms: 1500,
@@ -422,7 +422,7 @@ fn assert_single_line_segments(
 
 #[test]
 fn real_font_segmented_controls_stay_single_line_across_all_dialogs_and_sort_bar() {
-    let session = Session::new("~/dev/hangar", Some("main"), Program::Claude, Status::Idle);
+    let session = Session::new("~/dev/rusterm", Some("main"), Program::Claude, Status::Idle);
     let rusterm = Rusterm::new(vec![Workspace::new("devops", vec![session])]);
     let mut ts = real_text_system();
     let mut runtime = Runtime::new(rusterm::app(|| {}, rusterm)).expect("runtime builds");
@@ -635,7 +635,7 @@ fn menu_escape_dismissal_restores_focus_to_live_terminal_and_warning_banner_is_a
     assert_eq!(
         fallback_bg,
         Color::rgb(0x3a, 0x2a, 0x12),
-        "M2: Warning banner must use Hangar dark amber container, got {fallback_bg:?}"
+        "M2: Warning banner must use Rusterm dark amber container, got {fallback_bg:?}"
     );
 
     // L1: Opening all 4 menus and dismissing via Escape (`Event::Cancel`) restores keyboard focus
@@ -698,7 +698,7 @@ fn menu_escape_dismissal_restores_focus_to_live_terminal_and_warning_banner_is_a
 #[test]
 fn app_settings_show_the_same_build_as_the_cli_even_in_a_narrow_window() {
     let mut output = Vec::new();
-    let args = ["hangar".to_owned(), "--version".to_owned()];
+    let args = ["rusterm".to_owned(), "--version".to_owned()];
     assert_eq!(
         rusterm::cli::run_with_io(
             &args,

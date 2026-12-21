@@ -97,13 +97,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_rename_has_happened_and_the_new_names_are_those_of_the_design() {
-        assert_eq!(CURRENT, OLD);
-        assert_ne!(CURRENT, NEW);
+    fn this_build_has_the_names_of_the_design_and_knows_the_old_ones() {
+        assert_eq!(CURRENT, NEW);
+        assert_ne!(CURRENT, OLD);
         assert_eq!(NEW.cli, "rusterm");
-        assert_eq!(var!("SOCKET"), "HANGAR_SOCKET");
-        assert_eq!(APP_PREVIEW, "Hangar Preview");
-        assert_eq!(HOME_DIR, ".hangar");
-        assert_eq!(BUNDLE_ID_PREVIEW, "com.faberline.hangar.preview");
+        assert_eq!(OLD.cli, "hangar");
+        assert_eq!(var!("SOCKET"), "RUSTERM_SOCKET");
+        assert_eq!(APP_PREVIEW, "Rusterm Preview");
+        assert_eq!(HOME_DIR, ".rusterm");
+        assert_eq!(BUNDLE_ID_PREVIEW, "com.faberline.rusterm.preview");
     }
 }

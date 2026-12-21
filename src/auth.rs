@@ -676,7 +676,7 @@ pub fn entry() -> Option<ExitCode> {
 mod tests {
     #[test]
     fn the_keychain_service_is_pinned() {
-        assert_eq!(super::SERVICE, "com.faberline.hangar.claude-api");
+        assert_eq!(super::SERVICE, "com.faberline.rusterm.claude-api");
     }
 
     use super::*;
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn only_verified_keys_replace_previous_values_and_only_via_stdin() {
         let folder =
-            std::env::temp_dir().join(format!("hangar-fake-verify-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-fake-verify-{}", std::process::id()));
         fs::create_dir(&folder).unwrap();
         let script = folder.join("http");
         fs::write(
@@ -781,16 +781,16 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
 
     #[test]
     fn preview_tabs_without_rush_find_their_own_cli_first() {
-        let home = std::env::temp_dir().join(format!("hangar-preview-bin-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("rusterm-preview-bin-{}", std::process::id()));
         fs::create_dir(&home).unwrap();
         let mut opts = SpawnOptions::new("/bin/zsh", "/").env("PATH", "/a:/b");
         link_preview_cli(&home, &mut opts).unwrap();
         link_preview_cli(&home, &mut opts).unwrap();
-        let bin = home.join(".hangar/preview-bin");
+        let bin = home.join(".rusterm/preview-bin");
         let (_, path) = opts.env.iter().rfind(|(k, _)| k == "PATH").unwrap();
         let dirs: Vec<_> = std::env::split_paths(path).collect();
         assert_eq!(dirs, [bin.clone(), "/a".into(), "/b".into()]);
-        for name in ["hangar", "hangar-preview"] {
+        for name in ["rusterm", "rusterm-preview"] {
             assert_eq!(
                 fs::canonicalize(bin.join(name)).unwrap(),
                 fs::canonicalize(std::env::current_exe().unwrap()).unwrap()
@@ -841,13 +841,14 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
             "ANTHROPIC_SMALL_FAST_MODEL",
             "CLAUDE_CODE_USE_GATEWAY",
         ];
-        if std::env::var_os("HANGAR_CLEAN_ENV_CHILD").is_none() {
-            let dir = std::env::temp_dir().join(format!("hangar-clean-env-{}", std::process::id()));
+        if std::env::var_os("RUSTERM_CLEAN_ENV_CHILD").is_none() {
+            let dir =
+                std::env::temp_dir().join(format!("rusterm-clean-env-{}", std::process::id()));
             fs::create_dir(&dir).unwrap();
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             cmd.env_clear()
                 .env("HOME", &dir)
-                .env("HANGAR_CLEAN_ENV_CHILD", "yes")
+                .env("RUSTERM_CLEAN_ENV_CHILD", "yes")
                 .env("PATH", "/usr/bin:/bin")
                 .envs(NAMES.map(|name| (name, "fixture")));
             if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
@@ -895,7 +896,7 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
 
     #[test]
     fn a_profile_folder_is_private_again_and_belongs_to_the_user() {
-        let root = std::env::temp_dir().join(format!("hangar-private-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rusterm-private-{}", std::process::id()));
         let dir = root.join("profile");
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -917,7 +918,7 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
 
     #[test]
     fn a_key_is_given_only_for_a_profile_that_is_still_listed() {
-        let home = std::env::temp_dir().join(format!("hangar-listed-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("rusterm-listed-{}", std::process::id()));
         let id = sample(AuthSource::ApiKey).profile_id;
         assert!(!profile_listed(&home, &id), "no list");
         let data = home
@@ -944,13 +945,13 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
     #[test]
     fn isolated_environment_and_login_commands() {
         // Never mutate process-wide HOME in a parallel test or read a real Keychain item.
-        if std::env::var_os("HANGAR_AUTH_TEST_CHILD").is_none() {
-            let dir = std::env::temp_dir().join(format!("hangar-auth-env-{}", std::process::id()));
+        if std::env::var_os("RUSTERM_AUTH_TEST_CHILD").is_none() {
+            let dir = std::env::temp_dir().join(format!("rusterm-auth-env-{}", std::process::id()));
             fs::create_dir(&dir).unwrap();
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             cmd.env_clear()
                 .env("HOME", &dir)
-                .env("HANGAR_AUTH_TEST_CHILD", "yes")
+                .env("RUSTERM_AUTH_TEST_CHILD", "yes")
                 .env("PATH", "/usr/bin:/bin");
             if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
                 cmd.env("LLVM_PROFILE_FILE", profile);
@@ -975,7 +976,7 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("hangar-auth-env-"));
+            .starts_with("rusterm-auth-env-"));
         let bin = dir.join(".local/bin/claude");
         assert!(!bin.exists());
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
@@ -1035,7 +1036,7 @@ mod link_tests {
     use std::os::unix::fs::MetadataExt;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hangar-link-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rusterm-link-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         dir
@@ -1050,9 +1051,9 @@ mod link_tests {
         for round in 0..200 {
             let bin = dir.join(round.to_string());
             fs::create_dir(&bin).unwrap();
-            // Every second round starts with the link of an older Hangar.
+            // Every second round starts with the link of an older Rusterm.
             if round % 2 == 1 {
-                symlink("/old/hangar", bin.join("claude")).unwrap();
+                symlink("/old/rusterm", bin.join("claude")).unwrap();
             }
             let gate = std::sync::Barrier::new(8);
             std::thread::scope(|scope| {
@@ -1097,9 +1098,9 @@ mod link_tests {
             fs::read_to_string(dir.join("claude")).unwrap(),
             "a program of the user"
         );
-        let link = link_cli(&dir, "hangar").unwrap();
+        let link = link_cli(&dir, "rusterm").unwrap();
         let first = fs::symlink_metadata(&link).unwrap().ino();
-        link_cli(&dir, "hangar").unwrap();
+        link_cli(&dir, "rusterm").unwrap();
         assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), first);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();

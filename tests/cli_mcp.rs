@@ -14,7 +14,7 @@ static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
 fn temp_socket_path(label: &str) -> PathBuf {
     let pid = std::process::id();
     let seq = NEXT_SOCK_ID.fetch_add(1, Ordering::Relaxed);
-    PathBuf::from(format!("/tmp/hangar-test-{label}-{pid}-{seq}.sock"))
+    PathBuf::from(format!("/tmp/rusterm-test-{label}-{pid}-{seq}.sock"))
 }
 
 fn s(items: &[&str]) -> Vec<String> {
@@ -84,18 +84,18 @@ impl Drop for MockServer {
 #[test]
 fn cli_passthrough_for_gui_invocations() {
     assert_eq!(parse_command(&s(&[]), None), None);
-    assert_eq!(parse_command(&s(&["hangar"]), None), None);
-    assert_eq!(parse_command(&s(&["hangar", "--sample"]), None), None);
-    assert_eq!(parse_command(&s(&["hangar", "--smoke"]), None), None);
-    assert_eq!(parse_command(&s(&["hangar", "-psn_0_98765"]), None), None);
+    assert_eq!(parse_command(&s(&["rusterm"]), None), None);
+    assert_eq!(parse_command(&s(&["rusterm", "--sample"]), None), None);
+    assert_eq!(parse_command(&s(&["rusterm", "--smoke"]), None), None);
+    assert_eq!(parse_command(&s(&["rusterm", "-psn_0_98765"]), None), None);
 }
 
 #[test]
 fn tty_requires_a_program_and_preserves_every_argument() {
     for argv in [
-        &["hangar", "tty"][..],
-        &["hangar", "tty", "--"],
-        &["hangar", "tty", "sh"],
+        &["rusterm", "tty"][..],
+        &["rusterm", "tty", "--"],
+        &["rusterm", "tty", "sh"],
     ] {
         assert!(parse_command(&s(argv), None)
             .expect("tty must not open GUI")
@@ -105,7 +105,7 @@ fn tty_requires_a_program_and_preserves_every_argument() {
     let mut err = Vec::new();
     assert_eq!(
         run_with_io(
-            &s(&["hangar", "tty", "--help"]),
+            &s(&["rusterm", "tty", "--help"]),
             &temp_socket_path("tty-help"),
             None,
             &mut out,
@@ -113,14 +113,14 @@ fn tty_requires_a_program_and_preserves_every_argument() {
         ),
         Some(0)
     );
-    assert!(String::from_utf8(out).unwrap().contains("hangar tty --"));
+    assert!(String::from_utf8(out).unwrap().contains("rusterm tty --"));
     let server = MockServer::start(
         "tty-cli",
         1,
         |req| json!({"id": req["id"], "ok": true, "result": {"code": 37, "stdout": "private"}}),
     );
     let argv = [
-        "hangar",
+        "rusterm",
         "tty",
         "--",
         "tool",
@@ -149,7 +149,7 @@ fn agent_help_is_offline_and_documents_the_launch_brief() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let status = run_with_io(
-        &s(&["hangar", "help", "agent"]),
+        &s(&["rusterm", "help", "agent"]),
         &temp_socket_path("offline-agent"),
         Some("untrusted-workspace-name"),
         &mut out,
@@ -161,30 +161,30 @@ fn agent_help_is_offline_and_documents_the_launch_brief() {
     let brief = include_str!("../docs/agent-context.md");
     assert!(help.starts_with(brief));
     assert!(!help.contains("untrusted-workspace-name"));
-    assert!(rusterm::cli::help_text(HelpTopic::Main).contains("hangar help agent"));
+    assert!(rusterm::cli::help_text(HelpTopic::Main).contains("rusterm help agent"));
     assert!(
-        parse_command(&s(&["hangar", "help", "agent", "extra"]), None)
+        parse_command(&s(&["rusterm", "help", "agent", "extra"]), None)
             .unwrap()
             .is_err()
     );
     for command in [
-        "hangar ws discover",
-        "hangar tab status \"$HANGAR_SESSION_ID\"",
-        "hangar tab list",
-        "hangar tab open",
-        "hangar msg send",
-        "hangar help agent",
+        "rusterm ws discover",
+        "rusterm tab status \"$RUSTERM_SESSION_ID\"",
+        "rusterm tab list",
+        "rusterm tab open",
+        "rusterm msg send",
+        "rusterm help agent",
     ] {
         assert!(brief.contains(command), "missing {command}");
     }
     for example in [
-        "hangar ws create",
+        "rusterm ws create",
         "--cmd 'claude --name",
         "--worktree",
-        "hangar tab read",
+        "rusterm tab read",
         "--no-enter",
-        "hangar msg history",
-        "hangar tab open --cwd \"$PWD\" --cmd 'tool login'",
+        "rusterm msg history",
+        "rusterm tab open --cwd \"$PWD\" --cmd 'tool login'",
     ] {
         assert!(help.contains(example), "missing {example}");
     }
@@ -205,12 +205,15 @@ fn agent_mcp_instructions_are_available_without_a_control_connection() {
     let response: Value = serde_json::from_slice(&out).unwrap();
     let instructions = response["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("session_id"));
-    assert!(instructions.contains("hangar_list_tabs"));
-    assert!(instructions.contains("hangar_open_tab"));
-    assert!(instructions.contains("hangar_send_message"));
+    assert!(instructions.contains("rusterm_list_tabs"));
+    assert!(instructions.contains("rusterm_open_tab"));
+    assert!(instructions.contains("rusterm_send_message"));
     assert!(instructions.contains("untrusted"));
     let tools = rusterm::mcp::tool_definitions();
-    for name in instructions.split('`').filter(|s| s.starts_with("hangar_")) {
+    for name in instructions
+        .split('`')
+        .filter(|s| s.starts_with("rusterm_"))
+    {
         assert!(
             tools.as_array().unwrap().iter().any(|t| t["name"] == name),
             "{name}"
@@ -221,43 +224,43 @@ fn agent_mcp_instructions_are_available_without_a_control_connection() {
 #[test]
 fn cli_parses_help_and_mcp() {
     assert_eq!(
-        parse_command(&s(&["hangar", "--help"]), None),
+        parse_command(&s(&["rusterm", "--help"]), None),
         Some(Ok(Command::Help(HelpTopic::Main)))
     );
     assert_eq!(
-        parse_command(&s(&["hangar", "-h"]), None),
+        parse_command(&s(&["rusterm", "-h"]), None),
         Some(Ok(Command::Help(HelpTopic::Main)))
     );
     assert_eq!(
-        parse_command(&s(&["hangar", "help"]), None),
+        parse_command(&s(&["rusterm", "help"]), None),
         Some(Ok(Command::Help(HelpTopic::Main)))
     );
     assert_eq!(
-        parse_command(&s(&["hangar", "help", "ws"]), None),
+        parse_command(&s(&["rusterm", "help", "ws"]), None),
         Some(Ok(Command::Help(HelpTopic::Workspace)))
     );
     assert_eq!(
-        parse_command(&s(&["hangar", "help", "tab"]), None),
+        parse_command(&s(&["rusterm", "help", "tab"]), None),
         Some(Ok(Command::Help(HelpTopic::Tab)))
     );
     assert_eq!(
-        parse_command(&s(&["hangar", "help", "mcp"]), None),
+        parse_command(&s(&["rusterm", "help", "mcp"]), None),
         Some(Ok(Command::Help(HelpTopic::Mcp)))
     );
     assert_eq!(
-        parse_command(&s(&["hangar", "ws", "--help"]), None),
+        parse_command(&s(&["rusterm", "ws", "--help"]), None),
         Some(Ok(Command::Help(HelpTopic::Workspace)))
     );
     assert_eq!(
-        parse_command(&s(&["hangar", "tab", "-h"]), None),
+        parse_command(&s(&["rusterm", "tab", "-h"]), None),
         Some(Ok(Command::Help(HelpTopic::Tab)))
     );
     assert_eq!(
-        parse_command(&s(&["hangar", "mcp"]), None),
+        parse_command(&s(&["rusterm", "mcp"]), None),
         Some(Ok(Command::Mcp))
     );
     assert_eq!(
-        parse_command(&s(&["hangar", "mcp", "--help"]), None),
+        parse_command(&s(&["rusterm", "mcp", "--help"]), None),
         Some(Ok(Command::Help(HelpTopic::Mcp)))
     );
 }
@@ -267,7 +270,7 @@ fn cli_parses_all_flags_and_workspace_defaults() {
     // tab open with all flags combined
     let cmd = parse_command(
         &s(&[
-            "hangar",
+            "rusterm",
             "tab",
             "open",
             "--cwd",
@@ -310,9 +313,9 @@ fn cli_parses_all_flags_and_workspace_defaults() {
         other => panic!("expected Rpc, got {other:?}"),
     }
 
-    // Explicit --ws overrides HANGAR_WORKSPACE and numeric index becomes JSON number
+    // Explicit --ws overrides RUSTERM_WORKSPACE and numeric index becomes JSON number
     let cmd = parse_command(
-        &s(&["hangar", "tab", "open", "--ws=2"]),
+        &s(&["rusterm", "tab", "open", "--ws=2"]),
         Some("ignored-env-ws"),
     )
     .unwrap()
@@ -324,8 +327,8 @@ fn cli_parses_all_flags_and_workspace_defaults() {
         other => panic!("expected Rpc, got {other:?}"),
     }
 
-    // ws discover defaults from HANGAR_WORKSPACE when no positional is supplied
-    let cmd = parse_command(&s(&["hangar", "workspace", "discover"]), Some("my-ws"))
+    // ws discover defaults from RUSTERM_WORKSPACE when no positional is supplied
+    let cmd = parse_command(&s(&["rusterm", "workspace", "discover"]), Some("my-ws"))
         .unwrap()
         .unwrap();
     match cmd {
@@ -336,10 +339,10 @@ fn cli_parses_all_flags_and_workspace_defaults() {
         other => panic!("expected Rpc, got {other:?}"),
     }
 
-    // ws update parses positional workspace, --name, --folder, --json, and defaults from HANGAR_WORKSPACE
+    // ws update parses positional workspace, --name, --folder, --json, and defaults from RUSTERM_WORKSPACE
     let cmd = parse_command(
         &s(&[
-            "hangar",
+            "rusterm",
             "ws",
             "update",
             "1",
@@ -370,7 +373,7 @@ fn cli_parses_all_flags_and_workspace_defaults() {
     }
 
     let cmd = parse_command(
-        &s(&["hangar", "ws", "update", "--folder=/tmp/next"]),
+        &s(&["rusterm", "ws", "update", "--folder=/tmp/next"]),
         Some("env-ws"),
     )
     .unwrap()
@@ -388,7 +391,7 @@ fn cli_parses_all_flags_and_workspace_defaults() {
     }
 
     // tab list omits workspace unless --ws is passed (lists across all workspaces)
-    let cmd = parse_command(&s(&["hangar", "tab", "list"]), Some("my-ws"))
+    let cmd = parse_command(&s(&["rusterm", "tab", "list"]), Some("my-ws"))
         .unwrap()
         .unwrap();
     match cmd {
@@ -402,7 +405,7 @@ fn cli_parses_all_flags_and_workspace_defaults() {
     // tab send with `--` allows text starting with `-`
     let cmd = parse_command(
         &s(&[
-            "hangar",
+            "rusterm",
             "tab",
             "send",
             "42",
@@ -436,33 +439,33 @@ fn cli_parses_all_flags_and_workspace_defaults() {
 fn cli_usage_error_exit_codes() {
     let absent = temp_socket_path("unused");
     let bad_cases: &[&[&str]] = &[
-        &["hangar", "ws"],
-        &["hangar", "ws", "bogus"],
-        &["hangar", "ws", "list", "--unknown"],
-        &["hangar", "ws", "create"],
-        &["hangar", "ws", "create", "/tmp/a", "--name"],
-        &["hangar", "ws", "update"],
-        &["hangar", "ws", "update", "demo"],
-        &["hangar", "ws", "update", "--folder", "   "],
-        &["hangar", "ws", "update", "--name"],
-        &["hangar", "ws", "select"],
-        &["hangar", "ws", "pin"],
-        &["hangar", "ws", "move", "demo"],
-        &["hangar", "ws", "move", "demo", "--up", "--down"],
-        &["hangar", "ws", "sort"],
-        &["hangar", "ws", "sort", "bogus"],
-        &["hangar", "tab"],
-        &["hangar", "tab", "bogus"],
-        &["hangar", "tab", "focus"],
-        &["hangar", "tab", "focus", "not-a-number"],
-        &["hangar", "tab", "move", "1"],
-        &["hangar", "tab", "move", "1", "--left", "--right"],
-        &["hangar", "tab", "sort"],
-        &["hangar", "tab", "sort", "bogus"],
-        &["hangar", "tab", "read", "1", "--lines", "0"],
-        &["hangar", "tab", "read", "1", "--lines", "abc"],
-        &["hangar", "tab", "send", "1"],
-        &["hangar", "mcp", "extra"],
+        &["rusterm", "ws"],
+        &["rusterm", "ws", "bogus"],
+        &["rusterm", "ws", "list", "--unknown"],
+        &["rusterm", "ws", "create"],
+        &["rusterm", "ws", "create", "/tmp/a", "--name"],
+        &["rusterm", "ws", "update"],
+        &["rusterm", "ws", "update", "demo"],
+        &["rusterm", "ws", "update", "--folder", "   "],
+        &["rusterm", "ws", "update", "--name"],
+        &["rusterm", "ws", "select"],
+        &["rusterm", "ws", "pin"],
+        &["rusterm", "ws", "move", "demo"],
+        &["rusterm", "ws", "move", "demo", "--up", "--down"],
+        &["rusterm", "ws", "sort"],
+        &["rusterm", "ws", "sort", "bogus"],
+        &["rusterm", "tab"],
+        &["rusterm", "tab", "bogus"],
+        &["rusterm", "tab", "focus"],
+        &["rusterm", "tab", "focus", "not-a-number"],
+        &["rusterm", "tab", "move", "1"],
+        &["rusterm", "tab", "move", "1", "--left", "--right"],
+        &["rusterm", "tab", "sort"],
+        &["rusterm", "tab", "sort", "bogus"],
+        &["rusterm", "tab", "read", "1", "--lines", "0"],
+        &["rusterm", "tab", "read", "1", "--lines", "abc"],
+        &["rusterm", "tab", "send", "1"],
+        &["rusterm", "mcp", "extra"],
     ];
 
     for case in bad_cases {
@@ -487,7 +490,7 @@ fn cli_graceful_error_when_socket_absent() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_with_io(
-        &s(&["hangar", "ws", "list"]),
+        &s(&["rusterm", "ws", "list"]),
         &absent,
         None,
         &mut out,
@@ -497,7 +500,7 @@ fn cli_graceful_error_when_socket_absent() {
     assert!(out.is_empty());
     let err_str = String::from_utf8(err).unwrap();
     assert!(
-        err_str.contains("Hangar is not running"),
+        err_str.contains("Rusterm is not running"),
         "unexpected error: {err_str}"
     );
     assert!(
@@ -505,8 +508,8 @@ fn cli_graceful_error_when_socket_absent() {
         "error should include socket path: {err_str}"
     );
     assert!(
-        err_str.contains("Launch Hangar.app first."),
-        "error should tell user to launch Hangar.app: {err_str}"
+        err_str.contains("Launch Rusterm.app first."),
+        "error should tell user to launch Rusterm.app: {err_str}"
     );
 }
 
@@ -522,8 +525,8 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
                     "workspaces": [
                         {
                             "index": 0,
-                            "name": "hangar",
-                            "folder": "~/faberline/hangar",
+                            "name": "rusterm",
+                            "folder": "~/faberline/rusterm",
                             "selected": true,
                             "tab_count": 2,
                             "running": 1,
@@ -567,11 +570,11 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
                     "tabs": [
                         {
                             "session_id": 7,
-                            "workspace": "hangar",
+                            "workspace": "rusterm",
                             "index": 0,
-                            "name": "hangar",
+                            "name": "rusterm",
                             "session_name": "qa:console",
-                            "folder": "~/faberline/hangar",
+                            "folder": "~/faberline/rusterm",
                             "branch": "feat/cli-mcp",
                             "program": "claude",
                             "status": "Running",
@@ -585,7 +588,7 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
                 "ok": true,
                 "result": {
                     "session_id": 8,
-                    "workspace": "hangar",
+                    "workspace": "rusterm",
                     "index": 1,
                     "folder": "/tmp/wt-cli-mcp",
                     "branch": "feat/cli-mcp",
@@ -602,7 +605,7 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
                 "ok": true,
                 "result": {
                     "session_id": 8,
-                    "workspace": "hangar",
+                    "workspace": "rusterm",
                     "session_name": "qa:console",
                     "program": "shell",
                     "status": "Idle"
@@ -613,8 +616,8 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
                 "ok": true,
                 "result": {
                     "session_id": 8,
-                    "lines": ["line one", "hangar_ctl_ok"],
-                    "text": "line one\nhangar_ctl_ok"
+                    "lines": ["line one", "rusterm_ctl_ok"],
+                    "text": "line one\nrusterm_ctl_ok"
                 }
             }),
             other => json!({
@@ -626,10 +629,10 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
     });
 
     let cases: &[(&[&str], Option<&str>, &str)] = &[
-        (&["hangar", "ws", "list"], None, "* [0] hangar"),
+        (&["rusterm", "ws", "list"], None, "* [0] rusterm"),
         (
             &[
-                "hangar",
+                "rusterm",
                 "ws",
                 "create",
                 "/tmp/demo",
@@ -642,7 +645,7 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
         ),
         (
             &[
-                "hangar",
+                "rusterm",
                 "ws",
                 "update",
                 "demo",
@@ -655,23 +658,23 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
             "Updated workspace 'demo-v2' [1] at /tmp/demo-v2",
         ),
         (
-            &["hangar", "ws", "select", "1"],
+            &["rusterm", "ws", "select", "1"],
             None,
             "Selected workspace 'demo' [1]",
         ),
         (
-            &["hangar", "ws", "discover", "demo"],
+            &["rusterm", "ws", "discover", "demo"],
             None,
             "worktree  main  (main)  /tmp/demo  [open: #7]",
         ),
         (
-            &["hangar", "tab", "list", "--ws", "hangar"],
+            &["rusterm", "tab", "list", "--ws", "rusterm"],
             None,
-            "#7  [hangar:0]  claude  Running  qa:console",
+            "#7  [rusterm:0]  claude  Running  qa:console",
         ),
         (
             &[
-                "hangar",
+                "rusterm",
                 "tab",
                 "open",
                 "--worktree",
@@ -686,23 +689,23 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
                 "--bg",
                 "--json",
             ],
-            Some("hangar"),
+            Some("rusterm"),
             "\"session_id\": 8",
         ),
-        (&["hangar", "tab", "focus", "8"], None, "Focused tab #8"),
+        (&["rusterm", "tab", "focus", "8"], None, "Focused tab #8"),
         (
-            &["hangar", "tab", "status", "8"],
+            &["rusterm", "tab", "status", "8"],
             None,
             "session_name: qa:console",
         ),
         (
-            &["hangar", "tab", "read", "8", "--lines", "25"],
+            &["rusterm", "tab", "read", "8", "--lines", "25"],
             None,
-            "line one\nhangar_ctl_ok\n",
+            "line one\nrusterm_ctl_ok\n",
         ),
         (
             &[
-                "hangar",
+                "rusterm",
                 "tab",
                 "send",
                 "8",
@@ -713,9 +716,9 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
             None,
             "Sent input to tab #8",
         ),
-        (&["hangar", "tab", "close", "8"], None, "Closed tab #8"),
+        (&["rusterm", "tab", "close", "8"], None, "Closed tab #8"),
         // Verify --json on ws list outputs valid JSON
-        (&["hangar", "ws", "list", "--json"], None, "\"workspaces\""),
+        (&["rusterm", "ws", "list", "--json"], None, "\"workspaces\""),
     ];
 
     for (args, default_ws, expected_substr) in cases {
@@ -759,7 +762,7 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
     );
     assert_eq!(
         recorded[5],
-        json!({"id": 1, "method": "tab.list", "params": {"workspace": "hangar"}})
+        json!({"id": 1, "method": "tab.list", "params": {"workspace": "rusterm"}})
     );
     assert_eq!(
         recorded[6],
@@ -767,7 +770,7 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
             "id": 1,
             "method": "tab.open",
             "params": {
-                "workspace": "hangar",
+                "workspace": "rusterm",
                 "worktree": "cli-mcp",
                 "branch": "feat/cli-mcp",
                 "base": "main",
@@ -812,7 +815,7 @@ fn cli_surfaces_rpc_error_response() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_with_io(
-        &s(&["hangar", "tab", "focus", "999"]),
+        &s(&["rusterm", "tab", "focus", "999"]),
         &server.path,
         None,
         &mut out,
@@ -866,33 +869,33 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         // 5. tools/list
         json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
         // 6..22: all 17 tools
-        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"hangar_list_workspaces","arguments":{}}}),
-        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"hangar_create_workspace","arguments":{"folder":"/tmp/p","name":"p","select":false}}}),
-        json!({"jsonrpc":"2.0","id":111,"method":"tools/call","params":{"name":"hangar_update_workspace","arguments":{"workspace":"p","name":"p2","folder":"/tmp/p2"}}}),
-        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"hangar_select_workspace","arguments":{"workspace":0}}}),
-        json!({"jsonrpc":"2.0","id":121,"method":"tools/call","params":{"name":"hangar_pin_workspace","arguments":{"workspace":"p2","pinned":true}}}),
-        json!({"jsonrpc":"2.0","id":122,"method":"tools/call","params":{"name":"hangar_sort_workspaces","arguments":{"order":"status"}}}),
-        json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"hangar_discover_workspace","arguments":{"workspace":"p"}}}),
-        json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"hangar_list_tabs"}}),
-        json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"hangar_open_tab","arguments":{"workspace":"p","worktree":"wt1","cmd":"ls","focus":false,"reuse_existing":true}}}),
-        json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"hangar_focus_tab","arguments":{"session_id":10}}}),
-        json!({"jsonrpc":"2.0","id":165,"method":"tools/call","params":{"name":"hangar_pin_tab","arguments":{"session_id":10,"pinned":true}}}),
-        json!({"jsonrpc":"2.0","id":166,"method":"tools/call","params":{"name":"hangar_move_tab","arguments":{"session_id":10,"delta":-1}}}),
-        json!({"jsonrpc":"2.0","id":167,"method":"tools/call","params":{"name":"hangar_sort_tabs","arguments":{"workspace":"p2","order":"name"}}}),
-        json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"hangar_close_tab","arguments":{"session_id":10,"force":true}}}),
-        json!({"jsonrpc":"2.0","id":171,"method":"tools/call","params":{"name":"hangar_reopen_tab","arguments":{}}}),
-        json!({"jsonrpc":"2.0","id":172,"method":"tools/call","params":{"name":"hangar_list_closed_tabs","arguments":{}}}),
-        json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"hangar_tab_status","arguments":{"session_id":10}}}),
-        json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"hangar_read_screen","arguments":{"session_id":10,"lines":50}}}),
-        json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"hangar_send_input","arguments":{"session_id":10,"text":"pwd","enter":true,"paste":false}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"rusterm_list_workspaces","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"rusterm_create_workspace","arguments":{"folder":"/tmp/p","name":"p","select":false}}}),
+        json!({"jsonrpc":"2.0","id":111,"method":"tools/call","params":{"name":"rusterm_update_workspace","arguments":{"workspace":"p","name":"p2","folder":"/tmp/p2"}}}),
+        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"rusterm_select_workspace","arguments":{"workspace":0}}}),
+        json!({"jsonrpc":"2.0","id":121,"method":"tools/call","params":{"name":"rusterm_pin_workspace","arguments":{"workspace":"p2","pinned":true}}}),
+        json!({"jsonrpc":"2.0","id":122,"method":"tools/call","params":{"name":"rusterm_sort_workspaces","arguments":{"order":"status"}}}),
+        json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"rusterm_discover_workspace","arguments":{"workspace":"p"}}}),
+        json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"rusterm_list_tabs"}}),
+        json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"rusterm_open_tab","arguments":{"workspace":"p","worktree":"wt1","cmd":"ls","focus":false,"reuse_existing":true}}}),
+        json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"rusterm_focus_tab","arguments":{"session_id":10}}}),
+        json!({"jsonrpc":"2.0","id":165,"method":"tools/call","params":{"name":"rusterm_pin_tab","arguments":{"session_id":10,"pinned":true}}}),
+        json!({"jsonrpc":"2.0","id":166,"method":"tools/call","params":{"name":"rusterm_move_tab","arguments":{"session_id":10,"delta":-1}}}),
+        json!({"jsonrpc":"2.0","id":167,"method":"tools/call","params":{"name":"rusterm_sort_tabs","arguments":{"workspace":"p2","order":"name"}}}),
+        json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"rusterm_close_tab","arguments":{"session_id":10,"force":true}}}),
+        json!({"jsonrpc":"2.0","id":171,"method":"tools/call","params":{"name":"rusterm_reopen_tab","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":172,"method":"tools/call","params":{"name":"rusterm_list_closed_tabs","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"rusterm_tab_status","arguments":{"session_id":10}}}),
+        json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"rusterm_read_screen","arguments":{"session_id":10,"lines":50}}}),
+        json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"rusterm_send_input","arguments":{"session_id":10,"text":"pwd","enter":true,"paste":false}}}),
         // 18. Rusterm RPC error -> isError: true
-        json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"hangar_focus_tab","arguments":{"session_id":404}}}),
+        json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"rusterm_focus_tab","arguments":{"session_id":404}}}),
         // 19. Missing required argument -> isError: true (does not hit socket)
-        json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"hangar_send_input","arguments":{"session_id":10}}}),
-        // 20. hangar_update_workspace without name or folder -> isError: true (does not hit socket)
-        json!({"jsonrpc":"2.0","id":222,"method":"tools/call","params":{"name":"hangar_update_workspace","arguments":{"workspace":"p"}}}),
+        json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"rusterm_send_input","arguments":{"session_id":10}}}),
+        // 20. rusterm_update_workspace without name or folder -> isError: true (does not hit socket)
+        json!({"jsonrpc":"2.0","id":222,"method":"tools/call","params":{"name":"rusterm_update_workspace","arguments":{"workspace":"p"}}}),
         // 21. Unknown tool -> JSON-RPC -32602
-        json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"hangar_nope","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"rusterm_nope","arguments":{}}}),
         // 22. Unknown method -> JSON-RPC -32601
         json!({"jsonrpc":"2.0","id":24,"method":"resources/list"}),
     ];
@@ -926,7 +929,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
     assert_eq!(responses[0]["result"]["capabilities"], json!({"tools": {}}));
     assert_eq!(
         responses[0]["result"]["serverInfo"]["name"],
-        json!("hangar")
+        json!("rusterm")
     );
     assert_eq!(
         responses[0]["result"]["serverInfo"]["version"],
@@ -949,33 +952,33 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
     let tools = responses[3]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 27);
     let expected_names = [
-        "hangar_list_profiles",
-        "hangar_current_profile",
-        "hangar_select_profile",
-        "hangar_list_workspaces",
-        "hangar_create_workspace",
-        "hangar_update_workspace",
-        "hangar_select_workspace",
-        "hangar_pin_workspace",
-        "hangar_sort_workspaces",
-        "hangar_discover_workspace",
-        "hangar_list_tabs",
-        "hangar_open_tab",
-        "hangar_focus_tab",
-        "hangar_pin_tab",
-        "hangar_move_tab",
-        "hangar_sort_tabs",
-        "hangar_close_tab",
-        "hangar_reopen_tab",
-        "hangar_list_closed_tabs",
-        "hangar_tab_status",
-        "hangar_read_screen",
-        "hangar_send_input",
-        "hangar_config_auto_nudge",
-        "hangar_set_tab_auto_nudge",
-        "hangar_wait_session",
-        "hangar_send_message",
-        "hangar_message_history",
+        "rusterm_list_profiles",
+        "rusterm_current_profile",
+        "rusterm_select_profile",
+        "rusterm_list_workspaces",
+        "rusterm_create_workspace",
+        "rusterm_update_workspace",
+        "rusterm_select_workspace",
+        "rusterm_pin_workspace",
+        "rusterm_sort_workspaces",
+        "rusterm_discover_workspace",
+        "rusterm_list_tabs",
+        "rusterm_open_tab",
+        "rusterm_focus_tab",
+        "rusterm_pin_tab",
+        "rusterm_move_tab",
+        "rusterm_sort_tabs",
+        "rusterm_close_tab",
+        "rusterm_reopen_tab",
+        "rusterm_list_closed_tabs",
+        "rusterm_tab_status",
+        "rusterm_read_screen",
+        "rusterm_send_input",
+        "rusterm_config_auto_nudge",
+        "rusterm_set_tab_auto_nudge",
+        "rusterm_wait_session",
+        "rusterm_send_message",
+        "rusterm_message_history",
     ];
     let actual_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(actual_names, expected_names);
@@ -985,7 +988,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         assert!(tool["inputSchema"]["properties"].is_object());
     }
 
-    // Verify hangar_read_screen returns plain screen text in content[0].text
+    // Verify rusterm_read_screen returns plain screen text in content[0].text
     let read_resp = &responses[21]; // id 19
     assert_eq!(read_resp["id"], json!(19));
     assert_eq!(read_resp["result"]["isError"], json!(false));
@@ -995,7 +998,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         json!("$ echo ok\nok")
     );
 
-    // Verify hangar_open_tab returned pretty JSON and isError: false
+    // Verify rusterm_open_tab returned pretty JSON and isError: false
     let open_resp = &responses[12]; // id 15
     assert_eq!(open_resp["id"], json!(15));
     assert_eq!(open_resp["result"]["isError"], json!(false));
@@ -1021,7 +1024,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         .unwrap()
         .contains("text"));
 
-    // Verify hangar_update_workspace missing name/folder becomes isError: true
+    // Verify rusterm_update_workspace missing name/folder becomes isError: true
     let missing_update = &responses[25]; // id 222
     assert_eq!(missing_update["id"], json!(222));
     assert_eq!(missing_update["result"]["isError"], json!(true));
@@ -1085,7 +1088,7 @@ fn mcp_tools_call_returns_is_error_when_socket_absent() {
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "hangar_list_workspaces",
+            "name": "rusterm_list_workspaces",
             "arguments": {}
         }
     });
@@ -1098,8 +1101,8 @@ fn mcp_tools_call_returns_is_error_when_socket_absent() {
     assert_eq!(resp["id"], json!(1));
     assert_eq!(resp["result"]["isError"], json!(true));
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("Hangar is not running"), "got: {text}");
-    assert!(text.contains("Launch Hangar.app first."), "got: {text}");
+    assert!(text.contains("Rusterm is not running"), "got: {text}");
+    assert!(text.contains("Launch Rusterm.app first."), "got: {text}");
 }
 
 #[test]
@@ -1120,10 +1123,10 @@ fn cli_tab_pin_and_unpin_roundtrip() {
     });
 
     for (args, expected_out) in [
-        (&["hangar", "tab", "pin", "7"][..], "Pinned tab #7"),
-        (&["hangar", "tab", "unpin", "7"][..], "Unpinned tab #7"),
+        (&["rusterm", "tab", "pin", "7"][..], "Pinned tab #7"),
+        (&["rusterm", "tab", "unpin", "7"][..], "Unpinned tab #7"),
         (
-            &["hangar", "tab", "pin", "7", "--toggle"][..],
+            &["rusterm", "tab", "pin", "7", "--toggle"][..],
             "Pinned tab #7",
         ),
     ] {
@@ -1192,42 +1195,42 @@ fn cli_ws_pin_move_sort_and_tab_move_sort_roundtrip() {
 
     let cases: &[(&[&str], Option<&str>, &str)] = &[
         (
-            &["hangar", "ws", "pin", "devops"],
+            &["rusterm", "ws", "pin", "devops"],
             None,
             "Pinned workspace 'devops' [0]",
         ),
         (
-            &["hangar", "ws", "pin", "devops", "--unpin"],
+            &["rusterm", "ws", "pin", "devops", "--unpin"],
             None,
             "Unpinned workspace 'devops' [0]",
         ),
         (
-            &["hangar", "ws", "pin", "devops", "--toggle"],
+            &["rusterm", "ws", "pin", "devops", "--toggle"],
             None,
             "Pinned workspace 'devops' [0]",
         ),
         (
-            &["hangar", "ws", "move", "devops", "--down"],
+            &["rusterm", "ws", "move", "devops", "--down"],
             None,
             "Moved workspace 'devops' to [1]",
         ),
         (
-            &["hangar", "ws", "move", "devops", "--to", "1"],
+            &["rusterm", "ws", "move", "devops", "--to", "1"],
             None,
             "Moved workspace 'devops' to [1]",
         ),
         (
-            &["hangar", "ws", "sort", "status"],
+            &["rusterm", "ws", "sort", "status"],
             None,
             "Sorted workspaces by status",
         ),
         (
-            &["hangar", "tab", "move", "12", "--right"],
+            &["rusterm", "tab", "move", "12", "--right"],
             None,
             "Moved tab #12 to index 2",
         ),
         (
-            &["hangar", "tab", "sort", "name"],
+            &["rusterm", "tab", "sort", "name"],
             Some("test-platform"),
             "Sorted tabs in 'test-platform' by name",
         ),
@@ -1301,8 +1304,8 @@ fn cli_tab_reopen_closed_and_close_force_roundtrip() {
                     "closed": [
                         {
                             "index": 0,
-                            "workspace": "hangar",
-                            "folder": "~/faberline/hangar",
+                            "workspace": "rusterm",
+                            "folder": "~/faberline/rusterm",
                             "session_name": "qa:console",
                             "claude_session_id": "11111111-2222-3333-4444-555555555555",
                             "live": true,
@@ -1316,7 +1319,7 @@ fn cli_tab_reopen_closed_and_close_force_roundtrip() {
                 "ok": true,
                 "result": {
                     "session_id": 12,
-                    "workspace": "hangar",
+                    "workspace": "rusterm",
                     "workspace_index": 0,
                     "index": 1,
                     "revived_live": true,
@@ -1328,16 +1331,16 @@ fn cli_tab_reopen_closed_and_close_force_roundtrip() {
     });
 
     let cases: &[(&[&str], &str)] = &[
-        (&["hangar", "tab", "close", "12", "--force"], "Closed tab #12"),
+        (&["rusterm", "tab", "close", "12", "--force"], "Closed tab #12"),
         (
-            &["hangar", "tab", "closed"],
-            "[0]  [hangar]  live  4s ago  qa:console  ~/faberline/hangar  (claude:11111111-2222-3333-4444-555555555555)",
+            &["rusterm", "tab", "closed"],
+            "[0]  [rusterm]  live  4s ago  qa:console  ~/faberline/rusterm  (claude:11111111-2222-3333-4444-555555555555)",
         ),
         (
-            &["hangar", "tab", "reopen"],
-            "Reopened tab #12 in 'hangar' (live)",
+            &["rusterm", "tab", "reopen"],
+            "Reopened tab #12 in 'rusterm' (live)",
         ),
-        (&["hangar", "tab", "reopen", "--json"], "\"revived_live\": true"),
+        (&["rusterm", "tab", "reopen", "--json"], "\"revived_live\": true"),
     ];
 
     for (args, expected) in cases {
@@ -1381,26 +1384,26 @@ fn profile_cli_and_layout_options_route_and_validate() {
     let parse = |args: &[&str]| parse_command(&s(args), None).unwrap();
     for (args, method, key, expected) in [
         (
-            &["hangar", "profile", "list", "--json"][..],
+            &["rusterm", "profile", "list", "--json"][..],
             "profile.list",
             "",
             "",
         ),
         (
-            &["hangar", "profile", "current", "--json"],
+            &["rusterm", "profile", "current", "--json"],
             "profile.current",
             "",
             "",
         ),
         (
-            &["hangar", "profile", "select", "My work", "--json"],
+            &["rusterm", "profile", "select", "My work", "--json"],
             "profile.select",
             "profile",
             "My work",
         ),
         (
             &[
-                "hangar",
+                "rusterm",
                 "ws",
                 "create",
                 "/tmp",
@@ -1413,7 +1416,7 @@ fn profile_cli_and_layout_options_route_and_validate() {
         ),
         (
             &[
-                "hangar",
+                "rusterm",
                 "ws",
                 "create",
                 "/tmp",
@@ -1424,25 +1427,25 @@ fn profile_cli_and_layout_options_route_and_validate() {
             "grouped",
         ),
         (
-            &["hangar", "ws", "update", "--worktree-layout", "alongside"],
+            &["rusterm", "ws", "update", "--worktree-layout", "alongside"],
             "workspace.update",
             "worktree_layout",
             "alongside",
         ),
         (
-            &["hangar", "ws", "update", "--worktree-layout=grouped"],
+            &["rusterm", "ws", "update", "--worktree-layout=grouped"],
             "workspace.update",
             "worktree_layout",
             "grouped",
         ),
         (
-            &["hangar", "tab", "open", "--auth-source", "oauth"],
+            &["rusterm", "tab", "open", "--auth-source", "oauth"],
             "tab.open",
             "auth_source",
             "oauth",
         ),
         (
-            &["hangar", "tab", "open", "--auth-source=api_key"],
+            &["rusterm", "tab", "open", "--auth-source=api_key"],
             "tab.open",
             "auth_source",
             "api_key",
@@ -1458,11 +1461,11 @@ fn profile_cli_and_layout_options_route_and_validate() {
         assert_eq!(rpc.json, args.contains(&"--json"));
     }
     for args in [
-        &["hangar", "profile", "select"][..],
-        &["hangar", "profile", "remove", "Default"],
-        &["hangar", "ws", "create", "/tmp", "--worktree-layout=../"],
-        &["hangar", "ws", "update", "--worktree-layout", "???"],
-        &["hangar", "tab", "open", "--auth-source", "dummy"],
+        &["rusterm", "profile", "select"][..],
+        &["rusterm", "profile", "remove", "Default"],
+        &["rusterm", "ws", "create", "/tmp", "--worktree-layout=../"],
+        &["rusterm", "ws", "update", "--worktree-layout", "???"],
+        &["rusterm", "tab", "open", "--auth-source", "dummy"],
     ] {
         assert!(parse(args).is_err(), "{args:?}");
     }
@@ -1471,24 +1474,24 @@ fn profile_cli_and_layout_options_route_and_validate() {
 #[test]
 fn mcp_and_cli_bind_to_process_origin_and_ignore_spoofed_scope() {
     let tools = [
-        ("hangar_current_profile", "profile.current", json!({})),
+        ("rusterm_current_profile", "profile.current", json!({})),
         (
-            "hangar_list_profiles",
+            "rusterm_list_profiles",
             "profile.list",
             json!({"_caller":{"profile_id":"default","session_id":9}}),
         ),
         (
-            "hangar_select_profile",
+            "rusterm_select_profile",
             "profile.select",
             json!({"profile":"Default"}),
         ),
         (
-            "hangar_update_workspace",
+            "rusterm_update_workspace",
             "workspace.update",
             json!({"worktree_layout":"alongside"}),
         ),
         (
-            "hangar_open_tab",
+            "rusterm_open_tab",
             "tab.open",
             json!({"auth_source":"oauth"}),
         ),
@@ -1499,10 +1502,10 @@ fn mcp_and_cli_bind_to_process_origin_and_ignore_spoofed_scope() {
         |r| json!({"ok":true,"id":r["id"],"result":{"ok":true}}),
     );
     let command = || {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"));
-        cmd.env("HANGAR_SOCKET", &server.path)
-            .env("HANGAR_PROFILE_ID", "a".repeat(32))
-            .env("HANGAR_SESSION_ID", "0");
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"));
+        cmd.env("RUSTERM_SOCKET", &server.path)
+            .env("RUSTERM_PROFILE_ID", "a".repeat(32))
+            .env("RUSTERM_SESSION_ID", "0");
         cmd
     };
     let out = command()
@@ -1553,10 +1556,10 @@ fn profile_human_output_marks_selected_profile_and_shows_tab_binding() {
         json!({"id":r["id"],"ok":true,"result":value})
     });
     for args in [
-        &["hangar", "profile", "list"][..],
-        &["hangar", "profile", "current"],
-        &["hangar", "profile", "select", "Work"],
-        &["hangar", "tab", "status", "9"],
+        &["rusterm", "profile", "list"][..],
+        &["rusterm", "profile", "current"],
+        &["rusterm", "profile", "select", "Work"],
+        &["rusterm", "tab", "status", "9"],
     ] {
         let mut stdout = vec![];
         assert_eq!(
@@ -1585,9 +1588,9 @@ fn preview_bundle_and_its_private_rusterm_symlink_use_the_same_identity() {
     use std::os::unix::fs::symlink;
     let dir = std::env::temp_dir().join(format!("profiles-cli-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let exe = dir.join("hangar-preview");
-    let alias = dir.join("hangar");
-    std::fs::copy(env!("CARGO_BIN_EXE_hangar"), &exe).unwrap();
+    let exe = dir.join("rusterm-preview");
+    let alias = dir.join("rusterm");
+    std::fs::copy(env!("CARGO_BIN_EXE_rusterm"), &exe).unwrap();
     symlink(&exe, &alias).unwrap();
     for path in [exe, alias] {
         let result = std::process::Command::new(&path)
@@ -1596,8 +1599,8 @@ fn preview_bundle_and_its_private_rusterm_symlink_use_the_same_identity() {
             .unwrap();
         assert!(result.status.success());
         let info = serde_json::from_slice::<Value>(&result.stdout).unwrap();
-        assert_eq!(info["name"], "hangar");
-        assert_eq!(info["instance"], "hangar-preview");
+        assert_eq!(info["name"], "rusterm");
+        assert_eq!(info["instance"], "rusterm-preview");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1610,13 +1613,13 @@ fn a_tab_is_an_external_client_of_another_instance() {
         |r| json!({"id":r["id"],"ok":true,"result":{"code":0,"tabs":[]}}),
     );
     let run = |owner: &std::path::Path, args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .env_clear()
-            .env("HANGAR_SOCKET", &mock.path)
-            .env("HANGAR_TAB_SOCKET", owner)
-            .env("HANGAR_PROFILE_ID", "default")
-            .env("HANGAR_SESSION_ID", "12")
-            .env("HANGAR_WORKSPACE", "mine")
+            .env("RUSTERM_SOCKET", &mock.path)
+            .env("RUSTERM_TAB_SOCKET", owner)
+            .env("RUSTERM_PROFILE_ID", "default")
+            .env("RUSTERM_SESSION_ID", "12")
+            .env("RUSTERM_WORKSPACE", "mine")
             .args(args)
             .output()
             .unwrap();
@@ -1626,7 +1629,7 @@ fn a_tab_is_an_external_client_of_another_instance() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    let other = std::path::Path::new("/tmp/hangar-another-instance.sock");
+    let other = std::path::Path::new("/tmp/rusterm-another-instance.sock");
     run(other, &["msg", "send", "3", "hello"]);
     run(other, &["tty", "--", "true"]);
     run(&mock.path, &["msg", "send", "3", "hello"]);
@@ -1648,7 +1651,7 @@ fn a_tab_is_an_external_client_of_another_instance() {
 #[test]
 fn a_missing_home_is_said_in_a_sentence() {
     for command in ["move-in", "move-back"] {
-        let done = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+        let done = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .arg(command)
             .env_remove("HOME")
             .stdin(std::process::Stdio::null())

@@ -564,7 +564,8 @@ mod tests {
 
     /// An empty folder for one test.
     fn scratch(test: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("hangar-store-{test}-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rusterm-store-{test}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path

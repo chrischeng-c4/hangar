@@ -85,11 +85,11 @@ fn literals(source: &str) -> Vec<(usize, String, String)> {
     found
 }
 
-/// MCP tool names and protocol fields (`hangar_…`, `hangard_protocol`) change
-/// where they are defined, with the switch of the names.
+/// MCP tool names and protocol fields (`rusterm_…`, `rustermd_protocol`) are
+/// written where they are defined.
 fn without_identifiers(value: &str) -> String {
     let mut rest = value.to_lowercase();
-    for prefix in ["hangar_", "hangard_"] {
+    for prefix in ["rusterm_", "rustermd_"] {
         rest = rest.replace(prefix, "");
     }
     rest
@@ -108,8 +108,8 @@ fn check(dir: &Path, wrong: &mut Vec<String>) {
         }
         let source = std::fs::read_to_string(&path).unwrap();
         for (line, value, before) in literals(&source) {
-            // Thread names are internal and change in Rename 9 (docs/rename.md, 2.7).
-            if !before.ends_with(".name(") && without_identifiers(&value).contains("hangar") {
+            // Thread names are internal.
+            if !before.ends_with(".name(") && without_identifiers(&value).contains("rusterm") {
                 wrong.push(format!("{}:{line}: {value:?}", path.display()));
             }
         }
@@ -132,4 +132,106 @@ fn every_name_value_is_in_the_names_module() {
     );
     wrong.sort();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The files that are about the old app: they read, move or try its
+/// installation, or test that. `names.rs` holds both sets of names.
+const ABOUT_THE_OLD_APP: [&str; 20] = [
+    "scripts/rename-code.py",
+    "scripts/try-rename.sh",
+    "src/move_in.rs",
+    "src/move_view.rs",
+    "src/move_view_tests.rs",
+    "src/names.rs",
+    "src/old_install.rs",
+    "src/old_rush.rs",
+    "src/old_rush_tests.rs",
+    "src/resume_guard_tests.rs",
+    "tests/fixtures/rename/",
+    "tests/move_in.rs",
+    "tests/names.rs",
+    "tests/old_install.rs",
+    "tests/rename_code.rs",
+    "tests/rename_compare.rs",
+    "tests/rename_recordings.rs",
+    "tests/rename_rush.rs",
+    "tests/rename_standin.rs",
+    "tests/rename_trial.rs",
+];
+
+/// What other files may say: a file and the words in it.
+const ALLOWED: &[(&str, &str)] = &[];
+
+/// The other lines of the tree that have the old name.
+fn old_names(root: &Path, dir: &str, wrong: &mut Vec<String>) {
+    let path = root.join(dir);
+    if path.is_dir() {
+        let mut inside: Vec<String> = std::fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        inside.sort();
+        for name in inside {
+            old_names(root, &format!("{dir}/{name}"), wrong);
+        }
+        return;
+    }
+    if ABOUT_THE_OLD_APP.iter().any(|about| dir.starts_with(about)) {
+        return;
+    }
+    // A picture or a font has no names.
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for (at, line) in text.lines().enumerate() {
+        let mut rest = line.to_owned();
+        for (_, words) in ALLOWED.iter().filter(|(file, _)| *file == dir) {
+            rest = rest.replace(words, "");
+        }
+        if rest.to_lowercase().contains("hangar") {
+            wrong.push(format!("{dir}:{}: {}", at + 1, line.trim()));
+        }
+    }
+}
+
+/// The rename is complete, also in comments (docs/rename.md, 2.7).
+#[test]
+fn the_old_name_is_only_where_the_old_app_is_meant() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut wrong = Vec::new();
+    for top in [
+        ".github",
+        "Cargo.lock",
+        "Cargo.toml",
+        "build.rs",
+        "docs/agent-context.md",
+        "rush.pair",
+        "scripts",
+        "src",
+        "tests",
+    ] {
+        old_names(root, top, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for (file, words) in ALLOWED {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        assert!(text.contains(words), "{file} no longer says {words:?}");
+    }
+}
+
+/// The version, the rush build and the names belong together: rush 0.7.1 is
+/// the first one that reads the new variables.
+#[test]
+fn the_version_the_rush_build_and_the_names_changed_together() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    assert_eq!(rusterm::names::CURRENT, rusterm::names::NEW);
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.1");
+    let pair = read("rush.pair");
+    assert!(pair.contains("\ntag=v0.7.1\n"), "{pair}");
+    assert!(
+        pair.contains("\ncommit=5890618e1fb2d7e28111c982e9f234eac0a18b2f\n"),
+        "{pair}"
+    );
+    assert!(read("scripts/names.sh").contains("NAMES_BUILT_PROGRAM=\"rusterm\""));
 }

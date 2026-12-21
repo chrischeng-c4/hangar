@@ -212,9 +212,9 @@ mod restart_probe_tests {
 
     fn stub(name: &str, body: &str) -> std::path::PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("hangar-probe-test-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-probe-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("hangar");
+        let path = dir.join("rusterm");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
@@ -238,7 +238,7 @@ mod restart_probe_tests {
     fn the_probe_reads_the_build_and_the_protocol_of_a_stub() {
         let path = stub(
             "reads",
-            &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'"#),
+            &format!(r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","rustermd_protocol":2}}'"#),
         );
         let built = probed(&path);
         assert_eq!(built.version, "0.6.3");
@@ -259,7 +259,7 @@ mod restart_probe_tests {
         let failing = stub(
             "fails",
             &format!(
-                r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'; exit 1"#
+                r#"echo '{{"version":"0.6.3","git_sha":"{SHA}","rustermd_protocol":2}}'; exit 1"#
             ),
         );
         assert!(probe_installed(&failing).is_none());
@@ -270,7 +270,7 @@ mod restart_probe_tests {
         let path = stub(
             "no-rush",
             &format!(
-                r#"if [ -z "$HANGAR_VERSION_SKIP_RUSH" ]; then exit 1; fi; echo '{{"version":"0.6.3","git_sha":"{SHA}","hangard_protocol":2}}'"#
+                r#"if [ -z "$RUSTERM_VERSION_SKIP_RUSH" ]; then exit 1; fi; echo '{{"version":"0.6.3","git_sha":"{SHA}","rustermd_protocol":2}}'"#
             ),
         );
         let built = probed(&path);
@@ -289,7 +289,7 @@ mod restart_probe_tests {
 
     #[test]
     fn a_missing_program_is_none() {
-        assert!(probe_installed(std::path::Path::new("/nonexistent/hangar-probe")).is_none());
+        assert!(probe_installed(std::path::Path::new("/nonexistent/rusterm-probe")).is_none());
     }
 }
 
@@ -300,7 +300,7 @@ mod version_query_tests {
     #[test]
     fn the_version_json_names_the_rustermd_protocol() {
         let json = version_json(None, 2);
-        assert_eq!(json["hangard_protocol"], 2);
+        assert_eq!(json["rustermd_protocol"], 2);
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
         assert!(json.get("git_sha").is_some());
     }

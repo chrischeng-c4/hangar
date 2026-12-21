@@ -1,4 +1,4 @@
-//! Signing of `Hangar.app` and `rush` by `scripts/bundle-app.sh`.
+//! Signing of `Rusterm.app` and `rush` by `scripts/bundle-app.sh`.
 //!
 //! No real certificate is used and no keychain is changed. Each test puts a
 //! stub `security` and a stub `codesign` first on `PATH`. The stubs log every
@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_IDENTITY: &str = "Hangar Local Signing";
-const IDENTITY_KEY: &str = "HANGAR_SIGN_IDENTITY";
+const IDENTITY_KEY: &str = "RUSTERM_SIGN_IDENTITY";
 
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -32,7 +32,7 @@ impl Scratch {
             .expect("clock is after 1970")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "hangar-signing-{tag}-{}-{nanos}",
+            "rusterm-signing-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create scratch folder");
@@ -280,7 +280,7 @@ fn printing_the_identity_never_calls_codesign() {
 
 /// A file to sign in place of an app bundle or binary.
 fn make_target(root: &Path) -> PathBuf {
-    let target = root.join("Hangar.app");
+    let target = root.join("Rusterm.app");
     fs::write(&target, b"not a real binary").expect("write target");
     target
 }

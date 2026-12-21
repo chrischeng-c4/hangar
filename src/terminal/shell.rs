@@ -140,7 +140,7 @@ mod tests {
     /// A new folder with an executable file at `name` in it.
     fn with_program(folder: &str, name: &str) -> (PathBuf, PathBuf) {
         let folder =
-            std::env::temp_dir().join(format!("hangar-shell-{}-{folder}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-shell-{}-{folder}", std::process::id()));
         let program = folder.join(name);
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         std::fs::write(&program, "").unwrap();

@@ -1699,7 +1699,7 @@ mod stop_record_tests {
         });
         write_record(&socket, &record(&process, &[])).unwrap();
         ahead(&record_path(&socket));
-        assert!(!still_ending(&socket), "a serving hangard is shut out");
+        assert!(!still_ending(&socket), "a serving rustermd is shut out");
         server.join().unwrap();
         let _ = fs::remove_file(&socket);
         // A program that outlived its rustermd.

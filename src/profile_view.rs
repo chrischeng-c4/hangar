@@ -1233,9 +1233,9 @@ mod tests {
     fn a_long_profile_id_is_shortened_in_the_path() {
         assert_eq!(
             super::shown_path("3f9a1111222233334444555566c21e99"),
-            "~/.hangar/profiles/3f9a…1e99/claude"
+            "~/.rusterm/profiles/3f9a…1e99/claude"
         );
-        assert_eq!(super::shown_path("work"), "~/.hangar/profiles/work/claude");
+        assert_eq!(super::shown_path("work"), "~/.rusterm/profiles/work/claude");
     }
 
     #[test]

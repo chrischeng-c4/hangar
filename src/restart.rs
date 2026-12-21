@@ -551,7 +551,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "hangar-restart-test-{}-{name}-{nanos}",
+            "rusterm-restart-test-{}-{name}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -659,13 +659,21 @@ mod tests {
     }
 
     #[test]
+    fn the_protocol_of_a_build_with_the_old_name_is_read() {
+        for field in ["rustermd_protocol", "hangard_protocol"] {
+            let json = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}","{field}":3}}"#);
+            assert_eq!(parse_version(&json).unwrap().protocol, Some(3), "{field}");
+        }
+    }
+
+    #[test]
     fn version_json_is_parsed_and_checked() {
-        let good = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}","hangard_protocol":2}}"#);
+        let good = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}","rustermd_protocol":2}}"#);
         assert_eq!(parse_version(&good), Some(installed(FULL_SHA, 2)));
-        let bad_sha = r#"{"version":"0.6.3","git_sha":"nothex","hangard_protocol":2}"#;
+        let bad_sha = r#"{"version":"0.6.3","git_sha":"nothex","rustermd_protocol":2}"#;
         assert_eq!(parse_version(bad_sha), None);
         let bad_version =
-            format!(r#"{{"version":"x\u001b[31m","git_sha":"{FULL_SHA}","hangard_protocol":2}}"#);
+            format!(r#"{{"version":"x\u001b[31m","git_sha":"{FULL_SHA}","rustermd_protocol":2}}"#);
         assert_eq!(parse_version(&bad_version), None);
         let no_protocol = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}"}}"#);
         assert_eq!(
@@ -677,7 +685,7 @@ mod tests {
             }),
             "an old build is known, its protocol is not"
         );
-        let zero = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}","hangard_protocol":0}}"#);
+        let zero = format!(r#"{{"version":"0.6.3","git_sha":"{FULL_SHA}","rustermd_protocol":0}}"#);
         assert_eq!(parse_version(&zero), None);
         assert_eq!(parse_version("0.6.3"), None);
     }
@@ -879,7 +887,7 @@ mod tests {
     }
 
     fn bundle_with(name: &str, exe: &str, age: Duration) -> std::path::PathBuf {
-        let bundle = scratch(name).join("Hangar.app");
+        let bundle = scratch(name).join("Rusterm.app");
         let macos = bundle.join("Contents/MacOS");
         std::fs::create_dir_all(&macos).unwrap();
         let binary = macos.join(exe);
@@ -896,11 +904,11 @@ mod tests {
 
     #[test]
     fn a_finished_install_gathers_facts_that_pass() {
-        let bundle = bundle_with("facts-ok", "hangar", Duration::from_secs(60));
+        let bundle = bundle_with("facts-ok", "rusterm", Duration::from_secs(60));
         let built = installed(FULL_SHA, 2);
         let facts = gather_install_facts(
             &bundle,
-            "hangar",
+            "rusterm",
             "0.6.3+abc1234",
             Some(&built),
             true,
@@ -913,11 +921,11 @@ mod tests {
     #[test]
     fn a_staging_file_or_a_fresh_binary_or_a_mismatch_keeps_the_install_open() {
         let built = installed(FULL_SHA, 2);
-        let staged = bundle_with("facts-staged", "hangar", Duration::from_secs(60));
-        std::fs::write(staged.join("Contents/MacOS/.hangar.tmp.123"), b"x").unwrap();
+        let staged = bundle_with("facts-staged", "rusterm", Duration::from_secs(60));
+        std::fs::write(staged.join("Contents/MacOS/.rusterm.tmp.123"), b"x").unwrap();
         let facts = gather_install_facts(
             &staged,
-            "hangar",
+            "rusterm",
             "0.6.3+abc1234",
             Some(&built),
             true,
@@ -927,10 +935,10 @@ mod tests {
         assert!(!install_complete(&facts));
         let _ = std::fs::remove_dir_all(staged.parent().unwrap());
 
-        let fresh = bundle_with("facts-fresh", "hangar", Duration::from_secs(2));
+        let fresh = bundle_with("facts-fresh", "rusterm", Duration::from_secs(2));
         let facts = gather_install_facts(
             &fresh,
-            "hangar",
+            "rusterm",
             "0.6.3+abc1234",
             Some(&built),
             true,
@@ -942,10 +950,10 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(fresh.parent().unwrap());
 
-        let mismatch = bundle_with("facts-mismatch", "hangar", Duration::from_secs(60));
+        let mismatch = bundle_with("facts-mismatch", "rusterm", Duration::from_secs(60));
         let facts = gather_install_facts(
             &mismatch,
-            "hangar",
+            "rusterm",
             "0.6.2+fff0000",
             Some(&built),
             true,
@@ -954,10 +962,10 @@ mod tests {
         assert!(!install_complete(&facts));
         let _ = std::fs::remove_dir_all(mismatch.parent().unwrap());
 
-        let unsigned = bundle_with("facts-unsigned", "hangar", Duration::from_secs(60));
+        let unsigned = bundle_with("facts-unsigned", "rusterm", Duration::from_secs(60));
         let facts = gather_install_facts(
             &unsigned,
-            "hangar",
+            "rusterm",
             "0.6.3+abc1234",
             Some(&built),
             false,
@@ -966,10 +974,10 @@ mod tests {
         assert!(!install_complete(&facts));
         let _ = std::fs::remove_dir_all(unsigned.parent().unwrap());
 
-        let no_probe = bundle_with("facts-noprobe", "hangar", Duration::from_secs(60));
+        let no_probe = bundle_with("facts-noprobe", "rusterm", Duration::from_secs(60));
         let facts = gather_install_facts(
             &no_probe,
-            "hangar",
+            "rusterm",
             "0.6.3+abc1234",
             None,
             true,
@@ -1056,7 +1064,7 @@ mod tests {
         let result = request_restart(
             w,
             || true,
-            || Err("hangard did not answer".into()),
+            || Err("rustermd did not answer".into()),
             |_| {
                 opened = true;
                 Ok(())
@@ -1064,7 +1072,7 @@ mod tests {
         );
         assert_eq!(
             result.unwrap_err(),
-            Refusal::StopFailed("hangard did not answer".into())
+            Refusal::StopFailed("rustermd did not answer".into())
         );
         assert!(!opened);
         assert_eq!(read_marker(&dir), None);
@@ -1264,8 +1272,13 @@ mod tests {
         )
         .unwrap();
         new_window_starts(&dir, "tok").unwrap();
-        let error = attach_and_check(&dir, "tok", &saved, || Err("hangard did not answer".into()));
-        assert_eq!(error, Err("hangard did not answer".into()));
+        let error = attach_and_check(
+            &dir,
+            "tok",
+            &saved,
+            || Err("rustermd did not answer".into()),
+        );
+        assert_eq!(error, Err("rustermd did not answer".into()));
         assert_eq!(read_marker(&dir).unwrap().state, State::Failed);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1314,7 +1327,7 @@ mod handoff {
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("hangar-handoff-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-handoff-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

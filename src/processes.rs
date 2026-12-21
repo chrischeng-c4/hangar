@@ -1653,7 +1653,7 @@ mod tests {
         buf.extend_from_slice(&[0u8; 5]); // padding up to offset 20
         buf.extend_from_slice(b"\0"); // argv[0] is empty, at offset 20
         buf.extend_from_slice(b"30\0");
-        buf.extend_from_slice(b"HANGAR_MARK=envmarker\0");
+        buf.extend_from_slice(b"RUSTERM_MARK=envmarker\0");
         assert_eq!(parse_procargs(&buf), Some(argv(&["", "30"])));
     }
 
@@ -1667,7 +1667,7 @@ mod tests {
         let mut child = Command::new("/bin/sleep")
             .arg0("")
             .arg("30")
-            .env("HANGAR_TEST_MARK", "envmarker123")
+            .env("RUSTERM_TEST_MARK", "envmarker123")
             .spawn()
             .expect("sleep");
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -1870,7 +1870,7 @@ mod tests {
                       s.listen(); print(s.getsockname()[1], flush=True); time.sleep(20)";
         let mut child = Command::new("/usr/bin/python3")
             .args(["-c", script, "--token", "hunter2", "url=https://u:pw@h/x"])
-            .env("HANGAR_TEST_ENV_SECRET", "envsecret")
+            .env("RUSTERM_TEST_ENV_SECRET", "envsecret")
             .stdout(Stdio::piped())
             .spawn()
             .expect("python3");

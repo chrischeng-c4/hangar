@@ -418,7 +418,7 @@ fn the_keyboard_goes_back_to_the_terminal_after_the_list() {
 
 #[test]
 fn a_status_change_out_of_view_does_not_move_the_strip() {
-    let flag = std::env::temp_dir().join(format!("hangar-strip-{}", std::process::id()));
+    let flag = std::env::temp_dir().join(format!("rusterm-strip-{}", std::process::id()));
     let _ = std::fs::remove_file(&flag);
     // The first tab ends when the file is there.
     let ends = format!(

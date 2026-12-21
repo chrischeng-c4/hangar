@@ -12,8 +12,10 @@ struct Sandbox {
 
 impl Sandbox {
     fn new(label: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("hangar-window-args-{label}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "rusterm-window-args-{label}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("home")).expect("create the test home");
         Self { root }
@@ -32,11 +34,11 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Run {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hangar"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .args(args)
             .env("HOME", self.home())
-            .env("HANGAR_SOCKET", self.control_socket())
-            .env("HANGAR_PTY_SOCKET", self.pty_socket())
+            .env("RUSTERM_SOCKET", self.control_socket())
+            .env("RUSTERM_PTY_SOCKET", self.pty_socket())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

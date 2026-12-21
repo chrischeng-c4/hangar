@@ -1092,9 +1092,9 @@ mod repair_tests {
     #[test]
     fn cargo_test_programs_are_told_apart_from_the_app() {
         assert!(is_test_program(Path::new("/t/debug/deps/tabs-0a1b")));
-        assert!(!is_test_program(Path::new("/t/debug/hangar")));
+        assert!(!is_test_program(Path::new("/t/debug/rusterm")));
         assert!(!is_test_program(Path::new(
-            "/Applications/Hangar.app/Contents/MacOS/hangar"
+            "/Applications/Rusterm.app/Contents/MacOS/rusterm"
         )));
         assert!(is_test_program(&std::env::current_exe().unwrap()));
     }
@@ -1118,15 +1118,15 @@ mod repair_tests {
     fn the_runtime_folder_is_in_application_support() {
         let dirs = RushDirs::for_home(Path::new("/Users/a"));
 
-        let root = Path::new("/Users/a/Library/Application Support/hangar/rush");
+        let root = Path::new("/Users/a/Library/Application Support/rusterm/rush");
         assert_eq!(dirs, RushDirs::under(root));
     }
 
     #[test]
     fn only_the_daemon_folder_moves_when_the_socket_path_is_too_long() {
-        // `rpc.sock` below Application Support is 49 bytes longer than home.
-        let fits = PathBuf::from(format!("/{}", "a".repeat(53)));
-        let long = PathBuf::from(format!("/{}", "a".repeat(54)));
+        // `rpc.sock` below Application Support is 50 bytes longer than home.
+        let fits = PathBuf::from(format!("/{}", "a".repeat(52)));
+        let long = PathBuf::from(format!("/{}", "a".repeat(53)));
 
         assert_eq!(socket_length(&RushDirs::for_home(&fits)), 103);
         assert!(RushDirs::for_home(&fits).daemon.starts_with(&fits));
@@ -1137,9 +1137,9 @@ mod repair_tests {
         let dirs = RushDirs::for_home(&long);
         assert_eq!(
             dirs.root,
-            long.join("Library/Application Support/hangar/rush")
+            long.join("Library/Application Support/rusterm/rush")
         );
-        assert_eq!(dirs.daemon, long.join(".hangar/rush"));
+        assert_eq!(dirs.daemon, long.join(".rusterm/rush"));
         assert!(socket_length(&dirs) <= 103);
     }
 
@@ -1350,6 +1350,69 @@ mod repair_tests {
         assert!(options.env.is_empty());
     }
 
+    /// Every folder that a tab of the old app has in its `PATH` (docs/rename.md, 2.5).
+    const OLD_TAB_PATH: &str = "/Users/a/Library/Application Support/hangar/rush/shims:\
+        /Users/a/Library/Application Support/hangar-preview/rush/shims:\
+        /Users/a/.hangar/rush/shims:/Users/a/.hangar-preview/rush/shims:\
+        /tmp/hangar-rush-501/shims:/Users/a/.hangar/profiles/3f2a/bin:\
+        /Users/a/.hangar/preview-bin:/Users/a/hangar/bin:/usr/bin";
+
+    #[test]
+    fn a_tab_opened_from_an_old_tab_has_the_whole_new_set_and_no_old_folder() {
+        let mut options = SpawnOptions::new("rush", "/");
+        inject_env(
+            &mut options,
+            7,
+            Path::new("/rt"),
+            Path::new("/rt/shims"),
+            Path::new("/usr/bin/rush"),
+            Some(OsStr::new(OLD_TAB_PATH)),
+            None,
+        );
+        let path = options.env.iter().find(|(k, _)| k == "PATH").unwrap();
+        // A folder that only has the word in its name is of the user.
+        assert_eq!(path.1, "/rt/shims:/Users/a/hangar/bin:/usr/bin");
+        for (name, value) in &options.env {
+            assert!(!name.to_string_lossy().starts_with("HANGAR_"), "{name:?}");
+            let text = value.to_string_lossy();
+            assert!(!text.contains("Support/hangar"), "{name:?}: {text}");
+        }
+        for name in ["RUSTERM_SESSION_ID", "RUSTERM_AGENT_BRIEF"] {
+            assert!(has(&options, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_fallback_tab_opened_from_an_old_tab_drops_the_old_settings() {
+        for old in [
+            "/Users/a/Library/Application Support/hangar/rush",
+            "/Users/a/Library/Application Support/hangar-preview/rush",
+            "/Users/a/.hangar/rush",
+        ] {
+            let mut options = SpawnOptions::new("rush", "/");
+            fallback_env(&mut options, &RushDirs::under("/rt"), |name| match name {
+                "CLAUDE_CODE_SHELL_PREFIX" => Some(format!("{old}/shims/rush-agent").into()),
+                "RUSH_SHIM_DIR" => Some(format!("{old}/shims").into()),
+                "RUSH_DAEMON_DIR" => Some(old.into()),
+                "PATH" => Some(OLD_TAB_PATH.into()),
+                _ => None,
+            });
+            assert_eq!(
+                options.env_remove,
+                [
+                    "CLAUDE_CODE_SHELL_PREFIX",
+                    "RUSH_SHIM_DIR",
+                    "RUSH_DAEMON_DIR"
+                ],
+                "{old}"
+            );
+            assert_eq!(
+                options.env,
+                [("PATH".into(), "/Users/a/hangar/bin:/usr/bin".into())]
+            );
+        }
+    }
+
     #[test]
     fn a_new_tab_does_not_inherit_the_old_tmp_shims_in_path() {
         let mut options = SpawnOptions::new("rush", "/");
@@ -1379,8 +1442,8 @@ mod tests {
             "/Users/someone",
             "/Users/a-rather-long-account-name-for-a-socket-path",
         ] {
-            let stable = RushDirs::for_channel(Path::new(home), "hangar");
-            let preview = RushDirs::for_channel(Path::new(home), "hangar-preview");
+            let stable = RushDirs::for_channel(Path::new(home), "rusterm");
+            let preview = RushDirs::for_channel(Path::new(home), "rusterm-preview");
             assert_ne!(stable.daemon, preview.daemon, "{home}");
             assert_ne!(stable.shims(), preview.shims(), "{home}");
             // The stable folders stay where they were.
@@ -1391,7 +1454,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = PathBuf::from(format!("/tmp/hangar-rb-{name}-{}", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/rusterm-rb-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1457,8 +1520,8 @@ mod tests {
         inject_env(
             &mut opts,
             42,
-            Path::new("/tmp/hangar-rush-501"),
-            Path::new("/tmp/hangar-rush-501/shims"),
+            Path::new("/tmp/rusterm-rush-501"),
+            Path::new("/tmp/rusterm-rush-501/shims"),
             Path::new("/usr/local/bin/rush"),
             Some(OsStr::new("/usr/bin:/bin")),
             Some(OsStr::new("/bin/zsh")),
@@ -1470,29 +1533,29 @@ mod tests {
                 .find(|(key, _)| key == k)
                 .map(|(_, v)| v.to_string_lossy().into_owned())
         };
-        assert_eq!(get("HANGAR_SESSION_ID").as_deref(), Some("42"));
-        let brief = get("HANGAR_AGENT_BRIEF").expect("Hangar provides the startup prompt");
+        assert_eq!(get("RUSTERM_SESSION_ID").as_deref(), Some("42"));
+        let brief = get("RUSTERM_AGENT_BRIEF").expect("Rusterm provides the startup prompt");
         assert_eq!(brief, include_str!("../docs/agent-context.md"));
         assert!(!brief.contains("--when-idle"));
         assert!(!brief.contains("tab wait"));
-        assert!(!brief.contains("/tmp/hangar-rush-501"));
+        assert!(!brief.contains("/tmp/rusterm-rush-501"));
         assert_eq!(
             get("RUSH_DAEMON_DIR").as_deref(),
-            Some("/tmp/hangar-rush-501")
+            Some("/tmp/rusterm-rush-501")
         );
         assert_eq!(
             get("CLAUDE_CODE_SHELL_PREFIX").as_deref(),
-            Some("/tmp/hangar-rush-501/shims/rush-agent")
+            Some("/tmp/rusterm-rush-501/shims/rush-agent")
         );
         assert_eq!(get("RUSH_LOGIN_SHELL").as_deref(), Some("/bin/zsh"));
         assert_eq!(get("SHELL").as_deref(), Some("/usr/local/bin/rush"));
         assert_eq!(
             get("RUSH_SHIM_DIR").as_deref(),
-            Some("/tmp/hangar-rush-501/shims")
+            Some("/tmp/rusterm-rush-501/shims")
         );
         assert_eq!(
             get("PATH").as_deref(),
-            Some("/tmp/hangar-rush-501/shims:/usr/bin:/bin")
+            Some("/tmp/rusterm-rush-501/shims:/usr/bin:/bin")
         );
     }
 

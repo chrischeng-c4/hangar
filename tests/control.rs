@@ -24,7 +24,7 @@ impl TempDir {
     fn new(label: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("hangar-ctl-it-{label}-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-ctl-it-{label}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(fs::canonicalize(&dir).expect("canonicalize temp dir"))
@@ -85,7 +85,7 @@ impl ControlWindow {
     fn open(label: &str, file: Option<PathBuf>) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let socket = PathBuf::from(format!(
-            "/tmp/hangar-ctl-it-{label}-{}-{n}.sock",
+            "/tmp/rusterm-ctl-it-{label}-{}-{n}.sock",
             std::process::id()
         ));
         let _ = fs::remove_file(&socket);
@@ -213,7 +213,7 @@ fn full_rpc_round_trip_workspaces_tabs_read_send_focus_close() {
         json!({
             "workspace": "platform",
             "cwd": api_dir.to_string_lossy(),
-            "cmd": "echo hangar_ctl_ok",
+            "cmd": "echo rusterm_ctl_ok",
             "focus": true,
         }),
     );
@@ -223,7 +223,7 @@ fn full_rpc_round_trip_workspaces_tabs_read_send_focus_close() {
     let api_sid = api_tab["session_id"].as_u64().unwrap();
 
     // tab.read sees command output.
-    let read_res = win.wait_screen_contains(api_sid, "hangar_ctl_ok");
+    let read_res = win.wait_screen_contains(api_sid, "rusterm_ctl_ok");
     assert_eq!(read_res["session_id"], api_sid);
     assert!(!read_res["lines"].as_array().unwrap().is_empty());
 
@@ -390,7 +390,7 @@ fn env_vars_are_injected_and_bracketed_paste_works() {
         "tab.send",
         json!({
             "session_id": sid,
-            "text": "printf 'ENV:%s|%s|%s\\n' \"$HANGAR_SOCKET\" \"$HANGAR_WORKSPACE\" \"$HANGAR_SESSION_ID\"; test \"$HANGAR_TAB_SOCKET\" = \"$HANGAR_SOCKET\" && echo OWNER_OK",
+            "text": "printf 'ENV:%s|%s|%s\\n' \"$RUSTERM_SOCKET\" \"$RUSTERM_WORKSPACE\" \"$RUSTERM_SESSION_ID\"; test \"$RUSTERM_TAB_SOCKET\" = \"$RUSTERM_SOCKET\" && echo OWNER_OK",
             "enter": true,
         }),
     );
@@ -474,18 +474,18 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 27);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert!(names.contains(&"hangar_update_workspace"));
-    assert!(names.contains(&"hangar_pin_workspace"));
-    assert!(names.contains(&"hangar_sort_workspaces"));
-    assert!(names.contains(&"hangar_discover_workspace"));
-    assert!(names.contains(&"hangar_open_tab"));
-    assert!(names.contains(&"hangar_pin_tab"));
-    assert!(names.contains(&"hangar_move_tab"));
-    assert!(names.contains(&"hangar_sort_tabs"));
-    assert!(names.contains(&"hangar_read_screen"));
-    assert!(names.contains(&"hangar_close_tab"));
+    assert!(names.contains(&"rusterm_update_workspace"));
+    assert!(names.contains(&"rusterm_pin_workspace"));
+    assert!(names.contains(&"rusterm_sort_workspaces"));
+    assert!(names.contains(&"rusterm_discover_workspace"));
+    assert!(names.contains(&"rusterm_open_tab"));
+    assert!(names.contains(&"rusterm_pin_tab"));
+    assert!(names.contains(&"rusterm_move_tab"));
+    assert!(names.contains(&"rusterm_sort_tabs"));
+    assert!(names.contains(&"rusterm_read_screen"));
+    assert!(names.contains(&"rusterm_close_tab"));
 
-    // 2. hangar_discover_workspace returns the group + service-a repo.
+    // 2. rusterm_discover_workspace returns the group + service-a repo.
     let disc_resp = mcp_call(
         &mut win,
         json!({
@@ -493,7 +493,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "hangar_discover_workspace",
+                "name": "rusterm_discover_workspace",
                 "arguments": { "workspace": "mcp-ws" }
             }
         }),
@@ -505,7 +505,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
     assert_eq!(disc_json["repos"][0]["name"], "service-a");
     assert_eq!(disc_json["repos"][0]["branch"], "main");
 
-    // 3. hangar_open_tab opens a tab in service-a with cmd.
+    // 3. rusterm_open_tab opens a tab in service-a with cmd.
     let open_resp = mcp_call(
         &mut win,
         json!({
@@ -513,11 +513,11 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "hangar_open_tab",
+                "name": "rusterm_open_tab",
                 "arguments": {
                     "workspace": "mcp-ws",
                     "cwd": svc_dir.to_string_lossy(),
-                    "cmd": "echo hangar_mcp_e2e_ok"
+                    "cmd": "echo rusterm_mcp_e2e_ok"
                 }
             }
         }),
@@ -530,7 +530,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
     assert_eq!(open_json["workspace"], "mcp-ws");
     assert_eq!(open_json["branch"], "main");
 
-    // 4. hangar_read_screen sees the command output as plain screen text.
+    // 4. rusterm_read_screen sees the command output as plain screen text.
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut last_screen = String::new();
     let mut saw_marker = false;
@@ -542,7 +542,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
                 "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "name": "hangar_read_screen",
+                    "name": "rusterm_read_screen",
                     "arguments": { "session_id": sid, "lines": 80 }
                 }
             }),
@@ -552,7 +552,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
             .as_str()
             .unwrap_or("")
             .to_owned();
-        if text.contains("hangar_mcp_e2e_ok") {
+        if text.contains("rusterm_mcp_e2e_ok") {
             saw_marker = true;
             break;
         }
@@ -561,10 +561,10 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
     }
     assert!(
         saw_marker,
-        "timed out waiting for MCP hangar_read_screen output;\nlast:\n{last_screen}"
+        "timed out waiting for MCP rusterm_read_screen output;\nlast:\n{last_screen}"
     );
 
-    // 5. hangar_close_tab closes the session and subsequent status returns isError: true.
+    // 5. rusterm_close_tab closes the session and subsequent status returns isError: true.
     let close_resp = mcp_call(
         &mut win,
         json!({
@@ -572,7 +572,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
             "id": 5,
             "method": "tools/call",
             "params": {
-                "name": "hangar_close_tab",
+                "name": "rusterm_close_tab",
                 "arguments": { "session_id": sid }
             }
         }),
@@ -590,14 +590,14 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
             "id": 6,
             "method": "tools/call",
             "params": {
-                "name": "hangar_tab_status",
+                "name": "rusterm_tab_status",
                 "arguments": { "session_id": sid }
             }
         }),
     );
     assert_eq!(missing_resp["result"]["isError"], true);
 
-    // 6. hangar_update_workspace updates the workspace name and folder via MCP.
+    // 6. rusterm_update_workspace updates the workspace name and folder via MCP.
     let new_dir = tmp.path().join("mcp-renamed-dir");
     init_repo(&new_dir, "main");
     let update_resp = mcp_call(
@@ -607,7 +607,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
             "id": 7,
             "method": "tools/call",
             "params": {
-                "name": "hangar_update_workspace",
+                "name": "rusterm_update_workspace",
                 "arguments": {
                     "workspace": "mcp-ws",
                     "name": "mcp-updated",
@@ -1359,7 +1359,7 @@ fn tab_list_and_reuse_existing_start_unstarted_restored_tab() {
     assert!(win
         .rpc(
             "tab.open",
-            json!({ "workspace": "ws0", "cwd": "/nonexistent-hangar-cwd-xyz" })
+            json!({ "workspace": "ws0", "cwd": "/nonexistent-rusterm-cwd-xyz" })
         )
         .is_err());
     assert!(win
@@ -1394,15 +1394,15 @@ fn tab_list_and_reuse_existing_start_unstarted_restored_tab() {
 fn start_tty(win: &ControlWindow, cwd: &Path, caller: u64, script: &str) -> std::process::Child {
     use std::process::Stdio;
     assert!(
-        rusterm::cli::parse_command(&["hangar".into(), "tty".into(), "--help".into()], None)
+        rusterm::cli::parse_command(&["rusterm".into(), "tty".into(), "--help".into()], None)
             .is_some()
     );
-    Command::new(env!("CARGO_BIN_EXE_hangar"))
+    Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HANGAR_SOCKET", &win.socket)
-        .env("HANGAR_SESSION_ID", caller.to_string())
+        .env("RUSTERM_SOCKET", &win.socket)
+        .env("RUSTERM_SESSION_ID", caller.to_string())
         .args([
             "tty",
             "--",
@@ -1589,7 +1589,7 @@ fn terminal_button_waits_in_the_original_claude_bash_command() {
     use std::os::unix::fs::symlink;
     use surface_app::{Event, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase};
     let dir = TempDir::new("tty-claude");
-    symlink(env!("CARGO_BIN_EXE_hangar"), dir.path().join("hangar")).unwrap();
+    symlink(env!("CARGO_BIN_EXE_rusterm"), dir.path().join("rusterm")).unwrap();
     // A minimal !-mode stand-in. Its child gets no stdin. Only the temporary
     // tab, running the real command, should be able to read the keyboard.
     fs::write(
@@ -1600,7 +1600,7 @@ fn terminal_button_waits_in_the_original_claude_bash_command() {
         printf '\033]7501;app=claude-code:state=blocked\007'
         printf '%s\n' "  ! /bin/sh ./login 'two words' && printf private" READY
         IFS= read -r cmd
-        case "$cmd" in '!hangar tty -- '*) ;; *) echo WRONG_MODE; exit 8;; esac
+        case "$cmd" in '!rusterm tty -- '*) ;; *) echo WRONG_MODE; exit 8;; esac
         /bin/sh -c "${cmd#?}" < /dev/null
         echo "original result $?"
         read x
@@ -1727,7 +1727,7 @@ fn tty_keyboard_ctrl_c_interrupts_the_pty_and_returns_130() {
         .unwrap());
     assert_eq!(
         tty_result(&mut win, child, 130),
-        "hangar tty cancelled (exit 130)\n"
+        "rusterm tty cancelled (exit 130)\n"
     );
     assert_eq!(
         win.rpc_ok("tab.status", json!({"session_id":caller}))["active"],
@@ -1740,7 +1740,7 @@ fn profile_control_lifecycle_and_private_cli_login() {
     // Run the real shell and OAuth UX against a fake CLI in a process-local
     // HOME. No installed login, user's settings or live daemon is involved.
     const TEST: &str = "profile_control_lifecycle_and_private_cli_login";
-    if std::env::var_os("HANGAR_TEST_ISOLATED_HOME").is_none() {
+    if std::env::var_os("RUSTERM_TEST_ISOLATED_HOME").is_none() {
         let home = TempDir::new("profile-auth");
         let bin = home.path().join(".local/bin");
         fs::create_dir_all(&bin).unwrap();
@@ -1764,7 +1764,7 @@ esac
             .env_clear()
             .env("HOME", home.path())
             .env("PATH", "/usr/bin:/bin")
-            .env("HANGAR_TEST_ISOLATED_HOME", "1");
+            .env("RUSTERM_TEST_ISOLATED_HOME", "1");
         if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
             child.env("LLVM_PROFILE_FILE", path);
         }
@@ -1809,7 +1809,7 @@ esac
         .file_name()
         .unwrap()
         .to_string_lossy()
-        .starts_with("hangar-ctl-it-profile-auth-"));
+        .starts_with("rusterm-ctl-it-profile-auth-"));
     let root = TempDir::new("profile-control");
     let path = root.path().join("workspaces.json");
     let repo = root.path().join("main");
@@ -2014,7 +2014,7 @@ fn claude_shim_checks_identity_before_forwarding_commands() {
     let shim = home.path().join("claude");
     let binary = home.path().join(".local/bin/claude");
     fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    symlink(env!("CARGO_BIN_EXE_hangar"), &shim).unwrap();
+    symlink(env!("CARGO_BIN_EXE_rusterm"), &shim).unwrap();
     fs::write(&binary,r#"#!/bin/sh
 test -z "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_BASE_URL" || exit 23
 case "$*" in
@@ -2027,7 +2027,7 @@ esac
     let id = "b".repeat(32);
     let dir = home
         .path()
-        .join(".hangar/profiles")
+        .join(".rusterm/profiles")
         .join(&id)
         .join("claude");
     let cmd = || {
@@ -2035,8 +2035,8 @@ esac
         cmd.env_clear()
             .env("HOME", home.path())
             .env("METHOD", "claude.ai")
-            .env("HANGAR_PROFILE_ID", &id)
-            .env("HANGAR_AUTH_SOURCE", "oauth")
+            .env("RUSTERM_PROFILE_ID", &id)
+            .env("RUSTERM_AUTH_SOURCE", "oauth")
             .env("CLAUDE_CONFIG_DIR", "/wrong")
             .env("ANTHROPIC_API_KEY", "fake")
             .env("ANTHROPIC_AUTH_TOKEN", "fake")
@@ -2080,23 +2080,23 @@ esac
         },
         {
             let mut c = cmd();
-            c.env("HANGAR_PROFILE_ID", "../bad");
+            c.env("RUSTERM_PROFILE_ID", "../bad");
             c
         },
         {
             let mut c = cmd();
-            c.env_remove("HANGAR_PROFILE_ID");
+            c.env_remove("RUSTERM_PROFILE_ID");
             c
         },
         {
             let mut c = cmd();
-            c.env_remove("HANGAR_AUTH_SOURCE");
+            c.env_remove("RUSTERM_AUTH_SOURCE");
             c
         },
         {
             let mut c = cmd();
-            c.env("HANGAR_PROFILE_ID", "default")
-                .env("HANGAR_AUTH_SOURCE", "native");
+            c.env("RUSTERM_PROFILE_ID", "default")
+                .env("RUSTERM_AUTH_SOURCE", "native");
             c
         },
     ] {
@@ -2105,7 +2105,7 @@ esac
         assert!(out.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("fake"));
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_hangar"))
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .env("HOME", home.path())
         .env("CLAUDE_CONFIG_DIR", &dir)
         .env("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
@@ -2132,7 +2132,7 @@ fn tty_survives_rush_upgrade_while_waiting() {
     }
     let tmp = TempDir::new("upgrade");
     let dir = tmp.path();
-    let runtime = PathBuf::from(format!("/tmp/hangar-tty-upgrade-{}", std::process::id()));
+    let runtime = PathBuf::from(format!("/tmp/rusterm-tty-upgrade-{}", std::process::id()));
     fs::create_dir(&runtime).unwrap();
     let socket = runtime.join("rpc.sock");
     let rpc = |op: &str, pid: u32| {

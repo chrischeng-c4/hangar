@@ -799,7 +799,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("hangar-rw-test-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-rw-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -809,13 +809,13 @@ mod tests {
     fn a_bundle_is_the_one_whose_binary_runs() {
         let bundle = |exe: &str| bundle_of(Path::new(exe));
         assert_eq!(
-            bundle("/a/Hangar.app/Contents/MacOS/hangar"),
-            Some(PathBuf::from("/a/Hangar.app"))
+            bundle("/a/Rusterm.app/Contents/MacOS/rusterm"),
+            Some(PathBuf::from("/a/Rusterm.app"))
         );
-        assert_eq!(bundle("/a/Other.app/target/debug/hangar"), None);
-        assert_eq!(bundle("/a/Hangar.app/Contents/Resources/hangar"), None);
-        assert_eq!(bundle("/usr/local/bin/hangar"), None);
-        assert_eq!(bundle_id(), "com.faberline.hangar");
+        assert_eq!(bundle("/a/Other.app/target/debug/rusterm"), None);
+        assert_eq!(bundle("/a/Rusterm.app/Contents/Resources/rusterm"), None);
+        assert_eq!(bundle("/usr/local/bin/rusterm"), None);
+        assert_eq!(bundle_id(), "com.faberline.rusterm");
     }
 
     #[test]
@@ -829,9 +829,9 @@ mod tests {
             );
             std::fs::write(dir.join("Contents/Info.plist"), body).unwrap();
         };
-        plist("com.faberline.hangar");
+        plist("com.faberline.rusterm");
         assert!(of_this_channel(&dir));
-        plist("com.faberline.hangar.preview");
+        plist("com.faberline.rusterm.preview");
         assert!(!of_this_channel(&dir));
     }
 
@@ -861,7 +861,7 @@ mod tests {
         let dir = scratch(name);
         std::fs::create_dir_all(dir.join("Contents/MacOS")).unwrap();
         std::fs::write(dir.join("Contents/Info.plist"), "plist").unwrap();
-        std::fs::write(dir.join("Contents/MacOS/hangar"), "binary").unwrap();
+        std::fs::write(dir.join("Contents/MacOS/rusterm"), "binary").unwrap();
         dir
     }
 
@@ -882,12 +882,12 @@ mod tests {
             Some(built())
         };
         let mut checked = None;
-        assert!(inspect(&bundle, "hangar", &mut checked, || false, probe).is_none());
-        std::fs::write(bundle.join("Contents/MacOS/.hangar.tmp.1"), "half").unwrap();
-        assert!(inspect(&bundle, "hangar", &mut checked, || true, probe).is_none());
+        assert!(inspect(&bundle, "rusterm", &mut checked, || false, probe).is_none());
+        std::fs::write(bundle.join("Contents/MacOS/.rusterm.tmp.1"), "half").unwrap();
+        assert!(inspect(&bundle, "rusterm", &mut checked, || true, probe).is_none());
         assert!(!ran.get());
-        std::fs::remove_file(bundle.join("Contents/MacOS/.hangar.tmp.1")).unwrap();
-        assert!(inspect(&bundle, "hangar", &mut checked, || true, probe).is_some());
+        std::fs::remove_file(bundle.join("Contents/MacOS/.rusterm.tmp.1")).unwrap();
+        assert!(inspect(&bundle, "rusterm", &mut checked, || true, probe).is_some());
         assert!(ran.get());
     }
 
@@ -899,7 +899,7 @@ mod tests {
         let mut look = || {
             inspect(
                 &bundle,
-                "hangar",
+                "rusterm",
                 &mut checked,
                 || {
                     runs.set(runs.get() + 1);
@@ -911,7 +911,7 @@ mod tests {
         assert_eq!(look(), Some(built()));
         assert_eq!(look(), Some(built()));
         assert_eq!(runs.get(), 1);
-        std::fs::write(bundle.join("Contents/MacOS/hangar"), "another binary").unwrap();
+        std::fs::write(bundle.join("Contents/MacOS/rusterm"), "another binary").unwrap();
         assert_eq!(look(), Some(built()));
         assert_eq!(runs.get(), 2);
     }
@@ -945,7 +945,7 @@ mod tests {
         assert!(!describe(refusal(), false).contains("stopped"));
         let said = describe(refusal(), true);
         assert!(
-            said.contains("The tabs were stopped. Open Hangar again to resume them."),
+            said.contains("The tabs were stopped. Open Rusterm again to resume them."),
             "{said}"
         );
     }
@@ -1073,7 +1073,7 @@ mod tests {
         let (reply, answers) = channel();
         start(Some(reply));
         let response = answers.try_recv().expect("answered before a thread starts");
-        assert!(response.error.unwrap().contains("installed Hangar app"));
+        assert!(response.error.unwrap().contains("installed Rusterm app"));
     }
 
     #[test]

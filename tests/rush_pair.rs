@@ -29,7 +29,7 @@ impl Scratch {
             .expect("clock is after 1970")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "hangar-rush-pair-{tag}-{}-{nanos}",
+            "rusterm-rush-pair-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create scratch folder");
@@ -87,10 +87,10 @@ impl Env {
         let root = scratch.0.clone();
         let home = root.join("home");
         let cache = root.join("cache");
-        let rusterm = root.join("hangar");
+        let rusterm = root.join("rusterm");
         let rush = root.join("rush-remote");
         fs::create_dir_all(&home).expect("home");
-        fs::create_dir_all(&rusterm).expect("hangar");
+        fs::create_dir_all(&rusterm).expect("rusterm");
         fs::create_dir_all(&rush).expect("rush");
 
         // The Rush remote: two commits, and tags on both kinds.
@@ -146,7 +146,7 @@ impl Env {
         );
         git(&rush, &["tag", "v0.3.2", &commits[1]]);
 
-        // The Rusterm checkout: a Cargo.toml named hangar, and a pair file.
+        // The Rusterm checkout: a Cargo.toml named rusterm, and a pair file.
         write_rusterm_version(&rusterm, "0.6.2");
         git(&rusterm, &["init", "-q"]);
 
@@ -229,14 +229,19 @@ exit 0
             .args(args)
             .env("HOME", &self.home)
             .env("PATH", path)
-            .env("HANGAR_DIR", &self.rusterm)
+            .env("RUSTERM_DIR", &self.rusterm)
             .env("RUSH_REMOTE", &self.rush)
-            .env("HANGAR_RUSH_CACHE", &self.cache)
+            .env("RUSTERM_RUSH_CACHE", &self.cache)
             .env("TEST_LOCK_FILE", self.cache.join(".lock"))
-            .env("HANGAR_TARGET_DIR", self.scratch.0.join("target-hangar"))
+            .env("RUSTERM_TARGET_DIR", self.scratch.0.join("target-rusterm"))
             .env("RUSH_TARGET_DIR", self.scratch.0.join("target-rush"))
-            .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test");
-        for key in ["RUSH_DIR", "RUSH_SHA", "HANGAR_RUSH_SHA", "HANGAR_RUSH_TAG"] {
+            .env("RUSTERM_SIGN_IDENTITY", "no-such-identity-for-a-test");
+        for key in [
+            "RUSH_DIR",
+            "RUSH_SHA",
+            "RUSTERM_RUSH_SHA",
+            "RUSTERM_RUSH_TAG",
+        ] {
             cmd.env_remove(key);
         }
         for (key, value) in extra {
@@ -275,7 +280,7 @@ exit 0
                 "show-ref",
                 "--verify",
                 "--quiet",
-                &format!("refs/hangar/{commit}"),
+                &format!("refs/rusterm/{commit}"),
             ])
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .status()
@@ -287,9 +292,9 @@ exit 0
 fn write_rusterm_version(rusterm: &Path, version: &str) {
     fs::write(
         rusterm.join("Cargo.toml"),
-        format!("[package]\nname = \"hangar\"\nversion = \"{version}\"\n"),
+        format!("[package]\nname = \"rusterm\"\nversion = \"{version}\"\n"),
     )
-    .expect("write Hangar Cargo.toml");
+    .expect("write Rusterm Cargo.toml");
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -350,9 +355,7 @@ fn the_pair_file_names_a_tag_and_a_full_commit() {
         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
 }
 
-/// From Hangar 0.7.0 on the rush tag is v plus the Rusterm version. This test
-/// runs now, while Rusterm is below 0.7.0, so it checks nothing yet, and it
-/// enforces the rule from 0.7.0 on.
+/// From 0.7.0 on the rush tag is v plus the version of the app.
 #[test]
 fn from_0_7_0_the_pair_tag_is_the_rusterm_version() {
     let manifest = fs::read_to_string(repo_root().join("Cargo.toml")).expect("Cargo.toml");
@@ -360,13 +363,13 @@ fn from_0_7_0_the_pair_tag_is_the_rusterm_version() {
         .lines()
         .find_map(|l| l.strip_prefix("version = \""))
         .and_then(|v| v.strip_suffix('"'))
-        .expect("Hangar version");
+        .expect("Rusterm version");
     let (tag, _) = read_pair(&repo_root().join("rush.pair"));
     if parse_version(version) >= (0, 7, 0) {
         assert_eq!(
             tag,
             format!("v{version}"),
-            "rush.pair must match the Hangar version"
+            "rush.pair must match the Rusterm version"
         );
     }
 }
@@ -526,9 +529,9 @@ fn rush_sha_fetches_that_commit_and_says_the_pair_is_overridden() {
 /// cargo builds a fake rush with the given values. Returns the output.
 fn build_with_rush(env: &Env, version: &str, sha: &str, dirty: &str) -> Output {
     env.install_stubs();
-    fs::create_dir_all(env.scratch.0.join("target-hangar")).unwrap();
+    fs::create_dir_all(env.scratch.0.join("target-rusterm")).unwrap();
     fs::create_dir_all(env.scratch.0.join("target-rush")).unwrap();
-    for dir in ["target-hangar", "target-rush"] {
+    for dir in ["target-rusterm", "target-rush"] {
         fs::set_permissions(env.scratch.0.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
     }
     env.run(
@@ -548,7 +551,7 @@ fn a_matching_rush_build_passes_the_checks() {
     let output = build_with_rush(&env, "0.3.3", &env.commits[0], "false");
     // The stub builds no Rusterm, so the run stops at the Rusterm binary, before anything is installed.
     let err = text(&output.stderr);
-    assert!(err.contains("built hangar binary missing"), "{err}");
+    assert!(err.contains("built rusterm binary missing"), "{err}");
     assert!(!env.home.join(".local/bin/rush").exists());
 }
 
@@ -560,7 +563,7 @@ fn a_rush_build_with_another_version_is_refused() {
     assert!(!output.status.success());
     let err = text(&output.stderr);
     assert!(err.contains("Rush version mismatch"), "{err}");
-    assert!(!err.contains("built hangar"), "{err}");
+    assert!(!err.contains("built rusterm"), "{err}");
     assert!(!env.home.join(".local/bin/rush").exists());
 }
 
@@ -610,7 +613,7 @@ fn a_work_folder_that_rusterm_did_not_make_is_refused() {
     let output = env.prepare(&[]);
     assert!(!output.status.success());
     assert!(
-        text(&output.stderr).contains("not made by hangar"),
+        text(&output.stderr).contains("not made by rusterm"),
         "{}",
         text(&output.stderr)
     );
@@ -761,7 +764,7 @@ fn a_link_in_place_of_the_work_folder_is_refused_and_nothing_is_removed() {
     env.write_pair("v0.3.3", &env.commits[0]);
     let elsewhere = env.scratch.0.join("elsewhere");
     fs::create_dir_all(elsewhere.join("rush/.git")).unwrap();
-    fs::write(elsewhere.join(".made-by-hangar"), "").unwrap();
+    fs::write(elsewhere.join(".made-by-rusterm"), "").unwrap();
     fs::write(elsewhere.join("rush/keep.txt"), "keep").unwrap();
     fs::create_dir_all(&env.cache).unwrap();
     std::os::unix::fs::symlink(&elsewhere, env.cache.join("work")).unwrap();
@@ -782,7 +785,7 @@ fn a_link_in_place_of_the_build_folder_is_refused_and_nothing_is_removed() {
     fs::create_dir_all(&elsewhere).unwrap();
     fs::write(elsewhere.join("keep.txt"), "keep").unwrap();
     fs::create_dir_all(env.cache.join("work")).unwrap();
-    fs::write(env.cache.join("work/.made-by-hangar"), "").unwrap();
+    fs::write(env.cache.join("work/.made-by-rusterm"), "").unwrap();
     std::os::unix::fs::symlink(&elsewhere, env.work_folder()).unwrap();
     let output = env.prepare(&[]);
     assert!(!output.status.success());
@@ -916,14 +919,15 @@ impl Drop for Holder {
 fn six_installs_at_once_all_succeed_and_leave_nothing_behind() {
     let env = Env::new("parallel");
     env.write_pair("v0.3.3", &env.commits[0]);
-    let rounds: usize = std::env::var("HANGAR_RACE_ROUNDS")
+    let rounds: usize = std::env::var("RUSTERM_RACE_ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
     for round in 0..rounds {
         let children: Vec<Child> = (0..6)
             .map(|_| {
-                let mut cmd = env.command(&["--prepare-rush"], &[("HANGAR_RUSH_LOCK_WAIT", "120")]);
+                let mut cmd =
+                    env.command(&["--prepare-rush"], &[("RUSTERM_RUSH_LOCK_WAIT", "120")]);
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 cmd.spawn().expect("start install")
             })
@@ -960,7 +964,7 @@ fn a_killed_lock_holder_does_not_block_the_next_install() {
     let mut holder = Holder::hold(&env.cache.join(".lock"));
     holder.release();
     let started = Instant::now();
-    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "30")]);
+    let output = env.prepare(&[("RUSTERM_RUSH_LOCK_WAIT", "30")]);
     assert_ok(&output);
     assert!(
         started.elapsed() < std::time::Duration::from_secs(20),
@@ -977,7 +981,7 @@ fn a_held_lock_times_out_with_a_clear_message_and_touches_nothing() {
     let head = git(&folder, &["rev-parse", "HEAD"]);
     let lock = env.cache.join(".lock");
     let mut holder = Holder::hold(&lock);
-    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "1")]);
+    let output = env.prepare(&[("RUSTERM_RUSH_LOCK_WAIT", "1")]);
     holder.release();
     assert!(!output.status.success());
     assert!(
@@ -986,7 +990,7 @@ fn a_held_lock_times_out_with_a_clear_message_and_touches_nothing() {
         text(&output.stderr)
     );
     assert_eq!(git(&folder, &["rev-parse", "HEAD"]), head);
-    assert!(folder.join(".git/hangar-made").exists());
+    assert!(folder.join(".git/rusterm-made").exists());
     assert!(env.kept(&env.commits[0]));
     assert!(lock.exists(), "the lock file was removed");
 }
@@ -997,7 +1001,7 @@ fn a_lock_file_left_by_a_crashed_install_does_not_block_the_next_one() {
     env.write_pair("v0.3.3", &env.commits[0]);
     fs::create_dir_all(&env.cache).unwrap();
     fs::write(env.cache.join(".lock"), "").unwrap();
-    assert_ok(&env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]));
+    assert_ok(&env.prepare(&[("RUSTERM_RUSH_LOCK_WAIT", "0")]));
 }
 
 #[test]
@@ -1005,7 +1009,7 @@ fn a_lock_that_is_a_folder_is_refused() {
     let env = Env::new("lock-folder");
     env.write_pair("v0.3.3", &env.commits[0]);
     fs::create_dir_all(env.cache.join(".lock")).unwrap();
-    let output = env.prepare(&[("HANGAR_RUSH_LOCK_WAIT", "0")]);
+    let output = env.prepare(&[("RUSTERM_RUSH_LOCK_WAIT", "0")]);
     assert!(!output.status.success());
     assert!(
         text(&output.stderr).contains("is not a file"),

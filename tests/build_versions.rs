@@ -12,7 +12,7 @@ fn run(args: &[&str]) -> String {
 }
 
 fn run_with(args: &[&str], env: &[(&str, &Path)]) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hangar"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rusterm"));
     command
         .args(args)
         .current_dir(std::env::temp_dir())
@@ -39,15 +39,15 @@ fn version_aliases_report_the_same_build_without_external_tools() {
     }
 
     let info: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(info["name"], "hangar");
+    assert_eq!(info["name"], "rusterm");
     assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(info["git_sha"], env!("HANGAR_GIT_SHA"));
+    assert_eq!(info["git_sha"], env!("RUSTERM_GIT_SHA"));
 
     let mut lines = plain.lines();
     let first = format!(
-        "hangar {} ({})",
+        "rusterm {} ({})",
         env!("CARGO_PKG_VERSION"),
-        env!("HANGAR_GIT_SHA")
+        env!("RUSTERM_GIT_SHA")
     );
     assert_eq!(lines.next(), Some(first.as_str()));
     assert_eq!(lines.next(), Some("Rush unavailable"));
@@ -145,7 +145,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new(name: &str) -> Self {
         let path =
-            std::env::temp_dir().join(format!("hangar-version-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-version-{name}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -182,7 +182,7 @@ fn rush_follows_session_shell_precedence_and_replacement() {
         echo rush 3.0.0-rc.1
     "#,
     );
-    let env = [path, home, ("HANGAR_SHELL", program.as_path())];
+    let env = [path, home, ("RUSTERM_SHELL", program.as_path())];
     assert_eq!(plain(&env), "Rush 3.0.0-rc.1");
     f.executable("with spaces/rush-dev", "echo rush 3.0.1");
     let info: Value = serde_json::from_str(&run_with(&["version", "--json"], &env)).unwrap();
@@ -190,7 +190,7 @@ fn rush_follows_session_shell_precedence_and_replacement() {
         info["rush"],
         serde_json::json!({"version":"3.0.1", "git_sha":null})
     );
-    assert!(run(&["--help"]).contains("Hangar, Rush, Weave and Surface"));
+    assert!(run(&["--help"]).contains("Rusterm, Rush, Weave and Surface"));
 }
 
 #[test]
@@ -199,8 +199,8 @@ fn never_runs_a_login_fallback_another_shell_or_an_agent_prefix() {
     let script = r#"echo called > "$0.called"; echo rush 9.0.0"#;
     for (key, name) in [
         ("SHELL", "rush"),
-        ("HANGAR_SHELL", "other"),
-        ("HANGAR_SHELL", "rush-agent"),
+        ("RUSTERM_SHELL", "other"),
+        ("RUSTERM_SHELL", "rush-agent"),
     ] {
         let program = f.executable(name, script);
         let text = run_with(&["--version"], &[(key, &program)]);
@@ -225,7 +225,7 @@ fn failing_noisy_or_slow_rush_does_not_break_rusterm_version() {
     ] {
         let program = f.executable("rush", script);
         let start = Instant::now();
-        let text = run_with(&["--version"], &[("HANGAR_SHELL", &program)]);
+        let text = run_with(&["--version"], &[("RUSTERM_SHELL", &program)]);
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(text.lines().nth(1), Some("Rush unavailable"), "{script}");
         assert_eq!(text.lines().count(), 4);
@@ -234,7 +234,7 @@ fn failing_noisy_or_slow_rush_does_not_break_rusterm_version() {
 
 #[test]
 fn reports_expected_rush_revision() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .args(["--version", "--json"])
         .output()
         .unwrap();

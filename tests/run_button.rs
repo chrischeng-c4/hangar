@@ -429,7 +429,7 @@ fn every_way_of_taking_a_command_gives_the_same_text_at_a_wide_wrap() {
         results.push((way, text));
     }
     let command = format!("echo {}中文", "x".repeat(columns - 10));
-    let tty = format!("hangar tty -- /bin/sh -c '{command}'");
+    let tty = format!("rusterm tty -- /bin/sh -c '{command}'");
     for (way, text) in results {
         let expected = if way == "bang-tty-0-0" {
             &tty

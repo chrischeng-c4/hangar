@@ -137,12 +137,12 @@ fn refuses(path: PathBuf) {
         shown.push('\n');
         stack.extend(dom.children(node));
     }
-    assert!(shown.contains("Hangar cannot reach hangard"), "{shown}");
+    assert!(shown.contains("Rusterm cannot reach rustermd"), "{shown}");
     assert!(shown.contains("Not connected: "), "{shown}");
     assert!(
         shown.contains(
-            "Something else uses the address of the service that runs your tabs (hangard), \
-             so Hangar did not connect."
+            "Something else uses the address of the service that runs your tabs (rustermd), \
+             so Rusterm did not connect."
         ),
         "{shown}"
     );
@@ -150,7 +150,7 @@ fn refuses(path: PathBuf) {
     assert!(!shown.contains("does not answer"), "{shown}");
     assert_eq!(
         harness.runtime().app().title(),
-        "Hangar · cannot reach hangard"
+        "Rusterm · cannot reach rustermd"
     );
     assert_eq!(
         launched.load(Ordering::SeqCst),
@@ -218,13 +218,13 @@ fn the_window_says_how_long_it_waited_for_a_silent_rustermd() {
         stack.extend(dom.children(node));
     }
     assert!(
-        shown.contains("hangard did not answer within 10 seconds."),
+        shown.contains("rustermd did not answer within 10 seconds."),
         "{shown}"
     );
     assert!(!shown.contains("os error"), "{shown}");
     assert_eq!(
         harness.runtime().app().title(),
-        "Hangar · hangard does not answer"
+        "Rusterm · rustermd does not answer"
     );
     let _ = std::fs::remove_file(&socket);
 }
@@ -238,10 +238,10 @@ fn the_daemon_commands_say_why_they_do_not_connect() {
     let server = DaemonServer::start(&socket).unwrap();
     symlink(&socket, &link).unwrap();
     for command in ["status", "stop"] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", command, "--socket"])
             .arg(&link)
-            .env("HANGAR_PTY_SOCKET", &link)
+            .env("RUSTERM_PTY_SOCKET", &link)
             .output()
             .unwrap();
         assert!(!output.status.success(), "{command}");

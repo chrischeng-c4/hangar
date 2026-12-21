@@ -132,8 +132,8 @@ fn a_signal_is_reported_as_the_exit_status() {
 #[test]
 fn input_reaches_the_program() {
     let run = sh("read line; echo \"got:$line\"");
-    run.input("你好 hangar\r");
-    run.see("got:你好 hangar");
+    run.input("你好 rusterm\r");
+    run.see("got:你好 rusterm");
     assert!(run.end().exit.unwrap().success());
 }
 
@@ -142,7 +142,7 @@ fn the_program_starts_in_the_folder_with_a_terminal_of_its_own() {
     let folder = std::env::temp_dir()
         .canonicalize()
         .unwrap()
-        .join(format!("hangar-cwd-{}", std::process::id()));
+        .join(format!("rusterm-cwd-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let mut options = options(
         "pwd -P; test -t 0 && test -t 1 && test -t 2 && echo tty-ok; \
@@ -173,7 +173,7 @@ fn the_environment_is_what_the_caller_gave() {
     let screen = run.end();
     assert_eq!(
         screen.row_text(0),
-        "xterm-256color truecolor hangar UTF-8 [] [a b]"
+        "xterm-256color truecolor rusterm UTF-8 [] [a b]"
     );
     assert_eq!(screen.row_text(1), "256");
 

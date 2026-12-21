@@ -1331,8 +1331,8 @@ mod tests {
     #[test]
     fn parse_picked_path_strips_newlines_and_trailing_slashes() {
         assert_eq!(
-            parse_picked_path("/Users/me/repos/hangar/\n"),
-            Some(PathBuf::from("/Users/me/repos/hangar"))
+            parse_picked_path("/Users/me/repos/rusterm/\n"),
+            Some(PathBuf::from("/Users/me/repos/rusterm"))
         );
         assert_eq!(
             parse_picked_path("/Users/me/my folder 'a' \"b\"/\r\n"),
@@ -1544,7 +1544,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let claude_dir = base.join("sessions");
         std::fs::create_dir_all(&claude_dir).unwrap();
-        let sock = base.join("hangard.sock");
+        let sock = base.join("rustermd.sock");
         let state = Arc::new(crate::daemon::DaemonState::new());
         let server = crate::daemon::DaemonServer::start_with_state(&sock, Arc::clone(&state))
             .expect("daemon start");
@@ -1696,7 +1696,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let claude_dir = base.join("sessions");
         std::fs::create_dir_all(&claude_dir).unwrap();
-        let sock = base.join("hangard.sock");
+        let sock = base.join("rustermd.sock");
         let state = Arc::new(crate::daemon::DaemonState::new());
         let server = crate::daemon::DaemonServer::start_with_state(&sock, Arc::clone(&state))
             .expect("daemon start");

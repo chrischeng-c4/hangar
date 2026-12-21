@@ -433,7 +433,7 @@ mod tests {
                     "OPENAI_API_KEY",
                     "GEMINI_API_KEY",
                     "CLAUDE_CODE_OAUTH_TOKEN",
-                    "HANGAR_SOCKET",
+                    "RUSTERM_SOCKET",
                 ] {
                     assert!(!env.contains_key(OsStr::new(name)));
                 }

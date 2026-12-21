@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const RUSTERM_KEY: &str = "HANGAR_TARGET_DIR";
+const RUSTERM_KEY: &str = "RUSTERM_TARGET_DIR";
 const RUSH_KEY: &str = "RUSH_TARGET_DIR";
 
 fn repo_root() -> &'static Path {
@@ -29,7 +29,7 @@ impl Scratch {
             .expect("clock is after 1970")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "hangar-bundle-{tag}-{}-{nanos}",
+            "rusterm-bundle-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create scratch folder");
@@ -53,9 +53,9 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed in {}", dir.display());
 }
 
-/// A main checkout named `hangar` with one commit, below `root`.
+/// A main checkout named `rusterm` with one commit, below `root`.
 fn make_main_checkout(root: &Path) -> PathBuf {
-    let main = root.join("hangar");
+    let main = root.join("rusterm");
     fs::create_dir_all(&main).expect("create checkout folder");
     git(&main, &["init", "-q"]);
     git(
@@ -100,7 +100,7 @@ fn print_target_dirs(checkout: &Path, extra_env: &[(&str, &str)]) -> BTreeMap<St
     let mut cmd = Command::new("bash");
     cmd.arg(script_path())
         .arg("--print-target-dirs")
-        .env("HANGAR_DIR", checkout)
+        .env("RUSTERM_DIR", checkout)
         .env_remove(RUSTERM_KEY)
         .env_remove(RUSH_KEY);
     for (key, value) in extra_env {
@@ -129,7 +129,7 @@ fn print_target_dirs(checkout: &Path, extra_env: &[(&str, &str)]) -> BTreeMap<St
     dirs
 }
 
-/// The default `(hangar, rush)` target folders of `checkout`.
+/// The default `(rusterm, rush)` target folders of `checkout`.
 fn default_dirs(checkout: &Path) -> (String, String) {
     let dirs = print_target_dirs(checkout, &[]);
     (dirs[RUSTERM_KEY].clone(), dirs[RUSH_KEY].clone())
@@ -163,7 +163,7 @@ fn default_folders_differ_between_main_and_worktrees() {
             ("feature-a", rusterm_a),
             ("feature-b", rusterm_b),
         ],
-        "hangar target folder",
+        "rusterm target folder",
     );
     assert_all_distinct(
         &[
@@ -184,16 +184,16 @@ fn default_folders_are_named_after_repo_and_checkout() {
     assert_eq!(
         default_dirs(&main),
         (
-            "/tmp/cargo-target/hangar-main".to_string(),
-            "/tmp/cargo-target/rush-for-hangar-main".to_string(),
+            "/tmp/cargo-target/rusterm-main".to_string(),
+            "/tmp/cargo-target/rush-for-rusterm-main".to_string(),
         )
     );
     // The repo name comes from the main checkout, not from the worktree folder.
     assert_eq!(
         default_dirs(&wt),
         (
-            "/tmp/cargo-target/hangar-feature-a".to_string(),
-            "/tmp/cargo-target/rush-for-hangar-feature-a".to_string(),
+            "/tmp/cargo-target/rusterm-feature-a".to_string(),
+            "/tmp/cargo-target/rush-for-rusterm-feature-a".to_string(),
         )
     );
 }
@@ -218,7 +218,7 @@ fn default_folders_are_below_cargo_target() {
         let (rusterm, rush) = default_dirs(checkout);
         assert!(
             rusterm.starts_with("/tmp/cargo-target/"),
-            "hangar folder {rusterm} is not below /tmp/cargo-target/"
+            "rusterm folder {rusterm} is not below /tmp/cargo-target/"
         );
         assert!(
             rush.starts_with("/tmp/cargo-target/"),
@@ -235,11 +235,11 @@ fn environment_overrides_are_printed_as_given() {
     let dirs = print_target_dirs(
         &main,
         &[
-            (RUSTERM_KEY, "/Users/example/custom/hangar-target"),
+            (RUSTERM_KEY, "/Users/example/custom/rusterm-target"),
             (RUSH_KEY, "/var/tmp/custom-rush-target"),
         ],
     );
-    assert_eq!(dirs[RUSTERM_KEY], "/Users/example/custom/hangar-target");
+    assert_eq!(dirs[RUSTERM_KEY], "/Users/example/custom/rusterm-target");
     assert_eq!(dirs[RUSH_KEY], "/var/tmp/custom-rush-target");
 }
 
@@ -247,7 +247,7 @@ fn environment_overrides_are_printed_as_given() {
 fn printing_does_not_build() {
     let root = Scratch::new("nobuild");
     let main = make_main_checkout(&root.0);
-    let rusterm_out = root.0.join("hangar-out");
+    let rusterm_out = root.0.join("rusterm-out");
     let rush_out = root.0.join("rush-out");
 
     print_target_dirs(
@@ -257,14 +257,14 @@ fn printing_does_not_build() {
             (RUSH_KEY, rush_out.to_str().expect("utf-8 path")),
         ],
     );
-    assert!(!rusterm_out.exists(), "printing created the hangar folder");
+    assert!(!rusterm_out.exists(), "printing created the rusterm folder");
     assert!(!rush_out.exists(), "printing created the rush folder");
 }
 
 #[test]
 fn docs_and_script_drop_the_fixed_shared_folders() {
     let fixed = [
-        "/tmp/cargo-target/hangar/main",
+        "/tmp/cargo-target/rusterm/main",
         "/tmp/cargo-target/rush/main",
     ];
     for file in ["README.md", "AGENTS.md", "scripts/bundle-app.sh"] {

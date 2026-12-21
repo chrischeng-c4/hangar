@@ -437,7 +437,7 @@ mod env_tests {
         for name in ["TERM_PROGRAM", "LC_TERMINAL"] {
             assert!(command
                 .get_envs()
-                .any(|(k, v)| k == name && v.is_some_and(|v| v == "hangar")));
+                .any(|(k, v)| k == name && v.is_some_and(|v| v == "rusterm")));
         }
     }
 
@@ -447,7 +447,7 @@ mod env_tests {
 
         assert!(command
             .get_envs()
-            .any(|(key, value)| key == "HANGAR_HIVE_PREVIEW" && value.is_none()));
+            .any(|(key, value)| key == "RUSTERM_HIVE_PREVIEW" && value.is_none()));
     }
 
     #[test]
@@ -482,7 +482,7 @@ mod env_tests {
             return;
         }
         for (mode, dropped) in [("native", false), ("oauth", true), ("api_key", true)] {
-            let options = SpawnOptions::new("/bin/sh", "/").env("HANGAR_AUTH_SOURCE", mode);
+            let options = SpawnOptions::new("/bin/sh", "/").env("RUSTERM_AUTH_SOURCE", mode);
 
             let command = command(&options);
 
@@ -497,7 +497,7 @@ mod env_tests {
     #[test]
     fn a_tab_of_any_sign_in_does_not_inherit_the_claude_folder() {
         for mode in ["native", "oauth", "api_key"] {
-            let options = SpawnOptions::new("/bin/sh", "/").env("HANGAR_AUTH_SOURCE", mode);
+            let options = SpawnOptions::new("/bin/sh", "/").env("RUSTERM_AUTH_SOURCE", mode);
 
             let command = command(&options);
 

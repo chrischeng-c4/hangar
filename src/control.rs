@@ -625,7 +625,7 @@ mod tests {
     fn temp_sock(label: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(format!(
-            "/tmp/hangar-ctl-test-{label}-{}-{n}.sock",
+            "/tmp/rusterm-ctl-test-{label}-{}-{n}.sock",
             std::process::id()
         ));
         let _ = fs::remove_file(&path);
@@ -637,7 +637,7 @@ mod tests {
         let p = default_socket_path();
         // SAFETY: always safe.
         let uid = unsafe { libc::geteuid() };
-        assert_eq!(p, PathBuf::from(format!("/tmp/hangar-ctl-{uid}.sock")));
+        assert_eq!(p, PathBuf::from(format!("/tmp/rusterm-ctl-{uid}.sock")));
     }
 
     #[test]

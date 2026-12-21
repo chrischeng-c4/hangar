@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(
             at(&[], Some("/Users/a")),
             Some(PathBuf::from(
-                "/Users/a/Library/Application Support/hangar/workspaces.json"
+                "/Users/a/Library/Application Support/rusterm/workspaces.json"
             ))
         );
         assert_eq!(at(&["--sample"], Some("/Users/a")), None);

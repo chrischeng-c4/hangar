@@ -68,7 +68,7 @@ impl Fixture {
     fn new() -> Self {
         // The window runs in this process. Set this before it is opened.
         static ENABLE: std::sync::Once = std::sync::Once::new();
-        ENABLE.call_once(|| std::env::set_var("HANGAR_HIVE", "1"));
+        ENABLE.call_once(|| std::env::set_var("RUSTERM_HIVE", "1"));
         let root = PathBuf::from(format!(
             "/private/tmp/ht-{}-{}",
             std::process::id(),
@@ -115,14 +115,14 @@ impl Fixture {
         String::from_utf8(out.stdout).unwrap()
     }
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_hangar"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rusterm"));
         c.current_dir(&self.repo)
             .env_clear()
             .env("HOME", &self.root)
             .env("PATH", "/usr/bin:/bin")
-            .env("HANGAR_PTY_SOCKET", self.root.join("socket"))
-            .env("HANGAR_HIVE_HOME", self.root.join("store"))
-            .env("HANGAR_HIVE", "1");
+            .env("RUSTERM_PTY_SOCKET", self.root.join("socket"))
+            .env("RUSTERM_HIVE_HOME", self.root.join("store"))
+            .env("RUSTERM_HIVE", "1");
         if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
             c.env("LLVM_PROFILE_FILE", path);
         }
@@ -295,7 +295,7 @@ fn parallel_cross_provider_dispatch_is_idempotent_and_detached() {
     f.stop();
     f.start();
     assert_eq!(done, f.request(&["status", &id]));
-    assert_eq!(f.mcp("hangar_pipeline_list", json!({}))[0]["id"], id);
+    assert_eq!(f.mcp("rusterm_pipeline_list", json!({}))[0]["id"], id);
     assert!(f.call(&["resume", &id]).is_err());
 }
 
@@ -305,7 +305,7 @@ fn single_profile_template_correction_and_budget() {
     f.init("claude", "test -f change.txt");
     for (goal, state, rounds) in [("REVISE", "passed", 1), ("PERMANENT", "failed", 2)] {
         let run = f.mcp(
-            "hangar_pipeline_submit",
+            "rusterm_pipeline_submit",
             json!({"project":f.repo,"template":"crew-ship-local","goal":goal}),
         );
         let done = f.wait(run["id"].as_str().unwrap(), state);
@@ -593,7 +593,7 @@ fn conflicts_preserve_the_users_dirty_checkout_and_all_attempts() {
         .join("original.txt")
         .is_file());
     assert_eq!(
-        f.git(&["rev-parse", &format!("refs/hangar/hive/{id}")])
+        f.git(&["rev-parse", &format!("refs/rusterm/hive/{id}")])
             .trim(),
         run["head"].as_str().unwrap()
     );
@@ -631,12 +631,12 @@ fn slots_apply_across_runs_cancel_releases_capacity_and_policy_changes_pause() {
     ]);
     assert!(collision.unwrap_err().contains("different pipeline"));
     assert_eq!(
-        f.mcp("hangar_pipeline_status", json!({"id":waiting}))["status"],
+        f.mcp("rusterm_pipeline_status", json!({"id":waiting}))["status"],
         "queued"
     );
-    f.mcp("hangar_pipeline_pause", json!({"id":dwell}));
+    f.mcp("rusterm_pipeline_pause", json!({"id":dwell}));
     assert!(f.call(&["resume", &dwell]).unwrap_err().contains("settle"));
-    f.mcp("hangar_pipeline_cancel", json!({"id":dwell}));
+    f.mcp("rusterm_pipeline_cancel", json!({"id":dwell}));
     f.wait(&waiting, "passed");
     assert!(f.call(&["cancel", &dwell]).is_err());
     assert!(f.call(&["pause", &waiting]).is_err());
@@ -663,7 +663,7 @@ fn slots_apply_across_runs_cancel_releases_capacity_and_policy_changes_pause() {
         .contains("configuration changed"));
     assert!(f.call(&["resume", &a]).is_err());
     fs::write(path, previous.to_string()).unwrap();
-    f.mcp("hangar_pipeline_resume", json!({"id":a}));
+    f.mcp("rusterm_pipeline_resume", json!({"id":a}));
     f.wait(&a, "passed");
 }
 
@@ -704,7 +704,7 @@ fn custom_template_and_stdin_submission_work_even_without_gui() {
     cfg["templates"]["investigate"] =
         json!({"name":"Validation","tasks":[{"id":"audit","role":"qa"}]});
     fs::write(setup["path"].as_str().unwrap(), cfg.to_string()).unwrap();
-    let roles = f.mcp("hangar_pipeline_profiles", json!({"project":f.repo}));
+    let roles = f.mcp("rusterm_pipeline_profiles", json!({"project":f.repo}));
     assert!(roles["templates"]
         .as_array()
         .unwrap()
@@ -808,7 +808,7 @@ fn workers_cannot_reenter_the_pipeline_client_and_unsafe_sockets_are_left_alone(
     fs::write(&path, "important").unwrap();
     let output = f
         .command()
-        .env("HANGAR_PTY_SOCKET", &path)
+        .env("RUSTERM_PTY_SOCKET", &path)
         .args(["pipeline", "list"])
         .output()
         .unwrap();
@@ -817,7 +817,7 @@ fn workers_cannot_reenter_the_pipeline_client_and_unsafe_sockets_are_left_alone(
     assert_eq!(fs::read_to_string(&path).unwrap(), "important");
     let output = f
         .command()
-        .env("HANGAR_HIVE_WORKER", "1")
+        .env("RUSTERM_HIVE_WORKER", "1")
         .args(["pipeline", "list"])
         .output()
         .unwrap();
@@ -826,7 +826,7 @@ fn workers_cannot_reenter_the_pipeline_client_and_unsafe_sockets_are_left_alone(
 
     let client = rusterm::daemon_client::DaemonClient::connect(f.root.join("socket")).unwrap();
     let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", &f.repo)
-        .args(["-c", "echo \"$HANGAR_PTY_SOCKET\" > socket-name"]);
+        .args(["-c", "echo \"$RUSTERM_PTY_SOCKET\" > socket-name"]);
     options.inherit_env = false;
     client
         .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
@@ -843,7 +843,7 @@ fn workers_cannot_reenter_the_pipeline_client_and_unsafe_sockets_are_left_alone(
         }
         assert!(
             Instant::now() < deadline,
-            "tab used the wrong hangard: {got}"
+            "tab used the wrong rustermd: {got}"
         );
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -855,7 +855,7 @@ fn a_tab_gets_no_daemon_socket_variables_while_hive_is_off() {
     f.stop();
     let mut child = f
         .command()
-        .env_remove("HANGAR_HIVE")
+        .env_remove("RUSTERM_HIVE")
         .args(["daemon", "serve"])
         .spawn()
         .unwrap();
@@ -868,7 +868,7 @@ fn a_tab_gets_no_daemon_socket_variables_while_hive_is_off() {
     let client = rusterm::daemon_client::DaemonClient::connect(f.root.join("socket")).unwrap();
     let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", &f.repo).args([
         "-c",
-        "echo \"${HANGAR_PTY_SOCKET-unset} ${HANGAR_TAB_PTY_SOCKET-unset}\" > names",
+        "echo \"${RUSTERM_PTY_SOCKET-unset} ${RUSTERM_TAB_PTY_SOCKET-unset}\" > names",
     ]);
     options.inherit_env = false;
     client
@@ -918,8 +918,8 @@ fn claude_profile_owns_the_launch_and_the_pipeline_across_retries() {
         "-c",
         r#"
         test -z "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" || exit 32
-        test "$HANGAR_AUTH_SOURCE" = oauth || exit 33
-        test "$(command -v claude)" = "$HANGAR_CLAUDE" || exit 34
+        test "$RUSTERM_AUTH_SOURCE" = oauth || exit 33
+        test "$(command -v claude)" = "$RUSTERM_CLAUDE" || exit 34
         unset OPENAI_API_KEY GEMINI_API_KEY
         ANTHROPIC_API_KEY=should_be_stripped claude --resume test-id || exit 35
         read line
@@ -944,9 +944,9 @@ fn claude_profile_owns_the_launch_and_the_pipeline_across_retries() {
     let scoped = |args: &[&str]| {
         let out = f
             .command()
-            .env("HANGAR_PROFILE_ID", &bind.profile_id)
-            .env("HANGAR_SESSION_ID", info.id.to_string())
-            .env("HANGAR_AUTH_SOURCE", "oauth")
+            .env("RUSTERM_PROFILE_ID", &bind.profile_id)
+            .env("RUSTERM_SESSION_ID", info.id.to_string())
+            .env("RUSTERM_AUTH_SOURCE", "oauth")
             .arg("pipeline")
             .args(args)
             .output()
@@ -1109,15 +1109,15 @@ fn a_tab_of_another_daemon_is_an_external_pipeline_client() {
     let f = Fixture::new();
     let list = |owner: PathBuf| {
         f.command()
-            .env("HANGAR_PROFILE_ID", "default")
-            .env("HANGAR_AUTH_SOURCE", "native")
-            .env("HANGAR_SESSION_ID", "12")
-            .env("HANGAR_TAB_PTY_SOCKET", owner)
+            .env("RUSTERM_PROFILE_ID", "default")
+            .env("RUSTERM_AUTH_SOURCE", "native")
+            .env("RUSTERM_SESSION_ID", "12")
+            .env("RUSTERM_TAB_PTY_SOCKET", owner)
             .args(["pipeline", "list"])
             .output()
             .unwrap()
     };
-    assert!(list("/tmp/hangar-another-daemon.sock".into())
+    assert!(list("/tmp/rusterm-another-daemon.sock".into())
         .status
         .success());
     let out = list(f.root.join("socket"));
@@ -1133,7 +1133,7 @@ fn hive_is_off_and_invisible_unless_the_process_enables_it() {
     fs::write(f.root.join("store/runs.sqlite3"), "untouched").unwrap();
     let off = |args: &[&str]| {
         let mut c = f.command();
-        c.env_remove("HANGAR_HIVE").args(args);
+        c.env_remove("RUSTERM_HIVE").args(args);
         c
     };
     let mut daemon = off(&["daemon", "serve"]).spawn().unwrap();
@@ -1163,7 +1163,7 @@ fn hive_is_off_and_invisible_unless_the_process_enables_it() {
         assert!(ok && !said.contains("pipeline"), "{said}");
         let mut on = f.command();
         on.args(topic);
-        assert!(text(on).1.contains("hangar pipeline"));
+        assert!(text(on).1.contains("rusterm pipeline"));
     }
     let mcp = |mut c: Command| {
         let mut child = c
@@ -1179,7 +1179,7 @@ fn hive_is_off_and_invisible_unless_the_process_enables_it() {
             (
                 3,
                 "tools/call",
-                json!({"name":"hangar_pipeline_list","arguments":{}}),
+                json!({"name":"rusterm_pipeline_list","arguments":{}}),
             ),
         ] {
             writeln!(
@@ -1193,9 +1193,9 @@ fn hive_is_off_and_invisible_unless_the_process_enables_it() {
         String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
     };
     let hidden = mcp(off(&[]));
-    assert!(hidden.contains("Unknown tool: hangar_pipeline_list"));
+    assert!(hidden.contains("Unknown tool: rusterm_pipeline_list"));
     assert_eq!(hidden.matches("pipeline").count(), 1, "{hidden}");
-    assert!(mcp(f.command()).contains("hangar_pipeline_submit"));
+    assert!(mcp(f.command()).contains("rusterm_pipeline_submit"));
     assert_eq!(
         fs::read_to_string(f.root.join("store/runs.sqlite3")).unwrap(),
         "untouched"

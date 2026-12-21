@@ -255,7 +255,7 @@ fn a_refused_stop_keeps_the_window() {
     });
     harness.draw();
     assert!(!harness.runtime_mut().take_close(), "closed without a stop");
-    assert!(text_of(&harness).contains("Could not stop hangard: no"));
+    assert!(text_of(&harness).contains("Could not stop rustermd: no"));
     assert!(state.0.with(|h| !h.quit_confirmed));
     cancel(state, &sessions);
     assert!(ask_of(state).is_none());
@@ -431,7 +431,7 @@ fn the_update_question_shows_each_answer_in_english() {
         (Check::Checking, "Checking Claude conversations…"),
         (
             Check::Failed,
-            "Hangar could not check the Claude conversations. Some may not be resumed automatically.",
+            "Rusterm could not check the Claude conversations. Some may not be resumed automatically.",
         ),
         (
             Check::Missing(missing(&["a"], false)),
@@ -472,7 +472,7 @@ mod flush {
     use std::time::{Duration, Instant};
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("hangar-flush-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rusterm-flush-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

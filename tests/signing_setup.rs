@@ -28,8 +28,10 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .expect("clock is after 1970")
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("hangar-setup-{tag}-{}-{nanos}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "rusterm-setup-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path).expect("create scratch folder");
         Scratch(path)
     }
@@ -183,8 +185,8 @@ fn run_setup(stubs: &Stubs, trust: &str, extra_env: &[(&str, &str)]) -> Output {
         .env("STUB_IDENTITIES", &stubs.identities)
         .env("STUB_CERTS", &stubs.certs)
         .env("STUB_TRUST", trust)
-        .env_remove("HANGAR_SIGN_IDENTITY")
-        .env_remove("HANGAR_OPENSSL");
+        .env_remove("RUSTERM_SIGN_IDENTITY")
+        .env_remove("RUSTERM_OPENSSL");
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
@@ -259,7 +261,7 @@ fn rusterm_openssl_overrides_the_openssl_on_path() {
     let output = run_setup(
         &stubs,
         "ok",
-        &[("HANGAR_OPENSSL", alt.to_str().expect("utf-8 path"))],
+        &[("RUSTERM_OPENSSL", alt.to_str().expect("utf-8 path"))],
     );
     assert!(output.status.success(), "{}", stderr_text(&output));
     assert!(stubs.count("openssl-alt", "rand") == 1);
