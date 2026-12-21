@@ -400,7 +400,7 @@ CARGO_TARGET_DIR=/tmp/cargo-target/rusterm-<worktree 或 main 名稱> cargo doc
 - 工具鏈版本固定在 `rust-toolchain.toml`，和 `ci.yml` 裡的 `toolchain:` 要一致。只有 rustup 的 `cargo` 會讀這個檔案；
   `PATH` 上先找到別的 `cargo`（例如 Homebrew）時，版本會不同，而且不會有任何提示。
 - rusterm 用到只有 macOS 才有的系統呼叫，無法在 Linux 上編譯，所以 `lint` 和 `test-workspace` 在 `macos-26`
-  runner 上執行，只有 `gate` 在 Linux。private repo 的 macOS 分鐘數比 Linux 貴很多。
+  runner 上執行，只有 `gate` 在 Linux。macOS 分鐘數比 Linux 貴很多。
 
 ## 截圖與自動操作
 

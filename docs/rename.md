@@ -562,7 +562,7 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 | Output of tabs and closed tabs (`lib.rs`, `mcp.rs`, `cli.rs`) | Shown as its own field | `tab_list_shows_the_waiting_id` |
 | Layout `snapshot` for rustermd (`lib.rs`) | Comes with `saved()`; nothing to write | `the_snapshot_has_the_waiting_id` |
 
-**For the hint in the tab** (5.1). The window keeps for each tab that was not resumed the id and the reason (`src/resume_notice.rs`). A check only asks (`Hangar::check_again`). "Resume" asks again and then types at an empty prompt (`Hangar::resume_again`). The reason is of this run and is not saved.
+**For the hint in the tab** (5.1). The window keeps for each tab that was not resumed the id and the reason (`src/resume_notice.rs`). A check only asks (`Rusterm::check_again`). "Resume" asks again and then types at an empty prompt (`Rusterm::resume_again`). The reason is of this run and is not saved.
 
 **One conversation, two presses.** Two checks can run side by side and both say "free" before a `claude` runs. So the end of the chain is reserved for one tab right before the line is typed, and for 30 s after it: by then the process shows who has it. Another tab gets "still open somewhere else". A line that was not typed gives the reservation back.
 

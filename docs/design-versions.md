@@ -50,7 +50,7 @@ Tried on 2026-12-21: the 84 artboards and `canvas.json` read as 85 files, 1.41 M
 
 ## The name in the artboards
 
-Many Current artboards show the name Hangar. Rename 10 (#162) replaces it with Rusterm in the Current and Next artboards where it names this app, before the release of 0.7.1, so that `design/v0.7.1/` shows what 0.7.1 shows. Where an artboard names the old installation, for example "Hangar tabs found", it stays. Archive artboards are not rewritten.
+Many Current artboards show the name Hangar. The Current and Next artboards where it names this app were renamed to Rusterm on 2026-12-22 (#162), after the release of 0.7.1. The snapshot `design/v0.7.1/` is taken from the renamed artboards. Where an artboard names the old installation, for example "Hangar tabs found", it stays. Archive artboards are not rewritten.
 
 ## History
 

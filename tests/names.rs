@@ -236,6 +236,11 @@ const ALLOWED: &[(&str, &str)] = &[
         "docs/restart-window.md",
         "A build with the old name (Hangar) prints `hangard_protocol`",
     ),
+    // Only a build with the old name could save one id in two tabs.
+    (
+        "docs/restart-window.md",
+        "an older Hangar could save a wrong one",
+    ),
     // The runtime folder of the old app, which rush still knows.
     (
         "docs/rush-runtime.md",
