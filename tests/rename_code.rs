@@ -284,3 +284,189 @@ fn a_comment_keeps_a_name_that_is_also_a_value() {
          fn ask_rustermd(rustermd_protocol: u32) { json[\"hangard_protocol\"] = rustermd_protocol; }\n",
     );
 }
+
+// ----- The points of the first review ----------------------------------------
+
+#[test]
+fn a_source_for_the_old_app_below_fixtures_stays() {
+    // scripts/try-rename.sh builds it inside a clone of 0.6.2.
+    let text = "use hangar::Launch;\nstruct Hangar;\n// Hangar\n";
+    becomes("fixtures", "tests/fixtures/rename/w.rs", text, text);
+}
+
+#[test]
+fn every_written_name_is_refused() {
+    for (tag, text) in [
+        ("w1", "#[derive(Serialize)]\nenum E { Hangar = 1, Other = 2 }\n"),
+        ("w2", "#[derive(Serialize)]\nstruct S<F: Fn(u8) -> u8> { hangard: u32, f: F }\n"),
+        ("w3", "#[derive(Debug, serde::Deserialize)]\npub struct S { #[serde(default)] pub hangard: u32 }\n"),
+        ("w4", "#[derive(Deserialize)]\nenum E { A, HangardGone(u8) }\n"),
+        ("w5", "#[derive(Serialize)]\nstruct S<T> where T: Fn(u8) { a: T, pub(crate) hangard: u8 }\n"),
+        ("w6", "#[derive(Serialize)]\nstruct S { a: A }\n#[derive(Serialize)]\nenum E { A { hangard: u8 } }\n"),
+    ] {
+        Tree::new(tag, &[("src/x.rs", text)]).refused("src/x.rs", "written to a file");
+    }
+}
+
+#[test]
+fn a_type_that_is_not_written_changes_and_its_names_are_printed() {
+    let tree = Tree::new(
+        "printed",
+        &[(
+            "src/x.rs",
+            "use serde::Serialize;\n#[derive(Debug)]\nenum E { HangarRuns, B }\nstruct S { hangard: u8 }\n",
+        )],
+    );
+    let printed = tree.renamed();
+    assert_eq!(
+        tree.read("src/x.rs"),
+        "use serde::Serialize;\n#[derive(Debug)]\nenum E { RustermRuns, B }\nstruct S { rustermd: u8 }\n"
+    );
+    assert!(
+        printed.contains("src/x.rs:3: field or variant HangarRuns"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("src/x.rs:4: field or variant hangard"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn the_window_is_known_by_its_type_with_a_path_too() {
+    becomes(
+        "window-path",
+        "src/move_view.rs",
+        "fn arrive(hangar: &mut crate::Hangar) { hangar.go(); f(\"{hangar}\"); }\n",
+        "fn arrive(rusterm: &mut crate::Rusterm) { rusterm.go(); f(\"{rusterm}\"); }\n",
+    );
+}
+
+#[test]
+fn each_file_of_the_old_installation_is_known() {
+    for name in [
+        "src/old_install.rs",
+        "src/old_rush.rs",
+        "tests/old_install.rs",
+        "src/move_in.rs",
+    ] {
+        becomes(
+            "old-files",
+            name,
+            "// Hangar, see hangar::a\nfn find_hangar() { let hangar = 1; f(\"{hangar}\"); hangar::a(); }\n",
+            "// Hangar, see rusterm::a\nfn find_hangar() { let hangar = 1; f(\"{hangar}\"); rusterm::a(); }\n",
+        );
+    }
+}
+
+#[test]
+fn folders_below_src_and_the_build_script_are_read() {
+    let tree = Tree::new(
+        "folders",
+        &[
+            ("src/hive/a/b.rs", "struct Hangar;\n"),
+            ("build.rs", "fn hangar_revision() {}\n"),
+            ("tests/support/mod.rs", "use hangar::x;\n"),
+        ],
+    );
+    tree.renamed();
+    assert_eq!(tree.read("src/hive/a/b.rs"), "struct Rusterm;\n");
+    assert_eq!(tree.read("build.rs"), "fn rusterm_revision() {}\n");
+    assert_eq!(tree.read("tests/support/mod.rs"), "use rusterm::x;\n");
+}
+
+#[test]
+fn a_comment_keeps_visible_text_and_product_names() {
+    becomes(
+        "visible",
+        "src/lib.rs",
+        "/// The press of a \"Restart Hangar\" button, `hangard • live`, `Hangar Material: Quit\n\
+         /// & Daemon`. The Hangar Preview bundle, a Cargo.toml named hangar, \"Hangar\n\
+         /// Material\" is the design system. But Hangar goes on.\n\
+         fn f() {}\n",
+        "/// The press of a \"Restart Hangar\" button, `hangard • live`, `Hangar Material: Quit\n\
+         /// & Daemon`. The Hangar Preview bundle, a Cargo.toml named hangar, \"Hangar\n\
+         /// Material\" is the design system. But Rusterm goes on.\n\
+         fn f() {}\n",
+    );
+}
+
+#[test]
+fn a_comment_about_an_older_app_stays() {
+    becomes(
+        "older",
+        "src/lib.rs",
+        "// The old `hangard` stops, an older Hangar, the previous hangard, an old [`Hangar`].\n// A bold Hangar.\n",
+        "// The old `hangard` stops, an older Hangar, the previous hangard, an old [`Hangar`].\n// A bold Rusterm.\n",
+    );
+}
+
+#[test]
+fn a_comment_follows_paths_of_the_code() {
+    becomes(
+        "paths",
+        "src/lib.rs",
+        "// [`crate::Hangar`], `&Hangar`, `Hangar::tabs`, `hangar::notify`, hangar::fonts, `Hangar::is_hangar()`\n\
+         struct Hangar;\nfn is_hangar() {}\n",
+        "// [`crate::Rusterm`], `&Rusterm`, `Rusterm::tabs`, `rusterm::notify`, rusterm::fonts, `Rusterm::is_rusterm()`\n\
+         struct Rusterm;\nfn is_rusterm() {}\n",
+    );
+}
+
+#[test]
+fn code_after_a_nested_comment_is_code() {
+    becomes(
+        "nested",
+        "src/lib.rs",
+        "/* a /* b */ \"Hangar */ struct Hangar; /* \" */\n",
+        "/* a /* b */ \"Hangar */ struct Rusterm; /* \" */\n",
+    );
+}
+
+#[test]
+fn what_stays_is_printed() {
+    let tree = Tree::new(
+        "left",
+        &[
+            (
+                "src/cli.rs",
+                "// `hangar tab`\nfn f() { Refusal::HangarRuns; }\n",
+            ),
+            ("src/move_in.rs", "enum Refusal { HangarRuns }\n"),
+            (
+                "src/x.rs",
+                "fn in_hangard() { run([\"--exact\", \"in_hangard\"]); let _ = \"${hangar}\"; }\n",
+            ),
+        ],
+    );
+    let printed = tree.renamed();
+    for line in [
+        "src/cli.rs:1: comment left: // `hangar tab`",
+        "src/x.rs:1: string left: \"in_hangard\" names in_hangard",
+        "kept, shared with a file of the old installation: HangarRuns",
+    ] {
+        assert!(printed.contains(line), "{line} is not in: {printed}");
+    }
+    assert!(
+        tree.read("src/x.rs").contains("\"${hangar}\""),
+        "no format string"
+    );
+}
+
+#[test]
+fn a_manifest_or_a_file_in_the_way_is_refused() {
+    let tree = Tree::new("both", &[("tests/hangar_ui.rs", "use hangar::x;\n")]);
+    tree.write("tests/rusterm_ui.rs", "");
+    tree.refused("tests/rusterm_ui.rs", "exists already");
+    assert_eq!(tree.read("tests/hangar_ui.rs"), "use hangar::x;\n");
+
+    let tree = Tree::new("bin", &[("src/a.rs", "struct Hangar;\n")]);
+    tree.write(
+        "Cargo.toml",
+        &format!("{MANIFEST}\n[[bin]]\nname = \"x\"\n"),
+    );
+    let out = tree.run();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Cargo.toml"));
+    assert_eq!(tree.read("src/a.rs"), "struct Hangar;\n");
+}
