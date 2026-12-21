@@ -376,7 +376,7 @@ An interruption between 2 and 3 leaves no `workspaces.json`, and the next start 
 | `stop_rush` | Step 10. The result of `old_rush::stop_old_rush` (whether it stopped, why it did not, and the folder to import from) is written to `move.json` as `rush_left`, `rush_source` and `rush_done`, in one synced step, before step 11. `rush_left` and `rush_source` stay there after `done`, also through a new move, until the result of the import is noted (`Mover::pending_import`, `Mover::note_import`). Its failure is noted and does not stop the move | `commit` | |
 | `commit` | Step 11: look; a file at the old place is merged into `incoming/` (below); copy changed profile files again; look again; compare the checksum of `incoming/workspaces.json`; rename it | `done` | An old window or hangard: stays, "Hangar was opened". Rusterm's file exists: stays, "found workspaces". Neither file, or another checksum: "The move did not finish" |
 | `restore` | Give the old file its name back (the rules below) | `idle` | A window lives: waits. A file cannot be read or written: the failure screen with the reason. The file is back but `idle` cannot be written: "Your tabs were not moved" with the reason |
-| `done` | Steps 12 and 13 are the window's | | |
+| `done` | Steps 12 and 13 are the window's. `after` says what is still due (5.0) | | |
 | `move_back` | Note the step before. Rename Rusterm's file to `….returned-to-hangar`, `incoming/workspaces.json` to `….incoming-returned-to-hangar` and `incoming/next.json` to `….next-returned-to-hangar`, as far as they exist, then `restore` | `idle` | A rename fails: back to the step before |
 | `move_in` | Rename Rusterm's file to `….before-move-<time>`. `original` stays until a new move replaces it | `idle` | |
 
@@ -758,6 +758,47 @@ Screens that came out of the review, approved on the same day:
 The reason in the second line of "Your tabs were not moved" can also be, approved too: "Rusterm could not copy your workspaces and settings: a file could not be read." and "… the copy is different from the original."
 
 The lines of the check (no saved id, may not be resumed, could not check) are the approved ones of [restart-window.md](restart-window.md), with Rusterm as the name.
+
+### 5.0 How the screens are run
+
+The move has a window of its own (`src/move_view.rs`). One thread holds the `Mover` and does the work, so the window always draws. The window shows what this thread reports and sends it the buttons.
+
+**Before a window opens.** A build with the old names looks at nothing and starts as always. Otherwise the program takes `move.lock`:
+
+| Found | Then |
+|---|---|
+| Another Rusterm holds the lock | Its window comes to the front, and this start ends |
+| The program was started below the old hangard (4.4) | It starts itself again with `open -n` and ends. A build that is not in an app bundle cannot do this: it says so and ends |
+| Rusterm has its file, and nothing of a move is left | The lock is released; a start as always |
+| No file, and no trace of the old installation | The same |
+| Anything else | The window of the move |
+
+**Buttons that turn on by themselves.** While a screen waits for something outside (the old window is open, or a conversation keeps "Open Hangar" off), the thread looks again about once a second. Nothing else is looked at again without a press.
+
+**Steps 12 and 13.** `commit` writes `after: "service"` to `move.json` together with `done`. Each value is written when the thing before it is finished:
+
+| `after` | What is due |
+|---|---|
+| `service` | The window of the move imports the records of rush (`old_rush::start_importing`), notes the result, and **then** starts rustermd. rustermd starts the rush daemon with its first tab, so no other order is possible |
+| `tabs` | The window of the move releases the lock, opens Rusterm again and closes. That Rusterm writes `report` and opens the tabs. The guard gets the time at which the old holders ended (4.6), and only at this one start: later writes are the user's own |
+| `report` | The main window shows "Your tabs are now in Rusterm" in place of the tabs, until "Show my tabs" |
+| nothing | A start as always |
+
+A crash at any point goes on from the value that is written. When rustermd does not start, "The move did not finish" appears, and "Try again" begins with `service`.
+
+**"Open Hangar" is on only when `move-back` would do it now.** The same check answers both (`Mover::way_back`), so there is no case in which a button promises more than the command. When the old hangard still runs tabs, the screen says that they are still running, not that they were stopped.
+
+**"Start without them"** writes an empty file of Rusterm and opens Rusterm again. Nothing of Hangar changes, and `move-in` can move later (4.10).
+
+**Texts that are not drawn.** They are made from approved ones for states that the artboards do not show:
+
+| Where | Text |
+|---|---|
+| Rename-progress, before and after the stop | "Stop 9 tabs", "9 tabs stopped". Without running tabs the line is missing |
+| Rename-failed-after, another reason than rustermd | "Your tabs were stopped, but Rusterm did not open them yet: \<reason>." |
+| Rename-failed-after, tabs still run in Hangar | "Rusterm did not open your tabs yet: \<reason>." with the green line "**9 tabs are still running.** Closing this window does not stop them." |
+| Rename-done | The sentence of 4.7 about a file that could not be merged, as a gray line |
+| Everywhere | The plural of each line about a conversation, and the singular of each line about tabs |
 
 ### 5.1 The notice in a tab whose conversation was not resumed
 
