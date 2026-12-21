@@ -69,14 +69,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .to_string()
 }
 
-/// A Rush repository with commits and tags, a Hangar checkout that names a
+/// A Rush repository with commits and tags, a Rusterm checkout that names a
 /// pair in `rush.pair`, and the stubs. `rush` is the Rush repository, and
 /// `commits` holds the commit ids in order: `commits[0]` is v0.3.3's commit.
 struct Env {
     scratch: Scratch,
     home: PathBuf,
     cache: PathBuf,
-    hangar: PathBuf,
+    rusterm: PathBuf,
     rush: PathBuf,
     commits: Vec<String>,
 }
@@ -87,10 +87,10 @@ impl Env {
         let root = scratch.0.clone();
         let home = root.join("home");
         let cache = root.join("cache");
-        let hangar = root.join("hangar");
+        let rusterm = root.join("hangar");
         let rush = root.join("rush-remote");
         fs::create_dir_all(&home).expect("home");
-        fs::create_dir_all(&hangar).expect("hangar");
+        fs::create_dir_all(&rusterm).expect("hangar");
         fs::create_dir_all(&rush).expect("rush");
 
         // The Rush remote: two commits, and tags on both kinds.
@@ -146,15 +146,15 @@ impl Env {
         );
         git(&rush, &["tag", "v0.3.2", &commits[1]]);
 
-        // The Hangar checkout: a Cargo.toml named hangar, and a pair file.
-        write_hangar_version(&hangar, "0.6.2");
-        git(&hangar, &["init", "-q"]);
+        // The Rusterm checkout: a Cargo.toml named hangar, and a pair file.
+        write_rusterm_version(&rusterm, "0.6.2");
+        git(&rusterm, &["init", "-q"]);
 
         Env {
             scratch,
             home,
             cache,
-            hangar,
+            rusterm,
             rush,
             commits,
         }
@@ -162,7 +162,7 @@ impl Env {
 
     fn write_pair(&self, tag: &str, commit: &str) {
         fs::write(
-            self.hangar.join("rush.pair"),
+            self.rusterm.join("rush.pair"),
             format!("tag={tag}\ncommit={commit}\n"),
         )
         .expect("write rush.pair");
@@ -229,7 +229,7 @@ exit 0
             .args(args)
             .env("HOME", &self.home)
             .env("PATH", path)
-            .env("HANGAR_DIR", &self.hangar)
+            .env("HANGAR_DIR", &self.rusterm)
             .env("RUSH_REMOTE", &self.rush)
             .env("HANGAR_RUSH_CACHE", &self.cache)
             .env("TEST_LOCK_FILE", self.cache.join(".lock"))
@@ -284,9 +284,9 @@ exit 0
     }
 }
 
-fn write_hangar_version(hangar: &Path, version: &str) {
+fn write_rusterm_version(rusterm: &Path, version: &str) {
     fs::write(
-        hangar.join("Cargo.toml"),
+        rusterm.join("Cargo.toml"),
         format!("[package]\nname = \"hangar\"\nversion = \"{version}\"\n"),
     )
     .expect("write Hangar Cargo.toml");
@@ -350,11 +350,11 @@ fn the_pair_file_names_a_tag_and_a_full_commit() {
         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
 }
 
-/// From Hangar 0.7.0 on the rush tag is v plus the Hangar version. This test
-/// runs now, while Hangar is below 0.7.0, so it checks nothing yet, and it
+/// From Hangar 0.7.0 on the rush tag is v plus the Rusterm version. This test
+/// runs now, while Rusterm is below 0.7.0, so it checks nothing yet, and it
 /// enforces the rule from 0.7.0 on.
 #[test]
-fn from_0_7_0_the_pair_tag_is_the_hangar_version() {
+fn from_0_7_0_the_pair_tag_is_the_rusterm_version() {
     let manifest = fs::read_to_string(repo_root().join("Cargo.toml")).expect("Cargo.toml");
     let version = manifest
         .lines()
@@ -471,7 +471,7 @@ fn without_the_network_and_without_a_copy_the_install_stops() {
 #[test]
 fn from_0_7_0_a_pair_with_another_tag_is_refused() {
     let env = Env::new("rule");
-    write_hangar_version(&env.hangar, "0.7.0");
+    write_rusterm_version(&env.rusterm, "0.7.0");
     env.write_pair("v0.3.3", &env.commits[0]);
     let output = env.prepare(&[]);
     assert!(!output.status.success());
@@ -484,7 +484,7 @@ fn from_0_7_0_a_pair_with_another_tag_is_refused() {
 fn from_0_7_0_the_tag_of_the_same_number_is_used() {
     let env = Env::new("rule-ok");
     git(&env.rush, &["tag", "v0.7.0", &env.commits[0]]);
-    write_hangar_version(&env.hangar, "0.7.0");
+    write_rusterm_version(&env.rusterm, "0.7.0");
     env.write_pair("v0.7.0", &env.commits[0]);
     assert_ok(&env.prepare(&[]));
 }
@@ -546,7 +546,7 @@ fn a_matching_rush_build_passes_the_checks() {
     let env = Env::new("valid");
     env.write_pair("v0.3.3", &env.commits[0]);
     let output = build_with_rush(&env, "0.3.3", &env.commits[0], "false");
-    // The stub builds no Hangar, so the run stops at the Hangar binary, before anything is installed.
+    // The stub builds no Rusterm, so the run stops at the Rusterm binary, before anything is installed.
     let err = text(&output.stderr);
     assert!(err.contains("built hangar binary missing"), "{err}");
     assert!(!env.home.join(".local/bin/rush").exists());
@@ -603,7 +603,7 @@ fn installed_then(env: &Env, change: impl FnOnce(&Path)) -> Output {
 }
 
 #[test]
-fn a_work_folder_that_hangar_did_not_make_is_refused() {
+fn a_work_folder_that_rusterm_did_not_make_is_refused() {
     let env = Env::new("foreign");
     env.write_pair("v0.3.3", &env.commits[0]);
     fs::create_dir_all(env.work_folder()).unwrap();

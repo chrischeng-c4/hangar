@@ -1,4 +1,4 @@
-//! Phase 2 & 3 integration tests for `hangard` background PTY daemon,
+//! Phase 2 & 3 integration tests for `rustermd` background PTY daemon,
 //! seamless GUI re-attach, resize deduplication, frame coalescing, orphan-free
 //! shutdown, and the `⌘Q` Quit Choice Dialog (Stitch screen
 //! `2fd783aba7f2439891285dff2286e494`).
@@ -15,14 +15,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hangar::daemon::{
+use rusterm::daemon::{
     resolve_pty_socket_path, DaemonEvent, DaemonLayout, DaemonServer, DaemonState, DaemonTabLayout,
     DaemonWorkspaceLayout, SpawnSessionRequest, DAEMON_PROTOCOL_VERSION,
 };
-use hangar::daemon_client::{DaemonClient, DaemonSessionTransport};
-use hangar::terminal::{ExitStatus, SpawnOptions, State};
-use hangar::transport::SessionTransport;
-use hangar::Launch;
+use rusterm::daemon_client::{DaemonClient, DaemonSessionTransport};
+use rusterm::terminal::{ExitStatus, SpawnOptions, State};
+use rusterm::transport::SessionTransport;
+use rusterm::Launch;
 use support::{alive, pid_on, sh as support_sh, wait_until_gone, PATIENCE};
 use surface_app::Event;
 use surface_platform::Clipboard;
@@ -437,7 +437,7 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
         let sock1 = sock.clone();
         let script1 = script.to_owned();
         let mut h1 = Harness::open(1100., 680., move |wake| {
-            hangar::live_app_with_daemon(
+            rusterm::live_app_with_daemon(
                 move || wake.wake(),
                 move || {
                     Ok(Launch {
@@ -447,7 +447,7 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
                 },
                 Clipboard::memory(),
                 None,
-                Arc::new(hangar::notify::NoopNotifier),
+                Arc::new(rusterm::notify::NoopNotifier),
                 sock1.clone(),
             )
         });
@@ -522,7 +522,7 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
     // GUI 2 starts fresh against the same daemon socket and seamlessly re-attaches!
     let sock2 = sock.clone();
     let mut h2 = Harness::open(1100., 680., move |wake| {
-        hangar::live_app_with_daemon(
+        rusterm::live_app_with_daemon(
             move || wake.wake(),
             move || {
                 Ok(Launch {
@@ -532,7 +532,7 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
             },
             Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             sock2.clone(),
         )
     });
@@ -550,7 +550,7 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
         .expect("enter");
     wait_harness_sees(&mut h2, 0, "round2:hello-gui2");
 
-    // Now choose `全部停止並離開` in GUI 2 -> cleanly stops hangard and kills all sessions!
+    // Now choose `全部停止並離開` in GUI 2 -> cleanly stops rustermd and kills all sessions!
     assert!(!h2.runtime_mut().request_close().expect("request_close 3"));
     h2.draw();
     h2.runtime_mut()
@@ -651,12 +651,12 @@ fn old_daemon_remains_untouched_and_gui_explains_the_upgrade() {
     });
     let sock = socket.clone();
     let mut h = Harness::open(900., 620., move |wake| {
-        hangar::live_app_auto_daemon(
+        rusterm::live_app_auto_daemon(
             move || wake.wake(),
             || panic!("should not spawn another shell"),
             Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             sock,
         )
     });
@@ -808,7 +808,7 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
             script.to_owned(),
         );
         let mut h1 = Harness::open(1100., 680., move |wake| {
-            hangar::live_app_with_daemon_and_control(
+            rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
                 move || {
                     Ok(Launch {
@@ -818,7 +818,7 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
                 },
                 Clipboard::memory(),
                 Some(file1.clone()),
-                Arc::new(hangar::notify::NoopNotifier),
+                Arc::new(rusterm::notify::NoopNotifier),
                 sock1.clone(),
                 Some(control1.clone()),
             )
@@ -840,7 +840,7 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
     // GUI 2 re-attaches to the same daemon and the same file.
     let (sock2, file2, control2) = (sock.clone(), file.clone(), control.clone());
     let mut h2 = Harness::open(1100., 680., move |wake| {
-        hangar::live_app_with_daemon_and_control(
+        rusterm::live_app_with_daemon_and_control(
             move || wake.wake(),
             move || {
                 Ok(Launch {
@@ -850,7 +850,7 @@ fn gui_reattach_keeps_pins_names_sort_orders_and_auto_ask_and_the_file_keeps_the
             },
             Clipboard::memory(),
             Some(file2.clone()),
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             sock2.clone(),
             Some(control2.clone()),
         )
@@ -982,7 +982,7 @@ fn reattach_to_a_daemon_without_tab_ids_matches_by_position_and_keeps_a_new_sess
 
     let (sock2, file2, control2) = (sock.clone(), file.clone(), control.clone());
     let mut h = Harness::open(1100., 680., move |wake| {
-        hangar::live_app_with_daemon_and_control(
+        rusterm::live_app_with_daemon_and_control(
             move || wake.wake(),
             move || {
                 Ok(Launch {
@@ -992,7 +992,7 @@ fn reattach_to_a_daemon_without_tab_ids_matches_by_position_and_keeps_a_new_sess
             },
             Clipboard::memory(),
             Some(file2.clone()),
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             sock2.clone(),
             Some(control2.clone()),
         )
@@ -1081,7 +1081,7 @@ fn gui_reattach_keeps_recent_order_as_saved_and_a_later_use_moves_to_the_front()
             script.to_owned(),
         );
         let mut h1 = Harness::open(1100., 680., move |wake| {
-            hangar::live_app_with_daemon_and_control(
+            rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
                 move || {
                     Ok(Launch {
@@ -1091,7 +1091,7 @@ fn gui_reattach_keeps_recent_order_as_saved_and_a_later_use_moves_to_the_front()
                 },
                 Clipboard::memory(),
                 Some(file1.clone()),
-                Arc::new(hangar::notify::NoopNotifier),
+                Arc::new(rusterm::notify::NoopNotifier),
                 sock1.clone(),
                 Some(control1.clone()),
             )
@@ -1112,7 +1112,7 @@ fn gui_reattach_keeps_recent_order_as_saved_and_a_later_use_moves_to_the_front()
 
     let (sock2, file2, control2) = (sock.clone(), file.clone(), control.clone());
     let mut h2 = Harness::open(1100., 680., move |wake| {
-        hangar::live_app_with_daemon_and_control(
+        rusterm::live_app_with_daemon_and_control(
             move || wake.wake(),
             move || {
                 Ok(Launch {
@@ -1122,7 +1122,7 @@ fn gui_reattach_keeps_recent_order_as_saved_and_a_later_use_moves_to_the_front()
             },
             Clipboard::memory(),
             Some(file2.clone()),
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             sock2.clone(),
             Some(control2.clone()),
         )

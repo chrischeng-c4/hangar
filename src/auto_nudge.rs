@@ -23,7 +23,7 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(1500);
 /// Default nudge prompt sent to Claude Code when a plain-text question is detected.
 pub const DEFAULT_NUDGE_PROMPT: &str = "Please present the pending choice or confirmation using the AskUserQuestion tool instead of plain text (unless it requires the user to run manual terminal commands).";
 
-/// Lightweight notice attached to a session when Hangar auto-nudges it,
+/// Lightweight notice attached to a session when Rusterm auto-nudges it,
 /// rendered in the 40px inline strip above the terminal (Stitch Screen `c63ede278bcb4b7792ba368670c0f8aa`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoNudgeNotice {
@@ -556,7 +556,7 @@ impl Drop for AutoNudgeHandle {
     }
 }
 
-/// Attaches the auto-nudge worker to a running `hangard` [`DaemonState`].
+/// Attaches the auto-nudge worker to a running `rustermd` [`DaemonState`].
 /// Transcript reads and classification run entirely off the UI thread.
 pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> AutoNudgeHandle {
     let mut engine = AutoNudgeEngine::default();

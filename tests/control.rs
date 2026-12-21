@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Hangar's Unix-socket control plane and
+//! End-to-end integration tests for Rusterm's Unix-socket control plane and
 //! workspace/worktree discovery.
 
 use std::fs;
@@ -9,9 +9,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hangar::control::send_request;
-use hangar::terminal::SpawnOptions;
-use hangar::Launch;
+use rusterm::control::send_request;
+use rusterm::terminal::SpawnOptions;
+use rusterm::Launch;
 use serde_json::{json, Value};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
@@ -91,7 +91,7 @@ impl ControlWindow {
         let _ = fs::remove_file(&socket);
         let sock_for_app = socket.clone();
         let harness = Harness::open(1000., 600., move |wake| {
-            hangar::live_app_with_control(
+            rusterm::live_app_with_control(
                 move || wake.wake(),
                 || {
                     let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
@@ -447,7 +447,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut out = Vec::new();
-            let res = hangar::mcp::serve_io(Cursor::new(input.into_bytes()), &mut out, &sock)
+            let res = rusterm::mcp::serve_io(Cursor::new(input.into_bytes()), &mut out, &sock)
                 .map(|()| String::from_utf8(out).expect("utf-8 mcp output"));
             let _ = tx.send(res);
         });
@@ -1394,7 +1394,7 @@ fn tab_list_and_reuse_existing_start_unstarted_restored_tab() {
 fn start_tty(win: &ControlWindow, cwd: &Path, caller: u64, script: &str) -> std::process::Child {
     use std::process::Stdio;
     assert!(
-        hangar::cli::parse_command(&["hangar".into(), "tty".into(), "--help".into()], None)
+        rusterm::cli::parse_command(&["hangar".into(), "tty".into(), "--help".into()], None)
             .is_some()
     );
     Command::new(env!("CARGO_BIN_EXE_hangar"))

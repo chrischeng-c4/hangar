@@ -4,7 +4,7 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use hangar::terminal::{ExitStatus, SpawnOptions, Terminal};
+use rusterm::terminal::{ExitStatus, SpawnOptions, Terminal};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 

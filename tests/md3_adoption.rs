@@ -1,17 +1,17 @@
-//! Integration tests verifying Hangar's Phase 3E Material Design 3 adoption
+//! Integration tests verifying Rusterm's Phase 3E Material Design 3 adoption
 //! (`weave_surface::desktop` at `Density::Compact`, `TargetMode::Auto`,
 //! `MotionScheme::Expressive`):
 //! 1. Compact `SegmentedControl` (32px face height, roving keyboard arrows, checked state)
 //! 2. `context_menu` viewport edge flip near right & bottom window edges + typeahead + Escape
-//! 4. Real-font (`surface_wgpu::TextSystem` + `hangar::fonts()`) single-line layout guarantees
+//! 4. Real-font (`surface_wgpu::TextSystem` + `rusterm::fonts()`) single-line layout guarantees
 //!    across App/Workspace/Tab Settings and `#tab-sort-bar`
 //! 5. Live multi-character 500ms typeahead (`"move r"` -> `tab-menu-move-right`)
-//! 6. Live terminal Escape focus restoration + Hangar dark-amber Warning banner palette
+//! 6. Live terminal Escape focus restoration + Rusterm dark-amber Warning banner palette
 
 mod support;
 
-use hangar::auto_nudge::AutoNudgeNotice;
-use hangar::{Hangar, Launch, Program, Session, Status, Workspace};
+use rusterm::auto_nudge::AutoNudgeNotice;
+use rusterm::{Launch, Program, Rusterm, Session, Status, Workspace};
 use surface::{Color, Rect, Role};
 use surface_app::{EditKey, Event, Key, KeyPress, Modifiers, Runtime};
 use surface_wgpu::TextSystem;
@@ -72,9 +72,9 @@ fn tab_focus_until(h: &mut Harness, target: &str) {
 #[test]
 fn settings_segmented_controls_use_compact_md3_with_roving_keyboard_and_checked_state() {
     let session = Session::new("~/dev/hangar", Some("main"), Program::Claude, Status::Idle);
-    let hangar = Hangar::new(vec![Workspace::new("devops", vec![session])]);
+    let rusterm = Rusterm::new(vec![Workspace::new("devops", vec![session])]);
     let mut h = Harness::open(1024., 680., move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     h.draw();
     h.draw();
@@ -178,10 +178,10 @@ fn context_menus_flip_within_viewport_near_right_and_bottom_edges_and_support_ty
             vec![tab(&format!("t-{i}"))],
         ));
     }
-    let hangar = Hangar::new(workspaces);
+    let rusterm = Rusterm::new(workspaces);
     let (win_w, win_h) = (720., 420.);
     let mut h = Harness::open(win_w, win_h, move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     h.draw();
     h.draw();
@@ -303,9 +303,9 @@ fn md3_banners_render_auto_nudge_and_dismiss_cleanly() {
         debounce_ms: 1500,
     });
 
-    let hangar = Hangar::new(vec![Workspace::new("devops", vec![session])]);
+    let rusterm = Rusterm::new(vec![Workspace::new("devops", vec![session])]);
     let mut h = Harness::open(1024., 680., move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     h.draw();
     h.draw();
@@ -333,7 +333,7 @@ fn md3_banners_render_auto_nudge_and_dismiss_cleanly() {
 
 fn real_text_system() -> TextSystem {
     let mut ts = TextSystem::default();
-    for font in hangar::fonts() {
+    for font in rusterm::fonts() {
         ts.add_font(font);
     }
     ts
@@ -423,9 +423,9 @@ fn assert_single_line_segments(
 #[test]
 fn real_font_segmented_controls_stay_single_line_across_all_dialogs_and_sort_bar() {
     let session = Session::new("~/dev/hangar", Some("main"), Program::Claude, Status::Idle);
-    let hangar = Hangar::new(vec![Workspace::new("devops", vec![session])]);
+    let rusterm = Rusterm::new(vec![Workspace::new("devops", vec![session])]);
     let mut ts = real_text_system();
-    let mut runtime = Runtime::new(hangar::app(|| {}, hangar)).expect("runtime builds");
+    let mut runtime = Runtime::new(rusterm::app(|| {}, rusterm)).expect("runtime builds");
     render_with_fonts(&mut runtime, 1024., 680., &mut ts);
 
     // 1. App Settings dialog (Off | On) — both states single-line <= 34px face, <= 22px label.
@@ -559,12 +559,12 @@ fn tab_context_menu_live_multichar_typeahead_moves_to_move_right() {
             Status::Idle,
         )
     };
-    let hangar = Hangar::new(vec![Workspace::new(
+    let rusterm = Rusterm::new(vec![Workspace::new(
         "ws-0",
         vec![tab("alpha"), tab("beta"), tab("gamma")],
     )]);
     let mut h = Harness::open(900., 560., move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     h.draw();
     h.draw();
@@ -626,7 +626,7 @@ fn menu_escape_dismissal_restores_focus_to_live_terminal_and_warning_banner_is_a
     window.see("ready");
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
 
-    // M2: `#shell-fallback` Warning banner uses Hangar's dark amber container, not mauve.
+    // M2: `#shell-fallback` Warning banner uses Rusterm's dark amber container, not mauve.
     let dom = window.runtime().dom();
     let fallback_id = dom
         .by_id("shell-fallback")
@@ -700,7 +700,7 @@ fn app_settings_show_the_same_build_as_the_cli_even_in_a_narrow_window() {
     let mut output = Vec::new();
     let args = ["hangar".to_owned(), "--version".to_owned()];
     assert_eq!(
-        hangar::cli::run_with_io(
+        rusterm::cli::run_with_io(
             &args,
             std::path::Path::new("/unused"),
             None,
@@ -713,7 +713,7 @@ fn app_settings_show_the_same_build_as_the_cli_even_in_a_narrow_window() {
     assert!(versions.lines().nth(1).unwrap().starts_with("Rush "));
     let mut ts = real_text_system();
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut runtime = Runtime::new(hangar::live_app_with_undo_grace(
+    let mut runtime = Runtime::new(rusterm::live_app_with_undo_grace(
         move || {
             let _ = tx.send(());
         },
@@ -721,7 +721,7 @@ fn app_settings_show_the_same_build_as_the_cli_even_in_a_narrow_window() {
         surface_platform::Clipboard::memory(),
         None,
         None,
-        hangar::DEFAULT_UNDO_GRACE,
+        rusterm::DEFAULT_UNDO_GRACE,
     ))
     .unwrap();
     render_with_fonts(&mut runtime, 1024., 680., &mut ts);
@@ -804,7 +804,7 @@ fn app_settings_show_the_same_build_as_the_cli_even_in_a_narrow_window() {
 #[test]
 fn a_short_settings_window_keeps_close_visible_while_versions_scroll() {
     let mut ts = real_text_system();
-    let mut runtime = Runtime::new(hangar::app(|| {}, Hangar::default())).unwrap();
+    let mut runtime = Runtime::new(rusterm::app(|| {}, Rusterm::default())).unwrap();
     let (w, h) = (360., 280.);
     render_with_fonts(&mut runtime, w, h, &mut ts);
     let cmd = Modifiers {

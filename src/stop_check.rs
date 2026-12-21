@@ -18,7 +18,7 @@ use crate::restart_claude::WouldEnd;
 use crate::restart_window::{Flush, Flushed};
 use crate::sessions::Sessions;
 use crate::store::Saved;
-use crate::{Hangar, Program, Session, Shared};
+use crate::{Program, Rusterm, Session, Shared};
 
 /// How long a look for the Claude sessions may take.
 pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -66,7 +66,7 @@ pub(crate) struct Ask {
     pub(crate) seq: u64,
     /// Why the tabs could not be written, once the user has to be told.
     pub unsaved: Option<String>,
-    /// "Stop all and quit" waits for hangard.
+    /// "Stop all and quit" waits for rustermd.
     pub(crate) stopping: bool,
     /// Why it could not stop.
     pub(crate) failed: Option<String>,
@@ -93,15 +93,15 @@ pub(crate) enum Seen {
     Runs(Option<ClaudeSessionInfo>),
 }
 
-fn sessions_of(hangar: &Hangar) -> impl Iterator<Item = (&str, &Session)> {
-    hangar
+fn sessions_of(rusterm: &Rusterm) -> impl Iterator<Item = (&str, &Session)> {
+    rusterm
         .profiles
         .iter()
         .flat_map(|profile| &profile.workspaces)
         .flat_map(|w| w.sessions.iter().map(move |s| (w.name.as_str(), s)))
 }
 
-impl Hangar {
+impl Rusterm {
     /// Whether a tab other than the one of `owner` has the conversation `id`.
     pub(crate) fn holds_elsewhere(&self, owner: SessionId, id: &str) -> bool {
         sessions_of(self).any(|(_, s)| {
@@ -374,13 +374,13 @@ fn kept(mut saved: Saved) -> Saved {
     saved
 }
 
-/// Stops after the tabs are written: what ends with hangard can only come back
+/// Stops after the tabs are written: what ends with rustermd can only come back
 /// from the file.
 fn persist(state: Shared, sessions: &Rc<Sessions>, seq: u64, then: Check) {
     let Some(stop) = state.0.with(|h| h.restart_ask.as_ref().map(|ask| ask.stop)) else {
         return;
     };
-    // A restart that ends tabs leaves hangard and the window's file alone.
+    // A restart that ends tabs leaves rustermd and the window's file alone.
     if matches!(stop, Stop::WouldEnd(_)) {
         return proceed(state, sessions, stop);
     }
@@ -389,7 +389,7 @@ fn persist(state: Shared, sessions: &Rc<Sessions>, seq: u64, then: Check) {
             (ask.check, ask.then) = (Check::Checking, Some(then));
         }
     });
-    let saved = state.0.with(Hangar::saved);
+    let saved = state.0.with(Rusterm::saved);
     match crate::restart_window::flush(seq, &saved) {
         Flush::Nothing => proceed(state, sessions, stop),
         Flush::Failed(reason) => flushed(state, sessions, (seq, Box::new(saved), Err(reason))),
@@ -409,7 +409,7 @@ pub(crate) fn flushed(state: Shared, sessions: &Rc<Sessions>, answer: Flushed) {
     let then = ask.then.unwrap_or(Check::Clean);
     match result {
         // The tabs changed while they were written: write them again.
-        Ok(()) if kept(state.0.with(Hangar::saved)) != kept(*saved) => {
+        Ok(()) if kept(state.0.with(Rusterm::saved)) != kept(*saved) => {
             persist(state, sessions, seq, then);
         }
         Ok(()) => proceed(state, sessions, ask.stop),
@@ -452,7 +452,7 @@ pub(crate) fn hear_stops(stopped: weave_desktop::Sender<Result<(), String>>) {
     STOPPED.with(|s| *s.borrow_mut() = Some(stopped));
 }
 
-/// Stops everything and closes the window. A hangard is waited for on another
+/// Stops everything and closes the window. A rustermd is waited for on another
 /// thread, and the window closes only after it has stopped.
 fn quit(state: Shared, sessions: &Rc<Sessions>) {
     let waits = state

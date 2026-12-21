@@ -38,7 +38,7 @@ use crate::{
     open_workspace_menu, open_workspace_settings, open_workspace_settings_for, reopen_closed_tab,
     request_close_workspace, request_close_workspace_at, select, set_current_tab_sort,
     set_workspace_sort_action, start_again, step_search, telemetry_view, toggle_pin_tab,
-    toggle_pin_workspace, toggle_workspace_sort_menu, update_search_query, Hangar, Program,
+    toggle_pin_workspace, toggle_workspace_sort_menu, update_search_query, Program, Rusterm,
     Session, Shared, Status, Ui, Workspace,
 };
 
@@ -263,7 +263,7 @@ fn sessions_label(count: usize) -> String {
     }
 }
 
-pub fn window(app: &Hangar, state: Shared, ui: &Ui) -> V {
+pub fn window(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     if let Some(sessions) = ui {
         sessions.show(app.shown_live());
     }
@@ -308,7 +308,7 @@ fn dialog_theme() -> &'static Theme {
     crate::dialog::theme()
 }
 
-fn dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     if let Some(form) = app.form.as_ref() {
         return crate::dialog::workspace_dialog(form, app.window, state, ui);
     }
@@ -348,7 +348,7 @@ fn new_workspace_button(state: Shared, ui: &Ui) -> V {
 }
 
 /// The window keeps the title bar of macOS, so this has no window controls.
-fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
+fn top_bar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let title = app.current().map_or(crate::names::CLI, |w| w.name.as_str());
     let mut left_items: Vec<V> = if let Some(current_ws) = app.current() {
         let can_move_up = app.can_move_workspace(app.selected, -1);
@@ -497,7 +497,7 @@ fn top_bar(app: &Hangar, state: Shared, ui: &Ui) -> V {
     )
 }
 
-fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
+fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let input = View::new(
         Node::new(Role::TextInput, "Filter workspaces")
             .id("workspace-filter")
@@ -509,12 +509,12 @@ fn sidebar(app: &Hangar, state: Shared, ui: &Ui) -> V {
             ),
     )
     .on_press(action(move || {
-        state.0.with(|hangar| hangar.filter_focused.set(true));
+        state.0.with(|rusterm| rusterm.filter_focused.set(true));
     }))
     .on_input(move |text| {
-        crate::change(state.1, move |hangar| {
-            hangar.filter_focused.set(true);
-            hangar.filter.clone_from(&text);
+        crate::change(state.1, move |rusterm| {
+            rusterm.filter_focused.set(true);
+            rusterm.filter.clone_from(&text);
         })
     })
     .text_input_placeholder("Filter workspaces", ON_SURFACE_VARIANT)
@@ -794,14 +794,14 @@ fn workspace_row(
         style,
         [pad(8.), names, summary, pad(8.)],
     )
-    .on_press(select(state.1, ui, move |hangar| {
-        hangar.select_workspace(index)
+    .on_press(select(state.1, ui, move |rusterm| {
+        rusterm.select_workspace(index)
     }))
     .on_context_menu(move |pt| open_workspace_menu(set_state, index, (pt.x, pt.y)))
 }
 
 /// Popover menu for choosing the sidebar workspace sort order (`#workspace-sort-menu`).
-fn workspace_sort_menu(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+fn workspace_sort_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     if !app.workspace_sort_menu {
         return None;
     }
@@ -833,7 +833,7 @@ fn workspace_sort_menu(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
 }
 
 /// Right-click context menu for a workspace row (`#workspace-menu`).
-fn workspace_context_menu(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+fn workspace_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let menu_state = app.workspace_menu?;
     let workspace = app.workspaces.get(menu_state.index)?;
     let index = menu_state.index;
@@ -903,7 +903,7 @@ fn workspace_context_menu(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
     ))
 }
 
-fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
+fn main_area(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let mut children = Vec::new();
     match app.current() {
         Some(workspace) => {
@@ -954,7 +954,7 @@ fn main_area(app: &Hangar, state: Shared, ui: &Ui) -> V {
 
 /// The context row and the terminal with the Inspector at their right. Its
 /// top is at the level of the context row.
-fn beside_inspector(app: &Hangar, session: &Session, body: Vec<V>, state: Shared, ui: &Ui) -> V {
+fn beside_inspector(app: &Rusterm, session: &Session, body: Vec<V>, state: Shared, ui: &Ui) -> V {
     let column = Node::new(Role::Group, "")
         .styled(Style::column().grow(1.).clip(true))
         .shrink_to_fit_width();
@@ -978,7 +978,7 @@ fn inset(style: Style, child: V) -> V {
 }
 
 /// Compact terminal search bar (`⌘F`) shown above the terminal pane.
-fn terminal_search_bar(app: &Hangar, state: Shared, ui: &Ui) -> [V; 2] {
+fn terminal_search_bar(app: &Rusterm, state: Shared, ui: &Ui) -> [V; 2] {
     let input_ui = ui.clone();
     let key_ui = ui.clone();
     let input = View::new(
@@ -1093,8 +1093,8 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                     .severity(BannerSeverity::Warning)
                     .symbol(MaterialSymbol::Warning)
                     .dismiss_label("Dismiss notice")
-                    .on_dismiss(select(state.1, ui, move |hangar| {
-                        if let Some(session) = hangar.live_session(id) {
+                    .on_dismiss(select(state.1, ui, move |rusterm| {
+                        if let Some(session) = rusterm.live_session(id) {
                             session.fallback_dismissed = true;
                         }
                     }))
@@ -1124,8 +1124,8 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                     .symbol(sym)
                     .action("start-again", "Start again", start_again(state, ui, id))
                     .dismiss_label("Dismiss notice")
-                    .on_dismiss(select(state.1, ui, move |hangar| {
-                        if let Some(session) = hangar.live_session(id) {
+                    .on_dismiss(select(state.1, ui, move |rusterm| {
+                        if let Some(session) = rusterm.live_session(id) {
                             session.exit_dismissed = true;
                         }
                     }))
@@ -1147,10 +1147,10 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
             }
             let notice = state
                 .0
-                .with(|hangar| crate::resume_notice::view(hangar, session, state, ui));
+                .with(|rusterm| crate::resume_notice::view(rusterm, session, state, ui));
             parts.extend(notice.into_iter().flatten());
             let body = Live::view(&live, session.tty_parent.is_none(), move || {
-                state.0.with(|hangar| hangar.filter_focused.set(false));
+                state.0.with(|rusterm| rusterm.filter_focused.set(false));
             });
             parts.extend(pane(body));
             parts
@@ -1167,7 +1167,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
     }
 }
 
-/// Wraps a full-width MD3 `BannerView` inside Hangar's 8px horizontal inset
+/// Wraps a full-width MD3 `BannerView` inside Rusterm's 8px horizontal inset
 /// above the terminal pane so `width: 100%` never overflows the side margins.
 pub(crate) fn banner_inset(banner: V) -> [V; 2] {
     let wrap = View::new(
@@ -1272,7 +1272,7 @@ fn placeholder(session: &Session) -> V {
     ])
 }
 
-fn tab_bar(app: &Hangar, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
+fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     let count = workspace.sessions.len();
     let pinned_count = workspace.pinned_count();
     let unpinned_count = count.saturating_sub(pinned_count);
@@ -1352,7 +1352,7 @@ fn pinned_divider() -> V {
 
 /// The unpinned tabs, scrolled horizontally by Surface with native edge fades.
 fn tab_strip(
-    app: &Hangar,
+    app: &Rusterm,
     workspace: &Workspace,
     pinned_count: usize,
     state: Shared,
@@ -1424,11 +1424,11 @@ fn count_button(count: usize, tab_sort: SortOrder, (_, set_state): Shared) -> V 
         ON_SURFACE_VARIANT,
     ));
     control("tab-count", &format!("All tabs, {count}"), style, parts).on_press(action(move || {
-        set_state.update(|hangar| {
-            hangar.tab_menu = None;
-            hangar.workspace_menu = None;
-            hangar.workspace_sort_menu = false;
-            hangar.tab_list = true;
+        set_state.update(|rusterm| {
+            rusterm.tab_menu = None;
+            rusterm.workspace_menu = None;
+            rusterm.workspace_sort_menu = false;
+            rusterm.tab_list = true;
         })
     }))
 }
@@ -1512,7 +1512,7 @@ fn tab_list_reopen_footer(state: Shared, ui: &Ui) -> V {
 /// All tabs of the workspace, placed viewport-safely via `MenuAnchor` and
 /// `place_menu` below `#tab-count`. It is over the window, so no key reaches
 /// the terminal while it is open.
-fn tab_list(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let workspace = app.current().filter(|_| app.tab_list)?;
     let trigger_w = if workspace.tab_sort != SortOrder::Manual {
         COUNT_SORTED_WIDTH
@@ -1666,15 +1666,15 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
     View::new(node)
         .children(parts)
         .cursor(CursorStyle::Pointer)
-        .on_press(select(state.1, ui, move |hangar| {
-            hangar.select_session(index);
-            hangar.tab_list = false;
+        .on_press(select(state.1, ui, move |rusterm| {
+            rusterm.select_session(index);
+            rusterm.tab_list = false;
         }))
 }
 
 /// Right-click context menu for a tab (`Pin tab` / `Unpin tab`, `Move left` /
 /// `Move right` within its pin zone, and `Close tab` for unpinned tabs).
-fn tab_context_menu(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let menu_state = app.tab_menu?;
     let workspace = app.current()?;
     let session = workspace.sessions.get(menu_state.index)?;
@@ -1847,14 +1847,14 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
     let set_state = state.1;
     View::new(node)
         .children(parts)
-        .on_press(select(state.1, ui, move |hangar| {
-            hangar.select_session(index)
+        .on_press(select(state.1, ui, move |rusterm| {
+            rusterm.select_session(index)
         }))
         .on_context_menu(move |pt| open_tab_menu(set_state, index, (pt.x, pt.y)))
         .cursor(CursorStyle::Pointer)
 }
 
-fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
+fn context_row(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
     // What the window, the sidebar, the margin and the panel leave.
     let panel = if app.inspector_shown() {
         inspector::WIDTH + inspector::SPACE
@@ -1954,7 +1954,7 @@ fn context_row(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
 /// Below this width the shortcut bar shows the short list.
 const NARROW: f32 = 1000.;
 
-fn shortcut_bar(app: &Hangar, ui: &Ui) -> V {
+fn shortcut_bar(app: &Rusterm, ui: &Ui) -> V {
     let mut hint_pairs = vec![
         ("⌘T", "New tab"),
         ("⌘← →", "Switch tab"),

@@ -1,4 +1,4 @@
-//! How many files `hangard` may have open. See `docs/open-files.md`.
+//! How many files `rustermd` may have open. See `docs/open-files.md`.
 
 use std::io;
 use std::os::unix::process::CommandExt;

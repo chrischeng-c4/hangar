@@ -23,7 +23,7 @@ use crate::resume_notice::{State, Typed};
 use crate::resume_once;
 use crate::terminal::Prompt;
 use crate::transport::SessionTransport;
-use crate::Hangar;
+use crate::Rusterm;
 
 /// The most bytes of a session name.
 pub const NAME_LIMIT: usize = 128;
@@ -80,8 +80,8 @@ pub(crate) fn resume_line(id: &str) -> Option<String> {
 
 /// The ids of the Claude Code sessions that other tabs than `tab_id` hold, in
 /// all workspaces.
-pub(crate) fn open_elsewhere(hangar: &Hangar, tab_id: &str) -> Vec<String> {
-    let mut ids: Vec<String> = hangar
+pub(crate) fn open_elsewhere(rusterm: &Rusterm, tab_id: &str) -> Vec<String> {
+    let mut ids: Vec<String> = rusterm
         .workspaces
         .iter()
         .flat_map(|workspace| &workspace.sessions)
@@ -111,12 +111,12 @@ pub(crate) struct Click {
 }
 
 /// `None` when another tab has the conversation `id`. Reads no file.
-pub(crate) fn resume_now(hangar: &Hangar, tab_id: &str, id: &str) -> Option<Click> {
-    let open = open_elsewhere(hangar, tab_id);
+pub(crate) fn resume_now(rusterm: &Rusterm, tab_id: &str, id: &str) -> Option<Click> {
+    let open = open_elsewhere(rusterm, tab_id);
     if open.iter().any(|open| open == id) {
         return None;
     }
-    let tab = hangar
+    let tab = rusterm
         .workspaces
         .iter()
         .flat_map(|workspace| &workspace.sessions)
@@ -126,11 +126,11 @@ pub(crate) fn resume_now(hangar: &Hangar, tab_id: &str, id: &str) -> Option<Clic
         id: id.to_owned(),
         open,
         binding: Binding {
-            profile_id: hangar.profile.id.clone(),
+            profile_id: rusterm.profile.id.clone(),
             auth_source: tab.auth_source,
         },
         places: Places::current(),
-        typed: hangar.typed.clone(),
+        typed: rusterm.typed.clone(),
     })
 }
 
@@ -454,7 +454,7 @@ const PROMPT_EVERY: Duration = Duration::from_millis(250);
 const FOLDER_EVERY: Duration = Duration::from_secs(10);
 
 /// Starts the thread. It asks only while a tab is watched, so the window
-/// never waits for `hangard` or for files. `found` is called when the facts
+/// never waits for `rustermd` or for files. `found` is called when the facts
 /// of a tab change.
 pub(crate) fn start_worker(
     projects: Option<PathBuf>,

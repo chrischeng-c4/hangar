@@ -215,9 +215,9 @@ fn clean(text: &str, limit: usize, tabs: bool) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn a_worker_keeps_the_limit_of_open_files_that_hangard_got() {
+    fn a_worker_keeps_the_limit_of_open_files_that_rustermd_got() {
         const NAME: &str =
-            "hive::process::tests::a_worker_keeps_the_limit_of_open_files_that_hangard_got";
+            "hive::process::tests::a_worker_keeps_the_limit_of_open_files_that_rustermd_got";
         const INNER: &str = "OPEN_FILES_TEST_INNER";
         // The limit belongs to the whole process, so this runs in its own.
         if std::env::var_os(INNER).is_none() {

@@ -27,7 +27,7 @@ use crate::view::{
 };
 use crate::worktree_diff::{inspect, DiffBase};
 use crate::{
-    close_inspector, open_tab_settings, toggle_inspector, AutoNudgeSource, Hangar, Program,
+    close_inspector, open_tab_settings, toggle_inspector, AutoNudgeSource, Program, Rusterm,
     Session, Shared, Status, Ui,
 };
 
@@ -267,7 +267,7 @@ impl ChangesWorker {
 }
 
 /// The button of the context row.
-pub(crate) fn toggle_button(app: &Hangar, state: Shared, ui: &Ui) -> V {
+pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let fits = app.inspector_fits();
     let (fill, color) = if fits && app.inspector_open {
         (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
@@ -444,7 +444,7 @@ fn color_of(status: Status) -> Color {
 }
 
 /// The state of the agent and since when. Only a tab with a report has one.
-fn status_line(app: &Hangar, session: &Session) -> Option<V> {
+fn status_line(app: &Rusterm, session: &Session) -> Option<V> {
     if !session.reported {
         return None;
     }
@@ -570,7 +570,7 @@ fn subtasks(session: &Session) -> Option<V> {
     ))
 }
 
-fn changes(app: &Hangar, session: &Session) -> Option<V> {
+fn changes(app: &Rusterm, session: &Session) -> Option<V> {
     let changes = app.changes.get(session.path.as_ref()?)?;
     let files = match changes.files {
         1 => "1 file".to_owned(),
@@ -600,7 +600,7 @@ pub(crate) fn memory(bytes: u64) -> String {
     }
 }
 
-fn resources(app: &Hangar, session: &Session) -> Option<V> {
+fn resources(app: &Rusterm, session: &Session) -> Option<V> {
     let mut lines = Vec::new();
     let usage = app
         .sys_metrics
@@ -648,7 +648,7 @@ fn resources(app: &Hangar, session: &Session) -> Option<V> {
     (!lines.is_empty()).then(|| section("RESOURCES", lines))
 }
 
-fn auto_ask(app: &Hangar, state: Shared, ui: &Ui) -> V {
+fn auto_ask(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let tab = app.current().map_or(0, |ws| ws.selected);
     let (on, source) = app.resolve_auto_nudge(app.selected, tab);
     let label = match (on, source) {
@@ -690,7 +690,7 @@ fn auto_ask(app: &Hangar, state: Shared, ui: &Ui) -> V {
 
 /// The panel of `session`. A part without data is not there at all. The
 /// header stays; the parts below it scroll in a low window.
-pub(crate) fn panel(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> V {
+pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
     let tab = tab_of(session, ui);
     let head = group(
         "",

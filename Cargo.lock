@@ -903,35 +903,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36119f3a540b086b4e436bb2b588cf98a68863470e0e880f4d0842f112a3183a"
 
 [[package]]
-name = "hangar"
-version = "0.6.2"
-dependencies = [
- "alacritty_terminal",
- "base64",
- "libc",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "rusqlite",
- "security-framework",
- "serde",
- "serde_json",
- "sha2",
- "surface",
- "surface-app",
- "surface-material",
- "surface-platform",
- "surface-wgpu",
- "toml_edit",
- "unicode-segmentation",
- "unicode-width 0.2.3",
- "weave-desktop",
- "weave-reactive",
- "weave-surface",
- "zeroize",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2002,6 +1973,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rusterm"
+version = "0.6.2"
+dependencies = [
+ "alacritty_terminal",
+ "base64",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "rusqlite",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "sha2",
+ "surface",
+ "surface-app",
+ "surface-material",
+ "surface-platform",
+ "surface-wgpu",
+ "toml_edit",
+ "unicode-segmentation",
+ "unicode-width 0.2.3",
+ "weave-desktop",
+ "weave-reactive",
+ "weave-surface",
+ "zeroize",
 ]
 
 [[package]]

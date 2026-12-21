@@ -37,12 +37,12 @@ fn tab(live: SessionId, claude: Option<&str>) -> Session {
     session
 }
 
-fn hangar(tabs: Vec<Session>) -> Hangar {
-    Hangar::new(vec![Workspace::new("home", tabs)])
+fn rusterm(tabs: Vec<Session>) -> Rusterm {
+    Rusterm::new(vec![Workspace::new("home", tabs)])
 }
 
-fn held(hangar: &Hangar, live: SessionId) -> Option<String> {
-    hangar
+fn held(rusterm: &Rusterm, live: SessionId) -> Option<String> {
+    rusterm
         .profiles
         .iter()
         .flat_map(|p| &p.workspaces)
@@ -53,40 +53,40 @@ fn held(hangar: &Hangar, live: SessionId) -> Option<String> {
 
 #[test]
 fn a_tab_without_claude_and_without_output_loses_the_id_that_moved() {
-    let mut hangar = hangar(vec![tab(1, Some("x")), tab(2, Some("x"))]);
-    assert!(hangar.holds_elsewhere(1, "x"));
-    hangar.claim_claude(1, "x", &|_| Seen::Runs(None));
-    assert_eq!(held(&hangar, 1).as_deref(), Some("x"));
-    assert_eq!(held(&hangar, 2), None);
-    assert!(!hangar.holds_elsewhere(1, "x"));
+    let mut rusterm = rusterm(vec![tab(1, Some("x")), tab(2, Some("x"))]);
+    assert!(rusterm.holds_elsewhere(1, "x"));
+    rusterm.claim_claude(1, "x", &|_| Seen::Runs(None));
+    assert_eq!(held(&rusterm, 1).as_deref(), Some("x"));
+    assert_eq!(held(&rusterm, 2), None);
+    assert!(!rusterm.holds_elsewhere(1, "x"));
 }
 
 #[test]
 fn a_tab_that_runs_another_conversation_takes_its_own() {
-    let mut hangar = hangar(vec![tab(1, Some("x")), tab(2, Some("x"))]);
-    hangar.claim_claude(1, "x", &|_| Seen::Runs(Some(info("y"))));
-    assert_eq!(held(&hangar, 2).as_deref(), Some("y"));
+    let mut rusterm = rusterm(vec![tab(1, Some("x")), tab(2, Some("x"))]);
+    rusterm.claim_claude(1, "x", &|_| Seen::Runs(Some(info("y"))));
+    assert_eq!(held(&rusterm, 2).as_deref(), Some("y"));
 }
 
 #[test]
 fn a_tab_the_window_cannot_tell_about_keeps_its_id() {
-    let mut hangar_ = hangar(vec![tab(1, Some("x")), tab(2, Some("x"))]);
-    hangar_.claim_claude(1, "x", &|_| Seen::Unknown);
-    assert_eq!(held(&hangar_, 2).as_deref(), Some("x"));
+    let mut rusterm_ = rusterm(vec![tab(1, Some("x")), tab(2, Some("x"))]);
+    rusterm_.claim_claude(1, "x", &|_| Seen::Unknown);
+    assert_eq!(held(&rusterm_, 2).as_deref(), Some("x"));
     // The same conversation in both is not certain either.
-    hangar_.claim_claude(1, "x", &|_| Seen::Runs(Some(info("x"))));
-    assert_eq!(held(&hangar_, 2).as_deref(), Some("x"));
+    rusterm_.claim_claude(1, "x", &|_| Seen::Runs(Some(info("x"))));
+    assert_eq!(held(&rusterm_, 2).as_deref(), Some("x"));
     // Nor is a tab that is still resuming.
     let mut resuming = tab(2, Some("x"));
     resuming.resume_pending = true;
-    let mut hangar_ = hangar(vec![tab(1, Some("x")), resuming]);
-    hangar_.claim_claude(1, "x", &|_| Seen::Runs(None));
-    assert_eq!(held(&hangar_, 2).as_deref(), Some("x"));
+    let mut rusterm_ = rusterm(vec![tab(1, Some("x")), resuming]);
+    rusterm_.claim_claude(1, "x", &|_| Seen::Runs(None));
+    assert_eq!(held(&rusterm_, 2).as_deref(), Some("x"));
 }
 
 #[test]
 fn a_tab_of_another_profile_without_a_shell_loses_the_id_too() {
-    let mut shown = hangar(vec![tab(1, Some("x"))]);
+    let mut shown = rusterm(vec![tab(1, Some("x"))]);
     let mut other = ProfileState::default();
     let mut stored = tab(9, Some("x"));
     stored.live = None;
@@ -103,7 +103,7 @@ fn a_tab_of_another_profile_without_a_shell_loses_the_id_too() {
 fn only_claude_tabs_without_a_certain_id_are_named() {
     let mut claude_without = tab(2, None);
     claude_without.program = Program::Claude;
-    let shown = hangar(vec![
+    let shown = rusterm(vec![
         tab(1, Some("a")),
         claude_without,
         tab(3, None),
@@ -167,7 +167,7 @@ fn open_connected(tag: &str, refuses: bool) -> (Harness, Shared, Rc<Sessions>, A
                             "protocol_version":crate::daemon::DAEMON_PROTOCOL_VERSION,
                             "daemon_pid":1,"uptime_secs":1,"session_count":0})
                     } else if line.contains("\"subscribe\"") {
-                        // Without it the window does not take it for hangard.
+                        // Without it the window does not take it for rustermd.
                         serde_json::json!({"kind":"ok"})
                     } else if line.contains("\"shutdown\"") {
                         count.fetch_add(1, Ordering::SeqCst);
@@ -261,7 +261,7 @@ fn a_refused_stop_keeps_the_window() {
     assert!(ask_of(state).is_none());
 }
 
-fn open(hangar: Hangar) -> (Harness, Shared, Rc<Sessions>) {
+fn open(rusterm: Rusterm) -> (Harness, Shared, Rc<Sessions>) {
     let kept: Kept = Rc::default();
     let out = Rc::clone(&kept);
     let mut harness = Harness::open(1280., 800., move |wake| {
@@ -281,7 +281,7 @@ fn open(hangar: Hangar) -> (Harness, Shared, Rc<Sessions>) {
                     sys,
                     Arc::new(|_, _| {}),
                 ));
-                let state = signal(hangar);
+                let state = signal(rusterm);
                 *out.borrow_mut() = Some((state, Rc::clone(&sessions)));
                 view_of(cx, state, Some(sessions), None)
             },
@@ -292,8 +292,8 @@ fn open(hangar: Hangar) -> (Harness, Shared, Rc<Sessions>) {
     (harness, state, sessions)
 }
 
-fn asked(stop: Stop, check: Check, then: Option<Check>) -> Hangar {
-    let mut shown = hangar(vec![tab(1, Some("a"))]);
+fn asked(stop: Stop, check: Check, then: Option<Check>) -> Rusterm {
+    let mut shown = rusterm(vec![tab(1, Some("a"))]);
     shown.restart_ask = Some(Ask {
         stop,
         check,
@@ -378,8 +378,8 @@ fn the_answer_of_an_old_or_cancelled_look_changes_nothing() {
 }
 
 #[test]
-fn a_window_without_hangard_has_nothing_to_look_for() {
-    let mut shown = hangar(vec![tab(1, Some("a"))]);
+fn a_window_without_rustermd_has_nothing_to_look_for() {
+    let mut shown = rusterm(vec![tab(1, Some("a"))]);
     shown.quit_dialog = Some(QuitDialog {
         live_sessions: 1,
         daemon_connected: false,
@@ -490,7 +490,7 @@ mod flush {
         }
     }
 
-    fn quitting() -> Hangar {
+    fn quitting() -> Rusterm {
         asked(Stop::Quit, Check::Checking, Some(Check::Clean))
     }
 
@@ -584,10 +584,10 @@ mod flush {
 /// tab must still hold its conversation when a plain shell starts later.
 #[test]
 fn a_tab_whose_resume_could_not_start_keeps_its_conversation() {
-    let (_harness, _, sessions) = open(hangar(vec![tab(1, Some("a"))]));
+    let (_harness, _, sessions) = open(rusterm(vec![tab(1, Some("a"))]));
     let mut stored = tab(9, Some("a"));
     stored.live = None;
-    let mut shown = hangar(vec![stored]);
+    let mut shown = rusterm(vec![stored]);
     shown.resume_saved_claude_tabs(&sessions);
     let tab = &shown.workspaces[0].sessions[0];
     assert!(tab.resume_pending);

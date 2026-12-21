@@ -1,4 +1,4 @@
-//! `⌘F` and `⌘K` in the window on a tab of `hangard`. Every socket is a
+//! `⌘F` and `⌘K` in the window on a tab of `rustermd`. Every socket is a
 //! temporary one.
 
 mod support;
@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hangar::daemon::{DaemonServer, SpawnSessionRequest, DAEMON_PROTOCOL_VERSION};
-use hangar::daemon_client::{DaemonClient, DaemonSessionTransport};
-use hangar::terminal::{Position, SearchMatch, Terminal};
-use hangar::transport::{InProcessTransport, SessionTransport};
-use hangar::Launch;
+use rusterm::daemon::{DaemonServer, SpawnSessionRequest, DAEMON_PROTOCOL_VERSION};
+use rusterm::daemon_client::{DaemonClient, DaemonSessionTransport};
+use rusterm::terminal::{Position, SearchMatch, Terminal};
+use rusterm::transport::{InProcessTransport, SessionTransport};
+use rusterm::Launch;
 use support::{sh, PATIENCE};
 use surface_app::{Event, Key, KeyPress, Modifiers};
 use surface_platform::Clipboard;
@@ -63,12 +63,12 @@ fn command(harness: &mut Harness, letter: &str, shift: bool) {
 }
 
 #[test]
-fn find_and_clear_work_on_a_tab_of_hangard() {
+fn find_and_clear_work_on_a_tab_of_rustermd() {
     let socket = PathBuf::from(format!("/tmp/hg-fc-{}-window.sock", std::process::id()));
     let server = DaemonServer::start(&socket).expect("daemon");
     let path = socket.clone();
     let mut harness = Harness::open(1000., 600., move |wake| {
-        hangar::live_app_with_daemon(
+        rusterm::live_app_with_daemon(
             move || wake.wake(),
             move || {
                 Ok(Launch {
@@ -80,7 +80,7 @@ fn find_and_clear_work_on_a_tab_of_hangard() {
             },
             Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             path.clone(),
         )
     });
@@ -162,7 +162,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 #[test]
-fn a_tab_of_hangard_finds_what_a_tab_of_the_window_finds() {
+fn a_tab_of_rustermd_finds_what_a_tab_of_the_window_finds() {
     // Wide characters, a line that wraps, one that leaves a wide character no
     // room at its end, both cases, and lines in the scrollback.
     let script = "printf 'Alpha 中文字 beta\\n'; printf '%078d中文END\\n' 7; \
@@ -217,14 +217,14 @@ fn a_tab_of_hangard_finds_what_a_tab_of_the_window_finds() {
 /// How the pretend daemon treats a `search`.
 #[derive(Clone, Copy)]
 enum Fake {
-    /// A `hangard` that does not know the new requests.
+    /// A `rustermd` that does not know the new requests.
     Old,
     /// Answers after a while, with no match.
     Late,
     Never,
 }
 
-/// A pretend `hangard`, and the queries it was asked.
+/// A pretend `rustermd`, and the queries it was asked.
 fn fake(tag: &str, kind: Fake) -> (PathBuf, Arc<Mutex<Vec<String>>>) {
     let socket = PathBuf::from(format!("/tmp/hg-fc-{}-{tag}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
@@ -275,7 +275,7 @@ fn fake_tab(socket: &PathBuf) -> (Arc<DaemonClient>, DaemonSessionTransport) {
 }
 
 #[test]
-fn a_hangard_that_does_not_know_the_requests_finds_nothing_and_goes_on() {
+fn a_rustermd_that_does_not_know_the_requests_finds_nothing_and_goes_on() {
     let (socket, _) = fake("old", Fake::Old);
     let (client, tab) = fake_tab(&socket);
     for _ in 0..3 {

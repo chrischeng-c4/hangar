@@ -1,4 +1,4 @@
-//! The window that a new Hangar shows while the hangard of the previous
+//! The window that a new Rusterm shows while the rustermd of the previous
 //! version still runs the tabs.
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -11,7 +11,7 @@ use serde_json::json;
 use weave_desktop::testing::Harness;
 
 /// A protocol 1 daemon with `tabs` sessions. It counts the shutdowns, and
-/// then removes its socket as `hangard` does.
+/// then removes its socket as `rustermd` does.
 fn old_daemon(tag: &str, tabs: usize) -> (PathBuf, Arc<AtomicUsize>) {
     let socket = PathBuf::from(format!("/tmp/hg-up-{}-{tag}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
@@ -69,7 +69,7 @@ fn open(socket: PathBuf, file: PathBuf, relaunched: &Arc<AtomicUsize>) -> Harnes
     let relaunched = Arc::clone(relaunched);
     let mut window = Harness::open(1280., 800., move |wake| {
         let relaunched = Arc::clone(&relaunched);
-        hangar::daemon_upgrade_app(
+        rusterm::daemon_upgrade_app(
             move || wake.wake(),
             socket.clone(),
             Some(file.clone()),
@@ -240,14 +240,14 @@ fn a_daemon_that_already_stopped_is_not_an_error() {
 }
 
 #[test]
-fn a_hangard_that_does_not_answer_the_greeting_is_never_replaced_by_local_shells() {
+fn a_rustermd_that_does_not_answer_the_greeting_is_never_replaced_by_local_shells() {
     let socket = daemon("mute", None);
     let file = saved("mute");
     let started = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&started);
     let mut window = Harness::open(1280., 800., move |wake| {
         let count = Arc::clone(&count);
-        hangar::live_app_auto_daemon(
+        rusterm::live_app_auto_daemon(
             move || wake.wake(),
             move || {
                 count.fetch_add(1, Ordering::SeqCst);
@@ -255,7 +255,7 @@ fn a_hangard_that_does_not_answer_the_greeting_is_never_replaced_by_local_shells
             },
             surface_platform::Clipboard::system(),
             Some(file.clone()),
-            Arc::new(hangar::notify::MacOsNotifier),
+            Arc::new(rusterm::notify::MacOsNotifier),
             socket.clone(),
         )
     });

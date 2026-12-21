@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use hangar::pull_request::{
+use rusterm::pull_request::{
     checkout_for, lookup, parse_remote, redact_url, Checkout, ChecksState, Clock, Lookup, Lookups,
     Provider, PullRequest, Quiet, ReviewState, Settings, Status,
 };

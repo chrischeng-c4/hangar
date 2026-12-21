@@ -15,7 +15,7 @@ use crate::look::{ON_SURFACE, ON_SURFACE_VARIANT, PRIMARY, SURFACE_HIGH};
 use crate::processes::{ProcessRow, RowOrigin, TabProcesses};
 use crate::sessions::Sessions;
 use crate::view::{group, medium, mono, spacer, text, V};
-use crate::{Hangar, Program, Session, Shared, Ui};
+use crate::{Program, Rusterm, Session, Shared, Ui};
 
 /// The color of the tag of a row.
 const CYAN: Color = Color::rgb(0x7f, 0xd8, 0xdc);
@@ -236,7 +236,7 @@ pub(crate) fn list(tab: Option<&TabProcesses>, now_us: u64) -> V {
     )
 }
 
-impl Hangar {
+impl Rusterm {
     /// The tab whose command text and ports are wanted now: the one whose
     /// Processes page is on the screen.
     pub(crate) fn process_detail(&self) -> Option<String> {
@@ -253,9 +253,9 @@ fn open_page((_, set_state): Shared, ui: &Ui, page: InspectorPage) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
-        set_state.update(|hangar| {
-            hangar.inspector_page = page;
-            shown = hangar.shown_live();
+        set_state.update(|rusterm| {
+            rusterm.inspector_page = page;
+            shown = rusterm.shown_live();
         });
         if let Some(sessions) = &ui {
             sessions.focus(shown);
@@ -324,7 +324,7 @@ fn page_row(open: InspectorPage, state: Shared, ui: &Ui) -> V {
 /// Adds the page row below the status line of an agent tab. On the Processes
 /// page it replaces the parts of the overview.
 pub(crate) fn pages(
-    app: &Hangar,
+    app: &Rusterm,
     session: &Session,
     state: Shared,
     ui: &Ui,
@@ -354,10 +354,10 @@ pub(crate) fn pages(
 }
 
 /// Tells the sampler which tab is on the page, whenever that changes.
-pub(crate) fn watch(state: ReadSignal<Hangar>, sessions: Rc<Sessions>) {
+pub(crate) fn watch(state: ReadSignal<Rusterm>, sessions: Rc<Sessions>) {
     let last = RefCell::new(None::<String>);
     effect(move || {
-        let next = state.with(Hangar::process_detail);
+        let next = state.with(Rusterm::process_detail);
         if *last.borrow() != next {
             last.replace(next.clone());
             #[cfg(test)]

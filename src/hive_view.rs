@@ -16,7 +16,7 @@ use crate::hive::{
 };
 use crate::look::*;
 use crate::view::{group, inline, medium, mono, pad, spacer, symbol, text, V};
-use crate::{DaemonClient, Hangar, Shared, Ui};
+use crate::{DaemonClient, Rusterm, Shared, Ui};
 
 pub(crate) struct Link {
     pub socket: PathBuf,
@@ -110,7 +110,7 @@ fn fetch(
     Ok(Data::Board(runs, run))
 }
 
-fn send(app: &mut Hangar, query: Query) {
+fn send(app: &mut Rusterm, query: Query) {
     let Some(panel) = &mut app.hive else {
         return;
     };
@@ -138,7 +138,7 @@ fn send(app: &mut Hangar, query: Query) {
     });
 }
 
-pub(crate) fn refresh_if_open(app: &mut Hangar) {
+pub(crate) fn refresh_if_open(app: &mut Rusterm) {
     if let Some(p) = app
         .hive
         .as_ref()
@@ -148,7 +148,7 @@ pub(crate) fn refresh_if_open(app: &mut Hangar) {
     }
 }
 
-pub(crate) fn receive(app: &mut Hangar, reply: Reply) {
+pub(crate) fn receive(app: &mut Rusterm, reply: Reply) {
     let Some(p) = app.hive.as_mut().filter(|p| p.request == Some(reply.0)) else {
         return;
     };
@@ -1086,7 +1086,7 @@ fn profiles(p: &Panel, state: Shared, width: f32, height: f32) -> V {
     )
 }
 
-pub(crate) fn dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let p = app.hive.as_ref()?;
     let ui = ui.clone();
     let close = move || {
@@ -1094,7 +1094,7 @@ pub(crate) fn dialog(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
         action(move || {
             state.1.update(|app| app.hive = None);
             if let Some(s) = &ui {
-                s.focus(state.0.with(Hangar::shown_live));
+                s.focus(state.0.with(Rusterm::shown_live));
             }
         })
     };

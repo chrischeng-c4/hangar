@@ -1,4 +1,4 @@
-//! What hangar keeps after it ends. Every test names its own file; there is
+//! What rusterm keeps after it ends. Every test names its own file; there is
 //! no default place in the library.
 
 mod support;
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use hangar::Launch;
+use rusterm::Launch;
 use serde_json::{json, Value};
 use support::{sh, Scratch, Window, PATIENCE};
 use surface_app::{Key, Modifiers};

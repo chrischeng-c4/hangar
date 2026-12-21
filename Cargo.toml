@@ -1,9 +1,14 @@
 [package]
-name = "hangar"
+name = "rusterm"
 version = "0.6.2"
 edition = "2021"
 license = "MIT"
 publish = false
+
+# The program gets its new name in Rename 9 (docs/rename.md).
+[[bin]]
+name = "hangar"
+path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"

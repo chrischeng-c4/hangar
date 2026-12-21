@@ -14,7 +14,7 @@ use crate::rush_bridge::{FallbackTelemetry, FormTelemetry, TelemetrySnapshot};
 use crate::sys_metrics::{AlertLevel, SessionMetrics, SystemMetrics};
 use crate::view::{group, mono, pad, spacer, symbol, V};
 use crate::{
-    adjust_gate, close_telemetry, reset_telemetry, toggle_debug_trace, toggle_telemetry, Hangar,
+    adjust_gate, close_telemetry, reset_telemetry, toggle_debug_trace, toggle_telemetry, Rusterm,
     Shared, Ui,
 };
 
@@ -64,7 +64,7 @@ fn control(id: &str, name: &str, style: Style, children: impl IntoIterator<Item 
 /// Top-bar calm adaptive system health pill (`id="sys-capsule"`).
 /// Always renders a fixed 1-node mono text layout so conditional GPU/Disk
 /// segments never change `MicroDom` topology.
-pub(crate) fn sys_capsule(app: &Hangar, state: Shared, ui: &Ui) -> V {
+pub(crate) fn sys_capsule(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let (label, bg, fg) = match &app.sys_metrics {
         Some(sys) => {
             let label = sys.format_top_capsule();
@@ -114,7 +114,7 @@ pub(crate) fn sys_capsule(app: &Hangar, state: Shared, ui: &Ui) -> V {
 /// Top-bar `rush` status capsule button. Highlights amber when commands are
 /// queued behind the Heavy Build Gate, and uses `SECONDARY_CONTAINER` when the
 /// Telemetry Panel is open.
-pub(crate) fn top_capsule(app: &Hangar, state: Shared, ui: &Ui) -> V {
+pub(crate) fn top_capsule(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let (label, accent, bg, fg) = match &app.telemetry {
         Some(snap) => {
             let mut label = format!(
@@ -187,7 +187,7 @@ fn back(state: Shared, ui: &Ui) -> V {
 
 /// The full Telemetry & Concurrency Gate Control Panel, rendered in place of
 /// the terminal pane while `app.telemetry_open` is true.
-pub(crate) fn panel(app: &Hangar, state: Shared, ui: &Ui) -> V {
+pub(crate) fn panel(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let empty_rush = TelemetrySnapshot::default();
     let snap = app.telemetry.as_ref().unwrap_or(&empty_rush);
     let empty_sys = SystemMetrics::default();
@@ -358,7 +358,7 @@ fn host_hardware_cards(sys: &SystemMetrics) -> V {
     )
 }
 
-fn session_label(app: &Hangar, entry: &SessionMetrics) -> String {
+fn session_label(app: &Rusterm, entry: &SessionMetrics) -> String {
     if !entry.label.is_empty() {
         return entry.label.clone();
     }
@@ -372,7 +372,7 @@ fn session_label(app: &Hangar, entry: &SessionMetrics) -> String {
     format!("session-{}", entry.session_id)
 }
 
-fn session_resources_card(app: &Hangar, sys: &SystemMetrics) -> V {
+fn session_resources_card(app: &Rusterm, sys: &SystemMetrics) -> V {
     let rows: Vec<V> = (0..VISIBLE_SESSION_ROWS)
         .map(|slot| session_row_slot(slot, app, sys.sessions.get(slot)))
         .collect();
@@ -392,7 +392,7 @@ fn session_resources_card(app: &Hangar, sys: &SystemMetrics) -> V {
     )
 }
 
-fn session_row_slot(slot: usize, app: &Hangar, item: Option<&SessionMetrics>) -> V {
+fn session_row_slot(slot: usize, app: &Rusterm, item: Option<&SessionMetrics>) -> V {
     let (label, stats, fg, stat_fg) = match item {
         Some(entry) => {
             let label = session_label(app, entry);
@@ -687,13 +687,13 @@ fn top_forms_card(snap: &TelemetrySnapshot, scroll: usize, (_, set_state): Share
             return None;
         };
         Some(action(move || {
-            set_state.update(|hangar| {
-                let limit = hangar
+            set_state.update(|rusterm| {
+                let limit = rusterm
                     .telemetry
                     .as_ref()
                     .map_or(0, |t| t.top_forms.len().saturating_sub(VISIBLE_FORM_ROWS));
-                let next = (hangar.telemetry_scroll as isize + step).clamp(0, limit as isize);
-                hangar.telemetry_scroll = next as usize;
+                let next = (rusterm.telemetry_scroll as isize + step).clamp(0, limit as isize);
+                rusterm.telemetry_scroll = next as usize;
             });
         }))
     });
@@ -985,7 +985,7 @@ fn window_snapshot(live: &TelemetrySnapshot, v: &serde_json::Value) -> Telemetry
         ..live.clone()
     }
 }
-fn history_bar(app: &Hangar, state: Shared, snap: &TelemetrySnapshot) -> V {
+fn history_bar(app: &Rusterm, state: Shared, snap: &TelemetrySnapshot) -> V {
     let (_, set) = state;
     let buttons = [
         (30, "30m"),

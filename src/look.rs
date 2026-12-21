@@ -1,4 +1,4 @@
-//! The colors and fonts of hangar, in one place so that a restyle changes
+//! The colors and fonts of rusterm, in one place so that a restyle changes
 //! only this file. The colors are those of the design system "Hangar
 //! Material Dark".
 

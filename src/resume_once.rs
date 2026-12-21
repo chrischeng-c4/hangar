@@ -10,7 +10,7 @@ use crate::profiles::{Binding, DEFAULT};
 use crate::resume_guard::{Answer, Free, Guard, Places, Why, WATCH};
 use crate::resume_notice::State;
 use crate::sessions::Sessions;
-use crate::{Hangar, Program, Session, Status};
+use crate::{Program, Rusterm, Session, Status};
 
 /// A tab whose conversation is asked about off the thread that draws.
 pub(crate) struct Pending {
@@ -226,7 +226,7 @@ fn took_up(info: &ClaudeSessionInfo, saved: &str, end: &str) -> bool {
         .any(|id| info.id == *id || from.is_some_and(|from| crate::claude_session::names(from, id)))
 }
 
-impl Hangar {
+impl Rusterm {
     /// The tabs that hold a conversation which another tab gets.
     ///
     /// The one that gets it shows it rather than waits for it, has a running

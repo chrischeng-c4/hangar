@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const HANGAR_KEY: &str = "HANGAR_TARGET_DIR";
+const RUSTERM_KEY: &str = "HANGAR_TARGET_DIR";
 const RUSH_KEY: &str = "RUSH_TARGET_DIR";
 
 fn repo_root() -> &'static Path {
@@ -101,7 +101,7 @@ fn print_target_dirs(checkout: &Path, extra_env: &[(&str, &str)]) -> BTreeMap<St
     cmd.arg(script_path())
         .arg("--print-target-dirs")
         .env("HANGAR_DIR", checkout)
-        .env_remove(HANGAR_KEY)
+        .env_remove(RUSTERM_KEY)
         .env_remove(RUSH_KEY);
     for (key, value) in extra_env {
         cmd.env(key, value);
@@ -132,7 +132,7 @@ fn print_target_dirs(checkout: &Path, extra_env: &[(&str, &str)]) -> BTreeMap<St
 /// The default `(hangar, rush)` target folders of `checkout`.
 fn default_dirs(checkout: &Path) -> (String, String) {
     let dirs = print_target_dirs(checkout, &[]);
-    (dirs[HANGAR_KEY].clone(), dirs[RUSH_KEY].clone())
+    (dirs[RUSTERM_KEY].clone(), dirs[RUSH_KEY].clone())
 }
 
 fn assert_all_distinct(values: &[(&str, String)], what: &str) {
@@ -153,15 +153,15 @@ fn default_folders_differ_between_main_and_worktrees() {
     let wt_a = add_worktree(&main, &root.0, "feature-a");
     let wt_b = add_worktree(&main, &root.0, "feature-b");
 
-    let (hangar_main, rush_main) = default_dirs(&main);
-    let (hangar_a, rush_a) = default_dirs(&wt_a);
-    let (hangar_b, rush_b) = default_dirs(&wt_b);
+    let (rusterm_main, rush_main) = default_dirs(&main);
+    let (rusterm_a, rush_a) = default_dirs(&wt_a);
+    let (rusterm_b, rush_b) = default_dirs(&wt_b);
 
     assert_all_distinct(
         &[
-            ("main", hangar_main.clone()),
-            ("feature-a", hangar_a),
-            ("feature-b", hangar_b),
+            ("main", rusterm_main.clone()),
+            ("feature-a", rusterm_a),
+            ("feature-b", rusterm_b),
         ],
         "hangar target folder",
     );
@@ -215,10 +215,10 @@ fn default_folders_are_below_cargo_target() {
     let wt = add_worktree(&main, &root.0, "feature-a");
 
     for checkout in [&main, &wt] {
-        let (hangar, rush) = default_dirs(checkout);
+        let (rusterm, rush) = default_dirs(checkout);
         assert!(
-            hangar.starts_with("/tmp/cargo-target/"),
-            "hangar folder {hangar} is not below /tmp/cargo-target/"
+            rusterm.starts_with("/tmp/cargo-target/"),
+            "hangar folder {rusterm} is not below /tmp/cargo-target/"
         );
         assert!(
             rush.starts_with("/tmp/cargo-target/"),
@@ -235,11 +235,11 @@ fn environment_overrides_are_printed_as_given() {
     let dirs = print_target_dirs(
         &main,
         &[
-            (HANGAR_KEY, "/Users/example/custom/hangar-target"),
+            (RUSTERM_KEY, "/Users/example/custom/hangar-target"),
             (RUSH_KEY, "/var/tmp/custom-rush-target"),
         ],
     );
-    assert_eq!(dirs[HANGAR_KEY], "/Users/example/custom/hangar-target");
+    assert_eq!(dirs[RUSTERM_KEY], "/Users/example/custom/hangar-target");
     assert_eq!(dirs[RUSH_KEY], "/var/tmp/custom-rush-target");
 }
 
@@ -247,17 +247,17 @@ fn environment_overrides_are_printed_as_given() {
 fn printing_does_not_build() {
     let root = Scratch::new("nobuild");
     let main = make_main_checkout(&root.0);
-    let hangar_out = root.0.join("hangar-out");
+    let rusterm_out = root.0.join("hangar-out");
     let rush_out = root.0.join("rush-out");
 
     print_target_dirs(
         &main,
         &[
-            (HANGAR_KEY, hangar_out.to_str().expect("utf-8 path")),
+            (RUSTERM_KEY, rusterm_out.to_str().expect("utf-8 path")),
             (RUSH_KEY, rush_out.to_str().expect("utf-8 path")),
         ],
     );
-    assert!(!hangar_out.exists(), "printing created the hangar folder");
+    assert!(!rusterm_out.exists(), "printing created the hangar folder");
     assert!(!rush_out.exists(), "printing created the rush folder");
 }
 

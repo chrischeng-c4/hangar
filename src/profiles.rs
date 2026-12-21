@@ -133,7 +133,7 @@ impl Profile {
     }
 }
 
-/// Only this part of Hangar changes when selecting another profile.
+/// Only this part of Rusterm changes when selecting another profile.
 #[derive(Default)]
 pub struct ProfileState {
     pub profile: Profile,
@@ -185,18 +185,18 @@ impl ProfileState {
     }
 }
 
-impl Deref for Hangar {
+impl Deref for Rusterm {
     type Target = ProfileState;
     fn deref(&self) -> &Self::Target {
         &self.profiles[self.profile_index]
     }
 }
-impl DerefMut for Hangar {
+impl DerefMut for Rusterm {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.profiles[self.profile_index]
     }
 }
-impl Hangar {
+impl Rusterm {
     pub fn profiles(&self) -> &[ProfileState] {
         &self.profiles
     }

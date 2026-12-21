@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hangar::auto_nudge::{attach_auto_nudge, AutoNudgeConfig, AutoNudgeNotice};
-use hangar::claude_session::encode_project_dir;
-use hangar::daemon::{DaemonServer, SpawnSessionRequest};
-use hangar::terminal::SpawnOptions;
-use hangar::{Hangar, Program, Session, Status, Workspace};
+use rusterm::auto_nudge::{attach_auto_nudge, AutoNudgeConfig, AutoNudgeNotice};
+use rusterm::claude_session::encode_project_dir;
+use rusterm::daemon::{DaemonServer, SpawnSessionRequest};
+use rusterm::terminal::SpawnOptions;
+use rusterm::{Program, Rusterm, Session, Status, Workspace};
 use surface_app::Runtime;
 
 fn temp_sock(label: &str) -> PathBuf {
@@ -157,8 +157,8 @@ fn gui_context_row_auto_ask_pill_toggles_and_shows_inline_nudge_notice() {
         reason: "explicit_choice_prompt".into(),
         debounce_ms: 1500,
     });
-    let hangar = Hangar::new(vec![Workspace::new("devops", vec![session])]);
-    let mut ui = Runtime::new(hangar::app(|| {}, hangar)).expect("valid view");
+    let rusterm = Rusterm::new(vec![Workspace::new("devops", vec![session])]);
+    let mut ui = Runtime::new(rusterm::app(|| {}, rusterm)).expect("valid view");
 
     // 1. The pill of the Inspector renders and opens Tab Settings dialog.
     ui.set_viewport(1280., 800.).unwrap();

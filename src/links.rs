@@ -992,7 +992,7 @@ pub(crate) fn visible_copy(command: &str) -> String {
 }
 
 /// Unicode `Default_Ignorable_Code_Point`, format characters, the blank braille
-/// pattern, and `U+FFFC` and `U+16910`, which the fonts of Hangar draw as
+/// pattern, and `U+FFFC` and `U+16910`, which the fonts of Rusterm draw as
 /// nothing.
 fn is_invisible(c: char) -> bool {
     matches!(c,
@@ -2243,7 +2243,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_sends_and_opens_nothing_from_half_a_wide_character() {
+    fn a_tab_of_rustermd_sends_and_opens_nothing_from_half_a_wide_character() {
         let tab = DaemonTab::start(
             "half",
             60,
@@ -2261,7 +2261,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_opens_no_address_whose_host_goes_on_below_the_view() {
+    fn a_tab_of_rustermd_opens_no_address_whose_host_goes_on_below_the_view() {
         let tab = DaemonTab::start(
             "host",
             40,
@@ -2812,7 +2812,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
-    /// A tab of `hangard` on a socket of its own. The daemon and its session
+    /// A tab of `rustermd` on a socket of its own. The daemon and its session
     /// stop when this is dropped.
     struct DaemonTab {
         transport: std::sync::Arc<crate::daemon_client::DaemonSessionTransport>,
@@ -2903,7 +2903,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_finds_an_address() {
+    fn a_tab_of_rustermd_finds_an_address() {
         let tab = DaemonTab::start(
             "shell",
             80,
@@ -2916,7 +2916,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_finds_an_address_while_the_program_reads_the_mouse() {
+    fn a_tab_of_rustermd_finds_an_address_while_the_program_reads_the_mouse() {
         let tab = DaemonTab::start(
             "agent",
             80,
@@ -2929,7 +2929,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_joins_a_wrapped_address() {
+    fn a_tab_of_rustermd_joins_a_wrapped_address() {
         let tab = DaemonTab::start(
             "wrap",
             20,
@@ -2944,7 +2944,7 @@ mod tests {
 
     /// Opening half of an address would open another page.
     #[test]
-    fn a_tab_of_hangard_opens_no_address_beyond_the_top_of_the_screen() {
+    fn a_tab_of_rustermd_opens_no_address_beyond_the_top_of_the_screen() {
         // 80 characters on 4 rows of 20, then blank rows push 2 of them out.
         let address = "https://example.com/0123456789/0123456789/0123456789/0123456789/end-of-it";
         let tab = DaemonTab::start(
@@ -2960,7 +2960,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_reads_a_wrapped_address_beyond_the_bottom_of_the_screen() {
+    fn a_tab_of_rustermd_reads_a_wrapped_address_beyond_the_bottom_of_the_screen() {
         let address = "https://example.com/0123456789/0123456789/0123456789/0123456789/end-of-it";
         let tab = DaemonTab::start(
             "bottom",
@@ -2986,9 +2986,9 @@ mod tests {
         assert_eq!(tab.at(row, 2), url(address));
     }
 
-    /// A tab of `hangard` and a tab of the window read the same lines.
+    /// A tab of `rustermd` and a tab of the window read the same lines.
     #[test]
-    fn a_tab_of_hangard_reads_the_same_logical_lines() {
+    fn a_tab_of_rustermd_reads_the_same_logical_lines() {
         let script = "printf 'plain\\n\\344\\270\\255\\346\\226\\207 https://example.com/wide/and/long\\n\\n\
                       e\\314\\201 combining\\nREADY'; exec sleep 30";
         let tab = DaemonTab::start("parity", 20, 10, script);
@@ -3064,7 +3064,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_selects_a_wrapped_word_and_line() {
+    fn a_tab_of_rustermd_selects_a_wrapped_word_and_line() {
         let tab = DaemonTab::start(
             "select",
             20,
@@ -3077,7 +3077,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_opens_no_address_cut_at_both_ends_of_the_view() {
+    fn a_tab_of_rustermd_opens_no_address_cut_at_both_ends_of_the_view() {
         let address = format!("https://example.com/{}end", "0123456789/".repeat(12));
         let tab = DaemonTab::start(
             "middle",
@@ -3096,7 +3096,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_of_hangard_finds_an_address_after_wide_characters() {
+    fn a_tab_of_rustermd_finds_an_address_after_wide_characters() {
         let tab = DaemonTab::start(
             "wide",
             20,
@@ -3110,7 +3110,7 @@ mod tests {
 
     /// An address that is too long to read whole opens nothing.
     #[test]
-    fn a_tab_of_hangard_opens_no_part_of_an_address_it_cannot_read_whole() {
+    fn a_tab_of_rustermd_opens_no_part_of_an_address_it_cannot_read_whole() {
         let tab = DaemonTab::start(
             "long",
             20,
@@ -3185,7 +3185,7 @@ mod tests {
         format!("\\033]8;;{uri}\\033\\\\{text}\\033]8;;\\033\\\\")
     }
 
-    /// A tab of `hangard` that printed `shown`, 40 columns wide.
+    /// A tab of `rustermd` that printed `shown`, 40 columns wide.
     fn linked_tab(name: &str, shown: &str) -> DaemonTab {
         let script = format!("printf '{shown}\\r\\nDONE'; exec sleep 30");
         let tab = DaemonTab::start(name, 40, 12, &script);

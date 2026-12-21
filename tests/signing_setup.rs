@@ -237,7 +237,7 @@ fn pkcs12_uses_explicit_options_that_macos_import_accepts() {
 }
 
 #[test]
-fn openssl_is_the_one_on_path_unless_hangar_openssl_is_set() {
+fn openssl_is_the_one_on_path_unless_rusterm_openssl_is_set() {
     let root = Scratch::new("openssl-path");
     let stubs = Stubs::new(&root.0);
 
@@ -251,7 +251,7 @@ fn openssl_is_the_one_on_path_unless_hangar_openssl_is_set() {
 }
 
 #[test]
-fn hangar_openssl_overrides_the_openssl_on_path() {
+fn rusterm_openssl_overrides_the_openssl_on_path() {
     let root = Scratch::new("openssl-override");
     let stubs = Stubs::new(&root.0);
     let alt = stubs.bin.join("openssl-alt");

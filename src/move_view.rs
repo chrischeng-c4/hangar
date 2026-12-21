@@ -412,11 +412,11 @@ pub(crate) fn take_ended() -> Option<std::time::SystemTime> {
 }
 
 /// Gives the window its report, once its tabs are open.
-pub(crate) fn arrive(hangar: &mut crate::Hangar) {
+pub(crate) fn arrive(rusterm: &mut crate::Rusterm) {
     ARRIVAL.with_borrow(|mover| {
         if let Some(mover) = mover {
             let (report, statistics_lost) = mover.report();
-            hangar.arrive(&report, statistics_lost);
+            rusterm.arrive(&report, statistics_lost);
         }
     });
 }
@@ -430,7 +430,7 @@ pub(crate) fn report_was_seen() {
     }
 }
 
-impl crate::Hangar {
+impl crate::Rusterm {
     /// What became of the tabs of the move, once they were opened.
     pub(crate) fn arrive(&mut self, report: &Report, statistics_lost: bool) {
         use crate::resume_guard::Why;

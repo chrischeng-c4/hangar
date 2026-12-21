@@ -1,4 +1,4 @@
-//! Sample workspaces, shown until hangar can start real sessions.
+//! Sample workspaces, shown until rusterm can start real sessions.
 
 use crate::rush_bridge::{FallbackTelemetry, FormTelemetry, SessionTelemetry, TelemetrySnapshot};
 use crate::sys_metrics::{MemoryPressure, SessionMetrics, SystemMetrics};

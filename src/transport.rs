@@ -2,7 +2,7 @@
 //!
 //! [`SessionTransport`] decouples [`crate::live::Live`] and control-plane
 //! callers from whether a session's PTY lives in-process ([`InProcessTransport`])
-//! or in a background `hangard` daemon process.
+//! or in a background `rustermd` daemon process.
 
 use std::ffi::OsStr;
 use std::io;
@@ -49,7 +49,7 @@ pub type SearchDone = Box<dyn FnOnce(Option<Vec<SearchMatch>>) + Send>;
 /// services can share one boundary.
 ///
 /// No method has a default: an empty one made Find and Clear do nothing in
-/// the tabs of `hangard`.
+/// the tabs of `rustermd`.
 pub trait SessionTransport: Send + Sync {
     /// Sends bytes originating from human keyboard/clipboard input.
     ///

@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hangar::pull_line::{
+use rusterm::pull_line::{
     found_words, line_for, quiet_words, replace_line, safe_link, title_line, PullLines, QUIET_WIDTH,
 };
-use hangar::pull_request::{
+use rusterm::pull_request::{
     ChecksState, Clock, Lookup, Provider, PullRequest, Quiet, ReviewState, Settings,
 };
 use surface::TextMeasurer as _;
@@ -632,7 +632,7 @@ fn a_refresh_keeps_the_shown_line_only_for_the_same_folder_and_branch() {
 #[test]
 fn every_quiet_line_fits_in_two_lines_at_the_real_font() {
     let mut fonts = TextSystem::default();
-    for font in hangar::fonts() {
+    for font in rusterm::fonts() {
         fonts.add_font(font);
     }
     // The style of the quiet line: the UI font at 11 px, as the panel draws it.

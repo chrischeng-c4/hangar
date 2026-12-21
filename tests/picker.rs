@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use hangar::{Hangar, Program, Session, Status, Workspace};
+use rusterm::{Program, Rusterm, Session, Status, Workspace};
 use support::*;
 use surface_app::{Event, ImeEvent, Key, KeyPress, Modifiers, Runtime};
 use weave_desktop::WeaveApp;
@@ -80,8 +80,8 @@ fn key(runtime: &mut Runtime<WeaveApp>, key: Key) {
     let _ = runtime.key(&press).unwrap();
 }
 
-fn multi_workspace_sample() -> Hangar {
-    Hangar::new(vec![
+fn multi_workspace_sample() -> Rusterm {
+    Rusterm::new(vec![
         Workspace::new(
             "Backend",
             vec![
@@ -156,7 +156,7 @@ fn command_p_opens_focused_and_esc_or_command_p_closes_returning_to_terminal() {
 
 #[test]
 fn lists_tabs_across_all_workspaces_with_metadata_and_marks_matching_name() {
-    let mut ui = Runtime::new(hangar::app(|| {}, multi_workspace_sample())).unwrap();
+    let mut ui = Runtime::new(rusterm::app(|| {}, multi_workspace_sample())).unwrap();
     chord(&mut ui, "p");
     assert!(ui.dom().by_id(DIALOG).is_some());
 
@@ -184,7 +184,7 @@ fn lists_tabs_across_all_workspaces_with_metadata_and_marks_matching_name() {
 
 #[test]
 fn search_is_case_insensitive_matches_name_workspace_folder_and_ranks_prefix_first() {
-    let mut ui = Runtime::new(hangar::app(|| {}, multi_workspace_sample())).unwrap();
+    let mut ui = Runtime::new(rusterm::app(|| {}, multi_workspace_sample())).unwrap();
     chord(&mut ui, "p");
 
     // "API" matches tab names case-insensitively; start-of-name ("api-gateway") comes first.
@@ -207,7 +207,7 @@ fn search_is_case_insensitive_matches_name_workspace_folder_and_ranks_prefix_fir
 #[test]
 fn arrows_and_enter_or_click_switch_to_tab_in_its_workspace_with_terminal_focus() {
     // 1. Sample runtime: Up/Down + Enter and Click across workspaces.
-    let mut ui = Runtime::new(hangar::app(|| {}, multi_workspace_sample())).unwrap();
+    let mut ui = Runtime::new(rusterm::app(|| {}, multi_workspace_sample())).unwrap();
     assert_eq!(shown_sample(&ui), "claude in ~/dev/my-api");
 
     chord(&mut ui, "p");
@@ -245,7 +245,7 @@ fn arrows_and_enter_or_click_switch_to_tab_in_its_workspace_with_terminal_focus(
 #[test]
 fn no_match_shows_message_and_status_change_updates_in_place_without_jumping_order() {
     // 1. No match message.
-    let mut ui = Runtime::new(hangar::app(|| {}, multi_workspace_sample())).unwrap();
+    let mut ui = Runtime::new(rusterm::app(|| {}, multi_workspace_sample())).unwrap();
     chord(&mut ui, "p");
     ui.dispatch(Event::Text("zzzz-no-such-tab".into())).unwrap();
     assert!(rows(&ui).is_empty());
@@ -347,8 +347,8 @@ fn searches_and_displays_session_name_alongside_folder_and_branch() {
     named.session_name = Some("qa:console".to_owned());
     let other = Session::new("~/dev/billing", Some("main"), Program::Codex, Status::Idle);
 
-    let hangar = Hangar::new(vec![Workspace::new("Platform", vec![named, other])]);
-    let mut ui = Runtime::new(hangar::app(|| {}, hangar)).unwrap();
+    let rusterm = Rusterm::new(vec![Workspace::new("Platform", vec![named, other])]);
+    let mut ui = Runtime::new(rusterm::app(|| {}, rusterm)).unwrap();
     chord(&mut ui, "p");
 
     assert_eq!(rows(&ui), ["qa:console", "billing"]);

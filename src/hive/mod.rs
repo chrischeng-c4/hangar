@@ -1,4 +1,4 @@
-//! Local, single-user agent pipelines. Clients talk to hangard directly so
+//! Local, single-user agent pipelines. Clients talk to rustermd directly so
 //! closing the submitting terminal or detaching the GUI does not own the run.
 pub(crate) mod cli;
 pub(crate) mod config;

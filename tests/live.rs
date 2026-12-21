@@ -5,8 +5,8 @@ mod support;
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use hangar::terminal::SpawnOptions;
-use hangar::Launch;
+use rusterm::terminal::SpawnOptions;
+use rusterm::Launch;
 use support::*;
 use surface::CellGrid;
 use surface_app::{Key, Modifiers, PointerButton, PointerPhase, ScrollInput};
@@ -119,7 +119,7 @@ fn output_during_a_drag_does_not_move_where_it_started() {
 fn a_paste_the_terminal_cannot_take_is_left_out() {
     let mut window = Window::sh("stty -echo -icanon -icrnl; echo ready; exec cat -v");
     window.see("ready");
-    let huge = "x".repeat(hangar::terminal::INPUT_LIMIT + 1);
+    let huge = "x".repeat(rusterm::terminal::INPUT_LIMIT + 1);
     window.clipboard.set_text(&huge).unwrap();
     window.command("v");
     window.type_text("after");
@@ -1384,7 +1384,7 @@ fn floating_bang_actions_follow_suggestions_and_disappear_on_submission() {
 }
 
 #[test]
-fn terminal_button_does_not_wrap_an_existing_hangar_tty_command() {
+fn terminal_button_does_not_wrap_an_existing_rusterm_tty_command() {
     let mut window = Window::sh(
         r#"printf '%s\n' '  ! hangar tty -- tool login' READY
            IFS= read -r line
@@ -1724,7 +1724,7 @@ fn hidden_profile_notification_omits_folder_program_and_question() {
 }
 
 fn background_notification(other_profile: bool) {
-    use hangar::notify::{Notification, Notifier};
+    use rusterm::notify::{Notification, Notifier};
     use std::sync::{Arc, Mutex};
 
     struct Spy(Mutex<Vec<Notification>>);
@@ -1753,7 +1753,7 @@ fn background_notification(other_profile: bool) {
     let held = clipboard.clone();
     let mut harness = weave_desktop::testing::Harness::open(1000., 600., move |wake| {
         let sink = Arc::clone(&sink);
-        hangar::live_app_with_notifier(
+        rusterm::live_app_with_notifier(
             move || wake.wake(),
             move || {
                 next.set(next.get() + 1);
@@ -1806,7 +1806,7 @@ fn background_notification(other_profile: bool) {
         assert_eq!(notes[0].title, "Hangar · Default");
         assert_eq!(
             notes[0].body,
-            format!("Session · {}", hangar::Status::Waiting.label())
+            format!("Session · {}", rusterm::Status::Waiting.label())
         );
         return;
     }

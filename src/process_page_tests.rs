@@ -9,7 +9,7 @@ use weave_desktop::testing::Harness;
 use crate::process_page::sent::SENT;
 use crate::process_page::{model, InspectorPage};
 use crate::processes::{ProcessRow, RowOrigin, TabProcesses};
-use crate::{Hangar, Program, Session, Status, Workspace};
+use crate::{Program, Rusterm, Session, Status, Workspace};
 
 const NOW: u64 = 1_000_000_000_000;
 
@@ -145,22 +145,22 @@ fn the_page_is_wanted_only_when_it_is_really_shown() {
     let mut session = Session::new("~/a", None, Program::Claude, Status::Running);
     let id = session.tab_id.clone();
     session.live = Some(0);
-    let mut hangar = Hangar::new(vec![Workspace::new("w", vec![session])]);
-    hangar.window = (1280., 800.);
-    hangar.inspector_open = true;
-    assert_eq!(hangar.process_detail(), None, "Overview");
-    hangar.inspector_page = InspectorPage::Processes;
-    assert_eq!(hangar.process_detail(), Some(id));
+    let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![session])]);
+    rusterm.window = (1280., 800.);
+    rusterm.inspector_open = true;
+    assert_eq!(rusterm.process_detail(), None, "Overview");
+    rusterm.inspector_page = InspectorPage::Processes;
+    assert_eq!(rusterm.process_detail(), Some(id));
     for change in [
-        |h: &mut Hangar| h.inspector_open = false,
-        |h: &mut Hangar| h.window = (900., 800.),
-        |h: &mut Hangar| h.workspaces[0].sessions[0].program = Program::Shell,
-        |h: &mut Hangar| h.quit_confirmed = true,
-        |h: &mut Hangar| h.workspaces.clear(),
+        |h: &mut Rusterm| h.inspector_open = false,
+        |h: &mut Rusterm| h.window = (900., 800.),
+        |h: &mut Rusterm| h.workspaces[0].sessions[0].program = Program::Shell,
+        |h: &mut Rusterm| h.quit_confirmed = true,
+        |h: &mut Rusterm| h.workspaces.clear(),
     ] {
-        let mut left = Hangar::new(Vec::new());
-        left.workspaces = hangar.workspaces.clone();
-        left.window = hangar.window;
+        let mut left = Rusterm::new(Vec::new());
+        left.workspaces = rusterm.workspaces.clone();
+        left.window = rusterm.window;
         left.inspector_open = true;
         left.inspector_page = InspectorPage::Processes;
         change(&mut left);
@@ -170,10 +170,10 @@ fn the_page_is_wanted_only_when_it_is_really_shown() {
 
 #[test]
 fn the_page_is_not_saved() {
-    let mut hangar = Hangar::new(vec![Workspace::new("w", Vec::new())]);
-    let before = serde_json::to_string(&hangar.saved()).unwrap();
-    hangar.inspector_page = InspectorPage::Processes;
-    assert_eq!(serde_json::to_string(&hangar.saved()).unwrap(), before);
+    let mut rusterm = Rusterm::new(vec![Workspace::new("w", Vec::new())]);
+    let before = serde_json::to_string(&rusterm.saved()).unwrap();
+    rusterm.inspector_page = InspectorPage::Processes;
+    assert_eq!(serde_json::to_string(&rusterm.saved()).unwrap(), before);
 }
 
 /// Building the words of 200 rows. Run: cargo test --release --lib

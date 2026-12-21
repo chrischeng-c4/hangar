@@ -1,4 +1,4 @@
-//! `⌘+Click` in the window on a tab of `hangard`, through the view tree.
+//! `⌘+Click` in the window on a tab of `rustermd`, through the view tree.
 //!
 //! The clicked text is a `! <cmd>` block: it is found the same way as an
 //! address, and a click types it into the tab. No browser is opened. Every
@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use hangar::daemon::DaemonServer;
-use hangar::Launch;
+use rusterm::daemon::DaemonServer;
+use rusterm::Launch;
 use support::{sh, PATIENCE};
 use surface::Rect;
 use surface_app::{Modifiers, PointerButton, PointerInput, PointerPhase};
@@ -43,12 +43,12 @@ fn see(harness: &mut Harness, needle: &str) {
 }
 
 #[test]
-fn cmd_click_reaches_the_text_of_a_tab_of_hangard() {
+fn cmd_click_reaches_the_text_of_a_tab_of_rustermd() {
     let socket = PathBuf::from(format!("/tmp/hg-ln-{}-window.sock", std::process::id()));
     let server = DaemonServer::start(&socket).expect("daemon");
     let path = socket.clone();
     let mut harness = Harness::open(1000., 600., move |wake| {
-        hangar::live_app_with_daemon(
+        rusterm::live_app_with_daemon(
             move || wake.wake(),
             move || {
                 Ok(Launch {
@@ -61,7 +61,7 @@ fn cmd_click_reaches_the_text_of_a_tab_of_hangard() {
             },
             Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             path.clone(),
         )
     });

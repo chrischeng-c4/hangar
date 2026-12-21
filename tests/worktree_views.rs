@@ -6,7 +6,7 @@ mod support;
 use std::path::Path;
 use std::process::Command;
 
-use hangar::worktree_diff::{inspect, DiffBase, FileStatus};
+use rusterm::worktree_diff::{inspect, DiffBase, FileStatus};
 use support::*;
 
 fn git(dir: &Path, args: &[&str]) {

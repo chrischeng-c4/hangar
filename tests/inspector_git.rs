@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use hangar::worktree_diff::{inspect, DiffBase};
+use rusterm::worktree_diff::{inspect, DiffBase};
 use support::Scratch;
 
 fn git(dir: &Path, args: &[&str]) {

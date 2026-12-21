@@ -8,19 +8,19 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use hangar::auto_nudge::{
+use rusterm::auto_nudge::{
     AutoNudgeEngine, AutoNudgeNotice, HeuristicQuestionClassifier, QuestionClassifier,
 };
-use hangar::claude_session::{
+use rusterm::claude_session::{
     default_projects_dir, encode_project_dir, extract_latest_assistant_turn_from_file,
     find_latest_assistant_turn_in, from_tail_lines,
 };
-use hangar::sys_metrics::{
+use rusterm::sys_metrics::{
     format_session_badge, AlertLevel, MemoryPressure, SessionMetrics, SystemMetrics,
 };
-use hangar::terminal::{BlockKind, State};
-use hangar::worktree_diff::{inspect, DiffBase, FileStatus};
-use hangar::{Hangar, Program, Session, Status, Workspace};
+use rusterm::terminal::{BlockKind, State};
+use rusterm::worktree_diff::{inspect, DiffBase, FileStatus};
+use rusterm::{Program, Rusterm, Session, Status, Workspace};
 use weave_desktop::testing::Harness;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -300,10 +300,10 @@ fn gui_renders_auto_nudge_strip_and_settings_actions() {
         debounce_ms: 1500,
     });
 
-    let mut hangar = Hangar::new(vec![Workspace::new("alpha", vec![session])]);
-    hangar.daemon_connected = true;
+    let mut rusterm = Rusterm::new(vec![Workspace::new("alpha", vec![session])]);
+    rusterm.daemon_connected = true;
     let mut h = Harness::open(1280., 800., move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     h.draw();
     h.draw();
@@ -326,10 +326,10 @@ fn gui_renders_auto_nudge_strip_and_settings_actions() {
 
 #[test]
 fn sys_metrics_deadband_telemetry_view_states_and_worktree_diff_edges() {
-    use hangar::rush_bridge::{FallbackTelemetry, FormTelemetry, TelemetrySnapshot};
-    use hangar::sys_metrics::{should_wake_closed, MemoryPressure, SessionMetrics, SystemMetrics};
-    use hangar::worktree_diff::{inspect, DiffBase, FileStatus};
-    use hangar::{Hangar, Program, Session, Status, Workspace};
+    use rusterm::rush_bridge::{FallbackTelemetry, FormTelemetry, TelemetrySnapshot};
+    use rusterm::sys_metrics::{should_wake_closed, MemoryPressure, SessionMetrics, SystemMetrics};
+    use rusterm::worktree_diff::{inspect, DiffBase, FileStatus};
+    use rusterm::{Program, Rusterm, Session, Status, Workspace};
     use surface_app::Event;
 
     // 1. `should_wake_closed` exercises mem, gpu, disk, and session-badge deadbands.
@@ -376,9 +376,9 @@ fn sys_metrics_deadband_telemetry_view_states_and_worktree_diff_edges() {
     // 2. Render Telemetry Panel across alert states, all route_look variants,
     //    empty session labels, and scroll-input edge cases.
     let s0 = Session::new("~/dev", None, Program::Claude, Status::Running);
-    let mut hangar = Hangar::new(vec![Workspace::new("ws", vec![s0])]);
-    hangar.telemetry_open = true;
-    hangar.sys_metrics = Some(SystemMetrics {
+    let mut rusterm = Rusterm::new(vec![Workspace::new("ws", vec![s0])]);
+    rusterm.telemetry_open = true;
+    rusterm.sys_metrics = Some(SystemMetrics {
         cpu_total_pct: 92.0,
         cpu_user_pct: 70.0,
         cpu_sys_pct: 22.0,
@@ -434,7 +434,7 @@ fn sys_metrics_deadband_telemetry_view_states_and_worktree_diff_edges() {
             max_wall_us: 500,
         });
     }
-    hangar.telemetry = Some(TelemetrySnapshot {
+    rusterm.telemetry = Some(TelemetrySnapshot {
         m1_no_shell_pct: 95.0,
         gate_limit: 4,
         top_forms,
@@ -446,7 +446,7 @@ fn sys_metrics_deadband_telemetry_view_states_and_worktree_diff_edges() {
     });
 
     let mut h = Harness::open(1280., 800., move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     h.draw();
     h.draw();
@@ -479,20 +479,20 @@ fn sys_metrics_deadband_telemetry_view_states_and_worktree_diff_edges() {
     h.draw();
 
     // Also render Warn memory pressure & empty forms (max_scroll == 0) scroll no-op.
-    let mut hangar_warn = Hangar::new(vec![Workspace::new(
+    let mut rusterm_warn = Rusterm::new(vec![Workspace::new(
         "w",
         vec![Session::new("~/s", None, Program::Claude, Status::Idle)],
     )]);
-    hangar_warn.telemetry_open = true;
-    hangar_warn.sys_metrics = Some(SystemMetrics {
+    rusterm_warn.telemetry_open = true;
+    rusterm_warn.sys_metrics = Some(SystemMetrics {
         mem_pressure: MemoryPressure::Warn,
         disk_total_bytes: 500 * 1024 * 1024 * 1024,
         disk_avail_bytes: 40 * 1024 * 1024 * 1024,
         ..Default::default()
     });
-    hangar_warn.telemetry = Some(TelemetrySnapshot::default());
+    rusterm_warn.telemetry = Some(TelemetrySnapshot::default());
     let mut hw = Harness::open(1280., 800., move |wake| {
-        hangar::app(move || wake.wake(), hangar_warn)
+        rusterm::app(move || wake.wake(), rusterm_warn)
     });
     hw.draw();
     let tid = hw.runtime().dom().by_id("telemetry-forms-table").unwrap();

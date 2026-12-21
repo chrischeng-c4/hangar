@@ -22,8 +22,8 @@ use crate::sessions::Sessions;
 use crate::start_claude::Click;
 use crate::store::Saved;
 use crate::{
-    reopen_closed_tab_now, view_of, Clipboard, ClosedTab, Hangar, Launch, Program, Session, Shared,
-    Status, Workspace,
+    reopen_closed_tab_now, view_of, Clipboard, ClosedTab, Launch, Program, Rusterm, Session,
+    Shared, Status, Workspace,
 };
 
 /// A home folder of its own, with made-up processes.
@@ -452,8 +452,8 @@ pub(crate) fn tab(claude: Option<&str>, waiting: Option<&str>) -> Session {
     session
 }
 
-pub(crate) fn hangar(tabs: Vec<Session>) -> Hangar {
-    Hangar::new(vec![Workspace::new("home", tabs)])
+pub(crate) fn rusterm(tabs: Vec<Session>) -> Rusterm {
+    Rusterm::new(vec![Workspace::new("home", tabs)])
 }
 
 pub(crate) type Ids = (Option<String>, Option<String>);
@@ -474,7 +474,7 @@ type Kept = std::rc::Rc<std::cell::RefCell<Option<(Shared, std::rc::Rc<Sessions>
 /// A window over `shown`. With `bin`, its shells run and find the `claude`
 /// there; without, they cannot be started.
 pub(crate) fn open(
-    shown: Hangar,
+    shown: Rusterm,
     bin: Option<PathBuf>,
 ) -> (Harness, Shared, std::rc::Rc<Sessions>) {
     let kept: Kept = Default::default();
@@ -522,15 +522,15 @@ pub(crate) fn open(
 }
 
 /// What the tabs hold after the resume of a launch.
-fn launched(tabs: Vec<Session>) -> Hangar {
-    let (_harness, _, sessions) = open(hangar(Vec::new()), None);
-    let mut shown = hangar(tabs);
+fn launched(tabs: Vec<Session>) -> Rusterm {
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
+    let mut shown = rusterm(tabs);
     shown.resume_saved_claude_tabs(&sessions);
     shown
 }
 
-pub(crate) fn first(hangar: &Hangar) -> &Session {
-    &hangar.workspaces[0].sessions[0]
+pub(crate) fn first(rusterm: &Rusterm) -> &Session {
+    &rusterm.workspaces[0].sessions[0]
 }
 
 /// The tab is a plain shell that keeps `x`, with its name and pin.
@@ -615,7 +615,7 @@ fn two_ids_with_one_end_resume_it_once() {
     assert_eq!(resumed, ["y"]);
 }
 
-fn closed(shown: &mut Hangar, session: Session) {
+fn closed(shown: &mut Rusterm, session: Session) {
     shown.closed_tabs.push(ClosedTab {
         workspace_name: "home".to_owned(),
         workspace_folder: None,
@@ -626,16 +626,16 @@ fn closed(shown: &mut Hangar, session: Session) {
 }
 
 /// Looks at what waits to be asked, and types what is free.
-fn asked(hangar: &mut Hangar, sessions: &Sessions) {
-    let pending = std::mem::take(&mut hangar.pending_resume);
-    hangar.resume_confirmed(crate::resume_once::look(pending), sessions);
+fn asked(rusterm: &mut Rusterm, sessions: &Sessions) {
+    let pending = std::mem::take(&mut rusterm.pending_resume);
+    rusterm.resume_confirmed(crate::resume_once::look(pending), sessions);
 }
 
 /// Reopens a closed tab that holds `claude`, and returns it as it is after the
 /// guard was asked, with whether a `claude` was started in it.
 fn reopened(home: &Home, claude: Option<&str>, waiting: Option<&str>) -> (Session, bool) {
     let (bin, log) = fake_claude(home);
-    let mut shown = hangar(vec![tab(None, None)]);
+    let mut shown = rusterm(vec![tab(None, None)]);
     closed(&mut shown, tab(claude, waiting));
     let (_harness, state, sessions) = open(shown, Some(bin));
     let answer = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
@@ -678,7 +678,7 @@ fn waiting_id_comes_back_with_a_reopened_tab() {
 
 /// The line that the Resume button types now.
 fn pressed(claude: &str) -> Option<String> {
-    let shown = hangar(vec![tab(None, None)]);
+    let shown = rusterm(vec![tab(None, None)]);
     let id = shown.workspaces[0].sessions[0].tab_id.clone();
     crate::start_claude::resume_now(&shown, &id, claude)
         .and_then(|click: Click| click.line().ok())
@@ -707,7 +707,7 @@ fn the_resume_button_types_the_end_of_the_chain() {
     assert_eq!(pressed("x").as_deref(), Some("claude --resume y"));
 }
 
-fn after(mut shown: Hangar, exit: bool, claude: Option<ClaudeSessionInfo>) -> Hangar {
+fn after(mut shown: Rusterm, exit: bool, claude: Option<ClaudeSessionInfo>) -> Rusterm {
     shown.workspaces[0].sessions[0].live = Some(1);
     let exit = exit.then_some(crate::terminal::ExitStatus::Signal(1));
     shown.session_changed(1, exit, None, claude.as_ref(), false);
@@ -725,14 +725,14 @@ fn info(id: &str, resumed: Option<&str>) -> Option<ClaudeSessionInfo> {
 #[test]
 fn waiting_id_survives_a_plain_shell() {
     let _home = Home::new();
-    let shown = after(hangar(vec![tab(None, Some("x"))]), false, None);
+    let shown = after(rusterm(vec![tab(None, Some("x"))]), false, None);
     assert_eq!(ids(first(&shown)), both(None, Some("x")));
 }
 
 #[test]
 fn waiting_id_survives_an_exit() {
     let _home = Home::new();
-    let shown = after(hangar(vec![tab(Some("x"), Some("x"))]), true, None);
+    let shown = after(rusterm(vec![tab(Some("x"), Some("x"))]), true, None);
     assert_eq!(ids(first(&shown)), both(None, Some("x")));
 }
 
@@ -741,7 +741,7 @@ fn waiting_id_is_cleared_when_the_conversation_is_taken_up() {
     let home = Home::new();
     home.moved("x", "y");
     home.said("y");
-    let waiting = || hangar(vec![tab(None, Some("x"))]);
+    let waiting = || rusterm(vec![tab(None, Some("x"))]);
     for (seen, left) in [("x", None), ("y", None), ("other", Some("x"))] {
         let shown = after(waiting(), false, info(seen, None));
         assert_eq!(ids(first(&shown)), both(Some(seen), left), "{seen}");
@@ -751,7 +751,7 @@ fn waiting_id_is_cleared_when_the_conversation_is_taken_up() {
 #[test]
 fn resume_then_clear_before_the_next_scan_clears_the_waiting_id() {
     let _home = Home::new();
-    let shown = hangar(vec![tab(None, Some("x"))]);
+    let shown = rusterm(vec![tab(None, Some("x"))]);
     let shown = after(shown, false, info("fresh", Some("x")));
     assert_eq!(ids(first(&shown)), both(Some("fresh"), None));
 }
@@ -760,7 +760,7 @@ fn resume_then_clear_before_the_next_scan_clears_the_waiting_id() {
 fn waiting_id_stays_while_a_profile_was_not_seen_signed_in() {
     let _home = Home::new();
     let custom = || {
-        let mut shown = hangar(vec![tab(None, Some("x"))]);
+        let mut shown = rusterm(vec![tab(None, Some("x"))]);
         shown.profile.id = PROFILE.to_owned();
         shown
     };
@@ -774,22 +774,22 @@ fn waiting_id_stays_while_a_profile_was_not_seen_signed_in() {
 
 #[test]
 fn waiting_id_round_trips() {
-    let shown = hangar(vec![tab(None, Some("x")), tab(Some("y"), None)]);
+    let shown = rusterm(vec![tab(None, Some("x")), tab(Some("y"), None)]);
     let text = serde_json::to_string(&shown.saved()).unwrap();
     let saved: Saved = serde_json::from_str(&text).unwrap();
-    let back = Hangar::restored(&saved, |_| "~".to_owned());
+    let back = Rusterm::restored(&saved, |_| "~".to_owned());
     assert_eq!(ids(first(&back)), both(None, Some("x")));
     assert_eq!(first(&back).program, Program::Shell);
     assert_eq!(ids(&back.workspaces[0].sessions[1]), both(Some("y"), None));
 }
 
-fn restored(tab: &str) -> Hangar {
+fn restored(tab: &str) -> Rusterm {
     let text = format!(
         r#"{{"version":1,"selected":0,"workspaces":[
             {{"name":"a","folder":null,"selected":0,"tabs":[{tab}]}}]}}"#
     );
     let saved: Saved = serde_json::from_str(&text).unwrap();
-    Hangar::restored(&saved, |_| "~".to_owned())
+    Rusterm::restored(&saved, |_| "~".to_owned())
 }
 
 #[test]
@@ -806,7 +806,7 @@ fn unsafe_waiting_id_is_dropped() {
 
 #[test]
 fn a_copied_tab_has_no_waiting_id() {
-    let mut shown = hangar(vec![tab(None, Some("x"))]);
+    let mut shown = rusterm(vec![tab(None, Some("x"))]);
     let mut other = crate::ProfileState::default();
     other.profile.id = PROFILE.to_owned();
     shown.profiles.push(other);
@@ -826,7 +826,7 @@ fn one_conversation_one_tab_with_a_waiting_one() {
     assert_eq!(ids(&tabs[0]), both(None, None));
     assert_eq!(ids(&tabs[1]), both(Some("x"), None));
     assert!(shown.holds("x"));
-    assert!(hangar(vec![tab(None, Some("x"))]).holds("x"));
+    assert!(rusterm(vec![tab(None, Some("x"))]).holds("x"));
     // Of two that wait, one.
     let shown = launched(vec![tab(None, Some("x")), tab(None, Some("x"))]);
     let tabs = &shown.workspaces[0].sessions;
@@ -842,7 +842,7 @@ fn the_tab_that_leaves_forgets_both() {
 
 #[test]
 fn a_tab_that_shows_it_takes_it_from_the_one_that_waits() {
-    let mut shown = hangar(vec![tab(Some("x"), None), tab(None, Some("x"))]);
+    let mut shown = rusterm(vec![tab(Some("x"), None), tab(None, Some("x"))]);
     shown.workspaces[0].sessions[0].live = Some(1);
     assert!(shown.holds_elsewhere(1, "x"));
     shown.claim_claude(1, "x", &|_| crate::stop_check::Seen::Runs(None));
@@ -852,21 +852,21 @@ fn a_tab_that_shows_it_takes_it_from_the_one_that_waits() {
 
 #[test]
 fn a_waiting_tab_is_not_missing() {
-    let mut shown = hangar(vec![tab(None, Some("x"))]);
+    let mut shown = rusterm(vec![tab(None, Some("x"))]);
     shown.workspaces[0].sessions[0].live = Some(1);
     assert!(shown.not_resumable(&[1]).names.is_empty());
 }
 
 #[test]
 fn the_count_includes_waiting_tabs() {
-    let shown = hangar(vec![tab(None, Some("x")), tab(None, None)]);
+    let shown = rusterm(vec![tab(None, Some("x")), tab(None, None)]);
     let counts = shown.saved_counts();
     assert_eq!((counts.resumable, counts.others), (1, 1));
 }
 
 #[test]
 fn resume_is_not_offered_for_a_waiting_id() {
-    let shown = hangar(vec![tab(None, Some("x")), tab(None, None)]);
+    let shown = rusterm(vec![tab(None, Some("x")), tab(None, None)]);
     let other = shown.workspaces[0].sessions[1].tab_id.clone();
     assert_eq!(crate::start_claude::open_elsewhere(&shown, &other), ["x"]);
     let own = shown.workspaces[0].sessions[0].tab_id.clone();
@@ -875,7 +875,7 @@ fn resume_is_not_offered_for_a_waiting_id() {
 
 #[test]
 fn the_snapshot_has_the_waiting_id() {
-    let shown = hangar(vec![tab(None, Some("x"))]);
+    let shown = rusterm(vec![tab(None, Some("x"))]);
     let snapshot = shown.daemon_layout().snapshot.unwrap().to_string();
     assert!(
         snapshot.contains(r#""waiting_claude_session_id":"x""#),
@@ -885,8 +885,8 @@ fn the_snapshot_has_the_waiting_id() {
 
 #[test]
 fn tab_list_shows_the_waiting_id() {
-    let shown = hangar(vec![tab(None, Some("x"))]);
-    let (_harness, _, sessions) = open(hangar(Vec::new()), None);
+    let shown = rusterm(vec![tab(None, Some("x"))]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
     let listed = crate::tab_info_json(&shown, &sessions, 0, 0).unwrap();
     assert_eq!(listed["waiting_claude_session_id"], "x");
     assert_eq!(listed["claude_session_id"], serde_json::Value::Null);
@@ -929,9 +929,9 @@ fn waiting_id_survives_a_reattach() {
     let saved = kept(&format!(
         r#"{{"tab_id":"{tab_id}","folder":"/","waiting_claude_session_id":"x"}}"#
     ));
-    let (_harness, _, sessions) = open(hangar(Vec::new()), None);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
     let status = listed(Some(tab_id.to_owned()));
-    let shown = Hangar::reattach_from_daemon(&status, &sessions, Some(&saved));
+    let shown = Rusterm::reattach_from_daemon(&status, &sessions, Some(&saved));
     assert_eq!(ids(first(&shown)), both(None, Some("x")));
 }
 
@@ -939,8 +939,8 @@ fn waiting_id_survives_a_reattach() {
 fn a_waiting_tab_is_not_taken_by_folder() {
     let _home = Home::new();
     let saved = kept(r#"{"folder":"/","waiting_claude_session_id":"x"}"#);
-    let (_harness, _, sessions) = open(hangar(Vec::new()), None);
-    let shown = Hangar::reattach_from_daemon(&listed(None), &sessions, Some(&saved));
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
+    let shown = Rusterm::reattach_from_daemon(&listed(None), &sessions, Some(&saved));
     let tabs = &shown.workspaces[0].sessions;
     assert_eq!(tabs.len(), 2);
     assert_eq!(ids(&tabs[0]), both(None, Some("x")));
@@ -992,8 +992,8 @@ fn forty_conversations_written_just_now_are_all_resumed_after_one_wait() {
             tab(Some(&id), None)
         })
         .collect();
-    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let mut shown = hangar(tabs);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(tabs);
     // The window is not held up: nothing is waited for on this thread.
     super::test::WAITS.with(|waits| waits.set(0));
     shown.resume_saved_claude_tabs(&sessions);
@@ -1018,8 +1018,8 @@ fn a_conversation_that_is_still_written_is_not_resumed() {
     let (bin, log) = fake_claude(&home);
     let path = home.said("x");
     age(&path, 1);
-    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let mut shown = hangar(vec![tab(Some("x"), None)]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(vec![tab(Some("x"), None)]);
     shown.resume_saved_claude_tabs(&sessions);
     let pending = std::mem::take(&mut shown.pending_resume);
     append(&path, &said("assistant"));
@@ -1033,8 +1033,8 @@ fn an_old_conversation_is_typed_at_once() {
     let home = Home::new();
     let (bin, log) = fake_claude(&home);
     home.said("x");
-    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let mut shown = hangar(vec![tab(Some("x"), None)]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(vec![tab(Some("x"), None)]);
     shown.resume_saved_claude_tabs(&sessions);
     assert!(shown.pending_resume.is_empty());
     assert_eq!(started(&log, 1), ["--resume x"]);
@@ -1047,8 +1047,8 @@ fn nothing_is_typed_into_a_tab_that_the_user_used_or_closed_while_it_waited() {
     for id in ["typed", "closed"] {
         age(&home.said(id), 1);
     }
-    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let mut shown = hangar(vec![tab(Some("typed"), None), tab(Some("closed"), None)]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(vec![tab(Some("typed"), None), tab(Some("closed"), None)]);
     shown.resume_saved_claude_tabs(&sessions);
     let pending = std::mem::take(&mut shown.pending_resume);
     let used = shown.workspaces[0].sessions[0].live.unwrap();
@@ -1068,8 +1068,8 @@ fn a_start_types_no_conversation_that_another_tab_resumes_just_now() {
     let home = Home::new();
     let (bin, log) = fake_claude(&home);
     age(&home.said("x"), 1);
-    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let mut shown = hangar(vec![tab(Some("x"), None)]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(vec![tab(Some("x"), None)]);
     shown.resume_saved_claude_tabs(&sessions);
     let pending = std::mem::take(&mut shown.pending_resume);
     assert!(shown.typed.reserve("x", "another tab").is_some());
@@ -1092,8 +1092,8 @@ fn the_resume_button_types_a_recent_conversation_after_the_watch() {
     );
     fs::write(bin.join("prompt.sh"), prompt).unwrap();
     age(&home.said("x"), 1);
-    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let mut shown = hangar(vec![tab(None, None)]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(vec![tab(None, None)]);
     let id = shown.workspaces[0].sessions[0].tab_id.clone();
     let started = sessions.start_in(&id, None, Some("home"), true, &Default::default());
     shown.workspaces[0].sessions[0].live = started.live;
@@ -1134,7 +1134,7 @@ fn a_reopened_tab_watches_a_recent_conversation_before_it_types() {
 #[test]
 fn a_sign_in_that_is_confirmed_clears_the_waiting_id() {
     let _home = Home::new();
-    let mut shown = hangar(vec![tab(Some("x"), Some("x")), tab(None, Some("y"))]);
+    let mut shown = rusterm(vec![tab(Some("x"), Some("x")), tab(None, Some("y"))]);
     shown.profile.id = PROFILE.to_owned();
     shown.signed_in_answer(PROFILE.to_owned(), false);
     assert!(shown.signed_in.is_empty());
@@ -1185,8 +1185,8 @@ fn a_tab_that_was_not_resumed_says_why_and_can_be_checked_again() {
     fs::write(bin.join("prompt.sh"), prompt).unwrap();
     home.held("x");
     home.unknown("y");
-    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let mut shown = hangar(vec![tab(Some("x"), None), tab(Some("y"), None)]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(vec![tab(Some("x"), None), tab(Some("y"), None)]);
     shown.resume_saved_claude_tabs(&sessions);
     let id = shown.workspaces[0].sessions[0].tab_id.clone();
     let other = shown.workspaces[0].sessions[1].tab_id.clone();
@@ -1329,7 +1329,7 @@ fn a_resume_typed_at_once_does_not_hold_the_tab_that_is_looked_at_again() {
 #[test]
 fn the_sign_in_is_asked_one_at_a_time_and_a_minute_after_a_no() {
     let _home = Home::new();
-    let mut shown = hangar(vec![tab(None, None)]);
+    let mut shown = rusterm(vec![tab(None, None)]);
     let now = Instant::now();
     assert!(shown.may_ask_sign_in(PROFILE, now));
     shown.sign_in_asked.insert(PROFILE.to_owned(), None);
@@ -1347,8 +1347,8 @@ fn after_the_move_a_conversation_that_was_just_saved_is_resumed_at_once() {
     let (bin, log) = fake_claude(&home);
     age(&home.said("x"), 3);
     age(&home.said("y"), 1);
-    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let mut shown = hangar(vec![tab(Some("x"), None), tab(Some("y"), None)]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(vec![tab(Some("x"), None), tab(Some("y"), None)]);
     // The old tabs ended two seconds ago: `y` has another writer.
     shown.holders_gone = Some(std::time::SystemTime::now() - Duration::from_secs(2));
     shown.resume_saved_claude_tabs(&sessions);
@@ -1367,10 +1367,10 @@ fn the_report_of_the_move_counts_what_was_resumed_and_what_was_not() {
     let (bin, log) = fake_claude(&home);
     age(&home.said("x"), 3);
     age(&home.said("y"), 1);
-    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
     let mut unknown = tab(Some("y"), None);
     unknown.session_name = Some("api-gateway".into());
-    let mut shown = hangar(vec![tab(Some("x"), None), unknown, tab(None, None)]);
+    let mut shown = rusterm(vec![tab(Some("x"), None), unknown, tab(None, None)]);
     shown.holders_gone = Some(std::time::SystemTime::now() - Duration::from_secs(2));
     shown.resume_saved_claude_tabs(&sessions);
     let _ = started(&log, 1);
@@ -1400,7 +1400,7 @@ fn the_report_of_the_move_counts_what_was_resumed_and_what_was_not() {
 
 #[test]
 fn the_report_of_the_move_is_in_place_of_the_tabs_until_it_was_seen() {
-    let mut shown = hangar(vec![tab(None, None)]);
+    let mut shown = rusterm(vec![tab(None, None)]);
     shown.arrived = Some(crate::move_view::Arrived {
         tabs: 1,
         ..Default::default()

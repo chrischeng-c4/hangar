@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hangar::daemon::DaemonServer;
-use hangar::Launch;
+use rusterm::daemon::DaemonServer;
+use rusterm::Launch;
 use support::{sh, Window, PATIENCE};
 use surface::Rect;
 use surface_app::{Modifiers, PointerButton, PointerInput, PointerPhase};
@@ -172,17 +172,17 @@ fn a_link_that_cannot_be_opened_is_said_in_a_bar() {
 
     let log = std::fs::read_to_string(&opened).unwrap();
     assert_eq!(log.lines().count(), 5, "{log}");
-    in_a_tab_of_hangard(&dir);
+    in_a_tab_of_rustermd(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A tab of `hangard` is made another way, and must also draw the bar.
-fn in_a_tab_of_hangard(dir: &std::path::Path) {
+/// A tab of `rustermd` is made another way, and must also draw the bar.
+fn in_a_tab_of_rustermd(dir: &std::path::Path) {
     let socket = dir.join("pty.sock");
     let server = DaemonServer::start(&socket).expect("daemon");
     let path = socket.clone();
     let mut harness = Harness::open(1000., 600., move |wake| {
-        hangar::live_app_with_daemon(
+        rusterm::live_app_with_daemon(
             move || wake.wake(),
             || {
                 Ok(Launch {
@@ -192,7 +192,7 @@ fn in_a_tab_of_hangard(dir: &std::path::Path) {
             },
             Clipboard::memory(),
             None,
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             path.clone(),
         )
     });

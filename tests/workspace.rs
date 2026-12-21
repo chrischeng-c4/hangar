@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use hangar::Reading;
+use rusterm::Reading;
 use support::*;
 use surface_app::{EditKey, Event, Key, Modifiers};
 use surface_platform::Clipboard;
@@ -678,7 +678,7 @@ impl Gate {
         let gate = self.clone();
         let mut window = Window::reading(
             || {
-                Ok(hangar::Launch {
+                Ok(rusterm::Launch {
                     options: sh(WHERE),
                     fallback: false,
                 })
@@ -957,10 +957,10 @@ impl PickingHarness {
     ) -> Self {
         let clipboard = Clipboard::memory();
         let harness = Harness::open(1000., 600., move |wake| {
-            hangar::live_app_picking(
+            rusterm::live_app_picking(
                 move || wake.wake(),
                 || {
-                    Ok(hangar::Launch {
+                    Ok(rusterm::Launch {
                         options: sh(WHERE),
                         fallback: false,
                     })
@@ -1356,7 +1356,7 @@ fn workspace_settings_edits_folder_and_name_via_typing_persists_and_preserves_ru
 
     let mut window = Window::keeping(
         || {
-            Ok(hangar::Launch {
+            Ok(rusterm::Launch {
                 options: sh(WHERE),
                 fallback: false,
             })
@@ -1486,10 +1486,10 @@ fn workspace_settings_browse_picker_updates_folder_and_persists() {
 
     let clipboard = Clipboard::memory();
     let harness = Harness::open(1000., 600., move |wake| {
-        hangar::live_app_picking_at(
+        rusterm::live_app_picking_at(
             move || wake.wake(),
             || {
-                Ok(hangar::Launch {
+                Ok(rusterm::Launch {
                     options: sh(WHERE),
                     fallback: false,
                 })
@@ -1585,13 +1585,13 @@ fn down_up_and_tab_navigate_and_complete_folder_rows() {
 
 #[test]
 fn workspace_pin_context_menu_and_sidebar_sort_enforce_strict_partition() {
-    use hangar::{Hangar, Program, Session, Status, Workspace};
+    use rusterm::{Program, Rusterm, Session, Status, Workspace};
     use surface_app::KeyPress;
 
     let tab = |name: &str, status: Status| {
         Session::new(&format!("~/ws/{name}"), None, Program::Claude, status)
     };
-    let hangar = Hangar::new(vec![
+    let rusterm = Rusterm::new(vec![
         Workspace::new("qa-10", vec![tab("a", Status::Idle)]),
         Workspace::new("devops", vec![tab("b", Status::Done)]),
         Workspace::new("qa-2", vec![tab("c", Status::Waiting)]),
@@ -1599,7 +1599,7 @@ fn workspace_pin_context_menu_and_sidebar_sort_enforce_strict_partition() {
     ]);
 
     let mut harness = Harness::open(1000., 640., move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     harness.draw();
     harness.draw();
@@ -1725,7 +1725,7 @@ fn quick_tab_picker_covers_plain_folder_existing_row_and_worktree_errors() {
 
     let mut window = Window::keeping(
         || {
-            Ok(hangar::Launch {
+            Ok(rusterm::Launch {
                 options: sh(WHERE),
                 fallback: false,
             })

@@ -8,7 +8,7 @@ fn output(command: &mut Command) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-fn hangar_revision() -> Option<String> {
+fn rusterm_revision() -> Option<String> {
     // In a linked worktree HEAD and the branch ref live in different directories.
     let data = output(
         Command::new("git")
@@ -65,7 +65,7 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-changed=Cargo.lock");
-    let sha = hangar_revision().unwrap_or_else(|| "unknown".into());
+    let sha = rusterm_revision().unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=HANGAR_GIT_SHA={sha}");
 
     let lock = fs::read_to_string("Cargo.lock").expect("read Hangar's Cargo.lock");

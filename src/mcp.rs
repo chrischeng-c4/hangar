@@ -2,7 +2,7 @@
 //!
 //! Speaks newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (never writing
 //! diagnostic output to `stdout`) and forwards tool calls to the running
-//! Hangar instance over its local Unix domain control socket.
+//! Rusterm instance over its local Unix domain control socket.
 
 use crate::names::CLI;
 use std::io::{self, BufRead, Write};
@@ -22,7 +22,7 @@ const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 
-/// Runs the MCP server on standard input/output against the resolved Hangar
+/// Runs the MCP server on standard input/output against the resolved Rusterm
 /// control socket. Returns process exit code (`0` on clean EOF, `1` on I/O error).
 pub fn run_stdio() -> i32 {
     let socket = socket_path();
@@ -478,7 +478,7 @@ fn workspace_selector_schema(description: &str) -> Value {
     })
 }
 
-/// Returns the JSON Schema definitions for Hangar MCP tools.
+/// Returns the JSON Schema definitions for Rusterm MCP tools.
 pub fn tool_definitions() -> Value {
     let mut tools = json!([
         {"name":"hangar_list_profiles","description":concat!("List ", crate::names::app!(), " profiles visible to the caller."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},

@@ -49,7 +49,7 @@ impl fmt::Display for ShellError {
 
 impl std::error::Error for ShellError {}
 
-/// The shell for a new session, from hangar's own environment.
+/// The shell for a new session, from rusterm's own environment.
 pub fn default_shell() -> Result<Shell, ShellError> {
     let value = |name| std::env::var_os(name);
     resolve_shell(

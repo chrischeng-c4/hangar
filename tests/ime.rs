@@ -7,7 +7,7 @@ mod support;
 
 use std::time::Duration;
 
-use hangar::terminal::SpawnOptions;
+use rusterm::terminal::SpawnOptions;
 use support::*;
 use surface::CellFlags;
 use surface_app::{ImeEvent, Key, KeyOutcome, KeyPress, KeyStroke, Modifiers};
@@ -144,7 +144,7 @@ fn keys_do_not_reach_the_program_during_a_preedit() {
         (Key::ArrowLeft, Modifiers::default()),
         (Key::ArrowRight, Modifiers::default()),
         (Key::Character("c".into()), control),
-        // A shortcut of hangar.
+        // A shortcut of rusterm.
         (Key::Character("t".into()), command),
     ] {
         // As the window routes it: the host stops at its composition check.
@@ -256,7 +256,7 @@ fn the_exit_of_the_shell_leaves_the_preedit_harmless() {
     assert_eq!(window.grid().text().trim_end(), screen);
 }
 
-/// The height of a row of the grid: hangar asks for it in pixels.
+/// The height of a row of the grid: rusterm asks for it in pixels.
 const ROW: f32 = 17.;
 
 /// The top left of the cell of the terminal cursor, in window pixels.

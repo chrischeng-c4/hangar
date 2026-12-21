@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hangar::terminal::{Prompt, SpawnOptions, Terminal};
+use rusterm::terminal::{Prompt, SpawnOptions, Terminal};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 

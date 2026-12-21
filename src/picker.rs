@@ -15,7 +15,7 @@ use crate::look::{
 use crate::view::{
     gap, group, icon, inline, medium, mono, pad, spacer, state_of, symbol, tab_of, text, V,
 };
-use crate::{Hangar, Session, Shared, Ui, Workspace};
+use crate::{Rusterm, Session, Shared, Ui, Workspace};
 
 const ROW_HEIGHT: f32 = 52.;
 const ROWS_IN_SIGHT: usize = 6;
@@ -182,7 +182,7 @@ fn find_case_insensitive(haystack: &str, needle_lower: &str) -> Option<(usize, u
 }
 
 /// Renders the "Go to tab" modal when open.
-pub(crate) fn view(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
+pub(crate) fn view(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let picker = app.picker.as_ref()?;
     let matches = picker.matches(&app.workspaces);
     let chosen = picker.selected_index(matches.len());
@@ -243,8 +243,8 @@ pub(crate) fn view(app: &Hangar, state: Shared, ui: &Ui) -> Option<V> {
             None,
             move |value| {
                 action(move || {
-                    state.1.update(|hangar| {
-                        if let Some(p) = &mut hangar.picker {
+                    state.1.update(|rusterm| {
+                        if let Some(p) = &mut rusterm.picker {
                             p.set_query(value.clone());
                         }
                     });

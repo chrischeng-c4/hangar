@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use hangar::{Hangar, Program, Session, Status, Workspace};
+use rusterm::{Program, Rusterm, Session, Status, Workspace};
 use surface::Rect;
 use surface_app::{Event, Modifiers, PointerButton, PointerInput, PointerPhase, View};
 use surface_material::{MenuAtOptions, Theme};
@@ -53,8 +53,8 @@ fn right_click(h: &mut Harness, id: &str, fx: f32, fy: f32) -> (f32, f32) {
     position
 }
 
-fn sample(workspaces: usize, tabs: usize) -> Hangar {
-    Hangar::new(
+fn sample(workspaces: usize, tabs: usize) -> Rusterm {
+    Rusterm::new(
         (0..workspaces)
             .map(|w| {
                 let tabs = (0..tabs)
@@ -68,9 +68,9 @@ fn sample(workspaces: usize, tabs: usize) -> Hangar {
     )
 }
 
-fn window(size: (f32, f32), hangar: Hangar) -> Harness {
+fn window(size: (f32, f32), rusterm: Rusterm) -> Harness {
     let mut h = Harness::open(size.0, size.1, move |wake| {
-        hangar::app(move || wake.wake(), hangar)
+        rusterm::app(move || wake.wake(), rusterm)
     });
     // Reports the size to the app, as the host does.
     h.resize(size.0, size.1);
@@ -127,12 +127,12 @@ fn a_workspace_menu_near_the_left_and_bottom_edges_stays_in_the_window() {
 #[test]
 fn a_profile_menu_with_many_profiles_stays_in_the_window_and_scrolls_to_its_end() {
     let size = (900., 500.);
-    let mut hangar = sample(1, 1);
+    let mut rusterm = sample(1, 1);
     for i in 0..30 {
-        hangar.add_profile(&format!("Profile {i}")).unwrap();
+        rusterm.add_profile(&format!("Profile {i}")).unwrap();
     }
-    hangar.select_profile(0);
-    let mut h = window(size, hangar);
+    rusterm.select_profile(0);
+    let mut h = window(size, rusterm);
     h.runtime_mut().activate("profile-menu-button").unwrap();
     h.draw();
     let menu = bounds(&h, "profile-menu");

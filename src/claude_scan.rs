@@ -1,7 +1,7 @@
 //! Finds the Claude Code session of every daemon-backed tab, with one process
 //! walk and one daemon query for all of them in each pass.
 //!
-//! A tab that `hangard` runs has no terminal of its own in the window, so the
+//! A tab that `rustermd` runs has no terminal of its own in the window, so the
 //! window looks for the session from the shell's pid, on a background thread.
 //! A wake of a tab asks for a pass. That is not enough: a tab that is not shown
 //! wakes the window once and then no more, so a Claude that starts, or gets
@@ -400,7 +400,7 @@ impl Scanner {
 /// Writes into the workspaces `file` the Claude ids that it does not have yet
 /// for the tabs that the daemon at `socket` runs, within `max`. Nothing else of
 /// the file changes, and no id is taken away. For a window that has no state of
-/// these tabs, such as the one that offers to update `hangard`.
+/// these tabs, such as the one that offers to update `rustermd`.
 ///
 /// `Ok` names the Claude tabs that still have no id: empty means that all are
 /// saved. `Err` says why nothing could be checked, which is not the same.

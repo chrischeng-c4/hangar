@@ -171,7 +171,7 @@ fn known_types() -> impl Iterator<Item = &'static str> {
 }
 
 /// What macOS says about `path` now.
-// The calls that replace these need a crate that Hangar does not use.
+// The calls that replace these need a crate that Rusterm does not use.
 #[allow(deprecated)]
 pub(crate) fn facts(path: &Path) -> Facts {
     let Some(text) = path.to_str() else {

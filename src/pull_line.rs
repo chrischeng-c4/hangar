@@ -27,7 +27,7 @@ use crate::pull_request::{
     Settings, Status,
 };
 use crate::view::{group, medium, symbol, text, V};
-use crate::{action, Hangar, Program, Session};
+use crate::{action, Program, Rusterm, Session};
 
 /// The longest link that is opened.
 const LINK_LIMIT: usize = 2048;
@@ -262,7 +262,7 @@ pub(crate) fn settings() -> Settings {
     Settings::default()
 }
 
-impl Hangar {
+impl Rusterm {
     /// The folder and branch of the agent tab whose Overview the Inspector
     /// shows. The window asks the lookup for this key only. A shell tab has
     /// none, so the lookup starts only when an agent starts in the tab. The
@@ -288,7 +288,7 @@ pub fn line_for<'a>(
 }
 
 /// The section of the Overview. Agent tabs only (`docs/inspector.md` 1.1).
-pub(crate) fn section(app: &Hangar, session: &Session) -> Option<V> {
+pub(crate) fn section(app: &Rusterm, session: &Session) -> Option<V> {
     if session.program == Program::Shell {
         return None;
     }
@@ -395,7 +395,7 @@ fn quiet(words: &str) -> V {
 
 /// Sets the shown line of the window after an ask for `key`.
 pub(crate) fn show_answer(
-    app: &mut Hangar,
+    app: &mut Rusterm,
     key: Option<(PathBuf, Option<String>)>,
     answer: Option<Line>,
 ) {

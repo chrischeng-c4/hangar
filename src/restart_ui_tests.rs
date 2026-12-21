@@ -21,15 +21,15 @@ fn sessions_for(cx: &mut Setup) -> Rc<Sessions> {
     ))
 }
 
-fn hangar() -> Hangar {
+fn rusterm() -> Rusterm {
     let tab = Session::new("~", None, Program::Shell, Status::Idle);
-    Hangar::new(vec![Workspace::new("home", vec![tab])])
+    Rusterm::new(vec![Workspace::new("home", vec![tab])])
 }
 
 type Kept = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
 
 /// A window with `hangar`, and the state and sessions it holds.
-fn open(hangar: Hangar) -> (Harness, Kept) {
+fn open(rusterm: Rusterm) -> (Harness, Kept) {
     let kept: Kept = Rc::default();
     let out = Rc::clone(&kept);
     let mut harness = Harness::open(1280., 800., move |wake| {
@@ -37,7 +37,7 @@ fn open(hangar: Hangar) -> (Harness, Kept) {
             move || wake.wake(),
             move |cx| {
                 let sessions = sessions_for(cx);
-                let state = signal(hangar);
+                let state = signal(rusterm);
                 *out.borrow_mut() = Some((state, Rc::clone(&sessions)));
                 view_of(cx, state, Some(sessions), None)
             },
@@ -64,7 +64,7 @@ fn press(harness: &mut Harness, id: &str) -> bool {
 
 #[test]
 fn the_quit_dialog_has_a_restart_row_that_closes_the_dialog() {
-    let mut shown = hangar();
+    let mut shown = rusterm();
     shown.quit_dialog = Some(QuitDialog {
         live_sessions: 1,
         daemon_connected: true,
@@ -78,7 +78,7 @@ fn the_quit_dialog_has_a_restart_row_that_closes_the_dialog() {
 
 #[test]
 fn app_settings_has_a_restart_button() {
-    let mut shown = hangar();
+    let mut shown = rusterm();
     shown.app_settings_open = true;
     let (mut harness, _) = open(shown);
     assert!(press(&mut harness, "app-restart"), "no restart button");
@@ -89,7 +89,7 @@ fn later_hides_the_update_notice_and_remembers_the_build() {
     let dir = std::env::temp_dir().join(format!("hg-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     restart_window::set_test_dir(Some(dir.clone()));
-    let mut shown = hangar();
+    let mut shown = rusterm();
     shown.update_build = Some("9.9.9+abc1234".to_owned());
     let (mut harness, kept) = open(shown);
     assert!(press(&mut harness, "update-later"), "no Later button");
@@ -102,7 +102,7 @@ fn later_hides_the_update_notice_and_remembers_the_build() {
 
 #[test]
 fn the_update_notice_offers_a_restart() {
-    let mut shown = hangar();
+    let mut shown = rusterm();
     shown.update_build = Some("9.9.9+abc1234".to_owned());
     let (mut harness, _) = open(shown);
     assert!(press(&mut harness, "update-restart"), "no Restart button");
@@ -112,7 +112,7 @@ fn the_update_notice_offers_a_restart() {
 fn a_finished_restart_closes_the_window_and_keeps_the_sessions() {
     let dir = std::env::temp_dir().join(format!("hg-ui-fin-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let (_harness, kept) = open(hangar());
+    let (_harness, kept) = open(rusterm());
     let writer = dir.clone();
     let done = restart_window::run_restart(
         &dir,
@@ -129,7 +129,7 @@ fn a_finished_restart_closes_the_window_and_keeps_the_sessions() {
 
 #[test]
 fn the_control_method_app_restart_answers_the_caller() {
-    let (_harness, kept) = open(hangar());
+    let (_harness, kept) = open(rusterm());
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let envelope = control::ControlEnvelope {
         request: control::ControlRequest {
@@ -149,8 +149,8 @@ fn the_control_method_app_restart_answers_the_caller() {
 }
 
 #[test]
-fn a_build_that_needs_a_newer_hangard_is_offered_with_a_stop_button() {
-    let mut shown = hangar();
+fn a_build_that_needs_a_newer_rustermd_is_offered_with_a_stop_button() {
+    let mut shown = rusterm();
     shown.update_build = Some("9.9.9+abc1234".to_owned());
     shown.update_needs_stop = true;
     let (mut harness, _) = open(shown);
@@ -159,7 +159,7 @@ fn a_build_that_needs_a_newer_hangard_is_offered_with_a_stop_button() {
 
 #[test]
 fn a_failed_restart_shows_its_reason_until_dismissed() {
-    let mut shown = hangar();
+    let mut shown = rusterm();
     shown.restart_error = Some("the tabs differ".to_owned());
     let (mut harness, kept) = open(shown);
     assert!(press(&mut harness, "restart-error-dismiss"), "no notice");

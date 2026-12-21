@@ -1,4 +1,4 @@
-use hangar::names::{CLI, DAEMON};
+use rusterm::names::{CLI, DAEMON};
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
@@ -8,12 +8,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hangar::auto_nudge::{attach_auto_nudge, AutoNudgeConfig};
-use hangar::daemon::{default_pty_socket_path, DaemonServer};
-use hangar::daemon_client::DaemonClient;
-use hangar::move_view::{self, Begin};
-use hangar::old_install;
-use hangar::window_args::{classify, Launch, WindowArgs};
+use rusterm::auto_nudge::{attach_auto_nudge, AutoNudgeConfig};
+use rusterm::daemon::{default_pty_socket_path, DaemonServer};
+use rusterm::daemon_client::DaemonClient;
+use rusterm::move_view::{self, Begin};
+use rusterm::old_install;
+use rusterm::window_args::{classify, Launch, WindowArgs};
 use surface_app::Runtime;
 use surface_platform::{Clipboard, HostConfig, HostError, Options};
 
@@ -26,10 +26,10 @@ extern "C" fn handle_daemon_signal(_sig: libc::c_int) {
 fn main() -> ExitCode {
     // First, before there is a thread: a tab of the old app hands them on.
     let names = std::env::vars_os().map(|(name, _)| name);
-    for name in old_install::inherited(names, &hangar::names::CURRENT, &hangar::names::OLD) {
+    for name in old_install::inherited(names, &rusterm::names::CURRENT, &rusterm::names::OLD) {
         std::env::remove_var(name);
     }
-    if let Some(code) = hangar::auth::entry() {
+    if let Some(code) = rusterm::auth::entry() {
         return code;
     }
     let args: Vec<String> = std::env::args_os()
@@ -40,7 +40,7 @@ fn main() -> ExitCode {
         return run_daemon_cli(&args[2..]);
     }
 
-    if let Some(code) = hangar::cli::maybe_run(&args) {
+    if let Some(code) = rusterm::cli::maybe_run(&args) {
         return ExitCode::from(code as u8);
     }
 
@@ -99,7 +99,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 );
             }
             // Before the first tab, so that no program gets the higher limit.
-            if let Err(err) = hangar::open_files::raise() {
+            if let Err(err) = rusterm::open_files::raise() {
                 eprintln!("{DAEMON}: cannot raise the limit of open files: {err}");
             }
             let server = match DaemonServer::start(&socket) {
@@ -113,8 +113,8 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
             let left = socket.clone();
             // Only the socket of this daemon is removed, never a newer one.
             let bound = std::fs::symlink_metadata(&socket).map(|m| m.ino()).ok();
-            let limit = hangar::daemon::STOP_LIMIT;
-            let watched = hangar::daemon::watch_stop(
+            let limit = rusterm::daemon::STOP_LIMIT;
+            let watched = rusterm::daemon::watch_stop(
                 move || stopping.is_shutting_down(),
                 limit,
                 move || {
@@ -162,7 +162,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                if hangar::peer::refused(&err) {
+                if rusterm::peer::refused(&err) {
                     eprintln!("{err}");
                 } else {
                     eprintln!("{DAEMON} not running at {}: {err}", socket.display());
@@ -186,7 +186,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                if hangar::peer::refused(&err) {
+                if rusterm::peer::refused(&err) {
                     eprintln!("{err}");
                 } else {
                     eprintln!("{DAEMON} stop failed at {}: {err}", socket.display());
@@ -217,7 +217,7 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
     let file = kept_file(window, std::env::var_os("HOME"));
     // `--restart <token>`: this window waits for the old one before it reads a file.
     let arrival_failed =
-        hangar::prepare_restart(window.restart.as_deref(), std::env::var_os("HOME")).err();
+        rusterm::prepare_restart(window.restart.as_deref(), std::env::var_os("HOME")).err();
     if let Some(reason) = &arrival_failed {
         eprintln!("{CLI}: {reason}");
     }
@@ -233,21 +233,21 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
     }
     let pty_socket = default_pty_socket_path();
     let mut config = HostConfig::new(options).with_left_option_as_meta();
-    for font in hangar::fonts() {
+    for font in rusterm::fonts() {
         config = config.with_font(font);
     }
-    for path in hangar::system_fallback_font_paths() {
+    for path in rusterm::system_fallback_font_paths() {
         config = config.with_font_file(path);
     }
     surface_platform::run_with_host_config(config, move |wake, _| {
         let wake = move || wake.wake();
-        let (launch, clipboard) = (hangar::shell_launch, Clipboard::system());
+        let (launch, clipboard) = (rusterm::shell_launch, Clipboard::system());
         if !sample && !smoke {
-            hangar::notify::enable_os_notifications();
+            rusterm::notify::enable_os_notifications();
         }
         let arrival = match begun {
             Begin::Window(moving) => {
-                let app = move_view::app(wake, &hangar::names::CURRENT, *moving);
+                let app = move_view::app(wake, &rusterm::names::CURRENT, *moving);
                 let runtime =
                     Runtime::new(app).map_err(|error| HostError::new(error.to_string()))?;
                 return Ok(Rc::new(RefCell::new(runtime)));
@@ -256,24 +256,24 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
             Begin::End(_) => None,
         };
         let app = if let Some(reason) = &arrival_failed {
-            hangar::restart_failed_app(wake, reason.clone())
+            rusterm::restart_failed_app(wake, reason.clone())
         } else if sample {
-            hangar::app(wake, hangar::Hangar::default())
+            rusterm::app(wake, rusterm::Rusterm::default())
         } else if smoke {
-            hangar::live_app_with_notifier(
+            rusterm::live_app_with_notifier(
                 wake,
                 launch,
                 clipboard,
                 file,
-                std::sync::Arc::new(hangar::notify::MacOsNotifier),
+                std::sync::Arc::new(rusterm::notify::MacOsNotifier),
             )
         } else {
-            hangar::live_app_after_move(
+            rusterm::live_app_after_move(
                 wake,
                 launch,
                 clipboard,
                 file,
-                std::sync::Arc::new(hangar::notify::MacOsNotifier),
+                std::sync::Arc::new(rusterm::notify::MacOsNotifier),
                 pty_socket,
                 arrival,
             )
@@ -294,7 +294,7 @@ fn kept_file(window: &WindowArgs, home: Option<OsString>) -> Option<PathBuf> {
     Some(
         PathBuf::from(home)
             .join("Library/Application Support")
-            .join(hangar::instance_name())
+            .join(rusterm::instance_name())
             .join("workspaces.json"),
     )
 }

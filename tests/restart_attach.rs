@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hangar::daemon::DaemonServer;
-use hangar::daemon_client::DaemonClient;
-use hangar::Launch;
+use rusterm::daemon::DaemonServer;
+use rusterm::daemon_client::DaemonClient;
+use rusterm::Launch;
 use serde_json::{json, Value};
 use support::{sh, PATIENCE};
 use surface_platform::Clipboard;
@@ -81,7 +81,7 @@ fn window(file: PathBuf, socket: PathBuf) -> Harness {
     // A control socket of this test: the default one is the user's.
     let control = socket.with_extension("ctl");
     Harness::open(1100., 680., move |wake| {
-        hangar::live_app_with_daemon_and_control(
+        rusterm::live_app_with_daemon_and_control(
             move || wake.wake(),
             || {
                 Ok(Launch {
@@ -92,7 +92,7 @@ fn window(file: PathBuf, socket: PathBuf) -> Harness {
             },
             Clipboard::memory(),
             Some(file.clone()),
-            Arc::new(hangar::notify::NoopNotifier),
+            Arc::new(rusterm::notify::NoopNotifier),
             socket.clone(),
             Some(control.clone()),
         )
@@ -173,7 +173,7 @@ fn resuming_tabs_keep_their_conversation_through_close_stop_and_restart() {
     server.join();
     assert_eq!(kept(&read(&file)), kept(&start), "after the stop");
 
-    // The new window of a restart, on a new hangard.
+    // The new window of a restart, on a new rustermd.
     let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
     let pid = ended.id();
     ended.wait().unwrap();
@@ -189,7 +189,7 @@ fn resuming_tabs_keep_their_conversation_through_close_stop_and_restart() {
         "created": now,
     });
     std::fs::write(channel.join("restart.json"), marker.to_string()).unwrap();
-    hangar::prepare_restart(Some("tok"), Some(home.clone().into())).unwrap();
+    rusterm::prepare_restart(Some("tok"), Some(home.clone().into())).unwrap();
 
     let new = socket("new");
     let server = DaemonServer::start(&new).expect("start daemon");

@@ -1,5 +1,5 @@
 //! Real CLI, daemon, SQLite and Git. Only providers are fixtures. No login,
-//! live Hangar socket, external repository or hosted model is used.
+//! live Rusterm socket, external repository or hosted model is used.
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -407,25 +407,25 @@ use weave_desktop::testing::Harness;
 impl Fixture {
     fn ui(&self) -> Harness {
         let socket = self.root.join("socket");
-        let client = hangar::daemon_client::DaemonClient::connect(&socket).unwrap();
-        let mut opts = hangar::terminal::SpawnOptions::new("/bin/sh", &self.repo)
+        let client = rusterm::daemon_client::DaemonClient::connect(&socket).unwrap();
+        let mut opts = rusterm::terminal::SpawnOptions::new("/bin/sh", &self.repo)
             .args(["-c", "read wait"])
             .env("PATH", "/usr/bin:/bin");
         opts.inherit_env = false;
         client
-            .spawn_session(hangar::daemon::SpawnSessionRequest::from_options(
+            .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
                 "fixture".into(),
                 opts,
                 true,
             ))
             .unwrap();
         let mut ui = Harness::open(1024., 680., move |wake| {
-            hangar::live_app_with_daemon(
+            rusterm::live_app_with_daemon(
                 move || wake.wake(),
                 || unreachable!(),
                 surface_platform::Clipboard::memory(),
                 None,
-                std::sync::Arc::new(hangar::notify::NoopNotifier),
+                std::sync::Arc::new(rusterm::notify::NoopNotifier),
                 socket,
             )
         });
@@ -824,12 +824,12 @@ fn workers_cannot_reenter_the_pipeline_client_and_unsafe_sockets_are_left_alone(
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("worker cannot control"));
 
-    let client = hangar::daemon_client::DaemonClient::connect(f.root.join("socket")).unwrap();
-    let mut options = hangar::terminal::SpawnOptions::new("/bin/sh", &f.repo)
+    let client = rusterm::daemon_client::DaemonClient::connect(f.root.join("socket")).unwrap();
+    let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", &f.repo)
         .args(["-c", "echo \"$HANGAR_PTY_SOCKET\" > socket-name"]);
     options.inherit_env = false;
     client
-        .spawn_session(hangar::daemon::SpawnSessionRequest::from_options(
+        .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
             "local".into(),
             options,
             true,
@@ -860,19 +860,19 @@ fn a_tab_gets_no_daemon_socket_variables_while_hive_is_off() {
         .spawn()
         .unwrap();
     let start = Instant::now();
-    while hangar::daemon_client::DaemonClient::connect(f.root.join("socket")).is_err() {
+    while rusterm::daemon_client::DaemonClient::connect(f.root.join("socket")).is_err() {
         assert!(child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 5);
         std::thread::sleep(Duration::from_millis(20));
     }
     f.server = Some(child);
-    let client = hangar::daemon_client::DaemonClient::connect(f.root.join("socket")).unwrap();
-    let mut options = hangar::terminal::SpawnOptions::new("/bin/sh", &f.repo).args([
+    let client = rusterm::daemon_client::DaemonClient::connect(f.root.join("socket")).unwrap();
+    let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", &f.repo).args([
         "-c",
         "echo \"${HANGAR_PTY_SOCKET-unset} ${HANGAR_TAB_PTY_SOCKET-unset}\" > names",
     ]);
     options.inherit_env = false;
     client
-        .spawn_session(hangar::daemon::SpawnSessionRequest::from_options(
+        .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
             "local".into(),
             options,
             true,
@@ -892,7 +892,7 @@ fn a_tab_gets_no_daemon_socket_variables_while_hive_is_off() {
 
 #[test]
 fn claude_profile_owns_the_launch_and_the_pipeline_across_retries() {
-    use hangar::{
+    use rusterm::{
         daemon::SpawnSessionRequest,
         daemon_client::DaemonClient,
         profiles::{AuthSource, Binding},
@@ -985,7 +985,7 @@ fn claude_profile_owns_the_launch_and_the_pipeline_across_retries() {
 
 #[test]
 fn daemon_recovery_keeps_same_named_workspaces_and_live_tab_sources_separate() {
-    use hangar::{
+    use rusterm::{
         daemon::SpawnSessionRequest,
         daemon_client::DaemonClient,
         profiles::{AuthSource, Binding},
@@ -1011,12 +1011,12 @@ fn daemon_recovery_keeps_same_named_workspaces_and_live_tab_sources_separate() {
     let open = || {
         let socket = socket.clone();
         let mut h = Harness::open(1050., 680., move |wake| {
-            hangar::live_app_with_daemon(
+            rusterm::live_app_with_daemon(
                 move || wake.wake(),
                 || panic!("reattachment should reuse live shells"),
                 surface_platform::Clipboard::memory(),
                 None,
-                std::sync::Arc::new(hangar::notify::NoopNotifier),
+                std::sync::Arc::new(rusterm::notify::NoopNotifier),
                 socket,
             )
         });
@@ -1230,7 +1230,7 @@ fn a_stop_while_hive_works_ends_the_worker_and_a_stubborn_tab() {
     f.init("claude", "true");
     f.submit(json!([{"id":"dwell","role":"sa"}]), "dwell");
     let tab = f.root.join("tab-pid");
-    let mut options = hangar::terminal::SpawnOptions::new("/bin/sh", &f.repo)
+    let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", &f.repo)
         .args([
             "-c",
             "trap '' HUP; echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; exec /bin/sleep 60",
@@ -1239,9 +1239,9 @@ fn a_stop_while_hive_works_ends_the_worker_and_a_stubborn_tab() {
         ])
         .env("PATH", "/usr/bin:/bin");
     options.inherit_env = false;
-    hangar::daemon_client::DaemonClient::connect(f.root.join("socket"))
+    rusterm::daemon_client::DaemonClient::connect(f.root.join("socket"))
         .unwrap()
-        .spawn_session(hangar::daemon::SpawnSessionRequest::from_options(
+        .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
             "stop".into(),
             options,
             false,

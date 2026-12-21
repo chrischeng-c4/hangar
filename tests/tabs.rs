@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use hangar::{Hangar, Program, Session, Status, Workspace};
+use rusterm::{Program, Rusterm, Session, Status, Workspace};
 use support::{down, up, Metrics, Window, PATIENCE};
 use surface::Rect;
 use surface_app::{EditKey, Event, Key, KeyPress, Modifiers, Runtime};
@@ -31,11 +31,11 @@ fn workspace(name: &str, tabs: usize) -> Workspace {
 
 impl Sample {
     fn of(workspaces: Vec<Workspace>) -> Self {
-        let mut hangar = Hangar::default();
-        hangar.workspaces = workspaces;
-        hangar.selected = 0;
+        let mut rusterm = Rusterm::default();
+        rusterm.workspaces = workspaces;
+        rusterm.selected = 0;
         let harness = Harness::open(WIDTH, HEIGHT, move |wake| {
-            hangar::app(move || wake.wake(), hangar)
+            rusterm::app(move || wake.wake(), rusterm)
         });
         let mut sample = Self(harness);
         sample.draw();
@@ -479,13 +479,13 @@ fn every_tab_holds_all_it_shows_in_the_fonts_of_the_app() {
     // The harness measures 8px for a character. This window is drawn by the
     // fonts of the app from its first frame, as a real one is.
     let mut system = TextSystem::default();
-    for font in hangar::fonts() {
+    for font in rusterm::fonts() {
         system.add_font(font);
     }
-    let mut hangar = Hangar::default();
-    hangar.workspaces = vec![Workspace::new("names", sessions)];
-    hangar.selected = 0;
-    let mut runtime = Runtime::new(hangar::app(|| {}, hangar)).expect("the app starts");
+    let mut rusterm = Rusterm::default();
+    rusterm.workspaces = vec![Workspace::new("names", sessions)];
+    rusterm.selected = 0;
+    let mut runtime = Runtime::new(rusterm::app(|| {}, rusterm)).expect("the app starts");
     for (index, name) in names.iter().enumerate() {
         let id = format!("session-{index}");
         for _ in 0..2 {

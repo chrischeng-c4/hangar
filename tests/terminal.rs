@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hangar::terminal::{
+use rusterm::terminal::{
     CellFlags, Color, CursorShape, DefaultColors, ExitStatus, KeyboardFlags, Position, Size,
     Snapshot, SpawnError, SpawnOptions, State, Terminal,
 };
@@ -92,7 +92,7 @@ fn number(run: &Run, label: &str) -> i32 {
     find(&snapshot).unwrap()
 }
 
-/// Wait until processes that hangar did not reap itself are gone too.
+/// Wait until processes that rusterm did not reap itself are gone too.
 fn gone(pids: &[i32]) {
     let deadline = Instant::now() + PATIENCE;
     while pids.iter().any(|&pid| exists(pid)) {
@@ -444,7 +444,7 @@ fn dropping_ends_a_foreground_job_whose_group_leader_has_ended() {
     options.args = vec!["-i".into()];
     let run = start(options);
     // The job's group is named after `true`, which ends at once. What stays
-    // ignores SIGHUP, so only a signal from hangar ends it.
+    // ignores SIGHUP, so only a signal from rusterm ends it.
     run.input("true | sh -c 'trap \"\" HUP; echo \"member=$$;\"; exec sleep 100'\r");
     let member = number(&run, "member");
     // SAFETY: plain system calls.

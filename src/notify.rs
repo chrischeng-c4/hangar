@@ -1,6 +1,6 @@
 //! Rate-limited background notifications and macOS Dock attention when an
 //! agent session transitions into `Waiting`, `Failed`, `Done`, or exits with a
-//! non-zero status while its tab is hidden or the Hangar window is unfocused.
+//! non-zero status while its tab is hidden or the Rusterm window is unfocused.
 //!
 //! Uses only `libc` and raw Objective-C runtime FFI (`objc_getClass`,
 //! `sel_registerName`, `objc_msgSend`) with zero extra crates. Real OS

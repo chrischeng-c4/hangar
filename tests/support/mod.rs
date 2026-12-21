@@ -9,8 +9,8 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use hangar::terminal::SpawnOptions;
-use hangar::{Launch, Reading};
+use rusterm::terminal::SpawnOptions;
+use rusterm::{Launch, Reading};
 use surface::{CellGrid, ExtendedPaintOp, Rect, TextMeasurer};
 use surface_app::{
     Event, ImeEvent, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase, Runtime,
@@ -87,7 +87,7 @@ impl Window {
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
-            hangar::live_app(move || wake.wake(), launch, held)
+            rusterm::live_app(move || wake.wake(), launch, held)
         });
         Self { harness, clipboard }
     }
@@ -100,7 +100,7 @@ impl Window {
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
-            hangar::live_app_with_undo_grace(
+            rusterm::live_app_with_undo_grace(
                 move || wake.wake(),
                 launch,
                 held,
@@ -117,7 +117,7 @@ impl Window {
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
-            hangar::live_app_at(move || wake.wake(), launch, held, file)
+            rusterm::live_app_at(move || wake.wake(), launch, held, file)
         });
         Self { harness, clipboard }
     }
@@ -131,7 +131,7 @@ impl Window {
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
-            hangar::live_app_with_undo_grace(
+            rusterm::live_app_with_undo_grace(
                 move || wake.wake(),
                 launch,
                 held,
@@ -151,7 +151,7 @@ impl Window {
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
-            hangar::live_app_reading(move || wake.wake(), launch, held, before_read)
+            rusterm::live_app_reading(move || wake.wake(), launch, held, before_read)
         });
         Self { harness, clipboard }
     }

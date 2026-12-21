@@ -1,4 +1,4 @@
-//! The window of a new Hangar while the hangard of the previous version runs
+//! The window of a new Rusterm while the rustermd of the previous version runs
 //! the tabs. It reads only what every protocol has (`status` and `shutdown`)
 //! and the saved file, and it changes neither until the user confirms.
 
@@ -143,7 +143,7 @@ pub(crate) fn bundle_of(exe: &Path) -> Option<&Path> {
         .find(|path| path.extension().is_some_and(|e| e == "app"))
 }
 
-/// Opens this version of Hangar again, which starts its own hangard.
+/// Opens this version of Rusterm again, which starts its own rustermd.
 ///
 /// `false` when it could not be started.
 pub(crate) fn relaunch() -> bool {
@@ -380,7 +380,7 @@ fn greyed(id: &str, label: &str) -> V {
     .children([pad(18.), medium(label, 12., ON_SURFACE_VARIANT), pad(18.)])
 }
 
-/// The confirmation before hangard is stopped, shared by this window and the
+/// The confirmation before rustermd is stopped, shared by this window and the
 /// update notice of a running window.
 pub(crate) fn stop_dialog(
     running: Option<usize>,
@@ -656,7 +656,7 @@ fn view(
 }
 
 /// The window while the previous hangard, or a program of its tabs, is still
-/// ending. It opens no tab; when they have ended it opens Hangar again. After
+/// ending. It opens no tab; when they have ended it opens Rusterm again. After
 /// `limit` it says what to do.
 pub(crate) fn still_stopping(
     wake: impl Fn() + Send + Sync + 'static,
@@ -812,10 +812,10 @@ fn waiting_view(late: bool, close_window: &Action, again: &Action) -> V {
     )])
 }
 
-/// Why the window has no connection to hangard.
+/// Why the window has no connection to rustermd.
 #[derive(Clone, Copy)]
 pub(crate) enum Unreachable {
-    /// A hangard listens but does not answer.
+    /// A rustermd listens but does not answer.
     Silent,
     /// The socket is not one of this user.
     Refused,
@@ -823,7 +823,7 @@ pub(crate) enum Unreachable {
     RestartFailed,
 }
 
-/// The error line for a hangard that does not answer. A read that ran out of
+/// The error line for a rustermd that does not answer. A read that ran out of
 /// time says so in the words of the system, which name neither.
 pub(crate) fn silence(error: &io::Error) -> String {
     match error.kind() {
@@ -899,7 +899,7 @@ impl Unreachable {
     }
 }
 
-/// The window when Hangar has no connection to a hangard that may hold the
+/// The window when Rusterm has no connection to a rustermd that may hold the
 /// tabs. It starts no shell.
 pub(crate) fn unreachable(
     wake: impl Fn() + Send + Sync + 'static,
@@ -997,7 +997,7 @@ mod tests {
 
     type Answers = Arc<Mutex<Vec<Result<Vec<String>, String>>>>;
 
-    /// The screen over a hangard that is not there, so a stop succeeds at once.
+    /// The screen over a rustermd that is not there, so a stop succeeds at once.
     /// Each look takes the next answer; the last one stays.
     fn screen(answers: Vec<Result<Vec<String>, String>>) -> (Harness, Rc<Cell<bool>>) {
         let reopened = Rc::new(Cell::new(false));
