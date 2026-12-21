@@ -1,10 +1,10 @@
 # Auto-Ask Nudge (`AskUserQuestion`) Specification
 
-Hangar can automatically nudge a Claude Code session when it finishes a turn (`Working -> Done`, non-`BlockKind::Question`) with a plain-text choice or decision question that should have been presented through Claude Code's structured `AskUserQuestion` tool.
+Rusterm can automatically nudge a Claude Code session when it finishes a turn (`Working -> Done`, non-`BlockKind::Question`) with a plain-text choice or decision question that should have been presented through Claude Code's structured `AskUserQuestion` tool.
 
 ## 1. Four-Tier Feature Flags (App → Profile → Workspace → Tab)
 
-Hangar organizes toggleable behaviors under an extensible **Feature Flags** architecture (`GlobalFeatureFlags` at App level, `FeatureOverrides` at Profile, Workspace and Tab levels) so future features plug into the same UI list, persistence, and inheritance chain while keeping out-of-the-box defaults clean. `auto_nudge` is the first flag in this list:
+Rusterm organizes toggleable behaviors under an extensible **Feature Flags** architecture (`GlobalFeatureFlags` at App level, `FeatureOverrides` at Profile, Workspace and Tab levels) so future features plug into the same UI list, persistence, and inheritance chain while keeping out-of-the-box defaults clean. `auto_nudge` is the first flag in this list:
 
 | Level | UI Surface | Type | Allowed Values | Default | Semantics |
 |---|---|---|---|---|---|
@@ -47,7 +47,7 @@ All 54 combinations of App (2) × Profile (3) × Workspace (3) × Tab (3) follow
 
 ## 2. Persistence (`workspaces.json`, `VERSION = 2`)
 
-Legacy v1 workspaces migrate to Default with profile overrides set to Inherit. Hangar keeps a v1 backup.
+Legacy v1 workspaces migrate to Default with profile overrides set to Inherit. Rusterm keeps a v1 backup.
 
 - `Saved.features: GlobalFeatureFlags`
 - `SavedDesk.profile.features: FeatureOverrides`
@@ -57,21 +57,21 @@ Legacy v1 workspaces migrate to Default with profile overrides set to Inherit. H
 ### Tab Lifecycle Guarantees
 
 - **New workspace / new tab**: always initialized to `FeatureOverrides::default()` (all `Inherit`).
-- **Soft-close (`⌘W`) & Reopen (`⌘⇧T`)**: `ClosedTab` preserves `features: FeatureOverrides` across both live grace-pool revival (within 60s) and cold reopen, then re-syncs the effective values to `hangard`.
+- **Soft-close (`⌘W`) & Reopen (`⌘⇧T`)**: `ClosedTab` preserves `features: FeatureOverrides` across both live grace-pool revival (within 60s) and cold reopen, then re-syncs the effective values to `rustermd`.
 
-## 3. GUI ↔ `hangard` Daemon Synchronization
+## 3. GUI ↔ `rustermd` Daemon Synchronization
 
-`AutoNudgeEngine` runs inside the background `hangard` PTY daemon (`hangar-auto-nudge` worker thread, `Condvar`-driven, completely off the UI thread).
+`AutoNudgeEngine` runs inside the background `rustermd` PTY daemon (`rusterm-auto-nudge` worker thread, `Condvar`-driven, completely off the UI thread).
 
-- **Source of truth**: The 4-tier flags live in GUI state (`Hangar` + `store.rs`). `hangard` maintains `global_enabled: bool` and `session_enabled: HashMap<u64, bool>`.
-- **Sync triggers**: Whenever Global, Profile, Workspace, or Tab `auto_nudge` changes, when a new tab attaches, when a tab is reopened, or when GUI re-attaches to an existing `hangard`, GUI sends `SetAutoNudge { global: Option<bool>, sessions: Vec<(u64, bool)> }`.
+- **Source of truth**: The 4-tier flags live in GUI state (`Rusterm` + `store.rs`). `rustermd` maintains `global_enabled: bool` and `session_enabled: HashMap<u64, bool>`.
+- **Sync triggers**: Whenever Global, Profile, Workspace, or Tab `auto_nudge` changes, when a new tab attaches, when a tab is reopened, or when GUI re-attaches to an existing `rustermd`, GUI sends `SetAutoNudge { global: Option<bool>, sessions: Vec<(u64, bool)> }`.
 - **Immediate cancellation on disable**: If a session's effective value transitions `true -> false` while a 1.5s debounce is pending, `AutoNudgeEngine` clears `pending = None` immediately so no stale nudge can fire.
-- **Detached background execution**: When the user quits GUI via the Quit Choice Dialog with **Detach (Keep running in background)**, `hangard` retains each session's last synced effective flag.
-- **Notice feedback loop**: When `hangard` actually sends a nudge, it emits `DaemonEvent::AutoNudgeFired { id, reason, debounce_ms }` so the GUI displays the 40px inline notice strip on that tab.
+- **Detached background execution**: When the user quits GUI via the Quit Choice Dialog with **Detach (Keep running in background)**, `rustermd` retains each session's last synced effective flag.
+- **Notice feedback loop**: When `rustermd` actually sends a nudge, it emits `DaemonEvent::AutoNudgeFired { id, reason, debounce_ms }` so the GUI displays the 40px inline notice strip on that tab.
 
 ## 4. Transcript Discovery & Performance (`src/claude_session.rs`)
 
-1. **Exact `session_id` lookup first**: Uses Hangar's zero-subprocess `libproc` detection (`~/.claude/sessions/<pid>.json`) to resolve the tab's exact Claude Code `session_id`, then reads `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl` directly. This avoids cross-tab misreads when multiple Claude Code tabs share the same repository folder.
+1. **Exact `session_id` lookup first**: Uses Rusterm's zero-subprocess `libproc` detection (`~/.claude/sessions/<pid>.json`) to resolve the tab's exact Claude Code `session_id`, then reads `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl` directly. This avoids cross-tab misreads when multiple Claude Code tabs share the same repository folder.
 2. **Fallback**: If `session_id` is unavailable or the file does not exist yet, falls back to the newest `.jsonl` in `<encoded-cwd>/`, and finally to the trailing 40 terminal lines (`from_tail_lines`).
 3. **Tail-seek JSONL reading**: `extract_latest_assistant_turn_from_file` seeks to the last `256 KiB` of the `.jsonl` file (expanding only if no assistant record is found) rather than loading multi-megabyte transcripts into memory on every turn.
 
@@ -95,15 +95,15 @@ Legacy v1 workspaces migrate to Default with profile overrides set to Inherit. H
 
 ## 6. UI & Design References
 
-Design canvas: **Hangar Design** (Claude Design): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy
+Design canvas: **Rusterm Design** (Claude Design): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy
 The screens were ported from the Stitch project `projects/1243902359836146073`. That project is a reference only and is not updated any more.
 
 - **App Settings Dialog (`⌘,` / sidebar `Settings`)**: `Feature flags` section + scalable flag list; each flag has a 2-segment (`Off | On`) control with sensible out-of-the-box defaults.
 - **Profile settings** shows the inherited App value and provides Inherit, On and Off.
 - **Workspace Settings Dialog**: Workspace metadata (`Folder`, `Name`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited Profile value.
-- **Tab Settings Dialog (Context Row tune/settings button or status pill)**: Session title header (`hangar · main · Claude`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited Workspace/Profile/App value.
+- **Tab Settings Dialog (Context Row tune/settings button or status pill)**: Session title header (`rusterm · main · Claude`) + `Feature flags` section + scalable flag list; each flag has a 3-segment (`Inherit | On | Off`) control showing the inherited Workspace/Profile/App value.
 - **Inline Notice Strip (40px, above terminal pane)**: Shown when `AutoNudgeFired` is received (`Auto-nudged → AskUserQuestion (1.5s)` + `anti-loop 1/1` chip + dismiss `×`).
-- **Quit Choice Dialog**: Lets the user choose **Detach (keep `hangard` sessions alive)** vs **Quit all** vs **Cancel**.
+- **Quit Choice Dialog**: Lets the user choose **Detach (keep `rustermd` sessions alive)** vs **Quit all** vs **Cancel**.
 - **Floating `! <cmd>` Run/Copy Overlay Pill**: Height scaled to `cell_height.clamp(22.0, 28.0)` and vertically centered on `start_row..=end_row` so its midline aligns with the command row.
 
 ### Artboards & Exported Previews
@@ -120,6 +120,6 @@ The screens were ported from the Stitch project `projects/1243902359836146073`. 
 - **Tab Settings Dialog — Session Title + Tab `Feature flags` List (`Inherit | On | Off`)**:
   - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Tab-settings (ported from Stitch screen `46a99edcc08c43b6a79539a6b09f7a21`)
   - Exported previews: `design/tab-settings-dialog.html`, `design/tab-settings-dialog.png`
-- **Quit Choice Dialog (`hangard` Detach vs Quit all)**:
+- **Quit Choice Dialog (`rustermd` Detach vs Quit all)**:
   - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Quit-hangar (ported from Stitch screen `073bfff5bcbd4f44ab3ab98813656974`). It is archived: it was never built in this form. The dialog on `main` is https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Restart-quit-dialog
   - Exported previews: `design/quit-choice-dialog.html`, `design/quit-choice-dialog.png`

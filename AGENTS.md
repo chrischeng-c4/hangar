@@ -1,8 +1,8 @@
 # AGENTS.md
 
-## What hangar is
+## What Rusterm is
 
-hangar is a macOS terminal app written in Rust that manages many AI agents. Each tab is a working folder plus a program (`claude`, `codex`, `agy` or a shell), and tabs are grouped into workspaces. It is built on Weave (`weave-desktop`, experimental) and the Surface component library. See README.md for the details.
+Rusterm is a macOS terminal app written in Rust that manages many AI agents. Each tab is a working folder plus a program (`claude`, `codex`, `agy` or a shell), and tabs are grouped into workspaces. It is built on Weave (`weave-desktop`, experimental) and the Surface component library. See README.md for the details.
 
 ## Order of work for each change
 
@@ -21,22 +21,22 @@ Closing issues, the 1.0.0 tag, deployments, repo settings and rulesets stay with
 
 - The toolchain is pinned in `rust-toolchain.toml` (1.99.1). Only rustup's `cargo` reads that file.
 - CI runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`. There is no coverage threshold. Keep these passing.
-- Development run: `cargo run`. When Cargo's `build.build-dir` is set per checkout, no `--target-dir` is needed. If a target dir is needed, use the folder of this checkout: `cargo run --target-dir /tmp/cargo-target/hangar-<worktree or main>`.
-- Install the app, `rush` and the `hangar` CLI with `./scripts/bundle-app.sh`. Use `--skip-build` to package an existing release binary. `./scripts/bundle-app.sh --print-target-dirs` prints the target folders of this checkout without building.
-- Signing: the script signs `Hangar.app` and `~/.local/bin/rush` with the identity in `HANGAR_SIGN_IDENTITY` (default `Hangar Local Signing`). It falls back to ad-hoc signing with a warning when the identity is not in the keychain. Keep a fixed identity: macOS ties privacy grants to the designated requirement, and an ad-hoc signature changes it with every build, so the grants are asked again. Create the identity once with `./scripts/create-signing-identity.sh`; the install never creates it. `./scripts/bundle-app.sh --print-sign-identity` prints the identity that would be used, or `adhoc`. Do not create certificates or change the keychain from a test; the tests in `tests/bundle_signing.rs` stub `security` and `codesign` on `PATH`.
+- Development run: `cargo run`. When Cargo's `build.build-dir` is set per checkout, no `--target-dir` is needed. If a target dir is needed, use the folder of this checkout: `cargo run --target-dir /tmp/cargo-target/rusterm-<worktree or main>`.
+- Install the app, `rush` and the `rusterm` CLI with `./scripts/bundle-app.sh`. Use `--skip-build` to package an existing release binary. `./scripts/bundle-app.sh --print-target-dirs` prints the target folders of this checkout without building.
+- Signing: the script signs `Rusterm.app` and `~/.local/bin/rush` with the identity in `RUSTERM_SIGN_IDENTITY` (default `Hangar Local Signing`). It falls back to ad-hoc signing with a warning when the identity is not in the keychain. Keep a fixed identity: macOS ties privacy grants to the designated requirement, and an ad-hoc signature changes it with every build, so the grants are asked again. Create the identity once with `./scripts/create-signing-identity.sh`; the install never creates it. `./scripts/bundle-app.sh --print-sign-identity` prints the identity that would be used, or `adhoc`. Do not create certificates or change the keychain from a test; the tests in `tests/bundle_signing.rs` stub `security` and `codesign` on `PATH`.
 - Keep build output under `/tmp/cargo-target/`, as README.md describes. Each checkout uses its own folder, `/tmp/cargo-target/<repo>-<worktree or branch name>`, so two checkouts never share one.
 
 ## macOS 發行通道
 
-Hangar 只維護兩條發行線。每條線只有一個固定安裝位置。產品名稱是 **Hangar**，Profile 是 App 內的帳號與工作區設定。
+Rusterm 只維護兩條發行線。每條線只有一個固定安裝位置。產品名稱是 **Rusterm**，Profile 是 App 內的帳號與工作區設定。
 
 | 通道 | App 路徑 | Bundle ID | 執行檔與 CLI | 工作區資料夾 |
 | --- | --- | --- | --- | --- |
-| 正式版 | `~/Applications/Hangar.app` | `com.faberline.hangar` | `hangar` | `~/Library/Application Support/hangar/` |
-| 測試版 | `~/Applications/Hangar Preview.app` | `com.faberline.hangar.preview` | `hangar-preview` | `~/Library/Application Support/hangar-preview/` |
+| 正式版 | `~/Applications/Rusterm.app` | `com.faberline.rusterm` | `rusterm` | `~/Library/Application Support/rusterm/` |
+| 測試版 | `~/Applications/Rusterm Preview.app` | `com.faberline.rusterm.preview` | `rusterm-preview` | `~/Library/Application Support/rusterm-preview/` |
 
 - 日常安裝只留正式版。需要並排測試時才安裝 Preview。Beta 也指同一條 Preview 線。更新時沿用該通道的路徑與識別碼，避免產生其他可啟動副本。
-- 兩條線的工作區、控制 socket、hangard、Rush 執行目錄和 Hive 儲存分開。兩邊的 Default 都沿用使用者的 `~/.claude/`。切換通道時避免重複續接同一個 Claude 對話。
+- 兩條線的工作區、控制 socket、rustermd、Rush 執行目錄和 Hive 儲存分開。兩邊的 Default 都沿用使用者的 `~/.claude/`。切換通道時避免重複續接同一個 Claude 對話。
 - 升正式版前，備份原 App 和工作區設定。App 備份用保留 bundle 的 ZIP。打包暫存放在不索引的目錄，完成後清掉本次建立的暫存，避免 Spotlight 出現重複圖示。
 - 關閉視窗後仍可能有終端在執行。依使用者的指示保留或停止程序，未獲授權時保留執行中的工作。要求保持關閉時只做離線驗證。
-- 依照 [Hangar 發版技能](skills/hangar/SKILL.md) 執行建置、安裝、DMG 打包與清理。各通道的正式指令記載於 [README](README.md#正式版測試版與本機-dmg)。
+- 依照 [Rusterm 發版技能](skills/rusterm/SKILL.md) 執行建置、安裝、DMG 打包與清理。各通道的正式指令記載於 [README](README.md#正式版測試版與本機-dmg)。
