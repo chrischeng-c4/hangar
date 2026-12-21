@@ -134,6 +134,8 @@ pub struct Env {
     pub program: String,
     pub daemon_socket: PathBuf,
     pub control_socket: PathBuf,
+    /// Where the sockets and the old runtime folders in `/tmp` are.
+    pub tmp: PathBuf,
     pub machine: Arc<dyn Machine>,
     pub signals: Arc<dyn Signals>,
     pub clock: Arc<dyn Clock>,
@@ -222,19 +224,35 @@ pub struct Report {
     pub rush_left: Option<String>,
     /// The folder of the old rush daemon that the new one imports from.
     pub rush_source: Option<PathBuf>,
+    /// A file that could not be merged. It is kept under this name.
+    pub unmerged: Option<PathBuf>,
 }
 
 impl Report {
     /// What the stop of the old rush daemon returned. The caller that starts the
     /// new daemon gives it to `old_rush::start_importing`, so that the import
     /// cannot be left out or come after another start.
+    #[must_use]
     pub fn old_rush(&self) -> OldRush {
-        let stopped = match &self.rush_left {
-            Some(reason) => Stopped::LeftRunning(reason.clone()),
-            None => Stopped::Stopped,
-        };
-        OldRush::restore(stopped, self.rush_source.clone())
+        saved_rush(self.rush_left.as_deref(), self.rush_source.clone())
     }
+}
+
+fn saved_rush(left: Option<&str>, source: Option<PathBuf>) -> OldRush {
+    let stopped = left.map_or(Stopped::Stopped, |reason| {
+        Stopped::LeftRunning(reason.to_owned())
+    });
+    OldRush::restore(stopped, source)
+}
+
+/// What is said about a file that could not be merged.
+#[must_use]
+pub fn unmerged_note(kept: &Path) -> String {
+    format!(
+        "A file of {} could not be merged. It is kept as {}.",
+        OLD.app,
+        kept.display()
+    )
 }
 
 /// Where the work is, for the screens "checking" and "progress".
@@ -288,6 +306,16 @@ pub enum Refusal {
 pub struct Returned {
     /// Ids that are newer than those of the old file, to resume by hand.
     pub newer: Vec<Conversation>,
+    /// A file that could not be merged. It is kept under this name.
+    pub unmerged: Option<PathBuf>,
+}
+
+/// What a file at the old place adds to the new one.
+enum Added {
+    Nothing,
+    Merged(Box<Saved>),
+    /// Together they would not be a valid file.
+    NotValid,
 }
 
 /// The holder of `move.lock`.
@@ -315,6 +343,7 @@ impl Env {
         };
         let mac = Arc::new(Mac);
         let (rush_home, channel) = (home.to_owned(), found.program.clone());
+        let rush_tmp = sockets.to_owned();
         Some(Self {
             old: found,
             home: home.to_owned(),
@@ -322,12 +351,13 @@ impl Env {
             daemon_socket: sockets.join(format!("{program}-pty-{uid}.sock")),
             control_socket: sockets.join(format!("{program}-ctl-{uid}.sock")),
             program,
+            tmp: sockets.to_owned(),
             machine: mac.clone(),
             signals: mac.clone(),
             clock: mac.clone(),
             disk: mac,
             stop_rush: Arc::new(move || {
-                crate::old_rush::stop_old_rush(&rush_home, Path::new("/tmp"), &channel)
+                crate::old_rush::stop_old_rush(&rush_home, &rush_tmp, &channel)
             }),
             stops: trial_stops(),
             fault: Arc::new(|| Ok(())),
@@ -489,6 +519,9 @@ struct State {
     /// The stop of the old rush daemon was done and its result is saved.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rush_done: bool,
+    /// The last file that could not be merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unmerged: Option<PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -569,6 +602,14 @@ fn failed_before(reason: impl ToString) -> Screen {
 fn failed_after(reason: impl ToString) -> Screen {
     Screen::FailedAfter {
         reason: reason.to_string(),
+    }
+}
+
+/// [`Screen::FailedBefore`] after a restore.
+fn not_moved(reason: impl ToString, state: &State) -> Screen {
+    match &state.unmerged {
+        Some(kept) => failed_before(format!("{}. {}", reason.to_string(), unmerged_note(kept))),
+        None => failed_before(reason),
     }
 }
 
@@ -694,7 +735,12 @@ impl Mover {
     fn unfinished(&self, state: &State) -> Screen {
         let before_the_stop = match state.step {
             Step::SetAside | Step::LastCheck => true,
-            Step::StopSend => state.processes.is_empty(),
+            Step::StopSend => {
+                state.processes.is_empty()
+                    && !state.stop_unanswered
+                    && !state.stop_accepted
+                    && !state.again
+            }
             _ => false,
         };
         if before_the_stop {
@@ -717,6 +763,31 @@ impl Mover {
             return Screen::HangarOpened { tabs };
         }
         failed_after("the move did not finish")
+    }
+
+    /// The result of the stop of the old rush daemon that is not imported yet.
+    /// A next start gives it to `old_rush::start_importing`.
+    #[must_use]
+    pub fn pending_import(&self) -> Option<OldRush> {
+        let Loaded::State(state) = self.load() else {
+            return None;
+        };
+        (state.rush_left.is_some() || state.rush_source.is_some())
+            .then(|| saved_rush(state.rush_left.as_deref(), state.rush_source.clone()))
+    }
+
+    /// The result of the import is noted: the result of the stop is forgotten.
+    ///
+    /// # Errors
+    ///
+    /// `move.json` cannot be written.
+    pub fn note_import(&mut self) -> io::Result<()> {
+        let Loaded::State(mut state) = self.load() else {
+            return Ok(());
+        };
+        state.rush_left = None;
+        state.rush_source = None;
+        self.save(&state)
     }
 
     /// The conversations of the moved tabs, after [`Screen::Moved`].
@@ -805,9 +876,12 @@ impl Mover {
         state.before = Some(before);
         state.step = Step::MoveBack;
         self.save(&state).map_err(failed)?;
-        let done = Ok(Returned { newer });
+        let mut done = Returned {
+            newer,
+            unmerged: None,
+        };
         if self.point(Step::MoveBack, Edge::Before).is_err() {
-            return done;
+            return Ok(done);
         }
         if let Err(error) = self.put_own_files_aside() {
             state.step = before;
@@ -816,7 +890,7 @@ impl Mover {
             return Err(failed(error));
         }
         if self.point(Step::MoveBack, Edge::Noted).is_err() {
-            return done;
+            return Ok(done);
         }
         match self.restore(&mut state) {
             Ok(None) => {}
@@ -824,10 +898,11 @@ impl Mover {
                 return Err(Refusal::Failed(reason))
             }
             Ok(Some(_)) => return Err(Refusal::Failed("the old app is open".into())),
-            Err(Halt) => return done,
+            Err(Halt) => return Ok(done),
         }
         let _ = self.point(Step::MoveBack, Edge::After);
-        done
+        done.unmerged = state.unmerged;
+        Ok(done)
     }
 
     /// Rusterm's file and the files of a move that did not end get a name that
@@ -867,10 +942,8 @@ impl Mover {
                 return Err(Refusal::NotConfirmed);
             }
             let state = State {
-                format: 1,
                 step: Step::MoveIn,
-                previous: self.carried(),
-                ..State::default()
+                ..self.fresh()
             };
             self.save(&state).map_err(failed)?;
             if self.point(Step::MoveIn, Edge::Before).is_err() {
@@ -946,13 +1019,26 @@ impl Mover {
         }
     }
 
-    /// Back to the start, with no marks of what ended.
-    fn reset(&self) -> io::Result<()> {
-        let state = State {
+    /// A state with no marks of what ended. It keeps the way back, the result
+    /// of the rush stop until its import is noted, and the file that could not
+    /// be merged.
+    fn fresh(&self) -> State {
+        let mut state = State {
             format: 1,
             previous: self.carried(),
             ..State::default()
         };
+        if let Loaded::State(old) = self.load() {
+            state.rush_left = old.rush_left;
+            state.rush_source = old.rush_source;
+            state.unmerged = old.unmerged;
+        }
+        state
+    }
+
+    /// Back to the start.
+    fn reset(&self) -> io::Result<()> {
+        let state = self.fresh();
         // An old state left behind is looked at again, and recovery decides by
         // what it finds. Nobody says "done" when this did not work.
         self.save(&state)
@@ -1230,37 +1316,36 @@ impl Mover {
         self.save(state)
     }
 
-    /// What a file at the old place adds to `incoming/`: the merged file, or
-    /// `None` when there is nothing to add.
-    fn merged_with_old_place(&self, incoming: &[u8]) -> Result<Option<Saved>, String> {
+    /// What a file at the old place adds to `incoming/`.
+    fn merged_with_old_place(&self, incoming: &[u8]) -> Added {
         let Some(theirs) = fs::read(&self.env.old.file)
             .ok()
             .and_then(|bytes| parse(&bytes))
         else {
-            return Ok(None);
+            return Added::Nothing;
         };
         let Some(ours) = parse(incoming) else {
-            return Ok(None);
+            return Added::Nothing;
         };
         let mut both = ours.clone();
         merge(&mut both, &theirs, true);
         if both == ours {
-            return Ok(None);
+            return Added::Nothing;
         }
         if ours.valid() && !both.valid() {
             // The base stays as it is; the file at the old place stays where it is.
-            return Ok(None);
+            return Added::NotValid;
         }
-        Ok(Some(both))
+        Added::Merged(Box::new(both))
     }
 
     /// What the second round starts from: `incoming/workspaces.json`, with what
     /// a file at the old place has more.
     fn round_source(&self) -> Result<Vec<u8>, String> {
         let bytes = fs::read(self.incoming_file()).map_err(|e| e.to_string())?;
-        match self.merged_with_old_place(&bytes)? {
-            Some(merged) => serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string()),
-            None => Ok(bytes),
+        match self.merged_with_old_place(&bytes) {
+            Added::Merged(merged) => serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string()),
+            Added::Nothing | Added::NotValid => Ok(bytes),
         }
     }
 
@@ -1362,8 +1447,8 @@ impl Mover {
             return Ok(failed_after("a move is under way"));
         }
         let mut state = State {
-            format: 1,
-            ..State::default()
+            previous: None,
+            ..self.fresh()
         };
         if let Err(error) = self.enter(&mut state, Step::CopyFile, progress)? {
             return Ok(failed_before(error));
@@ -1720,7 +1805,7 @@ impl Mover {
             // The rename worked: the file is aside, and the state says so.
             return Ok(Some(match self.restore(state)? {
                 Some(screen) => screen,
-                None => failed_before(error),
+                None => not_moved(error, state),
             }));
         }
         // A window that wrote between the read and the rename.
@@ -1828,7 +1913,7 @@ impl Mover {
             },
             Difference::NoAnswer => match self.restore(state)? {
                 Some(screen) => Ok(screen),
-                None => Ok(failed_before("the background program does not answer")),
+                None => Ok(not_moved("the background program does not answer", state)),
             },
         }
     }
@@ -1844,7 +1929,7 @@ impl Mover {
         }
         match self.restore(state)? {
             Some(screen) => Ok(screen),
-            None => Ok(failed_before(reason)),
+            None => Ok(not_moved(reason, state)),
         }
     }
 
@@ -2070,6 +2155,8 @@ impl Mover {
         // The result is saved before anything else: a second stop of a daemon
         // that is gone cannot see which folder it used.
         if !state.rush_done {
+            // In a second round this result replaces the first one; the folder
+            // of the first stays when the second names none.
             let old = (self.env.stop_rush)();
             state.rush_left = match &old.stopped {
                 Stopped::Stopped => None,
@@ -2098,6 +2185,7 @@ impl Mover {
                 sign_in_again: state.sign_in_again,
                 rush_left: state.rush_left.clone(),
                 rush_source: state.rush_source.clone(),
+                unmerged: state.unmerged.clone().filter(|kept| kept.exists()),
             })
         };
         match (self.incoming_file().exists(), self.file().exists()) {
@@ -2196,9 +2284,13 @@ impl Mover {
             return Ok(None);
         };
         let merged = match self.merged_with_old_place(&bytes) {
-            Ok(Some(merged)) => merged,
-            Ok(None) => return Ok(None),
-            Err(error) => return Ok(Some(failed_after(error))),
+            Added::Merged(merged) => merged,
+            Added::Nothing => return Ok(None),
+            Added::NotValid => {
+                // It stays where it is, and the report names it.
+                state.unmerged = Some(self.env.old.file.clone());
+                return Ok(None);
+            }
         };
         let written =
             (self.env.fault)().and_then(|()| crate::store::write(&self.next_file(), &merged));
@@ -2242,14 +2334,19 @@ impl Mover {
         let _ = self.save(state);
         self.point(Step::Restore, Edge::Before)?;
         if let Some(original) = state.original.clone() {
-            if let Err(error) = self.put_back(&original) {
-                return Ok(Some(failed_after(error)));
+            let kept = match self.put_back(&original) {
+                Ok(kept) => kept,
+                Err(error) => return Ok(Some(failed_after(error))),
+            };
+            if kept != state.unmerged {
+                state.unmerged = kept;
+                let _ = self.save(state);
             }
         }
         self.point(Step::Restore, Edge::After)?;
         // The file is back; only the note that nothing was moved is missing.
         if let Err(error) = self.reset() {
-            return Ok(Some(failed_before(error)));
+            return Ok(Some(not_moved(error, state)));
         }
         Ok(None)
     }
@@ -2257,18 +2354,20 @@ impl Mover {
     /// The old file is to come back, and a file may stand in its place now: one
     /// that 0.6.2 wrote in the meantime. What it has more is added to the old
     /// file, nothing is taken away, and both originals keep a name.
-    fn put_back(&self, original: &Original) -> io::Result<()> {
+    /// Returns the name of a file that could not be merged.
+    fn put_back(&self, original: &Original) -> io::Result<Option<PathBuf>> {
         let file = &self.env.old.file;
         if read_checked(file, &original.sha256).is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let folder = file.parent().unwrap_or(Path::new("."));
         let aside = read_checked(&original.set_aside, &original.sha256);
         let mut merged = None;
+        let mut not_valid = false;
         if let Some(theirs) = fs::read(file).ok().and_then(|bytes| parse(&bytes)) {
             // The restore was done before: the file is the one that Hangar uses.
             if aside.is_none() && !original.set_aside.exists() {
-                return Ok(());
+                return Ok(None);
             }
             let base = aside
                 .clone()
@@ -2279,17 +2378,24 @@ impl Mover {
             merge(&mut both, &theirs, true);
             if both == theirs {
                 // It is newer and has everything: it stays.
-                return Ok(());
+                return Ok(None);
             }
             // A merge that is not valid is not used: the base comes back as it
             // is and the other file keeps a name of its own.
-            if both != base && !(base.valid() && !both.valid()) {
-                merged = Some(both);
+            if both != base {
+                if base.valid() && !both.valid() {
+                    not_valid = true;
+                } else {
+                    merged = Some(both);
+                }
             }
         }
+        let mut kept = None;
         if fs::symlink_metadata(file).is_ok() {
             let name = format!("{FILE}.{}-{}", self.env.old_cli(), self.millis() / 1000);
-            self.rename(file, &free_name(&folder.join(name)))?;
+            let name = free_name(&folder.join(name));
+            self.rename(file, &name)?;
+            kept = not_valid.then_some(name);
         }
         if let Some(merged) = merged {
             let part = free_name(&folder.join(format!("{FILE}.restoring")));
@@ -2307,7 +2413,8 @@ impl Mover {
             write_new(&part, &bytes)?;
             self.rename(&part, file)?;
         }
-        self.sync(folder)
+        self.sync(folder)?;
+        Ok(kept)
     }
 
     // ----- profiles ------------------------------------------------------

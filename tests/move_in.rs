@@ -510,6 +510,7 @@ impl Sim {
             program: "rusterm".into(),
             daemon_socket: self.root.0.join("s/new-pty.sock"),
             control_socket: self.root.0.join("s/new-ctl.sock"),
+            tmp: self.root.0.join("s"),
             machine: machine.clone(),
             signals: machine.clone(),
             clock: machine.clone(),
@@ -3763,8 +3764,8 @@ fn a_new_move_keeps_an_import_that_was_not_noted() {
     let sim = Sim::new();
     sim.world().rush_source = Some("/old/rush".into());
     moved(&drive(&mut sim.mover()));
-    sim.open_hangar();
-    sim.close_hangar();
+    // The old app was used again and wrote its file.
+    write(&sim.old_file(), fs::read(sim.aside()).unwrap());
     sim.mover().move_in(true).unwrap();
     // The old daemon is gone: the second stop names no folder.
     sim.world().rush_source = None;

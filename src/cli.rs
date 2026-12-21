@@ -388,6 +388,9 @@ fn move_back<W: Write, E: Write>(stdout: &mut W, stderr: &mut E) -> i32 {
     match done {
         Ok(returned) => {
             let _ = writeln!(stdout, "Open {old} to get your tabs back.");
+            if let Some(kept) = &returned.unmerged {
+                let _ = writeln!(stdout, "{}", crate::move_in::unmerged_note(kept));
+            }
             if !returned.newer.is_empty() {
                 let _ = writeln!(
                     stdout,
