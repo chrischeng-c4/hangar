@@ -999,6 +999,17 @@ impl Sessions {
         self.home.as_deref()
     }
 
+    pub(crate) fn copy_text(&self, text: &str) {
+        if let Err(error) = self.clipboard.set_text(text) {
+            eprintln!("{CLI}: {error}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copied(&self) -> Option<String> {
+        self.clipboard.get_text().ok().flatten()
+    }
+
     /// Lists the folders that match `text`, off this thread.
     pub fn list(&self, text: String) {
         self.lists.ask(ListQuery {

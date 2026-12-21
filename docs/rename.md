@@ -491,7 +491,7 @@ The service and its jobs lead their own process groups. hangard signals only the
 The guard is therefore a new question to the code that follows conversations today (`Folder`, `Transcripts::moves`, `resumed_from`, `attached_to` in `src/claude_session.rs`), not a second implementation. For a saved id X:
 
 1. `chain(X)`: X and every session after it, by `moves()`, in **each** folder of the list below, then joined. A conversation can begin in the old profile folder and go on in the new one. Two folders that give two different ends: unknown. The guard calls `moves()` with `parked = true`. Then a transcript whose last part says nothing (`Tail::Beyond`) gives no answer; with `false` the code would take X itself as the end.
-2. For each living session file of each folder (a file of an earlier process with the same id says nothing: its `procStart` differs, or, without one, its `startedAt` or, also for a file that cannot be read, the time it was written is before the process started): its id, its own chain, and the id that its process was started with (`--resume`).
+2. For each living session file of each folder (a file of an earlier process with the same id says nothing: its `procStart` differs, or, without one, its `startedAt` or, also for a file that cannot be read, the time it was written is before the process **and before the start of the Mac**: process ids begin anew then. Claude Code 2.1.353 always writes `procStart`, so the second rule is only a safeguard, and a file that is a few seconds off counts as one of a living process): its id, its own chain, and the id that its process was started with (`--resume`).
 3. The answer:
 
 | Answer | When | What happens |
@@ -560,7 +560,9 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 | Output of tabs and closed tabs (`lib.rs`, `mcp.rs`, `cli.rs`) | Shown as its own field | `tab_list_shows_the_waiting_id` |
 | Layout `snapshot` for rustermd (`lib.rs`) | Comes with `saved()`; nothing to write | `the_snapshot_has_the_waiting_id` |
 
-**For the hint in the tab** (its design follows). The window keeps for each tab that was not resumed the id and the reason, held or unknown (`Hangar::not_resumed`), and can ask again (`Hangar::check_again`), which types at an empty prompt only. The reason is of this run and is not saved.
+**For the hint in the tab** (5.1). The window keeps for each tab that was not resumed the id and the reason (`src/resume_notice.rs`). A check only asks (`Hangar::check_again`). "Resume" asks again and then types at an empty prompt (`Hangar::resume_again`). The reason is of this run and is not saved.
+
+**One conversation, two presses.** Two checks can run side by side and both say "free" before a `claude` runs. So the end of the chain is reserved for one tab right before the line is typed, and for 30 s after it: by then the process shows who has it. Another tab gets "still open somewhere else". A line that was not typed gives the reservation back.
 
 **What the guard does not see**
 
@@ -832,12 +834,17 @@ It is the notice bar that a tab already has (`BannerView`, the place of "rush wa
 
 **No button opens a conversation that may still run.** "Resume" appears only after the answer "free", and the guard is asked again when it is pressed. For the other states there is only a command to copy. The command for "unknown" can open a second copy when the user is wrong; without it, a conversation that can never be told would have no way back.
 
-What the code needs for it:
+How it works:
 
-- "Held" says who holds the conversation: the job id and its folder, or another process. The session file of a job has `jobId`, which `claude_session.rs` reads already.
-- A window that attaches to tabs that run on asks the guard for the waiting ones in the background. Otherwise the notice is missing after a restart of the window.
-- "Resume" in the Inspector shows this notice in the tab when the guard refuses. Today nothing visible happens.
-- The command is never cut off, also in a narrow window. First show with the test harness, at 900 px and with a real profile id, that the text of `BannerView` wraps and that the bar grows with it. The sources of Surface suggest it; nobody ran it. If it does not, Hangar builds this bar itself from the same colors and sizes.
+- "Held" says who holds the conversation: the job id and its folder (`jobId` in the session file), or another process.
+- A window that attaches to tabs that run on asks the guard for the waiting ones too, so the notice is there after a restart of the window. A conversation that was written in the last minute is watched first, in the background, and its notice comes then.
+- "Resume" in the Inspector shows this notice in the tab when the guard refuses. The tab does not keep that conversation: it was only asked for, and the next start does not resume it there.
+- When a job and the terminal that sent it to the background are both open, the job is named.
+- "Resume" types only when the tab is still open after the look. A check copies no transcript into a profile.
+- The window looks for a Claude in the folder of the profile only. After `claude attach` with another folder, the notice stays until it is dismissed.
+- A check changes nothing else in the tab, whatever runs there. "Resume" is off then, with the reason.
+- When the user typed into a tab before its free conversation was resumed at the start, the notice says that it can be resumed.
+- The command is never cut off, also in a narrow window. The text of `BannerView` does not give up width, so only its box is used and the content is laid out in `src/resume_notice.rs`. `a_long_command_wraps` checks that layout with the real fonts, a real profile id and three widths. In a very narrow window the buttons go below the text.
 
 Tests: `a_held_conversation_shows_the_attach_command`, `a_job_of_a_profile_names_its_folder`, `a_holder_that_is_no_job_is_not_called_background`, `an_unknown_conversation_has_no_resume_button`, `resume_asks_the_guard_again`, `a_dismissed_notice_comes_back_at_the_next_start`, `the_notice_goes_when_the_conversation_is_taken_up`, `a_reattached_waiting_tab_shows_the_notice`, `a_long_command_wraps`, `an_unsafe_id_gives_no_command`, `a_refused_resume_in_the_inspector_shows_the_notice`, and one that runs the copied line in rush, zsh and bash with a stand-in for `claude`, which must see the whole expanded path in `CLAUDE_CONFIG_DIR`: once with a plain folder and once with a space and a quote in it.
 

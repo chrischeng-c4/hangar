@@ -277,6 +277,8 @@ fn a_click_types_nothing_for_a_session_that_is_open_in_another_tab() {
     assert!(open_elsewhere(&hangar, holder).is_empty());
     hangar.workspaces[1].sessions[0].claude_session_id = None;
     assert!(open_elsewhere(&hangar, shell).is_empty());
-    let line = resume_now(&hangar, shell, "abc-1").and_then(Click::line);
+    let line = resume_now(&hangar, shell, "abc-1")
+        .and_then(|click| click.line().ok())
+        .map(|(_, line)| line);
     assert_eq!(line.as_deref(), Some("claude --resume abc-1"));
 }
