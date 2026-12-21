@@ -202,6 +202,26 @@ const ALLOWED: &[(&str, &str)] = &[
 ];
 const SIGNING_IDENTITY: &str = "Hangar Local Signing";
 
+/// Whether `line` of `file` still has the old name beside what it may say.
+fn has_old_name(file: &str, line: &str) -> bool {
+    let mut rest = line.to_owned();
+    for (_, words) in ALLOWED.iter().filter(|(allowed, _)| *allowed == file) {
+        rest = rest.replace(words, "");
+    }
+    rest.to_lowercase().contains("hangar")
+}
+
+#[test]
+fn a_test_beside_the_old_app_may_say_only_what_it_models() {
+    let file = "tests/beside_old_app.rs";
+    for line in [
+        r#".env("HANGAR_SOMETHING_NEW", "x")"#,
+        r#"home.join("Library/Application Support/hangar-preview/rush")"#,
+    ] {
+        assert!(has_old_name(file, line), "{line}");
+    }
+}
+
 /// The other lines of the tree that have the old name.
 fn old_names(root: &Path, dir: &str, wrong: &mut Vec<String>) {
     let path = root.join(dir);
@@ -224,11 +244,7 @@ fn old_names(root: &Path, dir: &str, wrong: &mut Vec<String>) {
         return;
     };
     for (at, line) in text.lines().enumerate() {
-        let mut rest = line.to_owned();
-        for (_, words) in ALLOWED.iter().filter(|(file, _)| *file == dir) {
-            rest = rest.replace(words, "");
-        }
-        if rest.to_lowercase().contains("hangar") {
+        if has_old_name(dir, line) {
             wrong.push(format!("{dir}:{}: {}", at + 1, line.trim()));
         }
     }

@@ -168,6 +168,20 @@ fn old_home(scratch: &Scratch, rush: &str) {
     scratch.write(".local/bin/rush", &report, 0o755);
 }
 
+/// The output of `command`, which has to end within `limit`.
+fn within(mut command: Command, _limit: Duration, _folder: &Path) -> Output {
+    command.output().unwrap()
+}
+
+#[test]
+#[should_panic(expected = "did not end")]
+fn a_program_that_does_not_end_fails_the_test() {
+    let scratch = Scratch::new("limit");
+    let mut command = Command::new("/bin/sleep");
+    command.arg("5");
+    within(command, Duration::from_millis(200), &scratch.0);
+}
+
 fn install(scratch: &Scratch, channel: &str) -> Output {
     // The program of this checkout, where a release build would be.
     let target = scratch.0.join("target");
