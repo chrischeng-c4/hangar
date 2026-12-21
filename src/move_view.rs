@@ -761,7 +761,7 @@ fn scrolls(id: &str, max_height: f32, gap: f32, style: Style, children: Vec<V>) 
 }
 
 /// The window with the body in its middle.
-fn frame(names: &Names, size: (f32, f32), body: Vec<V>, dialog: Option<V>) -> V {
+fn frame(names: &Names, size: (f32, f32), body: Vec<V>, over: impl IntoIterator<Item = V>) -> V {
     let width = (size.0 - 48.).clamp(280., WIDTH);
     // The padding has the place of the focus ring.
     let style = Style::column().width(Length::Px(width + 8.)).padding(4.);
@@ -774,7 +774,7 @@ fn frame(names: &Names, size: (f32, f32), body: Vec<V>, dialog: Option<V>) -> V 
                 .justify(Align::Center),
         ),
     )
-    .children(std::iter::once(body).chain(dialog))
+    .children(std::iter::once(body).chain(over))
 }
 
 fn tabs(count: usize) -> String {
@@ -1605,7 +1605,14 @@ pub(crate) struct Arrived {
     pub unmerged: Option<PathBuf>,
 }
 
-pub(crate) fn arrived_view(names: &Names, arrived: &Arrived, size: (f32, f32), show: Action) -> V {
+/// `over` is what lies over it: a question of the main window.
+pub(crate) fn arrived_view(
+    names: &Names,
+    arrived: &Arrived,
+    size: (f32, f32),
+    show: Action,
+    over: impl IntoIterator<Item = V>,
+) -> V {
     let (new, old) = (names.app, OLD.app);
     let resumed = match arrived.resumed {
         0 => String::new(),
@@ -1686,7 +1693,7 @@ pub(crate) fn arrived_view(names: &Names, arrived: &Arrived, size: (f32, f32), s
             names.cli, OLD.cli
         )),
     ]);
-    frame(names, size, body, None)
+    frame(names, size, body, over)
 }
 
 // ----- symbols that Surface does not have -----------------------------------------

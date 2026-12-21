@@ -3839,6 +3839,7 @@ fn view_of(
                     set_state.update(|h| h.arrived = None);
                     move_view::report_was_seen();
                 }),
+                [],
             ),
             None => view::window(hangar, (state, set_state), &ui),
         })

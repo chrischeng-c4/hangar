@@ -4278,6 +4278,129 @@ fn the_report_is_due_until_it_was_seen() {
     assert!(said(&log).is_empty());
 }
 
+fn words(window: &Harness) -> String {
+    let dom = window.runtime().dom();
+    let mut all = String::new();
+    let mut left: Vec<_> = dom.by_id("window").into_iter().collect();
+    while let Some(id) = left.pop() {
+        all.push_str(dom.get(id).unwrap().name());
+        all.push('\n');
+        left.extend(dom.children(id));
+    }
+    all
+}
+
+/// An empty Rusterm beside the tabs of Hangar would write a file of its own,
+/// and the move would never be offered again.
+#[test]
+fn a_start_that_cannot_look_shows_the_reason_and_no_empty_app() {
+    let sim = Sim::new();
+    // A file is where the folder of Rusterm belongs.
+    write(&sim.data(), "");
+    let (log, down) = (Log::default(), Arc::default());
+    let mut shown = window(start(&sim, &log, &down));
+    until(&mut shown, "failed", |w| {
+        words(w).contains("Rusterm did not open your tabs yet: ")
+    });
+    assert!(!words(&shown).contains("stopped"), "{}", words(&shown));
+    fs::remove_file(sim.data()).unwrap();
+    press(&mut shown, "move-again");
+    until(&mut shown, "found", |w| {
+        words(w).contains("found your Hangar tabs")
+    });
+    assert!(said(&log).is_empty());
+}
+
+/// The old file has its other name here, so opening Hangar is no way on.
+#[test]
+fn a_move_that_stopped_with_the_file_aside_does_not_send_the_user_to_hangar() {
+    let sim = Sim::new();
+    sim.at(Step::LastCheck, Edge::Before, |sim| {
+        sim.world().unreadable = true;
+        true
+    });
+    let (log, down) = (Log::default(), Arc::default());
+    let mut shown = window(start(&sim, &log, &down));
+    press(&mut shown, "move-stop");
+    press(&mut shown, "move-dialog-confirm");
+    until(&mut shown, "failed", |w| {
+        words(w).contains("cannot list the processes")
+    });
+    assert!(!sim.old_file().exists());
+    let said = words(&shown);
+    assert!(!said.contains("have not changed"), "{said}");
+    assert!(!said.contains("open Hangar."), "{said}");
+}
+
+/// The first start after the move, with a tab that runs. Nothing may reach
+/// that tab before the user sees it.
+#[test]
+fn the_report_keeps_the_keys_from_the_tabs_and_the_window_can_be_closed() {
+    use surface_app::{Key, KeyPress, Modifiers};
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    sim.mover().set_after(Some(After::Tabs)).unwrap();
+    let (log, down) = (Log::default(), Arc::default());
+    let Begin::Usual(Some(arrival)) = start(&sim, &log, &down) else {
+        panic!("no report");
+    };
+    let socket = sim.root.join("s/pty.sock");
+    let server = hangar::daemon::DaemonServer::start(&socket).expect("a background program");
+    let at = socket.clone();
+    let mut window = Harness::open(1280., 800., move |wake| {
+        hangar::live_app_after_move(
+            move || wake.wake(),
+            || {
+                let mut options = hangar::terminal::SpawnOptions::new("/bin/sh", "/")
+                    .args(["-c", "echo ready; exec cat"])
+                    .env("PATH", "/usr/bin:/bin");
+                options.inherit_env = false;
+                Ok(hangar::Launch {
+                    options,
+                    fallback: false,
+                })
+            },
+            surface_platform::Clipboard::memory(),
+            None,
+            Arc::new(hangar::notify::NoopNotifier),
+            at,
+            Some(arrival),
+        )
+    });
+    let has = |w: &Harness, id: &str| w.runtime().dom().by_id(id).is_some();
+    until(&mut window, "the report", |w| has(w, "move-show"));
+    until(&mut window, "a tab", |_| {
+        server.state().list_sessions().len() == 1
+    });
+    let command = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    for key in ["w", "t", "v", "k", "j", ","] {
+        let press = KeyPress::new(Key::Character(key.into()), command);
+        let _ = window.runtime_mut().key(&press).unwrap();
+        window.draw();
+        assert!(has(&window, "move-show"), "{key}");
+    }
+    assert_eq!(server.state().list_sessions().len(), 1);
+
+    // A close has to be answered where the user can see it.
+    assert!(!window.runtime_mut().request_close().unwrap());
+    window.draw();
+    assert!(has(&window, "quit-dialog") && has(&window, "move-show"));
+    window.runtime_mut().activate("quit-cancel").unwrap();
+    window.draw();
+    assert!(!has(&window, "quit-dialog") && has(&window, "move-show"));
+
+    window.runtime_mut().activate("move-show").unwrap();
+    until(&mut window, "the tab", |w| has(w, "terminal-grid-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    assert!(!has(&window, "settings-dialog"));
+    drop(window);
+    server.shutdown();
+    server.join();
+}
+
 #[test]
 fn only_an_old_installation_or_an_open_move_gets_the_window() {
     let sim = Sim::new();

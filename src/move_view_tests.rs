@@ -44,6 +44,7 @@ struct Inner {
     hold: Option<Receiver<()>>,
     relaunch_fails: bool,
     old_refuses: bool,
+    without_fails: bool,
 }
 
 impl Script {
@@ -135,7 +136,11 @@ impl Work for Script {
         })
     }
     fn start_without(&mut self) -> Result<(), String> {
-        self.0.lock().unwrap().asked.push("start_without");
+        let mut inner = self.0.lock().unwrap();
+        inner.asked.push("start_without");
+        if inner.without_fails {
+            return Err("the disk is full".into());
+        }
         Ok(())
     }
 }
@@ -313,7 +318,7 @@ fn app_for(name: &str, size: (f32, f32), wake: impl Fn() + Send + Sync + 'static
                 }
             };
             return WeaveApp::new(wake, move |_| {
-                move || arrived_view(&NEW, &arrived, size, action(|| {}))
+                move || arrived_view(&NEW, &arrived, size, action(|| {}), [])
             });
         }
         other => panic!("no state for the artboard {other}"),
@@ -596,6 +601,56 @@ fn the_button_turns_on_when_the_old_window_is_closed() {
 }
 
 #[test]
+fn a_move_that_ends_while_the_old_window_is_waited_for_goes_on() {
+    for ends in [Screen::Moved(Default::default()), Screen::Normal] {
+        let script = Script::new([found(Window::Open), ends]).seen(seen(Back::Refused));
+        script.set(|inner| inner.due = true);
+        let mut window = open(&script);
+        until(&mut window, "left", |_| script.count("leave") == 1);
+        assert_eq!(script.asked(), ["start", "start", "service", "leave"]);
+    }
+}
+
+#[test]
+fn a_look_shows_the_steps_only_from_the_stop_on() {
+    for (step, told) in [(Step::LastCheck, false), (Step::StopSend, true)] {
+        let script = Script::new([]).seen(seen(Back::Refused));
+        script.set(|inner| {
+            inner.screens = vec![
+                (Vec::new(), found(Window::Open)),
+                (vec![step], found(Window::Open)),
+                (Vec::new(), found(Window::Open)),
+            ];
+        });
+        let mut window = open(&script);
+        until(&mut window, "found", |h| says(h, "Hangar is still open."));
+        let mut moving = false;
+        until(&mut window, "looked again", |h| {
+            moving |= says(h, "Moving your tabs");
+            script.count("start") >= 3
+        });
+        assert_eq!(moving, told, "{step:?}");
+        // The page is there again, although it is the same as before.
+        until(&mut window, "found", |h| says(h, "Hangar is still open."));
+    }
+}
+
+#[test]
+fn tabs_that_ended_before_the_question_are_not_asked_about() {
+    let script = Script::new([
+        found(Window::Closed),
+        Screen::Confirm(Confirmation::default()),
+        Screen::FoundNoTabs { window_open: false },
+    ])
+    .seen(seen(Back::Refused));
+    let mut window = open(&script);
+    until(&mut window, "found", |h| says(h, "found your Hangar tabs"));
+    press(&mut window, "move-stop");
+    until(&mut window, "looked", |h| says(h, "No tabs are running"));
+    assert_eq!(script.asked(), ["start", "check", "cancel"]);
+}
+
+#[test]
 fn an_old_window_that_runs_its_tabs_says_that_they_end() {
     let script = Script::new([found(Window::OpenRunsTabs)]).seen(seen(Back::Refused));
     let mut window = open(&script);
@@ -675,6 +730,57 @@ fn open_hangar_is_off_while_the_old_background_program_lives() {
         "Rusterm did not open your tabs yet: move.json cannot be read."
     ));
     assert!(says(&window, "9 tabs are still running."));
+}
+
+/// What is not known is not said.
+#[test]
+fn tabs_that_cannot_be_counted_are_not_said_to_be_stopped() {
+    let mut unknown = seen(Back::Refused);
+    unknown.around.running = None;
+    let script = Script::new([Screen::FailedAfter {
+        reason: "the disk is full".into(),
+    }])
+    .seen(unknown);
+    let mut window = open(&script);
+    until(&mut window, "failed", |h| says(h, "did not finish"));
+    assert!(says(
+        &window,
+        "Rusterm did not open your tabs yet: the disk is full."
+    ));
+    for claim in ["stopped", "still works", "still running"] {
+        assert!(!says(&window, claim), "{:#?}", texts(&window));
+    }
+}
+
+#[test]
+fn a_file_that_appeared_before_the_stop_leaves_the_tabs_running() {
+    let script = Script::new([Screen::OwnFileAppeared]).seen(seen(Back::Refused));
+    let mut window = open(&script);
+    until(&mut window, "said", |h| says(h, "not there before"));
+    assert!(says(&window, "Rusterm did not open your tabs yet."));
+    assert!(says(&window, "9 tabs are still running."));
+    assert!(!says(&window, "stopped"));
+}
+
+#[test]
+fn a_start_without_them_that_failed_speaks_of_no_copy_and_no_stop() {
+    let mut without = seen(Back::Refused);
+    without.around.running = Some(0);
+    for relaunch in [false, true] {
+        let script = Script::new([Screen::FileMissing]).seen(without.clone());
+        script.set(|inner| {
+            inner.without_fails = !relaunch;
+            inner.relaunch_fails = relaunch;
+        });
+        let mut window = open(&script);
+        until(&mut window, "said", |h| says(h, "cannot read your Hangar"));
+        press(&mut window, "move-without");
+        until(&mut window, "failed", |h| says(h, "did not open"));
+        for claim in ["copy", "stopped", "still running"] {
+            assert!(!says(&window, claim), "{:#?}", texts(&window));
+        }
+        assert!(is_on(&mut window, "move-again"));
+    }
 }
 
 #[test]
@@ -848,7 +954,7 @@ fn a_file_that_could_not_be_merged_is_named_in_the_report() {
                         unmerged: Some(PathBuf::from("/x/kept.json")),
                         ..Arrived::default()
                     };
-                    arrived_view(&NEW, &arrived, (1280., 800.), action(|| {}))
+                    arrived_view(&NEW, &arrived, (1280., 800.), action(|| {}), [])
                 }
             },
         )
