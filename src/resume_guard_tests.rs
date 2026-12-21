@@ -1058,6 +1058,26 @@ fn nothing_is_typed_into_a_tab_that_the_user_used_or_closed_while_it_waited() {
     shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
     waits(first(&shown), "typed");
     assert!(after_a_while(&log).is_empty());
+    // The user can resume it from the notice.
+    let notice = shown.notice(&first(&shown).tab_id).unwrap();
+    assert_eq!(notice.state, crate::resume_notice::State::Free);
+}
+
+#[test]
+fn a_start_types_no_conversation_that_another_tab_resumes_just_now() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    age(&home.said("x"), 1);
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(vec![tab(Some("x"), None)]);
+    shown.resume_saved_claude_tabs(&sessions);
+    let pending = std::mem::take(&mut shown.pending_resume);
+    assert!(shown.typed.take("x", "another tab"));
+    shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
+    waits(first(&shown), "x");
+    assert!(after_a_while(&log).is_empty());
+    let notice = shown.notice(&first(&shown).tab_id).unwrap();
+    assert_eq!(notice.state, crate::resume_notice::State::Elsewhere);
 }
 
 #[test]
@@ -1073,9 +1093,10 @@ fn the_resume_button_types_a_recent_conversation_after_the_watch() {
     fs::write(bin.join("prompt.sh"), prompt).unwrap();
     age(&home.said("x"), 1);
     let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let shown = hangar(vec![tab(None, None)]);
+    let mut shown = hangar(vec![tab(None, None)]);
     let id = shown.workspaces[0].sessions[0].tab_id.clone();
     let started = sessions.start_in(&id, None, Some("home"), true, &Default::default());
+    shown.workspaces[0].sessions[0].live = started.live;
     let live = sessions.live(started.live.unwrap()).unwrap();
     // The shell is at its prompt by then.
     let until = Instant::now() + Duration::from_secs(10);
@@ -1086,11 +1107,12 @@ fn the_resume_button_types_a_recent_conversation_after_the_watch() {
     let click = crate::start_claude::resume_now(&shown, &id, "x").unwrap();
     let transport = Some(live.transport().clone());
     let press = crate::resume_notice::Press::new(Kind::Listed, click, started.live, transport);
-    std::thread::spawn(move || press.run());
+    let answer = std::thread::spawn(move || press.run());
     assert!(
         after_a_while(&log).is_empty(),
         "typed before the second look"
     );
+    shown.told(answer.join().unwrap());
     let until = Instant::now() + Duration::from_secs(10);
     let typed = || fs::read_to_string(&log).unwrap_or_default();
     while !typed().contains("claude --resume x\r") {

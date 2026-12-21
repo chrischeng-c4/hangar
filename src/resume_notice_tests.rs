@@ -662,3 +662,146 @@ fn the_end_of_the_chain_is_resumed_from_the_notice() {
     wait_typed(&log, "claude --resume y\r");
     assert_eq!(state.0.with(|h| ids(first(h))), both(Some("y"), Some("y")));
 }
+
+// ----- answers that come later -----------------------------------------------------
+
+/// A press whose answer is on its way.
+fn asked(h: &mut Hangar, kind: Kind, sessions: &Sessions) -> Told {
+    let (id, live) = (first(h).tab_id.clone(), first(h).live);
+    let click = h.click(&id, "x").unwrap();
+    let transport = Some(sessions.live(live.unwrap()).unwrap().transport().clone());
+    if let Some(notice) = h.notices.get_mut(&id) {
+        notice.checking = true;
+    }
+    Press::new(kind, click, live, transport).run()
+}
+
+#[test]
+fn a_tab_that_was_closed_during_the_check_can_check_again_when_it_is_back() {
+    let home = Home::new();
+    home.held("x");
+    let (_window, state, sessions, _) = window(&home, vec![tab(Some("x"), None)]);
+    let id = state.0.with(|h| first(h).tab_id.clone());
+    state.1.update(|h| {
+        let told = asked(h, Kind::Check, &sessions);
+        // One press at a time.
+        assert!(!h.check_again(&id, &sessions));
+        let closed = h.workspaces[0].sessions.remove(0);
+        h.told(told);
+        h.workspaces[0].sessions.push(closed);
+        assert!(!h.notice(&id).unwrap().checking);
+        assert!(h.check_again(&id, &sessions));
+    });
+}
+
+#[test]
+fn nothing_is_typed_into_a_tab_that_was_closed_during_the_press() {
+    let home = Home::new();
+    home.held("x");
+    for kind in [Kind::Resume, Kind::Listed] {
+        let (_window, state, sessions, log) = window(&home, vec![tab(Some("x"), None)]);
+        at_prompt(state, &sessions, 0);
+        home.processes.0.lock().unwrap().clear();
+        state.1.update(|h| {
+            let told = asked(h, kind, &sessions);
+            h.workspaces[0].sessions.remove(0);
+            h.told(told);
+            // And the conversation is free for the others.
+            assert!(h.typed.take("x", "another tab"));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(typed(&log), "");
+        home.held("x");
+    }
+}
+
+#[test]
+fn a_late_answer_brings_no_notice_back() {
+    let home = Home::new();
+    home.held("x");
+    let (_window, state, sessions, _) = window(&home, vec![tab(Some("x"), None)]);
+    let id = state.0.with(|h| first(h).tab_id.clone());
+    state.1.update(|h| {
+        // It was dismissed during the check.
+        let told = asked(h, Kind::Check, &sessions);
+        h.notices.get_mut(&id).unwrap().dismissed = true;
+        h.told(told);
+        assert!(h.notice(&id).unwrap().dismissed);
+        // The conversation was taken up during the check.
+        let told = asked(h, Kind::Check, &sessions);
+        h.notices.remove(&id);
+        h.told(told);
+        assert_eq!(h.notice(&id), None);
+    });
+}
+
+#[test]
+fn a_check_copies_nothing_into_a_profile() {
+    let home = Home::new();
+    home.said("x");
+    let mut shown = hangar(vec![tab(None, Some("x"))]);
+    shown.profile.id = PROFILE.to_owned();
+    let id = first(&shown).tab_id.clone();
+    let press = |kind| Press::new(kind, shown.click(&id, "x").unwrap(), None, None);
+    let own = binding(PROFILE).config(&home.root);
+    press(Kind::Check).run();
+    assert!(!own.exists());
+    // Only what is resumed is brought there.
+    press(Kind::Resume).run();
+    assert!(own.exists());
+}
+
+#[test]
+fn a_job_is_named_also_when_the_terminal_that_sent_it_is_still_open() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    let sent = r#"{"sessionId":"x","parkedJobId":"j1"}"#;
+    home.process("default", 9001, sent, &["claude"], Some("/p"));
+    let job = r#"{"sessionId":"y","kind":"bg","jobId":"j1"}"#;
+    home.process("default", 9002, job, &["claude"], Some("/p"));
+    // The files come in any order.
+    for _ in 0..40 {
+        let mut guard = Guard::of(&home.places(), DEFAULT);
+        let answer = guard.ask("x");
+        let state = guard.state(&answer);
+        assert!(
+            matches!(&state, State::Job { job, .. } if job == "j1"),
+            "{state:?}"
+        );
+    }
+}
+
+#[test]
+fn a_notice_of_the_inspector_goes_when_its_job_is_attached_in_the_tab() {
+    let home = Home::new();
+    let (mut window, state, sessions, _) = window(&home, vec![tab(None, None)]);
+    let id = state.0.with(|h| first(h).tab_id.clone());
+    state.1.update(|h| h.start_shown(&sessions));
+    home.moved("x", "y");
+    home.said("y");
+    let job = r#"{"sessionId":"y","kind":"bg","jobId":"j1"}"#;
+    home.process("default", 9001, job, &["claude"], Some("/p"));
+    state.1.update(|h| h.resume_listed(&id, "x", &sessions));
+    redraw(&mut window);
+    assert!(words(&window).contains("run: claude attach j1"));
+    let live = state.0.with(|h| first(h).live).unwrap();
+    let info = crate::claude_session::ClaudeSessionInfo {
+        id: "y".to_owned(),
+        name: None,
+        resumed: None,
+    };
+    state
+        .1
+        .update(|h| h.session_changed(live, None, None, Some(&info), false));
+    redraw(&mut window);
+    assert!(!has(&window, "resume-notice"));
+}
+
+#[test]
+fn a_try_that_types_nothing_keeps_the_reservation_of_the_one_before() {
+    let typed = Typed::default();
+    assert_eq!(typed.reserve("x", "a"), Some(true));
+    assert_eq!(typed.reserve("x", "a"), Some(false));
+    assert_eq!(typed.reserve("x", "b"), None);
+}
