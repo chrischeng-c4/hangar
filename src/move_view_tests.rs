@@ -437,46 +437,44 @@ pub(crate) fn unreadable(
     fonts: &mut TextSystem,
     in_sight: bool,
 ) -> Vec<String> {
-        let dom = runtime.dom();
-        let bounds = |id: surface::NodeId| {
-            runtime.computed().expect("a layout").nodes[id.index()].bounds
-        };
-        let mut wrong = Vec::new();
-        let mut left = vec![(dom.by_id("window").unwrap(), Vec::new())];
-        while let Some((id, outer)) = left.pop() {
-            let node = dom.get(id).unwrap();
-            let at = bounds(id);
-            let mut within = outer.clone();
-            within.push((at, true));
-            if !in_sight && node.style().clip {
-                within.iter_mut().for_each(|(_, all)| *all = false);
-            }
-            left.extend(dom.children(id).map(|child| (child, within.clone())));
-            let style = node.style().text_style();
-            let wide = Some(at.width + 0.5);
-            let outside = outer.iter().any(|(outer, all)| {
-                at.x < outer.x - 0.5
-                    || at.x + at.width > outer.x + outer.width + 0.5
-                    || *all
-                        && (at.y < outer.y - 0.5 || at.y + at.height > outer.y + outer.height + 0.5)
-            });
-            if outside {
-                wrong.push(format!("outside of its box, {at:?}: {}", node.name()));
-            }
-            let height = match (node.text_value(), node.spans()) {
-                (Some(_), Some(_)) => {
-                    wrong.push(format!("drawn twice: {}", node.name()));
-                    continue;
-                }
-                (Some(text), None) => fonts.measure_text(text, &style, wide).1,
-                (None, Some(spans)) => fonts.measure_spans(spans, &style, wide).1,
-                (None, None) => continue,
-            };
-            if height > at.height + 0.5 {
-                wrong.push(format!("cut, {height} in {at:?}: {}", node.name()));
-            }
+    let dom = runtime.dom();
+    let bounds =
+        |id: surface::NodeId| runtime.computed().expect("a layout").nodes[id.index()].bounds;
+    let mut wrong = Vec::new();
+    let mut left = vec![(dom.by_id("window").unwrap(), Vec::new())];
+    while let Some((id, outer)) = left.pop() {
+        let node = dom.get(id).unwrap();
+        let at = bounds(id);
+        let mut within = outer.clone();
+        within.push((at, true));
+        if !in_sight && node.style().clip {
+            within.iter_mut().for_each(|(_, all)| *all = false);
         }
-        wrong
+        left.extend(dom.children(id).map(|child| (child, within.clone())));
+        let style = node.style().text_style();
+        let wide = Some(at.width + 0.5);
+        let outside = outer.iter().any(|(outer, all)| {
+            at.x < outer.x - 0.5
+                || at.x + at.width > outer.x + outer.width + 0.5
+                || *all && (at.y < outer.y - 0.5 || at.y + at.height > outer.y + outer.height + 0.5)
+        });
+        if outside {
+            wrong.push(format!("outside of its box, {at:?}: {}", node.name()));
+        }
+        let height = match (node.text_value(), node.spans()) {
+            (Some(_), Some(_)) => {
+                wrong.push(format!("drawn twice: {}", node.name()));
+                continue;
+            }
+            (Some(text), None) => fonts.measure_text(text, &style, wide).1,
+            (None, Some(spans)) => fonts.measure_spans(spans, &style, wide).1,
+            (None, None) => continue,
+        };
+        if height > at.height + 0.5 {
+            wrong.push(format!("cut, {height} in {at:?}: {}", node.name()));
+        }
+    }
+    wrong
 }
 
 #[test]

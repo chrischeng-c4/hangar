@@ -95,7 +95,14 @@ impl Home {
     }
 
     /// A living process with a session file.
-    pub(crate) fn process(&self, folder: &str, pid: u32, body: &str, args: &[&str], cwd: Option<&str>) {
+    pub(crate) fn process(
+        &self,
+        folder: &str,
+        pid: u32,
+        body: &str,
+        args: &[&str],
+        cwd: Option<&str>,
+    ) {
         let dir = self.config(folder).join("sessions");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(format!("{pid}.json")), body).unwrap();
@@ -466,7 +473,10 @@ type Kept = std::rc::Rc<std::cell::RefCell<Option<(Shared, std::rc::Rc<Sessions>
 
 /// A window over `shown`. With `bin`, its shells run and find the `claude`
 /// there; without, they cannot be started.
-pub(crate) fn open(shown: Hangar, bin: Option<PathBuf>) -> (Harness, Shared, std::rc::Rc<Sessions>) {
+pub(crate) fn open(
+    shown: Hangar,
+    bin: Option<PathBuf>,
+) -> (Harness, Shared, std::rc::Rc<Sessions>) {
     let kept: Kept = Default::default();
     let out = std::rc::Rc::clone(&kept);
     let harness = Harness::open(1280., 800., move |wake| {

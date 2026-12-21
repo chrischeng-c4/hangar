@@ -164,3 +164,17 @@ fn a_reopened_tab_does_not_resume_a_conversation_that_is_open() {
         );
     });
 }
+
+#[test]
+fn a_conversation_that_the_user_resumed_by_hand_is_in_the_tab() {
+    let info = |id: &str, from: Option<&str>| crate::claude_session::ClaudeSessionInfo {
+        id: id.to_owned(),
+        name: None,
+        resumed: from.map(str::to_owned),
+    };
+    assert!(super::took_up(&info("x", None), "x", "y"));
+    assert!(super::took_up(&info("y", None), "x", "y"));
+    // `--resume` made a new id for it.
+    assert!(super::took_up(&info("new", Some("y")), "x", "y"));
+    assert!(!super::took_up(&info("other", Some("z")), "x", "y"));
+}

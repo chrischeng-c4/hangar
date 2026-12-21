@@ -140,13 +140,7 @@ fn an_unsafe_id_gives_no_command() {
     home.said("x");
     for job in ["-rf", "a b", "a;b", "$(a)", ""] {
         let body = serde_json::json!({ "sessionId": "x", "kind": "bg", "jobId": job });
-        home.process(
-            "default",
-            9001,
-            &body.to_string(),
-            &["claude"],
-            Some("/p"),
-        );
+        home.process("default", 9001, &body.to_string(), &["claude"], Some("/p"));
         let notice = notice_of(&home, DEFAULT, "x");
         assert_eq!(notice.command, None, "{job}");
         assert_eq!(text(&notice), "It was not opened a second time.", "{job}");
@@ -229,6 +223,12 @@ fn the_copied_line_reaches_claude_with_the_whole_folder() {
 
 // ----- the bar -------------------------------------------------------------------
 
+/// A change that the window did not make itself is seen at a wake only.
+fn redraw(window: &mut Harness) {
+    window.runtime_mut().wake().expect("a view");
+    window.draw();
+}
+
 fn has(window: &Harness, id: &str) -> bool {
     window.runtime().dom().by_id(id).is_some()
 }
@@ -252,8 +252,9 @@ fn words(window: &Harness) -> String {
 }
 
 fn press(window: &mut Harness, id: &str) {
+    redraw(window);
     window.runtime_mut().activate(id).expect(id);
-    window.draw();
+    redraw(window);
 }
 
 /// A shell at a marked prompt that notes what is typed.
@@ -273,7 +274,7 @@ fn window(home: &Home, tabs: Vec<crate::Session>) -> (Harness, Shared, Rc<Sessio
     let (bin, log) = prompt_shell(home);
     let (mut harness, state, sessions) = open(hangar(tabs), Some(bin));
     state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
-    harness.draw();
+    redraw(&mut harness);
     (harness, state, sessions, log)
 }
 
@@ -394,7 +395,7 @@ fn resume_is_off_while_the_prompt_is_not_empty() {
         (Prompt::Busy, "a program is running in this tab"),
     ] {
         set_prompt(state, 0, prompt);
-        window.draw();
+        redraw(&mut window);
         assert!(!is_on(&window, "resume-now"));
         let text = format!("It no longer runs anywhere else. Resume is off: {reason}.");
         assert!(words(&window).contains(&text), "{}", words(&window));
@@ -453,7 +454,7 @@ fn a_check_leaves_a_tab_that_runs_a_program_as_it_is() {
     state.1.update(|h| {
         let tab = &mut h.workspaces[0].sessions[0];
         tab.program = Program::Codex;
-        tab.status = crate::Status::Working;
+        tab.status = crate::Status::Running;
     });
     let before = state.0.with(|h| first(h).clone());
     for held in [true, false] {
@@ -464,7 +465,7 @@ fn a_check_leaves_a_tab_that_runs_a_program_as_it_is() {
         let after = state.0.with(|h| first(h).clone());
         assert_eq!(format!("{after:?}"), format!("{before:?}"));
     }
-    state.1.update(|h| h.resume_again(&id, &sessions));
+    state.1.update(|h| assert!(h.resume_again(&id, &sessions)));
     let after = state.0.with(|h| first(h).clone());
     assert_eq!(after.program, Program::Codex);
 }
@@ -481,7 +482,7 @@ fn a_dismissed_notice_comes_back_at_the_next_start() {
     let (bin, _) = prompt_shell(&home);
     let (mut window, state, sessions) = open(again, Some(bin));
     state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
-    window.draw();
+    redraw(&mut window);
     assert!(has(&window, "resume-notice"));
 }
 
@@ -496,14 +497,10 @@ fn the_notice_goes_when_the_conversation_is_taken_up() {
     for profile in [DEFAULT, PROFILE] {
         let home = Home::new();
         home.held("x");
-        home.write(".hangar", "x", &[said("user")]);
-        home.process(".hangar", 9001, r#"{"sessionId":"x"}"#, &["claude"], None);
-        let mut shown = hangar(vec![tab(Some("x"), None)]);
-        shown.profile.id = profile.to_owned();
-        let (bin, _) = prompt_shell(&home);
-        let (mut window, state, sessions) = open(shown, Some(bin));
-        state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
-        window.draw();
+        let (mut window, state, ..) = window(&home, vec![tab(Some("x"), None)]);
+        // Only now: a shell of a profile makes a folder in the real home folder.
+        state.1.update(|h| h.profile.id = profile.to_owned());
+        redraw(&mut window);
         assert!(has(&window, "resume-notice"));
         let live = state.0.with(|h| first(h).live).unwrap();
         // Another Claude in the tab is not this conversation.
@@ -511,7 +508,7 @@ fn the_notice_goes_when_the_conversation_is_taken_up() {
             state
                 .1
                 .update(|h| h.session_changed(live, None, None, Some(&info), false));
-            window.draw();
+            redraw(&mut window);
             assert_eq!(has(&window, "resume-notice"), there, "{profile} {info:?}");
         }
     }
@@ -534,10 +531,10 @@ fn a_reattached_waiting_tab_shows_the_notice() {
         *h = hangar(tabs);
         h.resume_saved_claude_tabs(&sessions);
     });
-    window.draw();
+    redraw(&mut window);
     assert!(words(&window).contains("is still open somewhere else"));
     state.1.update(|h| h.workspaces[0].selected = 1);
-    window.draw();
+    redraw(&mut window);
     assert!(words(&window).contains("can be resumed"));
 }
 
@@ -555,7 +552,7 @@ fn a_conversation_written_just_now_is_watched_before_it_is_called_free() {
         *h = hangar(vec![waiting]);
         h.resume_saved_claude_tabs(&sessions);
     });
-    window.draw();
+    redraw(&mut window);
     assert!(clock.elapsed() >= crate::resume_guard::WATCH);
     assert!(words(&window).contains("can be resumed"));
 }
@@ -570,7 +567,7 @@ fn a_refused_resume_in_the_inspector_shows_the_notice() {
     at_prompt(state, &sessions, 0);
     home.held("x");
     state.1.update(|h| h.resume_listed(&id, "x", &sessions));
-    window.draw();
+    redraw(&mut window);
     assert!(words(&window).contains("is still open somewhere else"));
     // The tab waits for nothing: the next start does not resume it there.
     assert_eq!(state.0.with(|h| ids(first(h))), both(None, None));
