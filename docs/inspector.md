@@ -326,7 +326,7 @@ Limits: only the tabs of this window are known. A Claude Code session outside Ru
 
 ### 5.1 Today
 
-The file is `~/Library/Application Support/rusterm/workspaces.json` (README). `src/store.rs` writes it on a background thread, atomically. The version is `VERSION = 1` (`src/store.rs:19`). The saved types are:
+The file is `~/Library/Application Support/rusterm/workspaces.json` (README). `src/store.rs` writes it on a background thread, atomically. The version is `VERSION = 2` (`src/store.rs:20`). The saved types are:
 
 - `Saved` (`src/store.rs:105`): selected workspace, workspaces, font size, sort order, global feature flags.
 - `SavedWorkspace` (`src/store.rs:117`): name, folder, tabs, sort, pins.
