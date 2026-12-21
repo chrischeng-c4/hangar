@@ -19,6 +19,7 @@ use serde_json::Value;
 use crate::claude_session::{encode_project_dir, is_valid_session_id};
 use crate::profiles::Binding;
 use crate::resume_guard::{Answer, Guard, Places, WATCH};
+use crate::resume_notice::{State, Typed};
 use crate::resume_once;
 use crate::terminal::Prompt;
 use crate::transport::SessionTransport;
@@ -100,12 +101,13 @@ pub(crate) fn open_elsewhere(hangar: &Hangar, tab_id: &str) -> Vec<String> {
 
 /// What a press of Resume asks about, as the tabs are now.
 pub(crate) struct Click {
-    tab_id: String,
-    id: String,
+    pub tab_id: String,
+    pub id: String,
     /// The conversations that other tabs hold.
-    open: Vec<String>,
-    binding: Binding,
-    places: Places,
+    pub open: Vec<String>,
+    pub binding: Binding,
+    pub places: Places,
+    pub typed: Typed,
 }
 
 /// `None` when another tab has the conversation `id`. Reads no file.
@@ -128,61 +130,56 @@ pub(crate) fn resume_now(hangar: &Hangar, tab_id: &str, id: &str) -> Option<Clic
             auth_source: tab.auth_source,
         },
         places: Places::current(),
+        typed: hangar.typed.clone(),
     })
 }
 
 impl Click {
-    /// The line to type, when the conversation is free. It reads the files and
-    /// the processes, and waits when the conversation was written lately: not
-    /// for the thread that draws.
-    pub(crate) fn line(self) -> Option<String> {
+    /// The session to resume and the line for it, when the conversation is
+    /// free, else what it is. It reads the files and the processes, and waits
+    /// when the conversation was written lately: not for the thread that draws.
+    pub(crate) fn line(&self) -> Result<(String, String), State> {
         let mut guard = Guard::of(&self.places, &self.binding.profile_id);
-        let Answer::Free(free) = guard.ask(&self.id) else {
-            eprintln!("{CLI}: not resuming {}: it may still run", self.id);
-            return None;
+        let answer = guard.ask(&self.id);
+        let Answer::Free(free) = answer else {
+            return Err(guard.state(&answer));
         };
-        if self.open.contains(&free.end)
-            || !resume_once::bring(&mut guard, &self.places, &self.binding, &free)
-        {
-            return None;
+        if self.open.contains(&free.end) {
+            return Err(State::Elsewhere);
         }
         if free.written.is_some() {
             thread::sleep(WATCH);
-            let answer = Guard::of(&self.places, &self.binding.profile_id).confirm(&self.id, &free);
+            let mut guard = Guard::of(&self.places, &self.binding.profile_id);
+            let answer = guard.confirm(&self.id, &free);
             if !matches!(answer, Answer::Free(_)) {
-                return None;
+                return Err(guard.state(&answer));
             }
         }
-        let line = resume_line(&free.end)?;
-        Some(self.binding.auth_source.claude_line(&line))
+        if !resume_once::bring(&mut guard, &self.places, &self.binding, &free) {
+            return Err(State::Unknown);
+        }
+        let line = resume_line(&free.end).ok_or(State::Unknown)?;
+        Ok((free.end, self.binding.auth_source.claude_line(&line)))
     }
 }
 
-/// Types the line when the conversation is free and the user has typed nothing
-/// since. `type_at_prompt` types only at an empty prompt.
-fn type_later(transport: Arc<dyn SessionTransport>, click: Click) {
-    let seq = transport.user_input_seq();
-    let _ = thread::Builder::new()
-        .name("resume later".to_owned())
-        .spawn(move || {
-            let Some(line) = click.line() else {
-                return;
-            };
-            if transport.user_input_seq() == seq {
-                type_line(transport.as_ref(), &line);
-            }
-        });
-}
-
-fn type_line(transport: &dyn SessionTransport, line: &str) {
+/// What the prompt was. `None` when the answer was lost.
+pub(crate) fn type_line(transport: &dyn SessionTransport, line: &str) -> Option<Prompt> {
     // Sent once, also when the answer is lost.
     match transport.type_at_prompt(line) {
         Ok(Prompt::Ready) => {
             transport.acknowledge_status();
             transport.scroll_to_bottom();
+            Some(Prompt::Ready)
         }
-        Ok(reason) => eprintln!("{CLI}: not typed: {reason:?}"),
-        Err(error) => eprintln!("{CLI}: typing the line: {error}"),
+        Ok(reason) => {
+            eprintln!("{CLI}: not typed: {reason:?}");
+            Some(reason)
+        }
+        Err(error) => {
+            eprintln!("{CLI}: typing the line: {error}");
+            None
+        }
     }
 }
 
@@ -442,8 +439,6 @@ pub(crate) enum Ask {
     Watch(Option<Watch>),
     /// Type a line at the prompt of this transport.
     Type(Arc<dyn SessionTransport>, String),
-    /// Ask the guard, then type at the prompt of the watched tab.
-    Later(Box<Click>),
 }
 
 /// How often the prompt of the shown tab is asked about.
@@ -472,12 +467,8 @@ pub(crate) fn start_worker(
                 };
                 match next {
                     Ok(Ask::Watch(next)) => watch = next,
-                    Ok(Ask::Type(transport, line)) => type_line(transport.as_ref(), &line),
-                    Ok(Ask::Later(click)) => {
-                        // The button is on the tab that is watched.
-                        if let Some(watch) = watch.as_ref().filter(|w| w.tab_id == click.tab_id) {
-                            type_later(Arc::clone(&watch.transport), *click);
-                        }
+                    Ok(Ask::Type(transport, line)) => {
+                        type_line(transport.as_ref(), &line);
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,

@@ -1,0 +1,703 @@
+//! The notice in a tab whose conversation was not resumed, and what its
+//! buttons do (docs/rename.md 5.1).
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use surface::{Align, Color, Length, Node, Role, Style, TextSpan};
+use surface_app::{CursorStyle, View};
+use surface_material::MaterialSymbol;
+use weave_desktop::{action, Action, Sender};
+use weave_surface::desktop::{BannerSeverity, BannerView};
+
+use crate::claude_session::is_valid_session_id;
+use crate::live::SessionId;
+use crate::look::UI_FONT_FAMILY;
+use crate::names::APP;
+use crate::profiles::{Binding, DEFAULT};
+use crate::resume_guard::{Answer, Guard, Places, Why};
+use crate::sessions::Sessions;
+use crate::start_claude::{resume_line, Click};
+use crate::start_claude_view::reason;
+use crate::terminal::Prompt;
+use crate::transport::SessionTransport;
+use crate::view::{banner_inset, group, icon_button_colored, medium, pad, type_style, V};
+use crate::{Hangar, Program, Session, Shared, Ui};
+
+/// What is known of the conversation of a notice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    /// A background job of Claude Code has it: the id of the job, and the
+    /// configuration folder it was found in.
+    Job {
+        job: String,
+        config: PathBuf,
+    },
+    /// Another process or another tab has it.
+    Elsewhere,
+    Unknown,
+    /// Nothing has it: it can be resumed.
+    Free,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Notice {
+    /// The conversation.
+    pub id: String,
+    pub state: State,
+    /// What the user can run, as it is shown and copied.
+    pub command: Option<String>,
+    pub checking: bool,
+    /// The time of the last check, when it changed nothing.
+    pub checked: Option<String>,
+    pub dismissed: bool,
+    /// "Resume" of the Inspector asked for it: the tab does not keep it.
+    pub listed: bool,
+}
+
+impl Notice {
+    pub(crate) fn new(id: &str, state: State, binding: &Binding, home: Option<&Path>) -> Self {
+        Self {
+            command: command(id, &state, binding, home),
+            id: id.to_owned(),
+            state,
+            checking: false,
+            checked: None,
+            dismissed: false,
+            listed: false,
+        }
+    }
+
+    pub(crate) fn title(&self) -> &'static str {
+        match self.state {
+            State::Job { .. } => "This tab’s Claude conversation still runs in the background",
+            State::Elsewhere => "This tab’s Claude conversation is still open somewhere else",
+            State::Unknown => "This tab’s Claude conversation was not resumed",
+            State::Free => "This tab’s Claude conversation can be resumed",
+        }
+    }
+
+    /// `off` is why "Resume" is off.
+    pub(crate) fn text(&self, off: Option<&str>) -> String {
+        let command = self.command.as_deref();
+        let mut text = match self.state {
+            State::Job { .. } => {
+                let run = command.map(|line| format!(" To open it here, run: {line}"));
+                format!(
+                    "It was not opened a second time.{}",
+                    run.unwrap_or_default()
+                )
+            }
+            State::Elsewhere => {
+                "It was not opened a second time. Close it there, then check again.".to_owned()
+            }
+            State::Unknown => {
+                let run = command
+                    .map(|line| format!(" Only if you are sure that it has ended, run: {line}"));
+                format!(
+                    "{APP} could not tell whether it still runs.{}",
+                    run.unwrap_or_default()
+                )
+            }
+            State::Free => "It no longer runs anywhere else.".to_owned(),
+        };
+        if let Some(off) = off.filter(|_| self.state == State::Free) {
+            text.push_str(&format!(" Resume is off: {off}."));
+        }
+        if let Some(time) = &self.checked {
+            text.push_str(&format!(" Last checked at {time}."));
+        }
+        text
+    }
+}
+
+/// `path` as a word that each shell expands to it, with a `~` for the home
+/// folder. The `~` is not quoted, or the shell takes it as it is.
+fn for_the_shell(path: &Path, home: Option<&Path>) -> String {
+    let below = home.and_then(|home| path.strip_prefix(home).ok());
+    let mut word = String::from(if below.is_some() { "~" } else { "" });
+    for part in below.unwrap_or(path).components() {
+        let Component::Normal(part) = part else {
+            continue;
+        };
+        let part = part.to_string_lossy();
+        let plain = |c: char| c.is_ascii_alphanumeric() || "._-+@%,".contains(c);
+        word.push('/');
+        if part.chars().all(plain) {
+            word.push_str(&part);
+        } else {
+            word.push_str(&format!("'{}'", part.replace('\'', r"'\''")));
+        }
+    }
+    word
+}
+
+/// Nothing for an id that a shell or `claude` would take for something else.
+fn command(id: &str, state: &State, binding: &Binding, home: Option<&Path>) -> Option<String> {
+    let (line, config) = match state {
+        State::Job { job, config } => {
+            let safe = is_valid_session_id(job) && !job.starts_with('-');
+            let line = safe.then(|| format!("claude attach {job}"))?;
+            (line, Some(config.clone()))
+        }
+        State::Unknown => (resume_line(id)?, home.map(|home| binding.config(home))),
+        State::Elsewhere | State::Free => return None,
+    };
+    if binding.profile_id == DEFAULT {
+        return Some(line);
+    }
+    let folder = for_the_shell(&config?, home);
+    Some(format!("CLAUDE_CONFIG_DIR={folder} {line}"))
+}
+
+impl Guard {
+    /// What `answer`, the last one of this guard, means for the notice.
+    pub(crate) fn state(&self, answer: &Answer) -> State {
+        match answer {
+            Answer::Free(_) => State::Free,
+            Answer::Unknown => State::Unknown,
+            Answer::Held => self.held_by(),
+        }
+    }
+
+    pub(crate) fn why(&self, why: Why) -> State {
+        match why {
+            Why::Held => self.held_by(),
+            Why::Unknown => State::Unknown,
+        }
+    }
+
+    fn held_by(&self) -> State {
+        match self.job.clone() {
+            Some((job, config)) => State::Job { job, config },
+            None => State::Elsewhere,
+        }
+    }
+}
+
+// ----- one conversation, one tab ------------------------------------------------
+
+/// How long a typed line needs at most until its `claude` is among the
+/// processes, where the guard sees it.
+const STARTS: Duration = Duration::from_secs(30);
+
+/// The conversations that a tab resumes just now. Two checks can both say
+/// "free" before either `claude` runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Typed(Arc<Mutex<HashMap<String, (String, Instant)>>>);
+
+impl Typed {
+    /// Reserves the conversation `end` for the tab. `false` when another tab
+    /// has it.
+    pub(crate) fn take(&self, end: &str, tab_id: &str) -> bool {
+        let mut typed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        typed.retain(|_, (_, at)| at.elapsed() < STARTS);
+        if typed.get(end).is_some_and(|(tab, _)| tab != tab_id) {
+            return false;
+        }
+        typed.insert(end.to_owned(), (tab_id.to_owned(), Instant::now()));
+        true
+    }
+
+    /// Nothing was typed.
+    pub(crate) fn release(&self, end: &str) {
+        let mut typed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        typed.remove(end);
+    }
+}
+
+// ----- what a button asks -------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Types nothing.
+    Check,
+    /// "Resume" of the notice.
+    Resume,
+    /// "Resume" of the Inspector.
+    Listed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Refused(State),
+    Free,
+    /// The line of this session was typed.
+    Typed(String),
+    NotTyped,
+}
+
+/// A press of a button, to be done off the thread that draws.
+pub(crate) struct Press {
+    kind: Kind,
+    click: Click,
+    live: Option<SessionId>,
+    transport: Option<Arc<dyn SessionTransport>>,
+    /// What the user had typed by then.
+    seq: u64,
+}
+
+pub(crate) struct Told {
+    kind: Kind,
+    tab_id: String,
+    id: String,
+    live: Option<SessionId>,
+    outcome: Outcome,
+}
+
+impl Press {
+    pub(crate) fn new(
+        kind: Kind,
+        click: Click,
+        live: Option<SessionId>,
+        transport: Option<Arc<dyn SessionTransport>>,
+    ) -> Self {
+        let seq = transport.as_ref().map_or(0, |t| t.user_input_seq());
+        Self {
+            kind,
+            click,
+            live,
+            transport,
+            seq,
+        }
+    }
+
+    /// Reads files and processes, and waits when the conversation was written
+    /// lately.
+    pub(crate) fn run(self) -> Told {
+        let outcome = match self.click.line() {
+            Err(state) => Outcome::Refused(state),
+            Ok(_) if self.kind == Kind::Check => Outcome::Free,
+            Ok((end, line)) => self.type_line(end, &line),
+        };
+        Told {
+            kind: self.kind,
+            tab_id: self.click.tab_id,
+            id: self.click.id,
+            live: self.live,
+            outcome,
+        }
+    }
+
+    fn type_line(&self, end: String, line: &str) -> Outcome {
+        let Some(transport) = self.transport.as_deref() else {
+            return Outcome::NotTyped;
+        };
+        if transport.user_input_seq() != self.seq {
+            return Outcome::NotTyped;
+        }
+        if !self.click.typed.take(&end, &self.click.tab_id) {
+            return Outcome::Refused(State::Elsewhere);
+        }
+        // Only at an empty prompt: the holder of the terminal looks.
+        match crate::start_claude::type_line(transport, line) {
+            Some(Prompt::Ready) => Outcome::Typed(end),
+            Some(_) => {
+                self.click.typed.release(&end);
+                Outcome::NotTyped
+            }
+            // The answer was lost, so it may be typed.
+            None => Outcome::NotTyped,
+        }
+    }
+}
+
+impl Hangar {
+    fn tab(&self, tab_id: &str) -> Option<(&crate::ProfileState, &Session)> {
+        self.profiles.iter().find_map(|desk| {
+            let mut tabs = desk.workspaces.iter().flat_map(|w| &w.sessions);
+            Some((desk, tabs.find(|tab| tab.tab_id == tab_id)?))
+        })
+    }
+
+    /// The notice of the tab, as long as the tab keeps its conversation.
+    pub(crate) fn notice(&self, tab_id: &str) -> Option<&Notice> {
+        let notice = self.notices.get(tab_id)?;
+        let (_, tab) = self.tab(tab_id)?;
+        let id = Some(notice.id.as_str());
+        let keeps = tab.waiting_claude_session_id.as_deref() == id
+            || tab.claude_session_id.as_deref() == id && tab.resume_pending;
+        (notice.listed || keeps).then_some(notice)
+    }
+
+    /// The conversation that the tab `tab_id` did not resume, and why, as long
+    /// as the tab keeps it.
+    pub(crate) fn not_resumed(&self, tab_id: &str) -> Option<(&str, Why)> {
+        let notice = self.notice(tab_id).filter(|notice| !notice.listed)?;
+        let why = match notice.state {
+            State::Job { .. } | State::Elsewhere => Why::Held,
+            State::Unknown => Why::Unknown,
+            State::Free => return None,
+        };
+        Some((&notice.id, why))
+    }
+
+    /// Notes that the tab did not resume `id`.
+    pub(crate) fn note(&mut self, tab_id: &str, id: &str, state: State, binding: &Binding) {
+        let home = Places::current().home;
+        let notice = Notice::new(id, state, binding, home.as_deref());
+        self.notices.insert(tab_id.to_owned(), notice);
+    }
+
+    /// What a press in the tab asks about. The tabs that have a conversation
+    /// count, and not those that wait for one: each of them may get it.
+    pub(crate) fn click(&self, tab_id: &str, id: &str) -> Option<Click> {
+        let (desk, tab) = self.tab(tab_id)?;
+        let mut binding = desk.profile.binding();
+        binding.auth_source = tab.auth_source;
+        let open = self
+            .profiles
+            .iter()
+            .flat_map(|desk| &desk.workspaces)
+            .flat_map(|workspace| &workspace.sessions)
+            .filter(|tab| tab.tab_id != tab_id)
+            .filter_map(|tab| tab.claude_session_id.clone())
+            .collect();
+        Some(Click {
+            tab_id: tab_id.to_owned(),
+            id: id.to_owned(),
+            open,
+            binding,
+            places: Places::current(),
+            typed: self.typed.clone(),
+        })
+    }
+
+    /// Asks the guard again about the conversation of the notice, and types
+    /// nothing. `false` when there is nothing to ask about.
+    pub(crate) fn check_again(&mut self, tab_id: &str, sessions: &Sessions) -> bool {
+        self.press(Kind::Check, tab_id, sessions)
+    }
+
+    /// Asks the guard again, and types the line at the empty prompt.
+    pub(crate) fn resume_again(&mut self, tab_id: &str, sessions: &Sessions) -> bool {
+        self.press(Kind::Resume, tab_id, sessions)
+    }
+
+    fn press(&mut self, kind: Kind, tab_id: &str, sessions: &Sessions) -> bool {
+        let Some(notice) = self.notice(tab_id).filter(|notice| !notice.checking) else {
+            return false;
+        };
+        let id = notice.id.clone();
+        if let Some(notice) = self.notices.get_mut(tab_id) {
+            notice.checking = true;
+        }
+        self.ask(kind, tab_id, &id, sessions);
+        true
+    }
+
+    /// Asks about a conversation of which nothing is known yet: its notice
+    /// comes with the answer.
+    pub(crate) fn check_first(&mut self, tab_id: &str, id: &str, sessions: &Sessions) {
+        self.ask(Kind::Check, tab_id, id, sessions);
+    }
+
+    /// "Resume" of the Inspector.
+    pub(crate) fn resume_listed(&mut self, tab_id: &str, id: &str, sessions: &Sessions) {
+        match crate::start_claude::resume_now(self, tab_id, id) {
+            Some(click) => self.run(Kind::Listed, click, sessions),
+            // Another tab has opened it since the list was made.
+            None => {
+                let live = self.tab(tab_id).and_then(|(_, tab)| tab.live);
+                self.told(Told {
+                    kind: Kind::Listed,
+                    tab_id: tab_id.to_owned(),
+                    id: id.to_owned(),
+                    live,
+                    outcome: Outcome::Refused(State::Elsewhere),
+                });
+            }
+        }
+    }
+
+    fn ask(&mut self, kind: Kind, tab_id: &str, id: &str, sessions: &Sessions) {
+        if let Some(click) = self.click(tab_id, id) {
+            self.run(kind, click, sessions);
+        }
+    }
+
+    fn run(&mut self, kind: Kind, click: Click, sessions: &Sessions) {
+        let live = self.tab(&click.tab_id).and_then(|(_, tab)| tab.live);
+        let transport = live.and_then(|id| Some(sessions.live(id)?.transport().clone()));
+        let press = Press::new(kind, click, live, transport);
+        match self.notice_tx.clone() {
+            Some(tx) => {
+                std::thread::spawn(move || tx.send(press.run()));
+            }
+            // Only a window has a thread to come back to.
+            None => {
+                let told = press.run();
+                self.told(told);
+            }
+        }
+    }
+
+    /// Takes the answer to a press. Only a line that was typed changes the tab.
+    pub(crate) fn told(&mut self, told: Told) {
+        let Some((desk, tab)) = self.tab(&told.tab_id) else {
+            return;
+        };
+        let mut binding = desk.profile.binding();
+        binding.auth_source = tab.auth_source;
+        let Told {
+            kind,
+            tab_id,
+            id,
+            live,
+            outcome,
+        } = told;
+        if tab.live != live {
+            // The shell was started again since.
+            if let Some(notice) = self.notices.get_mut(&tab_id) {
+                notice.checking = false;
+            }
+            return;
+        }
+        let known = self.notices.get(&tab_id).filter(|notice| notice.id == id);
+        let listed = known.map_or(kind == Kind::Listed, |notice| notice.listed);
+        let before = known.map(|notice| notice.state.clone());
+        let state = match outcome {
+            Outcome::Refused(state) => state,
+            Outcome::Free => State::Free,
+            Outcome::Typed(end) => {
+                self.notices.remove(&tab_id);
+                if kind == Kind::Resume && !listed {
+                    self.resumes(&tab_id, &id, end);
+                }
+                return;
+            }
+            Outcome::NotTyped => {
+                if let Some(notice) = self.notices.get_mut(&tab_id) {
+                    notice.checking = false;
+                }
+                return;
+            }
+        };
+        let same = kind == Kind::Check && before.as_ref() == Some(&state) && state != State::Free;
+        self.note(&tab_id, &id, state, &binding);
+        if let Some(notice) = self.notices.get_mut(&tab_id) {
+            notice.listed = listed;
+            notice.checked = same.then(clock);
+        }
+    }
+
+    /// The tab resumes the session `end` of the conversation `id`.
+    fn resumes(&mut self, tab_id: &str, id: &str, end: String) {
+        let tab = self
+            .profiles
+            .iter_mut()
+            .flat_map(|desk| &mut desk.workspaces)
+            .flat_map(|workspace| &mut workspace.sessions)
+            .find(|tab| tab.tab_id == tab_id);
+        let Some(tab) = tab else { return };
+        // A second conversation of the tab waits on.
+        let other = [&tab.claude_session_id, &tab.waiting_claude_session_id]
+            .into_iter()
+            .flatten()
+            .find(|other| *other != id)
+            .cloned();
+        tab.waiting_claude_session_id = Some(other.unwrap_or_else(|| end.clone()));
+        tab.claude_session_id = Some(end);
+        tab.program = Program::Claude;
+        tab.resume_pending = true;
+    }
+}
+
+/// The time of day.
+fn clock() -> String {
+    // SAFETY: an all-zero `tm` is valid, and both pointers are to locals.
+    let tm = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        tm
+    };
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
+// ----- the bar ------------------------------------------------------------------
+
+/// The buttons of the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Button {
+    Copy,
+    Check,
+    Resume,
+    Dismiss,
+}
+
+/// The approved bar. `BannerView` gives its box, but its text never gives up
+/// width: a long command would push the buttons out of the window. So what is in
+/// the box is laid out here.
+pub(crate) fn bar(notice: &Notice, off: Option<&str>, on: &dyn Fn(Button) -> Action) -> V {
+    let theme = crate::dialog::theme();
+    let colors = &theme.colors;
+    let (severity, symbol, ink, action) = if notice.state == State::Unknown {
+        let ink = colors.on_tertiary_container;
+        (BannerSeverity::Warning, MaterialSymbol::Warning, ink, ink)
+    } else {
+        let ink = colors.on_secondary_container;
+        (
+            BannerSeverity::Info,
+            MaterialSymbol::Info,
+            ink,
+            colors.primary,
+        )
+    };
+    let mut buttons = Vec::new();
+    if notice.command.is_some() {
+        let press = Some(on(Button::Copy));
+        buttons.push(button("resume-copy", "Copy command", action, press));
+    }
+    buttons.push(match (notice.checking, &notice.state) {
+        (true, _) => button("resume-check", "Checking…", action, None),
+        (false, State::Free) => {
+            let press = off.is_none().then(|| on(Button::Resume));
+            button("resume-now", "Resume", action, press)
+        }
+        (false, _) => {
+            let press = Some(on(Button::Check));
+            button("resume-check", "Check again", action, press)
+        }
+    });
+    buttons.push(
+        icon_button_colored(
+            "resume-notice-dismiss",
+            "Dismiss notice",
+            32.,
+            MaterialSymbol::Close,
+            ink,
+        )
+        .on_press(on(Button::Dismiss)),
+    );
+    let text = notice.text(off);
+    let copy = View::new(
+        Node::new(Role::Group, "").styled(Style::column().width(Length::Px(200.)).grow(1.).gap(2.)),
+    )
+    .children([
+        medium(notice.title(), 14., ink),
+        View::new(
+            Node::new(Role::Status, text.as_str())
+                .text_spans(spans(&text, notice.command.as_deref()))
+                .styled(type_style(14., ink, UI_FONT_FAMILY)),
+        ),
+    ]);
+    BannerView::new("resume-notice", &text)
+        .title(notice.title())
+        .severity(severity)
+        .build(theme)
+        .children([
+            crate::view::symbol("resume-notice-icon", symbol, ink),
+            // In a very narrow window the buttons go below the text.
+            View::new(
+                Node::new(Role::Group, "")
+                    .styled(
+                        Style::row()
+                            .align(Align::Center)
+                            .gap(12.)
+                            .grow(1.)
+                            .wrap(true),
+                    )
+                    .shrink_to_fit_width(),
+            )
+            .children([
+                copy,
+                group("", Style::row().align(Align::Center).gap(4.), buttons),
+            ]),
+        ])
+}
+
+/// The command stands out, as it is typed.
+fn spans(text: &str, command: Option<&str>) -> Vec<TextSpan> {
+    let parts = command.and_then(|command| {
+        let (before, after) = text.split_once(command)?;
+        Some([
+            TextSpan::new(before),
+            TextSpan::new(command).monospace(),
+            TextSpan::new(after),
+        ])
+    });
+    match parts {
+        Some(parts) => parts
+            .into_iter()
+            .filter(|span| !span.text.is_empty())
+            .collect(),
+        None => vec![TextSpan::new(text)],
+    }
+}
+
+/// A text button. Without `press` it is off.
+fn button(id: &str, label: &str, color: Color, press: Option<Action>) -> V {
+    let ink = if press.is_some() {
+        color
+    } else {
+        let Color(r, g, b, _) = color;
+        Color(r, g, b, 128)
+    };
+    let node = Node::new(Role::Button, label)
+        .id(id)
+        .disabled(press.is_none())
+        .styled(
+            Style::row()
+                .height(Length::Px(32.))
+                .radius(16.)
+                .align(Align::Center)
+                .state_layer(ink),
+        );
+    let view = View::new(node).children([pad(10.), medium(label, 13., ink), pad(10.)]);
+    match press {
+        Some(press) => view.cursor(CursorStyle::Pointer).on_press(press),
+        None => view,
+    }
+}
+
+/// The notice above the terminal of the tab.
+pub(crate) fn view(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> Option<[V; 2]> {
+    let notice = app
+        .notice(&session.tab_id)
+        .filter(|notice| !notice.dismissed)?;
+    let sessions = ui.as_ref()?;
+    let off = if session.program == Program::Shell {
+        let facts = app.shell_panel.facts.get(&session.tab_id);
+        reason(facts.map_or(Prompt::Unsure, |facts| facts.prompt))
+    } else {
+        reason(Prompt::Busy)
+    };
+    let on = |button: Button| {
+        let (sessions, tab_id) = (Rc::clone(sessions), session.tab_id.clone());
+        let live = session.live;
+        let command = notice.command.clone();
+        action(move || {
+            match button {
+                Button::Copy => {
+                    if let Some(command) = &command {
+                        sessions.copy_text(command);
+                    }
+                }
+                Button::Check => state.1.update(|h| {
+                    h.check_again(&tab_id, &sessions);
+                }),
+                Button::Resume => state.1.update(|h| {
+                    h.resume_again(&tab_id, &sessions);
+                }),
+                Button::Dismiss => state.1.update(|h| {
+                    if let Some(notice) = h.notices.get_mut(&tab_id) {
+                        notice.dismissed = true;
+                    }
+                }),
+            }
+            sessions.focus(live);
+        })
+    };
+    Some(banner_inset(bar(notice, off, &on)))
+}
+
+/// Where the answers of the presses come from.
+pub(crate) type Answers = Sender<Told>;
+
+#[cfg(test)]
+#[path = "resume_notice_tests.rs"]
+mod tests;

@@ -154,6 +154,9 @@ pub(crate) struct Guard {
     lookup: Lookup,
     transcripts: Transcripts,
     holders_gone: Option<SystemTime>,
+    /// After the answer "held": the background job that has it, and its
+    /// configuration folder. `None` is another process.
+    pub(crate) job: Option<(String, PathBuf)>,
 }
 
 /// Finds the transcripts, and says when that cannot be done.
@@ -335,6 +338,7 @@ impl Guard {
             },
             transcripts: Transcripts::default(),
             holders_gone: None,
+            job: None,
         }
     }
 
@@ -362,6 +366,7 @@ impl Guard {
     }
 
     pub(crate) fn ask(&mut self, id: &str) -> Answer {
+        self.job = None;
         self.look(id).unwrap_or(Answer::Unknown)
     }
 
@@ -376,19 +381,27 @@ impl Guard {
         }
         let chain = self.chain(id, true)?;
         let in_chain = |from: &str| chain.iter().any(|id| names(from, id));
-        for (_, process) in &living {
+        for (at, process) in &living {
+            // An older version may write no id: then it is not said which.
+            let job = process.job.clone().unwrap_or_default();
+            let job = process
+                .background
+                .then(|| (job, self.lookup.configs[*at].clone()));
             if chain.contains(&process.id) {
+                self.job = job;
                 return Some(Answer::Held);
             }
             // A job that was started from the chain.
             if process.background
                 && opened_session(&self.args(process.pid)).is_some_and(|from| in_chain(&from))
             {
+                self.job = job;
                 return Some(Answer::Held);
             }
             // The conversation went on from a process to the asked one.
             let own = self.chain(&process.id, false);
             if own.is_some_and(|own| own.iter().any(|other| other == id)) {
+                self.job = job;
                 return Some(Answer::Held);
             }
         }

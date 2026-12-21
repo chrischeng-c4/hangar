@@ -57,6 +57,7 @@ mod restart;
 mod restart_claude;
 mod restart_window;
 pub mod resume_guard;
+pub(crate) mod resume_notice;
 mod resume_once;
 use profiles::{AuthSource, Binding, ProfileState};
 mod process_page;
@@ -1103,7 +1104,10 @@ pub struct Hangar {
     /// What waits for its transcript to be watched, without a window thread.
     pub(crate) pending_resume: Vec<resume_once::Pending>,
     /// Why a tab did not resume its conversation, by tab id. For this run.
-    pub(crate) not_resumed: std::collections::HashMap<String, (String, resume_guard::Why)>,
+    pub(crate) notices: std::collections::HashMap<String, resume_notice::Notice>,
+    /// The conversations that a tab resumes just now.
+    pub(crate) typed: resume_notice::Typed,
+    pub(crate) notice_tx: Option<resume_notice::Answers>,
     /// The custom profiles that were seen signed in.
     pub(crate) signed_in: std::collections::HashSet<String>,
     /// Where what was watched comes back to the window.
@@ -1226,7 +1230,9 @@ impl Hangar {
             rush_query: 0,
             rush_results: None,
             pending_resume: Vec::new(),
-            not_resumed: Default::default(),
+            notices: Default::default(),
+            typed: Default::default(),
+            notice_tx: None,
             signed_in: Default::default(),
             resume_tx: None,
             sign_in_tx: None,
@@ -2333,6 +2339,9 @@ impl Hangar {
             .filter_map(|session| session.claude_session_id.clone())
             .collect();
         let mut pending = Vec::new();
+        // What the notices of the tabs say, and what is asked about later.
+        let mut notes = Vec::new();
+        let mut later = Vec::new();
         for (pi, desk) in self.profiles.iter_mut().enumerate() {
             let selected_ws = desk.selected;
             let mut binding = desk.profile.binding();
@@ -2358,16 +2367,17 @@ impl Hangar {
                             waiting.filter(|id| Some(*id) != session.claude_session_id.as_ref())
                         {
                             if let Some(guard) = guards.get_mut(&binding.profile_id) {
-                                let why = match guard.ask(id) {
-                                    resume_guard::Answer::Free(_) => None,
-                                    resume_guard::Answer::Held => Some(resume_guard::Why::Held),
-                                    resume_guard::Answer::Unknown => {
-                                        Some(resume_guard::Why::Unknown)
+                                let answer = guard.ask(id);
+                                let (tab, id) = (session.tab_id.clone(), id.clone());
+                                match &answer {
+                                    // It has to be watched first.
+                                    resume_guard::Answer::Free(free) if free.written.is_some() => {
+                                        later.push((tab, id));
                                     }
-                                };
-                                if let Some(why) = why {
-                                    let kept = (id.clone(), why);
-                                    self.not_resumed.insert(session.tab_id.clone(), kept);
+                                    answer => {
+                                        let state = guard.state(answer);
+                                        notes.push((tab, id, state, binding.clone()));
+                                    }
                                 }
                             }
                         }
@@ -2392,15 +2402,16 @@ impl Hangar {
                             }
                             Ok((saved, _)) => {
                                 resume_once::keep(session, &saved);
-                                Err(Some((saved, resume_guard::Why::Unknown)))
+                                Err(Some((saved, resume_notice::State::Unknown)))
                             }
-                            Err(kept) => Err(kept),
+                            Err(kept) => Err(kept.map(|(saved, why)| (saved, guard.why(why)))),
                         };
                         match kept {
                             Ok(resumed) => Some(resumed),
                             Err(kept) => {
-                                if let Some(kept) = kept {
-                                    self.not_resumed.insert(session.tab_id.clone(), kept);
+                                if let Some((saved, state)) = kept {
+                                    let tab = session.tab_id.clone();
+                                    notes.push((tab, saved, state, binding.clone()));
                                 }
                                 None
                             }
@@ -2436,7 +2447,6 @@ impl Hangar {
                                     places: places.clone(),
                                     input_seq: live.transport().user_input_seq(),
                                     seen: session.claude_session_id.clone(),
-                                    at_prompt: false,
                                     look: resume_once::Look::Again { saved, free },
                                 });
                             }
@@ -2449,6 +2459,12 @@ impl Hangar {
                     }
                 }
             }
+        }
+        for (tab, id, state, binding) in notes {
+            self.note(&tab, &id, state, &binding);
+        }
+        for (tab, id) in later {
+            self.check_first(&tab, &id, sessions);
         }
         self.watch_for_writers(pending);
     }
@@ -2681,6 +2697,18 @@ impl Hangar {
                 self.takes_up_waiting(&self.workspaces[ws_idx].sessions[tab_idx], detected_claude);
             if !taken_up {
                 self.ask_sign_in(ws_idx, tab_idx, detected_claude);
+            }
+            // The id of a profile that is not signed in stays, and the
+            // conversation is in the tab all the same.
+            let tab_id = &self.workspaces[ws_idx].sessions[tab_idx].tab_id;
+            if let Some(notice) = self.notices.get(tab_id) {
+                let shows = detected_claude.is_some_and(|info| info.id == notice.id)
+                    || self
+                        .shows_waiting(&self.workspaces[ws_idx].sessions[tab_idx], detected_claude);
+                if taken_up || shows {
+                    let tab_id = tab_id.clone();
+                    self.notices.remove(&tab_id);
+                }
             }
             let ws = &mut self.workspaces[ws_idx];
             let session = &mut ws.sessions[tab_idx];
@@ -3349,6 +3377,8 @@ fn window(
         hangar.panel.tx = Some(profile_tx);
         let (resume_tx, watched) = cx.channel();
         hangar.resume_tx = Some(resume_tx);
+        let (notice_tx, noticed) = cx.channel();
+        hangar.notice_tx = Some(notice_tx);
         let (sign_in_tx, signed_in) = cx.channel();
         hangar.sign_in_tx = Some(sign_in_tx);
         hangar.hive_link = hive_link;
@@ -3370,6 +3400,7 @@ fn window(
         cx.receive(watched, move |found| {
             set_state.update(|h| h.resume_confirmed(found, &resume_sessions));
         });
+        cx.receive(noticed, move |told| set_state.update(|h| h.told(told)));
         cx.receive(signed_in, move |(profile, ok): (String, bool)| {
             set_state.update(|h| h.signed_in_answer(profile, ok));
         });
@@ -4775,7 +4806,6 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
                         places: resume_guard::Places::current(),
                         input_seq: live.transport().user_input_seq(),
                         seen: s.claude_session_id.clone(),
-                        at_prompt: false,
                         look: resume_once::Look::First {
                             tab: Box::new(s.clone()),
                             held,

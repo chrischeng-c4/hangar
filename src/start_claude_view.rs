@@ -17,14 +17,14 @@ use crate::look::{
     ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY, SECONDARY_CONTAINER,
     SURFACE_HIGH, SURFACE_LOWEST, WAITING, WARNING_CONTAINER,
 };
+use crate::resume_notice::State;
 use crate::sessions::{Sessions, Tab};
 use crate::start_claude::{
-    clean, open_elsewhere, propose, resume_now, start_line, start_worker, Ask, Click, Facts,
-    Recent, Watch,
+    clean, open_elsewhere, propose, start_line, start_worker, Ask, Facts, Recent, Watch,
 };
 use crate::terminal::Prompt;
 use crate::view::{group, inline, medium, mono, symbol, tab_of, text, type_style, V};
-use crate::{Hangar, Program, Session, Shared, Ui};
+use crate::{Hangar, Program, Session, Shared, Ui, Workspace};
 use weave_desktop::{action, Setup};
 use weave_reactive::{effect, ReadSignal, WriteSignal};
 
@@ -35,7 +35,7 @@ const ON_PRIMARY: Color = Color::rgb(0x04, 0x12, 0x1a);
 const CARD_INNER: f32 = 288. - 2. * 14.;
 
 /// Why the button is off.
-fn reason(prompt: Prompt) -> Option<&'static str> {
+pub(crate) fn reason(prompt: Prompt) -> Option<&'static str> {
     Some(match prompt {
         Prompt::Ready => return None,
         Prompt::NoMark => "this shell does not mark the end of its prompt",
@@ -83,26 +83,19 @@ fn typing(
         }))
 }
 
-/// As [`typing`], for a line that the thread makes: it asks the guard first.
-fn resuming(
-    button: V,
-    off: bool,
-    asked: impl Fn() -> Option<Box<Click>> + 'static,
-    session: &Session,
-    app: &Hangar,
-    ui: &Ui,
-) -> V {
-    let parts = (ui.clone(), session.live, app.shell_panel.ask.clone());
-    let (false, (Some(sessions), Some(id), Some(ask))) = (off, parts) else {
+/// Makes `button` resume `listed`. The guard is asked first, and a refusal
+/// shows the notice in the tab.
+fn resuming(button: V, off: bool, listed: &str, session: &Session, state: Shared, ui: &Ui) -> V {
+    let (false, (Some(sessions), Some(id))) = (off, (ui.clone(), session.live)) else {
         return button;
     };
+    let (tab, listed) = (session.tab_id.clone(), listed.to_owned());
     button
         .cursor(CursorStyle::Pointer)
         .on_press(action(move || {
-            let Some(click) = asked() else {
-                return;
-            };
-            let _ = ask.send(Ask::Later(click));
+            state
+                .1
+                .update(|hangar| hangar.resume_listed(&tab, &listed, &sessions));
             sessions.focus(Some(id));
         }))
 }
@@ -385,13 +378,7 @@ fn recent(app: &Hangar, session: &Session, state: Shared, ui: &Ui) -> Option<V> 
                 ),
         )
         .children([medium("Resume", 12., color)]);
-        let (tab, id) = (session.tab_id.clone(), id.clone());
-        // Another tab may have opened the session since the list was made.
-        let asked = move || {
-            let click = state.0.with(|hangar| resume_now(hangar, &tab, &id));
-            click.map(Box::new)
-        };
-        let button = resuming(button, off.is_some(), asked, session, app, ui);
+        let button = resuming(button, off.is_some(), id, session, state, ui);
         let label = group(
             "",
             Style::row().grow(1.).clip(true),
@@ -443,8 +430,17 @@ pub(crate) fn watch(
     let watched = RefCell::new(None::<Watch>);
     effect(move || {
         let shown = state.with(|hangar| {
+            // "Resume" of the notice needs the prompt too.
+            let noticed = || {
+                hangar.current().and_then(Workspace::current).filter(|tab| {
+                    hangar
+                        .notice(&tab.tab_id)
+                        .is_some_and(|notice| notice.state == State::Free)
+                })
+            };
             let session = hangar
                 .inspected()
+                .or_else(noticed)
                 .filter(|s| s.program == Program::Shell && s.exit.is_none())?;
             let open = open_elsewhere(hangar, &session.tab_id);
             // `Default` uses the worker's folder.
