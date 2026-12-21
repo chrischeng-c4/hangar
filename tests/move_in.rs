@@ -3846,3 +3846,185 @@ fn a_restore_that_cannot_merge_says_which_file_was_kept() {
     };
     assert!(reason.contains("workspaces.json.hangar-"), "{reason}");
 }
+
+// ----- what the two commands say ----------------------------------------------
+
+/// Answers a question late, so that the clock is in another second.
+struct Late<'a>(&'a [u8]);
+
+impl io::Read for Late<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl BufRead for Late<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        std::thread::sleep(Duration::from_millis(1100));
+        Ok(self.0)
+    }
+    fn consume(&mut self, amount: usize) {
+        self.0.consume(amount);
+    }
+}
+
+/// Exit code, output and errors of `move-in` with an answer.
+fn say_move_in(mover: &mut Mover, yes: bool, input: &mut impl BufRead) -> (i32, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = hangar::cli::move_in_with(mover, yes, input, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+fn say_move_back(mover: &mut Mover) -> (i32, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = hangar::cli::move_back_with(mover, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// The files of Rusterm that `move-in` set aside.
+fn set_aside_by_move_in(sim: &Sim) -> Vec<PathBuf> {
+    fs::read_dir(sim.data())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(".before-move-"))
+        })
+        .collect()
+}
+
+const OWN: &str = "{\"version\":2,\"selected\":0,\"workspaces\":[]}";
+
+#[test]
+fn move_in_asks_with_the_name_that_the_file_then_gets() {
+    let sim = Sim::new();
+    write(&sim.new_file(), OWN);
+    let (code, out, err) = say_move_in(&mut sim.mover(), false, &mut Late(b"y\n"));
+    assert_eq!((code, err.as_str()), (0, ""));
+    let kept = set_aside_by_move_in(&sim);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let app = names::APP;
+    assert_eq!(
+        out,
+        format!(
+            "{app}'s own tabs are not merged. Its file is set aside as {}, not deleted.\n\
+             Move in now? [y/N] Open {app} to move your tabs.\n",
+            kept[0].display()
+        )
+    );
+    assert_eq!(fs::read_to_string(&kept[0]).unwrap(), OWN);
+    assert!(!sim.new_file().exists());
+}
+
+#[test]
+fn move_in_asks_with_a_name_that_is_not_taken() {
+    let sim = Sim::new();
+    write(&sim.new_file(), OWN);
+    // Each second of the next minute has a file from an earlier `move-in`.
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for second in now..now + 60 {
+        write(
+            &sim.data()
+                .join(format!("workspaces.json.before-move-{second}")),
+            "earlier",
+        );
+    }
+    let (code, out, _) = say_move_in(&mut sim.mover(), false, &mut &b"y\n"[..]);
+    assert_eq!(code, 0);
+    let kept: Vec<_> = set_aside_by_move_in(&sim)
+        .into_iter()
+        .filter(|path| fs::read_to_string(path).unwrap() == OWN)
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(
+        out.contains(&format!("set aside as {}, not deleted.", kept[0].display())),
+        "{out}"
+    );
+}
+
+#[test]
+fn move_in_that_is_not_confirmed_changes_nothing() {
+    for answer in ["n\n", "\n", ""] {
+        let sim = Sim::new();
+        write(&sim.new_file(), OWN);
+        let (code, out, err) = say_move_in(&mut sim.mover(), false, &mut answer.as_bytes());
+        assert_eq!(code, 1);
+        assert!(out.ends_with("Move in now? [y/N] "), "{out}");
+        assert_eq!(
+            err,
+            format!("{} move-in: nothing was changed.\n", names::CLI)
+        );
+        assert_eq!(fs::read_to_string(sim.new_file()).unwrap(), OWN);
+        assert!(set_aside_by_move_in(&sim).is_empty());
+    }
+}
+
+#[test]
+fn the_way_back_says_where_a_file_that_was_not_merged_is() {
+    let sim = with_two_profiles();
+    moved(&drive(&mut sim.mover()));
+    let theirs = not_mergeable(&sim);
+    write(&sim.old_file(), &theirs);
+    let (code, out, err) = say_move_back(&mut sim.mover());
+    assert_eq!((code, err.as_str()), (0, ""));
+    let line = out.lines().nth(1).expect("a second line");
+    let kept = line
+        .strip_prefix(&format!(
+            "{}'s tab file could not be merged. It is kept as ",
+            names::OLD.app
+        ))
+        .and_then(|rest| rest.strip_suffix('.'))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(fs::read(kept).unwrap(), theirs);
+}
+
+#[test]
+fn the_way_back_names_the_command_that_ends_the_conversations() {
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    let id = conversation(1);
+    sim.world()
+        .add(made(904), 1, &["/usr/local/bin/claude", "--resume", &id]);
+    let (code, out, err) = say_move_back(&mut sim.mover());
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err.lines().nth(1),
+        Some(
+            format!(
+                "To use {} again, first end them: run claude agents.",
+                names::OLD.app
+            )
+            .as_str()
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_running_rusterm_is_said_with_one_text() {
+    let text = format!("{} is still running. Quit it first.", names::APP);
+    let sim = Sim::new();
+    // Another one holds the lock.
+    let _first = sim.mover();
+    let busy = Mover::open(sim.env()).err().expect("the lock is held");
+    assert!(matches!(busy, OpenError::Busy { .. }));
+    assert_eq!(hangar::cli::open_refusal(&busy), text);
+    // The background program answers.
+    let sim = Sim::new();
+    let _held = UnixListener::bind(sim.env().daemon_socket).unwrap();
+    let (code, _, err) = say_move_in(&mut sim.mover(), true, &mut io::empty());
+    assert_eq!(code, 1);
+    assert_eq!(err, format!("{} move-in: {text}\n", names::CLI));
+}
