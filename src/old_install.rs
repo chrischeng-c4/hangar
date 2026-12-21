@@ -1137,3 +1137,13 @@ impl Processes for MacProcesses {
         Some(std::ffi::OsString::from_vec(buffer).into())
     }
 }
+
+/// The variables of a tab of the old app. A start from such a tab with `open`
+/// inherits them, and they would name the old socket.
+pub fn inherited(
+    _names: impl IntoIterator<Item = std::ffi::OsString>,
+    _current: &Names,
+    _old: &Names,
+) -> Vec<std::ffi::OsString> {
+    vec!["?".into()]
+}

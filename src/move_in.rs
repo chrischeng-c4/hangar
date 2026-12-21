@@ -181,6 +181,37 @@ pub struct Confirmation {
     pub unsure: Vec<String>,
     /// Why nothing could be checked.
     pub unchecked: Option<String>,
+    /// The tabs of the copy with a saved conversation, and those without one.
+    pub resumable: usize,
+    pub others: usize,
+    /// Tabs whose conversation runs in the background.
+    pub background: Vec<String>,
+}
+
+/// What is still due after the commit (5.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum After {
+    /// The import of rush's records, then rustermd.
+    Service,
+    /// A new start that opens the tabs.
+    Tabs,
+    /// "Your tabs are now in Rusterm".
+    Report,
+}
+
+/// What a screen says beside its own values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Around {
+    /// The tabs that run in the old app. `None` when it does not answer.
+    pub running: Option<usize>,
+    /// The tabs that the move stops or stopped.
+    pub moving: usize,
+    /// The saved tabs with a conversation, and those without one.
+    pub resumable: usize,
+    pub others: usize,
+    /// The old background program was asked for so many seconds in vain.
+    pub unanswered: Option<u64>,
 }
 
 /// One value for each approved screen.
@@ -794,6 +825,49 @@ impl Mover {
         state.rush_left = None;
         state.rush_source = None;
         self.save(&state)
+    }
+
+    /// Whether a start has to show the window of the move.
+    pub fn needs_window(&self) -> bool {
+        false
+    }
+
+    pub fn around(&self) -> Around {
+        Around::default()
+    }
+
+    /// Why `move_back` would refuse now.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of `move_back`.
+    pub fn way_back(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// The name of the profile `id` in the old file.
+    pub fn profile_name(&self, _id: &str) -> Option<String> {
+        None
+    }
+
+    pub fn after(&self) -> Option<After> {
+        None
+    }
+
+    /// # Errors
+    ///
+    /// `move.json` cannot be written.
+    pub fn set_after(&mut self, _after: Option<After>) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// "Start without them": an empty file of Rusterm.
+    ///
+    /// # Errors
+    ///
+    /// The file exists or cannot be written.
+    pub fn start_without(&mut self) -> io::Result<()> {
+        Ok(())
     }
 
     /// The conversations of the moved tabs, after [`Screen::Moved`].
@@ -1565,6 +1639,7 @@ impl Mover {
             no_id: checked.no_id,
             unsure: checked.unsure,
             unchecked: checked.unchecked,
+            ..Confirmation::default()
         }))
     }
 

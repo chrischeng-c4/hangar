@@ -37,7 +37,7 @@ mod live;
 mod look;
 pub mod mcp;
 pub mod move_in;
-mod move_view;
+pub mod move_view;
 #[cfg(test)]
 mod move_view_tests;
 pub mod names;
@@ -1126,6 +1126,10 @@ pub struct Hangar {
     pub(crate) restart_ask: Option<stop_check::Ask>,
     /// Why the last restart did not finish, until the user dismisses it.
     pub(crate) restart_error: Option<String>,
+    /// The report of the move, until the user presses "Show my tabs".
+    pub(crate) arrived: Option<move_view::Arrived>,
+    /// When the old tabs ended, for the first resume after the move.
+    pub(crate) holders_gone: Option<std::time::SystemTime>,
     /// True once the user confirmed quitting via the Quit Choice Dialog.
     quit_confirmed: bool,
     /// Whether this window is connected to a live `hangard` background daemon.
@@ -1233,6 +1237,8 @@ impl Hangar {
             update_needs_stop: false,
             restart_ask: None,
             restart_error: None,
+            arrived: None,
+            holders_gone: None,
             quit_confirmed: false,
             daemon_connected: false,
             daemon_pid: None,

@@ -1308,3 +1308,82 @@ fn the_sign_in_is_asked_one_at_a_time_and_a_minute_after_a_no() {
     assert!(!shown.may_ask_sign_in(PROFILE, Instant::now() + Duration::from_secs(59)));
     assert!(shown.may_ask_sign_in(PROFILE, Instant::now() + Duration::from_secs(61)));
 }
+
+// ----- the first start after the move -----------------------------------------
+
+#[test]
+fn after_the_move_a_conversation_that_was_just_saved_is_resumed_at_once() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    age(&home.said("x"), 3);
+    age(&home.said("y"), 1);
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut shown = hangar(vec![tab(Some("x"), None), tab(Some("y"), None)]);
+    // The old tabs ended two seconds ago: `y` has another writer.
+    shown.holders_gone = Some(std::time::SystemTime::now() - Duration::from_secs(2));
+    shown.resume_saved_claude_tabs(&sessions);
+    assert!(shown.pending_resume.is_empty(), "nothing is watched");
+    assert_eq!(started(&log, 1), ["--resume x"]);
+    waits(&shown.workspaces[0].sessions[1], "y");
+    let y = shown.workspaces[0].sessions[1].tab_id.clone();
+    assert_eq!(shown.not_resumed(&y), Some(("y", Why::Unknown)));
+    // Only this one start knows better than the watch.
+    assert_eq!(shown.holders_gone, None);
+}
+
+#[test]
+fn the_report_of_the_move_counts_what_was_resumed_and_what_was_not() {
+    let home = Home::new();
+    let (bin, log) = fake_claude(&home);
+    age(&home.said("x"), 3);
+    age(&home.said("y"), 1);
+    let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
+    let mut unknown = tab(Some("y"), None);
+    unknown.session_name = Some("api-gateway".into());
+    let mut shown = hangar(vec![tab(Some("x"), None), unknown, tab(None, None)]);
+    shown.holders_gone = Some(std::time::SystemTime::now() - Duration::from_secs(2));
+    shown.resume_saved_claude_tabs(&sessions);
+    let _ = started(&log, 1);
+    let held = shown.workspaces[0].sessions[2].tab_id.clone();
+    shown.workspaces[0].sessions[2].waiting_claude_session_id = Some("z".into());
+    shown.not_resumed.insert(held, ("z".into(), Why::Held));
+    let report = crate::move_in::Report {
+        sign_in_again: true,
+        ..Default::default()
+    };
+    shown.arrive(&report, true);
+    assert_eq!(
+        shown.arrived,
+        Some(crate::move_view::Arrived {
+            tabs: 3,
+            resumed: 1,
+            held: 1,
+            unknown: vec!["api-gateway".into()],
+            sign_in_again: true,
+            statistics_lost: true,
+            unmerged: None,
+        })
+    );
+}
+
+#[test]
+fn the_report_of_the_move_is_in_place_of_the_tabs_until_it_was_seen() {
+    let mut shown = hangar(vec![tab(None, None)]);
+    shown.arrived = Some(crate::move_view::Arrived {
+        tabs: 1,
+        ..Default::default()
+    });
+    let mut harness = Harness::open(1280., 800., move |wake| {
+        crate::app(move || wake.wake(), shown)
+    });
+    harness.draw();
+    let has = |harness: &Harness, id: &str| harness.runtime().dom().by_id(id).is_some();
+    assert!(!has(&harness, "tabs"));
+    harness
+        .runtime_mut()
+        .activate("move-show")
+        .expect("Show my tabs");
+    harness.draw();
+    assert!(has(&harness, "tabs"));
+    assert!(!has(&harness, "move-show"));
+}
