@@ -839,9 +839,12 @@ How it works:
 - "Held" says who holds the conversation: the job id and its folder (`jobId` in the session file), or another process.
 - A window that attaches to tabs that run on asks the guard for the waiting ones too, so the notice is there after a restart of the window. A conversation that was written in the last minute is watched first, in the background, and its notice comes then.
 - "Resume" in the Inspector shows this notice in the tab when the guard refuses. The tab does not keep that conversation: it was only asked for, and the next start does not resume it there.
+- When a job and the terminal that sent it to the background are both open, the job is named.
+- "Resume" types only when the tab is still open after the look. A check copies no transcript into a profile.
+- The window looks for a Claude in the folder of the profile only. After `claude attach` with another folder, the notice stays until it is dismissed.
 - A check changes nothing else in the tab, whatever runs there. "Resume" is off then, with the reason.
 - When the user typed into a tab before its free conversation was resumed at the start, the notice says that it can be resumed.
-- The command is never cut off, also in a narrow window. `BannerView` wraps its text and grows with it; `a_long_command_wraps` shows it with the real fonts, a real profile id and three widths.
+- The command is never cut off, also in a narrow window. The text of `BannerView` does not give up width, so only its box is used and the content is laid out in `src/resume_notice.rs`. `a_long_command_wraps` checks that layout with the real fonts, a real profile id and three widths. In a very narrow window the buttons go below the text.
 
 Tests: `a_held_conversation_shows_the_attach_command`, `a_job_of_a_profile_names_its_folder`, `a_holder_that_is_no_job_is_not_called_background`, `an_unknown_conversation_has_no_resume_button`, `resume_asks_the_guard_again`, `a_dismissed_notice_comes_back_at_the_next_start`, `the_notice_goes_when_the_conversation_is_taken_up`, `a_reattached_waiting_tab_shows_the_notice`, `a_long_command_wraps`, `an_unsafe_id_gives_no_command`, `a_refused_resume_in_the_inspector_shows_the_notice`, and one that runs the copied line in rush, zsh and bash with a stand-in for `claude`, which must see the whole expanded path in `CLAUDE_CONFIG_DIR`: once with a plain folder and once with a space and a quote in it.
 

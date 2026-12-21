@@ -190,16 +190,23 @@ const STARTS: Duration = Duration::from_secs(30);
 pub(crate) struct Typed(Arc<Mutex<HashMap<String, (String, Instant)>>>);
 
 impl Typed {
-    /// Reserves the conversation `end` for the tab. `false` when another tab
-    /// has it.
-    pub(crate) fn take(&self, end: &str, tab_id: &str) -> bool {
+    /// Reserves the conversation `end` for the tab. `None` when another tab has
+    /// it, and `false` when this tab had it already.
+    pub(crate) fn reserve(&self, end: &str, tab_id: &str) -> Option<bool> {
         let mut typed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         typed.retain(|_, (_, at)| at.elapsed() < STARTS);
-        if typed.get(end).is_some_and(|(tab, _)| tab != tab_id) {
-            return false;
+        let known = typed.get(end).map(|(tab, _)| tab == tab_id);
+        if known == Some(false) {
+            return None;
         }
-        typed.insert(end.to_owned(), (tab_id.to_owned(), Instant::now()));
-        true
+        if known.is_none() {
+            typed.insert(end.to_owned(), (tab_id.to_owned(), Instant::now()));
+        }
+        Some(known.is_none())
+    }
+
+    pub(crate) fn take(&self, end: &str, tab_id: &str) -> bool {
+        self.reserve(end, tab_id).is_some()
     }
 
     /// Nothing was typed.
@@ -213,6 +220,8 @@ impl Typed {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
+    /// A check of a conversation that has no notice yet.
+    First,
     /// Types nothing.
     Check,
     /// "Resume" of the notice.
@@ -221,10 +230,11 @@ pub(crate) enum Kind {
     Listed,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Refused(State),
     Free,
+    /// Free, and the line for it. It is typed only when the tab is still open.
+    Ready(Line),
     /// The line of this session was typed.
     Typed(String),
     NotTyped,
@@ -236,7 +246,15 @@ pub(crate) struct Press {
     click: Click,
     live: Option<SessionId>,
     transport: Option<Arc<dyn SessionTransport>>,
-    /// What the user had typed by then.
+}
+
+/// What is typed after a press, also off the thread that draws.
+pub(crate) struct Line {
+    end: String,
+    line: String,
+    typed: Typed,
+    transport: Arc<dyn SessionTransport>,
+    /// What the user had typed when the press began.
     seq: u64,
 }
 
@@ -255,23 +273,35 @@ impl Press {
         live: Option<SessionId>,
         transport: Option<Arc<dyn SessionTransport>>,
     ) -> Self {
-        let seq = transport.as_ref().map_or(0, |t| t.user_input_seq());
         Self {
             kind,
             click,
             live,
             transport,
-            seq,
         }
     }
 
     /// Reads files and processes, and waits when the conversation was written
-    /// lately.
+    /// lately. It types nothing.
     pub(crate) fn run(self) -> Told {
-        let outcome = match self.click.line() {
-            Err(state) => Outcome::Refused(state),
-            Ok(_) if self.kind == Kind::Check => Outcome::Free,
-            Ok((end, line)) => self.type_line(end, &line),
+        let outcome = if matches!(self.kind, Kind::First | Kind::Check) {
+            match self.click.free() {
+                Ok(_) => Outcome::Free,
+                Err(state) => Outcome::Refused(state),
+            }
+        } else {
+            let seq = self.transport.as_ref().map_or(0, |t| t.user_input_seq());
+            match (self.click.line(), self.transport) {
+                (Err(state), _) => Outcome::Refused(state),
+                (Ok(_), None) => Outcome::NotTyped,
+                (Ok((end, line)), Some(transport)) => Outcome::Ready(Line {
+                    end,
+                    line,
+                    typed: self.click.typed,
+                    transport,
+                    seq,
+                }),
+            }
         };
         Told {
             kind: self.kind,
@@ -281,22 +311,23 @@ impl Press {
             outcome,
         }
     }
+}
 
-    fn type_line(&self, end: String, line: &str) -> Outcome {
-        let Some(transport) = self.transport.as_deref() else {
-            return Outcome::NotTyped;
-        };
-        if transport.user_input_seq() != self.seq {
+impl Line {
+    fn type_for(self, tab_id: &str) -> Outcome {
+        if self.transport.user_input_seq() != self.seq {
             return Outcome::NotTyped;
         }
-        if !self.click.typed.take(&end, &self.click.tab_id) {
+        let Some(new) = self.typed.reserve(&self.end, tab_id) else {
             return Outcome::Refused(State::Elsewhere);
-        }
+        };
         // Only at an empty prompt: the holder of the terminal looks.
-        match crate::start_claude::type_line(transport, line) {
-            Some(Prompt::Ready) => Outcome::Typed(end),
+        match crate::start_claude::type_line(self.transport.as_ref(), &self.line) {
+            Some(Prompt::Ready) => Outcome::Typed(self.end),
             Some(_) => {
-                self.click.typed.release(&end);
+                if new {
+                    self.typed.release(&self.end);
+                }
                 Outcome::NotTyped
             }
             // The answer was lost, so it may be typed.
@@ -318,8 +349,12 @@ impl Hangar {
         let notice = self.notices.get(tab_id)?;
         let (_, tab) = self.tab(tab_id)?;
         let id = Some(notice.id.as_str());
-        let keeps = tab.waiting_claude_session_id.as_deref() == id
-            || tab.claude_session_id.as_deref() == id && tab.resume_pending;
+        let keeps = if tab.claude_session_id.as_deref() == id {
+            // Else the conversation runs in the tab.
+            tab.resume_pending
+        } else {
+            tab.waiting_claude_session_id.as_deref() == id
+        };
         (notice.listed || keeps).then_some(notice)
     }
 
@@ -392,7 +427,7 @@ impl Hangar {
     /// Asks about a conversation of which nothing is known yet: its notice
     /// comes with the answer.
     pub(crate) fn check_first(&mut self, tab_id: &str, id: &str, sessions: &Sessions) {
-        self.ask(Kind::Check, tab_id, id, sessions);
+        self.ask(Kind::First, tab_id, id, sessions);
     }
 
     /// "Resume" of the Inspector.
@@ -423,20 +458,25 @@ impl Hangar {
         let live = self.tab(&click.tab_id).and_then(|(_, tab)| tab.live);
         let transport = live.and_then(|id| Some(sessions.live(id)?.transport().clone()));
         let press = Press::new(kind, click, live, transport);
+        self.off_this_thread(move || press.run());
+    }
+
+    fn off_this_thread(&mut self, work: impl FnOnce() -> Told + Send + 'static) {
         match self.notice_tx.clone() {
             Some(tx) => {
-                std::thread::spawn(move || tx.send(press.run()));
+                std::thread::spawn(move || tx.send(work()));
             }
             // Only a window has a thread to come back to.
-            None => {
-                let told = press.run();
-                self.told(told);
-            }
+            None => self.told(work()),
         }
     }
 
     /// Takes the answer to a press. Only a line that was typed changes the tab.
     pub(crate) fn told(&mut self, told: Told) {
+        // Also for a tab that was closed: it can come back.
+        if let Some(notice) = self.notices.get_mut(&told.tab_id) {
+            notice.checking = false;
+        }
         let Some((desk, tab)) = self.tab(&told.tab_id) else {
             return;
         };
@@ -449,19 +489,34 @@ impl Hangar {
             live,
             outcome,
         } = told;
+        // The shell was started again since.
         if tab.live != live {
-            // The shell was started again since.
-            if let Some(notice) = self.notices.get_mut(&tab_id) {
-                notice.checking = false;
-            }
             return;
         }
         let known = self.notices.get(&tab_id).filter(|notice| notice.id == id);
+        // The conversation was taken up since.
+        if known.is_none() && matches!(kind, Kind::Check | Kind::Resume) {
+            return;
+        }
+        let dismissed = kind != Kind::Listed && known.is_some_and(|notice| notice.dismissed);
         let listed = known.map_or(kind == Kind::Listed, |notice| notice.listed);
         let before = known.map(|notice| notice.state.clone());
         let state = match outcome {
             Outcome::Refused(state) => state,
             Outcome::Free => State::Free,
+            Outcome::Ready(line) => {
+                if let Some(notice) = self.notices.get_mut(&tab_id) {
+                    notice.checking = true;
+                }
+                self.off_this_thread(move || Told {
+                    kind,
+                    outcome: line.type_for(&tab_id),
+                    tab_id,
+                    id,
+                    live,
+                });
+                return;
+            }
             Outcome::Typed(end) => {
                 self.notices.remove(&tab_id);
                 if kind == Kind::Resume && !listed {
@@ -469,17 +524,13 @@ impl Hangar {
                 }
                 return;
             }
-            Outcome::NotTyped => {
-                if let Some(notice) = self.notices.get_mut(&tab_id) {
-                    notice.checking = false;
-                }
-                return;
-            }
+            Outcome::NotTyped => return,
         };
         let same = kind == Kind::Check && before.as_ref() == Some(&state) && state != State::Free;
         self.note(&tab_id, &id, state, &binding);
         if let Some(notice) = self.notices.get_mut(&tab_id) {
             notice.listed = listed;
+            notice.dismissed = dismissed;
             notice.checked = same.then(clock);
         }
     }

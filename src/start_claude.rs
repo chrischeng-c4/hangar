@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::claude_session::{encode_project_dir, is_valid_session_id};
 use crate::profiles::Binding;
-use crate::resume_guard::{Answer, Guard, Places, WATCH};
+use crate::resume_guard::{Answer, Free, Guard, Places, WATCH};
 use crate::resume_notice::{State, Typed};
 use crate::resume_once;
 use crate::terminal::Prompt;
@@ -135,10 +135,10 @@ pub(crate) fn resume_now(hangar: &Hangar, tab_id: &str, id: &str) -> Option<Clic
 }
 
 impl Click {
-    /// The session to resume and the line for it, when the conversation is
-    /// free, else what it is. It reads the files and the processes, and waits
-    /// when the conversation was written lately: not for the thread that draws.
-    pub(crate) fn line(&self) -> Result<(String, String), State> {
+    /// Whether the conversation is free, else what it is. It reads the files and
+    /// the processes, and waits when the conversation was written lately: not
+    /// for the thread that draws.
+    pub(crate) fn free(&self) -> Result<(Guard, Free), State> {
         let mut guard = Guard::of(&self.places, &self.binding.profile_id);
         let answer = guard.ask(&self.id);
         let Answer::Free(free) = answer else {
@@ -155,6 +155,13 @@ impl Click {
                 return Err(guard.state(&answer));
             }
         }
+        Ok((guard, free))
+    }
+
+    /// The session to resume and the line for it, when the conversation is
+    /// free. The files of a profile get what they need for it.
+    pub(crate) fn line(&self) -> Result<(String, String), State> {
+        let (mut guard, free) = self.free()?;
         if !resume_once::bring(&mut guard, &self.places, &self.binding, &free) {
             return Err(State::Unknown);
         }

@@ -381,29 +381,30 @@ impl Guard {
         }
         let chain = self.chain(id, true)?;
         let in_chain = |from: &str| chain.iter().any(|id| names(from, id));
+        // The terminal that sent it to the background can still be open. The job
+        // is named then: it has the conversation, and it can be attached.
+        let mut held = false;
         for (at, process) in &living {
             // An older version may write no id: then it is not said which.
             let job = process.job.clone().unwrap_or_default();
             let job = process
                 .background
                 .then(|| (job, self.lookup.configs[*at].clone()));
-            if chain.contains(&process.id) {
-                self.job = job;
-                return Some(Answer::Held);
+            // A job that was started from the chain counts, and a conversation
+            // that went on from a process to the asked one.
+            let has = chain.contains(&process.id)
+                || process.background
+                    && opened_session(&self.args(process.pid)).is_some_and(|from| in_chain(&from))
+                || self
+                    .chain(&process.id, false)
+                    .is_some_and(|own| own.iter().any(|other| other == id));
+            if has {
+                held = true;
+                self.job = job.or_else(|| self.job.take());
             }
-            // A job that was started from the chain.
-            if process.background
-                && opened_session(&self.args(process.pid)).is_some_and(|from| in_chain(&from))
-            {
-                self.job = job;
-                return Some(Answer::Held);
-            }
-            // The conversation went on from a process to the asked one.
-            let own = self.chain(&process.id, false);
-            if own.is_some_and(|own| own.iter().any(|other| other == id)) {
-                self.job = job;
-                return Some(Answer::Held);
-            }
+        }
+        if held {
+            return Some(Answer::Held);
         }
         // A process without a session file: attached, or only just started.
         let without: Vec<u32> = self

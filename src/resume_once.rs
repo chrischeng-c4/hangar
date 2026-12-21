@@ -334,7 +334,12 @@ impl Hangar {
                     waiting,
                 } => {
                     // Or another tab has just typed it.
-                    let taken = taken || !self.typed.take(&end, &wait.tab_id);
+                    let reserved = if taken {
+                        None
+                    } else {
+                        self.typed.reserve(&end, &wait.tab_id)
+                    };
+                    let taken = reserved.is_none();
                     let typed = !used && !taken && {
                         if let Look::First { .. } = wait.look {
                             tab.waiting_claude_session_id = waiting;
@@ -348,7 +353,7 @@ impl Hangar {
                         tab.resume_pending = true;
                         self.notices.remove(&wait.tab_id);
                     } else {
-                        if !taken {
+                        if reserved == Some(true) {
                             self.typed.release(&end);
                         }
                         if again.is_some() {

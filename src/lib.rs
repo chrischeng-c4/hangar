@@ -2592,19 +2592,25 @@ impl Hangar {
     }
 
     fn shows_waiting(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> bool {
-        let (Some(waiting), Some(info)) = (&tab.waiting_claude_session_id, detected) else {
+        let waiting = tab.waiting_claude_session_id.as_deref();
+        waiting.is_some_and(|waiting| self.shows(tab, waiting, detected))
+    }
+
+    /// Whether the Claude `detected` in the tab has the conversation `id`.
+    fn shows(&self, tab: &Session, id: &str, detected: Option<&ClaudeSessionInfo>) -> bool {
+        let Some(info) = detected else {
             return false;
         };
         let resumed = info.resumed.as_deref();
-        info.id == *waiting
-            || resumed.is_some_and(|from| claude_session::names(from, waiting))
+        info.id == *id
+            || resumed.is_some_and(|from| claude_session::names(from, id))
             // The chain is read only for a conversation that is new in the tab.
             || tab.claude_session_id.as_deref() != Some(info.id.as_str())
                 && resume_guard::Guard::transcripts_of(
                     &resume_guard::Places::current(),
                     &self.profile.id,
                 )
-                .takes_up(waiting, &info.id, resumed)
+                .takes_up(id, &info.id, resumed)
     }
 
     /// Asks once whether the profile of a tab is signed in, when only that
@@ -2702,9 +2708,8 @@ impl Hangar {
             // conversation is in the tab all the same.
             let tab_id = &self.workspaces[ws_idx].sessions[tab_idx].tab_id;
             if let Some(notice) = self.notices.get(tab_id) {
-                let shows = detected_claude.is_some_and(|info| info.id == notice.id)
-                    || self
-                        .shows_waiting(&self.workspaces[ws_idx].sessions[tab_idx], detected_claude);
+                let tab = &self.workspaces[ws_idx].sessions[tab_idx];
+                let shows = self.shows(tab, &notice.id, detected_claude);
                 if taken_up || shows {
                     let tab_id = tab_id.clone();
                     self.notices.remove(&tab_id);
