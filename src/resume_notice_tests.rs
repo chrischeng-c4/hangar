@@ -1,0 +1,667 @@
+//! The notice in a tab whose conversation was not resumed (docs/rename.md
+//! 5.1). Every folder and process is made up.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use surface_app::Runtime;
+use surface_wgpu::TextSystem;
+use weave_desktop::testing::Harness;
+use weave_desktop::{action, WeaveApp};
+
+use super::*;
+use crate::profiles::{AuthSource, Binding, DEFAULT};
+use crate::resume_guard::tests::{both, fake_claude, first, hangar, ids, open, said, tab, Home};
+use crate::resume_guard::tests::{moved, PROFILE};
+use crate::resume_guard::Guard;
+use crate::terminal::Prompt;
+use crate::{Hangar, Program, Shared};
+
+const JOB: &str = r#"{"sessionId":"x","kind":"bg","jobId":"j1"}"#;
+
+fn binding(profile: &str) -> Binding {
+    Binding {
+        profile_id: profile.to_owned(),
+        auth_source: AuthSource::Native,
+    }
+}
+
+/// What the notice of the conversation `id` says.
+fn notice_of(home: &Home, profile: &str, id: &str) -> Notice {
+    let places = home.places();
+    let mut guard = Guard::of(&places, profile);
+    let answer = guard.ask(id);
+    let state = guard.state(&answer);
+    Notice::new(id, state, &binding(profile), places.home.as_deref())
+}
+
+fn text(notice: &Notice) -> String {
+    notice.text(None)
+}
+
+// ----- who has it, and what to run ---------------------------------------------
+
+#[test]
+fn a_held_conversation_shows_the_attach_command() {
+    let home = Home::new();
+    home.said("x");
+    home.process("default", 9001, JOB, &["claude"], Some("/p"));
+    let notice = notice_of(&home, DEFAULT, "x");
+    assert_eq!(
+        notice.title(),
+        "This tab’s Claude conversation still runs in the background"
+    );
+    assert_eq!(
+        text(&notice),
+        "It was not opened a second time. To open it here, run: claude attach j1"
+    );
+    assert_eq!(notice.command.as_deref(), Some("claude attach j1"));
+    // Also when the job was started from the conversation, or went on from it.
+    let other = r#"{"sessionId":"other","kind":"bg","jobId":"j2"}"#;
+    let args = ["claude", "--resume", "x"];
+    home.process("default", 9001, other, &args, Some("/p"));
+    let notice = notice_of(&home, DEFAULT, "x");
+    assert_eq!(notice.command.as_deref(), Some("claude attach j2"));
+}
+
+#[test]
+fn a_job_of_a_profile_names_its_folder() {
+    let home = Home::new();
+    // The job runs in the old folder of the profile, or in the default one.
+    for (folder, shown) in [
+        (".hangar", format!("~/.hangar/profiles/{PROFILE}/claude")),
+        (".rusterm", format!("~/.rusterm/profiles/{PROFILE}/claude")),
+        ("default", "~/.claude".to_owned()),
+    ] {
+        home.write(folder, "x", &[said("user")]);
+        home.process(folder, 9001, JOB, &["claude"], Some("/p"));
+        let notice = notice_of(&home, PROFILE, "x");
+        assert_eq!(
+            notice.command,
+            Some(format!("CLAUDE_CONFIG_DIR={shown} claude attach j1"))
+        );
+        let file = home.config(folder).join("sessions/9001.json");
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn a_holder_that_is_no_job_is_not_called_background() {
+    let home = Home::new();
+    home.held("x");
+    let notice = notice_of(&home, DEFAULT, "x");
+    assert_eq!(
+        notice.title(),
+        "This tab’s Claude conversation is still open somewhere else"
+    );
+    assert_eq!(
+        text(&notice),
+        "It was not opened a second time. Close it there, then check again."
+    );
+    assert_eq!(notice.command, None);
+    // A `claude` that has no session file yet.
+    home.processes.0.lock().unwrap().clear();
+    home.running(9002, &["claude", "--resume", "x"], Some("/p"));
+    assert_eq!(notice_of(&home, DEFAULT, "x").state, State::Elsewhere);
+}
+
+#[test]
+fn an_unknown_conversation_names_the_command_and_the_risk() {
+    let home = Home::new();
+    home.unknown("x");
+    let notice = notice_of(&home, DEFAULT, "x");
+    assert_eq!(
+        notice.title(),
+        "This tab’s Claude conversation was not resumed"
+    );
+    let app = crate::names::APP;
+    assert_eq!(
+        text(&notice),
+        format!(
+            "{app} could not tell whether it still runs. Only if you are sure that it has \
+             ended, run: claude --resume x"
+        )
+    );
+    let broken = r#"{"type":"continued-in"}"#.to_owned();
+    home.write(".hangar", "x", &[said("user"), broken]);
+    assert_eq!(
+        notice_of(&home, PROFILE, "x").command,
+        Some(format!(
+            "CLAUDE_CONFIG_DIR=~/.{}/profiles/{PROFILE}/claude claude --resume x",
+            crate::names::CLI
+        ))
+    );
+}
+
+#[test]
+fn an_unsafe_id_gives_no_command() {
+    let home = Home::new();
+    home.said("x");
+    for job in ["-rf", "a b", "a;b", "$(a)", ""] {
+        let body = serde_json::json!({ "sessionId": "x", "kind": "bg", "jobId": job });
+        home.process(
+            "default",
+            9001,
+            &body.to_string(),
+            &["claude"],
+            Some("/p"),
+        );
+        let notice = notice_of(&home, DEFAULT, "x");
+        assert_eq!(notice.command, None, "{job}");
+        assert_eq!(text(&notice), "It was not opened a second time.", "{job}");
+    }
+    let notice = Notice::new("-x", State::Unknown, &binding(DEFAULT), None);
+    assert_eq!(notice.command, None);
+    let app = crate::names::APP;
+    assert_eq!(
+        text(&notice),
+        format!("{app} could not tell whether it still runs.")
+    );
+}
+
+#[test]
+fn a_folder_is_quoted_where_the_shell_needs_it() {
+    let home = Some(Path::new("/h"));
+    for (folder, written) in [
+        ("/h/.claude", "~/.claude"),
+        ("/h/a b/claude", "~/'a b'/claude"),
+        ("/h/it's/claude", r"~/'it'\''s'/claude"),
+        ("/h/~x", "~/'~x'"),
+        ("/other/$a/claude", "/other/'$a'/claude"),
+        ("/hh/claude", "/hh/claude"),
+    ] {
+        assert_eq!(for_the_shell(Path::new(folder), home), written);
+    }
+}
+
+/// The copied line, run by each shell with a stand-in for `claude`.
+#[test]
+fn the_copied_line_reaches_claude_with_the_whole_folder() {
+    use std::process::{Command, Stdio};
+    let mut shells = vec![PathBuf::from("/bin/zsh"), PathBuf::from("/bin/bash")];
+    let rush = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/bin/rush"));
+    match rush.filter(|rush| rush.is_file()) {
+        Some(rush) => shells.push(rush),
+        None => eprintln!("without rush"),
+    }
+    let base = Home::new();
+    for name in ["plain", "it's a b"] {
+        let home = base.root.join(name);
+        let bin = base.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let claude = bin.join("claude");
+        let script = "#!/bin/sh\nprintf '%s|%s' \"$CLAUDE_CONFIG_DIR\" \"$*\"\n";
+        fs::write(&claude, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(&claude, mode).unwrap();
+        // The special part is below the home folder, and above it.
+        for config in [
+            home.join(".hangar/profiles/p/claude"),
+            home.join("it's a b/claude"),
+        ] {
+            let state = State::Job {
+                job: "j1".into(),
+                config: config.clone(),
+            };
+            let line = Notice::new("x", state, &binding(PROFILE), Some(&home)).command;
+            for shell in &shells {
+                let out = Command::new(shell)
+                    .args(["-c", line.as_deref().unwrap()])
+                    .env_clear()
+                    .env("HOME", &home)
+                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    format!("{}|attach j1", config.display()),
+                    "{line:?} in {}: {}",
+                    shell.display(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+}
+
+// ----- the bar -------------------------------------------------------------------
+
+fn has(window: &Harness, id: &str) -> bool {
+    window.runtime().dom().by_id(id).is_some()
+}
+
+fn is_on(window: &Harness, id: &str) -> bool {
+    let dom = window.runtime().dom();
+    dom.by_id(id)
+        .is_some_and(|node| !dom.get(node).unwrap().is_disabled())
+}
+
+fn words(window: &Harness) -> String {
+    let dom = window.runtime().dom();
+    let mut all = String::new();
+    let mut left: Vec<_> = dom.by_id("resume-notice").into_iter().collect();
+    while let Some(id) = left.pop() {
+        all.push_str(dom.get(id).unwrap().name());
+        all.push('\n');
+        left.extend(dom.children(id));
+    }
+    all
+}
+
+fn press(window: &mut Harness, id: &str) {
+    window.runtime_mut().activate(id).expect(id);
+    window.draw();
+}
+
+/// A shell at a marked prompt that notes what is typed.
+fn prompt_shell(home: &Home) -> (PathBuf, PathBuf) {
+    let (bin, log) = fake_claude(home);
+    let prompt = format!(
+        "stty raw -echo\nprintf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\n\
+         exec cat >> {}\n",
+        log.display()
+    );
+    fs::write(bin.join("prompt.sh"), prompt).unwrap();
+    (bin, log)
+}
+
+/// A window that started with these tabs.
+fn window(home: &Home, tabs: Vec<crate::Session>) -> (Harness, Shared, Rc<Sessions>, PathBuf) {
+    let (bin, log) = prompt_shell(home);
+    let (mut harness, state, sessions) = open(hangar(tabs), Some(bin));
+    state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
+    harness.draw();
+    (harness, state, sessions, log)
+}
+
+fn at_prompt(state: Shared, sessions: &Sessions, tab: usize) {
+    let id = state.0.with(|h| h.workspaces[0].sessions[tab].live);
+    let live = sessions.live(id.unwrap()).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while live.transport().prompt() != Prompt::Ready {
+        assert!(Instant::now() < until, "{:?}", live.transport().prompt());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    set_prompt(state, tab, Prompt::Ready);
+}
+
+/// What the thread that watches the shown tab would tell.
+fn set_prompt(state: Shared, tab: usize, prompt: Prompt) {
+    state.1.update(|h| {
+        let id = h.workspaces[0].sessions[tab].tab_id.clone();
+        let facts = crate::start_claude::Facts {
+            prompt,
+            worktree: None,
+            recent: Vec::new(),
+        };
+        h.shell_panel.facts.insert(id, facts);
+    });
+}
+
+fn typed(log: &Path) -> String {
+    fs::read_to_string(log).unwrap_or_default()
+}
+
+fn wait_typed(log: &Path, line: &str) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !typed(log).contains(line) {
+        assert!(Instant::now() < until, "{:?}", typed(log));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_unknown_conversation_has_no_resume_button() {
+    let home = Home::new();
+    home.unknown("x");
+    let (window, ..) = window(&home, vec![tab(Some("x"), None)]);
+    assert!(has(&window, "resume-notice"));
+    assert!(is_on(&window, "resume-copy") && is_on(&window, "resume-check"));
+    assert!(!has(&window, "resume-now"));
+    assert!(words(&window).contains("Dismiss notice"));
+}
+
+#[test]
+fn a_tab_without_such_a_conversation_has_no_notice() {
+    let home = Home::new();
+    home.said("x");
+    let (window, ..) = window(&home, vec![tab(Some("x"), None), tab(None, None)]);
+    assert!(!has(&window, "resume-notice"));
+}
+
+#[test]
+fn a_check_types_nothing_and_says_when_nothing_changed() {
+    let home = Home::new();
+    home.held("x");
+    let (mut window, state, sessions, log) = window(&home, vec![tab(Some("x"), None)]);
+    assert!(!words(&window).contains("Last checked"));
+    press(&mut window, "resume-check");
+    let said = words(&window);
+    let at = said.split("Last checked at ").nth(1).expect(&said);
+    let time: Vec<char> = at.chars().take(6).collect();
+    assert!(time[2] == ':' && time[5] == '.', "{said}");
+    // It ended: the button comes, and nothing is typed for the check.
+    home.processes.0.lock().unwrap().clear();
+    at_prompt(state, &sessions, 0);
+    press(&mut window, "resume-check");
+    assert!(words(&window).contains("This tab’s Claude conversation can be resumed"));
+    assert!(words(&window).contains("It no longer runs anywhere else."));
+    assert!(!words(&window).contains("Last checked"));
+    assert!(is_on(&window, "resume-now"));
+    assert!(!has(&window, "resume-check") && !has(&window, "resume-copy"));
+    assert_eq!(typed(&log), "");
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+}
+
+#[test]
+fn resume_asks_the_guard_again() {
+    let home = Home::new();
+    home.held("x");
+    let (mut window, state, sessions, log) = window(&home, vec![tab(Some("x"), None)]);
+    at_prompt(state, &sessions, 0);
+    home.processes.0.lock().unwrap().clear();
+    press(&mut window, "resume-check");
+    // Somebody opened it since.
+    home.held("x");
+    press(&mut window, "resume-now");
+    assert!(words(&window).contains("is still open somewhere else"));
+    assert_eq!(typed(&log), "");
+    home.processes.0.lock().unwrap().clear();
+    press(&mut window, "resume-check");
+    press(&mut window, "resume-now");
+    wait_typed(&log, "claude --resume x\r");
+    assert!(!has(&window, "resume-notice"));
+    let tab = state.0.with(|h| first(h).clone());
+    assert_eq!(ids(&tab), both(Some("x"), Some("x")));
+    assert!(tab.program == Program::Claude && tab.resume_pending);
+}
+
+#[test]
+fn resume_is_off_while_the_prompt_is_not_empty() {
+    let home = Home::new();
+    home.held("x");
+    let (mut window, state, _sessions, log) = window(&home, vec![tab(Some("x"), None)]);
+    home.processes.0.lock().unwrap().clear();
+    press(&mut window, "resume-check");
+    for (prompt, reason) in [
+        (
+            Prompt::Typed,
+            "something is typed at the prompt; press Enter or Ctrl+C",
+        ),
+        (Prompt::Busy, "a program is running in this tab"),
+    ] {
+        set_prompt(state, 0, prompt);
+        window.draw();
+        assert!(!is_on(&window, "resume-now"));
+        let text = format!("It no longer runs anywhere else. Resume is off: {reason}.");
+        assert!(words(&window).contains(&text), "{}", words(&window));
+    }
+    assert_eq!(typed(&log), "");
+}
+
+/// Both checks could say "free" before either `claude` runs.
+#[test]
+fn two_tabs_that_resume_one_conversation_type_it_once() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    let mut shown = hangar(vec![tab(None, None), tab(None, None)]);
+    let tabs: Vec<String> = shown.workspaces[0]
+        .sessions
+        .iter()
+        .map(|tab| tab.tab_id.clone())
+        .collect();
+    shown.workspaces[0].sessions[0].waiting_claude_session_id = Some("x".into());
+    shown.workspaces[0].sessions[1].waiting_claude_session_id = Some("y".into());
+    let first = shown.click(&tabs[0], "x").unwrap();
+    let second = shown.click(&tabs[1], "y").unwrap();
+    // The guard of the second one asked before the first was typed.
+    let (end, _) = first.line().unwrap();
+    let (also, _) = second.line().unwrap();
+    assert_eq!((end.as_str(), also.as_str()), ("y", "y"));
+    assert!(first.typed.take(&end, &tabs[0]));
+    assert!(!second.typed.take(&also, &tabs[1]));
+    // The same tab may try again, and one that did not type gives it back.
+    assert!(first.typed.take(&end, &tabs[0]));
+    first.typed.release(&end);
+    assert!(second.typed.take(&also, &tabs[1]));
+}
+
+#[test]
+fn a_resume_that_another_tab_just_typed_is_refused_with_the_notice() {
+    let home = Home::new();
+    home.held("x");
+    let (mut window, state, sessions, log) = window(&home, vec![tab(Some("x"), None)]);
+    at_prompt(state, &sessions, 0);
+    home.processes.0.lock().unwrap().clear();
+    press(&mut window, "resume-check");
+    state.0.with(|h| assert!(h.typed.take("x", "another tab")));
+    press(&mut window, "resume-now");
+    assert!(words(&window).contains("is still open somewhere else"));
+    assert_eq!(typed(&log), "");
+}
+
+#[test]
+fn a_check_leaves_a_tab_that_runs_a_program_as_it_is() {
+    let home = Home::new();
+    home.held("x");
+    let (_window, state, sessions, _) = window(&home, vec![tab(Some("x"), None)]);
+    let id = state.0.with(|h| first(h).tab_id.clone());
+    state.1.update(|h| {
+        let tab = &mut h.workspaces[0].sessions[0];
+        tab.program = Program::Codex;
+        tab.status = crate::Status::Working;
+    });
+    let before = state.0.with(|h| first(h).clone());
+    for held in [true, false] {
+        if !held {
+            home.processes.0.lock().unwrap().clear();
+        }
+        state.1.update(|h| assert!(h.check_again(&id, &sessions)));
+        let after = state.0.with(|h| first(h).clone());
+        assert_eq!(format!("{after:?}"), format!("{before:?}"));
+    }
+    state.1.update(|h| h.resume_again(&id, &sessions));
+    let after = state.0.with(|h| first(h).clone());
+    assert_eq!(after.program, Program::Codex);
+}
+
+#[test]
+fn a_dismissed_notice_comes_back_at_the_next_start() {
+    let home = Home::new();
+    home.held("x");
+    let (mut window, state, ..) = window(&home, vec![tab(Some("x"), None)]);
+    press(&mut window, "resume-notice-dismiss");
+    assert!(!has(&window, "resume-notice"));
+    let saved = state.0.with(Hangar::saved);
+    let again = Hangar::restored(&saved, |path| path.display().to_string());
+    let (bin, _) = prompt_shell(&home);
+    let (mut window, state, sessions) = open(again, Some(bin));
+    state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
+    window.draw();
+    assert!(has(&window, "resume-notice"));
+}
+
+#[test]
+fn the_notice_goes_when_the_conversation_is_taken_up() {
+    let seen = |id: &str, resumed: Option<&str>| crate::claude_session::ClaudeSessionInfo {
+        id: id.to_owned(),
+        name: None,
+        resumed: resumed.map(str::to_owned),
+    };
+    // In a profile that is not signed in the id stays, and the notice goes.
+    for profile in [DEFAULT, PROFILE] {
+        let home = Home::new();
+        home.held("x");
+        home.write(".hangar", "x", &[said("user")]);
+        home.process(".hangar", 9001, r#"{"sessionId":"x"}"#, &["claude"], None);
+        let mut shown = hangar(vec![tab(Some("x"), None)]);
+        shown.profile.id = profile.to_owned();
+        let (bin, _) = prompt_shell(&home);
+        let (mut window, state, sessions) = open(shown, Some(bin));
+        state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
+        window.draw();
+        assert!(has(&window, "resume-notice"));
+        let live = state.0.with(|h| first(h).live).unwrap();
+        // Another Claude in the tab is not this conversation.
+        for (info, there) in [(seen("other", None), true), (seen("x", None), false)] {
+            state
+                .1
+                .update(|h| h.session_changed(live, None, None, Some(&info), false));
+            window.draw();
+            assert_eq!(has(&window, "resume-notice"), there, "{profile} {info:?}");
+        }
+    }
+}
+
+#[test]
+fn a_reattached_waiting_tab_shows_the_notice() {
+    let home = Home::new();
+    home.said("free");
+    home.held("x");
+    let mut tabs = vec![tab(None, Some("x")), tab(None, Some("free"))];
+    let (bin, _) = prompt_shell(&home);
+    let (mut window, state, sessions) = open(hangar(Vec::new()), Some(bin));
+    // Their shells run on.
+    for tab in &mut tabs {
+        let started = sessions.start_in(&tab.tab_id, None, Some("home"), true, &binding(DEFAULT));
+        tab.live = started.live;
+    }
+    state.1.update(|h| {
+        *h = hangar(tabs);
+        h.resume_saved_claude_tabs(&sessions);
+    });
+    window.draw();
+    assert!(words(&window).contains("is still open somewhere else"));
+    state.1.update(|h| h.workspaces[0].selected = 1);
+    window.draw();
+    assert!(words(&window).contains("can be resumed"));
+}
+
+#[test]
+fn a_conversation_written_just_now_is_watched_before_it_is_called_free() {
+    let home = Home::new();
+    crate::resume_guard::tests::age(&home.said("x"), 1);
+    let mut waiting = tab(None, Some("x"));
+    let (bin, _) = prompt_shell(&home);
+    let (mut window, state, sessions) = open(hangar(Vec::new()), Some(bin));
+    let started = sessions.start_in(&waiting.tab_id, None, Some("home"), true, &binding(DEFAULT));
+    waiting.live = started.live;
+    let clock = Instant::now();
+    state.1.update(|h| {
+        *h = hangar(vec![waiting]);
+        h.resume_saved_claude_tabs(&sessions);
+    });
+    window.draw();
+    assert!(clock.elapsed() >= crate::resume_guard::WATCH);
+    assert!(words(&window).contains("can be resumed"));
+}
+
+#[test]
+fn a_refused_resume_in_the_inspector_shows_the_notice() {
+    let home = Home::new();
+    let (mut window, state, sessions, log) = window(&home, vec![tab(None, None)]);
+    let id = state.0.with(|h| first(h).tab_id.clone());
+    // Its shell runs only once it is shown.
+    state.1.update(|h| h.start_shown(&sessions));
+    at_prompt(state, &sessions, 0);
+    home.held("x");
+    state.1.update(|h| h.resume_listed(&id, "x", &sessions));
+    window.draw();
+    assert!(words(&window).contains("is still open somewhere else"));
+    // The tab waits for nothing: the next start does not resume it there.
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, None));
+    assert_eq!(typed(&log), "");
+    home.processes.0.lock().unwrap().clear();
+    press(&mut window, "resume-check");
+    press(&mut window, "resume-now");
+    wait_typed(&log, "claude --resume x\r");
+    assert!(!has(&window, "resume-notice"));
+}
+
+#[test]
+fn a_command_is_copied_as_it_is_shown() {
+    let home = Home::new();
+    home.said("x");
+    home.process("default", 9001, JOB, &["claude"], Some("/p"));
+    let (mut window, _, sessions, _) = window(&home, vec![tab(Some("x"), None)]);
+    press(&mut window, "resume-copy");
+    assert_eq!(sessions.copied().as_deref(), Some("claude attach j1"));
+    assert!(words(&window).contains("run: claude attach j1"));
+}
+
+/// With the real fonts: the harness has cells in place of letters.
+#[test]
+fn a_long_command_wraps() {
+    let home = PathBuf::from("/h");
+    let config = home.join(format!(".hangar/profiles/{PROFILE}/claude"));
+    let job = State::Job {
+        job: "0123abcd-0123-4567-89ab-0123456789ab".into(),
+        config,
+    };
+    let mut fonts = TextSystem::default();
+    for font in crate::fonts() {
+        fonts.add_font(font);
+    }
+    let mut heights = Vec::new();
+    // The terminal of a window of 1280, of 900 and of a very narrow one.
+    for width in [1000., 620., 360.] {
+        for state in [job.clone(), State::Unknown, State::Elsewhere, State::Free] {
+            let mut notice = Notice::new("x", state, &binding(PROFILE), Some(&home));
+            notice.checked = Some("14:32".into());
+            let app = WeaveApp::new(
+                || {},
+                move |_| {
+                    let notice = notice.clone();
+                    move || {
+                        let bar = bar(&notice, Some("the prompt is not ready"), &|_| action(|| {}));
+                        pane(width, bar)
+                    }
+                },
+            );
+            let mut runtime = Runtime::new(app).expect("a window");
+            runtime.set_viewport(width, 600.).expect("a view");
+            for _ in 0..4 {
+                runtime
+                    .render_extended(width, 600., &mut fonts)
+                    .expect("a frame");
+            }
+            let wrong = crate::move_view_tests::unreadable(&runtime, &mut fonts, true);
+            assert!(wrong.is_empty(), "{width}: {}", wrong.join("\n"));
+            let dom = runtime.dom();
+            let bar = dom.by_id("resume-notice").unwrap();
+            let bounds = runtime.computed().unwrap().nodes[bar.index()].bounds;
+            heights.push(bounds.height);
+        }
+    }
+    // The bar grows with the text of the job.
+    assert!(heights[8] > heights[0], "{heights:?}");
+}
+
+/// The place above the terminal, as wide as the window of the test.
+fn pane(width: f32, bar: crate::view::V) -> crate::view::V {
+    use surface::{Length, Node, Role, Style};
+    let style = Style::column()
+        .width(Length::Px(width))
+        .height(Length::Px(600.));
+    crate::view::V::new(Node::new(Role::Window, "w").id("window").styled(style))
+        .children(crate::view::banner_inset(bar))
+}
+
+#[test]
+fn the_end_of_the_chain_is_resumed_from_the_notice() {
+    let home = Home::new();
+    home.held("x");
+    let (mut window, state, sessions, log) = window(&home, vec![tab(Some("x"), None)]);
+    at_prompt(state, &sessions, 0);
+    home.processes.0.lock().unwrap().clear();
+    home.write("default", "x", &[said("user"), moved("x", "y")]);
+    home.said("y");
+    press(&mut window, "resume-check");
+    press(&mut window, "resume-now");
+    wait_typed(&log, "claude --resume y\r");
+    assert_eq!(state.0.with(|h| ids(first(h))), both(Some("y"), Some("y")));
+}

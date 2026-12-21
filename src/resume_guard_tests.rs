@@ -17,6 +17,7 @@ use super::test::{set_places, Fake};
 use super::*;
 use crate::claude_session::ClaudeSessionInfo;
 use crate::daemon::{DaemonStatus, SessionInfo};
+use crate::resume_notice::Kind;
 use crate::sessions::Sessions;
 use crate::start_claude::Click;
 use crate::store::Saved;
@@ -26,9 +27,9 @@ use crate::{
 };
 
 /// A home folder of its own, with made-up processes.
-struct Home {
-    root: PathBuf,
-    processes: Arc<Fake>,
+pub(crate) struct Home {
+    pub root: PathBuf,
+    pub processes: Arc<Fake>,
 }
 
 impl Drop for Home {
@@ -38,10 +39,10 @@ impl Drop for Home {
     }
 }
 
-const PROFILE: &str = "0123456789abcdef0123456789abcdef";
+pub(crate) const PROFILE: &str = "0123456789abcdef0123456789abcdef";
 
 impl Home {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("hg-guard-{}-{n}", std::process::id()));
@@ -56,7 +57,7 @@ impl Home {
         home
     }
 
-    fn places(&self) -> Places {
+    pub(crate) fn places(&self) -> Places {
         Places {
             sessions: Some(self.root.join(".claude/sessions")),
             home: Some(self.root.clone()),
@@ -68,7 +69,7 @@ impl Home {
         Guard::of(&self.places(), "default")
     }
 
-    fn config(&self, folder: &str) -> PathBuf {
+    pub(crate) fn config(&self, folder: &str) -> PathBuf {
         match folder {
             "default" => self.root.join(".claude"),
             name => self.root.join(format!("{name}/profiles/{PROFILE}/claude")),
@@ -76,7 +77,7 @@ impl Home {
     }
 
     /// The transcript of `id` in `folder`, written two minutes ago.
-    fn write(&self, folder: &str, id: &str, lines: &[String]) -> PathBuf {
+    pub(crate) fn write(&self, folder: &str, id: &str, lines: &[String]) -> PathBuf {
         let dir = self.config(folder).join("projects/-p");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{id}.jsonl"));
@@ -85,16 +86,16 @@ impl Home {
         path
     }
 
-    fn said(&self, id: &str) -> PathBuf {
+    pub(crate) fn said(&self, id: &str) -> PathBuf {
         self.write("default", id, &[said("user")])
     }
 
-    fn moved(&self, from: &str, to: &str) {
+    pub(crate) fn moved(&self, from: &str, to: &str) {
         self.write("default", from, &[said("user"), moved(from, to)]);
     }
 
     /// A living process with a session file.
-    fn process(&self, folder: &str, pid: u32, body: &str, args: &[&str], cwd: Option<&str>) {
+    pub(crate) fn process(&self, folder: &str, pid: u32, body: &str, args: &[&str], cwd: Option<&str>) {
         let dir = self.config(folder).join("sessions");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(format!("{pid}.json")), body).unwrap();
@@ -102,35 +103,35 @@ impl Home {
     }
 
     /// A living process without a session file.
-    fn running(&self, pid: u32, args: &[&str], cwd: Option<&str>) {
+    pub(crate) fn running(&self, pid: u32, args: &[&str], cwd: Option<&str>) {
         let args = args.iter().map(|a| (*a).to_owned()).collect();
         let entry = (args, cwd.map(PathBuf::from));
         self.processes.0.lock().unwrap().insert(pid, entry);
     }
 
     /// A conversation that a living terminal has.
-    fn held(&self, id: &str) {
+    pub(crate) fn held(&self, id: &str) {
         self.said(id);
         let body = format!(r#"{{"sessionId":"{id}"}}"#);
         self.process("default", 9001, &body, &["claude"], Some("/p"));
     }
 
     /// A conversation of which nothing can be told: a broken record.
-    fn unknown(&self, id: &str) {
+    pub(crate) fn unknown(&self, id: &str) {
         let broken = r#"{"type":"continued-in"}"#.to_owned();
         self.write("default", id, &[said("user"), broken]);
     }
 }
 
-fn said(who: &str) -> String {
+pub(crate) fn said(who: &str) -> String {
     format!(r#"{{"type":"{who}","message":{{"content":"hi"}}}}"#)
 }
 
-fn moved(from: &str, to: &str) -> String {
+pub(crate) fn moved(from: &str, to: &str) -> String {
     format!(r#"{{"type":"continued-in","sessionId":"{from}","continuedInSessionId":"{to}"}}"#)
 }
 
-fn age(path: &Path, seconds: u64) {
+pub(crate) fn age(path: &Path, seconds: u64) {
     stamp(path, SystemTime::now() - Duration::from_secs(seconds));
 }
 
@@ -430,7 +431,7 @@ fn a_write_after_the_holders_ended_is_unknown() {
 
 // The places that type `--resume`, and the waiting id.
 
-fn tab(claude: Option<&str>, waiting: Option<&str>) -> Session {
+pub(crate) fn tab(claude: Option<&str>, waiting: Option<&str>) -> Session {
     let program = if claude.is_some() {
         Program::Claude
     } else {
@@ -444,20 +445,20 @@ fn tab(claude: Option<&str>, waiting: Option<&str>) -> Session {
     session
 }
 
-fn hangar(tabs: Vec<Session>) -> Hangar {
+pub(crate) fn hangar(tabs: Vec<Session>) -> Hangar {
     Hangar::new(vec![Workspace::new("home", tabs)])
 }
 
-type Ids = (Option<String>, Option<String>);
+pub(crate) type Ids = (Option<String>, Option<String>);
 
-fn ids(tab: &Session) -> Ids {
+pub(crate) fn ids(tab: &Session) -> Ids {
     (
         tab.claude_session_id.clone(),
         tab.waiting_claude_session_id.clone(),
     )
 }
 
-fn both(claude: Option<&str>, waiting: Option<&str>) -> Ids {
+pub(crate) fn both(claude: Option<&str>, waiting: Option<&str>) -> Ids {
     (claude.map(str::to_owned), waiting.map(str::to_owned))
 }
 
@@ -465,7 +466,7 @@ type Kept = std::rc::Rc<std::cell::RefCell<Option<(Shared, std::rc::Rc<Sessions>
 
 /// A window over `shown`. With `bin`, its shells run and find the `claude`
 /// there; without, they cannot be started.
-fn open(shown: Hangar, bin: Option<PathBuf>) -> (Harness, Shared, std::rc::Rc<Sessions>) {
+pub(crate) fn open(shown: Hangar, bin: Option<PathBuf>) -> (Harness, Shared, std::rc::Rc<Sessions>) {
     let kept: Kept = Default::default();
     let out = std::rc::Rc::clone(&kept);
     let harness = Harness::open(1280., 800., move |wake| {
@@ -518,7 +519,7 @@ fn launched(tabs: Vec<Session>) -> Hangar {
     shown
 }
 
-fn first(hangar: &Hangar) -> &Session {
+pub(crate) fn first(hangar: &Hangar) -> &Session {
     &hangar.workspaces[0].sessions[0]
 }
 
@@ -669,7 +670,9 @@ fn waiting_id_comes_back_with_a_reopened_tab() {
 fn pressed(claude: &str) -> Option<String> {
     let shown = hangar(vec![tab(None, None)]);
     let id = shown.workspaces[0].sessions[0].tab_id.clone();
-    crate::start_claude::resume_now(&shown, &id, claude).and_then(Click::line)
+    crate::start_claude::resume_now(&shown, &id, claude)
+        .and_then(|click: Click| click.line().ok())
+        .map(|(_, line)| line)
 }
 
 #[test]
@@ -936,7 +939,7 @@ fn a_waiting_tab_is_not_taken_by_folder() {
 // What waits for the second look.
 
 /// A `claude` that notes each start.
-fn fake_claude(home: &Home) -> (PathBuf, PathBuf) {
+pub(crate) fn fake_claude(home: &Home) -> (PathBuf, PathBuf) {
     let bin = home.root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let log = home.root.join("claude.log");
@@ -1060,22 +1063,10 @@ fn the_resume_button_types_a_recent_conversation_after_the_watch() {
     fs::write(bin.join("prompt.sh"), prompt).unwrap();
     age(&home.said("x"), 1);
     let (_harness, _, sessions) = open(hangar(Vec::new()), Some(bin));
-    let mut shown = hangar(vec![tab(None, None)]);
+    let shown = hangar(vec![tab(None, None)]);
     let id = shown.workspaces[0].sessions[0].tab_id.clone();
     let started = sessions.start_in(&id, None, Some("home"), true, &Default::default());
     let live = sessions.live(started.live.unwrap()).unwrap();
-    let ask = crate::start_claude::start_worker(None, |_, _| {});
-    ask.send(crate::start_claude::Ask::Watch(Some(
-        crate::start_claude::Watch {
-            tab_id: id.clone(),
-            projects: None,
-            folder: None,
-            open: Vec::new(),
-            transport: live.transport().clone(),
-        },
-    )))
-    .unwrap();
-    shown.shell_panel.ask = Some(ask);
     // The shell is at its prompt by then.
     let until = Instant::now() + Duration::from_secs(10);
     while live.transport().prompt() != crate::terminal::Prompt::Ready {
@@ -1083,9 +1074,9 @@ fn the_resume_button_types_a_recent_conversation_after_the_watch() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let click = crate::start_claude::resume_now(&shown, &id, "x").unwrap();
-    let ask = shown.shell_panel.ask.clone().unwrap();
-    let later = crate::start_claude::Ask::Later(Box::new(click));
-    ask.send(later).unwrap();
+    let transport = Some(live.transport().clone());
+    let press = crate::resume_notice::Press::new(Kind::Listed, click, started.live, transport);
+    std::thread::spawn(move || press.run());
     assert!(
         after_a_while(&log).is_empty(),
         "typed before the second look"
@@ -1170,7 +1161,6 @@ fn a_tab_that_was_not_resumed_says_why_and_can_be_checked_again() {
     assert_eq!(shown.not_resumed(&id), Some(("x", Why::Held)));
     assert_eq!(shown.not_resumed(&other), Some(("y", Why::Unknown)));
     assert!(shown.check_again(&id, &sessions));
-    asked(&mut shown, &sessions);
     assert_eq!(shown.not_resumed(&id), Some(("x", Why::Held)));
     home.processes.0.lock().unwrap().clear();
     let live = shown.workspaces[0].sessions[0].live.unwrap();
@@ -1181,8 +1171,10 @@ fn a_tab_that_was_not_resumed_says_why_and_can_be_checked_again() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(shown.check_again(&id, &sessions));
-    asked(&mut shown, &sessions);
     assert_eq!(shown.not_resumed(&id), None);
+    assert_eq!(ids(first(&shown)), both(None, Some("x")));
+    assert_eq!(fs::read_to_string(&log).unwrap_or_default(), "");
+    assert!(shown.resume_again(&id, &sessions));
     assert_eq!(ids(first(&shown)), both(Some("x"), Some("x")));
     let until = Instant::now() + Duration::from_secs(10);
     let typed = || fs::read_to_string(&log).unwrap_or_default();
@@ -1231,7 +1223,13 @@ fn a_session_file_of_an_earlier_process_with_the_same_id_holds_nothing() {
     home.said("x");
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let now = now.unwrap().as_millis();
+    let boot = crate::claude_session::mac_start().unwrap() * 1000;
+    let own = crate::claude_session::process_start(std::process::id()).unwrap() * 1000;
     let cases = [
+        // Ids begin anew with the Mac. A few seconds off says nothing.
+        (format!(r#""startedAt":{}"#, boot - 10_000), false),
+        (format!(r#""startedAt":{}"#, boot + 10_000), true),
+        (format!(r#""startedAt":{}"#, own - 3_000), true),
         (
             r#""procStart":"Mon Jan  1 00:00:00 2001""#.to_owned(),
             false,
@@ -1346,7 +1344,9 @@ fn the_report_of_the_move_counts_what_was_resumed_and_what_was_not() {
     let _ = started(&log, 1);
     let held = shown.workspaces[0].sessions[2].tab_id.clone();
     shown.workspaces[0].sessions[2].waiting_claude_session_id = Some("z".into());
-    shown.not_resumed.insert(held, ("z".into(), Why::Held));
+    let state = crate::resume_notice::State::Elsewhere;
+    let notice = crate::resume_notice::Notice::new("z", state, &Default::default(), None);
+    shown.notices.insert(held, notice);
     let report = crate::move_in::Report {
         sign_in_again: true,
         ..Default::default()

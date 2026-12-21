@@ -424,12 +424,22 @@ impl Real {
         }
     }
 
-    /// Each text that is cut, too wide for what it is in, or drawn twice. In
-    /// a small window a text may be further down in a part that scrolls.
     fn wrong(&mut self) -> Vec<String> {
-        let dom = self.runtime.dom();
+        unreadable(&self.runtime, &mut self.fonts, self.size == WHOLE)
+    }
+}
+
+/// Each text that is cut, too wide for what it is in, or drawn twice. Unless
+/// all of it has to be in sight, a text may be further down in a part that
+/// scrolls.
+pub(crate) fn unreadable(
+    runtime: &Runtime<WeaveApp>,
+    fonts: &mut TextSystem,
+    in_sight: bool,
+) -> Vec<String> {
+        let dom = runtime.dom();
         let bounds = |id: surface::NodeId| {
-            self.runtime.computed().expect("a layout").nodes[id.index()].bounds
+            runtime.computed().expect("a layout").nodes[id.index()].bounds
         };
         let mut wrong = Vec::new();
         let mut left = vec![(dom.by_id("window").unwrap(), Vec::new())];
@@ -438,7 +448,7 @@ impl Real {
             let at = bounds(id);
             let mut within = outer.clone();
             within.push((at, true));
-            if self.size != WHOLE && node.style().clip {
+            if !in_sight && node.style().clip {
                 within.iter_mut().for_each(|(_, all)| *all = false);
             }
             left.extend(dom.children(id).map(|child| (child, within.clone())));
@@ -458,8 +468,8 @@ impl Real {
                     wrong.push(format!("drawn twice: {}", node.name()));
                     continue;
                 }
-                (Some(text), None) => self.fonts.measure_text(text, &style, wide).1,
-                (None, Some(spans)) => self.fonts.measure_spans(spans, &style, wide).1,
+                (Some(text), None) => fonts.measure_text(text, &style, wide).1,
+                (None, Some(spans)) => fonts.measure_spans(spans, &style, wide).1,
                 (None, None) => continue,
             };
             if height > at.height + 0.5 {
@@ -467,7 +477,6 @@ impl Real {
             }
         }
         wrong
-    }
 }
 
 #[test]

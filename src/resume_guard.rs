@@ -565,4 +565,4 @@ impl Guard {
 
 #[cfg(test)]
 #[path = "resume_guard_tests.rs"]
-mod tests;
+pub(crate) mod tests;
