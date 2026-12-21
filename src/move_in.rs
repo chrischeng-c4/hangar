@@ -1225,15 +1225,7 @@ impl Mover {
     // ----- state ---------------------------------------------------------
 
     fn load(&self) -> Loaded {
-        let bytes = match fs::read(self.env.data.join("move.json")) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Loaded::Missing,
-            Err(_) => return Loaded::Broken,
-        };
-        match serde_json::from_slice::<State>(&bytes) {
-            Ok(state) if state.format == 1 => Loaded::State(Box::new(state)),
-            _ => Loaded::Broken,
-        }
+        load(&self.env.data)
     }
 
     fn save(&self, state: &State) -> io::Result<()> {
@@ -3443,6 +3435,31 @@ fn add_tab(
 }
 
 // ----- files ---------------------------------------------------------------
+
+fn load(data: &Path) -> Loaded {
+    let bytes = match fs::read(data.join("move.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Loaded::Missing,
+        Err(_) => return Loaded::Broken,
+    };
+    match serde_json::from_slice::<State>(&bytes) {
+        Ok(state) if state.format == 1 => Loaded::State(Box::new(state)),
+        _ => Loaded::Broken,
+    }
+}
+
+/// Whether Rusterm has its file and nothing of a move is left, without the
+/// lock: for a start that cannot get it.
+pub(crate) fn is_in_use(env: &Env) -> bool {
+    env.data.join(FILE).exists()
+        && match load(&env.data) {
+            Loaded::Missing => true,
+            Loaded::Broken => false,
+            Loaded::State(state) => {
+                matches!(state.step, Step::Idle | Step::Done) && state.after.is_none()
+            }
+        }
+}
 
 fn private_folder(folder: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(folder)

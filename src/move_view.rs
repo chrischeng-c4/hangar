@@ -16,8 +16,8 @@ use weave_reactive::{signal, ReadSignal, WriteSignal};
 
 use crate::look::*;
 use crate::move_in::{
-    unmerged_note, After, Around, Confirmation, Conversation, Env, Mover, OpenError, Progress,
-    Refusal, Report, Screen, Step, Window,
+    is_in_use, unmerged_note, After, Around, Confirmation, Conversation, Env, Mover, OpenError,
+    Progress, Refusal, Report, Screen, Step, Window,
 };
 use crate::names::{Names, CLI, OLD};
 use crate::old_install::runs_in_old_tab;
@@ -137,14 +137,18 @@ impl Moving {
     }
 
     fn with(&mut self, work: impl FnOnce(&mut Mover) -> Screen) -> Screen {
+        let old_file = self.env.old.file.clone();
         let mover = match self.mover() {
             Ok(mover) => mover,
             Err(reason) => return Screen::FailedAfter { reason },
         };
         match work(mover) {
             // The old file has its other name still, so the old app is no way
-            // on, as that screen says it is.
-            Screen::FailedBefore { reason } if mover.under_way() => Screen::FailedAfter { reason },
+            // on, as that screen says it is. `move.json` alone does not tell:
+            // on a full disk the file can be back and "idle" not written.
+            Screen::FailedBefore { reason } if mover.under_way() && !old_file.exists() => {
+                Screen::FailedAfter { reason }
+            }
             screen => screen,
         }
     }
@@ -279,6 +283,11 @@ pub fn begin(
     let mover = match Mover::open(env.clone()) {
         Ok(mover) => mover,
         Err(OpenError::Busy { pid }) => return Begin::End(i32::from(!pid.is_some_and(raise))),
+        // A move that ended long ago keeps nobody from their tabs.
+        Err(OpenError::Failed(why)) if is_in_use(&env) => {
+            eprintln!("{CLI}: cannot open the lock of the move: {why}");
+            return Begin::Usual(None);
+        }
         // An empty Rusterm would write a file of its own, and the tabs would
         // never be offered again. The window tries again and says why.
         Err(OpenError::Failed(_)) => {
@@ -538,9 +547,6 @@ fn answer(work: &mut impl Work, seq: u64, ask: Ask, tell: &dyn Fn(Told)) -> Opti
                 count = 0;
                 work.confirm(&mut |now| at(Doing::Step(now.step), 0))
             }
-            // They ended by themselves: there is nothing to stop, and the first
-            // screen says so.
-            Screen::Confirm(asked) if asked.tabs == 0 => work.cancel(),
             screen => screen,
         },
         Ask::Confirm => work.confirm(&mut |now| at(Doing::Step(now.step), count)),
@@ -555,6 +561,12 @@ fn answer(work: &mut impl Work, seq: u64, ask: Ask, tell: &dyn Fn(Told)) -> Opti
                 Err(reason) => Some(Page::NotOpened(reason)),
             }
         }
+    };
+    let screen = match screen {
+        // They ended by themselves: there is nothing to stop, and the first
+        // screen says so.
+        Screen::Confirm(asked) if asked.tabs == 0 => work.cancel(),
+        screen => screen,
     };
     // Neither of the two is ever a page: another program goes on.
     let moved = matches!(screen, Screen::Moved(_));
@@ -1548,10 +1560,10 @@ fn own_file_appeared(names: &Names, seen: &Seen, press: &Press) -> Vec<V> {
     said.extend(running.map(still_running));
     let mut body = error_heading("The move did not finish");
     body.extend([
-        explanation(&if running.is_some() {
-            format!("{new} did not open your tabs yet.")
-        } else {
+        explanation(&if seen.around.running == Some(0) {
             format!("Your tabs were stopped, but {new} did not open them yet.")
+        } else {
+            format!("{new} did not open your tabs yet.")
         }),
         lines(said),
         old_or_again(seen, press),

@@ -771,7 +771,8 @@ The move has a window of its own (`src/move_view.rs`). One thread holds the `Mov
 | The program was started below the old hangard (4.4) | It starts itself again with `open -n` and ends. A build that is not in an app bundle cannot do this: it says so and ends |
 | Rusterm has its file, and nothing of a move is left | The lock is released; a start as always |
 | No file, and no trace of the old installation | The same |
-| The lock or its folder cannot be opened | The window of the move with the reason. An empty Rusterm would write a file of its own, and the tabs would never be offered again |
+| The lock or its folder cannot be opened | When Rusterm has its file and nothing of a move is due: a start as always. Else the window of the move with the reason. An empty Rusterm would write a file of its own, and the tabs would never be offered again |
+| `HOME` is not set | The start ends with code 1: there is no place to look, or to keep a file |
 | Anything else | The window of the move |
 
 **Small windows.** The artboards are 1280 by 800. In a smaller window the screen scrolls, and the buttons of the dialog stay in sight.
@@ -801,7 +802,8 @@ A crash at any point goes on from the value that is written. When rustermd does 
 | Rename-failed-after, another reason than rustermd | "Your tabs were stopped, but Rusterm did not open them yet: \<reason>." |
 | Rename-failed-after, tabs still run in Hangar | "Rusterm did not open your tabs yet: \<reason>." with the green line "**9 tabs are still running.** Closing this window does not stop them." |
 | Rename-failed-after, and nothing is known of the tabs | The same sentence, "Rusterm did not open your tabs yet: \<reason>.", without a line about the tabs |
-| Rename-own-file-appeared before the stop | "Rusterm did not open your tabs yet." and the same green line |
+| Rename-own-file-appeared, and the tabs run or cannot be counted | "Rusterm did not open your tabs yet.", with the green line when they run |
+| A failure before the stop, and the old file still has its other name | Not "Your tabs were not moved", which sends the user to Hangar, but the sentence for what is known of the tabs. The name of the file decides, not `move.json` (4.3.1, `restore`) |
 | "Start without them" did not work | "The move did not finish", "Rusterm did not open your tabs yet: \<reason>.", "Close window", "Try again" |
 | Rename-done | The sentence of 4.7 about a file that could not be merged, as a gray line |
 | Everywhere | The plural of each line about a conversation, and the singular of each line about tabs |
