@@ -2,6 +2,8 @@
 
 Epic: #145. Status: **approved**. The review has passed. The user approved all 20 screens, their texts and the decisions of section 9 on 2026-12-20. No question is open.
 
+State on 2026-12-22: the switch (pull request 9 of section 7) is merged, Rusterm 0.7.1 is released, and the documents use the new name (10). This text keeps the tense in which it was approved.
+
 The app becomes **Rusterm**, the command **`rusterm`**, the background program **`rustermd`**. The old command gets no alias. The first version is 0.7.1, together with rush 0.7.1. "v0.7.0" below always means the released **rush** v0.7.0; there is no release of Hangar 0.7.0.
 
 ## 1. Names shared with rush
@@ -910,7 +912,7 @@ Tests come first in each one. New logic and mechanical renaming are never in the
 | `tests/fixtures/` | Not read. `record_window.rs` is built inside a clone of 0.6.2 by the trial |
 | `Cargo.toml`, `Cargo.lock`, `tests/hangar_ui.rs` | Package `rusterm`, with `[[bin]] name = "hangar"`; the file gets the new name |
 
-Everything is computed before the first file is written. The script prints each comment that still has the old name, as the list for 9. A few of them say "an old hangard" and mean the previous background program of this app, not the old installation; 9 changes those. The script and `tests/rename_code.rs` are removed in 10; until then both are on the list of the test for old names.
+Everything is computed before the first file is written. The script prints each comment that still has the old name, as the list for 9. A few of them say "an old hangard" and mean the previous background program of this app, not the old installation; 9 changes those. The script and `tests/rename_code.rs` were removed in 10.
 
 **The old app's behavior is pinned early.** The first part of T builds 0.6.2 from its tag and the hangard of 0.3.0 from its commit, and records each line of the table "Why the old file is set aside" and the answers to `Status` and `Shutdown`, and which programs live on after the stop. These recordings are the fixtures of 3 and 5. So the dangerous assumptions are tested before code depends on them. This has already corrected one: the old hangard does not end every program of its tabs (4.2).
 
@@ -960,7 +962,7 @@ All others:
 - **8:** no test changes its meaning. The reviewer runs the script on the parent commit and compares the result.
 - **9:** a tab has the whole new set and no old name, also when Rusterm was opened from an old tab; an install beside an old app changes nothing of it; the version, the rush tag and the names belong together.
 
-Until 9 is merged, `main` builds a complete app with the old name.
+Until 9 was merged, `main` built a complete app with the old name.
 
 ### Acceptance criteria of the epic
 

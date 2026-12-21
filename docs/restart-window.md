@@ -1,17 +1,17 @@
 # Restart the window, and say when a new build is installed
 
-Issue: #125. Epic: #35 (background hangard). This document is the design. It is approved before any test or code is written (AGENTS.md, step 1 and 2).
+Issue: #125. Epic: #35 (background rustermd). This document is the design. It is approved before any test or code is written (AGENTS.md, step 1 and 2).
 
 ## What exists today
 
 - `⌘Q` with live tabs opens the quit dialog (`src/lib.rs` `close_requested`, `src/dialog.rs` `quit_dialog`). Its choices: Cancel, *全部停止並離開* (`quit_stop_all`, which calls `daemon.shutdown`), and *僅關閉視窗（保留 Sessions）* (`quit_detach`, which only closes the window).
 - `daemon_upgrade::relaunch` (`src/daemon_upgrade.rs`) reopens the bundle with `/usr/bin/open -n <bundle>`. The old window does not wait for anything: it closes at once.
 - The workspace file is written by `store::Saver` (`src/store.rs`). Each write is a temporary file that is flushed and renamed over the saved file, then the folder is synced. The saver thread is joined when the saver is dropped, so a dropped saver has written its last state.
-- The window of a new build that meets an old hangard is `daemon_upgrade::app` (protocol mismatch). It stops the old hangard only after confirmation.
+- The window of a new build that meets an old rustermd is `daemon_upgrade::app` (protocol mismatch). It stops the old rustermd only after confirmation.
 
 ## 1. How the new window waits for the old one
 
-`open -n` starts a second process while the old window is still open. Two windows must not attach the same tabs or write the same file, so the handoff uses a marker file in the channel folder (`~/Library/Application Support/hangar/` or `.../hangar-preview/`, next to `workspaces.json`):
+`open -n` starts a second process while the old window is still open. Two windows must not attach the same tabs or write the same file, so the handoff uses a marker file in the channel folder (`~/Library/Application Support/rusterm/` or `.../rusterm-preview/`, next to `workspaces.json`):
 
 `restart.json`
 
@@ -26,50 +26,50 @@ Issue: #125. Epic: #35 (background hangard). This document is the design. It is 
 
 Sequence:
 
-1. **Old window** (on `restart` or the menu item, after confirmation if needed): it does not stop anything in hangard. It writes its current state through its `Saver` and keeps the `Saver` running; it does **not** drop it before `started`. It writes `restart.json` with `state: requested` and starts `open -n <bundle> --args --restart <token>`. It waits up to 12 s for `state: started` (the control connection gives up after 15 s, so the wait stays below it). Changes made during this wait are queued in the same `Saver`, so they are written too.
+1. **Old window** (on `restart` or the menu item, after confirmation if needed): it does not stop anything in rustermd. It writes its current state through its `Saver` and keeps the `Saver` running; it does **not** drop it before `started`. It writes `restart.json` with `state: requested` and starts `open -n <bundle> --args --restart <token>`. It waits up to 12 s for `state: started` (the control connection gives up after 15 s, so the wait stays below it). Changes made during this wait are queued in the same `Saver`, so they are written too.
 2. **New window** starts with `--restart <token>`. It writes `state: started` and its own pid. It shows *Waiting for the previous window to close*. It does not read the workspace file and does not create a saver yet.
 3. **Old window** sees `started`. It answers the control call (see 5), drops its `Saver` (the drop joins the writer thread, so the last state is on disk), closes its control server (so the socket path is free) and closes the window. It exits.
-4. **New window** polls the old pid. It is gone when the pid does not exist or the start time differs (pid reuse). Only then does it read the workspace file, create the saver, attach to hangard by the same ids, and write `state: attached` with the tab count. On any error it writes `state: failed` with the reason and keeps its window open with the error.
+4. **New window** polls the old pid. It is gone when the pid does not exist or the start time differs (pid reuse). Only then does it read the workspace file, create the saver, attach to rustermd by the same ids, and write `state: attached` with the tab count. On any error it writes `state: failed` with the reason and keeps its window open with the error.
 
-If step 2 does not happen within 12 s, the old window stays open and says why (*Hangar could not start the new window: …*). Nothing is stopped. If `open` itself fails, the same happens.
+If step 2 does not happen within 12 s, the old window stays open and says why (*Rusterm could not start the new window: …*). Nothing is stopped. If `open` itself fails, the same happens.
 
-**Failed start after a dropped Saver.** If the old window has already dropped its `Saver` (for example after `started`, and the new window then fails before it attaches) the tabs stay in hangard and the old window is gone. If the handoff is abandoned in any other way after a `Saver` was dropped, the old window recreates it with `store::Saver::new(file, known)`, where `known` is the state last written, and saves the current state again. Changes made after the recreation are written as usual. Test: a failed start leaves every change made during the wait in the file, and a later change is still written.
+**Failed start after a dropped Saver.** If the old window has already dropped its `Saver` (for example after `started`, and the new window then fails before it attaches) the tabs stay in rustermd and the old window is gone. If the handoff is abandoned in any other way after a `Saver` was dropped, the old window recreates it with `store::Saver::new(file, known)`, where `known` is the state last written, and saves the current state again. Changes made after the recreation are written as usual. Test: a failed start leaves every change made during the wait in the file, and a later change is still written.
 
-A marker whose `state` is `attached`, `failed` or `not_started` stays until the next restart overwrites it, so that `hangar restart` can read the answer; it blocks nothing. A marker older than 5 minutes is ignored.
+A marker whose `state` is `attached`, `failed` or `not_started` stays until the next restart overwrites it, so that `rusterm restart` can read the answer; it blocks nothing. A marker older than 5 minutes is ignored.
 
 Pid and start time together identify the old process; the token identifies this restart. Two restarts at once: the second `requested` is refused while a marker is in state `requested` or `started`.
 
-## 2. Tabs that do not run in hangard, and private terminals
+## 2. Tabs that do not run in rustermd, and private terminals
 
-- **In-process tabs.** When no hangard is reachable, the window runs its sessions itself (`client: None` in `live_app_auto_daemon`). Closing the window ends them. These are counted as *would end*.
-- **Private TTY tabs** (`hangar tty`, `docs/private-tty.md`). They are temporary foreground tabs outside the saved layout. They are counted as *would end* too. Step 4 checks whether they run in hangard; the count follows the check.
-- **Tabs in hangard.** They keep running. Nothing about them changes.
+- **In-process tabs.** When no rustermd is reachable, the window runs its sessions itself (`client: None` in `live_app_auto_daemon`). Closing the window ends them. These are counted as *would end*.
+- **Private TTY tabs** (`rusterm tty`, `docs/private-tty.md`). They are temporary foreground tabs outside the saved layout. They are counted as *would end* too. Step 4 checks whether they run in rustermd; the count follows the check.
+- **Tabs in rustermd.** They keep running. Nothing about them changes.
 
-When the count of *would end* is greater than zero, the restart asks first: the dialog names the tabs (*2 tabs run outside hangard and end when Hangar restarts.*) and offers **Cancel** and **End 2 and restart**. Cancel changes nothing: no marker, no spawn, no close. When the count is zero, the restart does not ask.
+When the count of *would end* is greater than zero, the restart asks first: the dialog names the tabs (*2 tabs run outside rustermd and end when Rusterm restarts.*) and offers **Cancel** and **End 2 and restart**. Cancel changes nothing: no marker, no spawn, no close. When the count is zero, the restart does not ask.
 
-The ⌘Q dialog gets a third choice *重新啟動 Hangar* between the two existing ones. It appears under the same condition as the dialog (live sessions exist). The menu item *Restart Hangar* is always there.
+The ⌘Q dialog gets a third choice *重新啟動 Rusterm* between the two existing ones. It appears under the same condition as the dialog (live sessions exist). The menu item *Restart Rusterm* is always there.
 
 ## 3. How the installed build is read, without starting it
 
-Two facts are needed: the build (version and git sha) and the hangard protocol it speaks.
+Two facts are needed: the build (version and git sha) and the rustermd protocol it speaks.
 
 - **Build.** `scripts/bundle-app.sh` writes `CFBundleShortVersionString` and `CFBundleVersion` (`<version>+<sha>`) into `Contents/Info.plist`. It is read with a plain file read, no process. This is the first check.
-- **Protocol.** The plist does not carry it. The protocol is a constant in `src/daemon.rs` (`DAEMON_PROTOCOL_VERSION`). The installed binary reports it with a new `hangar --version --json` command. It is handled in `main.rs` before the GUI starts, like `hangar daemon`, so it starts no window. It is probed like rush's version (`src/build_info.rs` `probe`): `env_clear`, `PATH=/usr/bin:/bin`, stdin and stderr null, 500 ms limit, a 1 KiB read, and strict validation of the output. Output: `{"version": "...", "git_sha": "...", "hangard_protocol": 2}`. It is the same flag rush uses (`rush --version --json`); no separate `hangar version` command is added.
-- **Running hangard.** Its protocol comes from `status.protocol_version`. A protocol 1 daemon does not send that field (`src/daemon.rs`), so a missing field means 1.
+- **Protocol.** The plist does not carry it. The protocol is a constant in `src/daemon.rs` (`DAEMON_PROTOCOL_VERSION`). The installed binary reports it with a new `rusterm --version --json` command. It is handled in `main.rs` before the GUI starts, like `rusterm daemon`, so it starts no window. It is probed like rush's version (`src/build_info.rs` `probe`): `env_clear`, `PATH=/usr/bin:/bin`, stdin and stderr null, 500 ms limit, a 1 KiB read, and strict validation of the output. Output: `{"version": "...", "git_sha": "...", "rustermd_protocol": 2}`. It is the same flag rush uses (`rush --version --json`); no separate `rusterm version` command is added.
+- **Running rustermd.** Its protocol comes from `status.protocol_version`. A protocol 1 daemon does not send that field (`src/daemon.rs`), so a missing field means 1.
 
-The notice compares the installed build with the window's own build and the installed protocol with the running hangard's protocol.
+The notice compares the installed build with the window's own build and the installed protocol with the running rustermd's protocol.
 
 Cost and threads: the version probe and `codesign --verify` run only when the Info.plist build differs from the running window's build. They run on a worker thread, never on the UI thread, and the result comes back to the window through a channel.
 
 ## 4. How a half-finished install is recognised
 
-`bundle-app.sh` writes in this order: `Info.plist` (new), then the binary (`MacOS/.hangar.tmp.<pid>`, renamed into place), then the icon, then the signature, then LaunchServices, then rush and the link. So during an install the plist and the binary can disagree, or the signature can be out of date.
+`bundle-app.sh` writes in this order: `Info.plist` (new), then the binary (`MacOS/.rusterm.tmp.<pid>`, renamed into place), then the icon, then the signature, then LaunchServices, then rush and the link. So during an install the plist and the binary can disagree, or the signature can be out of date.
 
 The notice is shown only when **all** of these hold, checked on two polls in a row:
 
-1. No `MacOS/.hangar.tmp.*` file exists in the bundle.
+1. No `MacOS/.rusterm.tmp.*` file exists in the bundle.
 2. `codesign --verify --deep --strict` on the bundle passes.
-3. The plist `CFBundleVersion` equals the build reported by the binary (`hangar --version --json`).
+3. The plist `CFBundleVersion` equals the build reported by the binary (`rusterm --version --json`).
 4. The binary's modification time is at least 10 s old.
 
 Polls run every 20 s, so the notice appears within about a minute of a finished install, also when the version number is the same (the sha differs). A build that fails check 2 or 3 is never shown as installed.
@@ -78,42 +78,42 @@ Open point: a completion marker written last by `bundle-app.sh` would make check
 
 Dismissal: the dismissed build (`version+sha`) is stored in `dismissed-build.json` in the channel folder. A new build shows the notice again. The workspace file is not changed.
 
-Protocol change: if the installed protocol differs from the running hangard's, the notice says *All tabs must stop before the update.* Its button goes through the existing `daemon_upgrade` confirmation (*Stop all and update…*). Nothing stops without it. If the protocol is the same, the restart keeps hangard running.
+Protocol change: if the installed protocol differs from the running rustermd's, the notice says *All tabs must stop before the update.* Its button goes through the existing `daemon_upgrade` confirmation (*Stop all and update…*). Nothing stops without it. If the protocol is the same, the restart keeps rustermd running.
 
-## 5. `hangar restart` from a tab, and the answer when the window ends
+## 5. `rusterm restart` from a tab, and the answer when the window ends
 
 - The CLI sends a new control method `app.restart` with `{"confirm": false}` to the channel's control socket (stable or Preview, as `client_socket_path` picks it).
-- If nothing would end, the window starts the sequence of section 1 at once. If something would end, the window shows the dialog of section 2 and the request waits for the answer. The CLI prints *waiting for confirmation in the Hangar window*. Cancel answers with an error.
-- Protocol change: the window first asks in the old window (the existing *Stop all and update…* confirmation). Only after the confirmation does it stop hangard, then restart. If the user cancels, or the stop fails, the old window and its tabs stay as they are: no marker, no spawn, no stop.
-- After the new window attaches, it compares the set of tab ids in hangard with the set of ids saved before the restart (not only the count). A different set is `state: failed` with the reason, and the window shows the error.
+- If nothing would end, the window starts the sequence of section 1 at once. If something would end, the window shows the dialog of section 2 and the request waits for the answer. The CLI prints *waiting for confirmation in the Rusterm window*. Cancel answers with an error.
+- Protocol change: the window first asks in the old window (the existing *Stop all and update…* confirmation). Only after the confirmation does it stop rustermd, then restart. If the user cancels, or the stop fails, the old window and its tabs stay as they are: no marker, no spawn, no stop.
+- After the new window attaches, it compares the set of tab ids in rustermd with the set of ids saved before the restart (not only the count). A different set is `state: failed` with the reason, and the window shows the error.
 - The old window answers the control call when it has `state: started`. The answer is *restarting*, not *restarted*: the old window is about to end.
 - The CLI then polls `restart.json` every 250 ms, up to 60 s. It prints the result of the new window: `attached` (with the tab count) or `failed` (with the reason).
 
 Exit codes: `0` attached. `1` cancelled in the window. `2` the new window did not start (the old window is still open). `3` the new window started and failed to attach, or the 60 s passed. Nothing is stopped in any case, except what the user confirmed.
 
-A tab that calls `hangar restart` runs in hangard, so its own shell lives on. The restart does not stop it.
+A tab that calls `rusterm restart` runs in rustermd, so its own shell lives on. The restart does not stop it.
 
-Preview: `hangar-preview restart` uses the Preview control socket, its folder, and `open -n` on `Hangar Preview.app` (the bundle of the running executable). The stable app is never addressed.
+Preview: `rusterm-preview restart` uses the Preview control socket, its folder, and `open -n` on `Rusterm Preview.app` (the bundle of the running executable). The stable app is never addressed.
 
 ## Limits of the design
 
 - Two windows exist for a short time (old until `started`, new until the old pid is gone). Only the old window writes the file during that time, and only before `started`. The new window reads the file after the old one is gone.
-- If the new window fails after `started` (for example hangard cannot be reached), the old window is already gone, and the tabs stay in hangard. The window says why, and the user can start Hangar again. This is the only case where the user needs to act after a failed restart.
-- The control socket (`/tmp/hangar-ctl-<uid>.sock`) is held by the old window until `started`. The new window binds it only after the old pid is gone.
+- If the new window fails after `started` (for example rustermd cannot be reached), the old window is already gone, and the tabs stay in rustermd. The window says why, and the user can start Rusterm again. This is the only case where the user needs to act after a failed restart.
+- The control socket (`/tmp/rusterm-ctl-<uid>.sock`) is held by the old window until `started`. The new window binds it only after the old pid is gone.
 
 ## Tests (step 4, not yet written)
 
-Stub `open` (a script on a temporary `PATH`), temporary sockets and folders, a fake hangard. No real Hangar, hangard or rush is started. Tests will cover each acceptance criterion of #125, the marker states, the pid-reuse check, cancel changing nothing, the install checks 1 to 4, and the exit codes.
+Stub `open` (a script on a temporary `PATH`), temporary sockets and folders, a fake rustermd. No real Rusterm, rustermd or rush is started. Tests will cover each acceptance criterion of #125, the marker states, the pid-reuse check, cancel changing nothing, the install checks 1 to 4, and the exit codes.
 
 ## Files
 
 Step 4 changes: `src/daemon_upgrade.rs`, `src/dialog.rs`, `src/lib.rs`, `src/store.rs`, `src/control.rs`, `src/main.rs`, `src/build_info.rs`, `src/daemon.rs` (read only), and possibly `scripts/bundle-app.sh`.
 
-Another session currently changes `src/daemon_client.rs`, `src/control.rs`, `scripts/bundle-app.sh` and parts of `src/live.rs`. Before step 4, the files that are free are asked for at hangar:console.
+Another session currently changes `src/daemon_client.rs`, `src/control.rs`, `scripts/bundle-app.sh` and parts of `src/live.rs`. Before step 4, the files that are free are asked for at the console session.
 
 ## Design (Claude Design)
 
-Canvas "Hangar Design", page "Current: App lifecycle" (new artboards only; existing screens are unchanged). Until 2026-12-21 they were on the page "Profiles", row at y 11632. `Restart-menu` is on the page "Archive", because the menu was never built:
+Canvas "Rusterm Design", page "Current: App lifecycle" (new artboards only; existing screens are unchanged). Until 2026-12-21 they were on the page "Profiles", row at y 11632. `Restart-menu` is on the page "Archive", because the menu was never built:
 
 - Menu entry: `#artboard-Restart-menu`
 - ⌘Q dialog with the third choice: `#artboard-Restart-quit-dialog`
@@ -124,19 +124,19 @@ Canvas "Hangar Design", page "Current: App lifecycle" (new artboards only; exist
 Open questions for the approval:
 
 1. Language. The notice and the menu are in English, like the daemon update screens. The ⌘Q dialog and the question are in Chinese, like the existing ⌘Q dialog.
-2. Shortcut for *Restart Hangar*. None is proposed.
-3. The ⌘Q dialog gets *重新啟動 Hangar* as a separate row, because four buttons do not fit in 540 px.
-4. Tabs counted as *would end*: in-process tabs and private TTY tabs. Step 4 verifies whether `hangar tty` tabs run in hangard.
+2. Shortcut for *Restart Rusterm*. None is proposed.
+3. The ⌘Q dialog gets *重新啟動 Rusterm* as a separate row, because four buttons do not fit in 540 px.
+4. Tabs counted as *would end*: in-process tabs and private TTY tabs. Step 4 verifies whether `rusterm tty` tabs run in rustermd.
 5. Completion marker: a `bundle-app.sh` change that writes a marker last would make the install check exact. The script is held by another session.
-6. New command `hangar --version --json`, and the dismissed build kept in `dismissed-build.json`.
+6. New command `rusterm --version --json`, and the dismissed build kept in `dismissed-build.json`.
 
 ## Decisions (approved by the user on 2026-12-19)
 
 - a. Language: notice and menu in English; ⌘Q dialog and the "would end" question in Chinese.
-- b. No keyboard shortcut for *Restart Hangar*.
-- Menu entry: the pinned Weave revision (`743e7d4`) has no native menu API (Surface has `with_native_menus`, Weave does not pass it on). The menu entry is therefore replaced by a *Restart Hangar* button in the App settings window. The user agreed to this fallback on 2026-12-19. The menu artboard is not used.
-- c. The ⌘Q dialog has *重新啟動 Hangar* as a separate row.
-- d. "Would end" covers in-process tabs and private tty tabs; step 4 verifies whether `hangar tty` runs in hangard.
+- b. No keyboard shortcut for *Restart Rusterm*.
+- Menu entry: the pinned Weave revision (`743e7d4`) has no native menu API (Surface has `with_native_menus`, Weave does not pass it on). The menu entry is therefore replaced by a *Restart Rusterm* button in the App settings window. The user agreed to this fallback on 2026-12-19. The menu artboard is not used.
+- c. The ⌘Q dialog has *重新啟動 Rusterm* as a separate row.
+- d. "Would end" covers in-process tabs and private tty tabs; step 4 verifies whether `rusterm tty` runs in rustermd.
 - e. `scripts/bundle-app.sh` is not changed; the install check uses the four checks of section 4.
 - f. `dismissed-build.json` in the channel folder stores the "Later" build.
 - g. The issue is a sub-issue of epic #35 (linked on 2026-12-19).
@@ -147,21 +147,21 @@ The notices are one line in the content column, between the tab strip and the te
 
 ## Version query and the rush probe (review of #125, 2026-12-19)
 
-- `hangar --version --json` now prints `hangard_protocol`. It is the protocol constant of that build.
-- The probe of an installed bundle sets `HANGAR_VERSION_SKIP_RUSH=1`. Then the query does not start rush at all, so a stuck rush cannot use up the 500 ms limit. The output is the same JSON, without rush's result. Without the variable, the output is unchanged apart from the new field.
-- An old build does not print `hangard_protocol`, and it does not know the variable. Its version and sha are still read, so the install checks still run. Its protocol is **unknown**, and an unknown protocol is never taken as the same as the running one.
-- Unknown protocol shows the "all tabs must stop" notice (`#artboard-Restart-notice-stop-all`), with the text *Hangar X needs a newer hangard. All N tabs must stop before it can update.* Nothing stops until the user confirms in the existing *Stop all and update…* dialog. This is the same flow as a known protocol change.
+- `rusterm --version --json` now prints `rustermd_protocol`. It is the protocol constant of that build.
+- The probe of an installed bundle sets `RUSTERM_VERSION_SKIP_RUSH=1`. Then the query does not start rush at all, so a stuck rush cannot use up the 500 ms limit. The output is the same JSON, without rush's result. Without the variable, the output is unchanged apart from the new field.
+- A build with the old name (Hangar) prints `hangard_protocol`, which is read too. An older build prints neither field and does not know the variable. Its version and sha are still read, so the install checks still run. Its protocol is **unknown**, and an unknown protocol is never taken as the same as the running one.
+- Unknown protocol shows the "all tabs must stop" notice (`#artboard-Restart-notice-stop-all`), with the text *Rusterm X needs a newer rustermd. All N tabs must stop before it can update.* Nothing stops until the user confirms in the existing *Stop all and update…* dialog. This is the same flow as a known protocol change.
 - Tests: `version_query_tests` in `build_info.rs` (JSON field, skipped rush not started, stuck rush not waited for when skipped); `restart_probe_tests` (variable passed by the probe, probe returns within 2 s with a stuck rush, old build gives version and sha with protocol unknown).
 
 ## Flows as implemented (src/restart.rs, not yet wired into the window)
 
-The old window calls `request_restart` with injected dependencies: `confirm` (the question, only when `needs_confirm`), `stop` (hangard, only when `stops_hangard`), and `open(token)` (in production `open -n <bundle> --args --restart <token>`; in tests a stub). Order: already waiting? → confirm → stop → write `requested` → open → wait for `started`.
+The old window calls `request_restart` with injected dependencies: `confirm` (the question, only when `needs_confirm`), `stop` (rustermd, only when `stops_rustermd`), and `open(token)` (in production `open -n <bundle> --args --restart <token>`; in tests a stub). Order: already waiting? → confirm → stop → write `requested` → open → wait for `started`.
 
 | Failure | Result | Old window | Tabs |
 |---|---|---|---|
 | Another restart waits | `AlreadyWaiting` | stays, says so | unchanged, question not asked |
 | User cancels | `Cancelled` | stays | unchanged, no marker |
-| hangard stop fails | `StopFailed` | stays, shows the error | unchanged, no marker, no open |
+| rustermd stop fails | `StopFailed` | stays, shows the error | unchanged, no marker, no open |
 | open fails | `OpenFailed` | stays, shows why | unchanged; marker `not_started` |
 | new window never says `started` (12 s) | `NotStarted` | stays, shows *the new window did not start* | unchanged; marker `not_started` |
 
@@ -174,15 +174,15 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
 ## Wiring order (after the security fixes merge; no build until then)
 
 1. **Off the UI thread.** `request_restart` blocks for up to 12 s, so the window starts it on a worker thread. The worker reports back through a channel, and the UI thread applies the result. The UI thread never waits for `started`.
-2. **Old window order.** `request_restart` returns `Ok` → the window writes its last state through the `Saver` and drops it (joins the writer thread) → it answers `hangar restart` over the control socket with *restarting* → it closes its control server → only then it closes the window. A refusal or failure answers the control call with the error and the window stays open.
-3. **New window.** At startup, if `restart.json` holds a `requested` marker with the token from `--restart <token>`: call `new_window_starts`, then `wait_for_old_window` for at most 10 s, before the window opens. If the old window is still there after 10 s, a window opens that says so; it reads no file, starts nothing and offers only *Close window*. Otherwise: read `workspaces.json`, create the `Saver`, attach to hangard, create the control socket, then `attach_and_check`. Before the old pid is gone, the new window does not read the workspace file and does not create the control socket.
-4. **CLI.** `hangar restart` sends `app.restart`, gets *restarting*, then polls `restart.json` (250 ms, up to 60 s) and exits with `outcome(marker)`.
+2. **Old window order.** `request_restart` returns `Ok` → the window writes its last state through the `Saver` and drops it (joins the writer thread) → it answers `rusterm restart` over the control socket with *restarting* → it closes its control server → only then it closes the window. A refusal or failure answers the control call with the error and the window stays open.
+3. **New window.** At startup, if `restart.json` holds a `requested` marker with the token from `--restart <token>`: call `new_window_starts`, then `wait_for_old_window` for at most 10 s, before the window opens. If the old window is still there after 10 s, a window opens that says so; it reads no file, starts nothing and offers only *Close window*. Otherwise: read `workspaces.json`, create the `Saver`, attach to rustermd, create the control socket, then `attach_and_check`. Before the old pid is gone, the new window does not read the workspace file and does not create the control socket.
+4. **CLI.** `rusterm restart` sends `app.restart`, gets *restarting*, then polls `restart.json` (250 ms, up to 60 s) and exits with `outcome(marker)`.
 5. **Checks.** Clippy and the full workspace tests run once after the last change.
 
 ## As wired (2026-12-20)
 
-- **Would end.** Private terminals (`hangar tty`, the sign-in terminal) always run in the window, never in hangard. Without hangard every tab does. When the count is above zero, the restart asks first (artboard `Restart-would-end`); `hangar restart` then exits 1 and the window shows the question.
-- **Stop all and update.** A build with another protocol, or an unknown one, shows the red notice (artboard `Restart-notice-stop-all`). Its button shows the same confirmation as the upgrade screen. The window sets its quit flag before hangard stops, so the Claude ids stay in the saved file.
+- **Would end.** Private terminals (`rusterm tty`, the sign-in terminal) always run in the window, never in rustermd. Without rustermd every tab does. When the count is above zero, the restart asks first (artboard `Restart-would-end`); `rusterm restart` then exits 1 and the window shows the question.
+- **Stop all and update.** A build with another protocol, or an unknown one, shows the red notice (artboard `Restart-notice-stop-all`). Its button shows the same confirmation as the upgrade screen. The window sets its quit flag before rustermd stops, so the Claude ids stay in the saved file.
 - **Claude conversations without a saved id.** Before anything stops tabs, the window looks for the Claude sessions again and saves what it finds (`claude_scan`). Approved by the user on 2026-12-20: artboards `Restart-stop-all-checking`, `Restart-stop-all-check-failed`, `Restart-quit-stop-checking`, `Restart-quit-stop-check-failed` and their copy.
   - The check takes at most 5 s. The window stays usable, the stop button cannot be pressed, *Cancel* works, and a second press starts no second check.
   - ⌘Q *全部停止並離開*: with nothing wrong, the stop goes on by itself. A restart that would end tabs uses the same lines in its own dialog.
@@ -190,27 +190,27 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
     - All listed tabs have no saved id: *N Claude conversations have no saved id and cannot be resumed automatically: a, b, c and M more.* (approved) / 「N 個 Claude 對話沒有存到 id，無法自動接回：A、B、C，另外還有 M 個。」
     - A listed tab has a saved id that the scan is unsure of, and always on the upgrade screen, which gets only the names: *N Claude conversations may not be resumed automatically: a.* / 「N 個 Claude 對話可能無法自動接回：A。」
     - The second pair and the Chinese「，另外還有 M 個」ending were approved by the user on 2026-12-20.
-  - The check timed out or could not ask: *Hangar could not check the Claude conversations. Some may not be resumed automatically.* / 「無法確認 Claude 對話，有些可能無法自動接回。」. The user decides.
+  - The check timed out or could not ask: *Rusterm could not check the Claude conversations. Some may not be resumed automatically.* / 「無法確認 Claude 對話，有些可能無法自動接回。」. The user decides.
   - A click on the button checks again. It goes on when nothing is wrong or the answer is the one already shown; otherwise it shows the new answer.
   - In the running window this is `Sessions::begin_claude_scan`; each changed tab is applied as after a wake before anything is saved or stopped. A tab counts as not resumable when it runs Claude and has no saved id, or the scan is unsure of it.
-  - On the upgrade screen that meets an older hangard it is `claude_scan::save_claude_ids`, on a background thread, when the confirmation opens and again on the click.
+  - On the upgrade screen that meets an older rustermd it is `claude_scan::save_claude_ids`, on a background thread, when the confirmation opens and again on the click.
 - **One conversation, one tab.** When the scan is sure that a conversation runs in tab A, no other tab keeps its id: tab B takes its own, or none. B keeps it while the window cannot tell what B runs (not scanned yet, resuming, or showing the same conversation).
-- **Closing the window.** ⌘Q *僅關閉視窗* closes at once: the tabs keep running in hangard, and the periodic scan of the next window saves what is missing.
+- **Closing the window.** ⌘Q *僅關閉視窗* closes at once: the tabs keep running in rustermd, and the periodic scan of the next window saves what is missing.
 - **Failures.** A restart that does not start, or a new window whose tabs differ from the saved ones, says why in a line under the tab strip, with *Dismiss*.
 
 ## One restart, and tabs that are written before a stop
 
 - **One at a time.** The old window takes an exclusive lock on `restart.lock` in the channel folder before the handoff and keeps it until its process ends. A second restart is refused while it is held; the kernel releases it after a crash. The new window goes on only when the old process is gone *and* the lock is free, as `ps` can also fail. A window that cannot read its own start time does not restart.
 - **Only this app.** The restart and the update check accept only `<bundle>.app/Contents/MacOS/<exe>`, whose `CFBundleIdentifier` is the one of the channel.
-- **Written before hangard stops.** After the look and before ⌘Q stop-all or the update stop-all, the writer of the window writes the newest tabs (file synced, then renamed) off the window thread, waits at most 5 s, and writes again if tabs or ids changed meanwhile. A failed or late write, or a writer that has ended, stops nothing: the dialog says why. The next press tries again and then stops. On the upgrade screen a look that cannot use the saved file is said the same way.
+- **Written before rustermd stops.** After the look and before ⌘Q stop-all or the update stop-all, the writer of the window writes the newest tabs (file synced, then renamed) off the window thread, waits at most 5 s, and writes again if tabs or ids changed meanwhile. A failed or late write, or a writer that has ended, stops nothing: the dialog says why. The next press tries again and then stops. On the upgrade screen a look that cannot use the saved file is said the same way.
 
 New sentences, approved by the user on 2026-12-20, as was stopping on the second press when the write still fails:
 
 - 「分頁資料沒有存到（<原因>）。停止後，分頁和 Claude 對話可能無法接回。」
-- *Hangar could not save the tabs (<reason>). Tabs and Claude conversations may not come back.*
-- *The tabs were stopped. Open Hangar again to resume them.* (after *This window stays open.* when hangard was stopped and the restart did not go on)
-- *Hangar cannot read when its own process started, so it does not restart. Try again.*
-- *The installed app is not this Hangar.*
+- *Rusterm could not save the tabs (<reason>). Tabs and Claude conversations may not come back.*
+- *The tabs were stopped. Open Rusterm again to resume them.* (after *This window stays open.* when rustermd was stopped and the restart did not go on)
+- *Rusterm cannot read when its own process started, so it does not restart. Try again.*
+- *The installed app is not this Rusterm.*
 
 ## Conversations while tabs resume
 
@@ -222,6 +222,6 @@ The update check runs the installed program only after no staging file is left a
 
 ## One conversation, one resume
 
-A saved state can hold one Claude session id in two tabs (an older Hangar could save a wrong one). Only one of them resumes it. In this order: a tab whose shell still runs; a tab that was not still resuming; the first in the window (profile, workspace, tab). Names are not used: the window does not know the name of a conversation before it resumed, so a saved name cannot say which tab is right. The others start a plain shell and keep name and pin, without the id; the reason is logged. The same holds for a reopened closed tab whose conversation an open tab holds. A stop names the tabs that would not get theirs, and so does the upgrade screen.
+A saved state can hold one Claude session id in two tabs (an older Rusterm could save a wrong one). Only one of them resumes it. In this order: a tab whose shell still runs; a tab that was not still resuming; the first in the window (profile, workspace, tab). Names are not used: the window does not know the name of a conversation before it resumed, so a saved name cannot say which tab is right. The others start a plain shell and keep name and pin, without the id; the reason is logged. The same holds for a reopened closed tab whose conversation an open tab holds. A stop names the tabs that would not get theirs, and so does the upgrade screen.
 
 A resuming tab does not stop being one because the user works in its shell: see #125.

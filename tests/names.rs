@@ -203,6 +203,84 @@ const ALLOWED: &[(&str, &str)] = &[
     ("tests/beside_old_app.rs", "alias h=hangar"),
     ("tests/beside_old_app.rs", "[mcp_servers.hangar]"),
     ("tests/beside_old_app.rs", "contains(\"hangar\")"),
+    // The certificate keeps its name, also in the documents.
+    ("AGENTS.md", SIGNING_IDENTITY),
+    ("README.md", SIGNING_IDENTITY),
+    // README: the Stitch project of that time, data of a version before the rename, and
+    // tabs and a background program of the old app.
+    ("README.md", "Stitch 專案「Hangar Design」"),
+    ("README.md", "改名前的版本（Hangar）"),
+    ("README.md", "舊版 Hangar 的 `hangard`"),
+    (
+        "README.md",
+        "舊版 Hangar 在這個變更之前啟動的分頁仍使用舊的 `/tmp/hangar-rush-<uid>`",
+    ),
+    // Screens and a project of the design before the rename: a link and a title
+    // that must stay as they are, and the two sentences about the old artboards.
+    ("docs/auto-nudge.md", "#artboard-Dialogs-Quit-hangar"),
+    ("docs/md3-adoption.md", "Hangar — MD3 Expressive Compact"),
+    (
+        "docs/design-versions.md",
+        "Many Current artboards show the name Hangar.",
+    ),
+    (
+        "docs/design-versions.md",
+        "for example \"Hangar tabs found\"",
+    ),
+    (
+        "docs/design-versions.md",
+        "the Stitch project \"Hangar Design\"",
+    ),
+    // What a build with the old name prints, and the program still reads.
+    (
+        "docs/restart-window.md",
+        "A build with the old name (Hangar) prints `hangard_protocol`",
+    ),
+    // The runtime folder of the old app, which rush still knows.
+    (
+        "docs/rush-runtime.md",
+        "舊版 Hangar 在這個變更之前啟動的分頁仍使用舊的 `/tmp/hangar-rush-<uid>`",
+    ),
+    (
+        "docs/rush-runtime.md",
+        "`/tmp/hangar-rush-<uid>` 認成舊版 Hangar 的 runtime",
+    ),
+    (
+        "docs/rush-runtime.md",
+        "~/Library/Application Support/Rush/hangar",
+    ),
+    // The steps for a rush daemon that the old app started.
+    ("docs/rush-upgrade.md", "舊版 Hangar 預設 runtime"),
+    ("docs/rush-upgrade.md", "舊版 Hangar 的 `hangard`"),
+    ("docs/rush-upgrade.md", "/tmp/hangar-rush-$(id -u)"),
+    ("docs/rush-upgrade.md", "舊版 Hangar 在 `/tmp`"),
+    // The background program of the old app was never connected (another protocol).
+    (
+        "docs/terminal-input-and-rendering.md",
+        "A released `hangard` of the old app (Hangar)",
+    ),
+    (
+        "docs/terminal-input-and-rendering.md",
+        "a `hangard` that the old app Hangar built",
+    ),
+    // The upgrade to profiles, which happened before the rename, with the commands
+    // and screens of that time.
+    ("docs/upgrading-to-profiles.md", "改名前的版本（Hangar）"),
+    (
+        "docs/upgrading-to-profiles.md",
+        "從 Hangar 0.6.2 換到 Rusterm",
+    ),
+    (
+        "docs/upgrading-to-profiles.md",
+        "這一版把 `hangard` 協定改為 2",
+    ),
+    ("docs/upgrading-to-profiles.md", "執行 `hangar daemon stop`"),
+    ("docs/upgrading-to-profiles.md", "舊的 `hangard` 仍在執行"),
+    (
+        "docs/upgrading-to-profiles.md",
+        "停止舊的 `hangard` 與所有分頁，再重新開啟 Hangar",
+    ),
+    ("docs/upgrading-to-profiles.md", "結束新版與它的 `hangard`"),
 ];
 const SIGNING_IDENTITY: &str = "Hangar Local Signing";
 

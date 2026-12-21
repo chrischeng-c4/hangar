@@ -4,7 +4,7 @@ This document specifies the Tab Inspector, the right-hand panel that shows the s
 
 - **Today**: the code does this now. The file and type are named.
 - **Planned**: no code yet. The text says what will be built.
-- **Open**: the issue and the code disagree, or a decision is still needed. Each open item is also reported to `hangar:console`.
+- **Open**: the issue and the code disagree, or a decision is still needed. Each open item is also reported to the console session.
 
 Profiles and the sign-in method are left out here. Profiles exist only in the open PR #66; they come after it.
 
@@ -15,7 +15,7 @@ Profiles and the sign-in method are left out here. Profiles exist only in the op
 The panel part of #63 is in the code (`src/inspector.rs`). Where the sections below say **Planned** for a part of #63, read them with this list:
 
 - **Done**: the panel (320 px), the button in the context row, `⌘I`, the close button, the status line with the elapsed time, the task, sub-tasks, changes, resources and Auto-Ask, the saved `inspector_open`, and the hiding below 60 columns. The elapsed time is `Session.status_since`; `Session.reported` says whether there is a report.
-- **Elapsed time after a re-attach**: `hangard` keeps no time of the state change, so the time counts from the re-attach.
+- **Elapsed time after a re-attach**: `rustermd` keeps no time of the state change, so the time counts from the re-attach.
 - **Narrow window**: the panel shows from a window width of 1116 px at the default 13 px font. A cell is counted as 0.6 of the font size. Below that the button is off and `⌘I` does nothing.
 - **Context row**: it keeps the path (its start is cut when there is no room), the branch and the button. The program, the session name, the number of active commands, the process totals, the OSC 7501 state, task, progress and sub-tasks, and the Auto-Ask pill are in the panel. "Back to Terminal" is at the top of the telemetry panel. The lifecycle words at the right end are gone: the tab icon and the notices of the terminal area show the same.
 - **Auto-Ask** is in the panel of shell tabs too, because it is the way to the tab settings.
@@ -82,11 +82,11 @@ Shell tab states that already exist in the design: `Shell/Shell-fallback` (rush 
 | Task title, detail, summary, progress | `Session.task_title`, `task_message`, `task_summary`, `progress`; `shown_summary` (`src/lib.rs`) | On each report | Today |
 | Sub-task count | `ProgramStatus` sub-task records, `Session.subtasks` | On each report | Today |
 | Time since the state began | `Session.status_since: Instant`, set only when the `Status` value changes (`src/sessions.rs:436`, `src/lib.rs:395`) | Set on each change of status (#63, criterion 3) | Today |
-| Claude Code session id and name | `ClaudeSessionInfo { id, name }` (`src/claude_session.rs:27`) from `~/.claude/sessions/<pid>.json`, via `claude_session::for_process_tree` (`src/claude_session.rs:53`); stored in `Session.claude_session_id` and `Session.session_name` | Every poll in `src/live.rs` (around line 303) for a tab in this window; for a tab backed by `hangard`, each pass of `src/claude_scan.rs` (see 3.1.0) | Today |
-| Resources of a tab | `SysMetricsSampler` (`src/sys_metrics.rs:795`) with `SAMPLE_INTERVAL` = 2.0 s (`src/sys_metrics.rs:19`), `aggregate_session_trees` (`src/sys_metrics.rs:191`) giving `SessionMetrics { procs, cpu_pct, rss_bytes }`. Started in `src/sessions.rs:255` | Every 2.0 s, background thread `hangar-sys-metrics` | Today |
+| Claude Code session id and name | `ClaudeSessionInfo { id, name }` (`src/claude_session.rs:27`) from `~/.claude/sessions/<pid>.json`, via `claude_session::for_process_tree` (`src/claude_session.rs:53`); stored in `Session.claude_session_id` and `Session.session_name` | Every poll in `src/live.rs` (around line 303) for a tab in this window; for a tab backed by `rustermd`, each pass of `src/claude_scan.rs` (see 3.1.0) | Today |
+| Resources of a tab | `SysMetricsSampler` (`src/sys_metrics.rs:795`) with `SAMPLE_INTERVAL` = 2.0 s (`src/sys_metrics.rs:19`), `aggregate_session_trees` (`src/sys_metrics.rs:191`) giving `SessionMetrics { procs, cpu_pct, rss_bytes }`. Started in `src/sessions.rs:255` | Every 2.0 s, background thread `rusterm-sys-metrics` | Today |
 | Changed files | `worktree_diff::inspect(dir, DiffBase)` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | Called by `ChangesWorker` (`src/inspector.rs:223`) for the shown folder, on its own thread | Today (#82) |
 | Telemetry panel gate | `telemetry_open` (`src/lib.rs:868`), toggled at `src/lib.rs:3910`, forwarded to `sessions.set_telemetry_open` and to the daemon (`DaemonState::set_telemetry_open`, `src/daemon.rs:931`; `DaemonClient::set_telemetry_open`, `src/daemon_client.rs:329`) | On toggle | Today. The same pattern is the precedent for gating the Processes page (section 3.1) |
-| Per-tab stable id | `HANGAR_TAB_ID` (`src/tab_id.rs`), `SavedTab.tab_id` (`src/store.rs:133`) | Created once per tab | Today (see section 9 on #57) |
+| Per-tab stable id | `RUSTERM_TAB_ID` (`src/tab_id.rs`), `SavedTab.tab_id` (`src/store.rs:133`) | Created once per tab | Today (see section 9 on #57) |
 | Shell prompt mark | OSC 133 `A` (prompt start) is parsed in `src/terminal/status.rs:250` | On each prompt | Parser today. Whether rush emits it: to confirm |
 
 ## 3. Data contract for the background parts
@@ -111,7 +111,7 @@ pub(crate) struct ProcessRow {
 }
 
 pub(crate) struct TabProcesses {
-    pub tab_id: String,       // HANGAR_TAB_ID, not HANGAR_SESSION_ID
+    pub tab_id: String,       // RUSTERM_TAB_ID, not RUSTERM_SESSION_ID
     pub detailed: bool,       // whether command text and ports were read this tick
     pub rows: Vec<ProcessRow>,
 }
@@ -119,11 +119,11 @@ pub(crate) struct TabProcesses {
 
 Differences from the first proposal: the start time is a `u64` of Unix microseconds, because the kernel gives wall-clock time and it is needed for the identity of a process. `Instant` cannot be derived from it. The running time is `now` minus that value.
 
-**Key.** The key is `tab_id`. `HANGAR_TAB_ID` does not change across restarts. `HANGAR_SESSION_ID` can change.
+**Key.** The key is `tab_id`. `RUSTERM_TAB_ID` does not change across restarts. `RUSTERM_SESSION_ID` can change.
 
-**Where the work runs.** The window process walks the tree, also when it is attached to `hangard`. The daemon gives only the pid of each tab's shell (`DaemonSessionTransport::pid`), so the daemon protocol does not change. Each tab is a root in `SysMetricsSampler::set_process_roots`. The tab id of each session is recorded in `Sessions` where the session is created or re-attached, and removed when the tab is closed (`hard_close`).
+**Where the work runs.** The window process walks the tree, also when it is attached to `rustermd`. The daemon gives only the pid of each tab's shell (`DaemonSessionTransport::pid`), so the daemon protocol does not change. Each tab is a root in `SysMetricsSampler::set_process_roots`. The tab id of each session is recorded in `Sessions` where the session is created or re-attached, and removed when the tab is closed (`hard_close`).
 
-**3.1.0 Claude session of a tab backed by `hangard`.** A tab that `hangard` runs has no terminal in the window, so `src/live.rs` does not look for its session. `src/claude_scan.rs` does, for all such tabs at once. One pass asks `hangard` once for the shell pid of every session (`status`), reads the process table once, and checks every shell tree (`claude_session::detect_trees_in`), reading each session file once. A pass runs on the shared timer thread, never on the UI thread, at most once each second (`SCAN_INTERVAL`). A burst of requests is one pass, and a request that comes during the interval is served by one more pass after it, so a change right after the last output is still seen.
+**3.1.0 Claude session of a tab backed by `rustermd`.** A tab that `rustermd` runs has no terminal in the window, so `src/live.rs` does not look for its session. `src/claude_scan.rs` does, for all such tabs at once. One pass asks `rustermd` once for the shell pid of every session (`status`), reads the process table once, and checks every shell tree (`claude_session::detect_trees_in`), reading each session file once. A pass runs on the shared timer thread, never on the UI thread, at most once each second (`SCAN_INTERVAL`). A burst of requests is one pass, and a request that comes during the interval is served by one more pass after it, so a change right after the last output is still seen.
 
 - A pass is requested when a daemon tab wakes (output or status), and when a tab is created or attached.
 - A pass with no session file in `~/.claude/sessions` walks nothing.
@@ -133,9 +133,9 @@ Differences from the first proposal: the start time is a `u64` of Unix microseco
 - A tab whose session file cannot be read keeps the id it has (`Detection::Unknown`).
 - A tab whose shell has no Claude session under it is cleared (`Detection::Gone`). This is the end of Claude by the user.
 - A tab that is hidden is covered too. The scanner forgets a tab once the window has dropped it.
-- **Stop and lost daemon.** When `hangard` cannot be asked, a pass changes nothing. The window also keeps the Claude values of its tabs while the daemon is unreachable (a question failed with a connection error, see `daemon_gone`) or while the window stops all (`quit_confirmed`). The shells end with the daemon, and that is not Claude ending. Stop all, a lost daemon, and a Mac restart that ends `hangard` are therefore not saved as "no Claude session".
+- **Stop and lost daemon.** When `rustermd` cannot be asked, a pass changes nothing. The window also keeps the Claude values of its tabs while the daemon is unreachable (a question failed with a connection error, see `daemon_gone`) or while the window stops all (`quit_confirmed`). The shells end with the daemon, and that is not Claude ending. Stop all, a lost daemon, and a Mac restart that ends `rustermd` are therefore not saved as "no Claude session".
 - Limit: a `claude attach` in a tab that prints nothing more, which writes no file, is seen at the tab's next output, or at its next attach. An ending shell with a daemon that is still up clears the id through the rule above.
-- Limit: this covers tabs of a `hangard` only. A tab of the window's own process (no daemon) keeps the rule of section 3.1.
+- Limit: this covers tabs of a `rustermd` only. A tab of the window's own process (no daemon) keeps the rule of section 3.1.
 
 **3.1.1 Refresh.** The tree walk runs every 2.0 s with the sampler, as before. CPU and memory are read every tick. Command text and ports are read only for the one tab on the Processes page: `SysMetricsSampler::set_process_detail(Some(tab_id))`, called by `Sessions::set_process_detail`. `None` turns it off. Other tabs cause no call to `Probe::arguments` or `Probe::listen_ports` (test `detail_read_only_for_the_tab_on_the_page`). Setting the detail wakes the sampler at once. While the detail is on, each tick notifies the window, also when the telemetry panel is closed (test `detail_on_wakes_the_sampler_and_notifies_each_tick`). With the detail off, no code path reads the arguments or the ports (test `no_command_text_collected_while_closed`).
 
@@ -159,7 +159,7 @@ The mask is `••••••`. The method is best effort, and when unsure it 
 
 **3.1.4 Detached processes.** A process that leaves the tree has parent 1, and macOS does not show its environment. So the tracker keeps each (pid, start time) it saw in a tab's tree. Its row has origin `Detached` until the process ends. The first refresh after the process ends removes it. A reused pid with a new start time is a new row, not the old one (test `reused_pid_with_new_start_time_is_a_new_row`).
 
-**3.1.5 Commands run by rush.** Rush reports no command text. Its own process arguments show the command, so the sampler reads them, and this is the rule now (hangar:console, 2026-12-19; rush measured it):
+**3.1.5 Commands run by rush.** Rush reports no command text. Its own process arguments show the command, so the sampler reads them, and this is the rule now (decided 2026-12-19; rush measured it):
 - `rush-agent '<command>'` shows `<command>`. A `-c` or `--agent-prefix` after the name is dropped.
 - `rush -c '<command>'` and `rush --agent-prefix '<command>'` show `<command>`.
 - `rush <script>` shows the script by its file name, with the arguments after it. A script from stdin shows only `rush`, and the part that runs now is not known.
@@ -189,7 +189,7 @@ A row for a rush command has origin `RushRun`. A rush command that left the tree
 
 ### 3.2 Pull request line (#65): contract
 
-The lookup lives in the module `src/pull_request.rs`, and its design is in `docs/pull-request-lookup.md`. That document is the source of truth. This section lists only the types the window reads, as given by `hangar:console`:
+The lookup lives in the module `src/pull_request.rs`, and its design is in `docs/pull-request-lookup.md`. That document is the source of truth. This section lists only the types the window reads, as given when it was built:
 
 ```rust
 // from src/pull_request.rs
@@ -225,7 +225,7 @@ pub enum Status { Ready(Lookup), Pending }
 
 **Link.** The line is a button only when the link is `https` on the host of the folder's remote, without user information (`safe_link`; the lookup checks it first). Another scheme or host gives no button, and the line is still shown. A click opens the link with `/usr/bin/open`, as the links of the terminal do.
 
-**Lookup key and cache.** `Lookups::request` is keyed by repository and branch. The cache holds a result for 60 s. A request times out after 10 s. Hangar sends at least 2 s between two requests (#65, criterion 5).
+**Lookup key and cache.** `Lookups::request` is keyed by repository and branch. The cache holds a result for 60 s. A request times out after 10 s. Rusterm sends at least 2 s between two requests (#65, criterion 5).
 
 **Wake, not polling.** `Lookups` takes a callback that wakes the window when a pending request is done. The callback only sends a message to the window, and it never drops the `Lookups` (its drop waits for the callback). The window does not poll (#65, criterion 6: a slow request never blocks the window or the terminal). One `PullLines` is made for the window (`src/pull_line.rs`). A timer thread sleeps until the earliest expiry of a cached answer, then wakes the window, which asks again for the selected tab. The expiry counts from when the answer came in (`Lookups::fetched_at`), not from the ask that found it cached, so an answer is never kept longer than 60 seconds. Nothing runs while the Inspector is hidden: the timer's wake finds no tab to ask for and does nothing. Closing the window drops the `PullLines`: the running `gh` is killed at once, and the window does not wait for it.
 
@@ -235,7 +235,7 @@ pub enum Status { Ready(Lookup), Pending }
 - A refresh of the same folder and branch keeps the shown line while it is pending, and replaces it when the new answer arrives (`replace_line`). So the section does not flicker every 60 seconds. A change of folder or branch shows nothing until its own answer is in.
 - Lookups run only while the Inspector is open, the tab is selected and its Overview page is open. When the Inspector closes or the Processes page is chosen, no new requests start, and the section is not shown.
 
-**Auth.** Hangar stores no token. It calls the user's own `gh` or `glab`, which use their own sign-in. Hangar asks `glab` whether it knows a host, and does not read the `glab` config file. The field `Settings.glab_config` goes away in that branch (#65).
+**Auth.** Rusterm stores no token. It calls the user's own `gh` or `glab`, which use their own sign-in. Rusterm asks `glab` whether it knows a host, and does not read the `glab` config file. The field `Settings.glab_config` goes away in that branch (#65).
 
 **Tests.** The tests use stub `gh` and `glab` programs on `PATH`, and make no network request (#65, criterion 7).
 
@@ -245,10 +245,10 @@ pub enum Status { Ready(Lookup), Pending }
 
 | # | Rule | Example | Data source |
 |---|---|---|---|
-| 1 | The tab had a session name before: use it again | `hangar:issue-74` (the tab was named this before) | `Session.session_name`, saved in `SavedTab.session_name` (`src/store.rs:133`) |
-| 2 | The tab is in a linked worktree: `<workspace>:<worktree name>` | workspace `hangar`, folder `../hangar-wt/issue-74` gives `hangar:issue-74` | Worktree detection in `src/git_head.rs` (it reads `gitdir:`). Worktree name = folder name (`src/discover.rs` creates `../<repo>-wt/<name>`) |
+| 1 | The tab had a session name before: use it again | `rusterm:issue-74` (the tab was named this before) | `Session.session_name`, saved in `SavedTab.session_name` (`src/store.rs:133`) |
+| 2 | The tab is in a linked worktree: `<workspace>:<worktree name>` | workspace `rusterm`, folder `../rusterm-wt/issue-74` gives `rusterm:issue-74` | Worktree detection in `src/git_head.rs` (it reads `gitdir:`). Worktree name = folder name (`src/discover.rs` creates `../<repo>-wt/<name>`) |
 | 3 | The workspace has no `<workspace>:console` tab yet: `<workspace>:console` | workspace `weave`, no console tab gives `weave:console` | Names of all open tabs, in all workspaces |
-| 4 | Otherwise: `<workspace>:<folder name>`. If the folder name equals the workspace name, use the branch name | workspace `checkout-platform`, folder `web-checkout` gives `checkout-platform:web-checkout`; folder `hangar` in workspace `hangar` on branch `feat/x` gives `hangar:feat/x` | Folder name, then branch (decided) |
+| 4 | Otherwise: `<workspace>:<folder name>`. If the folder name equals the workspace name, use the branch name | workspace `checkout-platform`, folder `web-checkout` gives `checkout-platform:web-checkout`; folder `rusterm` in workspace `rusterm` on branch `feat/x` gives `rusterm:feat/x` | Folder name, then branch (decided) |
 
 **Numbering.** If another open tab, in any workspace, already has the proposed name, a number is added (`-2`, then `-3`, and so on; the comparison ignores upper and lower case). The tab's own name does not count. The numbered design is artboard `Shell/Start-claude-numbered`, with a note that names the other tab.
 
@@ -270,11 +270,11 @@ The name is typed into the tab's PTY as one line. Quoting protects against the s
 1. **Refuse control characters.** All of C0, DEL, C1, the line and paragraph separators (U+2028, U+2029) and the characters that change the direction of text are refused. The field drops them, also from pasted text. The line is checked again right before it is written, by the process that writes it. **Length limit: 128 bytes of UTF-8.**
 2. **Quote in single quotes.** Inside single quotes the shell does not expand `$`, backticks, `;`, `|`, `&`, `!` or spaces. A single quote inside the name is written as `'\''`.
 3. **Use `--name=` with the value attached.** A name that starts with `-` must not be read as an option. `--name=-n` gives the value `-n`.
-4. **Send one line.** The line and one Enter are written to the PTY in one write. A failed request to `hangard` is not sent again, because it may have arrived.
+4. **Send one line.** The line and one Enter are written to the PTY in one write. A failed request to `rustermd` is not sent again, because it may have arrived.
 
 | Name typed | Line sent to the shell |
 |---|---|
-| `hangar:issue-74` | `claude --name='hangar:issue-74'` |
+| `rusterm:issue-74` | `claude --name='rusterm:issue-74'` |
 | `it's $HOME` | `claude --name='it'\''s $HOME'` |
 | `a; rm -rf x` | `claude --name='a; rm -rf x'` |
 | `` `id` `` | `claude --name='`id`'` |
@@ -287,7 +287,7 @@ Checked with a stub `claude` in `/bin/sh`, zsh, bash and rush (`tests/start_clau
 
 The button is there for a shell tab. It is enabled only when it is certain that the tab shows its prompt, no program runs in the foreground and nothing is typed. When that is not certain it is disabled, and its accessible name says why.
 
-The process that holds the PTY decides (the window for its own shells, `hangard` for a tab of the daemon), in `Terminal::prompt` (`src/terminal/prompt.rs`). All of these must hold:
+The process that holds the PTY decides (the window for its own shells, `rustermd` for a tab of the daemon), in `Terminal::prompt` (`src/terminal/prompt.rs`). All of these must hold:
 
 1. The shell marked the end of its prompt (OSC 133 `B`). Marks `A`, `C`, `D` and a reset take it back.
 2. Nothing was written to the terminal since that mark: keys, pasted text, history arrows, control input, auto-Ask.
@@ -306,7 +306,7 @@ The click does not trust the drawn button. The holder of the PTY checks all of t
 | Something typed | `Start Claude unavailable: something is typed at the prompt; press Enter or Ctrl+C` |
 | Not yet settled or not certain | `Start Claude unavailable: the prompt is not ready` |
 | Shell ended | `Start Claude unavailable: the shell has ended` |
-| `hangard` of an older version | `Start Claude unavailable: the background session is from an older Hangar` |
+| `rustermd` of an older version | `Start Claude unavailable: the background session is from an older Rusterm` |
 
 Limits: a program that the shell runs inside itself (a built-in `read`) and prints a forged mark while it also turns on raw mode and bracketed paste is not told apart. Deleting typed text with Backspace does not enable the button again; Enter or Ctrl+C does. A shell that draws text to the right of the cursor at an empty prompt, such as a right prompt, keeps the button off.
 
@@ -318,7 +318,7 @@ The panel lists up to 3 Claude Code sessions of the tab's folder, newest first, 
 
 A session that another open tab holds (its `claude_session_id`, in any workspace, also a tab that waits to resume it) is not listed, so that it is not opened twice. It is left out before the limit of 3, so older sessions move up, and it is listed again when that tab no longer has it. The click checks this again and types nothing when another tab has the session by then.
 
-Limits: only the tabs of this window are known. A Claude Code session outside Hangar is not detected, nor is one in a tab that was closed and can still be brought back. A session that just started is known only when its tab reports it.
+Limits: only the tabs of this window are known. A Claude Code session outside Rusterm is not detected, nor is one in a tab that was closed and can still be brought back. A session that just started is known only when its tab reports it.
 
 **Resume** types `claude --resume <id>` under the same rules as Start Claude (4.3). The id must pass `claude_session::is_valid_session_id` and must not start with `-`.
 
@@ -326,7 +326,7 @@ Limits: only the tabs of this window are known. A Claude Code session outside Ha
 
 ### 5.1 Today
 
-The file is `~/Library/Application Support/hangar/workspaces.json` (README). `src/store.rs` writes it on a background thread, atomically. The version is `VERSION = 1` (`src/store.rs:19`). The saved types are:
+The file is `~/Library/Application Support/rusterm/workspaces.json` (README). `src/store.rs` writes it on a background thread, atomically. The version is `VERSION = 1` (`src/store.rs:19`). The saved types are:
 
 - `Saved` (`src/store.rs:105`): selected workspace, workspaces, font size, sort order, global feature flags.
 - `SavedWorkspace` (`src/store.rs:117`): name, folder, tabs, sort, pins.
@@ -342,10 +342,10 @@ The file is `~/Library/Application Support/hangar/workspaces.json` (README). `sr
 
 Every start goes through `window()`, which builds the window in one of two ways:
 
-1. **No live sessions in the daemon.** `Hangar::restored` builds the window from the saved file.
-2. **Live sessions in the daemon.** `Hangar::reattach_from_daemon` builds the window from the daemon layout that `hangard` holds. The saved file is read in this path to find tab ids that the layout lacks.
+1. **No live sessions in the daemon.** `Rusterm::restored` builds the window from the saved file.
+2. **Live sessions in the daemon.** `Rusterm::reattach_from_daemon` builds the window from the daemon layout that `rustermd` holds. The saved file is read in this path to find tab ids that the layout lacks.
 
-Both entry points, `live_app_auto_daemon` (the normal GUI path, attached to `hangard`) and `live_app_with_notifier` (used by `--smoke`, without a daemon), reach `window()`.
+Both entry points, `live_app_auto_daemon` (the normal GUI path, attached to `rustermd`) and `live_app_with_notifier` (used by `--smoke`, without a daemon), reach `window()`.
 
 The saved values are applied by three shared functions, `apply_saved_tab_settings`, `apply_saved_workspace_settings` and `apply_saved_app_settings`. Both paths call them, so the values are applied the same way on either path. Tabs are matched by `tab_id`. A layout without tab ids (a daemon from before 0.4.0) is matched by workspace, position and folder. Values that live sessions report (`task_summary`, `last_status`, `claude_session_id`) are not overwritten by an older saved value.
 
@@ -454,15 +454,15 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 - **Rule 4**: the folder name. If it equals the workspace name, the branch name (4.1).
 - **Numbers**: `-2`, `-3`. The comparison ignores upper and lower case (4.1).
 - **rush emits OSC 133 `A`**, confirmed in its source (4.3). The button is disabled when it is not certain that the prompt is empty.
-- **rush must report the commands**. hangar:console asks rush:console when #64 starts (3.1.5).
-- **#57 is done**. `HANGAR_TAB_ID` is the key for tabs (2).
+- **rush must report the commands**. The console session asks `rush:console` when #64 starts (3.1.5).
+- **#57 is done**. `RUSTERM_TAB_ID` is the key for tabs (2).
 - **#74 is read**. The two start paths and the one place that applies saved values are in 5.3.
 - **Removal of a process**: at the first refresh after it ended, identified by pid and start time (3.1, 7).
 - **Status line**: a polite live region (6.4).
 - **Running, done and idle**: shown by the status line artboard `Main-status-line` (1.3).
 - **Secrets**: credentials in URLs, and the values of `Authorization` and `Bearer`, are hidden too. Best effort (3.1.3).
 - **Process walk**: command text and ports are read only while the page is open. The tree walk may keep running (3.1.2).
-- **Settings**: `Settings.glab_config` goes away. Hangar asks `glab` whether it knows a host (3.2).
+- **Settings**: `Settings.glab_config` goes away. Rusterm asks `glab` whether it knows a host (3.2).
 - **Pull request contract**: the types of the module `src/pull_request.rs`. Cache 60 s, timeout 10 s, at least 2 s between requests, a wake callback, no polling (3.2).
 - **Profiles and sign-in**: out, they come after PR #66 (8).
 
@@ -478,7 +478,7 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 
 ## 10. Design artboards
 
-Canvas: "Hangar Design", https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy. The existing artboards are not changed.
+Canvas: "Rusterm Design", https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy. The existing artboards are not changed.
 
 Existing artboards used by this document:
 

@@ -1,11 +1,11 @@
-# hangar
+# Rusterm
 
 用來管理多個 AI agent 的終端機。以 Rust 開發：框架是 [Weave](https://github.com/chrischeng-c4/weave)
 （`weave-desktop`，仍是實驗性質），元件庫是 [Surface](https://github.com/chrischeng-c4/surface)。
 
 延伸閱讀：
 - [Hive 本機工作流](docs/hive.md)（試用功能，預設關閉。Agent Profiles、平行派工、交叉審查和本機驗收）
-- [Control Plane, CLI & MCP Server](docs/control-plane.md)（`hangar` CLI、`/tmp/hangar-ctl-<uid>.sock` JSON-RPC、`hangar mcp`）
+- [Control Plane, CLI & MCP Server](docs/control-plane.md)（`rusterm` CLI、`/tmp/rusterm-ctl-<uid>.sock` JSON-RPC、`rusterm mcp`）
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 - [Tab Inspector](docs/inspector.md)（分頁右側 Inspector 的技術文件與設計：狀態、資料來源、後台資料契約、`Start Claude` 命名規則、還原與測試對照）
@@ -13,16 +13,16 @@
 
 ## 查看版本
 
-按 `⌘,` 開啟 **App settings**，在 **Build versions** 查看 Hangar、Rush、Weave 和 Surface 的版本。終端可執行 `hangar --version`、`hangar -V` 或 `hangar version`。
+按 `⌘,` 開啟 **App settings**，在 **Build versions** 查看 Rusterm、Rush、Weave 和 Surface 的版本。終端可執行 `rusterm --version`、`rusterm -V` 或 `rusterm version`。
 
-每次開啟設定或查詢 CLI 版本時，Hangar 依新分頁的 shell 優先順序（`HANGAR_SHELL`、`~/.local/bin/rush`、`PATH`）查詢 `rush --version --json`，舊版則讀取 `rush --version`。更新 Rush 後重開設定即可查看新版本。已經在執行的 shell 仍使用原版本。設定頁在背景查詢，找不到 Rush、指定其他 shell 或查詢失敗時顯示 `unavailable`。範例模式不啟動 Rush。
+每次開啟設定或查詢 CLI 版本時，Rusterm 依新分頁的 shell 優先順序（`RUSTERM_SHELL`、`~/.local/bin/rush`、`PATH`）查詢 `rush --version --json`，舊版則讀取 `rush --version`。更新 Rush 後重開設定即可查看新版本。已經在執行的 shell 仍使用原版本。設定頁在背景查詢，找不到 Rush、指定其他 shell 或查詢失敗時顯示 `unavailable`。範例模式不啟動 Rush。
 
-Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本取自 `Cargo.lock`。更新 App 後，CLI 會顯示磁碟上的版本，已開啟的視窗則保留原版本直到重啟。`hangar --version --json` 提供 `rush`、`weave`、`surface` 各自的 `version` 和 `git_sha`。`expected_rush_sha` 與 `expected_rush_tag` 是打包時配對的 Rush commit 與標籤（見根目錄的 `rush.pair`）。舊版 Rush 缺少 SHA 時顯示 `null`。設定頁另列出執行中的 daemon 版本和同步狀態。參閱[版本同步、首次遷移及回復流程](docs/rush-upgrade.md)。
+Rusterm、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本取自 `Cargo.lock`。更新 App 後，CLI 會顯示磁碟上的版本，已開啟的視窗則保留原版本直到重啟。`rusterm --version --json` 提供 `rush`、`weave`、`surface` 各自的 `version` 和 `git_sha`。`expected_rush_sha` 與 `expected_rush_tag` 是打包時配對的 Rush commit 與標籤（見根目錄的 `rush.pair`）。舊版 Rush 缺少 SHA 時顯示 `null`。設定頁另列出執行中的 daemon 版本和同步狀態。參閱[版本同步、首次遷移及回復流程](docs/rush-upgrade.md)。
 
 ## 模型
 
 - **Profile** 在 Workspace 上一層。每個 Profile 各自保留 Workspace 清單、排序與篩選、選取位置、分頁和 Claude Code 登入設定。
-- **Workspace**：使用者自己命名的一組 session。hangar 不假設它是 project 或 repo。
+- **Workspace**：使用者自己命名的一組 session。rusterm 不假設它是 project 或 repo。
 - **Session**：一個分頁，等於一個工作資料夾加上在裡面執行的程式（`claude`、`codex`、`agy` 或 shell）。
   分頁標題是資料夾名稱；資料夾是 git checkout 時會顯示 branch。
 
@@ -30,13 +30,13 @@ Hangar、Weave 和 Surface 的版本在建置時寫入執行檔，依賴版本�
 
 1. 保留內建的 **Default**。它沿用原本的 `~/.claude/` 和 Claude Code 原生登入。名稱固定，無法刪除。
 2. 在側欄頂端按 **Default → Add profile…**，輸入例如 `Work`，再按 **Create profile**。若有兩個短名稱，可直接點分段按鈕切換，更多選項在旁邊的 `⋮`。
-3. 在 **Profile settings** 按 **Sign in**，在獨立終端完成 `claude auth login` 的企業 OAuth 流程。也可以在 **API key → Add or replace…** 手動輸入 Anthropic API key。Hangar 會向官方 Models API 驗證，成功後才寫入 macOS 鑰匙圈。
+3. 在 **Profile settings** 按 **Sign in**，在獨立終端完成 `claude auth login` 的企業 OAuth 流程。也可以在 **API key → Add or replace…** 手動輸入 Anthropic API key。Rusterm 會向官方 Models API 驗證，成功後才寫入 macOS 鑰匙圈。
 4. 兩種方式可以並存，共用這個 Profile 的 Claude 設定與歷史。第一次成功設定會成為新分頁的預設方式。用 **New tabs** 切換預設值。只想為這次選擇時，按 **New tab with…**，或右鍵點分頁列的 `+`。分頁上方會顯示 Profile 和登入方式。切換預設值不會更改已開啟或復原的分頁。
 5. 按 **Copy workspaces…** 批次複製其他 Profile 的工作區設定，或用 **New workspace** 從頭建立。複製後仍指向原本的本機資料夾，兩邊都能看到檔案修改。執行中的程序、分頁和 Claude 對話不會複製。
 
-自訂 Profile 的設定目錄是 `~/.hangar/profiles/<id>/claude/`。重新命名不會改變 ID。要移除 Profile，請先結束工作區、暫存的分頁與進行中的 Pipeline。移除會保留 Claude 檔案、登入與鑰匙圈項目。若希望一併登出或移除本機金鑰，請先按 **Sign out** 或 **Remove key**。移除本機金鑰不會在 Anthropic 撤銷它。
+自訂 Profile 的設定目錄是 `~/.rusterm/profiles/<id>/claude/`。重新命名不會改變 ID。要移除 Profile，請先結束工作區、暫存的分頁與進行中的 Pipeline。移除會保留 Claude 檔案、登入與鑰匙圈項目。若希望一併登出或移除本機金鑰，請先按 **Sign out** 或 **Remove key**。移除本機金鑰不會在 Anthropic 撤銷它。
 
-Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不符會停止啟動。若 Shell 自訂 alias 或 PATH，請用 `"$HANGAR_CLAUDE"` 明確呼叫啟動器。直接執行另一份 Claude 二進位檔會繞過這項檢查。Profile 共用同一個 macOS 使用者權限。詳見[操作與介面規格](design/profiles.md)。
+Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不符會停止啟動。若 Shell 自訂 alias 或 PATH，請用 `"$RUSTERM_CLAUDE"` 明確呼叫啟動器。直接執行另一份 Claude 二進位檔會繞過這項檢查。Profile 共用同一個 macOS 使用者權限。詳見[操作與介面規格](design/profiles.md)。
 
 ## 結構
 
@@ -46,17 +46,17 @@ Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不
 - `src/view.rs`：畫主視窗（圖示是 Surface 的 Material Symbols）。view function 只讀狀態，控制項帶著修改 signal 的 `Action`。
 - `src/live.rs`：活的終端機畫面，連接 `terminal::Terminal` 與 Surface：重畫、尺寸、鍵盤、IME、選取、剪貼簿、捲動。
 - `src/claude_session.rs`：零子行程走訪分頁 shell 程序樹（`libproc`），讀取各 Profile 的 `<claude-dir>/sessions/<pid>.json` 偵測並驗證進行中的 Claude Code `sessionId`。
-- `src/claude_scan.rs`：由 `hangard` 執行的分頁，其 Claude Code `sessionId` 偵測：背景執行緒上一次走訪程序表即服務所有此類分頁（不在 UI 執行緒），只有結果改變時才通知視窗。
+- `src/claude_scan.rs`：由 `rustermd` 執行的分頁，其 Claude Code `sessionId` 偵測：背景執行緒上一次走訪程序表即服務所有此類分頁（不在 UI 執行緒），只有結果改變時才通知視窗。
 - `src/sort.rs`：共用排序模式（`Manual` / `Status` / `Name` / `Recent`）、狀態緊急度排名與零依賴自然數排序 `natural_cmp`。
 - `src/store.rs`：重新啟動後要保留的內容，寫進檔案與讀回。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、軟關閉（60 秒活體寬限期與背景到期收割）、立即復原、強制關閉、哪一個在畫面上。
 - `src/dialog.rs`：「New workspace」、「Workspace settings」、關閉確認與 `⌘⌥T` Quick Tab Picker 對話框。
 - `src/new_workspace.rs`：對話框狀態與非同步資料夾列舉／驗證（在獨立 thread 執行）。
 - `src/discover.rs`：零子行程 workspace 結構探索（`repo` / `group` / `folder`）與 sibling git worktree（Grouped 或 Alongside）建立。
-- `src/control.rs`：`0600` 本地 Unix domain socket 控制面（`/tmp/hangar-ctl-<uid>.sock`）。
-- `src/cli.rs`、`src/mcp.rs`：`hangar` CLI（`profile`、`ws`、`tab`、`pipeline`）與 MCP stdio server（`hangar mcp`，27 個工具，啟用 Hive 時另有 7 個）。
-- `src/open_files.rs`：`hangard` 啟動時提高自己的開檔上限，讓分頁數不受 macOS 預設的 256 限制；分頁的程式仍使用原本的上限（詳見 `docs/open-files.md`）。
-- `src/hive/`、`src/hive_view.rs`：由 `hangard` 持有的 SQLite 工作流、Claude Code／Codex／agy 背景任務，以及側欄 Pipelines 和 Settings → Agent profiles。需以 `HANGAR_HIVE=1` 啟動，預設關閉。
+- `src/control.rs`：`0600` 本地 Unix domain socket 控制面（`/tmp/rusterm-ctl-<uid>.sock`）。
+- `src/cli.rs`、`src/mcp.rs`：`rusterm` CLI（`profile`、`ws`、`tab`、`pipeline`）與 MCP stdio server（`rusterm mcp`，27 個工具，啟用 Hive 時另有 7 個）。
+- `src/open_files.rs`：`rustermd` 啟動時提高自己的開檔上限，讓分頁數不受 macOS 預設的 256 限制；分頁的程式仍使用原本的上限（詳見 `docs/open-files.md`）。
+- `src/hive/`、`src/hive_view.rs`：由 `rustermd` 持有的 SQLite 工作流、Claude Code／Codex／agy 背景任務，以及側欄 Pipelines 和 Settings → Agent profiles。需以 `RUSTERM_HIVE=1` 啟動，預設關閉。
 - `src/links.rs`：`⌘+Click` 偵測（`http(s)://` URL、`path:line:col`、`! <cmd>` 區塊）、可視 `! <cmd>` 浮動按鈕掃描與非阻塞 `/usr/bin/open`。可能執行程式的檔案只用 `open -R` 在 Finder 顯示（`src/opening.rs`）。
 - `src/notify.rs`：背景 macOS Notification Center 通知與 Dock 提醒（純 Obj-C runtime FFI）。
 - `src/wake.rs`：以單一共用背景計時器（`SharedWaker`）限制終端機喚醒視窗的頻率，避免每個分頁各自開啟睡眠執行緒。
@@ -78,20 +78,20 @@ Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不
 - VT 解析使用 `alacritty_terminal`。它會丟掉不認得的 OSC，所以 OSC 7501 由 `src/terminal/status.rs`
   讀同一份位元組（見下面的「Agent 狀態」）。
 - shell 依序取用：
-  1. `HANGAR_SHELL`（路徑或 `PATH` 上的名稱）。指到不是可執行檔的東西就是錯誤，不會改用別的。
+  1. `RUSTERM_SHELL`（路徑或 `PATH` 上的名稱）。指到不是可執行檔的東西就是錯誤，不會改用別的。
   2. `~/.local/bin/rush`（rush 的安裝位置）。
   3. `PATH` 上的 `rush`。
   4. `$SHELL`，分頁裡會提示找不到 rush。
   四者都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
-- 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=hangar`；
-  `TERM_PROGRAM_VERSION` 是 Hangar 版本（`hangar --version` 開頭的版本號，例如 `0.6.2`），
-  `LC_TERMINAL=hangar` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
-  每個分頁有 `HANGAR_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
-  重新連上 `hangard`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
-  `HANGAR_SESSION_ID` 仍是小整數，**重新啟動後可能改變**；要保存分頁參照請用 `HANGAR_TAB_ID`。
-  另外有 `HANGAR_WORKSPACE`，control server 啟用時也會自動注入 `HANGAR_SOCKET`。
-  `hangar tab ...` 指令與 MCP 工具的分頁 `<id>` 兩者都接受。
+- 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=rusterm`；
+  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.7.1`），
+  `LC_TERMINAL=rusterm` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
+  每個分頁有 `RUSTERM_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
+  重新連上 `rustermd`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
+  `RUSTERM_SESSION_ID` 仍是小整數，**重新啟動後可能改變**；要保存分頁參照請用 `RUSTERM_TAB_ID`。
+  另外有 `RUSTERM_WORKSPACE`，control server 啟用時也會自動注入 `RUSTERM_SOCKET`。
+  `rusterm tab ...` 指令與 MCP 工具的分頁 `<id>` 兩者都接受。
   沒有任何 locale 變數時設 `LC_CTYPE=UTF-8`。
 - 程式查詢前景色與背景色（OSC 10、OSC 11）時，回覆畫面實際使用的顏色。
 
@@ -103,7 +103,7 @@ Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不
 分頁上的 `×` 或 `⌘W` 軟關閉分頁（寬限期 60 秒內保留活體 PTY，零重繪開銷；關掉最後一個分頁時會開一個新的 shell），
 按 `⌘⇧T`（或從分頁清單 `#tab-list` 底部點選「Reopen closed tab」）可在 60 秒內無損秒回原活體行程與完整 scrollback，
 超過 60 秒背景自動釋放 PTY 後仍保留最多 20 筆紀錄並在原目錄冷重開分頁、自動執行 `claude --resume <id>` 接回原 Claude 對話。
-結束 Hangar（`⌘Q`）時會一併終止並回收所有寬限期內的行程，不殘留孤兒程序。
+結束 Rusterm（`⌘Q`）時會一併終止並回收所有寬限期內的行程，不殘留孤兒程序。
 背景分頁的程式繼續執行，但輸出不重畫畫面；只有回報的狀態改變時才重畫。
 
 分頁標題是它的 shell 目前所在資料夾的名稱（家目錄是 `~`），資訊列顯示完整路徑。路徑是向系統問 shell 行程
@@ -130,27 +130,23 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 
 ## 重新啟動之後
 
-workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Profile 內的 workspace 排序模式與篩選文字）、它們的分頁（順序、目前所在資料夾、釘選狀態、最後狀態 `last_status` 與任務摘要 `task_summary`，以及進行中的 Claude Code `claude_session_id`），以及選取的 workspace 與分頁，關掉 hangar 再開仍在。輸出、捲動紀錄與視窗大小不保存。
+workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Profile 內的 workspace 排序模式與篩選文字）、它們的分頁（順序、目前所在資料夾、釘選狀態、最後狀態 `last_status` 與任務摘要 `task_summary`，以及進行中的 Claude Code `claude_session_id`），以及選取的 workspace 與分頁，關掉 rusterm 再開仍在。輸出、捲動紀錄與視窗大小不保存。
 
 - **一般分頁**：在原本的資料夾開一個新的 shell，到第一次顯示時才啟動；在那之前分頁會先顯示上次儲存的資料夾名稱與狀態（待重啟後的即時回報更新）。資料夾不見了的分頁會顯示「shell 沒有啟動」的畫面，可以重試。
-- **Claude Code 分頁背景自動恢復**：hangar 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，所有含有有效 `claude_session_id` 的分頁（包含背景分頁）都會在背景啟動 shell 並直接送出 `claude --resume <id>` 自動續接對話；背景分頁維持靜默不觸發非必要重繪，並先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
-<<<<<<< HEAD
-  - 存的是分頁終端正在顯示的對話。對話移到背景（`←`）時，跟著該分頁 session 檔的 `parkedJobId` 存背景 job 的 id；`claude attach` 或 `claude --resume` 接上執行中的背景 session 時，從啟動參數辨認。只掛在分頁程序樹底下的背景 job、`claude -p` 與 SDK 的執行不算該分頁的對話。無法判斷時保留原本的 id。同一個 id 寫入 `workspaces.json` 時只留在顯示它的分頁。
-=======
-  - 存的是分頁終端正在顯示的對話。對話移到背景（`←`）時，依前景 transcript 結尾的 `continued-in` 紀錄存背景 session 的 id（之後又在前景對話就存前景的；紀錄與 `parkedJobId` 不一致或讀不出時不改）；`claude attach` 或 `claude --resume` 接上執行中的背景 session 時，從啟動參數辨認。只掛在分頁程序樹底下的背景 job、`claude -p` 與 SDK 的執行不算該分頁的對話。無法判斷時保留原本的 id。舊版 `hangard` 沒有分頁 id 或版面資訊時，不以資料夾猜分頁。同一個 id 寫入 `workspaces.json` 時只留在顯示它的分頁。
->>>>>>> origin/main
+- **Claude Code 分頁背景自動恢復**：rusterm 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，所有含有有效 `claude_session_id` 的分頁（包含背景分頁）都會在背景啟動 shell 並直接送出 `claude --resume <id>` 自動續接對話；背景分頁維持靜默不觸發非必要重繪，並先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
+  - 存的是分頁終端正在顯示的對話。對話移到背景（`←`）時，依前景 transcript 結尾的 `continued-in` 紀錄存背景 session 的 id（之後又在前景對話就存前景的；紀錄與 `parkedJobId` 不一致或讀不出時不改）；`claude attach` 或 `claude --resume` 接上執行中的背景 session 時，從啟動參數辨認。只掛在分頁程序樹底下的背景 job、`claude -p` 與 SDK 的執行不算該分頁的對話。無法判斷時保留原本的 id。舊版 Hangar 的 `hangard` 沒有分頁 id 或版面資訊時，不以資料夾猜分頁。同一個 id 寫入 `workspaces.json` 時只留在顯示它的分頁。
   - 這些欄位是 Claude Code 未公開的格式（以 2.1.353 查證）。欄位不見時，存分頁自己的 session id。
 
-檔案是 `~/Library/Application Support/hangar/workspaces.json`，只有使用者能讀，內含版本號。
+檔案是 `~/Library/Application Support/rusterm/workspaces.json`，只有使用者能讀，內含版本號。
 變更後不到一秒就在背景寫入：先寫同一資料夾的暫存檔、同步到磁碟，再改名覆蓋。`--sample` 與 `--smoke`
 不讀也不寫它。
 
-- 第一次讀取 v1 會把原本的 Workspace 放入 Default，保留同目錄下的 `workspaces.json.v1.bak` 並寫入 v2。新版使用 `hangard` 協定 2。升級前先在舊版存好工作並停止舊版 daemon。若要降版，先結束新版及其 daemon，另存 v2，再從 v1 備份還原。舊版無法讀取後來新增的 Profile。完整步驟見[升級到含 Profile 的版本](docs/upgrading-to-profiles.md)。
-- 重新開啟視窗時，若 `hangard` 仍有執行中的分頁，視窗會連回這些 session，不會開新的 shell。此時分頁的釘選、名稱與 Auto-Ask 覆寫、workspace 的釘選、分頁排序與 workspace 排序、字型大小與全域 Auto-Ask 設定，都從檔案讀回並在視窗建立前套用，檔案內容不會被預設值覆寫。分頁依 `tab_id` 比對；沒有 `tab_id` 的舊版 `hangard` 則依 workspace 名稱、位置與資料夾比對。檔案裡找不到對應的執行中 session（例如用 CLI 開的）仍會顯示，但不釘選。
+- 改名前的版本（Hangar）資料格式升級：第一次讀取 v1 會把原本的 Workspace 放入 Default，保留同目錄下的 `workspaces.json.v1.bak` 並寫入 v2。含 Profile 的版本使用協定 2 的背景程序。升級前先在舊版存好工作並停止舊版 daemon。若要降版，先結束新版及其 daemon，另存 v2，再從 v1 備份還原。舊版無法讀取後來新增的 Profile。完整步驟見[升級到含 Profile 的版本](docs/upgrading-to-profiles.md)。
+- 重新開啟視窗時，若 `rustermd` 仍有執行中的分頁，視窗會連回這些 session，不會開新的 shell。此時分頁的釘選、名稱與 Auto-Ask 覆寫、workspace 的釘選、分頁排序與 workspace 排序、字型大小與全域 Auto-Ask 設定，都從檔案讀回並在視窗建立前套用，檔案內容不會被預設值覆寫。分頁依 `tab_id` 比對；沒有 `tab_id` 的舊版 Hangar 的 `hangard` 則依 workspace 名稱、位置與資料夾比對。檔案裡找不到對應的執行中 session（例如用 CLI 開的）仍會顯示，但不釘選。
 - 檔案損壞時開啟預設視窗，原檔改名為 `workspaces.json.damaged-<時間>` 保留。
-- 較新版本的 hangar 寫的檔案、或讀不了的檔案：開啟預設視窗，不覆蓋，這次的變更不保存（訊息印在 stderr）。
+- 較新版本的 rusterm 寫的檔案、或讀不了的檔案：開啟預設視窗，不覆蓋，這次的變更不保存（訊息印在 stderr）。
 - 寫入失敗（磁碟滿、沒有權限）不影響視窗，下一次變更再試。
-- 同時開兩個 hangar 視窗時檔案不會損壞，但後寫入的那個蓋掉另一個的內容。
+- 同時開兩個 rusterm 視窗時檔案不會損壞，但後寫入的那個蓋掉另一個的內容。
 
 ## 分頁列
 
@@ -167,8 +163,8 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Pr
 在 **Workspace settings** 選 **Alongside** 後，從 `spec-platform/main` 建立 `wt-probe` 會放在 `spec-platform/wt-probe`。原本的 **Grouped** 仍為預設，路徑是 `spec-platform/main-wt/wt-probe`。既有 worktree 保持原位。快速開啟、CLI 與 MCP 共用這項設定。
 
 ```sh
-hangar ws update --worktree-layout alongside
-hangar tab open --worktree wt-probe --branch feat/probe --base main
+rusterm ws update --worktree-layout alongside
+rusterm tab open --worktree wt-probe --branch feat/probe --base main
 ```
 
 側欄篩選欄旁的 `+` 開啟「New workspace」對話框；頂部列右側提供編輯（鉛筆）、上移／下移排序與關閉（`×`）按鈕。
@@ -184,7 +180,7 @@ hangar tab open --worktree wt-probe --branch feat/probe --base main
   - 側欄頂部排序按鈕（`#workspace-sort`）切換 Workspace 排序，右鍵點選 Workspace 列可 Pin／Unpin、開啟設定、區內上移／下移或關閉；頂部列上下箭頭或 `⌘⇧↑` / `⌘⇧↓` 可在所屬分區內調整 Workspace 順序（移動 Unpinned 項目時自動切回 `Manual`）。
   - 分頁右鍵選單提供 Pin／Unpin、區內左移／右移與關閉；`⌘⇧←` / `⌘⇧→` 可在所屬分區內左右移動目前分頁；分頁清單下拉選單（`#tab-list`）頂部可為每個 Workspace 獨立切換 Tab 排序模式。
 - **關閉 workspace（`×` 按鈕）**：若該 workspace 沒有 `Running` 或 `Waiting` 的 session 會直接關閉；若有作用中 session，會跳出「Close workspace」確認對話框以免誤關。
-- **背景 macOS 通知**：當 `Hangar.app` 位於背景（非作用中視窗），任何 session 轉為 `Waiting`（例如等待使用者回覆）或以非 0 結束代碼／signal 結束時，會發送 macOS Notification Center 通知與 Dock 提醒（每個 session 有 15 秒冷卻時間；`--sample` / `--smoke` 不啟用）。
+- **背景 macOS 通知**：當 `Rusterm.app` 位於背景（非作用中視窗），任何 session 轉為 `Waiting`（例如等待使用者回覆）或以非 0 結束代碼／signal 結束時，會發送 macOS Notification Center 通知與 Dock 提醒（每個 session 有 15 秒冷卻時間；`--sample` / `--smoke` 不啟用）。
 
 ## Agent 狀態
 
@@ -209,27 +205,27 @@ hangar tab open --worktree wt-probe --branch feat/probe --base main
 
 ## 從 Claude Code 執行互動指令
 
-需要互動終端的登入、驗證或選單指令，可在 Claude Code 的 `!` 模式執行 `hangar tty -- sc auth`，或點 `! sc auth` 建議旁的終端機圖示（`>_`）。等新分頁出現輸入提示再鍵入憑證。請勿把憑證放在命令列。
+需要互動終端的登入、驗證或選單指令，可在 Claude Code 的 `!` 模式執行 `rusterm tty -- sc auth`，或點 `! sc auth` 建議旁的終端機圖示（`>_`）。等新分頁出現輸入提示再鍵入憑證。請勿把憑證放在命令列。
 
-Hangar 在原工作目錄開一個暫時分頁。原命令等待，結束時只收到簡短狀態與結束碼，沒有鍵盤輸入、stdout 或 stderr。關閉暫時分頁代表取消。結束時若仍停在該分頁，焦點會回到來源分頁。Hangar 不會額外代打訊息。實測 Claude Code 2.1.351 的 `!` 模式會自行把指令與結果送進下一輪請求，其他版本的行為可能不同。詳見[互動終端](docs/control-plane.md#interactive-terminal)。
+Rusterm 在原工作目錄開一個暫時分頁。原命令等待，結束時只收到簡短狀態與結束碼，沒有鍵盤輸入、stdout 或 stderr。關閉暫時分頁代表取消。結束時若仍停在該分頁，焦點會回到來源分頁。Rusterm 不會額外代打訊息。實測 Claude Code 2.1.351 的 `!` 模式會自行把指令與結果送進下一輪請求，其他版本的行為可能不同。詳見[互動終端](docs/control-plane.md#interactive-terminal)。
 
-## 讓 agent 認識 Hangar
+## 讓 agent 認識 Rusterm
 
-Hangar 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，讓 agent 知道如何查詢自己的身分、探索 workspace、開分頁與協調其他 agent。提示只含固定文字與變數名稱，不掃描專案或讀取分頁內容，也不修改 `~/.claude`、`CLAUDE.md` 或 `AGENTS.md`。
+Rusterm 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，讓 agent 知道如何查詢自己的身分、探索 workspace、開分頁與協調其他 agent。提示只含固定文字與變數名稱，不掃描專案或讀取分頁內容，也不修改 `~/.claude`、`CLAUDE.md` 或 `AGENTS.md`。
 
 - **Claude Code** 透過支援此功能的互動式 Rush 執行 `claude`、`claude --name api-check`、`claude --continue` 或 `claude --resume <id>` 時，Rush 會以 `--append-system-prompt` 附加提示。Claude 若沿用先前的 system prompt 快照，舊對話可能仍採用舊提示。
-- **MCP** 已連上 `hangar mcp` 的客戶端會在初始化收到 `instructions`。是否將它帶給模型由客戶端決定。未自動註冊或變更任何 agent 的設定。
-- **手動查閱** 任何 agent 或使用者都能執行 `hangar help agent`，查看啟動提示和[操作範例](docs/agent-guide.md)。查說明不需要啟動視窗、連線或取得其他分頁的資料。
+- **MCP** 已連上 `rusterm mcp` 的客戶端會在初始化收到 `instructions`。是否將它帶給模型由客戶端決定。未自動註冊或變更任何 agent 的設定。
+- **手動查閱** 任何 agent 或使用者都能執行 `rusterm help agent`，查看啟動提示和[操作範例](docs/agent-guide.md)。查說明不需要啟動視窗、連線或取得其他分頁的資料。
 
-單次略過 Rush 注入可用 `HANGAR_AGENT_CONTEXT=0 claude`，整個 shell 可執行 `export HANGAR_AGENT_CONTEXT=0`。自訂 system prompt、直接帶任務文字、`-p`、管理子命令、未辨識的選項與非互動腳本皆保留原參數。詳見[控制介面](docs/control-plane.md)。
+單次略過 Rush 注入可用 `RUSTERM_AGENT_CONTEXT=0 claude`，整個 shell 可執行 `export RUSTERM_AGENT_CONTEXT=0`。自訂 system prompt、直接帶任務文字、`-p`、管理子命令、未辨識的選項與非互動腳本皆保留原參數。詳見[控制介面](docs/control-plane.md)。
 
 ## Rush 加速與遙測面板
 
-當分頁使用 `rush` 作為 shell 時，hangar 會自動在 `~/Library/Application Support/hangar/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `HANGAR_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
+當分頁使用 `rush` 作為 shell 時，rusterm 會自動在 `~/Library/Application Support/rusterm/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `RUSTERM_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
 
 - 這些檔案不放在 `/tmp`：啟動分頁前和之後每 2 秒檢查一次，缺少或指向舊執行檔的 shim 會重建，沒回應的 daemon 會重啟。
 - shims 建不起來時，分頁照常啟動但不注入 `CLAUDE_CODE_SHELL_PREFIX` 與 shim `PATH`，原因寫到 stderr。
-- 這個變更之前啟動的分頁仍使用舊的 `/tmp/hangar-rush-<uid>`，重新啟動分頁後才換到新位置。
+- 舊版 Hangar 在這個變更之前啟動的分頁仍使用舊的 `/tmp/hangar-rush-<uid>`，重新啟動分頁後才換到新位置。
 - 路徑長度上限、退回行為等細節見 [docs/rush-runtime.md](docs/rush-runtime.md)。
 
 - 頂部列右側的 `sys-capsule`（`CPU · Mem`，GPU ≥ 20% 或可用磁碟 < 60 GB 時動態追加）與 `rush` 膠囊均可點擊或按 `⌘⇧M` 切換遙測面板（按 `Esc` 回到終端機）；主機資源採 2 秒週期與 deadband 節流，不觸發非必要重繪或磁碟寫入。
@@ -278,7 +274,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | **浮動 `▷`／`❐` 按鈕** | 只在 `! <cmd>` 指令建議右側顯示。滑鼠移到執行（`▷`）或複製（`❐`）按鈕時，整條指令連同續行會淡淡反白，移開就恢復。按住期間若指令或位置變動，放開時會取消點擊。操作後焦點留在終端機。已送出、執行中及排隊中的指令列不顯示按鈕。 |
 | **雙指捏合** | 動態調整終端機字體大小（`9.0`–`28.0` px） |
 
-設計稿在 Claude Design 畫布「Hangar Design」：https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main （匯出檔為 `design/main-window.html`，截圖 `design/main-window.png`）。此畫面移植自 Stitch 專案「Hangar Design」（`projects/1243902359836146073`），該專案只作參考，不再更新。
+設計稿在 Claude Design 畫布「Rusterm Design」：https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main （匯出檔為 `design/main-window.html`，截圖 `design/main-window.png`）。此畫面移植自 Stitch 專案「Hangar Design」（`projects/1243902359836146073`），該專案只作參考，不再更新。
 
 ## 字型
 
@@ -309,17 +305,17 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 
 | 用途 | 固定安裝路徑 | 指令 | macOS 識別碼 |
 | --- | --- | --- | --- |
-| 正式版 | `~/Applications/Hangar.app` | `hangar` | `com.faberline.hangar` |
-| 測試版 | `~/Applications/Hangar Preview.app` | `hangar-preview` | `com.faberline.hangar.preview` |
+| 正式版 | `~/Applications/Rusterm.app` | `rusterm` | `com.faberline.rusterm` |
+| 測試版 | `~/Applications/Rusterm Preview.app` | `rusterm-preview` | `com.faberline.rusterm.preview` |
 
 - 執行 `./scripts/bundle-app.sh --app-only` 更新正式版，保留本機 Rush。需要測試版本時，執行 `./scripts/bundle-app.sh --preview`。重複建置同一版本會更新相同位置。
-- 兩個版本各自使用 `~/Library/Application Support/` 下的 `hangar/` 和 `hangar-preview/`，以及各自的控制 socket、PTY 服務和 Rush 執行目錄。兩邊的 Default 都沿用本機的 `~/.claude/`。
+- 兩個版本各自使用 `~/Library/Application Support/` 下的 `rusterm/` 和 `rusterm-preview/`，以及各自的控制 socket、PTY 服務和 Rush 執行目錄。兩邊的 Default 都沿用本機的 `~/.claude/`。
 - 執行 `./scripts/package-dmg.sh` 封裝已安裝的正式版，或加上 `--preview` 封裝測試版。DMG 會放在 `target/release/`，只包含 App 和 Applications 捷徑。安裝到其他 Mac 時，需要另備 CLI。
 - 只想打包、不想安裝時，可用 `./scripts/bundle-app.sh --stage-dir <暫存目錄>`，再將 App 路徑傳給 `./scripts/package-dmg.sh`。測試版兩步都加上 `--preview`。備份建議保存為 ZIP，避免 macOS 把每份備份當成可啟動的 App。
 
 建立 DMG 和本機簽章（固定身分或 ad hoc）不需要加入 Apple Developer Program。透過網路下載時，macOS 可能阻擋未經公證的程式。若要對外發行並通過 Gatekeeper 的標準檢查，需用 Developer ID Application 憑證簽署並完成 Apple 公證。
 
-### 打包並安裝 `Hangar.app`、`rush` 與 `hangar` CLI
+### 打包並安裝 `Rusterm.app`、`rush` 與 `rusterm` CLI
 
 執行 `scripts/bundle-app.sh` 可建置並原子安裝日常使用所需的完整環境：
 
@@ -328,20 +324,20 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 ```
 
 它會依序完成：
-1. 依根目錄的 `rush.pair` 把配對的 Rush commit 保存到 `~/Library/Caches/hangar/rush/rush.git`，在 `~/Library/Caches/hangar/rush/work/rush` 建立新的工作目錄，核對標籤、commit 與乾淨狀態後，以 `--locked` 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」），並以簽章身分簽章（見下方「簽章身分」）。不需要另外準備 Rush checkout。細節見[配對的 Rush 版本](docs/rush-upgrade.md)。
-2. 編譯 `hangar`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Hangar.app`（`com.faberline.hangar`，向 LaunchServices 註冊），並以同一個簽章身分簽章。
-3. 建立 CLI symlink：`~/.local/bin/hangar -> ~/Applications/Hangar.app/Contents/MacOS/hangar`。
+1. 依根目錄的 `rush.pair` 把配對的 Rush commit 保存到 `~/Library/Caches/rusterm/rush/rush.git`，在 `~/Library/Caches/rusterm/rush/work/rush` 建立新的工作目錄，核對標籤、commit 與乾淨狀態後，以 `--locked` 編譯並安裝 `~/.local/bin/rush`（`--release`，target 目錄預設 `/tmp/cargo-target/rush-for-<repo>-<name>`，見下方「每個 checkout 各自的 target 目錄」），並以簽章身分簽章（見下方「簽章身分」）。不需要另外準備 Rush checkout。細節見[配對的 Rush 版本](docs/rush-upgrade.md)。
+2. 編譯 `rusterm`、產生高解析度 `AppIcon.icns`，並組裝 `~/Applications/Rusterm.app`（`com.faberline.rusterm`，向 LaunchServices 註冊），並以同一個簽章身分簽章。
+3. 建立 CLI symlink：`~/.local/bin/rusterm -> ~/Applications/Rusterm.app/Contents/MacOS/rusterm`。
 
-常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`--prepare-rush`（只抓取並核對配對的 Rush 原始碼，印出資料夾，不編譯）、`RUSH_DIR` / `RUSH_SHA`（開發用覆寫，輸出會說明配對已被覆寫）、`--print-sign-identity`（只印出將使用的簽章身分，或 `adhoc`，不編譯）、`--sign-only <path> [--identifier <id>]`（只以目前的簽章身分簽章指定的 app 或 binary，不編譯；`--identifier` 固定 code identifier）、`HANGAR_SIGN_IDENTITY`（覆寫簽章身分名稱）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
+常用選項與環境變數：`--skip-build`（直接打包既有 release binary）、`--icon-only <path>`（僅產生 `.icns`）、`--print-target-dirs`（只印出這個 checkout 的 target 目錄，不編譯）、`--prepare-rush`（只抓取並核對配對的 Rush 原始碼，印出資料夾，不編譯）、`RUSH_DIR` / `RUSH_SHA`（開發用覆寫，輸出會說明配對已被覆寫）、`--print-sign-identity`（只印出將使用的簽章身分，或 `adhoc`，不編譯）、`--sign-only <path> [--identifier <id>]`（只以目前的簽章身分簽章指定的 app 或 binary，不編譯；`--identifier` 固定 code identifier）、`RUSTERM_SIGN_IDENTITY`（覆寫簽章身分名稱）、`CARGO_OFFLINE=1`、`CARGO_BUILD_JOBS=2`。
 
 #### 簽章身分（保留 macOS 權限）
 
-macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、通知等，即 TCC）綁在 app 的 designated requirement 上。Ad-hoc 簽章（`codesign --sign -`）沒有憑證，它的 designated requirement 就是 cdhash，而 cdhash 每次建置都會改變，所以每次重新建置並安裝後，macOS 都會把 Hangar 當成新的 app，重新詢問權限。Hangar 分頁中執行的程式都算作 Hangar 的權限，所以重新啟動後若有很多分頁被還原，對話框會一再出現。
+macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、通知等，即 TCC）綁在 app 的 designated requirement 上。Ad-hoc 簽章（`codesign --sign -`）沒有憑證，它的 designated requirement 就是 cdhash，而 cdhash 每次建置都會改變，所以每次重新建置並安裝後，macOS 都會把 Rusterm 當成新的 app，重新詢問權限。Rusterm 分頁中執行的程式都算作 Rusterm 的權限，所以重新啟動後若有很多分頁被還原，對話框會一再出現。
 
 有固定的簽章身分時，designated requirement 會改為「bundle id 加上憑證」，重新建置後不會改變，已授予的權限會保留。
 
-- 預設身分名稱是 `Hangar Local Signing`，可用 `HANGAR_SIGN_IDENTITY` 覆寫。
-- `scripts/bundle-app.sh` 會以 `security find-identity -v -p codesigning` 查詢身分。找到時以 `codesign --force --deep --sign "<身分>"` 簽章 `Hangar.app` 與 `~/.local/bin/rush`；找不到時改用 ad-hoc 簽章，並印出一行警告。
+- 預設身分名稱是 `Hangar Local Signing`，可用 `RUSTERM_SIGN_IDENTITY` 覆寫。
+- `scripts/bundle-app.sh` 會以 `security find-identity -v -p codesigning` 查詢身分。找到時以 `codesign --force --deep --sign "<身分>"` 簽章 `Rusterm.app` 與 `~/.local/bin/rush`；找不到時改用 ad-hoc 簽章，並印出一行警告。
 - 執行 `./scripts/bundle-app.sh --print-sign-identity` 可查看將使用的身分（找不到時印出 `adhoc`）。
 
 **一次性設定**（只需做一次；安裝腳本不會自動建立憑證）：
@@ -352,7 +348,7 @@ macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、�
 
 腳本會在暫存資料夾產生自簽的 code-signing 憑證，匯入登入鑰匙圈（`login.keychain-db`），並把它設為信任 code signing。金鑰與憑證不會寫入這個 repo，暫存資料夾在結束時刪除。完成後執行 `security find-identity -v -p codesigning`，應能看到 `Hangar Local Signing`。
 
-- 腳本使用 `openssl`（取 `PATH` 上的第一個；可用 `HANGAR_OPENSSL` 指定），並明確指定 PKCS#12 的舊式 PBE 與 SHA-1 MAC 參數。Homebrew 的 OpenSSL 3 預設值會被 macOS `security import` 拒絕（"MAC verification failed"），所以不依賴預設值。
+- 腳本使用 `openssl`（取 `PATH` 上的第一個；可用 `RUSTERM_OPENSSL` 指定），並明確指定 PKCS#12 的舊式 PBE 與 SHA-1 MAC 參數。Homebrew 的 OpenSSL 3 預設值會被 macOS `security import` 拒絕（"MAC verification failed"），所以不依賴預設值。
 - 若同名的憑證已在鑰匙圈中但不是有效身分（例如上次信任步驟被取消），腳本**不會再匯入**，只會重做信任步驟。若同名憑證有兩張以上，腳本會停止並請你手動刪除多出的那一張（腳本不會替你刪除）。
 - 重複執行是安全的：已有有效身分時直接結束。
 
@@ -362,7 +358,7 @@ macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、�
 2. **第一次簽章時的鑰匙圈提示**：`codesign` 第一次使用金鑰時，會出現「codesign 想要使用鑰匙圈中的私密金鑰」之類的對話框。請選 **「一律允許」（Always Allow）**；只按「允許」的話，每次建置都會再問一次。
 3. **第一次以新身分安裝後的權限提示**：舊的 ad-hoc 簽章與新身分的 designated requirement 不同，所以第一次改用這個身分安裝時，macOS 會再詢問一次資料夾與通知權限。之後的重新建置與安裝就會保留。
 
-另外，`rush` 固定使用 identifier `com.faberline.rush`，不會因為暫存檔名而改變 designated requirement。若要換成其他身分，設定 `HANGAR_SIGN_IDENTITY` 即可。這不是 Developer ID 簽章，也不做 notarization。
+另外，`rush` 固定使用 identifier `com.faberline.rush`，不會因為暫存檔名而改變 designated requirement。若要換成其他身分，設定 `RUSTERM_SIGN_IDENTITY` 即可。這不是 Developer ID 簽章，也不做 notarization。
 
 #### 每個 checkout 各自的 target 目錄
 
@@ -370,15 +366,15 @@ macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、�
 
 - `<name>`：主 checkout 是 `main`；linked worktree 是該 worktree 的資料夾名稱。
 - `<repo>`：主 checkout 的資料夾名稱（即使在 worktree 執行，也取自 git 的 common dir）。
-- hangar：`/tmp/cargo-target/<repo>-<name>`，例如主 checkout 是 `/tmp/cargo-target/hangar-main`。
-- rush：`/tmp/cargo-target/rush-for-<repo>-<name>`，每個 hangar checkout 一個目錄。
-- 環境變數 `HANGAR_TARGET_DIR` 與 `RUSH_TARGET_DIR` 仍可覆寫預設值。
+- rusterm：`/tmp/cargo-target/<repo>-<name>`，例如主 checkout 是 `/tmp/cargo-target/rusterm-main`。
+- rush：`/tmp/cargo-target/rush-for-<repo>-<name>`，每個 rusterm checkout 一個目錄。
+- 環境變數 `RUSTERM_TARGET_DIR` 與 `RUSH_TARGET_DIR` 仍可覆寫預設值。
 
 執行 `./scripts/bundle-app.sh --print-target-dirs` 可查看目前 checkout 的兩個目錄。
 
 腳本會安裝建置目錄裡的程式，所以建置前會檢查這兩個目錄：目錄本身必須屬於目前的使用者，路徑上的每一層都不能讓其他帳號改寫或替換（`/tmp` 這類有 sticky bit 的目錄除外）。路徑上的每個 symlink、`release/` 子目錄與 `--stage-dir` 也做同樣的檢查。要編譯時，Cargo 的中間產物目錄（`build.build-dir`，由 `cargo metadata` 的 `build_directory` 取得）同樣要通過檢查；`--skip-build` 不編譯，不檢查它。不符合時腳本會停止並指出是哪一層。
 
-> **Apple Silicon 安裝注意事項**：原地覆寫既有執行檔會讓 macOS vnode / AMFI 快取到舊簽章而造成啟動失敗（`SIGKILL`）。因此更新 `~/.local/bin/rush` 與 `Hangar.app/Contents/MacOS/hangar` 時，必須先複製到同目錄的暫存檔以取得**全新的 inode**、再 `mv -f` 原子替換，最後簽章（找到簽章身分時為 `codesign --force --sign "<身分>"`，對 `Hangar.app` 則加上 `--deep`；找不到時為 ad-hoc `--sign -`，見上方「簽章身分」）。`scripts/bundle-app.sh` 已自動處理這個流程，順序是先產生全新 inode、再簽章。
+> **Apple Silicon 安裝注意事項**：原地覆寫既有執行檔會讓 macOS vnode / AMFI 快取到舊簽章而造成啟動失敗（`SIGKILL`）。因此更新 `~/.local/bin/rush` 與 `Rusterm.app/Contents/MacOS/rusterm` 時，必須先複製到同目錄的暫存檔以取得**全新的 inode**、再 `mv -f` 原子替換，最後簽章（找到簽章身分時為 `codesign --force --sign "<身分>"`，對 `Rusterm.app` 則加上 `--deep`；找不到時為 ad-hoc `--sign -`，見上方「簽章身分」）。`scripts/bundle-app.sh` 已自動處理這個流程，順序是先產生全新 inode、再簽章。
 
 ### 開發模式直接執行
 
@@ -390,7 +386,7 @@ cargo run
 若 Cargo 的 `build.build-dir` 已依 checkout 設定，`cargo build`、`cargo test` 與 `cargo run` 不需要 `--target-dir`，中間產物會自動放在每個 checkout 各自的目錄。需要指定最終輸出目錄時（例如 `cargo doc`，或 Cargo 1.91 之前的版本），請使用該 checkout 自己的目錄：
 
 ```sh
-CARGO_TARGET_DIR=/tmp/cargo-target/hangar-<worktree 或 main 名稱> cargo doc
+CARGO_TARGET_DIR=/tmp/cargo-target/rusterm-<worktree 或 main 名稱> cargo doc
 ```
 
 第一次建置要抓取 Weave、Surface 和 jet-bridge。三個都是 public repo，Cargo 用 HTTPS 抓取，不需要登入。
@@ -403,7 +399,7 @@ CARGO_TARGET_DIR=/tmp/cargo-target/hangar-<worktree 或 main 名稱> cargo doc
 
 - 工具鏈版本固定在 `rust-toolchain.toml`，和 `ci.yml` 裡的 `toolchain:` 要一致。只有 rustup 的 `cargo` 會讀這個檔案；
   `PATH` 上先找到別的 `cargo`（例如 Homebrew）時，版本會不同，而且不會有任何提示。
-- hangar 用到只有 macOS 才有的系統呼叫，無法在 Linux 上編譯，所以 `lint` 和 `test-workspace` 在 `macos-26`
+- rusterm 用到只有 macOS 才有的系統呼叫，無法在 Linux 上編譯，所以 `lint` 和 `test-workspace` 在 `macos-26`
   runner 上執行，只有 `gate` 在 Linux。private repo 的 macOS 分鐘數比 Linux 貴很多。
 
 ## 截圖與自動操作
@@ -412,5 +408,5 @@ CARGO_TARGET_DIR=/tmp/cargo-target/hangar-<worktree 或 main 名稱> cargo doc
 app 會在 loopback 提供 Surface devtools protocol（`Page.screenshot`、`Action.activate`、`Action.fill`）。
 
 ```sh
-SURFACE_DEVTOOLS_SESSION=/tmp/hangar.session CARGO_BUILD_JOBS=2 cap cargo run --features devtools
+SURFACE_DEVTOOLS_SESSION=/tmp/rusterm.session CARGO_BUILD_JOBS=2 cap cargo run --features devtools
 ```
