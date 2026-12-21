@@ -91,6 +91,10 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                     handle_daemon_signal as *const () as libc::sighandler_t,
                 );
             }
+            // Before the first tab, so that no program gets the higher limit.
+            if let Err(err) = hangar::open_files::raise() {
+                eprintln!("{DAEMON}: cannot raise the limit of open files: {err}");
+            }
             let server = match DaemonServer::start(&socket) {
                 Ok(server) => server,
                 Err(err) => {
