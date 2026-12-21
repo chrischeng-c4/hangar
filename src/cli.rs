@@ -285,7 +285,7 @@ fn execute_parsed<W: Write, E: Write>(
 
 /// The move of this installation, when there is an old one to move from.
 fn mover(command: &str) -> Result<crate::move_in::Mover, String> {
-    use crate::move_in::{Env, Mover, OpenError};
+    use crate::move_in::{Env, Mover};
     let refused = |why: &str| format!("{CLI} {command}: {why}");
     let preview = crate::instance_name() == crate::names::CLI_PREVIEW;
     let home = std::env::var_os("HOME")
@@ -300,10 +300,16 @@ fn mover(command: &str) -> Result<crate::move_in::Mover, String> {
         crate::peer::own_uid(),
     )
     .ok_or_else(|| refused("there is no old installation to move from."))?;
-    Mover::open(env).map_err(|error| match error {
-        OpenError::Busy { .. } => refused(&format!("{APP} is open. Quit it first.")),
-        OpenError::Failed(why) => refused(&why),
-    })
+    Mover::open(env).map_err(|error| refused(&open_refusal(&error)))
+}
+
+/// Why the move could not be opened.
+pub fn open_refusal(why: &crate::move_in::OpenError) -> String {
+    use crate::move_in::OpenError;
+    match why {
+        OpenError::Busy { .. } => format!("{APP} is open. Quit it first."),
+        OpenError::Failed(why) => why.clone(),
+    }
 }
 
 /// Why `move-in` or `move-back` changed nothing.
@@ -346,14 +352,24 @@ fn refusal(why: &crate::move_in::Refusal) -> String {
 }
 
 fn move_in<W: Write, E: Write>(yes: bool, stdout: &mut W, stderr: &mut E) -> i32 {
-    use crate::move_in::Refusal;
-    let mut mover = match mover("move-in") {
-        Ok(mover) => mover,
+    match mover("move-in") {
+        Ok(mut mover) => move_in_with(&mut mover, yes, &mut io::stdin().lock(), stdout, stderr),
         Err(why) => {
             let _ = writeln!(stderr, "{why}");
-            return 1;
+            1
         }
-    };
+    }
+}
+
+/// `move-in` with an open move. `input` gives the answer to the question.
+pub fn move_in_with<R: io::BufRead, W: Write, E: Write>(
+    mover: &mut crate::move_in::Mover,
+    yes: bool,
+    input: &mut R,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> i32 {
+    use crate::move_in::Refusal;
     let mut result = mover.move_in(yes);
     if result == Err(Refusal::NotConfirmed) {
         let _ = write!(
@@ -362,7 +378,7 @@ fn move_in<W: Write, E: Write>(yes: bool, stdout: &mut W, stderr: &mut E) -> i32
         );
         let _ = stdout.flush();
         let mut answer = String::new();
-        if io::stdin().read_line(&mut answer).is_ok() && answer.trim().eq_ignore_ascii_case("y") {
+        if input.read_line(&mut answer).is_ok() && answer.trim().eq_ignore_ascii_case("y") {
             result = mover.move_in(true);
         }
     }
@@ -379,13 +395,23 @@ fn move_in<W: Write, E: Write>(yes: bool, stdout: &mut W, stderr: &mut E) -> i32
 }
 
 fn move_back<W: Write, E: Write>(stdout: &mut W, stderr: &mut E) -> i32 {
-    let done = mover("move-back").and_then(|mut mover| {
-        mover
-            .move_back()
-            .map_err(|why| format!("{CLI} move-back: {}", refusal(&why)))
-    });
+    match mover("move-back") {
+        Ok(mut mover) => move_back_with(&mut mover, stdout, stderr),
+        Err(why) => {
+            let _ = writeln!(stderr, "{why}");
+            1
+        }
+    }
+}
+
+/// `move-back` with an open move.
+pub fn move_back_with<W: Write, E: Write>(
+    mover: &mut crate::move_in::Mover,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> i32 {
     let old = crate::names::OLD.app;
-    match done {
+    match mover.move_back() {
         Ok(returned) => {
             let _ = writeln!(stdout, "Open {old} to get your tabs back.");
             if let Some(kept) = &returned.unmerged {
@@ -412,7 +438,7 @@ fn move_back<W: Write, E: Write>(stdout: &mut W, stderr: &mut E) -> i32 {
             0
         }
         Err(why) => {
-            let _ = writeln!(stderr, "{why}");
+            let _ = writeln!(stderr, "{CLI} move-back: {}", refusal(&why));
             1
         }
     }
