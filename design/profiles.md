@@ -1,6 +1,6 @@
 # Profile、Workspace 與 Claude Code
 
-核准的設計是 Claude Design canvas [Hangar Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) 的 **Current: Profiles** 頁（2026-12-19 核准；2026-12-21 以前叫 Profiles，當時同頁的 daemon、重新啟動和啟動畫面已移到 **Current: App lifecycle**）。實作位於 [profile_view.rs](../src/profile_view.rs)、[view.rs](../src/view.rs)、[dialog.rs](../src/dialog.rs) 和 [daemon_upgrade.rs](../src/daemon_upgrade.rs)。這些互動是 Hangar 的產品選擇。
+核准的設計是 Claude Design canvas [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) 的 **Current: Profiles** 頁（2026-12-19 核准；2026-12-21 以前叫 Profiles，當時同頁的 daemon、重新啟動和啟動畫面已移到 **Current: App lifecycle**）。實作位於 [profile_view.rs](../src/profile_view.rs)、[view.rs](../src/view.rs)、[dialog.rs](../src/dialog.rs) 和 [daemon_upgrade.rs](../src/daemon_upgrade.rs)。這些互動是 Rusterm 的產品選擇。
 
 ## 側欄與導覽
 
@@ -25,7 +25,7 @@
 | Anthropic API key | **Add or replace…** 開啟 macOS 安全輸入框，再按 **Verify & Save**。 | 以官方 Models API 驗證。成功後存入該 Profile 的鑰匙圈項目。失敗保留舊值。 |
 | 分頁覆寫 | 按 **New tab with…** 或右鍵按分頁列的 `+`，再選 **OAuth** 或 **API Key**。 | 一個分頁只綁定一種來源。預設值改變、復原或重啟時沿用原綁定。來源不符時啟動器會顯示錯誤。 |
 
-Default 沿用 `~/.claude`。每個新增的 Profile 使用 `~/.hangar/profiles/<id>/claude`。同一 Profile 的兩種登入方式共用設定和歷史。要分隔個人與公司歷史，請使用不同 Profile。API key 僅在受管理的 Claude 啟動中透過 `apiKeyHelper` 取用，設定檔不包含 key。切換 Profile 不會停止其他 Profile 的工作。
+Default 沿用 `~/.claude`。每個新增的 Profile 使用 `~/.rusterm/profiles/<id>/claude`。同一 Profile 的兩種登入方式共用設定和歷史。要分隔個人與公司歷史，請使用不同 Profile。API key 僅在受管理的 Claude 啟動中透過 `apiKeyHelper` 取用，設定檔不包含 key。切換 Profile 不會停止其他 Profile 的工作。
 
 ## 登入狀態
 
@@ -40,7 +40,7 @@ Default 沿用 `~/.claude`。每個新增的 Profile 使用 `~/.hangar/profiles/
 
 預設方式還不能用時，**New tabs** 顯示琥珀色的 `needs setup`。移除 Profile 的確認按鈕是紅色。登入畫面在視窗控制鈕下方保留空間。
 
-## 更新時舊的 hangard 還在
+## 更新時舊的 rustermd 還在
 
 顯示舊 daemon 的分頁數、**Close window**（不停止任何東西）和 **Stop all and update…**。確認框寫出有 Claude session ID 可續接的分頁數；其他分頁是否在執行 Claude 無從得知，直接寫明。查不到的數字不顯示。見[升級步驟](../docs/upgrading-to-profiles.md)。
 

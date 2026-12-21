@@ -1,19 +1,19 @@
-# Hangar macOS System & Per-Session Agent Tree Metrics
+# Rusterm macOS System & Per-Session Agent Tree Metrics
 
-This document specifies the architecture, measured sampling overhead, UI redraw trade-offs, and acceptance criteria for real-time host resource monitoring (CPU, GPU, Memory/Swap, Disk space & I/O) and per-session agent process-tree accounting in `hangar`.
+This document specifies the architecture, measured sampling overhead, UI redraw trade-offs, and acceptance criteria for real-time host resource monitoring (CPU, GPU, Memory/Swap, Disk space & I/O) and per-session agent process-tree accounting in `rusterm`.
 
 ## 1. Motivation
 
 When running dozens to hundreds of concurrent coding agents on one Apple Silicon Mac, users need immediate visibility into two questions without leaving the terminal or opening Activity Monitor:
 
 1. **Is the machine saturated?** (CPU saturation, unified memory pressure/swap thrashing, GPU utilization, or low disk space from Rust/Node build artifacts.)
-2. **Which session/agent tab is responsible?** (Exact process-tree CPU%, RSS memory, and descendant process count rooted at each live `hangar` session's shell PID.)
+2. **Which session/agent tab is responsible?** (Exact process-tree CPU%, RSS memory, and descendant process count rooted at each live `rusterm` session's shell PID.)
 
-External tools (`ps`, `top`, `iostat`, `vm_stat`) spawn processes and add millisecond-scale overhead per sample. `hangar` instead queries macOS kernel APIs directly in-process on a single background sampler thread.
+External tools (`ps`, `top`, `iostat`, `vm_stat`) spawn processes and add millisecond-scale overhead per sample. `rusterm` instead queries macOS kernel APIs directly in-process on a single background sampler thread.
 
 ## 2. Zero-Subprocess Sampling Architecture (Apple Silicon macOS)
 
-All sampling runs on one dedicated background thread (`hangar-sys-metrics`) at a **2.0 second** cadence, using direct Mach, IOKit, BSD `sysctl`, `statvfs`, and `libproc` syscalls.
+All sampling runs on one dedicated background thread (`rusterm-sys-metrics`) at a **2.0 second** cadence, using direct Mach, IOKit, BSD `sysctl`, `statvfs`, and `libproc` syscalls.
 
 | Metric | macOS Kernel / Framework API | Measured Cost |
 |---|---|---|
@@ -91,5 +91,5 @@ Placed in the Top Bar beside `rush-capsule`, clicking `sys-capsule` toggles the 
    - The Tab Inspector displays the current session's process totals (`14 processes, 142% CPU, 1.8 GB`).
    - Telemetry Panel displays Host CPU, GPU, Memory, and Disk cards plus `VISIBLE_SESSION_ROWS = 6` fixed slots (`telemetry-session-row-0..5`).
    - Harness test proves `telemetry-panel` `MicroDom` node count is **100% invariant** across 0, 3, 6, and 50 sessions.
-6. **No Persistence Churn & Clean `--sample`**: Updating `Hangar.sys_metrics` never triggers `Saver` writes; `--sample` (`src/sample.rs`) populates realistic host and per-session metrics matching the `Hangar Design` canvas (Telemetry artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Telemetry-Rush-telemetry).
+6. **No Persistence Churn & Clean `--sample`**: Updating `Rusterm.sys_metrics` never triggers `Saver` writes; `--sample` (`src/sample.rs`) populates realistic host and per-session metrics matching the `Rusterm Design` canvas (Telemetry artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Telemetry-Rush-telemetry).
 7. **Verification**: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and all unit + Harness tests pass sandboxed (`BypassSandbox: false`) with pinned `surface`/`weave` revisions untouched.

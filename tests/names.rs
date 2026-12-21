@@ -136,8 +136,7 @@ fn every_name_value_is_in_the_names_module() {
 
 /// The files that are about the old app: they read, move or try its
 /// installation, or test that. `names.rs` holds both sets of names.
-const ABOUT_THE_OLD_APP: [&str; 22] = [
-    "scripts/rename-code.py",
+const ABOUT_THE_OLD_APP: [&str; 20] = [
     // Saves the records of a rush daemon that the old app started.
     "scripts/rush-migrate.py",
     "scripts/try-rename.sh",
@@ -153,7 +152,6 @@ const ABOUT_THE_OLD_APP: [&str; 22] = [
     "tests/move_in.rs",
     "tests/names.rs",
     "tests/old_install.rs",
-    "tests/rename_code.rs",
     "tests/rename_compare.rs",
     "tests/rename_recordings.rs",
     "tests/rename_rush.rs",
@@ -205,6 +203,89 @@ const ALLOWED: &[(&str, &str)] = &[
     ("tests/beside_old_app.rs", "alias h=hangar"),
     ("tests/beside_old_app.rs", "[mcp_servers.hangar]"),
     ("tests/beside_old_app.rs", "contains(\"hangar\")"),
+    // The certificate keeps its name, also in the documents.
+    ("AGENTS.md", SIGNING_IDENTITY),
+    ("README.md", SIGNING_IDENTITY),
+    // README: the Stitch project of that time, data of a version before the rename, and
+    // tabs and a background program of the old app.
+    ("README.md", "Stitch 專案「Hangar Design」"),
+    ("README.md", "改名前的版本（Hangar）"),
+    ("README.md", "舊版 Hangar 的 `hangard`"),
+    (
+        "README.md",
+        "舊版 Hangar 在這個變更之前啟動的分頁仍使用舊的 `/tmp/hangar-rush-<uid>`",
+    ),
+    // Screens and a project of the design before the rename: a link and a title
+    // that must stay as they are, and the two sentences about the old artboards.
+    ("docs/auto-nudge.md", "#artboard-Dialogs-Quit-hangar"),
+    ("docs/md3-adoption.md", "Hangar — MD3 Expressive Compact"),
+    (
+        "docs/design-versions.md",
+        "Many Current artboards show the name Hangar.",
+    ),
+    (
+        "docs/design-versions.md",
+        "for example \"Hangar tabs found\"",
+    ),
+    (
+        "docs/design-versions.md",
+        "the Stitch project \"Hangar Design\"",
+    ),
+    // What a build with the old name prints, and the program still reads.
+    (
+        "docs/restart-window.md",
+        "A build with the old name (Hangar) prints `hangard_protocol`",
+    ),
+    // Only a build with the old name could save one id in two tabs.
+    (
+        "docs/restart-window.md",
+        "an older Hangar could save a wrong one",
+    ),
+    // The runtime folder of the old app, which rush still knows.
+    (
+        "docs/rush-runtime.md",
+        "舊版 Hangar 在這個變更之前啟動的分頁仍使用舊的 `/tmp/hangar-rush-<uid>`",
+    ),
+    (
+        "docs/rush-runtime.md",
+        "`/tmp/hangar-rush-<uid>` 認成舊版 Hangar 的 runtime",
+    ),
+    (
+        "docs/rush-runtime.md",
+        "~/Library/Application Support/Rush/hangar",
+    ),
+    // The steps for a rush daemon that the old app started.
+    ("docs/rush-upgrade.md", "舊版 Hangar 預設 runtime"),
+    ("docs/rush-upgrade.md", "舊版 Hangar 的 `hangard`"),
+    ("docs/rush-upgrade.md", "/tmp/hangar-rush-$(id -u)"),
+    ("docs/rush-upgrade.md", "舊版 Hangar 在 `/tmp`"),
+    // The background program of the old app was never connected (another protocol).
+    (
+        "docs/terminal-input-and-rendering.md",
+        "A released `hangard` of the old app (Hangar)",
+    ),
+    (
+        "docs/terminal-input-and-rendering.md",
+        "a `hangard` that the old app Hangar built",
+    ),
+    // The upgrade to profiles, which happened before the rename, with the commands
+    // and screens of that time.
+    ("docs/upgrading-to-profiles.md", "改名前的版本（Hangar）"),
+    (
+        "docs/upgrading-to-profiles.md",
+        "從 Hangar 0.6.2 換到 Rusterm",
+    ),
+    (
+        "docs/upgrading-to-profiles.md",
+        "這一版把 `hangard` 協定改為 2",
+    ),
+    ("docs/upgrading-to-profiles.md", "執行 `hangar daemon stop`"),
+    ("docs/upgrading-to-profiles.md", "舊的 `hangard` 仍在執行"),
+    (
+        "docs/upgrading-to-profiles.md",
+        "停止舊的 `hangard` 與所有分頁，再重新開啟 Hangar",
+    ),
+    ("docs/upgrading-to-profiles.md", "結束新版與它的 `hangard`"),
 ];
 const SIGNING_IDENTITY: &str = "Hangar Local Signing";
 
@@ -228,74 +309,84 @@ fn a_test_beside_the_old_app_may_say_only_what_it_models() {
     }
 }
 
-/// The other lines of the tree that have the old name.
-fn old_names(root: &Path, dir: &str, wrong: &mut Vec<String>) {
-    let path = root.join(dir);
-    if path.is_dir() {
-        let mut inside: Vec<String> = std::fs::read_dir(&path)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        inside.sort();
-        for name in inside {
-            old_names(root, &format!("{dir}/{name}"), wrong);
-        }
-        return;
-    }
-    if ABOUT_THE_OLD_APP.iter().any(|about| dir.starts_with(about)) {
-        return;
-    }
-    // A picture or a font has no names.
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
+/// What is history and is not searched: the design of the rename
+/// (docs/rename.md, 2.7), and the design snapshots and Stitch exports
+/// (docs/design-versions.md).
+fn is_history(file: &str) -> bool {
+    let Some(design) = file.strip_prefix("design/") else {
+        return file == "docs/rename.md";
     };
-    for (at, line) in text.lines().enumerate() {
-        if has_old_name(dir, line) {
-            wrong.push(format!("{dir}:{}: {}", at + 1, line.trim()));
-        }
+    match design.split_once('/') {
+        // A snapshot of a release, `design/v<version>/`.
+        Some((folder, _)) => folder
+            .strip_prefix('v')
+            .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit())),
+        None => design.ends_with(".html") || design.ends_with(".png"),
     }
 }
 
-/// The files outside `src/` that are compiled into the program as text: what
-/// the program says to agents.
-fn texts_in_the_program(dir: &Path) -> std::collections::BTreeSet<String> {
-    let mut found = std::collections::BTreeSet::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(texts_in_the_program(&path));
-            continue;
-        }
-        let source = std::fs::read_to_string(&path).unwrap_or_default();
-        for rest in source.split("include_str!(\"").skip(1) {
-            let name = rest.split('"').next().unwrap();
-            found.insert(name.trim_start_matches("../").to_owned());
-        }
-    }
-    found
+/// Every file that git tracks.
+fn tracked_files(root: &Path) -> Vec<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect()
 }
 
-/// The rename is complete, also in comments (docs/rename.md, 2.7).
+#[test]
+fn only_history_is_not_searched() {
+    for file in [
+        "docs/rename.md",
+        "design/v0.7.1/Main.dc.html",
+        "design/main-window.html",
+        "design/main-window.png",
+    ] {
+        assert!(is_history(file), "{file}");
+    }
+    for file in [
+        "docs/hive.md",
+        "design/profiles.md",
+        "design/views/a.html",
+        "README.md",
+    ] {
+        assert!(!is_history(file), "{file}");
+    }
+}
+
+/// The rename is complete, also in comments and documents (docs/rename.md, 2.7).
 #[test]
 fn the_old_name_is_only_where_the_old_app_is_meant() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = tracked_files(root);
+    assert!(files.iter().any(|file| file == "README.md"), "{files:?}");
     let mut wrong = Vec::new();
-    for top in [
-        ".github",
-        "Cargo.lock",
-        "Cargo.toml",
-        "build.rs",
-        "rush.pair",
-        "scripts",
-        "src",
-        "tests",
-    ] {
-        old_names(root, top, &mut wrong);
-    }
-    let texts = texts_in_the_program(&root.join("src"));
-    assert!(texts.contains("docs/agent-guide.md"), "{texts:?}");
-    for text in texts {
-        old_names(root, &text, &mut wrong);
+    for file in &files {
+        let about_the_old_app = ABOUT_THE_OLD_APP
+            .iter()
+            .any(|about| file == about || (about.ends_with('/') && file.starts_with(about)));
+        if about_the_old_app || is_history(file) {
+            continue;
+        }
+        if file.to_lowercase().contains("hangar") {
+            wrong.push(format!("{file}: the name of the file"));
+        }
+        // A picture or a font has no names.
+        let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+            continue;
+        };
+        for (at, line) in text.lines().enumerate() {
+            if has_old_name(file, line) {
+                wrong.push(format!("{file}:{}: {}", at + 1, line.trim()));
+            }
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     for (file, words) in ALLOWED {

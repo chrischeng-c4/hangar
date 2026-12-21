@@ -4,11 +4,11 @@
 
 | | 正式版 | Preview |
 | --- | --- | --- |
-| App | `~/Applications/Hangar.app` | `~/Applications/Hangar Preview.app` |
-| Bundle ID | `com.faberline.hangar` | `com.faberline.hangar.preview` |
-| CLI | `hangar` | `hangar-preview` |
-| 資料 | `~/Library/Application Support/hangar/` | `~/Library/Application Support/hangar-preview/` |
+| App | `~/Applications/Rusterm.app` | `~/Applications/Rusterm Preview.app` |
+| Bundle ID | `com.faberline.rusterm` | `com.faberline.rusterm.preview` |
+| CLI | `rusterm` | `rusterm-preview` |
+| 資料 | `~/Library/Application Support/rusterm/` | `~/Library/Application Support/rusterm-preview/` |
 
-控制 socket、`hangard` 和 Rush 執行目錄各自分開。兩邊的 Default 都用 `~/.claude/`，所以不要在兩邊續接同一個 Claude 對話。
+控制 socket、`rustermd` 和 Rush 執行目錄各自分開。兩邊的 Default 都用 `~/.claude/`，所以不要在兩邊續接同一個 Claude 對話。
 
 安裝與打包指令見 [README](../README.md#正式版測試版與本機-dmg)。

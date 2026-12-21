@@ -1,21 +1,21 @@
 ---
-name: hangar
-description: 在 macOS 建置、安裝、升版、打包 DMG 或整理重複的 Hangar 終端 App，區分正式版 Hangar 和 Hangar Preview 測試版。適用於本機發版、回復、關閉或保留 hangard 終端等要求。一般分頁操作與 Claude 帳號設定不需此技能。
+name: rusterm
+description: 在 macOS 建置、安裝、升版、打包 DMG 或整理重複的 Rusterm 終端 App，區分正式版 Rusterm 和 Rusterm Preview 測試版。適用於本機發版、回復、關閉或保留 rustermd 終端等要求。一般分頁操作與 Claude 帳號設定不需此技能。
 ---
 
-# Hangar 本機發版
+# Rusterm 本機發版
 
-在使用者指定的 Hangar Rust checkout 操作。若從全域技能連結進入，解析本檔的實體路徑即可找到 `skills/hangar/` 上兩層的專案根目錄。先核對 `Cargo.toml` 的 package name、工作樹狀態，以及 [AGENTS.md](../../AGENTS.md) 的通道表。若目前分支的腳本不同，先查看 `./scripts/bundle-app.sh --help`。
+在使用者指定的 Rusterm Rust checkout 操作。若從全域技能連結進入，解析本檔的實體路徑即可找到 `skills/rusterm/` 上兩層的專案根目錄。先核對 `Cargo.toml` 的 package name、工作樹狀態，以及 [AGENTS.md](../../AGENTS.md) 的通道表。若目前分支的腳本不同，先查看 `./scripts/bundle-app.sh --help`。
 
 ## 選擇通道與範圍
 
-- 「正式版、上版、升正式版」對應 `~/Applications/Hangar.app` 和 `~/.local/bin/hangar`。只要測試或 Beta 時用 `~/Applications/Hangar Preview.app` 和 `~/.local/bin/hangar-preview`。不要為分支、Profile 或版本號另外安裝 App。
+- 「正式版、上版、升正式版」對應 `~/Applications/Rusterm.app` 和 `~/.local/bin/rusterm`。只要測試或 Beta 時用 `~/Applications/Rusterm Preview.app` 和 `~/.local/bin/rusterm-preview`。不要為分支、Profile 或版本號另外安裝 App。
 - 只要求建置或 DMG 時，採用暫存打包。明確要求安裝才更動 Applications。保留未提交的修改，說明本機建置是否包含這些變更。本機升版不代表獲准推送、發佈或變更其他專案。
 - 從明確的執行檔路徑查 `--version --json` 和 `daemon status`。辨識使用中的 socket、daemon PID 和終端數。若狀態查詢失敗，核對程序與 socket，避免將協定不相容誤判為沒有工作。確認使用者有授權停止對應終端後，才用該版本的 `daemon stop --socket <已核對路徑>`。避免用名稱批次殺程序。不要自行登入、讀取金鑰或輸出終端內容。
 
 ## 建置、安裝與回復
 
-1. 正式版升級前，將現有 App 和該通道的 `workspaces.json` 備份到使用者私有的版本目錄。用 `ditto -c -k --sequesterRsrc --keepParent "$app" "$backup/Hangar.zip"` 保留 bundle。驗證 ZIP 可解開且簽章有效。工作區備份含私人路徑，限制擁有者存取。
+1. 正式版升級前，將現有 App 和該通道的 `workspaces.json` 備份到使用者私有的版本目錄。用 `ditto -c -k --sequesterRsrc --keepParent "$app" "$backup/Rusterm.zip"` 保留 bundle。驗證 ZIP 可解開且簽章有效。工作區備份含私人路徑，限制擁有者存取。
 2. 在專案根目錄依需求使用下表。沿用專案指定的 Rust toolchain。若 sccache 被沙箱阻擋，可為這次建置設定 `RUSTC_WRAPPER=`。只有確認 release binary 來自預期工作樹時才用 `--skip-build`。
 
 | 需求 | 正式版 | Preview |
@@ -23,7 +23,7 @@ description: 在 macOS 建置、安裝、升版、打包 DMG 或整理重複的 
 | 安裝並沿用現有 Rush | `./scripts/bundle-app.sh --app-only` | `./scripts/bundle-app.sh --preview` |
 | 只建置與簽章 | `./scripts/bundle-app.sh --stage-dir "$stage"` | `./scripts/bundle-app.sh --preview --stage-dir "$stage"` |
 | 封裝已安裝的 App | `./scripts/package-dmg.sh` | `./scripts/package-dmg.sh --preview` |
-| 封裝暫存的 App | `./scripts/package-dmg.sh "$stage/Hangar.app"` | `./scripts/package-dmg.sh --preview "$stage/Hangar Preview.app"` |
+| 封裝暫存的 App | `./scripts/package-dmg.sh "$stage/Rusterm.app"` | `./scripts/package-dmg.sh --preview "$stage/Rusterm Preview.app"` |
 
 為 `stage` 選本次專用的隱藏或 `.noindex` 暫存目錄。打包後移除本次產生的暫存副本。裸跑 `bundle-app.sh` 也會更新共用 Rush，只有使用者要求一起升級時才用。Preview 升正式版要重新依正式版規格打包，直接更改外層檔名會留下錯誤的識別碼與資料路徑。
 

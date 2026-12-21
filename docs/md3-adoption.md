@@ -1,10 +1,10 @@
-# Material Design 3 (M3 Expressive) Adoption in Hangar
+# Material Design 3 (M3 Expressive) Adoption in Rusterm
 
-Hangar adopts `weave_surface::desktop` (`weave-surface` with `default-features = false, features = ["desktop"]`) for standard desktop Material Design 3 chrome—settings controls, floating context/sort menus, and inline notice/error banners—while keeping domain-specific terminal and coding-agent views custom-built on `surface` and `surface-app`.
+Rusterm adopts `weave_surface::desktop` (`weave-surface` with `default-features = false, features = ["desktop"]`) for standard desktop Material Design 3 chrome—settings controls, floating context/sort menus, and inline notice/error banners—while keeping domain-specific terminal and coding-agent views custom-built on `surface` and `surface-app`.
 
 ## 1. Dependency & Theme Configuration
 
-Hangar depends on `weave-surface` with only the `desktop` feature enabled (pulling in zero `surface-material-html`, `weave-view`, or `axum` dependencies), pinned via `[patch]` / workspace coordinates to the exact same `surface` and `weave` revisions used by `weave-desktop` and `surface-material`:
+Rusterm depends on `weave-surface` with only the `desktop` feature enabled (pulling in zero `surface-material-html`, `weave-view`, or `axum` dependencies), pinned via `[patch]` / workspace coordinates to the exact same `surface` and `weave` revisions used by `weave-desktop` and `surface-material`:
 
 ```toml
 weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "...", default-features = false, features = ["desktop"] }
@@ -12,9 +12,9 @@ weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "...", d
 
 ### Desktop MD3 Defaults (`src/dialog.rs`, `DesktopTheme`)
 
-Hangar's shared Material theme (`dialog::theme()` / `DesktopTheme`) configures Surface's dark palette with Hangar's color tokens from `src/look.rs` (`PRIMARY`, `DIALOG`, `ON_SURFACE`, `ON_SURFACE_VARIANT`, `OUTLINE`, `SECONDARY_CONTAINER`, `ON_SECONDARY_CONTAINER`, `ERROR`) and enables three desktop MD3 defaults:
+Rusterm's shared Material theme (`dialog::theme()` / `DesktopTheme`) configures Surface's dark palette with Rusterm's color tokens from `src/look.rs` (`PRIMARY`, `DIALOG`, `ON_SURFACE`, `ON_SURFACE_VARIANT`, `OUTLINE`, `SECONDARY_CONTAINER`, `ON_SECONDARY_CONTAINER`, `ERROR`) and enables three desktop MD3 defaults:
 
-| Setting | Value | Desktop Behavior in Hangar |
+| Setting | Value | Desktop Behavior in Rusterm |
 |---|---|---|
 | **Density** | `Density::Compact` (`-2`) | Applies `-8dp` vertical compactness across MD3 controls (e.g., `32dp` segmented buttons and menu items, compact inline banners) while respecting each family's minimum safe visual height so labels and icons never clip. Individual controls can still override density when needed. |
 | **Hit Targets** | `TargetMode::Auto` | On macOS fine pointers (mouse/trackpad), hit boxes hug the compact visual bounds (`28–36px`) so dense settings rows and menu items never cause neighbor mis-clicks; on coarse touch pointers, transparent hit expansion preserves `48×48dp` touch targets. |
@@ -29,7 +29,7 @@ Hangar's shared Material theme (`dialog::theme()` / `DesktopTheme`) configures S
 
 ## 2. Migrated UI Controls
 
-Hangar replaces three classes of hand-rolled UI controls with `weave_surface::desktop` MD3 components and UX controllers:
+Rusterm replaces three classes of hand-rolled UI controls with `weave_surface::desktop` MD3 components and UX controllers:
 
 ### (a) App / Profile / Workspace / Tab Settings Feature Flag Toggles → MD3 Compact `SegmentedButton`
 
@@ -42,7 +42,7 @@ Replaces the hand-rolled `segment_pill`, `feature_flag_row_2`, and `feature_flag
 | **Workspace Settings** (`workspace_dialog`) | Workspace `Feature flags` list (`FeatureOverrides`, showing inherited Profile value) | 3-state: `Inherit \| On \| Off` | `{id_prefix}-segments`, `{id_prefix}-inherit`, `{id_prefix}-on`, `{id_prefix}-off` |
 | **Tab Settings** (`tab_settings_dialog`, Session header / `Auto-Ask` pill) | Tab `Feature flags` list (`FeatureOverrides`, showing inherited Workspace/Profile/App value) | 3-state: `Inherit \| On \| Off` | `{id_prefix}-segments`, `{id_prefix}-inherit`, `{id_prefix}-on`, `{id_prefix}-off` |
 
-See [auto-nudge.md](auto-nudge.md) for the underlying 4-tier `GlobalFeatureFlags` / `FeatureOverrides` resolution and `hangard` synchronization contract.
+See [auto-nudge.md](auto-nudge.md) for the underlying 4-tier `GlobalFeatureFlags` / `FeatureOverrides` resolution and `rustermd` synchronization contract.
 
 **UX upgrades gained from MD3 `SegmentedButton`:**
 - **Roving keyboard navigation:** single `Tab` stop per segmented group; `ArrowLeft` / `ArrowRight` / `Home` / `End` move across segments and skip disabled items.
@@ -85,23 +85,23 @@ Replaces the hand-rolled `auto_nudge_strip` and `notice` bars in `src/view.rs` w
 
 ## 3. Explicit Architectural Boundary (Domain Views Kept Custom)
 
-`surface` is a pure Material Design 3 library and `weave-surface` is a general MD3 bridge. Hangar intentionally keeps terminal- and coding-agent-specific widgets as custom `surface` / `surface-app` views rather than pushing terminal domain concepts into `surface-material`:
+`surface` is a pure Material Design 3 library and `weave-surface` is a general MD3 bridge. Rusterm intentionally keeps terminal- and coding-agent-specific widgets as custom `surface` / `surface-app` views rather than pushing terminal domain concepts into `surface-material`:
 
-| Custom Hangar Widget | Location & Spec | Why It Stays Custom |
+| Custom Rusterm Widget | Location & Spec | Why It Stays Custom |
 |---|---|---|
 | **Terminal `CellGrid` & `terminal-screen` / `terminal-input` overlay** | `src/live.rs`, `src/cells.rs`, [terminal-input-and-rendering.md](terminal-input-and-rendering.md) | Requires zero-slop raw pointer capture, `ClickOrSelect` heuristics for Claude Code / `?1000h`, `⌘+Click` logical-line link detection, Kitty CSI-u / IME cursor positioning, and `zerowidth()` grapheme/emoji shaping. |
 | **Floating `! <cmd>` Run (`▷`) / Copy (`❐`) overlay** | `Live::bang_overlay_view` (`src/live.rs`) | Anchored directly to live PTY viewport row coordinates above `terminal-screen` with cursor-line exclusion and bash-mode dispatch timing. |
 | **Rush Telemetry panel** | `src/telemetry_view.rs`, [system-metrics.md](system-metrics.md) | Real-time CPU, memory, process tree, and PTY metrics charts driven by `sys_metrics` snapshots. |
 | **Agent-status Tab Strip & Workspace Sidebar rows** | `tab_strip`, `pinned_tab_strip`, `workspace_row` (`src/view.rs`, `src/strip.rs`) | Dense pin-zone dividers, live agent status glyphs (`Running` / `Waiting` / `Done` / `Failed`), unread badges, and drag/reorder semantics specific to multi-agent terminal sessions. |
-| **Shortcut keycap bar** | `src/view.rs` | Monospace macOS modifier keycap hints (`⌘,`, `⌘J`, `⌘K`, etc.) integrated with Hangar's keyboard-first terminal workflow. |
+| **Shortcut keycap bar** | `src/view.rs` | Monospace macOS modifier keycap hints (`⌘,`, `⌘J`, `⌘K`, etc.) integrated with Rusterm's keyboard-first terminal workflow. |
 
 ---
 
 ## 4. Verification & Design References
 
-- **Automated checks:** Hangar's unit and UI integration test suite (`cargo test`), strict `clippy --all-targets -- -D warnings`, and release `Hangar.app` bundle (`./scripts/bundle-app.sh`) verify settings segment toggles, menu open/flip/typeahead/dismissal, and banner rendering & dismissal.
+- **Automated checks:** Rusterm's unit and UI integration test suite (`cargo test`), strict `clippy --all-targets -- -D warnings`, and release `Rusterm.app` bundle (`./scripts/bundle-app.sh`) verify settings segment toggles, menu open/flip/typeahead/dismissal, and banner rendering & dismissal.
 - [Profile switcher, Claude setup and workspace overflow](../design/profiles.md) documents the local changes to these screens.
-- **Claude Design canvas:** **Hangar Design** (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) — Settings Dialogs (MD3 Expressive Compact Segmented Buttons), Context & Sort Menus (MD3 Anchored Menu with Typeahead/Checkmarks), and Auto-Ask MD3 Compact Banner (`hangar/design/`). The screens were ported from the Stitch project `projects/1243902359836146073`, which is a reference only:
+- **Claude Design canvas:** **Rusterm Design** (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) — Settings Dialogs (MD3 Expressive Compact Segmented Buttons), Context & Sort Menus (MD3 Anchored Menu with Typeahead/Checkmarks), and Auto-Ask MD3 Compact Banner (`design/`). The screens were ported from the Stitch project `projects/1243902359836146073`, which is a reference only:
   - **Hangar — MD3 Expressive Compact (Density -2) Adoption via `weave_surface::desktop`**:
     - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Explorations-MD3-adoption
     - Ported from Stitch screen: `0614cfee88954463b3c10eca5e6eabaf` (`projects/1243902359836146073/screens/0614cfee88954463b3c10eca5e6eabaf`)

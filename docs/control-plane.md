@@ -1,58 +1,58 @@
-# Hangar Control Plane, CLI, and MCP Server
+# Rusterm Control Plane, CLI, and MCP Server
 
-Hangar exposes a local Unix-domain-socket control plane so scripts, subagents, and Claude Code can discover workspace topology, spawn sibling worktrees, inspect terminal output, and drive sessions programmatically without AppleScript or UI automation.
+Rusterm exposes a local Unix-domain-socket control plane so scripts, subagents, and Claude Code can discover workspace topology, spawn sibling worktrees, inspect terminal output, and drive sessions programmatically without AppleScript or UI automation.
 
 ## 1. Socket Architecture & Environment Injection
 
-When Hangar starts a live window, `src/control.rs` (`ControlServer`) binds a newline-delimited JSON-RPC Unix domain socket:
+When Rusterm starts a live window, `src/control.rs` (`ControlServer`) binds a newline-delimited JSON-RPC Unix domain socket:
 
-- **Default socket path**: `/tmp/hangar-ctl-<uid>.sock` (resolved via `geteuid()`, overridable on the client via `HANGAR_SOCKET`).
+- **Default socket path**: `/tmp/rusterm-ctl-<uid>.sock` (resolved via `geteuid()`, overridable on the client via `RUSTERM_SOCKET`).
 - **Permissions & safety**:
   - Socket file mode is locked to `0600` (current user only).
   - `prepare_socket_path` refuses symlinks, non-socket files, and sockets owned by a different UID.
-  - Both ends check the user of the other end (`src/peer.rs`, `getpeereid`). This holds for the control socket and for the `hangard` socket (`/tmp/hangar-pty-<uid>.sock`), for the window, the CLI, MCP, `hangar tty` and Hive. A server drops a connection of another user.
-  - A client also refuses a socket path that is a symlink, is not a socket or belongs to another user, and says which (`Not connected: …`). The window then has the title `Hangar · cannot reach hangard`. The path can change between this look and the connect, so the check of the peer is the one that counts.
-  - The window then starts no in-process shell, because tabs may still run in `hangard`. `hangard` itself removes what is left at its path when nothing answers there and it belongs to its own user, a socket or a plain file. It refuses a link and a file of another user.
+  - Both ends check the user of the other end (`src/peer.rs`, `getpeereid`). This holds for the control socket and for the `rustermd` socket (`/tmp/rusterm-pty-<uid>.sock`), for the window, the CLI, MCP, `rusterm tty` and Hive. A server drops a connection of another user.
+  - A client also refuses a socket path that is a symlink, is not a socket or belongs to another user, and says which (`Not connected: …`). The window then has the title `Rusterm · cannot reach rustermd`. The path can change between this look and the connect, so the check of the peer is the one that counts.
+  - The window then starts no in-process shell, because tabs may still run in `rustermd`. `rustermd` itself removes what is left at its path when nothing answers there and it belongs to its own user, a socket or a plain file. It refuses a link and a file of another user.
   - Stale sockets left behind by a crashed instance (`ECONNREFUSED`) are cleaned up before binding; an already-active socket prevents duplicate binding.
   - Removed cleanly on `Drop` only if `(st_dev, st_ino)` matches the socket bound by that process.
 - **Framing & limits**:
   - Newline-delimited JSON: one request per line, one response per line.
   - Requests are limited to 1 MiB and 32 concurrent client threads. Ordinary requests time out after 15 seconds. `tty.run` keeps its connection open for the lifetime of the interactive command.
 - **Auto-injected session environment (`src/sessions.rs`)**:
-  Every tab spawned by Hangar automatically receives:
-  - `HANGAR_PROFILE_ID` identifies the owner. `HANGAR_AUTH_SOURCE` is `native`, `oauth` or `api_key`. Neither variable contains credentials.
-  - `HANGAR_SESSION_ID`: numeric session ID of that tab.
-  - `HANGAR_TAB_ID`: stable UUID of that tab. It is saved with the tab and survives a restart of Hangar, a GUI re-attach to `hangard`, moving, pinning, sorting and `tab.reopen`. A new tab gets a new one. Tabs saved by an older version get one when first loaded. **Keep this one** to refer to a tab later.
-  - `HANGAR_SESSION_ID`: numeric session ID of that tab. It is kept for compatibility and **can change after a restart**, so a saved number can later name a different tab.
-  - `TERM_PROGRAM=hangar`, `TERM_PROGRAM_VERSION` (the Hangar version, as `hangar --version` shows it first), `LC_TERMINAL=hangar` and `LC_TERMINAL_VERSION` (the same version; ssh can forward these with `SendEnv LC_*`).
-  - `HANGAR_WORKSPACE`: display name of the owning workspace (when non-empty).
-  - `HANGAR_SOCKET`: active control socket path (when the control server is running).
-  - `HANGAR_TAB_SOCKET` and `HANGAR_TAB_PTY_SOCKET`: sockets of the instance that created the tab. Do not override them. When `HANGAR_SOCKET` or `HANGAR_PTY_SOCKET` points to another instance, the CLI acts as an external client and does not send this tab's session, workspace or profile.
+  Every tab spawned by Rusterm automatically receives:
+  - `RUSTERM_PROFILE_ID` identifies the owner. `RUSTERM_AUTH_SOURCE` is `native`, `oauth` or `api_key`. Neither variable contains credentials.
+  - `RUSTERM_SESSION_ID`: numeric session ID of that tab.
+  - `RUSTERM_TAB_ID`: stable UUID of that tab. It is saved with the tab and survives a restart of Rusterm, a GUI re-attach to `rustermd`, moving, pinning, sorting and `tab.reopen`. A new tab gets a new one. Tabs saved by an older version get one when first loaded. **Keep this one** to refer to a tab later.
+  - `RUSTERM_SESSION_ID`: numeric session ID of that tab. It is kept for compatibility and **can change after a restart**, so a saved number can later name a different tab.
+  - `TERM_PROGRAM=rusterm`, `TERM_PROGRAM_VERSION` (the Rusterm version, as `rusterm --version` shows it first), `LC_TERMINAL=rusterm` and `LC_TERMINAL_VERSION` (the same version; ssh can forward these with `SendEnv LC_*`).
+  - `RUSTERM_WORKSPACE`: display name of the owning workspace (when non-empty).
+  - `RUSTERM_SOCKET`: active control socket path (when the control server is running).
+  - `RUSTERM_TAB_SOCKET` and `RUSTERM_TAB_PTY_SOCKET`: sockets of the instance that created the tab. Do not override them. When `RUSTERM_SOCKET` or `RUSTERM_PTY_SOCKET` points to another instance, the CLI acts as an external client and does not send this tab's session, workspace or profile.
 
-The CLI uses `HANGAR_SOCKET` to reach the instance. `HANGAR_WORKSPACE` records the name at launch. Some commands use that name as a default, while `hangar tab list` lists all workspaces unless given `--ws`. For the caller's current workspace, use `hangar tab status "$HANGAR_SESSION_ID" --json` even when another tab has focus.
+The CLI uses `RUSTERM_SOCKET` to reach the instance. `RUSTERM_WORKSPACE` records the name at launch. Some commands use that name as a default, while `rusterm tab list` lists all workspaces unless given `--ws`. For the caller's current workspace, use `rusterm tab status "$RUSTERM_SESSION_ID" --json` even when another tab has focus.
 
 ### Profile scope
 
 The CLI and MCP server derive the caller from the managed terminal environment. The GUI checks its session ID and profile ID. A hidden tab continues to resolve workspaces, sessions, messages and closed tabs in its own profile. It cannot switch the visible profile. External commands follow the GUI selection, with one exception: a `tab_id` names one tab of any profile (`session_id`, `target` or `to`), and a tab without a shell then starts with that profile's own sign-in. `tab.focus` on such a tab also selects its profile. Numbers, names and workspaces always refer to the selected profile. This routing helps avoid accidental cross-account operations. All processes under the same macOS user still share filesystem and local socket access.
 
-Custom profiles use `CLAUDE_CONFIG_DIR=~/.hangar/profiles/<id>/claude`, with the home path expanded. Server replies carry a non-secret binding. A tab retains its source after the new-tab default changes. Reuse requires a matching path and source. Profile setup and credential changes are available in the GUI.
+Custom profiles use `CLAUDE_CONFIG_DIR=~/.rusterm/profiles/<id>/claude`, with the home path expanded. Server replies carry a non-secret binding. A tab retains its source after the new-tab default changes. Reuse requires a matching path and source. Profile setup and credential changes are available in the GUI.
 
 Profile tabs start with a clean Anthropic environment. A tab with a custom profile drops every inherited `ANTHROPIC_*` variable (the model choice too) and the variables that select another provider or sign-in (`CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*` and similar). The `claude` launcher of the profile drops them again as its last step, so a shell startup file such as `.zshrc` cannot set them back. Default keeps the environment as it is.
 
 Limits:
 
 - Another `claude` program, called by its full path or through an alias, does not pass through the launcher.
-- Claude Code applies the `env` of its own settings files (user, project, managed). Hangar does not change those. With an API key, `ANTHROPIC_BASE_URL` is set on the command line, which was seen to win over user, project and local settings with Claude Code 2.1.353. Managed settings and proxy or certificate variables were not tested.
+- Claude Code applies the `env` of its own settings files (user, project, managed). Rusterm does not change those. With an API key, `ANTHROPIC_BASE_URL` is set on the command line, which was seen to win over user, project and local settings with Claude Code 2.1.353. Managed settings and proxy or certificate variables were not tested.
 
-A profile folder is private to the user (`0700`); Hangar sets this again when it uses the folder, and refuses a symlink or a folder of another user. The key helper gives no key for a profile that `workspaces.json` no longer lists, or when it cannot read the list.
+A profile folder is private to the user (`0700`); Rusterm sets this again when it uses the folder, and refuses a symlink or a folder of another user. The key helper gives no key for a profile that `workspaces.json` no longer lists, or when it cannot read the list.
 
-The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline requests. The GUI leaves an incompatible daemon running and offers to close the window or to stop it and reopen; see [upgrading](upgrading-to-profiles.md). `hangar daemon status` and `hangar daemon stop` work with both protocol versions. Find and Clear use the requests `search`, `scroll_to_match` and `clear_scrollback`, which are part of protocol 2; see [terminal input and rendering](terminal-input-and-rendering.md#find-f-and-clear-k).
+The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline requests. The GUI leaves an incompatible daemon running and offers to close the window or to stop it and reopen; see [upgrading](upgrading-to-profiles.md). `rusterm daemon status` and `rusterm daemon stop` work with both protocol versions. Find and Clear use the requests `search`, `scroll_to_match` and `clear_scrollback`, which are part of protocol 2; see [terminal input and rendering](terminal-input-and-rendering.md#find-f-and-clear-k).
 
 ### Agent instructions
 
-Both the GUI and the PTY daemon use the Rush bridge to pass the built-in [brief](agent-context.md) as `HANGAR_AGENT_BRIEF`. This is a startup handoff from Hangar to the interactive shell. Rush consumes it before reading profile files. It passes the literal text as one extra `--append-system-prompt` argument to supported Claude Code launches. Shell assignments, workspace names, repository files and terminal output never supply the brief. `HANGAR_AGENT_CONTEXT=0` disables the Rush addition. This does not change permissions.
+Both the GUI and the PTY daemon use the Rush bridge to pass the built-in [brief](agent-context.md) as `RUSTERM_AGENT_BRIEF`. This is a startup handoff from Rusterm to the interactive shell. Rush consumes it before reading profile files. It passes the literal text as one extra `--append-system-prompt` argument to supported Claude Code launches. Shell assignments, workspace names, repository files and terminal output never supply the brief. `RUSTERM_AGENT_CONTEXT=0` disables the Rush addition. This does not change permissions.
 
-`hangar help agent` prints that same brief plus the [guide](agent-guide.md) offline. MCP clients receive server instructions during initialization. No MCP servers are automatically registered. Test the brief and the guide without sending commands to a live tab. Verify named launches, resume, explicit prompt overrides, noninteractive invocations, opt-out and the absence of the brief in child environments.
+`rusterm help agent` prints that same brief plus the [guide](agent-guide.md) offline. MCP clients receive server instructions during initialization. No MCP servers are automatically registered. Test the brief and the guide without sending commands to a live tab. Verify named launches, resume, explicit prompt overrides, noninteractive invocations, opt-out and the absence of the brief in child environments.
 
 ### Wire Format
 
@@ -73,7 +73,7 @@ Error response:
 
 ## 2. JSON-RPC Method Reference (29 Methods)
 
-Workspace selectors (`workspace`) accept either an exact workspace `name` (string) or a 0-based `index` (integer; numeric strings also fall back to index lookup). When `workspace` is omitted or `null` in methods that default it, Hangar uses the currently selected workspace (or `HANGAR_WORKSPACE` in the CLI).
+Workspace selectors (`workspace`) accept either an exact workspace `name` (string) or a 0-based `index` (integer; numeric strings also fall back to index lookup). When `workspace` is omitted or `null` in methods that default it, Rusterm uses the currently selected workspace (or `RUSTERM_WORKSPACE` in the CLI).
 
 ### Target Selectors (Cross-Session Tab Methods)
 
@@ -82,12 +82,12 @@ Every `session_id` parameter below (and `--session` / `<id>` in the CLI, and `se
 `tab.status`, `tab.read`, `tab.send`, `tab.wait`, `tab.auto_nudge`, and `msg.send` accept **either** a numeric `session_id` (backward-compatible) **or** a flexible `target` selector string (with optional `caller_workspace`):
 
 - `<session_id>`: Numeric session ID (e.g. `19`).
-- `<tab_id>`: The tab's UUID (`HANGAR_TAB_ID`), in any letter case.
+- `<tab_id>`: The tab's UUID (`RUSTERM_TAB_ID`), in any letter case.
 - `<tab-name>`: Tab name in `caller_workspace` (e.g. `ui-platform`).
 - `<workspace>:<tab-name>`: Tab name in a specific workspace (e.g. `test-platform:qa-34`).
 - `@all`: Broadcast to all tabs in `caller_workspace` excluding the sender (`msg.send` only).
 
-If a selector matches more than one tab, Hangar returns an `ambiguous_target` error listing all matching `session_id`, `workspace`, `name`, and `folder` entries rather than guessing.
+If a selector matches more than one tab, Rusterm returns an `ambiguous_target` error listing all matching `session_id`, `workspace`, `name`, and `folder` entries rather than guessing.
 
 ### Global, Profile and Workspace Methods
 
@@ -96,7 +96,7 @@ If a selector matches more than one tab, Hangar returns an `ambiguous_target` er
 | `profile.current` | `{}` | `profile_id`, `name`, `auth_source`, `workspace_count`, `waiting`, `auto_nudge` | Reports the default for new tabs. |
 | `profile.list` | `{}` | `profiles` and `selected` | Managed callers see only their own profile. |
 | `profile.select` | `profile` (ID or name) | Selected profile | External clients only. Close any open dialog first. |
-| `config.auto_nudge` | `enabled` (`"on" \| "off"`, optional; omit to read) | `{ "auto_nudge": bool }` | Reads or updates the Global Auto-Ask default (`On` / `Off`, default `Off`) and syncs effective per-session flags to `hangard`. |
+| `config.auto_nudge` | `enabled` (`"on" \| "off"`, optional; omit to read) | `{ "auto_nudge": bool }` | Reads or updates the Global Auto-Ask default (`On` / `Off`, default `Off`) and syncs effective per-session flags to `rustermd`. |
 | `workspace.list` | `{}` | `{ "workspace_sort", "auto_nudge", "workspaces": [ { "index", "name", "folder", "selected", "pinned", "tab_sort", "worktree_layout", "auto_nudge", "tab_count", "failed", "waiting", "running", "done", "kind" } ] }` | `kind` is `"repo"`, `"group"`, or `"folder"` via zero-spawn inspection. `workspace_sort` and `tab_sort` are `"manual"`, `"status"`, `"name"`, or `"recent"`. Workspace `auto_nudge` is `"inherit" \| "on" \| "off"`. |
 | `workspace.create` | `worktree_layout` (`grouped` by default or `alongside`), `folder` (string, required, `~` expanded), `name` (string, optional; defaults to folder basename), `select` (bool, default `true`) | Workspace object plus `"session_id"` of its initial tab | Creates a new workspace (with `auto_nudge: "inherit"`) and opens one initial shell tab in `folder`. |
 | `workspace.update` | `worktree_layout` (`grouped` or `alongside`, optional), `workspace` (selector, optional), `name` (string, optional; `""` derives name from folder), `folder` (string, optional, `~` expanded), `auto_nudge` (`"inherit" \| "on" \| "off"`, optional) | Updated workspace object | Updates folder, name, and/or workspace Auto-Ask flag without disturbing existing running tabs. Requires at least one field. |
@@ -129,7 +129,7 @@ If a selector matches more than one tab, Hangar returns an `ambiguous_target` er
 | `tab.read` | `session_id` OR `target` (required), `lines` (integer `1..=2000`, default `80`), `caller_workspace` (optional) | `{ "session_id", "lines": [...], "text": "..." }` | Returns trailing lines from scrollback + visible screen (trailing blank lines trimmed). |
 | `tab.send` | `session_id` OR `target` (required), `text` (string, required), `enter` / `submit` (bool, default `true`), `paste` (bool, default `false`), `caller_workspace` (optional) | `{ "sent": true, "session_id", "bytes" }` | Writes `text` to the PTY (auto-wrapping long/multiline Claude Code messages in bracketed paste when active) and delivers `\r` as a separate delayed PTY write (50–80 ms) for TUI/long/pasted messages so Ink does not swallow Enter as part of the paste burst. |
 | `tab.wait` | `session_id` or `target`, optional `caller_workspace` | Current tab status | Returns a single snapshot. The CLI accepts `--states` and `--timeout` but does not wait. |
-| `tab.auto_nudge` | `session_id` OR `target` (required), `mode` (`"inherit" \| "on" \| "off"`, required), `caller_workspace` (optional) | `{ "session_id", "auto_nudge", "auto_nudge_effective", "auto_nudge_source" }` | Sets the per-tab 3-state Auto-Ask flag and immediately syncs the effective value to `hangard`. |
+| `tab.auto_nudge` | `session_id` OR `target` (required), `mode` (`"inherit" \| "on" \| "off"`, required), `caller_workspace` (optional) | `{ "session_id", "auto_nudge", "auto_nudge_effective", "auto_nudge_source" }` | Sets the per-tab 3-state Auto-Ask flag and immediately syncs the effective value to `rustermd`. |
 
 ### Interactive Terminal Method
 
@@ -158,59 +158,59 @@ When `tab.open` receives `worktree`:
 
 `rusterm wt new` and the MCP tool `rusterm_new_worktree` are not RPC methods. They run git in their own process and use `workspace.list`, `tab.list`, `tab.open` and `tab.status`. See [new-work.md](new-work.md).
 
-## 3. `~/.local/bin/hangar` CLI & Workflows
+## 3. `~/.local/bin/rusterm` CLI & Workflows
 
-`scripts/bundle-app.sh` symlinks `~/.local/bin/hangar` to `~/Applications/Hangar.app/Contents/MacOS/hangar`. When invoked with `profile`, `ws`/`workspace`, `tab`, `tty`, `msg`, `config`, `mcp`, or `help`/`--help`/`-h`, the binary runs in zero-dependency CLI/MCP mode (`src/cli.rs`) without launching a GUI window. For `tty`, everything following `--` belongs to the child program, including any `--json` option.
+`scripts/bundle-app.sh` symlinks `~/.local/bin/rusterm` to `~/Applications/Rusterm.app/Contents/MacOS/rusterm`. When invoked with `profile`, `ws`/`workspace`, `tab`, `tty`, `msg`, `config`, `mcp`, or `help`/`--help`/`-h`, the binary runs in zero-dependency CLI/MCP mode (`src/cli.rs`) without launching a GUI window. For `tty`, everything following `--` belongs to the child program, including any `--json` option.
 
 ```text
-hangar help agent
-hangar tty -- <program> [args...]
-hangar profile list | current | select <name-or-id> [--json]
-hangar config auto-nudge [on|off] [--json]
+rusterm help agent
+rusterm tty -- <program> [args...]
+rusterm profile list | current | select <name-or-id> [--json]
+rusterm config auto-nudge [on|off] [--json]
 
-hangar ws list [--json]
-hangar ws create <folder> [--name <name>] [--worktree-layout grouped|alongside] [--bg] [--json]
-hangar ws update [workspace] [--name <name>] [--worktree-layout grouped|alongside] [--folder <dir>] [--auto-nudge inherit|on|off] [--json]
-hangar ws select <workspace> [--json]
-hangar ws pin <workspace> [--unpin | --toggle] [--json]
-hangar ws unpin <workspace> [--json]
-hangar ws move <workspace> (--up | --down | --to <index>) [--json]
-hangar ws sort <manual|status|name|recent> [--json]
-hangar ws discover [workspace] [--json]
+rusterm ws list [--json]
+rusterm ws create <folder> [--name <name>] [--worktree-layout grouped|alongside] [--bg] [--json]
+rusterm ws update [workspace] [--name <name>] [--worktree-layout grouped|alongside] [--folder <dir>] [--auto-nudge inherit|on|off] [--json]
+rusterm ws select <workspace> [--json]
+rusterm ws pin <workspace> [--unpin | --toggle] [--json]
+rusterm ws unpin <workspace> [--json]
+rusterm ws move <workspace> (--up | --down | --to <index>) [--json]
+rusterm ws sort <manual|status|name|recent> [--json]
+rusterm ws discover [workspace] [--json]
 
-hangar tab list [--ws <ws>] [--json]
-hangar tab open [--ws <ws>] [--auth-source native|oauth|api_key] [--cwd <dir>] [--worktree <name>]
+rusterm tab list [--ws <ws>] [--json]
+rusterm tab open [--ws <ws>] [--auth-source native|oauth|api_key] [--cwd <dir>] [--worktree <name>]
                 [--branch <br>] [--base <ref>] [--cmd <cmd>]
                 [--reuse] [--bg] [--json]
-hangar tab focus <id> [--json]
-hangar tab pin <id> [--unpin | --toggle] [--json]
-hangar tab unpin <id> [--json]
-hangar tab move <id> (--left | --right | --to <index>) [--json]
-hangar tab sort [--ws <ws>] <manual|status|name|recent> [--json]
-hangar tab close <id> [--force] [--json]
-hangar tab reopen [--json]
-hangar tab closed [--json]
-hangar tab status <id> [--json]
-hangar tab read <id> [--lines <n>] [--json]
-hangar tab send <id> <text> [--no-enter] [--paste] [--json]
-hangar tab wait <target> [--json]
-hangar tab auto-nudge <target> <inherit|on|off> [--json]
+rusterm tab focus <id> [--json]
+rusterm tab pin <id> [--unpin | --toggle] [--json]
+rusterm tab unpin <id> [--json]
+rusterm tab move <id> (--left | --right | --to <index>) [--json]
+rusterm tab sort [--ws <ws>] <manual|status|name|recent> [--json]
+rusterm tab close <id> [--force] [--json]
+rusterm tab reopen [--json]
+rusterm tab closed [--json]
+rusterm tab status <id> [--json]
+rusterm tab read <id> [--lines <n>] [--json]
+rusterm tab send <id> <text> [--no-enter] [--paste] [--json]
+rusterm tab wait <target> [--json]
+rusterm tab auto-nudge <target> <inherit|on|off> [--json]
 
-hangar msg send <to> <message> [--json]
-hangar msg history [--ws <workspace>] [--session <id>] [--limit 50] [--json]
-hangar daemon <run|status|stop>
-hangar mcp
+rusterm msg send <to> <message> [--json]
+rusterm msg history [--ws <workspace>] [--session <id>] [--limit 50] [--json]
+rusterm daemon <run|status|stop>
+rusterm mcp
 ```
 
 ### Interactive terminal
 
-`hangar tty -- PROGRAM [ARGS...]` calls `tty.run` over the control socket. It passes an argument vector, the caller's working directory and search path, and the originating Hangar session ID when available. An explicit ID selects the caller even if focus moved. The program runs directly in a fresh foreground PTY owned by the GUI. A pipeline requires an explicit shell. The `>_` action uses `/bin/sh -c` for the suggested command. Shell aliases, functions and other caller-specific environment variables are not transferred. No screen scraping, history file, pasted return message or second execution is needed.
+`rusterm tty -- PROGRAM [ARGS...]` calls `tty.run` over the control socket. It passes an argument vector, the caller's working directory and search path, and the originating Rusterm session ID when available. An explicit ID selects the caller even if focus moved. The program runs directly in a fresh foreground PTY owned by the GUI. A pipeline requires an explicit shell. The `>_` action uses `/bin/sh -c` for the suggested command. Shell aliases, functions and other caller-specific environment variables are not transferred. No screen scraping, history file, pasted return message or second execution is needed.
 
 The CLI waits on the connection. The GUI stays responsive and ordinary control requests keep their normal timeout. Only a fixed summary and the termination status return to the caller. A normal exit propagates the command's code, a signal returns 128 plus the signal number, and closing the temporary tab cancels with 130. Launch and connection errors return 125. An interrupted connection is never retried automatically.
 
-Hangar never submits an additional chat message. Claude Code itself controls what happens after a `!` command. With Claude Code 2.1.351 in an isolated `--bare` session, a local test endpoint received the command and its status in the next model request for success, failure and cancellation. Neither the TTY prompt, the typed test value nor the command output appeared in that request. Other clients and versions may handle shell results differently. Keep credentials out of the command itself.
+Rusterm never submits an additional chat message. Claude Code itself controls what happens after a `!` command. With Claude Code 2.1.351 in an isolated `--bare` session, a local test endpoint received the command and its status in the next model request for success, failure and cancellation. Neither the TTY prompt, the typed test value nor the command output appeared in that request. Other clients and versions may handle shell results differently. Keep credentials out of the command itself.
 
-Temporary tabs do not enter saved layouts, session restore or the undo stack. They always have Auto-Ask disabled. `tab.status` is the only control method that may name one: every other method, including `tab.close`, `tab.focus`, `tab.move` and `tab.wait`, is refused. To cancel, close the tab in the window or end the `hangar tty` process. The user should enter credentials in the PTY only. When the temporary tab closes, Hangar restores the caller only if the temporary tab is still selected.
+Temporary tabs do not enter saved layouts, session restore or the undo stack. They always have Auto-Ask disabled. `tab.status` is the only control method that may name one: every other method, including `tab.close`, `tab.focus`, `tab.move` and `tab.wait`, is refused. To cancel, close the tab in the window or end the `rusterm tty` process. The user should enter credentials in the PTY only. When the temporary tab closes, Rusterm restores the caller only if the temporary tab is still selected.
 
 ### Workflow 1: GitLab Group / Multi-Repo `1+N` Orchestration
 
@@ -218,23 +218,23 @@ Run an orchestrator agent in the group root workspace, discover all child repos,
 
 ```bash
 # 1. Discover child repos and already-open session IDs in the current workspace
-hangar ws discover --json
+rusterm ws discover --json
 # -> { "kind": "group", "root": "/Users/you/repos/platform",
 #      "repos": [ { "name": "api-gw", "path": ".../api-gw", "branch": "main", "open_session_ids": [] }, ... ] }
 
 # 2. After checking existing tabs, launch workers in new background tabs.
 # --reuse with --cmd can submit a command to an existing live program.
-hangar tab open --cwd ~/repos/platform/api-gw --cmd "claude" --bg --json
+rusterm tab open --cwd ~/repos/platform/api-gw --cmd "claude" --bg --json
 # -> { "session_id": 12, "workspace": "platform", "index": 1, "folder": "~/repos/platform/api-gw", "reused": false }
 
-hangar tab open --cwd ~/repos/platform/worker --cmd "claude" --bg --json
+rusterm tab open --cwd ~/repos/platform/worker --cmd "claude" --bg --json
 # -> { "session_id": 13, "workspace": "platform", "index": 2, "folder": "~/repos/platform/worker", "reused": false }
 
 # 3. Poll status, read recent terminal output, and send follow-up instructions
-hangar tab status 12 --json
-hangar tab read 12 --lines 60 --json
+rusterm tab status 12 --json
+rusterm tab read 12 --lines 60 --json
 # Only when the intended agent is ready and the user requested delegation
-hangar msg send 12 "Run cargo test and summarize failures" --json
+rusterm msg send 12 "Run cargo test and summarize failures" --json
 ```
 
 ### Workflow 2: Single Repo + Milestone Sibling Worktrees
@@ -242,66 +242,66 @@ hangar msg send 12 "Run cargo test and summarize failures" --json
 Keep the main checkout clean while spawning isolated sibling worktree tabs under `../<repo>-wt/<name>`:
 
 ```bash
-# 1. Create or reuse ../hangar-wt/m1-auth on branch feat/m1-auth from main, and start claude in background
-hangar tab open --worktree m1-auth --branch feat/m1-auth --base main --cmd "claude" --bg --json
-# -> { "session_id": 21, "workspace": "hangar", "folder": "m1-auth",
-#      "path": "/Users/you/faberline/hangar-wt/m1-auth", "branch": "feat/m1-auth", "reused": false }
+# 1. Create or reuse ../rusterm-wt/m1-auth on branch feat/m1-auth from main, and start claude in background
+rusterm tab open --worktree m1-auth --branch feat/m1-auth --base main --cmd "claude" --bg --json
+# -> { "session_id": 21, "workspace": "rusterm", "folder": "m1-auth",
+#      "path": "/Users/you/faberline/rusterm-wt/m1-auth", "branch": "feat/m1-auth", "reused": false }
 
 # 2. Inspect worktrees and open sessions in the workspace
-hangar ws discover --json
+rusterm ws discover --json
 
 # 3. Check progress or bring tab #21 to the foreground when ready
-hangar tab read 21 --lines 40
-hangar tab focus 21
+rusterm tab read 21 --lines 40
+rusterm tab focus 21
 ```
 
-## 4. Zero-Dependency MCP Stdio Server (`hangar mcp`)
+## 4. Zero-Dependency MCP Stdio Server (`rusterm mcp`)
 
-`hangar mcp` (`src/mcp.rs`) runs a newline-delimited JSON-RPC 2.0 Model Context Protocol server on `stdin`/`stdout` (supporting protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`) and forwards tool calls directly over `HANGAR_SOCKET`.
+`rusterm mcp` (`src/mcp.rs`) runs a newline-delimited JSON-RPC 2.0 Model Context Protocol server on `stdin`/`stdout` (supporting protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`) and forwards tool calls directly over `RUSTERM_SOCKET`.
 
 Register it in Claude Code:
 
 ```bash
-claude mcp add hangar -- ~/.local/bin/hangar mcp
+claude mcp add rusterm -- ~/.local/bin/rusterm mcp
 ```
 
 ### Exposed MCP Tools (34 Tools)
 
-The 7 [Hive tools](hive.md) are hidden unless Hangar runs with `HANGAR_HIVE=1`. They connect directly to the local `hangard` socket, including while the GUI is detached. The other 27 tools use the GUI control socket.
+The 7 [Hive tools](hive.md) are hidden unless Rusterm runs with `RUSTERM_HIVE=1`. They connect directly to the local `rustermd` socket, including while the GUI is detached. The other 27 tools use the GUI control socket.
 
 | MCP Tool | Backing RPC Method |
 |---|---|
-| `hangar_list_profiles` | `profile.list` |
-| `hangar_current_profile` | `profile.current` |
-| `hangar_select_profile` | `profile.select` |
-| `hangar_config_auto_nudge` | `config.auto_nudge` |
-| `hangar_list_workspaces` | `workspace.list` |
-| `hangar_create_workspace` | `workspace.create` |
-| `hangar_update_workspace` | `workspace.update` |
-| `hangar_select_workspace` | `workspace.select` |
-| `hangar_pin_workspace` | `workspace.pin` |
-| `hangar_sort_workspaces` | `workspace.sort` |
-| `hangar_discover_workspace` | `workspace.discover` |
-| `hangar_list_tabs` | `tab.list` |
-| `hangar_open_tab` | `tab.open` |
-| `hangar_focus_tab` | `tab.focus` |
-| `hangar_pin_tab` | `tab.pin` |
-| `hangar_move_tab` | `tab.move` |
-| `hangar_sort_tabs` | `tab.sort` |
-| `hangar_close_tab` | `tab.close` |
-| `hangar_reopen_tab` | `tab.reopen` |
-| `hangar_list_closed_tabs` | `tab.closed` |
-| `hangar_tab_status` | `tab.status` |
-| `hangar_read_screen` | `tab.read` |
-| `hangar_send_input` | `tab.send` |
-| `hangar_wait_session` | `tab.wait` |
-| `hangar_set_tab_auto_nudge` | `tab.auto_nudge` |
-| `hangar_send_message` | `msg.send` |
-| `hangar_message_history` | `msg.history` |
-| `hangar_pipeline_profiles` | `pipeline` / `profiles` |
-| `hangar_pipeline_submit` | `pipeline` / `submit` |
-| `hangar_pipeline_list` | `pipeline` / `list` |
-| `hangar_pipeline_status` | `pipeline` / `status` |
-| `hangar_pipeline_pause` | `pipeline` / `pause` |
-| `hangar_pipeline_resume` | `pipeline` / `resume` |
-| `hangar_pipeline_cancel` | `pipeline` / `cancel` |
+| `rusterm_list_profiles` | `profile.list` |
+| `rusterm_current_profile` | `profile.current` |
+| `rusterm_select_profile` | `profile.select` |
+| `rusterm_config_auto_nudge` | `config.auto_nudge` |
+| `rusterm_list_workspaces` | `workspace.list` |
+| `rusterm_create_workspace` | `workspace.create` |
+| `rusterm_update_workspace` | `workspace.update` |
+| `rusterm_select_workspace` | `workspace.select` |
+| `rusterm_pin_workspace` | `workspace.pin` |
+| `rusterm_sort_workspaces` | `workspace.sort` |
+| `rusterm_discover_workspace` | `workspace.discover` |
+| `rusterm_list_tabs` | `tab.list` |
+| `rusterm_open_tab` | `tab.open` |
+| `rusterm_focus_tab` | `tab.focus` |
+| `rusterm_pin_tab` | `tab.pin` |
+| `rusterm_move_tab` | `tab.move` |
+| `rusterm_sort_tabs` | `tab.sort` |
+| `rusterm_close_tab` | `tab.close` |
+| `rusterm_reopen_tab` | `tab.reopen` |
+| `rusterm_list_closed_tabs` | `tab.closed` |
+| `rusterm_tab_status` | `tab.status` |
+| `rusterm_read_screen` | `tab.read` |
+| `rusterm_send_input` | `tab.send` |
+| `rusterm_wait_session` | `tab.wait` |
+| `rusterm_set_tab_auto_nudge` | `tab.auto_nudge` |
+| `rusterm_send_message` | `msg.send` |
+| `rusterm_message_history` | `msg.history` |
+| `rusterm_pipeline_profiles` | `pipeline` / `profiles` |
+| `rusterm_pipeline_submit` | `pipeline` / `submit` |
+| `rusterm_pipeline_list` | `pipeline` / `list` |
+| `rusterm_pipeline_status` | `pipeline` / `status` |
+| `rusterm_pipeline_pause` | `pipeline` / `pause` |
+| `rusterm_pipeline_resume` | `pipeline` / `resume` |
+| `rusterm_pipeline_cancel` | `pipeline` / `cancel` |
