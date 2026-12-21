@@ -365,8 +365,7 @@ impl Env {
     pub fn of_this_installation() -> Result<Option<Self>, &'static str> {
         use crate::names::{CLI_HIVE, CLI_PREVIEW, CURRENT};
         let channel = crate::instance_name();
-        // The old names look at nothing, also not at the home folder.
-        if channel == CLI_HIVE || CURRENT == OLD {
+        if channel == CLI_HIVE {
             return Ok(None);
         }
         let home = std::env::var_os("HOME")

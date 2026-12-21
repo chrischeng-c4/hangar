@@ -4679,3 +4679,30 @@ fn what_is_left_of_the_old_app_alone_is_an_ordinary_start() {
     assert_eq!(mover.start(&mut silent), Screen::Normal);
     assert!(!mover.needs_window());
 }
+
+/// In a process of its own, as the environment belongs to all tests.
+#[test]
+fn a_start_without_a_home_folder_ends_only_with_the_new_names() {
+    const INSIDE: &str = "RUSTERM_TEST_WITHOUT_HOME";
+    if std::env::var_os(INSIDE).is_some() {
+        assert!(std::env::var_os("HOME").is_none());
+        let begun = hangar::move_view::at_start();
+        if hangar::names::CURRENT == hangar::names::OLD {
+            assert!(matches!(begun, Begin::Usual(None)));
+        } else {
+            assert!(matches!(begun, Begin::End(1)));
+        }
+        return;
+    }
+    let done = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_start_without_a_home_folder_ends_only_with_the_new_names",
+        ])
+        .env_remove("HOME")
+        .env(INSIDE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(done.status.success() && said.contains("1 passed"), "{said}");
+}

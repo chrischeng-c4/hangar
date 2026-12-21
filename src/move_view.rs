@@ -306,6 +306,10 @@ pub fn begin(
 
 /// The start of this installation, before its window opens.
 pub fn at_start() -> Begin {
+    // The old names look at nothing, also not at the home folder.
+    if crate::names::CURRENT == OLD {
+        return Begin::Usual(None);
+    }
     let env = match Env::of_this_installation() {
         Ok(env) => env,
         // Without a home folder there is no place for a window's file either.
