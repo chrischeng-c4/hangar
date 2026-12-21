@@ -62,6 +62,8 @@ pub mod resume_guard;
 pub(crate) mod resume_notice;
 mod resume_once;
 use profiles::{AuthSource, Binding, ProfileState};
+#[cfg(test)]
+mod claude_tab_ui_tests;
 mod process_page;
 #[cfg(test)]
 mod process_page_tests;
@@ -70,8 +72,6 @@ pub mod pull_line;
 pub mod pull_request;
 #[cfg(test)]
 mod restart_ui_tests;
-#[cfg(test)]
-mod claude_tab_ui_tests;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
@@ -429,6 +429,7 @@ fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorksp
 /// the font size and whether the Inspector is open.
 fn apply_saved_app_settings(rusterm: &mut Rusterm, saved: &Saved) {
     rusterm.features = saved.features;
+    rusterm.plain_terminal = saved.plain_terminal;
     rusterm.inspector_open = saved.inspector_open;
     if let Some(font_size) = saved.font_size {
         rusterm.set_font_size(font_size);
@@ -3397,6 +3398,8 @@ fn window(
         rusterm.hive_link = hive_link;
         sessions.set_font_size(rusterm.font_size);
         rusterm.holders_gone = move_view::take_ended();
+        // Before the first tab of this window starts.
+        sessions.apply_claude_switch(&rusterm.saved());
         rusterm.resume_saved_claude_tabs(&sessions);
         rusterm.start_shown(&sessions);
         move_view::arrive(&mut rusterm);
@@ -4945,6 +4948,15 @@ pub(crate) fn close_app_settings((state, set_state): Shared, ui: &Ui) {
     set_state.update(|rusterm| rusterm.app_settings_open = false);
     if let Some(sessions) = ui {
         sessions.focus(state.with(Rusterm::shown_live));
+    }
+}
+
+/// The switch for the Rusterm skills and startup text, for tabs opened from now
+/// on.
+pub(crate) fn set_plain_terminal((_, set_state): Shared, ui: &Ui, plain: bool) {
+    set_state.update(|rusterm| rusterm.plain_terminal = plain);
+    if let Some(sessions) = ui {
+        sessions.set_plain_terminal(plain);
     }
 }
 

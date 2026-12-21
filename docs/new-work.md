@@ -78,13 +78,22 @@ An error after the worktree was made says what exists: the worktree, the branch 
 
 The plugin `rusterm`, with the skill `new-wt`, is in `plugin/` of this repository and is built into the program. Nobody installs it.
 
-Decided, not built yet (the setting waits for the approval of its [artboard](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-App-settings-claude-skills)):
+Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm skills and the startup text for Claude. It is the card "Rusterm Skills and Startup Text" in App settings ([artboard](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-App-settings-claude-skills)), Off / On, default On. Off means a plain terminal.
 
-- Each new tab gets `CLAUDE_CODE_PLUGIN_DIRS` with a folder that Rusterm owns in its data folder. A value of the user is kept, ours is appended. No argument is added to `claude`, rush needs no change, and it works in every shell. `--plugin-dir` of the user still works.
+**The switch acts on tabs that are opened afterwards**, for both parts. Open tabs and running sessions keep what they have. Tabs that start again after all tabs were stopped, or when the window is opened again, count as opened afterwards. Reason: the startup text is in the environment of a tab, which is fixed when the tab starts, so an open tab cannot get the change without a change in Rush.
+
+| | On | Off |
+|---|---|---|
+| `CLAUDE_CODE_PLUGIN_DIRS` | the user's folders, then Rusterm's | the user's folders only |
+| Startup text (`RUSTERM_AGENT_BRIEF`) | as before | not set; `RUSTERM_AGENT_CONTEXT=0`, so neither rush nor `wt new` adds it |
+
+- Off also wins when the environment of Rusterm itself has these variables, for example when it was started from a Rusterm tab. A `RUSTERM_AGENT_CONTEXT=0` that the user set stays when the switch is on.
 - The variable is in the [official list of environment variables](https://code.claude.com/docs/en/env-vars): `:` between paths, absolute or `~` paths, Claude Code 2.1.280 or later. An older version ignores it and starts as before.
-- The app writes the plugin into the folder at each start, so an update or a move of the app needs nothing. The switch "off" empties the folder. It acts on every `claude` started afterwards, also in a tab that is already open.
+- No argument is added to `claude`, rush needs no change, and it works in every shell. `--plugin-dir` of the user still works.
+- The plugin is in `claude-plugin/` in the data folder of the installation (the Preview app has its own). The app writes it at each start when the switch is on, so an update or a move needs nothing. The new folder is complete before it takes the place of the old one in one step (`renamex_np`), and it is never emptied, so a running session does not lose the skill. Only files that Rusterm writes are removed. A symlink in that place is refused.
 - An `env` block in the user's `settings.json` that sets the same variable wins over the tab's value.
 - Nothing is written to `~/.claude`, and a session outside Rusterm does not get the skill.
+- `rusterm mcp` still sends the startup text as its instructions: the user registered it, so that is their choice.
 
 ## Not in this
 

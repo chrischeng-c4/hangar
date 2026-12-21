@@ -736,12 +736,15 @@ impl Sessions {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_plain_terminal(&self) -> bool {
         self.plain.get()
     }
 
     /// The switch as the file keeps it.
-    pub(crate) fn apply_claude_switch(&self, _saved: &crate::store::Saved) {}
+    pub(crate) fn apply_claude_switch(&self, saved: &crate::store::Saved) {
+        self.set_plain_terminal(saved.plain_terminal);
+    }
 
     fn set_up_claude(&self, options: &mut crate::terminal::SpawnOptions) {
         // Without a data folder there is no installation to speak of.

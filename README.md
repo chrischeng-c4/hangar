@@ -227,6 +227,8 @@ Hangar 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，讓
 
 `rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 和分支、在裡面開一個分頁，並啟動帶著第一個任務的 Claude Code。資料夾或分支已經存在時會停下，不沿用舊的。MCP 工具 `rusterm_new_worktree` 做同一件事。詳見[新工作](docs/new-work.md)。
 
+App 設定的 **Rusterm Skills and Startup Text**（預設 On）讓 Rusterm 分頁裡的 Claude Code 有 `/rusterm:new-wt` skill（需 Claude Code 2.1.280 以上）和關於 Rusterm 分頁的啟動文字，不用手動安裝。Off 就是一般終端機。變更只影響之後開的分頁。
+
 ## Rush 加速與遙測面板
 
 當分頁使用 `rush` 作為 shell 時，hangar 會自動在 `~/Library/Application Support/hangar/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `HANGAR_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。

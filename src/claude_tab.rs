@@ -7,14 +7,21 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::names::{var, CLI};
+use crate::names::{app, cli, var, CLI};
 use crate::terminal::SpawnOptions;
 
 /// The words of the card in App settings, as the owner approved them.
-pub(crate) const TITLE: &str = "Rusterm Skills and Startup Text";
-pub(crate) const TEXT: &str = "Gives Claude Code the Rusterm skill /rusterm:new-wt and a short \
-text about Rusterm tabs. Applies to tabs you open afterwards. Open tabs and running sessions keep \
-what they have.";
+pub(crate) const TITLE: &str = concat!(app!(), " Skills and Startup Text");
+pub(crate) const TEXT: &str = concat!(
+    "Gives Claude Code the ",
+    app!(),
+    " skill /",
+    cli!(),
+    ":new-wt and a short text about ",
+    app!(),
+    " tabs. Applies to tabs you open afterwards. Open tabs and running sessions keep what they \
+     have."
+);
 
 /// The folders of more plugins that Claude Code loads (2.1.280 or later).
 pub(crate) const PLUGIN_DIRS: &str = "CLAUDE_CODE_PLUGIN_DIRS";

@@ -48,7 +48,10 @@ fn the_switch_is_on_by_default_and_what_is_chosen_is_kept() {
     assert!(state.0.with(|h| !h.plain_terminal));
     assert!(data.join("claude-plugin/skills/new-wt/SKILL.md").is_file());
     let text = serde_json::to_string(&state.0.with(Rusterm::saved)).unwrap();
-    assert!(!text.contains("plain_terminal"), "the default is not written");
+    assert!(
+        !text.contains("plain_terminal"),
+        "the default is not written"
+    );
     restart_window::set_test_dir(None);
 }
 
