@@ -480,3 +480,58 @@ fn an_open_quote_does_not_reach_the_next_paragraph() {
         "// A 5\" pipe of Hangar\n// and Rusterm\n//\n// \"Hangar\" and Rusterm\n",
     );
 }
+
+// ----- The points of the second review ---------------------------------------
+
+#[test]
+fn a_written_name_behind_an_unusual_head_is_refused() {
+    for (tag, name, text) in [
+        (
+            "u1",
+            "src/x.rs",
+            "#[derive(Serialize)]\nstruct S<const N: usize> where [u8; N]: Sized { hangard: u32 }\n",
+        ),
+        (
+            "u2",
+            "src/x.rs",
+            "#[derive(Serialize)]\n#[doc = concat!{\"a\"}]\nstruct S { hangard: u32 }\n",
+        ),
+        (
+            "u3",
+            "src/move_view.rs",
+            "#[derive(Serialize)]\nstruct Note { hangar: u8 }\nfn arrive(hangar: &mut crate::Hangar) {}\n",
+        ),
+    ] {
+        Tree::new(tag, &[(name, text)]).refused(name, "written to a file");
+    }
+}
+
+#[test]
+fn a_derive_counts_for_its_own_type_only() {
+    becomes(
+        "own-derive",
+        "src/x.rs",
+        "#[derive(Serialize)]\nstruct A(u8);\n#[derive(Debug)]\nstruct B { hangard: u8 }\n",
+        "#[derive(Serialize)]\nstruct A(u8);\n#[derive(Debug)]\nstruct B { rustermd: u8 }\n",
+    );
+}
+
+#[test]
+fn a_shell_variable_in_a_string_is_no_variable_of_the_code() {
+    becomes(
+        "shell",
+        "src/x.rs",
+        "fn f(hangar: u8) { sh(\"${hangar}\"); g(\"{hangar}\"); }\n",
+        "fn f(rusterm: u8) { sh(\"${hangar}\"); g(\"{rusterm}\"); }\n",
+    );
+}
+
+#[test]
+fn a_single_word_in_backquotes_is_the_command_or_the_program() {
+    becomes(
+        "backquotes",
+        "src/x.rs",
+        "// `hangar` starts `hangard`, see is_hangar_shims.\nfn is_hangar_shims() {}\n",
+        "// `hangar` starts `rustermd`, see is_rusterm_shims.\nfn is_rusterm_shims() {}\n",
+    );
+}
