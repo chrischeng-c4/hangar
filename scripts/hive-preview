@@ -1,22 +1,22 @@
 #!/bin/bash
-# Run this checkout alongside the installed Hangar without touching its sessions.
+# Run this checkout alongside the installed Rusterm without touching its sessions.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 source "$repo/scripts/names.sh"
 bin="$repo/target/release/$NAMES_BUILT_PROGRAM"
 if [[ ! -x "$bin" ]]; then
-    echo "Build Hangar first with cargo build --release --locked" >&2
+    echo "Build Rusterm first with cargo build --release --locked" >&2
     exit 1
 fi
 runtime="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)$NAMES_HIVE"
 umask 077
 mkdir -p "$runtime"
-export HANGAR_HIVE=1
-export HANGAR_HIVE_PREVIEW=1
-export HANGAR_PTY_SOCKET="$runtime/pty.sock"
-export HANGAR_SOCKET="$runtime/control.sock"
-export HANGAR_HIVE_HOME="$HOME/Library/Application Support/$NAMES_HIVE/hive"
+export RUSTERM_HIVE=1
+export RUSTERM_HIVE_PREVIEW=1
+export RUSTERM_PTY_SOCKET="$runtime/pty.sock"
+export RUSTERM_SOCKET="$runtime/control.sock"
+export RUSTERM_HIVE_HOME="$HOME/Library/Application Support/$NAMES_HIVE/hive"
 # Keep the installed Rush bridge and shims out of this second instance.
-export HANGAR_SHELL=/bin/zsh
+export RUSTERM_SHELL=/bin/zsh
 export PATH="$repo/target/release:$PATH"
 exec "$bin" "$@"

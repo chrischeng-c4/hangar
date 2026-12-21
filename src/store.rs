@@ -438,7 +438,7 @@ impl Saver {
     ) -> io::Result<Self> {
         let (changes, inbox) = mpsc::channel::<Change>();
         let thread = std::thread::Builder::new()
-            .name("hangar-store".to_owned())
+            .name("rusterm-store".to_owned())
             .spawn(move || {
                 let mut failed = None;
                 while let Ok(change) = inbox.recv() {

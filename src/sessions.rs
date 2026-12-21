@@ -183,7 +183,7 @@ pub(crate) struct Sessions {
     telemetry: Sender<TelemetrySnapshot>,
     /// Native macOS host + per-session process-tree metrics sampler.
     sys_metrics: Option<SysMetricsSampler>,
-    /// The `HANGAR_TAB_ID` of each session, for the process rows of its tab.
+    /// The `RUSTERM_TAB_ID` of each session, for the process rows of its tab.
     tab_ids: RefCell<BTreeMap<SessionId, String>>,
     /// Terminal font size applied to newly opened and live sessions.
     font_size: Cell<f32>,
@@ -609,7 +609,7 @@ impl Sessions {
     }
 
     /// Attaches the active local control server so its socket path is injected
-    /// into spawned tabs (`HANGAR_SOCKET`) and cleaned up on drop.
+    /// into spawned tabs (`RUSTERM_SOCKET`) and cleaned up on drop.
     pub fn with_control_server(mut self, server: Option<ControlServer>) -> Self {
         self.control_server = server;
         self
@@ -662,8 +662,8 @@ impl Sessions {
     }
 
     /// Starts a shell, in `folder` if one is given, and returns the tab that
-    /// shows it. Injects `HANGAR_SESSION_ID`, `HANGAR_WORKSPACE` (when known),
-    /// and `HANGAR_SOCKET` (when the control server is active).
+    /// shows it. Injects `RUSTERM_SESSION_ID`, `RUSTERM_WORKSPACE` (when known),
+    /// and `RUSTERM_SOCKET` (when the control server is active).
     #[cfg(test)]
     pub fn open(&self, folder: Option<&Path>, workspace_name: Option<&str>) -> Session {
         self.start_in(

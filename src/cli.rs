@@ -1,8 +1,8 @@
 //! Zero-dependency CLI frontend and Unix-socket client for controlling a
 //! running Rusterm instance.
 //!
-//! When invoked without a recognized subcommand (for example `hangar`,
-//! `hangar --sample`, or `hangar --smoke`), [`maybe_run`] returns `None` so
+//! When invoked without a recognized subcommand (for example `rusterm`,
+//! `rusterm --sample`, or `rusterm --smoke`), [`maybe_run`] returns `None` so
 //! `main` proceeds to launch the GUI window normally.
 
 use crate::names::{APP, CLI};
@@ -21,12 +21,12 @@ const IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const AGENT_BRIEF: &str = include_str!("../docs/agent-context.md");
 
 /// Default Unix domain socket path for the current user:
-/// `/tmp/hangar-ctl-<euid>.sock`.
+/// `/tmp/rusterm-ctl-<euid>.sock`.
 pub fn default_socket_path() -> PathBuf {
     crate::control::default_socket_path()
 }
 
-/// Resolves the Rusterm control socket path from `HANGAR_SOCKET` (when set and
+/// Resolves the Rusterm control socket path from `RUSTERM_SOCKET` (when set and
 /// non-empty) or falls back to [`default_socket_path`].
 pub fn socket_path() -> PathBuf {
     crate::control::client_socket_path()
@@ -173,7 +173,7 @@ pub enum Command {
 /// Dispatches CLI subcommands when present.
 ///
 /// Returns `None` when `args` does not invoke a CLI subcommand (e.g.
-/// `["hangar"]`, `["hangar", "--sample"]`, `["hangar", "--smoke"]`), allowing
+/// `["rusterm"]`, `["rusterm", "--sample"]`, `["rusterm", "--smoke"]`), allowing
 /// the caller to start the GUI normally.
 pub fn maybe_run(args: &[String]) -> Option<i32> {
     let default_ws = env_default_workspace();
@@ -2849,7 +2849,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
     }
 }
 
-/// `hangar restart`: asks the running window to restart, then waits for the
+/// `rusterm restart`: asks the running window to restart, then waits for the
 /// answer of the new window in `restart.json`.
 fn restart_from_cli(socket: &Path, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
     let dir = crate::restart_window::data_dir();

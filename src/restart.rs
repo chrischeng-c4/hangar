@@ -1,6 +1,6 @@
 //! Restarting the window (#125): the handoff between the old and the new
 //! window, the installed build and the checks that say it is complete, and the
-//! answer that `hangar restart` gets. Pure decisions live here, so the window
+//! answer that `rusterm restart` gets. Pure decisions live here, so the window
 //! and the CLI share them and the tests need no window, socket or `open`.
 //!
 //! Nothing in this module starts a process, opens a socket or reads the real
@@ -81,7 +81,7 @@ pub(crate) enum Notice {
     StopAll,
 }
 
-/// The answer that `hangar restart` gives, and its exit code.
+/// The answer that `rusterm restart` gives, and its exit code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Attached,
@@ -170,13 +170,18 @@ fn valid_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
-/// Reads the output of `hangar --version --json`. A valid version and a
+/// Reads the output of `rusterm --version --json`. A valid version and a
 /// 40-character hex sha are required; the protocol is optional (old builds).
 pub(crate) fn parse_version(json: &str) -> Option<InstalledBuild> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let version = value["version"].as_str()?;
     let git_sha = value["git_sha"].as_str()?;
-    let protocol = match value.get("hangard_protocol") {
+    // A build from before the rename has the field under the old name.
+    let old_name = format!("{}_protocol", crate::names::OLD.daemon);
+    let field = value
+        .get("rustermd_protocol")
+        .or_else(|| value.get(&old_name));
+    let protocol = match field {
         None | Some(serde_json::Value::Null) => None,
         Some(v) => match u32::try_from(v.as_u64()?).ok() {
             Some(0) | None => return None,
@@ -270,7 +275,7 @@ impl Stability {
     }
 }
 
-/// The exit code of `hangar restart`.
+/// The exit code of `rusterm restart`.
 pub(crate) fn exit_code(outcome: Outcome) -> i32 {
     match outcome {
         Outcome::Attached => 0,

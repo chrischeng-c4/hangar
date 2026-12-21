@@ -23,7 +23,7 @@ pub struct Shell {
 /// No shell to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellError {
-    /// `HANGAR_SHELL` does not name an executable file. Nothing else is
+    /// `RUSTERM_SHELL` does not name an executable file. Nothing else is
     /// tried then.
     NotExecutable(OsString),
     /// There is no rush, and `$SHELL` is not an executable file.
@@ -60,8 +60,8 @@ pub fn default_shell() -> Result<Shell, ShellError> {
     )
 }
 
-/// The same with the values of `HANGAR_SHELL`, `HOME`, `PATH` and `SHELL`
-/// given. The order is: `HANGAR_SHELL`, `~/.local/bin/rush`, `rush` on
+/// The same with the values of `RUSTERM_SHELL`, `HOME`, `PATH` and `SHELL`
+/// given. The order is: `RUSTERM_SHELL`, `~/.local/bin/rush`, `rush` on
 /// `PATH`, `SHELL`.
 pub fn resolve_shell(
     chosen: Option<&OsStr>,

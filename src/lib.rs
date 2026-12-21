@@ -102,7 +102,7 @@ use surface_platform::Clipboard;
 use weave_desktop::{action, Action, Setup, WeaveApp};
 use weave_reactive::{effect, signal, ReadSignal, WriteSignal};
 
-/// The Hangar Preview bundle installs its real executable as hangar-preview.
+/// The Rusterm Preview bundle installs its real executable as rusterm-preview.
 /// Resolve the executable once so LaunchServices, daemon children and command
 /// symlinks agree on the same storage and IPC namespace, independent of argv[0].
 pub fn instance_name() -> &'static str {
@@ -119,7 +119,7 @@ pub fn instance_name() -> &'static str {
 }
 
 /// The name of the data folder for an executable named `file`. The Hive preview
-/// launcher runs a `hangar` beside the installed one, so it has its own.
+/// launcher runs a `rusterm` beside the installed one, so it has its own.
 fn channel(file: &str, hive_preview: bool) -> &'static str {
     match file {
         crate::names::CLI_PREVIEW => crate::names::CLI_PREVIEW,
@@ -145,7 +145,7 @@ fn instance_socket(path: PathBuf, kind: &str) -> PathBuf {
     }
 }
 
-/// Records which instance created a tab. `HANGAR_SOCKET` can be redirected to
+/// Records which instance created a tab. `RUSTERM_SOCKET` can be redirected to
 /// another instance, where this tab's session ID belongs to someone else.
 pub(crate) fn record_tab_owner(env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>) {
     if let Some(socket) = env
@@ -639,7 +639,7 @@ fn resolved_session_update(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     pub auth_source: AuthSource,
-    /// The id that stays the same across restarts (`HANGAR_TAB_ID`).
+    /// The id that stays the same across restarts (`RUSTERM_TAB_ID`).
     tab_id: String,
     /// The working folder, as shown to the user.
     pub folder: String,
@@ -2874,7 +2874,7 @@ pub struct Launch {
 }
 
 /// Ensures non-fallback `rush` launches pass `-l` when no arguments are given,
-/// so `Hangar.app` launched from Finder/Dock/Spotlight runs `rush`'s developer
+/// so `Rusterm.app` launched from Finder/Dock/Spotlight runs `rush`'s developer
 /// `PATH` bootstrap.
 pub fn ensure_rush_login_arg(launch: &mut Launch) {
     if !launch.fallback
@@ -3108,7 +3108,7 @@ pub fn live_app_after_move(
             path
         }
     });
-    // An old hangard may still be ending its tabs; a short stop is waited out.
+    // An old rustermd may still be ending its tabs; a short stop is waited out.
     let waiting = |wake, socket| {
         daemon_upgrade::still_stopping(
             wake,
@@ -3209,7 +3209,7 @@ pub fn daemon_upgrade_app(
     daemon_upgrade::app(wake, socket_path, file, relaunch)
 }
 
-/// The window that [`live_app_auto_daemon`] shows while the previous hangard is
+/// The window that [`live_app_auto_daemon`] shows while the previous rustermd is
 /// still stopping, with the step that reopens Rusterm and the time limit given
 /// by the caller.
 pub fn still_stopping_app(

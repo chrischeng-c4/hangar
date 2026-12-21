@@ -244,13 +244,13 @@ impl RushDirs {
     ///
     /// Both are `~/Library/Application Support/<channel>/rush`. `rush` takes one
     /// `--dir` for the daemon, so when the socket path there is too long, the
-    /// daemon folder alone moves to `~/.hangar/rush`. When that is too long as
+    /// daemon folder alone moves to `~/.rusterm/rush`. When that is too long as
     /// well, it stays, and `rush` uses its `rpc.fifo`.
     pub(crate) fn for_home(home: &Path) -> Self {
         Self::for_channel(home, crate::instance_name())
     }
 
-    /// The folders of the channel `name` (`hangar` or `hangar-preview`), so
+    /// The folders of the channel `name` (`rusterm` or `rusterm-preview`), so
     /// that the two never share a Rush daemon.
     pub(crate) fn for_channel(home: &Path, name: &str) -> Self {
         let mut dirs = Self::under(
@@ -271,15 +271,49 @@ impl RushDirs {
     }
 }
 
-/// A shim folder that rusterm made, now or in an earlier version.
+/// A folder of commands that this app or the old one put into the `PATH` of a
+/// tab: `shims`, or one of the old app (docs/rename.md, 2.5).
 fn is_rusterm_shims(path: &Path, shims: &Path) -> bool {
-    let legacy = path.ends_with("shims")
-        && path
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with(concat!(crate::names::cli!(), "-rush-")));
-    path == shims || legacy
+    path == shims || is_tmp_shims(path) || is_of_an_old_tab(path)
+}
+
+/// The names of a folder and of those above it.
+fn names_upwards(path: &Path) -> impl Iterator<Item = &str> {
+    path.ancestors()
+        .map(|folder| folder.file_name().and_then(OsStr::to_str).unwrap_or(""))
+}
+
+/// `/tmp/<program>-rush-<uid>/shims`, where versions before the state folder
+/// had them.
+fn is_tmp_shims(path: &Path) -> bool {
+    let mut names = names_upwards(path);
+    names.next() == Some("shims")
+        && names.next().is_some_and(|name| {
+            [crate::names::CLI, crate::names::OLD.cli]
+                .iter()
+                .any(|cli| name.starts_with(&format!("{cli}-rush-")))
+        })
+}
+
+/// A folder of the old app. It is known by its place, as its home folder does
+/// not have to be the one of this process.
+fn is_of_an_old_tab(path: &Path) -> bool {
+    let old = crate::names::OLD.cli;
+    let preview = format!("{old}-preview");
+    let hidden = |name: &str| {
+        name.strip_prefix('.')
+            .is_some_and(|name| name == old || name == preview)
+    };
+    let names: Vec<&str> = names_upwards(path).take(4).collect();
+    match names[..] {
+        ["shims", "rush", channel, above] => {
+            hidden(channel)
+                || (above == "Application Support" && (channel == old || channel == preview))
+        }
+        ["bin", _, "profiles", home] => hidden(home),
+        ["preview-bin", home, ..] => hidden(home),
+        _ => false,
+    }
 }
 
 /// `path` without the rusterm shim folders, and whether it had any.
@@ -694,7 +728,7 @@ pub(crate) fn ensure_daemon(runtime_dir: &Path, rush_program: &Path) {
         // Wait for it on a thread of its own, so that it leaves no zombie.
         Ok(mut child) => {
             let _ = thread::Builder::new()
-                .name("hangar-rush-reap".to_owned())
+                .name("rusterm-rush-reap".to_owned())
                 .spawn(move || {
                     let _ = child.wait();
                 });
@@ -708,7 +742,7 @@ struct PollSignal {
     poke: u64,
 }
 
-/// Live bridge between `hangar` and `rush --daemon`.
+/// Live bridge between `rusterm` and `rush --daemon`.
 pub(crate) struct RushBridge {
     dirs: RushDirs,
     /// The `rush` of the newest tab. The lock also keeps a spawn and the
@@ -774,7 +808,7 @@ impl RushBridge {
         let poll_panel = Arc::clone(&panel_open);
         let poll_signal = Arc::clone(&signal);
         let poller = thread::Builder::new()
-            .name("hangar-rush-telemetry".to_owned())
+            .name("rusterm-rush-telemetry".to_owned())
             .spawn(move || {
                 let mut last_error = None;
                 let mut supervisor = supervisor::Supervisor::default();

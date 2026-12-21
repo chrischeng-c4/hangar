@@ -1385,7 +1385,7 @@ pub(crate) fn tab_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
     )
 }
 
-/// The press of a "Restart Hangar" button.
+/// The press of a "Restart Rusterm" button.
 fn restart_press(state: Shared, ui: &Ui) -> weave_desktop::Action {
     let sessions = ui.clone();
     action(move || {

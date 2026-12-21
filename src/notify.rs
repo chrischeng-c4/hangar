@@ -114,7 +114,7 @@ fn dispatch_notification(notification: Notification) {
         let tx = SENDER.get_or_init(|| {
             let (tx, rx) = mpsc::sync_channel::<Notification>(32);
             let _ = std::thread::Builder::new()
-                .name("hangar-notify".to_owned())
+                .name("rusterm-notify".to_owned())
                 .spawn(move || {
                     while let Ok(note) = rx.recv() {
                         let _ = std::process::Command::new("/usr/bin/osascript")

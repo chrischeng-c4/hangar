@@ -147,7 +147,7 @@ fn validate(version: &str) -> Option<String> {
     Some(version.to_owned())
 }
 
-/// Environment variable that tells `hangar --version --json` not to start the
+/// Environment variable that tells `rusterm --version --json` not to start the
 /// rush probe. The probe of an installed bundle sets it: the install checks
 /// do not need rush's version, and a stuck rush must not hold them up.
 pub(crate) const SKIP_RUSH_ENV: &str = crate::names::var!("VERSION_SKIP_RUSH");
@@ -165,14 +165,14 @@ pub(crate) fn rush_for_query_with(
     }
 }
 
-/// The rush version for `hangar --version --json`. Skipped when the caller set
+/// The rush version for `rusterm --version --json`. Skipped when the caller set
 /// [`SKIP_RUSH_ENV`]; the installed-build probe always does.
 pub(crate) fn rush_for_query() -> Option<String> {
     let skip = std::env::var_os(SKIP_RUSH_ENV).is_some_and(|v| !v.is_empty());
     rush_for_query_with(skip, rush_version)
 }
 
-/// The JSON of `hangar --version --json`: the build and the rustermd protocol.
+/// The JSON of `rusterm --version --json`: the build and the rustermd protocol.
 pub(crate) fn version_json(rush: Option<&str>, rustermd_protocol: u32) -> serde_json::Value {
     let mut info = serde_json::json!({
         "name": crate::names::CLI,
@@ -180,7 +180,7 @@ pub(crate) fn version_json(rush: Option<&str>, rustermd_protocol: u32) -> serde_
         "git_sha": RUSTERM.git_sha,
         "expected_rush_sha": option_env!(crate::names::var!("RUSH_SHA")),
         "expected_rush_tag": option_env!(crate::names::var!("RUSH_TAG")),
-        "hangard_protocol": rustermd_protocol,
+        "rustermd_protocol": rustermd_protocol,
     });
     for (name, version) in components(rush) {
         info[name.to_ascii_lowercase()] = serde_json::json!(version);

@@ -4,14 +4,14 @@
 # installed names. tests/bundle_names.rs pins them.
 
 # The two channels. Each has its own app, bundle identifier and program.
-NAMES_MAIN_APP="Hangar"
-NAMES_MAIN_APP_ID="com.faberline.hangar"
-NAMES_MAIN_PROGRAM="hangar"
+NAMES_MAIN_APP="Rusterm"
+NAMES_MAIN_APP_ID="com.faberline.rusterm"
+NAMES_MAIN_PROGRAM="rusterm"
 # The name that cargo gives the binary. Both channels install a copy of it under their program name.
-NAMES_BUILT_PROGRAM="hangar"
-NAMES_PREVIEW_APP="Hangar Preview"
-NAMES_PREVIEW_APP_ID="com.faberline.hangar.preview"
-NAMES_PREVIEW_PROGRAM="hangar-preview"
+NAMES_BUILT_PROGRAM="rusterm"
+NAMES_PREVIEW_APP="Rusterm Preview"
+NAMES_PREVIEW_APP_ID="com.faberline.rusterm.preview"
+NAMES_PREVIEW_PROGRAM="rusterm-preview"
 
 # Rush, which the main channel installs beside the app, and its fixed code identifier.
 NAMES_RUSH_PROGRAM="rush"
@@ -27,20 +27,20 @@ NAMES_APPS_DIR="$HOME/Applications"
 NAMES_BIN_DIR="$HOME/.local/bin"
 
 # The fetched Rush copies, and the markers and refs that the script puts in them.
-NAMES_CACHE_DIR="$HOME/Library/Caches/hangar"
-NAMES_RUSH_MARKER="hangar-made"
-NAMES_RUSH_REF="refs/hangar"
+NAMES_CACHE_DIR="$HOME/Library/Caches/rusterm"
+NAMES_RUSH_MARKER="rusterm-made"
+NAMES_RUSH_REF="refs/rusterm"
 
 # The build folders outside the checkouts: the root, and the prefix of the Rush folder.
 NAMES_TARGET_ROOT="/tmp/cargo-target"
 NAMES_RUSH_TARGET_PREFIX="rush-for-"
 
 # Temporary files and folders. The templates are given to mktemp.
-NAMES_WORK_TMP="/tmp/hangar-bundle.XXXXXX"
-NAMES_SIGNING_TMP="/tmp/hangar-signing.XXXXXX"
-NAMES_PROGRAM_TMP=".hangar.tmp."
-NAMES_IMAGE_TMP=".hangar-image.XXXXXXXX"
-NAMES_DMG_WORK="Hangar.dmg"
+NAMES_WORK_TMP="/tmp/rusterm-bundle.XXXXXX"
+NAMES_SIGNING_TMP="/tmp/rusterm-signing.XXXXXX"
+NAMES_PROGRAM_TMP=".rusterm.tmp."
+NAMES_IMAGE_TMP=".rusterm-image.XXXXXXXX"
+NAMES_DMG_WORK="Rusterm.dmg"
 
 # The folder of the hive preview, in the temporary folder and in Application Support.
-NAMES_HIVE="hangar-hive"
+NAMES_HIVE="rusterm-hive"

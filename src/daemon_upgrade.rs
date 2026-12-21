@@ -655,7 +655,7 @@ fn view(
     .children(children)
 }
 
-/// The window while the previous hangard, or a program of its tabs, is still
+/// The window while the previous rustermd, or a program of its tabs, is still
 /// ending. It opens no tab; when they have ended it opens Rusterm again. After
 /// `limit` it says what to do.
 pub(crate) fn still_stopping(

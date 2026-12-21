@@ -136,8 +136,10 @@ fn every_name_value_is_in_the_names_module() {
 
 /// The files that are about the old app: they read, move or try its
 /// installation, or test that. `names.rs` holds both sets of names.
-const ABOUT_THE_OLD_APP: [&str; 20] = [
+const ABOUT_THE_OLD_APP: [&str; 21] = [
     "scripts/rename-code.py",
+    // Saves the records of a rush daemon that the old app started.
+    "scripts/rush-migrate.py",
     "scripts/try-rename.sh",
     "src/move_in.rs",
     "src/move_view.rs",
@@ -160,7 +162,29 @@ const ABOUT_THE_OLD_APP: [&str; 20] = [
 ];
 
 /// What other files may say: a file and the words in it.
-const ALLOWED: &[(&str, &str)] = &[];
+const ALLOWED: &[(&str, &str)] = &[
+    // The certificate keeps its name: it also signs rush.
+    ("scripts/bundle-app.sh", SIGNING_IDENTITY),
+    ("scripts/create-signing-identity.sh", SIGNING_IDENTITY),
+    ("scripts/names.sh", SIGNING_IDENTITY),
+    ("tests/bundle_names.rs", SIGNING_IDENTITY),
+    ("tests/bundle_signing.rs", SIGNING_IDENTITY),
+    ("tests/signing_setup.rs", SIGNING_IDENTITY),
+    // The history: a design system, a session, and a mistake of old versions.
+    ("src/dialog.rs", "Hangar Material: Quit"),
+    ("src/look.rs", "design system \"Hangar"),
+    ("src/processes.rs", "changed by hangar:console"),
+    ("src/resume_once.rs", "an older Hangar could save"),
+    // The refusal of the move, a build of the old name, and old tabs.
+    ("src/cli.rs", "Refusal::HangarRuns"),
+    ("src/restart.rs", "\"hangard_protocol\""),
+    ("src/rush_bridge.rs", "/tmp/hangar-rush-501/shims"),
+    ("src/rush_bridge.rs", "Support/hangar"),
+    ("src/rush_bridge.rs", "/Users/a/.hangar"),
+    ("src/rush_bridge.rs", "/Users/a/hangar/bin"),
+    ("src/rush_bridge.rs", "\"HANGAR_\""),
+];
+const SIGNING_IDENTITY: &str = "Hangar Local Signing";
 
 /// The other lines of the tree that have the old name.
 fn old_names(root: &Path, dir: &str, wrong: &mut Vec<String>) {

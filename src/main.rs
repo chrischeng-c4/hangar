@@ -135,7 +135,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
             let state = server.state().clone();
             let watch_socket = socket.clone();
             let _watcher = std::thread::Builder::new()
-                .name("hangard-signal".into())
+                .name("rustermd-signal".into())
                 .spawn(move || {
                     while !state.is_shutting_down() {
                         if DAEMON_STOP_SIGNAL.load(Ordering::SeqCst) {

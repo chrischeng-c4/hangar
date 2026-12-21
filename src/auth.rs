@@ -176,7 +176,7 @@ fn put_link(target: &Path, link: &Path) -> std::io::Result<()> {
     })
 }
 
-/// Other shells have no shim directory. Without this, `hangar` in a Preview
+/// Other shells have no shim directory. Without this, `rusterm` in a Preview
 /// tab would find the stable CLI first.
 fn link_preview_cli(home: &Path, opts: &mut SpawnOptions) -> Result<(), String> {
     let bin = home.join(concat!(".", crate::names::cli!(), "/preview-bin"));

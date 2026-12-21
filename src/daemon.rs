@@ -1,9 +1,9 @@
 //! `rustermd`: background PTY & session owner over a `0600` Unix domain socket
-//! (`/tmp/hangar-pty-<uid>.sock`, overridable via `HANGAR_PTY_SOCKET`).
+//! (`/tmp/rusterm-pty-<uid>.sock`, overridable via `RUSTERM_PTY_SOCKET`).
 //!
 //! `rustermd` owns all PTY master FDs, `Terminal` screen/scrollback state,
 //! OSC 7501 status tracking, `user_input_seq`, and `RushBridge` supervision so
-//! `Hangar.app` can detach, upgrade, or restart with zero `SIGHUP` and seamless
+//! `Rusterm.app` can detach, upgrade, or restart with zero `SIGHUP` and seamless
 //! re-attach.
 //!
 //! Shared [`DaemonState`] exposes an `Arc<DaemonState>` extension boundary
@@ -57,7 +57,7 @@ pub const STOP_LIMIT: Duration = STOP_GRACE.saturating_add(Duration::from_secs(1
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Resolves the PTY daemon UDS socket path using `override_env` when non-empty,
-/// falling back to `/tmp/hangar-pty-<euid>.sock`.
+/// falling back to `/tmp/rusterm-pty-<euid>.sock`.
 pub fn resolve_pty_socket_path(override_env: Option<&OsStr>) -> PathBuf {
     if let Some(path) = override_env.filter(|v| !v.is_empty()) {
         return PathBuf::from(path);
@@ -68,7 +68,7 @@ pub fn resolve_pty_socket_path(override_env: Option<&OsStr>) -> PathBuf {
 }
 
 /// Returns the PTY daemon UDS socket path for this user (honoring
-/// `HANGAR_PTY_SOCKET` when set and non-empty).
+/// `RUSTERM_PTY_SOCKET` when set and non-empty).
 pub fn default_pty_socket_path() -> PathBuf {
     let path =
         resolve_pty_socket_path(std::env::var_os(crate::names::var!("PTY_SOCKET")).as_deref());
@@ -1018,7 +1018,7 @@ impl DaemonState {
             closing.retain(|thread| !thread.is_finished());
             let ending = Arc::clone(&session);
             match thread::Builder::new()
-                .name("hangard-close".into())
+                .name("rustermd-close".into())
                 .spawn(move || ending.transport.wait())
             {
                 Ok(thread) => closing.push(thread),
@@ -1180,7 +1180,7 @@ pub fn watch_stop(
     overdue: impl FnOnce() + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
-        .name("hangard-stop-limit".into())
+        .name("rustermd-stop-limit".into())
         .spawn(move || {
             while !stopping() {
                 thread::sleep(Duration::from_millis(50));
@@ -1253,12 +1253,11 @@ impl DaemonServer {
 
         let server_state = Arc::clone(&state);
         let server_path = socket_path.clone();
-        let accept_thread =
-            thread::Builder::new()
-                .name("hangard-accept".into())
-                .spawn(move || {
-                    accept_loop(listener, server_state, server_path);
-                })?;
+        let accept_thread = thread::Builder::new()
+            .name("rustermd-accept".into())
+            .spawn(move || {
+                accept_loop(listener, server_state, server_path);
+            })?;
 
         Ok(Self {
             socket_path,
@@ -1320,7 +1319,7 @@ fn accept_loop(listener: UnixListener, state: Arc<DaemonState>, socket_path: Pat
                 let conn_state = Arc::clone(&state);
                 let conn_path = socket_path.clone();
                 let _ = thread::Builder::new()
-                    .name("hangard-conn".into())
+                    .name("rustermd-conn".into())
                     .spawn(move || {
                         handle_connection(stream, conn_state, conn_path);
                     });

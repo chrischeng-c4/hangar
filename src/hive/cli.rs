@@ -224,7 +224,7 @@ pub fn tools() -> Vec<Value> {
         ("cancel","Cancel a run and stop its worker processes.",json!({"id":id}),vec!["id"]),
         ("profiles","List configured roles, checks and templates for a project.",json!({"project":project}),vec!["project"]),
     ].into_iter().map(|(action,description,properties,required)|json!({
-        "name":format!("hangar_pipeline_{action}"),"description":description,
+        "name":format!("rusterm_pipeline_{action}"),"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
     })).collect()
 }

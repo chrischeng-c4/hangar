@@ -38,21 +38,21 @@ fn rusterm_revision() -> Option<String> {
 }
 
 fn component(name: &str, version: &str, revision: Option<&str>) {
-    println!("cargo:rustc-env=HANGAR_{name}_VERSION={version}");
+    println!("cargo:rustc-env=RUSTERM_{name}_VERSION={version}");
     if let Some(sha) = revision.filter(|s| s.len() >= 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        println!("cargo:rustc-env=HANGAR_{name}_GIT_SHA={sha}");
+        println!("cargo:rustc-env=RUSTERM_{name}_GIT_SHA={sha}");
     }
 }
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=HANGAR_RUSH_SHA");
-    if let Ok(sha) = std::env::var("HANGAR_RUSH_SHA") {
+    println!("cargo:rerun-if-env-changed=RUSTERM_RUSH_SHA");
+    if let Ok(sha) = std::env::var("RUSTERM_RUSH_SHA") {
         assert!(sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
-        println!("cargo:rustc-env=HANGAR_RUSH_SHA={sha}");
+        println!("cargo:rustc-env=RUSTERM_RUSH_SHA={sha}");
     }
-    println!("cargo:rerun-if-env-changed=HANGAR_RUSH_TAG");
-    if let Ok(tag) = std::env::var("HANGAR_RUSH_TAG") {
+    println!("cargo:rerun-if-env-changed=RUSTERM_RUSH_TAG");
+    if let Ok(tag) = std::env::var("RUSTERM_RUSH_TAG") {
         // Empty when the tag was not checked (a development override).
         if !tag.is_empty() {
             let digits = tag.strip_prefix('v').is_some_and(|v| {
@@ -60,15 +60,15 @@ fn main() {
                     && v.split('.')
                         .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
             });
-            assert!(digits, "HANGAR_RUSH_TAG must look like v0.7.0");
-            println!("cargo:rustc-env=HANGAR_RUSH_TAG={tag}");
+            assert!(digits, "RUSTERM_RUSH_TAG must look like v0.7.0");
+            println!("cargo:rustc-env=RUSTERM_RUSH_TAG={tag}");
         }
     }
     println!("cargo:rerun-if-changed=Cargo.lock");
     let sha = rusterm_revision().unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=HANGAR_GIT_SHA={sha}");
+    println!("cargo:rustc-env=RUSTERM_GIT_SHA={sha}");
 
-    let lock = fs::read_to_string("Cargo.lock").expect("read Hangar's Cargo.lock");
+    let lock = fs::read_to_string("Cargo.lock").expect("read Rusterm's Cargo.lock");
     let lock = toml_edit::Document::parse(lock).expect("parse Cargo.lock");
     let packages = lock["package"]
         .as_array_of_tables()

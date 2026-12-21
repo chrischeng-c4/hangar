@@ -49,7 +49,7 @@ pub(crate) struct ProcessRow {
 /// The rows of one tab.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TabProcesses {
-    /// `HANGAR_TAB_ID`, not the session number.
+    /// `RUSTERM_TAB_ID`, not the session number.
     pub tab_id: String,
     /// Whether command text and ports were read in this refresh.
     pub detailed: bool,

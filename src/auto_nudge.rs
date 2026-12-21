@@ -614,7 +614,7 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
     let worker_wake = Arc::clone(&wake);
     let worker_stop = Arc::clone(&stop);
     let worker = thread::Builder::new()
-        .name("hangar-auto-nudge".to_owned())
+        .name("rusterm-auto-nudge".to_owned())
         .spawn(move || loop {
             if worker_stop.load(Ordering::Relaxed) || state.is_shutting_down() {
                 break;

@@ -495,7 +495,7 @@ pub fn open_target(target: &LinkTarget) {
 }
 
 /// The program that opens addresses and files: `/usr/bin/open`, or
-/// `HANGAR_OPEN_PROGRAM` when it is set, as the tests do.
+/// `RUSTERM_OPEN_PROGRAM` when it is set, as the tests do.
 pub(crate) fn open_program() -> PathBuf {
     std::env::var_os(crate::names::var!("OPEN_PROGRAM"))
         .filter(|path| !path.is_empty())
@@ -523,7 +523,7 @@ pub(crate) fn open_with(
         .stderr(Stdio::null());
     // Without a thread nothing is opened; there is no one left to tell.
     let _ = std::thread::Builder::new()
-        .name("hangar-open".to_owned())
+        .name("rusterm-open".to_owned())
         .spawn(move || {
             // Looked at here: it reads the file and asks macOS.
             // The pool frees what macOS hands out on a thread of our own.
