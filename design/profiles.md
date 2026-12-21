@@ -1,6 +1,6 @@
 # Profile、Workspace 與 Claude Code
 
-核准的設計是 Claude Design canvas [Hangar Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) 的 **Profiles** 頁（2026-12-19）。實作位於 [profile_view.rs](../src/profile_view.rs)、[view.rs](../src/view.rs)、[dialog.rs](../src/dialog.rs) 和 [daemon_upgrade.rs](../src/daemon_upgrade.rs)。這些互動是 Hangar 的產品選擇。
+核准的設計是 Claude Design canvas [Hangar Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) 的 **Current: Profiles** 頁（2026-12-19 核准；2026-12-21 以前叫 Profiles，當時同頁的 daemon、重新啟動和啟動畫面已移到 **Current: App lifecycle**）。實作位於 [profile_view.rs](../src/profile_view.rs)、[view.rs](../src/view.rs)、[dialog.rs](../src/dialog.rs) 和 [daemon_upgrade.rs](../src/daemon_upgrade.rs)。這些互動是 Hangar 的產品選擇。
 
 ## 側欄與導覽
 

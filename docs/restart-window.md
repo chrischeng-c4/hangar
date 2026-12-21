@@ -113,7 +113,7 @@ Another session currently changes `src/daemon_client.rs`, `src/control.rs`, `scr
 
 ## Design (Claude Design)
 
-Canvas "Hangar Design", page "Profiles", row at y 11632 (new artboards only; existing screens are unchanged):
+Canvas "Hangar Design", page "Current: App lifecycle" (new artboards only; existing screens are unchanged). Until 2026-12-21 they were on the page "Profiles", row at y 11632. `Restart-menu` is on the page "Archive", because the menu was never built:
 
 - Menu entry: `#artboard-Restart-menu`
 - ⌘Q dialog with the third choice: `#artboard-Restart-quit-dialog`
