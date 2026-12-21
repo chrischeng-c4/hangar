@@ -52,7 +52,7 @@ all 30 claudes still run.
 | --- | --- |
 | `whole`, `release`, `slow` | No interruption; a release build, which has no stop points; a claude that needs 5 s to save |
 | `<step>-before`, `<step>-after` | The move ends at that step and is started again |
-| `killed-…` | The same with `SIGKILL` from outside |
+| `killed-…` | The same with `SIGKILL` from outside, also in the restore, the way back and the later move |
 | `opened-…` | 0.6.2 is opened after the interruption. After the stop it makes an empty tab, which is moved too |
 | `second-<step>` | The same, and the round that moves this tab is interrupted at that step |
 | `restored-…` | The old file is being put back when the next interruption comes; then 0.6.2 is opened |

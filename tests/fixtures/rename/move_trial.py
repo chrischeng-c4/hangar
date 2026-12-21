@@ -307,22 +307,33 @@ def interrupted(name, step, edge):
     case.moved()
 
 
-def killed(name, step, edge):
-    """The same with SIGKILL from outside while it stands at the point."""
-    case = Case(name)
-    env = dict(trial.environment(case.path), TRIAL_ACTION="move",
-               RUSTERM_TRIAL_STOP=f"{step}:{edge}:hold")
+def cut(case, action, point, kill):
+    """Ends `action` at `point`: by its own exit, or with SIGKILL from outside
+    while it stands there."""
+    if not kill:
+        check(case.run(action, point) == STOPPED, "no stop at", point)
+        return
+    env = dict(trial.environment(case.path), TRIAL_ACTION=action,
+               RUSTERM_TRIAL_STOP=f"{point}:hold",
+               RUSTERM_PTY_SOCKET=case.path + "/n.sock",
+               RUSTERM_SOCKET=case.path + "/nc.sock")
     with open(case.path + "/held.log", "wb") as log:
         mover = subprocess.Popen(
             [MOVE, "trial_move", "--exact", "--ignored", "--nocapture"],
             env=env, cwd=case.path, stdin=subprocess.DEVNULL, stdout=log,
             stderr=log)
     trial.started.append(mover)
-    trial.wait_for(f"hold at {step}:{edge}", lambda:
-                   f"held at {step}:{edge}:hold".encode()
+    trial.wait_for(f"hold at {point}", lambda:
+                   f"held at {point}:hold".encode()
                    in read(case.path + "/held.log"), 60)
     mover.kill()
-    check(mover.wait() == -signal.SIGKILL, "the move ended by itself")
+    check(mover.wait(timeout=30) == -signal.SIGKILL, "the move ended by itself")
+
+
+def killed(name, step, edge):
+    """The same as `interrupted`, with SIGKILL."""
+    case = Case(name)
+    cut(case, "move", f"{step}:{edge}", True)
     case.old_bytes_are_kept()
     if before_the_stop(step, edge):
         case.all_tabs_run()
@@ -350,12 +361,13 @@ def second_round(name, step):
     case.moved()
 
 
-def restored(name, edge):
+def restored(name, edge, kill=False):
     """The next start puts the old file back, and is interrupted there. Then
     0.6.2 is opened."""
     case = Case(name)
     stopped_at(case, "set_aside", "after")
-    stopped_at(case, "restore", edge)
+    cut(case, "move", f"restore:{edge}", kill)
+    case.old_bytes_are_kept()
     case.all_tabs_run()
     case.open_old_app()
     case.run("move")
@@ -565,7 +577,7 @@ def sandboxed_agent(name):
     return "the command runs without a daemon, so without gate and telemetry"
 
 
-def later(name, stop=None):
+def later(name, stop=None, kill=False):
     """"Start without them", and the move later."""
     case = Case(name)
     case.run("without")
@@ -573,7 +585,7 @@ def later(name, stop=None):
     check(case.daemon.poll() is None and len(claudes(case.path)) == 30,
           "starting without them ended a tab")
     if stop:
-        check(case.run("again", stop) == STOPPED, "no stop at", stop)
+        cut(case, "again", stop, kill)
         check(os.path.exists(case.new) == stop.endswith("before"),
               "the file of Rusterm is in the wrong place")
     if os.path.exists(case.new):
@@ -582,14 +594,14 @@ def later(name, stop=None):
     case.moved()
 
 
-def way_back(name, stop=None):
+def way_back(name, stop=None, kill=False):
     """The move, the way back, a use of 0.6.2, and the move again."""
     case = Case(name)
     case.run("move")
     case.moved()
     case.stop_rustermd()
     if stop:
-        check(case.run("back", stop) == STOPPED, "no stop at", stop)
+        cut(case, "back", stop, kill)
     # The last stop point is after the whole way back.
     if stop == "move_back:after":
         check(not os.path.exists(case.aside()), "the way back did not end")
@@ -640,6 +652,7 @@ def cases():
         yield f"second-{step}", second_round, (step,)
     for edge in ("before", "after"):
         yield f"restored-{edge}", restored, (edge,)
+        yield f"killed-restore-{edge}", restored, (edge, True)
     yield "open", old_app_stays_open, ()
     yield "profile", profile, ()
     for edge in ("before", "after"):
@@ -652,9 +665,12 @@ def cases():
     for stop in ("move_back:before", "move_back:after", "restore:before",
                  "restore:after"):
         yield "back-" + stop.replace(":", "-"), way_back, (stop,)
+        # The way back has its own restore: killed there too.
+        yield "killed-back-" + stop.replace(":", "-"), way_back, (stop, True)
     yield "later", later, ()
     for edge in ("before", "after"):
         yield f"later-{edge}", later, (f"move_in:{edge}",)
+        yield f"killed-later-{edge}", later, (f"move_in:{edge}", True)
     for case in (release, slow, silent, damaged, lost):
         yield case.__name__, case, ()
     yield "background-lives", background, (False,)
