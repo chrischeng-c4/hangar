@@ -1,0 +1,274 @@
+//! `scripts/rename-code.py`, the script of Rename 8 (docs/rename.md, section 7).
+//! It runs on a small tree of its own and never on this repository.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const MANIFEST: &str = "[package]\nname = \"hangar\"\nversion = \"0.6.2\"\n\n[dependencies]\n";
+const LOCK: &str = "# Generated\nversion = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n\n\
+                    [[package]]\nname = \"hangar\"\nversion = \"0.6.2\"\ndependencies = [\n \"alpha\",\n]\n\n\
+                    [[package]]\nname = \"libc\"\nversion = \"0.2.0\"\n";
+
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(tag: &str, files: &[(&str, &str)]) -> Self {
+        let root = std::env::temp_dir().join(format!("rename-code-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tree = Self(root);
+        tree.write("Cargo.toml", MANIFEST);
+        tree.write("Cargo.lock", LOCK);
+        for (name, text) in files {
+            tree.write(name, text);
+        }
+        tree
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.0.join(name)).unwrap()
+    }
+
+    fn run(&self) -> Output {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/rename-code.py");
+        Command::new("/usr/bin/python3")
+            .arg("-B")
+            .arg(script)
+            .arg("--no-fmt")
+            .arg(&self.0)
+            .output()
+            .expect("run python3")
+    }
+
+    fn renamed(&self) -> String {
+        let out = self.run();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The script refuses, names `why`, and leaves every file as it was.
+    fn refused(&self, name: &str, why: &str) {
+        let before = self.read(name);
+        let out = self.run();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains(why) && err.contains(name), "{err}");
+        assert_eq!(self.read(name), before);
+        assert_eq!(self.read("Cargo.toml"), MANIFEST);
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What the script makes of one file.
+fn becomes(tag: &str, name: &str, before: &str, after: &str) {
+    let tree = Tree::new(tag, &[(name, before)]);
+    tree.renamed();
+    assert_eq!(tree.read(name), after);
+}
+
+#[test]
+fn identifiers_change_in_each_form() {
+    becomes(
+        "identifiers",
+        "src/lib.rs",
+        "use hangar::x;\nstruct Hangar;\nconst HANGAR: u8 = 1;\nfn a_tab_of_hangard(hangar: &Hangar) { hangar.go(); }\n",
+        "use rusterm::x;\nstruct Rusterm;\nconst RUSTERM: u8 = 1;\nfn a_tab_of_rustermd(rusterm: &Rusterm) { rusterm.go(); }\n",
+    );
+}
+
+#[test]
+fn values_stay() {
+    let text = concat!(
+        "const A: &str = \"hangar\";\n",
+        "const B: &str = r#\"{\"hangard_protocol\":2, \"x\":\"Hangar\"}\"#;\n",
+        "const C: &[u8] = b\"/tmp/hangar-pty\";\n",
+        "const D: &str = env!(\"CARGO_BIN_EXE_hangar\");\n",
+        "const E: &str = \"a \\\" hangar // no comment\";\n",
+        "const F: char = '\"'; const G: &str = \"hangar_open_tab\";\n",
+    );
+    becomes("values", "src/lib.rs", text, text);
+}
+
+#[test]
+fn a_format_string_follows_its_variable() {
+    let tree = Tree::new(
+        "format",
+        &[(
+            "src/lib.rs",
+            "fn f(hangar: u8) { println!(\"hangar {hangar} {hangar:?} {{hangar}} {other}\"); }\n",
+        )],
+    );
+    let printed = tree.renamed();
+    assert_eq!(
+        tree.read("src/lib.rs"),
+        "fn f(rusterm: u8) { println!(\"hangar {rusterm} {rusterm:?} {{hangar}} {other}\"); }\n"
+    );
+    assert!(
+        printed.contains("src/lib.rs:1: string"),
+        "each changed string is printed: {printed}"
+    );
+}
+
+#[test]
+fn braces_around_a_name_that_is_no_variable_stay() {
+    let text = "const URL: &str = \"https://x/{hangar}\";\n";
+    becomes("braces", "src/lib.rs", text, text);
+}
+
+#[test]
+fn the_path_of_a_renamed_test_in_a_string_follows_it() {
+    becomes(
+        "testpath",
+        "src/lib.rs",
+        "fn a_worker_of_hangard() { run(\"tests::a_worker_of_hangard\", \"a::hangar_other\"); }\n",
+        "fn a_worker_of_rustermd() { run(\"tests::a_worker_of_rustermd\", \"a::hangar_other\"); }\n",
+    );
+}
+
+#[test]
+fn comments_change_words_and_keep_values() {
+    becomes(
+        "comments",
+        "src/lib.rs",
+        "//! Hangar starts hangard, and hangar waits. See [`Hangar`] and `is_hangar_shims`.\n\
+         /* Hangar's /* hangard */ */\n\
+         // `hangar tty`, HANGAR_SOCKET, /tmp/hangar-ctl-<uid>.sock, Hangar.app, `hangar_open_tab`, hangar-preview\n\
+         // Hangar 0.6.2, hangard 0.3.0, an old hangard and an old Hangar stay.\n\
+         // https://github.com/chrischeng-c4/hangar/issues/1\n\
+         fn is_hangar_shims() {}\nstruct Hangar;\n",
+        "//! Rusterm starts rustermd, and rusterm waits. See [`Rusterm`] and `is_rusterm_shims`.\n\
+         /* Rusterm's /* rustermd */ */\n\
+         // `hangar tty`, HANGAR_SOCKET, /tmp/hangar-ctl-<uid>.sock, Hangar.app, `hangar_open_tab`, hangar-preview\n\
+         // Hangar 0.6.2, hangard 0.3.0, an old hangard and an old Hangar stay.\n\
+         // https://github.com/chrischeng-c4/hangar/issues/1\n\
+         fn is_rusterm_shims() {}\nstruct Rusterm;\n",
+    );
+}
+
+#[test]
+fn a_file_of_the_old_installation_keeps_the_old_app() {
+    let tree = Tree::new(
+        "old",
+        &[
+            (
+                "tests/move_in.rs",
+                "// Hangar was opened.\nuse hangar::a;\nfn open_hangar() { let hangar = 1; hangar::b(hangar); Refusal::HangarRuns; }\n",
+            ),
+            (
+                "src/cli.rs",
+                "fn f(r: Refusal) { matches!(r, Refusal::HangarRuns); hangar_main(); }\n",
+            ),
+        ],
+    );
+    tree.renamed();
+    assert_eq!(
+        tree.read("tests/move_in.rs"),
+        "// Hangar was opened.\nuse rusterm::a;\nfn open_hangar() { let hangar = 1; rusterm::b(hangar); Refusal::HangarRuns; }\n"
+    );
+    assert_eq!(
+        tree.read("src/cli.rs"),
+        "fn f(r: Refusal) { matches!(r, Refusal::HangarRuns); rusterm_main(); }\n"
+    );
+}
+
+#[test]
+fn the_window_in_a_file_of_the_move_changes() {
+    becomes(
+        "window",
+        "src/move_view.rs",
+        "use crate::Hangar;\nfn show(hangar: &mut Hangar) { hangar.old_hangard(); }\n",
+        "use crate::Rusterm;\nfn show(rusterm: &mut Rusterm) { rusterm.old_hangard(); }\n",
+    );
+}
+
+#[test]
+fn a_field_that_is_written_to_a_file_is_refused() {
+    let tree = Tree::new(
+        "serde",
+        &[(
+            "src/store.rs",
+            "#[derive(Clone, Serialize)]\nstruct Saved { hangard: u32 }\n",
+        )],
+    );
+    tree.refused("src/store.rs", "hangard");
+}
+
+#[test]
+fn a_new_name_that_exists_already_is_refused() {
+    let tree = Tree::new(
+        "taken",
+        &[
+            ("src/a.rs", "struct Hangar;\n"),
+            ("src/b.rs", "fn f() { let rusterm = 1; let hangar = 2; }\n"),
+        ],
+    );
+    tree.refused("src/b.rs", "rusterm");
+    assert_eq!(tree.read("src/a.rs"), "struct Hangar;\n");
+}
+
+#[test]
+fn the_package_changes_and_the_program_keeps_its_name() {
+    let tree = Tree::new("cargo", &[("tests/hangar_ui.rs", "use hangar::x;\n")]);
+    tree.renamed();
+    let manifest = tree.read("Cargo.toml");
+    assert!(manifest.starts_with(
+        "[package]\nname = \"rusterm\"\nversion = \"0.6.2\"\n\n\
+         # The program gets its new name in Rename 9 (docs/rename.md).\n\
+         [[bin]]\nname = \"hangar\"\npath = \"src/main.rs\"\n\n[dependencies]\n"
+    ));
+    // Cargo keeps the packages in the order of their names.
+    let lock = tree.read("Cargo.lock");
+    assert!(!lock.contains("hangar"), "{lock}");
+    assert!(
+        lock.find("\"libc\"") < lock.find("\"rusterm\""),
+        "the lock file is not sorted: {lock}"
+    );
+    assert!(lock.starts_with("# Generated\nversion = 4\n\n[[package]]\nname = \"alpha\""));
+    assert!(!tree.0.join("tests/hangar_ui.rs").exists());
+    assert_eq!(tree.read("tests/rusterm_ui.rs"), "use rusterm::x;\n");
+}
+
+#[test]
+fn a_second_run_changes_nothing() {
+    let tree = Tree::new(
+        "twice",
+        &[
+            ("src/lib.rs", "// Hangar\nstruct Hangar; // `hangar tab`\n"),
+            ("src/move_in.rs", "// Hangar\nfn open_hangar() {}\n"),
+        ],
+    );
+    tree.renamed();
+    let once: Vec<String> = ["src/lib.rs", "src/move_in.rs", "Cargo.toml", "Cargo.lock"]
+        .map(|name| tree.read(name))
+        .to_vec();
+    tree.renamed();
+    let twice: Vec<String> = ["src/lib.rs", "src/move_in.rs", "Cargo.toml", "Cargo.lock"]
+        .map(|name| tree.read(name))
+        .to_vec();
+    assert_eq!(once, twice);
+}
+
+#[test]
+fn lifetimes_characters_and_raw_names_are_read_right() {
+    becomes(
+        "tokens",
+        "src/lib.rs",
+        "fn f<'a>(x: &'a str) -> char { let _ = ('\\'', b'\"', '\\u{1F600}', br##\"hangar \"# \"##); hangar(x) }\n",
+        "fn f<'a>(x: &'a str) -> char { let _ = ('\\'', b'\"', '\\u{1F600}', br##\"hangar \"# \"##); rusterm(x) }\n",
+    );
+}
