@@ -19,7 +19,7 @@ Each artboard is on a page whose name gives its state. The state follows `main`,
 | State | Pages | What is on them |
 |---|---|---|
 | **Current** | `Current: …`, one per area (Main window, Dialogs, Shell states, Telemetry and agents, Profiles, App lifecycle) | What `main` shows |
-| **Next** | `Next <version>: <epic>`, for example `Next 0.7.1: Rename to Rusterm` | Screens that are not built on `main` yet: approved, or waiting for approval |
+| **Next** | `Next <version>: <epic>`, for example `Next 0.7.1: Rename to Rusterm`. Without a planned version: `Next: <subject> (<issues>)`, for example `Next: Terminal links (#116, #117)` | Screens that are not built on `main` yet: approved, or waiting for approval |
 | **Archive** | `Archive` | Screens that were replaced, removed or never built. The title gives the reason, for example `(archived: removed in #62, last in 0.4.0)` or `(archived: never built, replaced by a button in App settings, #127)` |
 
 `Explorations` holds comparisons that were never meant as a screen.
@@ -28,6 +28,8 @@ Rules:
 
 - A new screen starts on a Next page, with `(waiting for approval)` at the end of its title. When the user approves it (step 3 of `AGENTS.md`), that mark is removed.
 - The pull request that builds a screen moves its artboard from Next to the Current page of its area, and the artboard it replaces to Archive. The pull request says so, with the canvas version id after the move.
+- An artboard that is built only in part stays on Next until all of it is on `main`. Today this is `Terminal-links`: only its bar for a failed opening is built.
+- When a built screen differs from its artboard in details, the artboard stays on Current and an issue lists the difference. The known ones are in #191. They are drawn again before the next snapshot.
 - An approved screen that is dropped before it is built goes to Archive as `never built`, with the reason.
 - An artboard is never deleted. A moved one keeps its link.
 - No two artboards on one page overlap.
@@ -37,7 +39,7 @@ Rules:
 
 A release that changes nothing on the screen skips these steps and says so in its notes. Because the pull requests already moved their artboards, Current shows the release when its tag is set on `main`.
 
-1. Check that Current matches the tag: no built screen is left on a Next page, and no Current artboard shows something that the release does not have.
+1. Check that Current matches the tag: no built screen is left on a Next page, no Current artboard shows something that the release does not have, and no issue about such a difference (now #191) is open.
 2. Write the canvas version id in the release notes: `Design: Rusterm Design, version <id>`. `get_artifact` gives it.
 3. Read the source of every Current artboard and `project/canvas.json` from the canvas, and commit them under `design/<tag>/`, for example `design/v0.7.1/`, with their paths unchanged. This is the snapshot: the `.dc.html` files are the exact screens, and a diff between two tags shows what changed. They need the Claude Design runtime to render, so they are not previews.
 4. Optional: export the Current pages as PNG with Share › Export in the canvas, by hand, and add them to the same folder.
