@@ -157,7 +157,7 @@ The app writes **no** setting, hook or shell file of Claude Code, Codex, agy or 
 | `scripts/*.sh`, `scripts/hive-preview`, `scripts/rush-migrate.py`, CI job, `rush.pair` | new names | `rush.pair` must be v0.7.1 |
 | Signing identity `Hangar Local Signing` | **proposal: keep** | It also signs rush. A new certificate would change the signature of rush and lose its grants too. Nobody sees the name except in the keychain |
 | `README.md`, `AGENTS.md`, `docs/`, `skills/hangar/` | new names, `skills/rusterm/` | The history stays: closed issues, tags, commit messages |
-| `design/*.html`, canvas "Hangar Design" | canvas title "Rusterm Design" | The link stays. Old artboards are not rewritten |
+| `design/*.html`, canvas "Hangar Design" | canvas title "Rusterm Design" | The link stays. Old artboards are not rewritten. The title was set early, on 2026-12-21 (#189); the documents still change in 10 |
 | Repository address | `chrischeng-c4/rusterm` | By the user at the release. GitHub redirects the old address as long as no new repository takes the name |
 
 A test keeps the rename complete: it searches all tracked files for the old name and fails outside a short list (the reader of an old installation, this document, the history).
