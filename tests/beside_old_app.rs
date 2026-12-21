@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -169,8 +170,37 @@ fn old_home(scratch: &Scratch, rush: &str) {
 }
 
 /// The output of `command`, which has to end within `limit`.
-fn within(mut command: Command, _limit: Duration, _folder: &Path) -> Output {
-    command.output().unwrap()
+/// What it says goes into files of `folder`, so that no pipe can fill up.
+fn within(mut command: Command, limit: Duration, folder: &Path) -> Output {
+    let (out, err) = (folder.join("within.out"), folder.join("within.err"));
+    let mut child = command
+        // A group of its own: what it started ends with it.
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&out).unwrap())
+        .stderr(fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Output {
+                status,
+                stdout: fs::read(&out).unwrap(),
+                stderr: fs::read(&err).unwrap(),
+            };
+        }
+        if Instant::now() >= end {
+            // SAFETY: the group is the one that was just made for this child.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            panic!(
+                "{command:?} did not end within {limit:?}: {}",
+                String::from_utf8_lossy(&fs::read(&err).unwrap())
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -190,7 +220,8 @@ fn install(scratch: &Scratch, channel: &str) -> Output {
     if !program.exists() {
         fs::copy(env!("CARGO_BIN_EXE_rusterm"), program).unwrap();
     }
-    Command::new("/bin/bash")
+    let mut command = Command::new("/bin/bash");
+    command
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/bundle-app.sh"))
         .args([channel, "--skip-build"])
         .env("HOME", &scratch.0)
@@ -199,9 +230,8 @@ fn install(scratch: &Scratch, channel: &str) -> Output {
         .env("RUSTERM_SIGN_IDENTITY", "no-such-identity-for-a-test")
         // The Mac must not learn of an app in a temporary folder.
         .env("RUSTERM_LSREGISTER", "/usr/bin/true")
-        .env_remove("RUSH_SHA")
-        .output()
-        .unwrap()
+        .env_remove("RUSH_SHA");
+    within(command, Duration::from_secs(120), &target)
 }
 
 #[test]

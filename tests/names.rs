@@ -189,8 +189,14 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/rush_bridge.rs", "\"/tmp/hangar-rush-501\","),
     ("src/rush_bridge.rs", "/Users/a/work/hangar/rush"),
     // Models a tab of the old app and an installation of it, beside Rusterm.
-    ("tests/beside_old_app.rs", "Support/hangar"),
-    ("tests/beside_old_app.rs", "HANGAR_"),
+    ("tests/beside_old_app.rs", "Support/hangar/rush"),
+    ("tests/beside_old_app.rs", "contains(\"Support/hangar\")"),
+    ("tests/beside_old_app.rs", "\"HANGAR_SESSION_ID\""),
+    ("tests/beside_old_app.rs", "\"HANGAR_SOCKET\""),
+    ("tests/beside_old_app.rs", "\"HANGAR_WORKSPACE\""),
+    ("tests/beside_old_app.rs", "\"HANGAR_AGENT_BRIEF\""),
+    ("tests/beside_old_app.rs", "\"HANGAR_ANYTHING_ELSE\""),
+    ("tests/beside_old_app.rs", "starts_with(\"HANGAR_\")"),
     (
         "tests/beside_old_app.rs",
         "(\"Hangar\", \"hangar\"), (\"Hangar Preview\", \"hangar-preview\")",
