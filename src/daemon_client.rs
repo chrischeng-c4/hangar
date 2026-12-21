@@ -1,4 +1,4 @@
-//! Client & [`SessionTransport`] implementation for connecting `Hangar.app`
+//! Client & [`SessionTransport`] implementation for connecting `Rusterm.app`
 //! (or CLI subcommands) to a running `rustermd` daemon over UDS.
 //!
 //! Dropping [`DaemonSessionTransport`] or [`DaemonClient`] closes only the UDS
@@ -40,7 +40,7 @@ const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
 
 /// The connect error of [`DaemonClient::connect_or_spawn`] while the previous
-/// hangard is stopping.
+/// rustermd is stopping.
 const STILL_STOPPING: &str = concat!(crate::names::daemon!(), " is still stopping");
 
 // A rustermd that is stopping accepts no connection, so from outside it looks
@@ -376,7 +376,7 @@ impl DaemonClient {
     }
 
     /// Connects to `rustermd` at `socket_path`, spawning a detached background
-    /// `hangar daemon serve --socket <socket_path>` process if none is running.
+    /// `rusterm daemon serve --socket <socket_path>` process if none is running.
     pub fn connect_or_spawn(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref();
         if still_ending(socket_path) {
@@ -724,7 +724,7 @@ impl DaemonClient {
         self.optional(DaemonRequest::ClearScrollback { id })
     }
 
-    /// A request that an earlier `hangard` of this protocol does not have.
+    /// A request that an earlier `rustermd` of this protocol does not have.
     fn optional(&self, request: DaemonRequest) -> io::Result<bool> {
         match self.request(request)? {
             DaemonResponse::Error { message } if message.starts_with("invalid request") => {
@@ -873,7 +873,7 @@ impl DaemonClient {
         expect_ok(resp)?;
 
         let handle = thread::Builder::new()
-            .name("hangard-sub".into())
+            .name("rustermd-sub".into())
             .spawn(move || {
                 let mut line = String::new();
                 loop {
@@ -1119,7 +1119,7 @@ impl SessionTransport for DaemonSessionTransport {
         let shared = Arc::clone(&self.searches);
         let id = self.id;
         searches.running = thread::Builder::new()
-            .name("hangar-search".into())
+            .name("rusterm-search".into())
             .spawn(move || run_searches(&client, id, &shared))
             .is_ok();
     }
@@ -1699,7 +1699,7 @@ mod stop_record_tests {
         });
         write_record(&socket, &record(&process, &[])).unwrap();
         ahead(&record_path(&socket));
-        assert!(!still_ending(&socket), "a serving hangard is shut out");
+        assert!(!still_ending(&socket), "a serving rustermd is shut out");
         server.join().unwrap();
         let _ = fs::remove_file(&socket);
         // A program that outlived its rustermd.

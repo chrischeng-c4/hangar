@@ -182,7 +182,7 @@ fn a_tab_of_rustermd_finds_what_a_tab_of_the_window_finds() {
     let local = InProcessTransport::new(Terminal::spawn(sh(script), || {}).expect("terminal"));
     let done = |t: &dyn SessionTransport| t.tail_lines(5).iter().any(|line| line == "DONE");
     until("local output", || done(&local));
-    until("output in hangard", || done(&remote));
+    until("output in rustermd", || done(&remote));
 
     for query in [
         "alpha",

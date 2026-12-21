@@ -343,7 +343,7 @@ fn another_tab_or_workspace_and_a_closed_tab_follow_the_shown_tab() {
 
 #[test]
 fn another_workspace_asks_for_its_own_tab_and_a_shell_there_for_nothing() {
-    let folder = std::env::temp_dir().join(format!("hangar-pages-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("rusterm-pages-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("workspaces.json");
     let tab = serde_json::json!({ "folder": "/" });

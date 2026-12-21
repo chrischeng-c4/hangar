@@ -16,7 +16,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(tag: &str) -> Self {
         let path =
-            std::env::temp_dir().join(format!("hangar-folders-{tag}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-folders-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -43,9 +43,9 @@ fn run(scratch: &Scratch, arguments: &[&str], rusterm: &Path, rush: &Path) -> St
         .arg(script())
         .args(arguments)
         .env("HOME", &scratch.0)
-        .env("HANGAR_TARGET_DIR", rusterm)
+        .env("RUSTERM_TARGET_DIR", rusterm)
         .env("RUSH_TARGET_DIR", rush)
-        .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test")
+        .env("RUSTERM_SIGN_IDENTITY", "no-such-identity-for-a-test")
         .output()
         .unwrap();
     assert!(!output.status.success(), "the script went on");
@@ -56,7 +56,7 @@ fn run(scratch: &Scratch, arguments: &[&str], rusterm: &Path, rush: &Path) -> St
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// The app-only run that stops at the missing program when `hangar` is fine.
+/// The app-only run that stops at the missing program when `rusterm` is fine.
 fn staged(scratch: &Scratch, rusterm: &Path) -> String {
     let stage = scratch.0.join("stage");
     let arguments = ["--skip-build", "--stage-dir", stage.to_str().unwrap()];
@@ -67,7 +67,7 @@ fn staged(scratch: &Scratch, rusterm: &Path) -> String {
 fn a_folder_of_this_user_is_used() {
     let scratch = Scratch::new("own");
     let error = staged(&scratch, &scratch.folder("target", 0o755));
-    assert!(error.contains("built hangar binary missing"), "{error}");
+    assert!(error.contains("built rusterm binary missing"), "{error}");
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn the_system_link_to_tmp_is_followed() {
         std::process::id()
     )));
     let error = staged(&scratch, &scratch.folder("target", 0o755));
-    assert!(error.contains("built hangar binary missing"), "{error}");
+    assert!(error.contains("built rusterm binary missing"), "{error}");
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn a_long_version_report_does_not_end_the_script() {
     let scratch = Scratch::new("pipe");
     scratch.folder("target", 0o755);
     scratch.folder("target/release", 0o755);
-    let program = scratch.0.join("target/release/hangar");
+    let program = scratch.0.join("target/release/rusterm");
     fs::write(
         &program,
         "#!/bin/sh\necho '{}'\nhead -c 300000 /dev/zero | tr '\\0' ' '\n",
@@ -183,10 +183,10 @@ fn a_long_version_report_does_not_end_the_script() {
         .arg(script())
         .args(["--skip-build", "--stage-dir", stage.to_str().unwrap()])
         .env("HOME", &scratch.0)
-        .env("HANGAR_TARGET_DIR", scratch.0.join("target"))
-        .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test")
+        .env("RUSTERM_TARGET_DIR", scratch.0.join("target"))
+        .env("RUSTERM_SIGN_IDENTITY", "no-such-identity-for-a-test")
         .env_remove("RUSH_SHA")
-        .env_remove("HANGAR_RUSH_SHA")
+        .env_remove("RUSTERM_RUSH_SHA")
         .output()
         .unwrap();
     assert!(
@@ -307,9 +307,9 @@ fn the_build_folder_of_rush_is_looked_at_too() {
         .arg(script())
         .env("HOME", &scratch.0)
         .env("RUSH_DIR", scratch.0.join("rush-source"))
-        .env("HANGAR_TARGET_DIR", scratch.folder("target", 0o755))
+        .env("RUSTERM_TARGET_DIR", scratch.folder("target", 0o755))
         .env("RUSH_TARGET_DIR", scratch.folder("rush", 0o755))
-        .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test")
+        .env("RUSTERM_SIGN_IDENTITY", "no-such-identity-for-a-test")
         .output()
         .unwrap();
     let error = String::from_utf8_lossy(&output.stderr);

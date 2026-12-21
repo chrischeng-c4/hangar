@@ -1,6 +1,6 @@
 //! The bar that says a link could not be opened.
 //!
-//! One test only: it sets `HANGAR_OPEN_PROGRAM` for the whole process, to a
+//! One test only: it sets `RUSTERM_OPEN_PROGRAM` for the whole process, to a
 //! script that stands in for `/usr/bin/open`. No browser is opened.
 
 mod support;
@@ -72,7 +72,7 @@ fn a_link_that_cannot_be_opened_is_said_in_a_bar() {
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(dir.join("note.txt"), "x").unwrap();
-    std::env::set_var("HANGAR_OPEN_PROGRAM", &program);
+    std::env::set_var("RUSTERM_OPEN_PROGRAM", &program);
 
     // A found file is named by its resolved path.
     let file = std::fs::canonicalize(dir.join("note.txt")).unwrap();

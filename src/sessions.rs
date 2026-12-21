@@ -183,7 +183,7 @@ pub(crate) struct Sessions {
     telemetry: Sender<TelemetrySnapshot>,
     /// Native macOS host + per-session process-tree metrics sampler.
     sys_metrics: Option<SysMetricsSampler>,
-    /// The `HANGAR_TAB_ID` of each session, for the process rows of its tab.
+    /// The `RUSTERM_TAB_ID` of each session, for the process rows of its tab.
     tab_ids: RefCell<BTreeMap<SessionId, String>>,
     /// Terminal font size applied to newly opened and live sessions.
     font_size: Cell<f32>,
@@ -609,7 +609,7 @@ impl Sessions {
     }
 
     /// Attaches the active local control server so its socket path is injected
-    /// into spawned tabs (`HANGAR_SOCKET`) and cleaned up on drop.
+    /// into spawned tabs (`RUSTERM_SOCKET`) and cleaned up on drop.
     pub fn with_control_server(mut self, server: Option<ControlServer>) -> Self {
         self.control_server = server;
         self
@@ -662,8 +662,8 @@ impl Sessions {
     }
 
     /// Starts a shell, in `folder` if one is given, and returns the tab that
-    /// shows it. Injects `HANGAR_SESSION_ID`, `HANGAR_WORKSPACE` (when known),
-    /// and `HANGAR_SOCKET` (when the control server is active).
+    /// shows it. Injects `RUSTERM_SESSION_ID`, `RUSTERM_WORKSPACE` (when known),
+    /// and `RUSTERM_SOCKET` (when the control server is active).
     #[cfg(test)]
     pub fn open(&self, folder: Option<&Path>, workspace_name: Option<&str>) -> Session {
         self.start_in(
@@ -1331,8 +1331,8 @@ mod tests {
     #[test]
     fn parse_picked_path_strips_newlines_and_trailing_slashes() {
         assert_eq!(
-            parse_picked_path("/Users/me/repos/hangar/\n"),
-            Some(PathBuf::from("/Users/me/repos/hangar"))
+            parse_picked_path("/Users/me/repos/rusterm/\n"),
+            Some(PathBuf::from("/Users/me/repos/rusterm"))
         );
         assert_eq!(
             parse_picked_path("/Users/me/my folder 'a' \"b\"/\r\n"),
@@ -1544,7 +1544,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let claude_dir = base.join("sessions");
         std::fs::create_dir_all(&claude_dir).unwrap();
-        let sock = base.join("hangard.sock");
+        let sock = base.join("rustermd.sock");
         let state = Arc::new(crate::daemon::DaemonState::new());
         let server = crate::daemon::DaemonServer::start_with_state(&sock, Arc::clone(&state))
             .expect("daemon start");
@@ -1696,7 +1696,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let claude_dir = base.join("sessions");
         std::fs::create_dir_all(&claude_dir).unwrap();
-        let sock = base.join("hangard.sock");
+        let sock = base.join("rustermd.sock");
         let state = Arc::new(crate::daemon::DaemonState::new());
         let server = crate::daemon::DaemonServer::start_with_state(&sock, Arc::clone(&state))
             .expect("daemon start");

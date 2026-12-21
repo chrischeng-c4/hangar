@@ -49,7 +49,7 @@ fn each_profile_resumes_its_own_claude_session() {
         texts(w).contains(&line)
     });
     select_work(&mut window);
-    let line = format!("got:\"$HANGAR_CLAUDE\" --resume {work}");
+    let line = format!("got:\"$RUSTERM_CLAUDE\" --resume {work}");
     wait(&mut window, "the Work resume", |w| texts(w).contains(&line));
     drop(window);
     server.state().shutdown();
@@ -93,7 +93,7 @@ fn the_inspector_lists_and_starts_from_the_profiles_own_claude_folder() {
     });
     assert!(!window.runtime().dom().by_id("inspector-resume-1").is_some());
     let command = name_of(&window, "inspector-start-command");
-    assert!(command.starts_with("\"$HANGAR_CLAUDE\""), "{command}");
+    assert!(command.starts_with("\"$RUSTERM_CLAUDE\""), "{command}");
     drop(window);
     server.state().shutdown();
 }

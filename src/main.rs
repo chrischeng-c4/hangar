@@ -29,6 +29,12 @@ fn main() -> ExitCode {
     for name in old_install::inherited(names, &rusterm::names::CURRENT, &rusterm::names::OLD) {
         std::env::remove_var(name);
     }
+    for (name, value) in rusterm::rush_bridge::without_old_tab(|name| std::env::var_os(name)) {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
     if let Some(code) = rusterm::auth::entry() {
         return code;
     }
@@ -135,7 +141,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
             let state = server.state().clone();
             let watch_socket = socket.clone();
             let _watcher = std::thread::Builder::new()
-                .name("hangard-signal".into())
+                .name("rustermd-signal".into())
                 .spawn(move || {
                     while !state.is_shutting_down() {
                         if DAEMON_STOP_SIGNAL.load(Ordering::SeqCst) {
@@ -316,7 +322,7 @@ mod tests {
         assert_eq!(
             at(&[], Some("/Users/a")),
             Some(PathBuf::from(
-                "/Users/a/Library/Application Support/hangar/workspaces.json"
+                "/Users/a/Library/Application Support/rusterm/workspaces.json"
             ))
         );
         assert_eq!(at(&["--sample"], Some("/Users/a")), None);

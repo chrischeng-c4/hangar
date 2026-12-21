@@ -1,4 +1,4 @@
-"""Local protocol fixture for Hangar CI, which has no Rush checkout."""
+"""Local protocol fixture for the CI of Rusterm, which has no Rush checkout."""
 import json
 import os
 from pathlib import Path

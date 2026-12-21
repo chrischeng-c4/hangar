@@ -102,7 +102,7 @@ use surface_platform::Clipboard;
 use weave_desktop::{action, Action, Setup, WeaveApp};
 use weave_reactive::{effect, signal, ReadSignal, WriteSignal};
 
-/// The Hangar Preview bundle installs its real executable as hangar-preview.
+/// The Rusterm Preview bundle installs its real executable as rusterm-preview.
 /// Resolve the executable once so LaunchServices, daemon children and command
 /// symlinks agree on the same storage and IPC namespace, independent of argv[0].
 pub fn instance_name() -> &'static str {
@@ -119,7 +119,7 @@ pub fn instance_name() -> &'static str {
 }
 
 /// The name of the data folder for an executable named `file`. The Hive preview
-/// launcher runs a `hangar` beside the installed one, so it has its own.
+/// launcher runs a `rusterm` beside the installed one, so it has its own.
 fn channel(file: &str, hive_preview: bool) -> &'static str {
     match file {
         crate::names::CLI_PREVIEW => crate::names::CLI_PREVIEW,
@@ -145,7 +145,7 @@ fn instance_socket(path: PathBuf, kind: &str) -> PathBuf {
     }
 }
 
-/// Records which instance created a tab. `HANGAR_SOCKET` can be redirected to
+/// Records which instance created a tab. `RUSTERM_SOCKET` can be redirected to
 /// another instance, where this tab's session ID belongs to someone else.
 pub(crate) fn record_tab_owner(env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>) {
     if let Some(socket) = env
@@ -639,7 +639,7 @@ fn resolved_session_update(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     pub auth_source: AuthSource,
-    /// The id that stays the same across restarts (`HANGAR_TAB_ID`).
+    /// The id that stays the same across restarts (`RUSTERM_TAB_ID`).
     tab_id: String,
     /// The working folder, as shown to the user.
     pub folder: String,
@@ -2874,7 +2874,7 @@ pub struct Launch {
 }
 
 /// Ensures non-fallback `rush` launches pass `-l` when no arguments are given,
-/// so `Hangar.app` launched from Finder/Dock/Spotlight runs `rush`'s developer
+/// so `Rusterm.app` launched from Finder/Dock/Spotlight runs `rush`'s developer
 /// `PATH` bootstrap.
 pub fn ensure_rush_login_arg(launch: &mut Launch) {
     if !launch.fallback
@@ -3108,7 +3108,7 @@ pub fn live_app_after_move(
             path
         }
     });
-    // An old hangard may still be ending its tabs; a short stop is waited out.
+    // An old rustermd may still be ending its tabs; a short stop is waited out.
     let waiting = |wake, socket| {
         daemon_upgrade::still_stopping(
             wake,
@@ -3209,7 +3209,7 @@ pub fn daemon_upgrade_app(
     daemon_upgrade::app(wake, socket_path, file, relaunch)
 }
 
-/// The window that [`live_app_auto_daemon`] shows while the previous hangard is
+/// The window that [`live_app_auto_daemon`] shows while the previous rustermd is
 /// still stopping, with the step that reopens Rusterm and the time limit given
 /// by the caller.
 pub fn still_stopping_app(
@@ -7808,7 +7808,7 @@ mod tests {
         ])
     }
 
-    /// `hangar` with the Inspector open, in a window with room for it.
+    /// `rusterm` with the Inspector open, in a window with room for it.
     fn inspecting(mut rusterm: Rusterm) -> Rusterm {
         rusterm.window = (1280., 800.);
         rusterm.inspector_open = true;
@@ -7817,9 +7817,9 @@ mod tests {
 
     #[test]
     fn the_hive_preview_launcher_has_its_own_data_folder() {
-        assert_eq!(super::channel("hangar", false), "hangar");
-        assert_eq!(super::channel("hangar", true), "hangar-hive");
-        assert_eq!(super::channel("hangar-preview", false), "hangar-preview");
+        assert_eq!(super::channel("rusterm", false), "rusterm");
+        assert_eq!(super::channel("rusterm", true), "rusterm-hive");
+        assert_eq!(super::channel("rusterm-preview", false), "rusterm-preview");
     }
 
     #[test]
@@ -8090,10 +8090,10 @@ mod tests {
         for kind in ["ctl", "pty"] {
             assert_eq!(
                 instance_socket(
-                    format!("/tmp/hangar-preview-{kind}-{uid}.sock").into(),
+                    format!("/tmp/rusterm-preview-{kind}-{uid}.sock").into(),
                     kind
                 ),
-                PathBuf::from(format!("/tmp/hangar-{kind}-{uid}.sock"))
+                PathBuf::from(format!("/tmp/rusterm-{kind}-{uid}.sock"))
             );
             let custom = PathBuf::from("/tmp/private-test.sock");
             assert_eq!(instance_socket(custom.clone(), kind), custom);
@@ -8102,7 +8102,7 @@ mod tests {
 
     #[test]
     fn view_builds_a_runtime() {
-        assert_eq!(runtime(Rusterm::default()).app().title(), "Hangar");
+        assert_eq!(runtime(Rusterm::default()).app().title(), "Rusterm");
         runtime(Rusterm::new(Vec::new()));
     }
 
@@ -9030,7 +9030,7 @@ mod tests {
             sock.clone(),
         );
         let rt = Runtime::new(weave_app).unwrap();
-        assert!(rt.dom().by_id("hangard-badge").is_some());
+        assert!(rt.dom().by_id("rustermd-badge").is_some());
         assert!(rt.dom().by_id("workspace-0").is_some());
         drop(rt);
 
@@ -9330,7 +9330,7 @@ mod tests {
         let mut rt2 = Runtime::new(app(|| {}, rusterm())).unwrap();
         rt2.activate("rename-workspace").unwrap();
         rt2.dispatch(surface_app::Event::Text(
-            "/nonexistent-hangar-folder-xyz".into(),
+            "/nonexistent-rusterm-folder-xyz".into(),
         ))
         .unwrap();
         rt2.activate("workspace-settings-dialog-confirm").unwrap();
@@ -9404,7 +9404,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let file = base.join("workspaces.json");
-        let sock = base.join("hangard.sock");
+        let sock = base.join("rustermd.sock");
         claude_session::set_test_sessions_dir(Some(claude_dir.clone()));
 
         fn shell(bin: PathBuf) -> impl Fn() -> Result<crate::Launch, String> + 'static {

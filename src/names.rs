@@ -7,24 +7,24 @@
 // constant.
 macro_rules! app {
     () => {
-        "Hangar"
+        "Rusterm"
     };
 }
 macro_rules! daemon {
     () => {
-        "hangard"
+        "rustermd"
     };
 }
 /// The program and command. The data folder, the sockets, `~/.<name>` and the
 /// Preview channel are named after it.
 macro_rules! cli {
     () => {
-        "hangar"
+        "rusterm"
     };
 }
 macro_rules! var_prefix {
     () => {
-        "HANGAR_"
+        "RUSTERM_"
     };
 }
 /// An environment variable of this program: `var!("SOCKET")`.
@@ -70,7 +70,7 @@ pub const CURRENT: Names = Names {
     keychain_service: KEYCHAIN_SERVICE,
 };
 
-/// The names after the rename (docs/rename.md). Not used yet.
+/// The names since the rename (docs/rename.md).
 pub const NEW: Names = Names {
     app: "Rusterm",
     daemon: "rustermd",
@@ -81,8 +81,7 @@ pub const NEW: Names = Names {
 };
 
 /// The names of the installation that the rename replaces. They stay when
-/// [`CURRENT`] changes. While both are equal, there is no old installation.
-/// Not used yet.
+/// [`CURRENT`] changes. If both were equal, there would be no old installation.
 pub const OLD: Names = Names {
     app: "Hangar",
     daemon: "hangard",
@@ -97,13 +96,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_rename_has_happened_and_the_new_names_are_those_of_the_design() {
-        assert_eq!(CURRENT, OLD);
-        assert_ne!(CURRENT, NEW);
+    fn this_build_has_the_names_of_the_design_and_knows_the_old_ones() {
+        assert_eq!(CURRENT, NEW);
+        assert_ne!(CURRENT, OLD);
         assert_eq!(NEW.cli, "rusterm");
-        assert_eq!(var!("SOCKET"), "HANGAR_SOCKET");
-        assert_eq!(APP_PREVIEW, "Hangar Preview");
-        assert_eq!(HOME_DIR, ".hangar");
-        assert_eq!(BUNDLE_ID_PREVIEW, "com.faberline.hangar.preview");
+        assert_eq!(OLD.cli, "hangar");
+        assert_eq!(var!("SOCKET"), "RUSTERM_SOCKET");
+        assert_eq!(APP_PREVIEW, "Rusterm Preview");
+        assert_eq!(HOME_DIR, ".rusterm");
+        assert_eq!(BUNDLE_ID_PREVIEW, "com.faberline.rusterm.preview");
     }
 }

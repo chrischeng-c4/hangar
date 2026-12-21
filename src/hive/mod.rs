@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Hive has not been released. Nothing is shown, stored or scheduled unless
-/// the process was started with `HANGAR_HIVE=1`, as scripts/hive-preview does.
+/// the process was started with `RUSTERM_HIVE=1`, as scripts/hive-preview does.
 pub(crate) fn enabled() -> bool {
     std::env::var_os(crate::names::var!("HIVE")).is_some_and(|v| v == "1")
 }

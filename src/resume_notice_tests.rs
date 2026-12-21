@@ -70,7 +70,7 @@ fn a_job_of_a_profile_names_its_folder() {
     let home = Home::new();
     // The job runs in the old folder of the profile, or in the default one.
     for (folder, shown) in [
-        (".hangar", format!("~/.hangar/profiles/{PROFILE}/claude")),
+        (".rusterm", format!("~/.rusterm/profiles/{PROFILE}/claude")),
         (".rusterm", format!("~/.rusterm/profiles/{PROFILE}/claude")),
         ("default", "~/.claude".to_owned()),
     ] {
@@ -124,7 +124,7 @@ fn an_unknown_conversation_names_the_command_and_the_risk() {
         )
     );
     let broken = r#"{"type":"continued-in"}"#.to_owned();
-    home.write(".hangar", "x", &[said("user"), broken]);
+    home.write(".rusterm", "x", &[said("user"), broken]);
     assert_eq!(
         notice_of(&home, PROFILE, "x").command,
         Some(format!(
@@ -192,7 +192,7 @@ fn the_copied_line_reaches_claude_with_the_whole_folder() {
         fs::set_permissions(&claude, mode).unwrap();
         // The special part is below the home folder, and above it.
         for config in [
-            home.join(".hangar/profiles/p/claude"),
+            home.join(".rusterm/profiles/p/claude"),
             home.join("it's a b/claude"),
         ] {
             let state = State::Job {
@@ -596,7 +596,7 @@ fn a_command_is_copied_as_it_is_shown() {
 #[test]
 fn a_long_command_wraps() {
     let home = PathBuf::from("/h");
-    let config = home.join(format!(".hangar/profiles/{PROFILE}/claude"));
+    let config = home.join(format!(".rusterm/profiles/{PROFILE}/claude"));
     let job = State::Job {
         job: "0123abcd-0123-4567-89ab-0123456789ab".into(),
         config,

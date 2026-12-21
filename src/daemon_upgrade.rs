@@ -655,7 +655,7 @@ fn view(
     .children(children)
 }
 
-/// The window while the previous hangard, or a program of its tabs, is still
+/// The window while the previous rustermd, or a program of its tabs, is still
 /// ending. It opens no tab; when they have ended it opens Rusterm again. After
 /// `limit` it says what to do.
 pub(crate) fn still_stopping(
@@ -1011,7 +1011,7 @@ mod tests {
                 left[0].clone()
             }
         });
-        let socket = std::env::temp_dir().join("hangar-no-such-hangard.sock");
+        let socket = std::env::temp_dir().join("rusterm-no-such-rustermd.sock");
         let harness = Harness::open(1280., 800., move |wake| {
             app_with(
                 move || wake.wake(),
@@ -1093,7 +1093,7 @@ mod tests {
         until(&mut harness, |h| !text_of(h).contains("Checking Claude"));
         press(&mut harness, "upgrade-dialog-confirm");
         until(&mut harness, |h| {
-            text_of(h).contains("Hangar could not save the tabs")
+            text_of(h).contains("Rusterm could not save the tabs")
         });
         assert!(!reopened.get());
         press(&mut harness, "upgrade-dialog-confirm");
@@ -1105,7 +1105,7 @@ mod tests {
         let (mut harness, reopened) = screen(vec![Err("no".to_owned())]);
         press(&mut harness, "upgrade-stop");
         until(&mut harness, |h| {
-            text_of(h).contains("Hangar could not check the Claude conversations.")
+            text_of(h).contains("Rusterm could not check the Claude conversations.")
         });
         assert!(!reopened.get());
         press(&mut harness, "upgrade-dialog-confirm");
@@ -1147,7 +1147,7 @@ mod stop_tests {
             window.draw();
         }
         window.draw();
-        assert!(!window.runtime_mut().take_close(), "nothing opens Hangar");
+        assert!(!window.runtime_mut().take_close(), "nothing opens Rusterm");
         assert!(!claim.exists(), "no other window can take over");
         window.runtime_mut().activate("stopping-again").unwrap();
         window.draw();

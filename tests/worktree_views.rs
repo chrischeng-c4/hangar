@@ -14,10 +14,10 @@ fn git(dir: &Path, args: &[&str]) {
         .arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_AUTHOR_NAME", "Hangar Test")
-        .env("GIT_AUTHOR_EMAIL", "test@hangar.local")
-        .env("GIT_COMMITTER_NAME", "Hangar Test")
-        .env("GIT_COMMITTER_EMAIL", "test@hangar.local")
+        .env("GIT_AUTHOR_NAME", "Rusterm Test")
+        .env("GIT_AUTHOR_EMAIL", "test@rusterm.local")
+        .env("GIT_COMMITTER_NAME", "Rusterm Test")
+        .env("GIT_COMMITTER_EMAIL", "test@rusterm.local")
         .status()
         .expect("run git");
     assert!(status.success(), "git {args:?} failed");

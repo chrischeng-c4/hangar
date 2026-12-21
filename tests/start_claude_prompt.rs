@@ -39,7 +39,7 @@ fn start(test: &str, script: &str) -> Shell {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let log = std::env::temp_dir().join(format!(
-        "hangar-prompt-{test}-{next}-{}",
+        "rusterm-prompt-{test}-{next}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&log);

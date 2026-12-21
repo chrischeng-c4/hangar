@@ -218,7 +218,7 @@ fn it_waits_for_a_daemon_that_is_slow_to_stop_and_says_so() {
     click(&mut window, "upgrade-stop");
     confirm_stop(&mut window);
     let until = Instant::now() + Duration::from_secs(20);
-    while !texts(&window).contains("Stopping hangard") {
+    while !texts(&window).contains("Stopping rustermd") {
         assert!(Instant::now() < until, "{}", texts(&window));
         window.take_wake(Duration::from_millis(20));
         window.draw();
@@ -261,7 +261,7 @@ fn a_rustermd_that_does_not_answer_the_greeting_is_never_replaced_by_local_shell
     });
     window.draw();
     let shown = texts(&window);
-    assert!(shown.contains("Hangar cannot reach hangard"), "{shown}");
+    assert!(shown.contains("Rusterm cannot reach rustermd"), "{shown}");
     assert_eq!(started.load(Ordering::SeqCst), 0);
 }
 
@@ -284,7 +284,7 @@ fn it_invents_no_number_that_the_old_daemon_did_not_give() {
     // The stop fails: it says so and does not reopen.
     confirm_stop(&mut window);
     let until = Instant::now() + Duration::from_secs(20);
-    while !texts(&window).contains("Could not stop hangard") {
+    while !texts(&window).contains("Could not stop rustermd") {
         assert!(Instant::now() < until, "{}", texts(&window));
         window.take_wake(Duration::from_millis(20));
         window.draw();
@@ -304,7 +304,7 @@ fn a_socket_that_turns_into_a_link_is_reported_at_once() {
     click(&mut window, "upgrade-stop");
     confirm_stop(&mut window);
     let started = Instant::now();
-    while !texts(&window).contains("Could not stop hangard") {
+    while !texts(&window).contains("Could not stop rustermd") {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "{}",

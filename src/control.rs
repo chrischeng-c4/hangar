@@ -1,7 +1,7 @@
 //! Local Unix-domain-socket control plane for Rusterm.
 //!
 //! Wire protocol: newline-delimited JSON over a `0600` Unix domain socket
-//! (default `/tmp/hangar-ctl-<euid>.sock`, overridable via `HANGAR_SOCKET` on
+//! (default `/tmp/rusterm-ctl-<euid>.sock`, overridable via `RUSTERM_SOCKET` on
 //! the client side).
 //!
 //! - Request:  `{"id":1,"method":"workspace.list","params":{}}\n`
@@ -34,14 +34,14 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_ACTIVE_CLIENTS: usize = 32;
 
 /// Default control socket path for the current effective user:
-/// `/tmp/hangar-ctl-<euid>.sock`.
+/// `/tmp/rusterm-ctl-<euid>.sock`.
 pub fn default_socket_path() -> PathBuf {
     // SAFETY: `geteuid` is always safe and has no preconditions.
     let uid = unsafe { libc::geteuid() };
     PathBuf::from(format!("/tmp/{}-ctl-{uid}.sock", crate::instance_name()))
 }
 
-/// Client-side socket path: `HANGAR_SOCKET` if set and non-empty, otherwise
+/// Client-side socket path: `RUSTERM_SOCKET` if set and non-empty, otherwise
 /// [`default_socket_path`].
 pub fn client_socket_path() -> PathBuf {
     crate::transport::default_control_socket_path()
@@ -167,7 +167,7 @@ impl ControlServer {
 
         let accept_shutdown = Arc::clone(&shutdown);
         let thread = thread::Builder::new()
-            .name("hangar-ctl-accept".to_owned())
+            .name("rusterm-ctl-accept".to_owned())
             .spawn(move || {
                 accept_loop(
                     listener,
@@ -307,7 +307,7 @@ fn accept_loop(
                     let active = Arc::clone(active_clients);
                     active.fetch_add(1, Ordering::AcqRel);
                     let spawned = thread::Builder::new()
-                        .name("hangar-ctl-client".to_owned())
+                        .name("rusterm-ctl-client".to_owned())
                         .spawn(move || {
                             struct ActiveGuard(Arc<AtomicUsize>);
                             impl Drop for ActiveGuard {
@@ -625,7 +625,7 @@ mod tests {
     fn temp_sock(label: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(format!(
-            "/tmp/hangar-ctl-test-{label}-{}-{n}.sock",
+            "/tmp/rusterm-ctl-test-{label}-{}-{n}.sock",
             std::process::id()
         ));
         let _ = fs::remove_file(&path);
@@ -637,7 +637,7 @@ mod tests {
         let p = default_socket_path();
         // SAFETY: always safe.
         let uid = unsafe { libc::geteuid() };
-        assert_eq!(p, PathBuf::from(format!("/tmp/hangar-ctl-{uid}.sock")));
+        assert_eq!(p, PathBuf::from(format!("/tmp/rusterm-ctl-{uid}.sock")));
     }
 
     #[test]

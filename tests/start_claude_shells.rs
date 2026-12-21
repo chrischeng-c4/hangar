@@ -11,7 +11,7 @@ use rusterm::start_claude::start_line;
 use rusterm::terminal::{Prompt, SpawnOptions, Terminal};
 
 const NAMES: &[&str] = &[
-    "hangar:issue-74",
+    "rusterm:issue-74",
     "it's $HOME",
     "a; touch PWNED",
     "`touch PWNED`",
@@ -25,7 +25,7 @@ const NAMES: &[&str] = &[
 ];
 
 fn stub(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hangar-claude-{label}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rusterm-claude-{label}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let claude = dir.join("claude");

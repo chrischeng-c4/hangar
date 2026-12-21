@@ -32,7 +32,7 @@ MAY_DIFFER = {
 FILE_PARTS = {"profile", "filter", "selected", "workspaces", "workspace_sort"}
 TAB_PARTS = {"tab_id", "claude_session_id", "waiting_claude_session_id",
              "session_name", "former_name"}
-DEFAULT_PROFILE = {"id": "default", "name": "Default"}
+DEFAULT_PROFILE = {"id": "default", "name": "Default", "configured": True}
 
 differences = []
 

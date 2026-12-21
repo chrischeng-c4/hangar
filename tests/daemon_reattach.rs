@@ -4,7 +4,7 @@
 //! `2fd783aba7f2439891285dff2286e494`).
 //!
 //! Every test uses an isolated temporary socket path and NEVER touches the
-//! user's live `/tmp/hangar-pty-<uid>.sock`.
+//! user's live `/tmp/rusterm-pty-<uid>.sock`.
 
 mod support;
 
@@ -115,8 +115,8 @@ fn wait_harness_sees(harness: &mut Harness, session_id: u64, needle: &str) {
 
 #[test]
 fn resolve_pty_socket_path_honors_env_override_and_defaults_to_uid_path() {
-    let custom = resolve_pty_socket_path(Some(OsStr::new("/tmp/custom-hangar-pty.sock")));
-    assert_eq!(custom, PathBuf::from("/tmp/custom-hangar-pty.sock"));
+    let custom = resolve_pty_socket_path(Some(OsStr::new("/tmp/custom-rusterm-pty.sock")));
+    assert_eq!(custom, PathBuf::from("/tmp/custom-rusterm-pty.sock"));
 
     let empty = resolve_pty_socket_path(Some(OsStr::new("")));
     let default = resolve_pty_socket_path(None);
@@ -126,7 +126,7 @@ fn resolve_pty_socket_path_honors_env_override_and_defaults_to_uid_path() {
     let uid = unsafe { libc::geteuid() };
     assert_eq!(
         default,
-        PathBuf::from(format!("/tmp/hangar-pty-{uid}.sock"))
+        PathBuf::from(format!("/tmp/rusterm-pty-{uid}.sock"))
     );
 }
 
@@ -455,14 +455,14 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
         wait_harness_sees(&mut h1, 0, "persisted-scrollback");
         wait_harness_sees(&mut h1, 0, "pid:");
 
-        // Header shows subtle `hangard • live` indicator.
+        // Header shows subtle `rustermd • live` indicator.
         assert!(
-            h1.runtime().dom().by_id("hangard-badge").is_some(),
-            "daemon-backed GUI must display hangard • live badge"
+            h1.runtime().dom().by_id("rustermd-badge").is_some(),
+            "daemon-backed GUI must display rustermd • live badge"
         );
         assert!(
-            dom_texts(&h1).contains("hangard"),
-            "hangard badge text missing"
+            dom_texts(&h1).contains("rustermd"),
+            "rustermd badge text missing"
         );
 
         let grid0 = h1
@@ -483,7 +483,7 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
         h1.draw();
         let dialog_text = dom_texts(&h1);
         assert!(h1.runtime().dom().by_id("quit-dialog").is_some());
-        assert!(dialog_text.contains("離開 Hangar？"), "{dialog_text}");
+        assert!(dialog_text.contains("離開 Rusterm？"), "{dialog_text}");
         assert!(dialog_text.contains("取消"), "{dialog_text}");
         assert!(dialog_text.contains("全部停止並離開"), "{dialog_text}");
         assert!(
@@ -516,7 +516,7 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
     std::thread::sleep(Duration::from_millis(120));
     assert!(
         alive(&pid_str),
-        "GUI detach must keep session PID {pid_str} running in hangard"
+        "GUI detach must keep session PID {pid_str} running in rustermd"
     );
 
     // GUI 2 starts fresh against the same daemon socket and seamlessly re-attaches!
@@ -571,9 +571,9 @@ fn gui_reattaches_to_live_daemon_and_quit_dialog_detach_vs_stop_all() {
 #[test]
 fn daemon_cli_serve_status_stop_lifecycle() {
     let sock = isolated_socket("cli");
-    let bin = env!("CARGO_BIN_EXE_hangar");
+    let bin = env!("CARGO_BIN_EXE_rusterm");
 
-    // Start `hangar daemon serve --socket <sock>` in a child process.
+    // Start `rusterm daemon serve --socket <sock>` in a child process.
     let mut child = std::process::Command::new(bin)
         .args(["daemon", "serve", "--socket"])
         .arg(&sock)
@@ -581,7 +581,7 @@ fn daemon_cli_serve_status_stop_lifecycle() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("spawn hangar daemon serve");
+        .expect("spawn rusterm daemon serve");
 
     let deadline = Instant::now() + PATIENCE;
     let status_out = loop {
@@ -589,38 +589,38 @@ fn daemon_cli_serve_status_stop_lifecycle() {
             .args(["daemon", "status", "--socket"])
             .arg(&sock)
             .output()
-            .expect("run hangar daemon status");
+            .expect("run rusterm daemon status");
         if out.status.success() {
             break out;
         }
         assert!(
             Instant::now() < deadline,
-            "hangar daemon status never succeeded; stderr={}",
+            "rusterm daemon status never succeeded; stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
         std::thread::sleep(Duration::from_millis(25));
     };
     let stdout = String::from_utf8_lossy(&status_out.stdout);
     assert!(
-        stdout.contains("hangard running")
+        stdout.contains("rustermd running")
             && stdout.contains(&format!("protocol={DAEMON_PROTOCOL_VERSION}")),
         "unexpected daemon status output: {stdout}"
     );
 
-    // Stop via `hangar daemon stop --socket <sock>`.
+    // Stop via `rusterm daemon stop --socket <sock>`.
     let stop_out = std::process::Command::new(bin)
         .args(["daemon", "stop", "--socket"])
         .arg(&sock)
         .output()
-        .expect("run hangar daemon stop");
+        .expect("run rusterm daemon stop");
     assert!(
         stop_out.status.success(),
-        "hangar daemon stop failed: {}",
+        "rusterm daemon stop failed: {}",
         String::from_utf8_lossy(&stop_out.stderr)
     );
 
-    let exit = child.wait().expect("wait for hangard child");
-    assert!(exit.success(), "hangard child exited abnormally: {exit}");
+    let exit = child.wait().expect("wait for rustermd child");
+    assert!(exit.success(), "rustermd child exited abnormally: {exit}");
     assert!(!sock.exists(), "socket must be unlinked after stop");
 
     // Status now reports not running (non-zero).
@@ -697,7 +697,7 @@ fn upgraded_cli_can_inspect_and_stop_the_previous_daemon() {
         }
     });
     let run = |op: &str| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_hangar"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", op, "--socket"])
             .arg(&socket)
             .output()

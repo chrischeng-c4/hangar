@@ -129,7 +129,7 @@ fn put(file: &Path, value: &Value) {
 #[test]
 fn a_missing_file_gives_the_default_window_and_is_then_written() {
     let (_scratch, root) = scratch("missing");
-    let file = root.join("hangar/workspaces.json");
+    let file = root.join("rusterm/workspaces.json");
     let mut kept = open(&file);
     assert_eq!(kept.started.get(), 1);
     assert_eq!(kept.window.name("workspace-0"), "home");

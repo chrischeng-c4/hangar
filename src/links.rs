@@ -495,7 +495,7 @@ pub fn open_target(target: &LinkTarget) {
 }
 
 /// The program that opens addresses and files: `/usr/bin/open`, or
-/// `HANGAR_OPEN_PROGRAM` when it is set, as the tests do.
+/// `RUSTERM_OPEN_PROGRAM` when it is set, as the tests do.
 pub(crate) fn open_program() -> PathBuf {
     std::env::var_os(crate::names::var!("OPEN_PROGRAM"))
         .filter(|path| !path.is_empty())
@@ -523,7 +523,7 @@ pub(crate) fn open_with(
         .stderr(Stdio::null());
     // Without a thread nothing is opened; there is no one left to tell.
     let _ = std::thread::Builder::new()
-        .name("hangar-open".to_owned())
+        .name("rusterm-open".to_owned())
         .spawn(move || {
             // Looked at here: it reads the file and asks macOS.
             // The pool frees what macOS hands out on a thread of our own.
@@ -1351,7 +1351,7 @@ mod tests {
 
     fn scratch_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "hangar-links-{name}-{}-{:?}",
+            "rusterm-links-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -1381,11 +1381,11 @@ mod tests {
             ))
         );
 
-        let markdown = "Read [the docs](http://docs.rs/hangar/0.1.0/) now";
+        let markdown = "Read [the docs](http://docs.rs/rusterm/0.1.0/) now";
         let idx = markdown.find("docs.rs").unwrap();
         assert_eq!(
             detect_in_line(markdown, idx, cwd),
-            Some(LinkTarget::Url("http://docs.rs/hangar/0.1.0/".into()))
+            Some(LinkTarget::Url("http://docs.rs/rusterm/0.1.0/".into()))
         );
 
         // Clicking outside the URL returns None.
@@ -1990,7 +1990,7 @@ mod tests {
         let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
             return;
         };
-        let marker = format!(".hangar-link-test-{}", std::process::id());
+        let marker = format!(".rusterm-link-test-{}", std::process::id());
         let file = home.join(&marker);
         // Skip cleanly if sandbox blocks writes to $HOME.
         if std::fs::write(&file, "ok").is_err() {

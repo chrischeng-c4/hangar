@@ -131,9 +131,9 @@ fn handle_initialize(params: Option<&Value>) -> Value {
     json!({
         "protocolVersion": negotiated,
         "instructions": format!(
-            "{}\nUse `hangar_list_workspaces` and `hangar_discover_workspace` to locate repositories. \
-             Check `hangar_list_tabs` and `hangar_tab_status` before opening a new tab with `hangar_open_tab` (focus=false for background). \
-             Both `hangar_send_message` and `hangar_send_input` submit live input by default.{}",
+            "{}\nUse `rusterm_list_workspaces` and `rusterm_discover_workspace` to locate repositories. \
+             Check `rusterm_list_tabs` and `rusterm_tab_status` before opening a new tab with `rusterm_open_tab` (focus=false for background). \
+             Both `rusterm_send_message` and `rusterm_send_input` submit live input by default.{}",
             crate::cli::AGENT_BRIEF,
             if crate::hive::enabled() {
                 concat!("\n", include_str!("../docs/agent-pipeline.md"))
@@ -169,7 +169,7 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
     };
 
     let pipeline = tool_name
-        .strip_prefix("hangar_pipeline_")
+        .strip_prefix("rusterm_pipeline_")
         .filter(|_| crate::hive::enabled());
     let Some(rpc_method) = tool_to_rpc_method(tool_name).or(pipeline) else {
         return jsonrpc_error(
@@ -231,7 +231,7 @@ fn tool_error_result(message: &str) -> Value {
 }
 
 fn format_tool_output(tool_name: &str, result: &Value) -> String {
-    if tool_name == "hangar_read_screen" {
+    if tool_name == "rusterm_read_screen" {
         if let Some(text) = result.get("text").and_then(Value::as_str) {
             return text.to_owned();
         }
@@ -245,44 +245,44 @@ fn format_tool_output(tool_name: &str, result: &Value) -> String {
 
 fn tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
     match tool_name {
-        "hangar_list_profiles" => Some("profile.list"),
-        "hangar_current_profile" => Some("profile.current"),
-        "hangar_select_profile" => Some("profile.select"),
-        "hangar_config_auto_nudge" => Some("config.auto_nudge"),
-        "hangar_list_workspaces" => Some("workspace.list"),
-        "hangar_create_workspace" => Some("workspace.create"),
-        "hangar_update_workspace" => Some("workspace.update"),
-        "hangar_select_workspace" => Some("workspace.select"),
-        "hangar_pin_workspace" => Some("workspace.pin"),
-        "hangar_sort_workspaces" => Some("workspace.sort"),
-        "hangar_discover_workspace" => Some("workspace.discover"),
-        "hangar_list_tabs" => Some("tab.list"),
-        "hangar_open_tab" => Some("tab.open"),
-        "hangar_focus_tab" => Some("tab.focus"),
-        "hangar_pin_tab" => Some("tab.pin"),
-        "hangar_move_tab" => Some("tab.move"),
-        "hangar_sort_tabs" => Some("tab.sort"),
-        "hangar_close_tab" => Some("tab.close"),
-        "hangar_reopen_tab" => Some("tab.reopen"),
-        "hangar_list_closed_tabs" => Some("tab.closed"),
-        "hangar_tab_status" => Some("tab.status"),
-        "hangar_read_screen" => Some("tab.read"),
-        "hangar_send_input" => Some("tab.send"),
-        "hangar_wait_session" => Some("tab.wait"),
-        "hangar_set_tab_auto_nudge" => Some("tab.auto_nudge"),
-        "hangar_send_message" => Some("msg.send"),
-        "hangar_message_history" => Some("msg.history"),
+        "rusterm_list_profiles" => Some("profile.list"),
+        "rusterm_current_profile" => Some("profile.current"),
+        "rusterm_select_profile" => Some("profile.select"),
+        "rusterm_config_auto_nudge" => Some("config.auto_nudge"),
+        "rusterm_list_workspaces" => Some("workspace.list"),
+        "rusterm_create_workspace" => Some("workspace.create"),
+        "rusterm_update_workspace" => Some("workspace.update"),
+        "rusterm_select_workspace" => Some("workspace.select"),
+        "rusterm_pin_workspace" => Some("workspace.pin"),
+        "rusterm_sort_workspaces" => Some("workspace.sort"),
+        "rusterm_discover_workspace" => Some("workspace.discover"),
+        "rusterm_list_tabs" => Some("tab.list"),
+        "rusterm_open_tab" => Some("tab.open"),
+        "rusterm_focus_tab" => Some("tab.focus"),
+        "rusterm_pin_tab" => Some("tab.pin"),
+        "rusterm_move_tab" => Some("tab.move"),
+        "rusterm_sort_tabs" => Some("tab.sort"),
+        "rusterm_close_tab" => Some("tab.close"),
+        "rusterm_reopen_tab" => Some("tab.reopen"),
+        "rusterm_list_closed_tabs" => Some("tab.closed"),
+        "rusterm_tab_status" => Some("tab.status"),
+        "rusterm_read_screen" => Some("tab.read"),
+        "rusterm_send_input" => Some("tab.send"),
+        "rusterm_wait_session" => Some("tab.wait"),
+        "rusterm_set_tab_auto_nudge" => Some("tab.auto_nudge"),
+        "rusterm_send_message" => Some("msg.send"),
+        "rusterm_message_history" => Some("msg.history"),
         _ => None,
     }
 }
 
 fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), String> {
     match tool_name {
-        "hangar_select_profile" => require_string(args, "profile", tool_name)?,
-        "hangar_create_workspace" => {
+        "rusterm_select_profile" => require_string(args, "profile", tool_name)?,
+        "rusterm_create_workspace" => {
             require_string(args, "folder", tool_name)?;
         }
-        "hangar_update_workspace" => {
+        "rusterm_update_workspace" => {
             if let Some(ws) = args.get("workspace") {
                 if !ws.is_null() && !ws.is_string() && ws.as_u64().is_none() {
                     return Err(format!(
@@ -312,10 +312,10 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
                 ));
             }
         }
-        "hangar_select_workspace" => {
+        "rusterm_select_workspace" => {
             require_workspace_selector(args, "workspace", tool_name)?;
         }
-        "hangar_pin_workspace" => {
+        "rusterm_pin_workspace" => {
             require_workspace_selector(args, "workspace", tool_name)?;
             if let Some(pinned) = args.get("pinned") {
                 if !pinned.is_null() && !pinned.is_boolean() {
@@ -323,13 +323,13 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
                 }
             }
         }
-        "hangar_sort_workspaces" => {
+        "rusterm_sort_workspaces" => {
             require_sort_order(args, "order", tool_name)?;
         }
-        "hangar_focus_tab" | "hangar_tab_status" | "hangar_read_screen" => {
+        "rusterm_focus_tab" | "rusterm_tab_status" | "rusterm_read_screen" => {
             require_tab(args, "session_id", tool_name)?;
         }
-        "hangar_close_tab" => {
+        "rusterm_close_tab" => {
             require_tab(args, "session_id", tool_name)?;
             if let Some(force) = args.get("force") {
                 if !force.is_null() && !force.is_boolean() {
@@ -337,7 +337,7 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
                 }
             }
         }
-        "hangar_pin_tab" => {
+        "rusterm_pin_tab" => {
             require_tab(args, "session_id", tool_name)?;
             if let Some(pinned) = args.get("pinned") {
                 if !pinned.is_null() && !pinned.is_boolean() {
@@ -345,7 +345,7 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
                 }
             }
         }
-        "hangar_move_tab" => {
+        "rusterm_move_tab" => {
             require_tab(args, "session_id", tool_name)?;
             let has_delta = match args.get("delta") {
                 None | Some(Value::Null) => false,
@@ -367,7 +367,7 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
                 ));
             }
         }
-        "hangar_sort_tabs" => {
+        "rusterm_sort_tabs" => {
             if let Some(ws) = args.get("workspace") {
                 if !ws.is_null() && !ws.is_string() && ws.as_u64().is_none() {
                     return Err(format!(
@@ -377,14 +377,14 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
             }
             require_sort_order(args, "order", tool_name)?;
         }
-        "hangar_send_input" => {
+        "rusterm_send_input" => {
             require_tab(args, "session_id", tool_name)?;
             require_string(args, "text", tool_name)?;
         }
-        "hangar_set_tab_auto_nudge" => {
+        "rusterm_set_tab_auto_nudge" => {
             require_string(args, "mode", tool_name)?;
         }
-        "hangar_send_message" => {
+        "rusterm_send_message" => {
             require_string(args, "to", tool_name)?;
             require_string(args, "message", tool_name)?;
         }
@@ -481,11 +481,11 @@ fn workspace_selector_schema(description: &str) -> Value {
 /// Returns the JSON Schema definitions for Rusterm MCP tools.
 pub fn tool_definitions() -> Value {
     let mut tools = json!([
-        {"name":"hangar_list_profiles","description":concat!("List ", crate::names::app!(), " profiles visible to the caller."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"hangar_current_profile","description":concat!("Show the calling ", crate::names::app!(), " profile and its default authentication source."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"hangar_select_profile","description":"Select a profile by name or ID from outside a tab.","inputSchema":{"type":"object","properties":{"profile":{"type":"string"}},"required":["profile"],"additionalProperties":false}},
+        {"name":"rusterm_list_profiles","description":concat!("List ", crate::names::app!(), " profiles visible to the caller."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"rusterm_current_profile","description":concat!("Show the calling ", crate::names::app!(), " profile and its default authentication source."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"rusterm_select_profile","description":"Select a profile by name or ID from outside a tab.","inputSchema":{"type":"object","properties":{"profile":{"type":"string"}},"required":["profile"],"additionalProperties":false}},
         {
-            "name": "hangar_list_workspaces",
+            "name": "rusterm_list_workspaces",
             "description": concat!("List all ", crate::names::app!(), " workspaces with their index, name, folder, selection, pinned state, tab sort mode, tab counts, repository kind, and overall workspace sort mode."),
             "inputSchema": {
                 "type": "object",
@@ -494,7 +494,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_create_workspace",
+            "name": "rusterm_create_workspace",
             "description": concat!("Create a new ", crate::names::app!(), " workspace rooted at the specified folder."),
             "inputSchema": {
                 "type": "object",
@@ -518,7 +518,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_update_workspace",
+            "name": "rusterm_update_workspace",
             "description": concat!("Update a ", crate::names::app!(), " workspace's folder and/or display name without disturbing existing running tabs."),
             "inputSchema": {
                 "type": "object",
@@ -538,7 +538,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_select_workspace",
+            "name": "rusterm_select_workspace",
             "description": concat!("Switch the active ", crate::names::app!(), " workspace by exact name or 0-based index."),
             "inputSchema": {
                 "type": "object",
@@ -550,7 +550,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_pin_workspace",
+            "name": "rusterm_pin_workspace",
             "description": concat!("Pin, unpin, or toggle the pinned state of a ", crate::names::app!(), " workspace. Pinned workspaces stay fixed at the top of the sidebar in manual order and cannot be closed until unpinned."),
             "inputSchema": {
                 "type": "object",
@@ -566,7 +566,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_sort_workspaces",
+            "name": "rusterm_sort_workspaces",
             "description": "Set the sidebar sort order for unpinned workspaces ('manual', 'status', 'name', or 'recent'). Pinned workspaces always remain at the top in manual order.",
             "inputSchema": {
                 "type": "object",
@@ -582,7 +582,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_discover_workspace",
+            "name": "rusterm_discover_workspace",
             "description": concat!("Discover the structure of a workspace (single git repo with worktrees, group of child git repos, or plain folder) along with currently open ", crate::names::app!(), " session IDs."),
             "inputSchema": {
                 "type": "object",
@@ -593,7 +593,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_list_tabs",
+            "name": "rusterm_list_tabs",
             "description": "List terminal tabs across all workspaces, or filtered to a specific workspace.",
             "inputSchema": {
                 "type": "object",
@@ -604,7 +604,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_open_tab",
+            "name": "rusterm_open_tab",
             "description": "Open a new terminal tab in a workspace, optionally creating or reusing a sibling git worktree and running an initial command.",
             "inputSchema": {
                 "type": "object",
@@ -644,7 +644,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_focus_tab",
+            "name": "rusterm_focus_tab",
             "description": "Focus a specific terminal tab by its session_id or tab id, switching workspaces if needed.",
             "inputSchema": {
                 "type": "object",
@@ -660,7 +660,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_pin_tab",
+            "name": "rusterm_pin_tab",
             "description": "Pin, unpin, or toggle the pinned state of a terminal tab by its session_id or tab id. Pinned tabs stay fixed on the left of the tab strip and cannot be closed until unpinned.",
             "inputSchema": {
                 "type": "object",
@@ -680,7 +680,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_move_tab",
+            "name": "rusterm_move_tab",
             "description": "Move a terminal tab within its own partition (pinned or unpinned) by a relative delta or target 0-based index. Moving an unpinned tab switches the workspace's tab sort mode to 'manual'.",
             "inputSchema": {
                 "type": "object",
@@ -705,7 +705,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_sort_tabs",
+            "name": "rusterm_sort_tabs",
             "description": "Set the tab sort order ('manual', 'status', 'name', or 'recent') for a workspace's unpinned tabs. Pinned tabs always remain at the left in manual order.",
             "inputSchema": {
                 "type": "object",
@@ -722,8 +722,8 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_close_tab",
-            "description": "Close a specific terminal tab. By default soft-closes it (keeping its PTY alive during the 60s undo grace window for instant revival via hangar_reopen_tab); set force=true to terminate the PTY immediately.",
+            "name": "rusterm_close_tab",
+            "description": "Close a specific terminal tab. By default soft-closes it (keeping its PTY alive during the 60s undo grace window for instant revival via rusterm_reopen_tab); set force=true to terminate the PTY immediately.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -742,7 +742,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_reopen_tab",
+            "name": "rusterm_reopen_tab",
             "description": "Reopen the most recently closed tab across workspaces (LIFO). Revives the live PTY instantaneously if still within the undo grace window, or opens a fresh tab at the original folder and runs 'claude --resume <id>' when a Claude session ID was recorded.",
             "inputSchema": {
                 "type": "object",
@@ -751,7 +751,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_list_closed_tabs",
+            "name": "rusterm_list_closed_tabs",
             "description": "List recently closed tabs available to reopen (most recent first), including workspace, folder, session_name, claude_session_id, waiting_claude_session_id (a conversation that was not resumed because it may still run), whether the live PTY is still parked, and seconds since close.",
             "inputSchema": {
                 "type": "object",
@@ -760,7 +760,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_tab_status",
+            "name": "rusterm_tab_status",
             "description": "Retrieve detailed status information (folder, branch, program, status, session_name, task summary, exit status) for a terminal tab.",
             "inputSchema": {
                 "type": "object",
@@ -776,7 +776,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_read_screen",
+            "name": "rusterm_read_screen",
             "description": "Read the most recent lines of terminal screen/scrollback output from a tab.",
             "inputSchema": {
                 "type": "object",
@@ -798,7 +798,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_send_input",
+            "name": "rusterm_send_input",
             "description": "Send text input to a terminal tab's PTY, optionally pressing Enter or wrapping in bracketed paste sequences.",
             "inputSchema": {
                 "type": "object",
@@ -826,7 +826,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_config_auto_nudge",
+            "name": "rusterm_config_auto_nudge",
             "description": "Read or update the Global (App-level) Auto-Ask Nudge default ('on' or 'off').",
             "inputSchema": {
                 "type": "object",
@@ -841,7 +841,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_set_tab_auto_nudge",
+            "name": "rusterm_set_tab_auto_nudge",
             "description": concat!("Set the per-tab 3-state Auto-Ask Nudge override ('inherit', 'on', or 'off') and sync immediately to ", crate::names::daemon!(), "."),
             "inputSchema": {
                 "type": "object",
@@ -856,7 +856,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_wait_session",
+            "name": "rusterm_wait_session",
             "description": "Get a single status snapshot using a session_id, a tab id or a target selector. This call returns immediately.",
             "inputSchema": {
                 "type": "object",
@@ -869,7 +869,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_send_message",
+            "name": "rusterm_send_message",
             "description": "Immediately submit a labeled message as terminal input to a tab or '@all' in the workspace. Verify the target agent is ready first.",
             "inputSchema": {
                 "type": "object",
@@ -885,7 +885,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "hangar_message_history",
+            "name": "rusterm_message_history",
             "description": concat!("Return recent cross-session messages from ", crate::names::app!(), "'s message history ring buffer."),
             "inputSchema": {
                 "type": "object",

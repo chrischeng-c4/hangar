@@ -15,9 +15,9 @@ use surface_app::{Key, Modifiers, PointerButton, PointerPhase, ScrollInput};
 fn the_terminal_has_the_keyboard_from_the_start() {
     let mut window = Window::sh("read line; echo \"got:$line\"");
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
-    window.type_text("你好 hangar");
+    window.type_text("你好 rusterm");
     window.enter();
-    let grid = window.see("got:你好 hangar");
+    let grid = window.see("got:你好 rusterm");
     assert!(
         grid.text().contains("你好"),
         "a wide character is one character of text"
@@ -94,7 +94,7 @@ fn a_drag_selects_text_that_command_c_copies() {
 
 #[test]
 fn output_during_a_drag_does_not_move_where_it_started() {
-    let go = std::env::temp_dir().join(format!("hangar-drag-{}", std::process::id()));
+    let go = std::env::temp_dir().join(format!("rusterm-drag-{}", std::process::id()));
     let _ = std::fs::remove_file(&go);
     let mut window = Window::sh(&format!(
         "echo 'hello world'; while [ ! -e '{}' ]; do sleep 0.02; done; \
@@ -476,9 +476,9 @@ fn typing_after_a_notice_is_closed_reaches_the_program() {
     });
     window.press("shell-fallback-dismiss");
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
-    window.type_text("hangar");
+    window.type_text("rusterm");
     window.enter();
-    window.see("got:hangar");
+    window.see("got:rusterm");
 }
 
 #[test]
@@ -1285,7 +1285,7 @@ fn command_actions_cancel_a_held_click_if_the_command_changes() {
         if action == "copy" {
             assert_eq!(window.clipboard.get_text(), Ok(Some("echo other".into())));
         } else if action == "tty" {
-            window.see("fresh=<hangar tty -- /bin/sh -c 'echo other'>");
+            window.see("fresh=<rusterm tty -- /bin/sh -c 'echo other'>");
         } else {
             window.see("fresh=<echo other>");
         }
@@ -1386,7 +1386,7 @@ fn floating_bang_actions_follow_suggestions_and_disappear_on_submission() {
 #[test]
 fn terminal_button_does_not_wrap_an_existing_rusterm_tty_command() {
     let mut window = Window::sh(
-        r#"printf '%s\n' '  ! hangar tty -- tool login' READY
+        r#"printf '%s\n' '  ! rusterm tty -- tool login' READY
            IFS= read -r line
            printf 'GOT[%s]\n' "$line"
            read x"#,
@@ -1396,7 +1396,7 @@ fn terminal_button_does_not_wrap_an_existing_rusterm_tty_command() {
     window.press("bang-tty-0-0");
     let grid = window.see("GOT[");
     assert!(
-        grid.text().contains("GOT[hangar tty -- tool login]"),
+        grid.text().contains("GOT[rusterm tty -- tool login]"),
         "{}",
         grid.text()
     );
@@ -1414,7 +1414,7 @@ fn terminal_button_sends_the_exact_bang_command_as_one_shell_argument() {
     window.draw();
     assert!(window.has("bang-tty-0-0"));
     window.press("bang-tty-0-0");
-    window.see(r#"GOT[hangar tty -- /bin/sh -c 'printf "#);
+    window.see(r#"GOT[rusterm tty -- /bin/sh -c 'printf "#);
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
 }
 
@@ -1803,7 +1803,7 @@ fn background_notification(other_profile: bool) {
     let notes = spy.0.lock().unwrap();
     assert_eq!(notes.len(), 1);
     if other_profile {
-        assert_eq!(notes[0].title, "Hangar · Default");
+        assert_eq!(notes[0].title, "Rusterm · Default");
         assert_eq!(
             notes[0].body,
             format!("Session · {}", rusterm::Status::Waiting.label())

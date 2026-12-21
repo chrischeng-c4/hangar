@@ -20,6 +20,8 @@ makes them again.
 - After an error, Ctrl-C or `SIGTERM` the script ends its own processes and
   removes what it made (`guards.sh`). `sweep.py` ends what still works in the
   trial folder, also what left its parent. `KEEP_TRIAL=1` keeps the folder.
+- `scripts/try-rename.sh <work> <record> old` makes only the recordings, and
+  `… move` runs only the move (below).
 - The network is needed once, for the clone of rush from GitHub.
 - A clone in the work folder is used only when it is a clone of this repository
   and has no changes. `tests/rename_trial.rs` covers these guards, and
@@ -31,6 +33,49 @@ makes them again.
 
 In the recordings `@CASE@` and `@ROOT@` stand for folders of the run. Process
 ids, tab ids made by the run and times differ from run to run.
+
+## The move (`move_trial.py`)
+
+The real old programs with 40 tabs are moved by the real code of this checkout:
+`tests/trial_move.rs`, built with the stop points. It presses the buttons, and
+then opens the first window of Rusterm in the `Harness` of Weave, on the real
+rustermd. It sees only the processes that work in the folder of its case.
+
+Each case runs with 0.6.2 and with the background program 0.3.0. At its end
+`compare.py` finds no difference, each conversation was resumed once and never
+while it was open, the old file and each file that the old app wrote later still
+have their bytes, and the shell and agent files of the home folder are the same.
+After an interruption before the stop is sent, the old background program and
+all 30 claudes still run.
+
+| Cases | What happens |
+| --- | --- |
+| `whole`, `release`, `slow` | No interruption; a release build, which has no stop points; a claude that needs 5 s to save |
+| `<step>-before`, `<step>-after` | The move ends at that step and is started again |
+| `killed-…` | The same with `SIGKILL` from outside, also in the restore, the way back and the later move |
+| `opened-…` | 0.6.2 is opened after the interruption. After the stop it makes an empty tab, which is moved too |
+| `second-<step>` | The same, and the round that moves this tab is interrupted at that step |
+| `restored-…` | The old file is being put back when the next interruption comes; then 0.6.2 is opened |
+| `open` | 0.6.2 is open when Rusterm starts: nothing changes |
+| `profile`, `profile-…` | A file with a second profile, whose folder is copied; also interrupted |
+| `back`, `back-…` | The way back, also interrupted; 0.6.2 is used, and the move again |
+| `later`, `later-…` | "Start without them", and the move later, also interrupted |
+| `silent`, `damaged`, `lost` | The old program does not answer; `move.json` is cut off; the file that was set aside is gone |
+| `programs` | Programs that ignore `SIGHUP` end, background jobs go on |
+| `background-…` | A conversation in the background is resumed only when its process has ended |
+| `rush-<version>…` | An old rush daemon runs, and the move ends before or after its stop |
+| `sandboxed-agent` | rush 0.7.1 runs a command that may not reach its daemon |
+
+A rush daemon of protocol 1 cannot say who uses it. While any service of Claude
+Code runs on the Mac, also outside of the trial, the move leaves it running and
+says so. The result of those cases then has a note.
+
+The other cases of the state machine run in `tests/move_in.rs`, with a machine
+that is made up.
+
+`TRIAL_ONLY=whole,back` runs only these cases. All cases together use up to 200
+terminals; the Mac has 511 for all programs, and a case waits until 150 stay
+free for the user.
 
 ## The old rush daemons (`recorded/rush/`)
 
@@ -120,5 +165,5 @@ never had one.
 - The window that is really open, and its quit dialog.
 - A real Claude Code and a real shell of a user (zsh, rush): what they do on
   `SIGHUP`, and which groups they make.
-- A rush daemon beside the old programs.
-- The other steps of section 8: they are the second part.
+- The window of the move and `open -n`: the trial presses the buttons in the
+  state machine (`Mover`). `tests/move_in.rs` covers the window.

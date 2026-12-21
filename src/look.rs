@@ -312,7 +312,7 @@ mod tests {
 
     /// The environment variable that tells the probe how to load the fonts.
     #[cfg(target_os = "macos")]
-    const FONT_PROBE_MODE: &str = "HANGAR_FONT_PROBE_MODE";
+    const FONT_PROBE_MODE: &str = "RUSTERM_FONT_PROBE_MODE";
 
     /// The private memory of this process. Pages of a mapped file that nobody
     /// wrote to are not part of it, and a copy of the file is.

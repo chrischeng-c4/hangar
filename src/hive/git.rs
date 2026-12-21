@@ -413,13 +413,13 @@ mod tests {
         let newer = r.commit("newer", "4");
         pin(&r.0, "run", &base, &retry, &newer).unwrap();
         assert_eq!(
-            git(&r.0, &["rev-parse", "refs/hangar/hive/run"]).unwrap(),
+            git(&r.0, &["rev-parse", "refs/rusterm/hive/run"]).unwrap(),
             newer
         );
         // `lost` is on another branch, so the ref was not written by this run.
         assert!(pin(&r.0, "run", &base, &lost, &ahead).is_err());
         assert_eq!(
-            git(&r.0, &["rev-parse", "refs/hangar/hive/run"]).unwrap(),
+            git(&r.0, &["rev-parse", "refs/rusterm/hive/run"]).unwrap(),
             newer
         );
     }

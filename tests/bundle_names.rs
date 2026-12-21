@@ -38,7 +38,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("hangar-names-{tag}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("rusterm-names-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -72,13 +72,13 @@ fn bash(script: &Path, args: &[&str], scratch: &Scratch) -> Command {
         .arg(script)
         .args(args)
         .env("HOME", &scratch.0)
-        .env("HANGAR_SIGN_IDENTITY", "no-such-identity-for-a-test")
+        .env("RUSTERM_SIGN_IDENTITY", "no-such-identity-for-a-test")
         .env_remove("RUSH_SHA")
-        .env_remove("HANGAR_RUSH_SHA")
+        .env_remove("RUSTERM_RUSH_SHA")
         .env_remove("RUSH_DIR")
-        .env_remove("HANGAR_TARGET_DIR")
+        .env_remove("RUSTERM_TARGET_DIR")
         .env_remove("RUSH_TARGET_DIR")
-        .env_remove("HANGAR_DIR");
+        .env_remove("RUSTERM_DIR");
     command
 }
 
@@ -106,7 +106,7 @@ fn plist_value(plist: &Path, key: &str) -> String {
 fn stage(scratch: &Scratch, preview: bool) -> PathBuf {
     let target = scratch.folder("target", 0o755);
     scratch.folder("target/release", 0o755);
-    scratch.program("target/release/hangar", "#!/bin/sh\necho '{}'\n");
+    scratch.program("target/release/rusterm", "#!/bin/sh\necho '{}'\n");
     let stage = scratch.0.join("stage");
     let stage_text = stage.to_str().unwrap();
     let target_text = target.to_str().unwrap();
@@ -115,12 +115,16 @@ fn stage(scratch: &Scratch, preview: bool) -> PathBuf {
         arguments.insert(0, "--preview");
     }
     let output = bash(&bundle_script(), &arguments, scratch)
-        .env("HANGAR_TARGET_DIR", target_text)
+        .env("RUSTERM_TARGET_DIR", target_text)
         .env("RUSH_TARGET_DIR", scratch.0.join("rush"))
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", text(&output));
-    let name = if preview { "Hangar Preview" } else { "Hangar" };
+    let name = if preview {
+        "Rusterm Preview"
+    } else {
+        "Rusterm"
+    };
     stage.join(format!("{name}.app"))
 }
 
@@ -159,7 +163,7 @@ fn the_printed_folders_are_named_the_same_for_both_channels() {
             arguments.insert(0, "--preview");
         }
         let output = bash(&bundle_script(), &arguments, &scratch)
-            .env("HANGAR_DIR", &checkout)
+            .env("RUSTERM_DIR", &checkout)
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", text(&output));
@@ -168,7 +172,7 @@ fn the_printed_folders_are_named_the_same_for_both_channels() {
     let main = print(false);
     assert_eq!(
         main,
-        "HANGAR_TARGET_DIR=/tmp/cargo-target/pin-checkout-main\n\
+        "RUSTERM_TARGET_DIR=/tmp/cargo-target/pin-checkout-main\n\
          RUSH_TARGET_DIR=/tmp/cargo-target/rush-for-pin-checkout-main\n"
     );
     assert_eq!(
@@ -182,20 +186,20 @@ fn the_printed_folders_are_named_the_same_for_both_channels() {
 fn the_main_channel_bundle_has_the_names_of_the_release() {
     let scratch = Scratch::new("main");
     let app = stage(&scratch, false);
-    assert_eq!(app.file_name().unwrap(), "Hangar.app");
-    assert_bundle(&app, "Hangar", "com.faberline.hangar", "hangar");
+    assert_eq!(app.file_name().unwrap(), "Rusterm.app");
+    assert_bundle(&app, "Rusterm", "com.faberline.rusterm", "rusterm");
 }
 
 #[test]
 fn the_preview_channel_bundle_has_the_names_of_the_preview() {
     let scratch = Scratch::new("preview");
     let app = stage(&scratch, true);
-    assert_eq!(app.file_name().unwrap(), "Hangar Preview.app");
+    assert_eq!(app.file_name().unwrap(), "Rusterm Preview.app");
     assert_bundle(
         &app,
-        "Hangar Preview",
-        "com.faberline.hangar.preview",
-        "hangar-preview",
+        "Rusterm Preview",
+        "com.faberline.rusterm.preview",
+        "rusterm-preview",
     );
 }
 
@@ -204,10 +208,10 @@ fn both_channels_can_be_staged_side_by_side_under_their_own_names() {
     let scratch = Scratch::new("both");
     let main = stage(&scratch, false);
     let preview = stage(&scratch, true);
-    assert!(main.join("Contents/MacOS/hangar").is_file());
-    assert!(!main.join("Contents/MacOS/hangar-preview").exists());
-    assert!(preview.join("Contents/MacOS/hangar-preview").is_file());
-    assert!(!preview.join("Contents/MacOS/hangar").exists());
+    assert!(main.join("Contents/MacOS/rusterm").is_file());
+    assert!(!main.join("Contents/MacOS/rusterm-preview").exists());
+    assert!(preview.join("Contents/MacOS/rusterm-preview").is_file());
+    assert!(!preview.join("Contents/MacOS/rusterm").exists());
 }
 
 #[test]
@@ -232,7 +236,7 @@ fn the_package_names_both_channels_when_the_bundle_is_not_right() {
         .unwrap();
         scratch.0.join(app)
     };
-    let main = make("Hangar.app", "com.faberline.hangar", "Hangar");
+    let main = make("Rusterm.app", "com.faberline.rusterm", "Rusterm");
     let output = Command::new("/bin/bash")
         .arg(&script)
         .arg(&main)
@@ -240,14 +244,14 @@ fn the_package_names_both_channels_when_the_bundle_is_not_right() {
         .unwrap();
     assert!(!output.status.success());
     assert!(
-        text(&output).contains("Expected Hangar.app (com.faberline.hangar)"),
+        text(&output).contains("Expected Rusterm.app (com.faberline.rusterm)"),
         "{}",
         text(&output)
     );
     let preview = make(
-        "Hangar Preview.app",
-        "com.faberline.hangar.preview",
-        "Hangar Preview",
+        "Rusterm Preview.app",
+        "com.faberline.rusterm.preview",
+        "Rusterm Preview",
     );
     let output = Command::new("/bin/bash")
         .arg(&script)
@@ -257,7 +261,7 @@ fn the_package_names_both_channels_when_the_bundle_is_not_right() {
         .unwrap();
     assert!(!output.status.success());
     assert!(
-        text(&output).contains("Expected Hangar Preview.app (com.faberline.hangar.preview)"),
+        text(&output).contains("Expected Rusterm Preview.app (com.faberline.rusterm.preview)"),
         "{}",
         text(&output)
     );
@@ -280,7 +284,7 @@ fn the_signing_identity_keeps_its_name() {
         .arg(scripts_dir().join("create-signing-identity.sh"))
         .env("HOME", &scratch.0)
         .env("PATH", path)
-        .env_remove("HANGAR_SIGN_IDENTITY")
+        .env_remove("RUSTERM_SIGN_IDENTITY")
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", text(&output));
@@ -314,16 +318,16 @@ fn the_install_and_temporary_names_are_in_the_scripts() {
         "$HOME/.local/bin",
         "rush.sha",
         "rush.previous",
-        "$HOME/Library/Caches/hangar",
+        "$HOME/Library/Caches/rusterm",
         "/tmp/cargo-target",
         "rush-for-",
-        "refs/hangar",
-        "hangar-made",
-        "/tmp/hangar-bundle.",
-        "/tmp/hangar-signing.",
-        ".hangar.tmp.",
-        ".hangar-image.",
-        "hangar-hive",
+        "refs/rusterm",
+        "rusterm-made",
+        "/tmp/rusterm-bundle.",
+        "/tmp/rusterm-signing.",
+        ".rusterm.tmp.",
+        ".rusterm-image.",
+        "rusterm-hive",
         "com.faberline.rush",
     ] {
         assert!(all.contains(needle), "scripts/ no longer has {needle}");

@@ -8,7 +8,7 @@ use crate::claude_session::encode_project_dir;
 use crate::start_claude::*;
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hangar-start-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rusterm-start-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -21,53 +21,59 @@ fn name(
     branch: Option<&str>,
     others: &[&str],
 ) -> String {
-    propose(former, worktree, "hangar", folder, branch, others).name
+    propose(former, worktree, "rusterm", folder, branch, others).name
 }
 
-const CONSOLE: &[&str] = &["hangar:console"];
+const CONSOLE: &[&str] = &["rusterm:console"];
 
 #[test]
 fn rule_1_a_name_the_tab_had_wins_over_all() {
     let got = name(Some("old:name"), Some("issue-7"), "x", Some("main"), &[]);
     assert_eq!(got, "old:name");
     // A name of nothing is no name.
-    assert_eq!(name(Some("  "), None, "x", None, &[]), "hangar:console");
+    assert_eq!(name(Some("  "), None, "x", None, &[]), "rusterm:console");
 }
 
 #[test]
 fn rule_2_a_linked_worktree_is_named_after_it() {
     let got = name(None, Some("issue-74"), "src", Some("main"), &[]);
-    assert_eq!(got, "hangar:issue-74");
+    assert_eq!(got, "rusterm:issue-74");
 }
 
 #[test]
 fn rule_3_the_first_tab_of_a_workspace_is_its_console() {
-    assert_eq!(name(None, None, "web", None, &[]), "hangar:console");
+    assert_eq!(name(None, None, "web", None, &[]), "rusterm:console");
     let others = ["weave:console"];
-    assert_eq!(name(None, None, "web", None, &others), "hangar:console");
+    assert_eq!(name(None, None, "web", None, &others), "rusterm:console");
     // Upper and lower case do not matter.
-    let others = ["HANGAR:Console"];
-    assert_eq!(name(None, None, "web", None, &others), "hangar:web");
+    let others = ["RUSTERM:Console"];
+    assert_eq!(name(None, None, "web", None, &others), "rusterm:web");
 }
 
 #[test]
 fn rule_4_the_folder_or_the_branch() {
-    assert_eq!(name(None, None, "web", Some("main"), CONSOLE), "hangar:web");
-    let got = name(None, None, "Hangar", Some("feat/x"), CONSOLE);
-    assert_eq!(got, "hangar:feat/x");
-    assert_eq!(name(None, None, "hangar", None, CONSOLE), "hangar:hangar");
-    assert_eq!(name(None, None, "", Some("main"), CONSOLE), "hangar:main");
-    assert_eq!(name(None, None, "", None, CONSOLE), "hangar");
+    assert_eq!(
+        name(None, None, "web", Some("main"), CONSOLE),
+        "rusterm:web"
+    );
+    let got = name(None, None, "Rusterm", Some("feat/x"), CONSOLE);
+    assert_eq!(got, "rusterm:feat/x");
+    assert_eq!(
+        name(None, None, "rusterm", None, CONSOLE),
+        "rusterm:rusterm"
+    );
+    assert_eq!(name(None, None, "", Some("main"), CONSOLE), "rusterm:main");
+    assert_eq!(name(None, None, "", None, CONSOLE), "rusterm");
 }
 
 #[test]
 fn a_name_in_use_gets_the_next_free_number() {
-    let others = ["hangar:console", "hangar:web"];
-    let got = propose(None, None, "hangar", "web", None, &others);
-    assert_eq!(got.name, "hangar:web-2");
-    assert_eq!(got.base, "hangar:web");
-    let others = ["hangar:console", "Hangar:WEB", "hangar:web-2"];
-    assert_eq!(name(None, None, "web", None, &others), "hangar:web-3");
+    let others = ["rusterm:console", "rusterm:web"];
+    let got = propose(None, None, "rusterm", "web", None, &others);
+    assert_eq!(got.name, "rusterm:web-2");
+    assert_eq!(got.base, "rusterm:web");
+    let others = ["rusterm:console", "Rusterm:WEB", "rusterm:web-2"];
+    assert_eq!(name(None, None, "web", None, &others), "rusterm:web-3");
     // Also the name of rule 1.
     assert_eq!(name(Some("a"), None, "web", None, &["A"]), "a-2");
 }
@@ -75,11 +81,11 @@ fn a_name_in_use_gets_the_next_free_number() {
 #[test]
 fn a_proposal_holds_no_control_character_and_keeps_the_limit() {
     let got = name(None, None, "a\nb\u{2028}c\u{202e}d", None, CONSOLE);
-    assert_eq!(got, "hangar:abcd");
+    assert_eq!(got, "rusterm:abcd");
     let long = "é".repeat(200);
     let got = name(None, None, &long, None, CONSOLE);
     assert!(got.len() <= NAME_LIMIT, "{}", got.len());
-    let again = name(None, None, &long, None, &["hangar:console", &got]);
+    let again = name(None, None, &long, None, &["rusterm:console", &got]);
     assert!(again.ends_with("-2"), "{again}");
     assert!(again.len() <= NAME_LIMIT, "{again}");
 }
@@ -102,7 +108,7 @@ fn clean_drops_what_a_name_may_not_hold() {
 #[test]
 fn the_line_quotes_the_name_and_an_empty_name_has_no_flag() {
     for (typed, line) in [
-        ("hangar:issue-74", r"claude --name='hangar:issue-74'"),
+        ("rusterm:issue-74", r"claude --name='rusterm:issue-74'"),
         ("it's $HOME", r"claude --name='it'\''s $HOME'"),
         ("a; b", r"claude --name='a; b'"),
         ("`id`", r"claude --name='`id`'"),
@@ -230,7 +236,7 @@ fn the_last_name_of_a_tab_is_saved_only_when_the_name_is_gone() {
 
 #[test]
 fn a_session_that_another_tab_holds_is_not_listed_and_the_next_moves_up() {
-    let projects = std::env::temp_dir().join(format!("hangar-start-open-{}", std::process::id()));
+    let projects = std::env::temp_dir().join(format!("rusterm-start-open-{}", std::process::id()));
     let cwd = std::path::Path::new("/w/open");
     let folder = projects.join(crate::claude_session::encode_project_dir(cwd));
     std::fs::create_dir_all(&folder).unwrap();

@@ -1,4 +1,4 @@
-//! Opening the app while the old `hangard` is still stopping (issue #175).
+//! Opening the app while the old `rustermd` is still stopping (issue #175).
 //!
 //! Each test starts the real program as a child process with its own `HOME`
 //! and socket, so no other `rustermd` of this Mac is touched.
@@ -36,7 +36,7 @@ const STUBBORN: &str = "trap '' HUP; echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\";
                         while :; do /bin/sleep 0.2; done";
 
 fn serve(dir: &Path, socket: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_hangar"))
+    Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .args(["daemon", "serve", "--socket"])
         .arg(socket)
         .env_clear()
@@ -82,7 +82,7 @@ impl Daemon {
         };
         let deadline = Instant::now() + PATIENCE;
         while DaemonClient::connect(&daemon.socket).is_err() {
-            assert!(Instant::now() < deadline, "hangard did not start");
+            assert!(Instant::now() < deadline, "rustermd did not start");
             std::thread::sleep(Duration::from_millis(10));
         }
         daemon
@@ -140,7 +140,7 @@ impl Daemon {
     fn wait_for_end(&mut self) {
         let deadline = Instant::now() + PATIENCE;
         while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "hangard did not end");
+            assert!(Instant::now() < deadline, "rustermd did not end");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -150,7 +150,7 @@ impl Daemon {
         self.child = serve(&self.dir, &self.socket);
         let deadline = Instant::now() + PATIENCE;
         while DaemonClient::connect(&self.socket).is_err() {
-            assert!(Instant::now() < deadline, "hangard did not start");
+            assert!(Instant::now() < deadline, "rustermd did not start");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -335,7 +335,7 @@ fn after_the_limit_a_rustermd_that_still_lives_is_said() {
     wait_for(&mut window, |w| texts(w).contains("Check again"));
     let shown = texts(&window);
     assert!(
-        shown.contains("If it stays like this, restart your Mac and open Hangar again."),
+        shown.contains("If it stays like this, restart your Mac and open Rusterm again."),
         "{shown}"
     );
     assert!(!shown.contains("This can take"), "{shown}");
@@ -425,7 +425,7 @@ fn a_record_that_cannot_be_written_is_said() {
     let daemon = Daemon::start();
     // A folder with a file in it cannot be replaced by the record.
     fs::create_dir_all(daemon.record().join("full")).unwrap();
-    let done = Command::new(env!("CARGO_BIN_EXE_hangar"))
+    let done = Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .args(["daemon", "stop", "--socket"])
         .arg(&daemon.socket)
         .env_clear()
@@ -434,7 +434,7 @@ fn a_record_that_cannot_be_written_is_said() {
         .unwrap();
     let said = String::from_utf8_lossy(&done.stderr);
     assert!(
-        said.contains("the stop of hangard is not recorded"),
+        said.contains("the stop of rustermd is not recorded"),
         "{said}"
     );
     assert!(done.status.success(), "{said}");
@@ -540,7 +540,7 @@ fn press_stop_all(daemon: &Daemon, held: bool) -> Harness {
     window.draw();
     press_until(
         &mut window,
-        "Stopping hangard… This can take up to 30 seconds.",
+        "Stopping rustermd… This can take up to 30 seconds.",
     );
     window
 }
@@ -578,7 +578,9 @@ fn a_rustermd_that_does_not_answer_traps_nobody_and_stops_nothing_later() {
     );
     assert!(!window.runtime_mut().take_close());
 
-    wait_for(&mut window, |w| texts(w).contains("Could not stop hangard"));
+    wait_for(&mut window, |w| {
+        texts(w).contains("Could not stop rustermd")
+    });
     assert!(pressed.elapsed() >= Duration::from_secs(30));
     assert!(!window.runtime_mut().take_close(), "closed without a stop");
 

@@ -23,7 +23,7 @@ pub struct Shell {
 /// No shell to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellError {
-    /// `HANGAR_SHELL` does not name an executable file. Nothing else is
+    /// `RUSTERM_SHELL` does not name an executable file. Nothing else is
     /// tried then.
     NotExecutable(OsString),
     /// There is no rush, and `$SHELL` is not an executable file.
@@ -60,8 +60,8 @@ pub fn default_shell() -> Result<Shell, ShellError> {
     )
 }
 
-/// The same with the values of `HANGAR_SHELL`, `HOME`, `PATH` and `SHELL`
-/// given. The order is: `HANGAR_SHELL`, `~/.local/bin/rush`, `rush` on
+/// The same with the values of `RUSTERM_SHELL`, `HOME`, `PATH` and `SHELL`
+/// given. The order is: `RUSTERM_SHELL`, `~/.local/bin/rush`, `rush` on
 /// `PATH`, `SHELL`.
 pub fn resolve_shell(
     chosen: Option<&OsStr>,
@@ -140,7 +140,7 @@ mod tests {
     /// A new folder with an executable file at `name` in it.
     fn with_program(folder: &str, name: &str) -> (PathBuf, PathBuf) {
         let folder =
-            std::env::temp_dir().join(format!("hangar-shell-{}-{folder}", std::process::id()));
+            std::env::temp_dir().join(format!("rusterm-shell-{}-{folder}", std::process::id()));
         let program = folder.join(name);
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         std::fs::write(&program, "").unwrap();

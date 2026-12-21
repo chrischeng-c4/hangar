@@ -1,7 +1,7 @@
 //! Zero-subprocess macOS host hardware metrics (CPU, Apple GPU, Memory/Swap,
 //! Disk space & R/W MB/s) and per-session agent process-tree accounting.
 //!
-//! Sampling runs on one background thread (`hangar-sys-metrics`) every 2.0 s
+//! Sampling runs on one background thread (`rusterm-sys-metrics`) every 2.0 s
 //! (~200 µs total cost, < 0.01% CPU). `IOAccelerator` and `IOBlockStorageDriver`
 //! `io_registry_entry_t` handles are cached once at startup and released on
 //! `Drop` to avoid 1.1 ms IORegistry tree walks on every tick.
@@ -50,7 +50,7 @@ pub enum AlertLevel {
     Critical,
 }
 
-/// Process-tree resource accounting for one live `hangar` session.
+/// Process-tree resource accounting for one live `rusterm` session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionMetrics {
     pub session_id: SessionId,
@@ -886,7 +886,7 @@ impl SysMetricsSampler {
         let t_request = Arc::clone(&process_request);
         let t_latest = Arc::clone(&latest_processes);
         let thread = thread::Builder::new()
-            .name("hangar-sys-metrics".to_owned())
+            .name("rusterm-sys-metrics".to_owned())
             .spawn(move || {
                 let mut state = SamplerState::new();
                 let mut last_sent: Option<SystemMetrics> = None;

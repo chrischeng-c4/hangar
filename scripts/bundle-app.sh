@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Hangar + Rush macOS .app bundle & local atomic installer
+# Rusterm + Rush macOS .app bundle & local atomic installer
 #
 # Usage:
-#   bundle-app.sh                    Build & install ~/.local/bin/rush, ~/Applications/Hangar.app, and ~/.local/bin/hangar
-#   bundle-app.sh --app-only         Install Hangar and its CLI without changing Rush
-#   bundle-app.sh --preview          Install Hangar Preview.app and hangar-preview only
+#   bundle-app.sh                    Build & install ~/.local/bin/rush, ~/Applications/Rusterm.app, and ~/.local/bin/rusterm
+#   bundle-app.sh --app-only         Install Rusterm and its CLI without changing Rush
+#   bundle-app.sh --preview          Install Rusterm Preview.app and rusterm-preview only
 #   bundle-app.sh --stage-dir <dir>  Build a signed bundle without installing or registering it
 #   bundle-app.sh --icon-only <path> Generate AppIcon.icns only at <path> (for testing/preview)
 #   bundle-app.sh --skip-build       Package & install using pre-built release binaries
-#   bundle-app.sh --print-target-dirs Print HANGAR_TARGET_DIR and RUSH_TARGET_DIR for this checkout, then exit (no build)
+#   bundle-app.sh --print-target-dirs Print RUSTERM_TARGET_DIR and RUSH_TARGET_DIR for this checkout, then exit (no build)
 #   bundle-app.sh --print-sign-identity Print the signing identity that would be used, or "adhoc", then exit (no build)
 #   bundle-app.sh --sign-only <path> [--identifier <id>] Sign <path> (an app bundle or binary) with the signing identity, then exit (no build)
 #   bundle-app.sh --prepare-rush     Fetch and check the Rush source of rush.pair, print its folder, then exit (no build)
 #
-# Signing: Hangar.app and rush are signed with a stable code-signing identity, so macOS keeps the
+# Signing: Rusterm.app and rush are signed with a stable code-signing identity, so macOS keeps the
 # privacy grants (TCC) across rebuilds. The default identity is "Hangar Local Signing". Create it once
 # with scripts/create-signing-identity.sh. If it is not in the keychain, the script signs ad hoc and
 # prints a warning. The install never creates the identity.
@@ -24,22 +24,22 @@ set -euo pipefail
 #   <name>             "main" for the main checkout; the worktree folder name for a linked worktree.
 #   <repo>             The folder name of the main checkout, read from git's common dir,
 #                      so a linked worktree has the same repo name as the main checkout.
-#   HANGAR_TARGET_DIR  default /tmp/cargo-target/<repo>-<name>      (for example /tmp/cargo-target/hangar-main)
+#   RUSTERM_TARGET_DIR  default /tmp/cargo-target/<repo>-<name>      (for example /tmp/cargo-target/rusterm-main)
 #   RUSH_TARGET_DIR    default /tmp/cargo-target/rush-for-<repo>-<name>
-#                      (one folder per hangar checkout, so two hangar worktrees do not share a rush folder)
-#   Outside a git repo, <repo> is the folder name of HANGAR_DIR and <name> is "main".
+#                      (one folder per rusterm checkout, so two rusterm worktrees do not share a rush folder)
+#   Outside a git repo, <repo> is the folder name of RUSTERM_DIR and <name> is "main".
 #
 # Environment overrides:
-#   HANGAR_DIR        Path to hangar repo (auto-detected when run from hangar/scripts/)
+#   RUSTERM_DIR        Path to rusterm repo (auto-detected when run from rusterm/scripts/)
 #   RUSH_DIR          Build this Rush checkout instead of the paired one (development; the pair is said to be overridden)
 #   RUSH_SHA          Build this Rush commit instead of the paired one (development; the tag is not checked)
 #   RUSH_REMOTE       Rush repository to fetch from (default: https://github.com/chrischeng-c4/rush.git)
-#   HANGAR_RUSH_CACHE Folder of the fetched Rush copies (default: ~/Library/Caches/hangar/rush)
-#   HANGAR_TARGET_DIR Cargo target dir for hangar (default: per checkout, see above)
-#   RUSH_TARGET_DIR   Cargo target dir for rush (default: per hangar checkout, see above)
+#   RUSTERM_RUSH_CACHE Folder of the fetched Rush copies (default: ~/Library/Caches/rusterm/rush)
+#   RUSTERM_TARGET_DIR Cargo target dir for rusterm (default: per checkout, see above)
+#   RUSH_TARGET_DIR   Cargo target dir for rush (default: per rusterm checkout, see above)
 #   CARGO_BUILD_JOBS  Parallel rustc jobs (default: 2)
 #   CARGO_OFFLINE     Pass --offline to cargo build when 1 (default: 1)
-#   HANGAR_SIGN_IDENTITY Code-signing identity name (default: "Hangar Local Signing")
+#   RUSTERM_SIGN_IDENTITY Code-signing identity name (default: "Hangar Local Signing")
 
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
@@ -47,11 +47,11 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/names.sh"
 
-if [[ -z "${HANGAR_DIR:-}" ]]; then
-    if [[ -f "$SCRIPT_DIR/../Cargo.toml" ]] && grep -q 'name = "hangar"' "$SCRIPT_DIR/../Cargo.toml"; then
-        HANGAR_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -z "${RUSTERM_DIR:-}" ]]; then
+    if [[ -f "$SCRIPT_DIR/../Cargo.toml" ]] && grep -q 'name = "rusterm"' "$SCRIPT_DIR/../Cargo.toml"; then
+        RUSTERM_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
     else
-        HANGAR_DIR="$HOME/faberline/hangar"
+        RUSTERM_DIR="$HOME/faberline/rusterm"
     fi
 fi
 
@@ -78,23 +78,23 @@ checkout_id() {
 # Rush comes from the pair in rush.pair (see docs/rush-upgrade.md). RUSH_DIR is only set for development.
 RUSH_DIR="${RUSH_DIR:-}"
 RUSH_REMOTE="${RUSH_REMOTE:-https://github.com/chrischeng-c4/rush.git}"
-RUSH_CACHE_DIR="${HANGAR_RUSH_CACHE:-$NAMES_CACHE_DIR/rush}"
-PAIR_FILE="$HANGAR_DIR/rush.pair"
+RUSH_CACHE_DIR="${RUSTERM_RUSH_CACHE:-$NAMES_CACHE_DIR/rush}"
+PAIR_FILE="$RUSTERM_DIR/rush.pair"
 RUSH_STAGE_DIR=""
 RUSH_LOCK_FILE=""
 RUSH_LOCK_HELD=0
-RUSH_LOCK_WAIT="${HANGAR_RUSH_LOCK_WAIT:-60}"
+RUSH_LOCK_WAIT="${RUSTERM_RUSH_LOCK_WAIT:-60}"
 RUSH_BARE=""
 RUSH_SRC=""
 PREPARE_RUSH=0
-# The Hangar version, from its Cargo.toml. From 0.7.0 on it is also the Rush version.
-APP_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$HANGAR_DIR/Cargo.toml" 2>/dev/null | head -n 1 || true)"
+# The Rusterm version, from its Cargo.toml. From 0.7.0 on it is also the Rush version.
+APP_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$RUSTERM_DIR/Cargo.toml" 2>/dev/null | head -n 1 || true)"
 APP_VERSION="${APP_VERSION:-0.2.0}"
-CHECKOUT_ID="$(checkout_id "$HANGAR_DIR")"
-HANGAR_TARGET_DIR="${HANGAR_TARGET_DIR:-$NAMES_TARGET_ROOT/$CHECKOUT_ID}"
+CHECKOUT_ID="$(checkout_id "$RUSTERM_DIR")"
+RUSTERM_TARGET_DIR="${RUSTERM_TARGET_DIR:-$NAMES_TARGET_ROOT/$CHECKOUT_ID}"
 RUSH_TARGET_DIR="${RUSH_TARGET_DIR:-$NAMES_TARGET_ROOT/$NAMES_RUSH_TARGET_PREFIX$CHECKOUT_ID}"
 CARGO_OFFLINE="${CARGO_OFFLINE:-1}"
-SIGN_IDENTITY_NAME="${HANGAR_SIGN_IDENTITY:-$NAMES_SIGN_IDENTITY}"
+SIGN_IDENTITY_NAME="${RUSTERM_SIGN_IDENTITY:-$NAMES_SIGN_IDENTITY}"
 # Fixed code identifier for rush. Without it, codesign takes the staged file name (.rush.tmp.<pid>),
 # so the designated requirement changes with every install.
 RUSH_SIGN_IDENTIFIER="$NAMES_RUSH_SIGN_IDENTIFIER"
@@ -190,7 +190,7 @@ resolve_sign_identity() {
         return
     fi
     SIGN_IDENTITY="-"
-    echo "warning: code-signing identity \"$SIGN_IDENTITY_NAME\" is not in the keychain, so signing ad hoc: macOS asks for folder and notification permissions again after every rebuild. Create the identity once with scripts/create-signing-identity.sh (see README.md), or set HANGAR_SIGN_IDENTITY." >&2
+    echo "warning: code-signing identity \"$SIGN_IDENTITY_NAME\" is not in the keychain, so signing ad hoc: macOS asks for folder and notification permissions again after every rebuild. Create the identity once with scripts/create-signing-identity.sh (see README.md), or set RUSTERM_SIGN_IDENTITY." >&2
 }
 
 # Signs $1 (an app bundle or binary) with SIGN_IDENTITY, deep, replacing any existing signature.
@@ -204,7 +204,7 @@ sign_path() {
 }
 
 if [[ "$PRINT_TARGET_DIRS" -eq 1 ]]; then
-    echo "HANGAR_TARGET_DIR=$HANGAR_TARGET_DIR"
+    echo "RUSTERM_TARGET_DIR=$RUSTERM_TARGET_DIR"
     echo "RUSH_TARGET_DIR=$RUSH_TARGET_DIR"
     exit 0
 fi
@@ -311,7 +311,7 @@ require_build_dir() {
 }
 
 if [[ -z "$ICON_ONLY_OUT" ]]; then
-    require_target_dir "$HANGAR_TARGET_DIR"
+    require_target_dir "$RUSTERM_TARGET_DIR"
     if [[ "$APP_ONLY" -eq 0 ]]; then
         require_target_dir "$RUSH_TARGET_DIR"
     fi
@@ -595,7 +595,7 @@ for (name, px) in specs {
 }
 SWIFT
 
-    echo "==> Generating Hangar AppIcon.icns..."
+    echo "==> Generating Rusterm AppIcon.icns..."
     /usr/bin/swift -module-cache-path "$WORK_TMP/swift-module-cache" "$swift_src" "$iconset_dir"
     if ! /usr/bin/iconutil -c icns "$iconset_dir" -o "$out_icns" 2>/dev/null; then
         echo "==> iconutil -c icns unavailable in current environment; packing standard .icns container directly..."
@@ -810,7 +810,7 @@ clear_new_folders() {
 # Makes a new build folder at $RUSH_CACHE_DIR/work/rush from the cache and checks that its HEAD is commit $1.
 # The folder is made beside its final name, under work/.new.*, and is put in place only after all checks have
 # passed, so an interrupted install never leaves a folder at work/rush. The folder that an earlier run made is
-# removed first. The folder is marked by .git/hangar-made, which git status does not report. A folder without
+# removed first. The folder is marked by .git/rusterm-made, which git status does not report. A folder without
 # that mark, or a link in its place, is refused, and nothing is removed.
 make_work_folder() {
     local commit="$1" work folder tmp clone head
@@ -826,7 +826,7 @@ make_work_folder() {
     fi
     if [[ -e "$folder" ]]; then
         [[ -f "$folder/.git/$NAMES_RUSH_MARKER" && ! -L "$folder/.git/$NAMES_RUSH_MARKER" ]] \
-            || fail "$folder was not made by hangar; remove it and try again"
+            || fail "$folder was not made by rusterm; remove it and try again"
         rm -rf "$folder"
     fi
     check_no_cargo_config "$folder"
@@ -899,7 +899,7 @@ plan_rush() {
     RUSH_COMMIT_EXPECT="$PAIR_COMMIT"
     RUSH_TAG_EXPECT="$PAIR_TAG"
     if version_at_least "$APP_VERSION" 0.7.0 && [[ "$PAIR_TAG" != "v$APP_VERSION" ]]; then
-        fail "rush.pair names $PAIR_TAG, but from Hangar 0.7.0 on the Rush tag is v$APP_VERSION"
+        fail "rush.pair names $PAIR_TAG, but from 0.7.0 on the Rush tag is v$APP_VERSION"
     fi
     if [[ -n "${RUSH_SHA:-}" ]]; then
         RUSH_COMMIT_EXPECT="$RUSH_SHA"
@@ -951,16 +951,26 @@ fi
 # Validate Rush, but install it only after the app has been built and signed. The channels that
 # leave Rush alone use the revision that is already installed.
 if [[ "$APP_ONLY" -eq 0 ]]; then
-    export HANGAR_RUSH_SHA="$RUSH_COMMIT_EXPECT"
-    export HANGAR_RUSH_TAG="$RUSH_TAG_EXPECT"
+    export RUSTERM_RUSH_SHA="$RUSH_COMMIT_EXPECT"
+    export RUSTERM_RUSH_TAG="$RUSH_TAG_EXPECT"
     RUSH_EXPECT_VERSION=""
     if [[ -n "$RUSH_TAG_EXPECT" ]]; then RUSH_EXPECT_VERSION="${RUSH_TAG_EXPECT#v}"; fi
     export RUSH_EXPECT_VERSION
 elif [[ -n "${RUSH_SHA:-}" ]]; then
-    export HANGAR_RUSH_SHA="$RUSH_SHA"
+    export RUSTERM_RUSH_SHA="$RUSH_SHA"
 elif [[ -s "$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE" ]]; then
-    HANGAR_RUSH_SHA="$(<"$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE")"
-    export HANGAR_RUSH_SHA
+    RUSTERM_RUSH_SHA="$(<"$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE")"
+    export RUSTERM_RUSH_SHA
+fi
+# These channels do not install Rush. A Rush before 0.7.1 does not know the RUSTERM_ variables, so an
+# agent in a tab gets no text about the app, and its commands are not counted for that tab.
+FIRST_RUSH=0.7.1
+if [[ "$APP_ONLY" -eq 1 && -x "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" ]]; then
+    RUSH_HERE="$("$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" --version --json 2>/dev/null 9>&- |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || echo unknown)"
+    if [[ ! "$RUSH_HERE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! version_at_least "$RUSH_HERE" "$FIRST_RUSH"; then
+        echo "warning: the installed rush is $RUSH_HERE. $APP_NAME needs rush $FIRST_RUSH or later: until then agents in its tabs get no text about $APP_NAME. Run scripts/bundle-app.sh without --app-only and --preview to install both." >&2
+    fi
 fi
 # The report is read whole first: a reader that stops early would end the program with SIGPIPE.
 validate_rush() {
@@ -968,7 +978,7 @@ validate_rush() {
     report="$("$1" --version --json 9>&-)"
     python3 -c 'import json,os,sys
 b=json.load(sys.stdin)
-want=os.environ["HANGAR_RUSH_SHA"]
+want=os.environ["RUSTERM_RUSH_SHA"]
 version=os.environ.get("RUSH_EXPECT_VERSION","")
 if b.get("git_sha")!=want:
     sys.exit("Rush revision mismatch: expected %s, built %s" % (want, b.get("git_sha")))
@@ -983,32 +993,32 @@ if [[ "$APP_ONLY" -eq 0 ]]; then
     validate_rush "$RUSH_BIN"
 fi
 
-# 2. Build (unless --skip-build) and assemble ~/Applications/Hangar.app
+# 2. Build (unless --skip-build) and assemble ~/Applications/Rusterm.app
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    if [[ ! -f "$HANGAR_DIR/Cargo.toml" ]]; then
-        echo "error: Hangar Cargo.toml not found at $HANGAR_DIR/Cargo.toml" >&2
+    if [[ ! -f "$RUSTERM_DIR/Cargo.toml" ]]; then
+        echo "error: Rusterm Cargo.toml not found at $RUSTERM_DIR/Cargo.toml" >&2
         exit 1
     fi
-    require_build_dir "$HANGAR_DIR" "$HANGAR_TARGET_DIR"
-    echo "==> Building hangar (release, target-dir: $HANGAR_TARGET_DIR)..."
-    (cd "$HANGAR_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$HANGAR_TARGET_DIR" 9>&-)
+    require_build_dir "$RUSTERM_DIR" "$RUSTERM_TARGET_DIR"
+    echo "==> Building rusterm (release, target-dir: $RUSTERM_TARGET_DIR)..."
+    (cd "$RUSTERM_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSTERM_TARGET_DIR" 9>&-)
 fi
 
-HANGAR_BIN="$HANGAR_TARGET_DIR/release/$NAMES_BUILT_PROGRAM"
-if [[ ! -x "$HANGAR_BIN" ]]; then
-    echo "error: built hangar binary missing at $HANGAR_BIN" >&2
+RUSTERM_BIN="$RUSTERM_TARGET_DIR/release/$NAMES_BUILT_PROGRAM"
+if [[ ! -x "$RUSTERM_BIN" ]]; then
+    echo "error: built rusterm binary missing at $RUSTERM_BIN" >&2
     exit 1
 fi
 
-HANGAR_REPORT="$("$HANGAR_BIN" --version --json 9>&-)"
+RUSTERM_REPORT="$("$RUSTERM_BIN" --version --json 9>&-)"
 python3 -c 'import json,os,sys
 report=json.load(sys.stdin)
-want=os.environ.get("HANGAR_RUSH_SHA")
-tag=os.environ.get("HANGAR_RUSH_TAG")
+want=os.environ.get("RUSTERM_RUSH_SHA")
+tag=os.environ.get("RUSTERM_RUSH_TAG")
 if want and report.get("expected_rush_sha")!=want:
-    sys.exit("Hangar does not match the requested Rush build")
+    sys.exit("Rusterm does not match the requested Rush build")
 if tag and report.get("expected_rush_tag")!=tag:
-    sys.exit("Hangar does not match the requested Rush tag")' <<<"$HANGAR_REPORT"
+    sys.exit("Rusterm does not match the requested Rush tag")' <<<"$RUSTERM_REPORT"
 
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"
@@ -1021,7 +1031,7 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 # Write Info.plist
-APP_SHA="$(GIT_CONFIG_GLOBAL=/dev/null git -C "$HANGAR_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+APP_SHA="$(GIT_CONFIG_GLOBAL=/dev/null git -C "$RUSTERM_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cat > "$CONTENTS_DIR/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1054,10 +1064,10 @@ cat > "$CONTENTS_DIR/Info.plist" << PLIST
 PLIST
 
 # Atomically place binary via fresh temp file (new inode for Apple Silicon vnode cache)
-HANGAR_BIN_STAGE="$MACOS_DIR/${NAMES_PROGRAM_TMP}$$"
-cp "$HANGAR_BIN" "$HANGAR_BIN_STAGE"
-chmod 755 "$HANGAR_BIN_STAGE"
-mv -f "$HANGAR_BIN_STAGE" "$MACOS_DIR/$EXECUTABLE"
+RUSTERM_BIN_STAGE="$MACOS_DIR/${NAMES_PROGRAM_TMP}$$"
+cp "$RUSTERM_BIN" "$RUSTERM_BIN_STAGE"
+chmod 755 "$RUSTERM_BIN_STAGE"
+mv -f "$RUSTERM_BIN_STAGE" "$MACOS_DIR/$EXECUTABLE"
 
 # Copy AppIcon.icns via temp file
 ICNS_DEST_STAGE="$RESOURCES_DIR/.AppIcon.icns.tmp.$$"
@@ -1071,7 +1081,9 @@ if [[ -n "$STAGE_DIR" ]]; then
     echo "==> Staged $APP_DIR"
     exit 0
 fi
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
+# A test names another program here, so that the Mac does not learn of its app.
+LSREGISTER="${RUSTERM_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+"$LSREGISTER" -f "$APP_DIR"
 
 if [[ "$APP_ONLY" -eq 0 ]]; then
     mkdir -p "$NAMES_BIN_DIR"
@@ -1087,7 +1099,7 @@ if [[ "$APP_ONLY" -eq 0 ]]; then
     mv -f "$RUSH_STAGE" "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM"
     echo "==> Installed $NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM (fresh inode)"
 
-    printf '%s\n' "$HANGAR_RUSH_SHA" > "$RUSH_STAGE.sha"
+    printf '%s\n' "$RUSTERM_RUSH_SHA" > "$RUSH_STAGE.sha"
     mv -f "$RUSH_STAGE.sha" "$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE"
 fi
 echo "==> Installed and registered $APP_DIR"

@@ -4,15 +4,15 @@ set -euo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/names.sh"
 
 # One-time setup: create a self-signed code-signing identity in the login keychain, so that
-# scripts/bundle-app.sh can sign Hangar.app and rush with a stable identity. macOS then keeps the
+# scripts/bundle-app.sh can sign Rusterm.app and rush with a stable identity. macOS then keeps the
 # privacy grants (TCC) across rebuilds.
 #
 # Usage:
 #   create-signing-identity.sh          Create the identity (run once, by hand)
 #
 # Environment:
-#   HANGAR_SIGN_IDENTITY  Identity name (default: "Hangar Local Signing"); must match bundle-app.sh.
-#   HANGAR_OPENSSL        openssl to use (default: the first openssl on PATH).
+#   RUSTERM_SIGN_IDENTITY  Identity name (default: "Hangar Local Signing"); must match bundle-app.sh.
+#   RUSTERM_OPENSSL        openssl to use (default: the first openssl on PATH).
 #
 # Safe to run again:
 #   - A valid identity with the name: nothing is done.
@@ -27,8 +27,8 @@ source "$(cd "$(dirname "$0")" && pwd)/names.sh"
 # Prompts you will see: the trust step may ask for your login password. The first codesign use of
 # the key shows a keychain prompt; choose "Always Allow".
 
-NAME="${HANGAR_SIGN_IDENTITY:-$NAMES_SIGN_IDENTITY}"
-OPENSSL="${HANGAR_OPENSSL:-openssl}"
+NAME="${RUSTERM_SIGN_IDENTITY:-$NAMES_SIGN_IDENTITY}"
+OPENSSL="${RUSTERM_OPENSSL:-openssl}"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
 if [[ ! -f "$KEYCHAIN" ]]; then

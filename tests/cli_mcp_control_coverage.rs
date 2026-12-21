@@ -19,7 +19,7 @@ fn iso_sock(tag: &str) -> PathBuf {
 }
 
 fn argv(items: &[&str]) -> Vec<String> {
-    let mut out = vec!["hangar".to_owned()];
+    let mut out = vec!["rusterm".to_owned()];
     out.extend(items.iter().map(|s| (*s).to_owned()));
     out
 }
@@ -545,10 +545,10 @@ fn cli_run_with_io_exercises_every_formatter_help_version_and_error() {
     // Help, Version (plain & json), parse error.
     let (code, out, _) = call(&["--help"], Ok(json!({})));
     assert_eq!(code, 0);
-    assert!(out.contains("hangar"));
+    assert!(out.contains("rusterm"));
     let (code, out, _) = call(&["--version"], Ok(json!({})));
     assert_eq!(code, 0);
-    assert!(out.contains("hangar "));
+    assert!(out.contains("rusterm "));
     let (code, out, _) = call(&["--version", "--json"], Ok(json!({})));
     assert_eq!(code, 0);
     assert!(out.contains("\"version\""));
@@ -849,32 +849,32 @@ fn mcp_serve_io_covers_all_protocol_validation_and_tool_paths() {
         json!({"id": 10, "method": "tools/call", "params": "not-obj"}),
         json!({"id": 11, "method": "tools/call", "params": {}}),
         json!({"id": 12, "method": "tools/call", "params": {"name": "unknown_tool"}}),
-        json!({"id": 13, "method": "tools/call", "params": {"name": "hangar_list_tabs", "arguments": 123}}),
-        json!({"id": 14, "method": "tools/call", "params": {"name": "hangar_create_workspace", "arguments": {}}}),
-        json!({"id": 15, "method": "tools/call", "params": {"name": "hangar_create_workspace", "arguments": {"folder": 123}}}),
-        json!({"id": 16, "method": "tools/call", "params": {"name": "hangar_update_workspace", "arguments": {"workspace": true, "name": "a"}}}),
-        json!({"id": 17, "method": "tools/call", "params": {"name": "hangar_update_workspace", "arguments": {"name": 1}}}),
-        json!({"id": 18, "method": "tools/call", "params": {"name": "hangar_update_workspace", "arguments": {"folder": 1}}}),
-        json!({"id": 19, "method": "tools/call", "params": {"name": "hangar_update_workspace", "arguments": {"auto_nudge": 1}}}),
-        json!({"id": 20, "method": "tools/call", "params": {"name": "hangar_update_workspace", "arguments": {}}}),
-        json!({"id": 21, "method": "tools/call", "params": {"name": "hangar_select_workspace", "arguments": {}}}),
-        json!({"id": 22, "method": "tools/call", "params": {"name": "hangar_select_workspace", "arguments": {"workspace": false}}}),
-        json!({"id": 23, "method": "tools/call", "params": {"name": "hangar_pin_workspace", "arguments": {"workspace": 0, "pinned": "yes"}}}),
-        json!({"id": 24, "method": "tools/call", "params": {"name": "hangar_sort_workspaces", "arguments": {}}}),
-        json!({"id": 25, "method": "tools/call", "params": {"name": "hangar_sort_workspaces", "arguments": {"order": 1}}}),
-        json!({"id": 26, "method": "tools/call", "params": {"name": "hangar_sort_workspaces", "arguments": {"order": "bogus"}}}),
-        json!({"id": 27, "method": "tools/call", "params": {"name": "hangar_focus_tab", "arguments": {}}}),
-        json!({"id": 28, "method": "tools/call", "params": {"name": "hangar_focus_tab", "arguments": {"session_id": "bad"}}}),
-        json!({"id": 29, "method": "tools/call", "params": {"name": "hangar_close_tab", "arguments": {"session_id": 1, "force": "no"}}}),
-        json!({"id": 30, "method": "tools/call", "params": {"name": "hangar_pin_tab", "arguments": {"session_id": 1, "pinned": "no"}}}),
-        json!({"id": 31, "method": "tools/call", "params": {"name": "hangar_move_tab", "arguments": {"session_id": 1, "delta": "bad"}}}),
-        json!({"id": 32, "method": "tools/call", "params": {"name": "hangar_move_tab", "arguments": {"session_id": 1, "index": -1}}}),
-        json!({"id": 33, "method": "tools/call", "params": {"name": "hangar_move_tab", "arguments": {"session_id": 1}}}),
-        json!({"id": 34, "method": "tools/call", "params": {"name": "hangar_move_tab", "arguments": {"session_id": 1, "delta": 1, "index": 0}}}),
-        json!({"id": 35, "method": "tools/call", "params": {"name": "hangar_sort_tabs", "arguments": {"workspace": false, "order": "name"}}}),
-        json!({"id": 36, "method": "tools/call", "params": {"name": "hangar_send_input", "arguments": {"session_id": 1}}}),
-        json!({"id": 37, "method": "tools/call", "params": {"name": "hangar_set_tab_auto_nudge", "arguments": {}}}),
-        json!({"id": 38, "method": "tools/call", "params": {"name": "hangar_send_message", "arguments": {"to": "a"}}}),
+        json!({"id": 13, "method": "tools/call", "params": {"name": "rusterm_list_tabs", "arguments": 123}}),
+        json!({"id": 14, "method": "tools/call", "params": {"name": "rusterm_create_workspace", "arguments": {}}}),
+        json!({"id": 15, "method": "tools/call", "params": {"name": "rusterm_create_workspace", "arguments": {"folder": 123}}}),
+        json!({"id": 16, "method": "tools/call", "params": {"name": "rusterm_update_workspace", "arguments": {"workspace": true, "name": "a"}}}),
+        json!({"id": 17, "method": "tools/call", "params": {"name": "rusterm_update_workspace", "arguments": {"name": 1}}}),
+        json!({"id": 18, "method": "tools/call", "params": {"name": "rusterm_update_workspace", "arguments": {"folder": 1}}}),
+        json!({"id": 19, "method": "tools/call", "params": {"name": "rusterm_update_workspace", "arguments": {"auto_nudge": 1}}}),
+        json!({"id": 20, "method": "tools/call", "params": {"name": "rusterm_update_workspace", "arguments": {}}}),
+        json!({"id": 21, "method": "tools/call", "params": {"name": "rusterm_select_workspace", "arguments": {}}}),
+        json!({"id": 22, "method": "tools/call", "params": {"name": "rusterm_select_workspace", "arguments": {"workspace": false}}}),
+        json!({"id": 23, "method": "tools/call", "params": {"name": "rusterm_pin_workspace", "arguments": {"workspace": 0, "pinned": "yes"}}}),
+        json!({"id": 24, "method": "tools/call", "params": {"name": "rusterm_sort_workspaces", "arguments": {}}}),
+        json!({"id": 25, "method": "tools/call", "params": {"name": "rusterm_sort_workspaces", "arguments": {"order": 1}}}),
+        json!({"id": 26, "method": "tools/call", "params": {"name": "rusterm_sort_workspaces", "arguments": {"order": "bogus"}}}),
+        json!({"id": 27, "method": "tools/call", "params": {"name": "rusterm_focus_tab", "arguments": {}}}),
+        json!({"id": 28, "method": "tools/call", "params": {"name": "rusterm_focus_tab", "arguments": {"session_id": "bad"}}}),
+        json!({"id": 29, "method": "tools/call", "params": {"name": "rusterm_close_tab", "arguments": {"session_id": 1, "force": "no"}}}),
+        json!({"id": 30, "method": "tools/call", "params": {"name": "rusterm_pin_tab", "arguments": {"session_id": 1, "pinned": "no"}}}),
+        json!({"id": 31, "method": "tools/call", "params": {"name": "rusterm_move_tab", "arguments": {"session_id": 1, "delta": "bad"}}}),
+        json!({"id": 32, "method": "tools/call", "params": {"name": "rusterm_move_tab", "arguments": {"session_id": 1, "index": -1}}}),
+        json!({"id": 33, "method": "tools/call", "params": {"name": "rusterm_move_tab", "arguments": {"session_id": 1}}}),
+        json!({"id": 34, "method": "tools/call", "params": {"name": "rusterm_move_tab", "arguments": {"session_id": 1, "delta": 1, "index": 0}}}),
+        json!({"id": 35, "method": "tools/call", "params": {"name": "rusterm_sort_tabs", "arguments": {"workspace": false, "order": "name"}}}),
+        json!({"id": 36, "method": "tools/call", "params": {"name": "rusterm_send_input", "arguments": {"session_id": 1}}}),
+        json!({"id": 37, "method": "tools/call", "params": {"name": "rusterm_set_tab_auto_nudge", "arguments": {}}}),
+        json!({"id": 38, "method": "tools/call", "params": {"name": "rusterm_send_message", "arguments": {"to": "a"}}}),
     ];
     let err_lines: Vec<String> = err_cases.iter().map(Value::to_string).collect();
     let resps = send_lines(&err_lines, Ok(json!({})));
@@ -888,29 +888,29 @@ fn mcp_serve_io_covers_all_protocol_validation_and_tool_paths() {
 
     // Valid calls across every tool + read_screen (text, lines, fallback) + RPC error.
     let valid_calls: Vec<Value> = vec![
-        json!({"id": 100, "method": "tools/call", "params": {"name": "hangar_config_auto_nudge", "arguments": {"enabled": "on"}}}),
-        json!({"id": 101, "method": "tools/call", "params": {"name": "hangar_list_workspaces"}}),
-        json!({"id": 102, "method": "tools/call", "params": {"name": "hangar_create_workspace", "arguments": {"folder": "/tmp"}}}),
-        json!({"id": 103, "method": "tools/call", "params": {"name": "hangar_update_workspace", "arguments": {"workspace": 0, "auto_nudge": "on"}}}),
-        json!({"id": 104, "method": "tools/call", "params": {"name": "hangar_select_workspace", "arguments": {"workspace": 0}}}),
-        json!({"id": 105, "method": "tools/call", "params": {"name": "hangar_pin_workspace", "arguments": {"workspace": "api", "pinned": true}}}),
-        json!({"id": 106, "method": "tools/call", "params": {"name": "hangar_sort_workspaces", "arguments": {"order": "name"}}}),
-        json!({"id": 107, "method": "tools/call", "params": {"name": "hangar_discover_workspace", "arguments": null}}),
-        json!({"id": 108, "method": "tools/call", "params": {"name": "hangar_list_tabs"}}),
-        json!({"id": 109, "method": "tools/call", "params": {"name": "hangar_open_tab", "arguments": {}}}),
-        json!({"id": 110, "method": "tools/call", "params": {"name": "hangar_focus_tab", "arguments": {"session_id": 1}}}),
-        json!({"id": 111, "method": "tools/call", "params": {"name": "hangar_pin_tab", "arguments": {"session_id": 1, "pinned": false}}}),
-        json!({"id": 112, "method": "tools/call", "params": {"name": "hangar_move_tab", "arguments": {"session_id": 1, "index": 0}}}),
-        json!({"id": 113, "method": "tools/call", "params": {"name": "hangar_sort_tabs", "arguments": {"workspace": "api", "order": "status"}}}),
-        json!({"id": 114, "method": "tools/call", "params": {"name": "hangar_close_tab", "arguments": {"session_id": 1, "force": true}}}),
-        json!({"id": 115, "method": "tools/call", "params": {"name": "hangar_reopen_tab"}}),
-        json!({"id": 116, "method": "tools/call", "params": {"name": "hangar_list_closed_tabs"}}),
-        json!({"id": 117, "method": "tools/call", "params": {"name": "hangar_tab_status", "arguments": {"session_id": 1}}}),
-        json!({"id": 118, "method": "tools/call", "params": {"name": "hangar_send_input", "arguments": {"session_id": 1, "text": "ls"}}}),
-        json!({"id": 119, "method": "tools/call", "params": {"name": "hangar_wait_session", "arguments": {"target": "1"}}}),
-        json!({"id": 120, "method": "tools/call", "params": {"name": "hangar_set_tab_auto_nudge", "arguments": {"mode": "on"}}}),
-        json!({"id": 121, "method": "tools/call", "params": {"name": "hangar_send_message", "arguments": {"to": "1", "message": "hi"}}}),
-        json!({"id": 122, "method": "tools/call", "params": {"name": "hangar_message_history"}}),
+        json!({"id": 100, "method": "tools/call", "params": {"name": "rusterm_config_auto_nudge", "arguments": {"enabled": "on"}}}),
+        json!({"id": 101, "method": "tools/call", "params": {"name": "rusterm_list_workspaces"}}),
+        json!({"id": 102, "method": "tools/call", "params": {"name": "rusterm_create_workspace", "arguments": {"folder": "/tmp"}}}),
+        json!({"id": 103, "method": "tools/call", "params": {"name": "rusterm_update_workspace", "arguments": {"workspace": 0, "auto_nudge": "on"}}}),
+        json!({"id": 104, "method": "tools/call", "params": {"name": "rusterm_select_workspace", "arguments": {"workspace": 0}}}),
+        json!({"id": 105, "method": "tools/call", "params": {"name": "rusterm_pin_workspace", "arguments": {"workspace": "api", "pinned": true}}}),
+        json!({"id": 106, "method": "tools/call", "params": {"name": "rusterm_sort_workspaces", "arguments": {"order": "name"}}}),
+        json!({"id": 107, "method": "tools/call", "params": {"name": "rusterm_discover_workspace", "arguments": null}}),
+        json!({"id": 108, "method": "tools/call", "params": {"name": "rusterm_list_tabs"}}),
+        json!({"id": 109, "method": "tools/call", "params": {"name": "rusterm_open_tab", "arguments": {}}}),
+        json!({"id": 110, "method": "tools/call", "params": {"name": "rusterm_focus_tab", "arguments": {"session_id": 1}}}),
+        json!({"id": 111, "method": "tools/call", "params": {"name": "rusterm_pin_tab", "arguments": {"session_id": 1, "pinned": false}}}),
+        json!({"id": 112, "method": "tools/call", "params": {"name": "rusterm_move_tab", "arguments": {"session_id": 1, "index": 0}}}),
+        json!({"id": 113, "method": "tools/call", "params": {"name": "rusterm_sort_tabs", "arguments": {"workspace": "api", "order": "status"}}}),
+        json!({"id": 114, "method": "tools/call", "params": {"name": "rusterm_close_tab", "arguments": {"session_id": 1, "force": true}}}),
+        json!({"id": 115, "method": "tools/call", "params": {"name": "rusterm_reopen_tab"}}),
+        json!({"id": 116, "method": "tools/call", "params": {"name": "rusterm_list_closed_tabs"}}),
+        json!({"id": 117, "method": "tools/call", "params": {"name": "rusterm_tab_status", "arguments": {"session_id": 1}}}),
+        json!({"id": 118, "method": "tools/call", "params": {"name": "rusterm_send_input", "arguments": {"session_id": 1, "text": "ls"}}}),
+        json!({"id": 119, "method": "tools/call", "params": {"name": "rusterm_wait_session", "arguments": {"target": "1"}}}),
+        json!({"id": 120, "method": "tools/call", "params": {"name": "rusterm_set_tab_auto_nudge", "arguments": {"mode": "on"}}}),
+        json!({"id": 121, "method": "tools/call", "params": {"name": "rusterm_send_message", "arguments": {"to": "1", "message": "hi"}}}),
+        json!({"id": 122, "method": "tools/call", "params": {"name": "rusterm_message_history"}}),
     ];
     let valid_lines: Vec<String> = valid_calls.iter().map(Value::to_string).collect();
     let resps = send_lines(&valid_lines, Ok(json!({"ok": true})));
@@ -919,8 +919,8 @@ fn mcp_serve_io_covers_all_protocol_validation_and_tool_paths() {
         assert_eq!(r["result"]["isError"], false, "expected success: {r}");
     }
 
-    // hangar_read_screen with `text`, `lines`, and RPC error.
-    let req = json!({"id": 200, "method": "tools/call", "params": {"name": "hangar_read_screen", "arguments": {"session_id": 1}}}).to_string();
+    // rusterm_read_screen with `text`, `lines`, and RPC error.
+    let req = json!({"id": 200, "method": "tools/call", "params": {"name": "rusterm_read_screen", "arguments": {"session_id": 1}}}).to_string();
     let r_text = send_lines(
         std::slice::from_ref(&req),
         Ok(json!({"text": "hello screen"})),
@@ -1033,17 +1033,17 @@ fn control_server_handles_utf8_json_oversized_disconnect_and_active_socket() {
     eof_thread.join().unwrap();
     let _ = std::fs::remove_file(&eof_sock);
 
-    // Run the `hangar` binary directly with `--version` and `--help` to cover `main.rs` CLI dispatch.
-    let bin = env!("CARGO_BIN_EXE_hangar");
+    // Run the `rusterm` binary directly with `--version` and `--help` to cover `main.rs` CLI dispatch.
+    let bin = env!("CARGO_BIN_EXE_rusterm");
     let ver = std::process::Command::new(bin)
         .arg("--version")
         .output()
-        .expect("run hangar --version");
+        .expect("run rusterm --version");
     assert!(ver.status.success());
     let help = std::process::Command::new(bin)
         .arg("--help")
         .output()
-        .expect("run hangar --help");
+        .expect("run rusterm --help");
     assert!(help.status.success());
 
     // `ControlServer::start` error when parent path is a regular file (`create_dir_all` fails).

@@ -36,13 +36,13 @@ def below_root(path):
     return real
 
 
-def sweep_trial():
-    """Ends what still works in the trial folder: the programs of the tabs,
-    also those that left their parent."""
+def sweep_trial(folder=None):
+    """Ends what still works in the trial folder, or in one folder of it: the
+    programs of the tabs, also those that left their parent."""
     spec = importlib.util.spec_from_file_location("sweep", HERE + "/sweep.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.sweep(ROOT)
+    return module.sweep(below_root(folder) if folder else ROOT)
 
 
 def environment(case):
@@ -387,8 +387,8 @@ def type_line(case, session, line):
                        (line + "\r").encode()).decode()})
 
 
-def wait_for(what, done):
-    end = time.monotonic() + 10
+def wait_for(what, done, seconds=10):
+    end = time.monotonic() + seconds
     while not done():
         if time.monotonic() > end:
             sys.exit(f"no {what}")
@@ -512,4 +512,5 @@ def main():
         sweep_trial()
 
 
-main()
+if __name__ == "__main__":
+    main()

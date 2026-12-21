@@ -244,13 +244,13 @@ impl RushDirs {
     ///
     /// Both are `~/Library/Application Support/<channel>/rush`. `rush` takes one
     /// `--dir` for the daemon, so when the socket path there is too long, the
-    /// daemon folder alone moves to `~/.hangar/rush`. When that is too long as
+    /// daemon folder alone moves to `~/.rusterm/rush`. When that is too long as
     /// well, it stays, and `rush` uses its `rpc.fifo`.
     pub(crate) fn for_home(home: &Path) -> Self {
         Self::for_channel(home, crate::instance_name())
     }
 
-    /// The folders of the channel `name` (`hangar` or `hangar-preview`), so
+    /// The folders of the channel `name` (`rusterm` or `rusterm-preview`), so
     /// that the two never share a Rush daemon.
     pub(crate) fn for_channel(home: &Path, name: &str) -> Self {
         let mut dirs = Self::under(
@@ -271,15 +271,87 @@ impl RushDirs {
     }
 }
 
-/// A shim folder that rusterm made, now or in an earlier version.
+/// A folder of commands that this app or the old one put into the `PATH` of a
+/// tab: `shims`, or one of the old app (docs/rename.md, 2.5).
 fn is_rusterm_shims(path: &Path, shims: &Path) -> bool {
-    let legacy = path.ends_with("shims")
-        && path
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with(concat!(crate::names::cli!(), "-rush-")));
-    path == shims || legacy
+    path == shims || is_tmp_shims(path) || is_of_an_old_tab(path)
+}
+
+/// The names of a folder and of those above it.
+fn names_upwards(path: &Path) -> impl Iterator<Item = &str> {
+    path.ancestors()
+        .map(|folder| folder.file_name().and_then(OsStr::to_str).unwrap_or(""))
+}
+
+/// `/tmp/<program>-rush-<uid>/shims`, where versions before the state folder
+/// had them.
+fn is_tmp_shims(path: &Path) -> bool {
+    let mut names = names_upwards(path);
+    names.next() == Some("shims")
+        && names.next().is_some_and(|name| {
+            [crate::names::CLI, crate::names::OLD.cli]
+                .iter()
+                .any(|cli| name.starts_with(&format!("{cli}-rush-")))
+        })
+}
+
+/// A folder of the old app. It is known by its place, as its home folder does
+/// not have to be the one of this process.
+fn is_of_an_old_tab(path: &Path) -> bool {
+    let old = crate::names::OLD.cli;
+    let preview = format!("{old}-preview");
+    let hidden = |name: &str| {
+        name.strip_prefix('.')
+            .is_some_and(|name| name == old || name == preview)
+    };
+    let names: Vec<&str> = names_upwards(path).take(4).collect();
+    match names[..] {
+        ["shims", "rush", channel, above] => {
+            hidden(channel)
+                || (above == "Application Support" && (channel == old || channel == preview))
+        }
+        ["bin", _, "profiles", home] => hidden(home),
+        ["preview-bin", home, ..] => hidden(home),
+        _ => false,
+    }
+}
+
+/// What a start from a tab of the old app changes in its environment, before
+/// anything reads it: the settings that lead to the rush of the old app.
+/// Every tab inherits from this process, also one that does not run rush.
+/// Settings of the user stay.
+#[must_use]
+pub fn without_old_tab(
+    inherited: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, Option<OsString>)> {
+    let old_tmp = format!("{}-rush-", crate::names::OLD.cli);
+    let of_old = |shims: &Path| {
+        let mut names = names_upwards(shims);
+        is_of_an_old_tab(shims)
+            || (names.next() == Some("shims")
+                && names.next().is_some_and(|name| name.starts_with(&old_tmp)))
+    };
+    let mut changes = Vec::new();
+    let mut forget = |name: &'static str, shims: &dyn Fn(PathBuf) -> PathBuf| {
+        if inherited(name).is_some_and(|value| of_old(&shims(value.into()))) {
+            changes.push((name, None));
+        }
+    };
+    forget("RUSH_SHIM_DIR", &|dir| dir);
+    forget("RUSH_DAEMON_DIR", &|dir| dir.join("shims"));
+    forget("CLAUDE_CODE_SHELL_PREFIX", &|program| {
+        program.parent().map(Path::to_owned).unwrap_or_default()
+    });
+    if let Some(path) = inherited("PATH") {
+        let all: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        let kept: Vec<&PathBuf> = all.iter().filter(|dir| !of_old(dir)).collect();
+        if kept.len() < all.len() {
+            // Entries that came out of `split_paths` hold no separator.
+            let path = std::env::join_paths(kept).unwrap_or_default();
+            changes.push(("PATH", Some(path)));
+        }
+    }
+    changes
 }
 
 /// `path` without the rusterm shim folders, and whether it had any.
@@ -694,7 +766,7 @@ pub(crate) fn ensure_daemon(runtime_dir: &Path, rush_program: &Path) {
         // Wait for it on a thread of its own, so that it leaves no zombie.
         Ok(mut child) => {
             let _ = thread::Builder::new()
-                .name("hangar-rush-reap".to_owned())
+                .name("rusterm-rush-reap".to_owned())
                 .spawn(move || {
                     let _ = child.wait();
                 });
@@ -708,7 +780,7 @@ struct PollSignal {
     poke: u64,
 }
 
-/// Live bridge between `hangar` and `rush --daemon`.
+/// Live bridge between `rusterm` and `rush --daemon`.
 pub(crate) struct RushBridge {
     dirs: RushDirs,
     /// The `rush` of the newest tab. The lock also keeps a spawn and the
@@ -774,7 +846,7 @@ impl RushBridge {
         let poll_panel = Arc::clone(&panel_open);
         let poll_signal = Arc::clone(&signal);
         let poller = thread::Builder::new()
-            .name("hangar-rush-telemetry".to_owned())
+            .name("rusterm-rush-telemetry".to_owned())
             .spawn(move || {
                 let mut last_error = None;
                 let mut supervisor = supervisor::Supervisor::default();
@@ -1092,9 +1164,9 @@ mod repair_tests {
     #[test]
     fn cargo_test_programs_are_told_apart_from_the_app() {
         assert!(is_test_program(Path::new("/t/debug/deps/tabs-0a1b")));
-        assert!(!is_test_program(Path::new("/t/debug/hangar")));
+        assert!(!is_test_program(Path::new("/t/debug/rusterm")));
         assert!(!is_test_program(Path::new(
-            "/Applications/Hangar.app/Contents/MacOS/hangar"
+            "/Applications/Rusterm.app/Contents/MacOS/rusterm"
         )));
         assert!(is_test_program(&std::env::current_exe().unwrap()));
     }
@@ -1118,15 +1190,15 @@ mod repair_tests {
     fn the_runtime_folder_is_in_application_support() {
         let dirs = RushDirs::for_home(Path::new("/Users/a"));
 
-        let root = Path::new("/Users/a/Library/Application Support/hangar/rush");
+        let root = Path::new("/Users/a/Library/Application Support/rusterm/rush");
         assert_eq!(dirs, RushDirs::under(root));
     }
 
     #[test]
     fn only_the_daemon_folder_moves_when_the_socket_path_is_too_long() {
-        // `rpc.sock` below Application Support is 49 bytes longer than home.
-        let fits = PathBuf::from(format!("/{}", "a".repeat(53)));
-        let long = PathBuf::from(format!("/{}", "a".repeat(54)));
+        // `rpc.sock` below Application Support is 50 bytes longer than home.
+        let fits = PathBuf::from(format!("/{}", "a".repeat(52)));
+        let long = PathBuf::from(format!("/{}", "a".repeat(53)));
 
         assert_eq!(socket_length(&RushDirs::for_home(&fits)), 103);
         assert!(RushDirs::for_home(&fits).daemon.starts_with(&fits));
@@ -1137,9 +1209,9 @@ mod repair_tests {
         let dirs = RushDirs::for_home(&long);
         assert_eq!(
             dirs.root,
-            long.join("Library/Application Support/hangar/rush")
+            long.join("Library/Application Support/rusterm/rush")
         );
-        assert_eq!(dirs.daemon, long.join(".hangar/rush"));
+        assert_eq!(dirs.daemon, long.join(".rusterm/rush"));
         assert!(socket_length(&dirs) <= 103);
     }
 
@@ -1350,6 +1422,115 @@ mod repair_tests {
         assert!(options.env.is_empty());
     }
 
+    /// Every folder that a tab of the old app has in its `PATH` (docs/rename.md, 2.5).
+    const OLD_TAB_PATH: &str = "/Users/a/Library/Application Support/hangar/rush/shims:\
+        /Users/a/Library/Application Support/hangar-preview/rush/shims:\
+        /Users/a/.hangar/rush/shims:/Users/a/.hangar-preview/rush/shims:\
+        /tmp/hangar-rush-501/shims:/Users/a/.hangar/profiles/3f2a/bin:\
+        /Users/a/.hangar/preview-bin:/Users/a/hangar/bin:/usr/bin";
+
+    #[test]
+    fn a_tab_opened_from_an_old_tab_has_the_whole_new_set_and_no_old_folder() {
+        let mut options = SpawnOptions::new("rush", "/");
+        inject_env(
+            &mut options,
+            7,
+            Path::new("/rt"),
+            Path::new("/rt/shims"),
+            Path::new("/usr/bin/rush"),
+            Some(OsStr::new(OLD_TAB_PATH)),
+            None,
+        );
+        let path = options.env.iter().find(|(k, _)| k == "PATH").unwrap();
+        // A folder that only has the word in its name is of the user.
+        assert_eq!(path.1, "/rt/shims:/Users/a/hangar/bin:/usr/bin");
+        for (name, value) in &options.env {
+            assert!(!name.to_string_lossy().starts_with("HANGAR_"), "{name:?}");
+            let text = value.to_string_lossy();
+            assert!(!text.contains("Support/hangar"), "{name:?}: {text}");
+        }
+        for name in ["RUSTERM_SESSION_ID", "RUSTERM_AGENT_BRIEF"] {
+            assert!(has(&options, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_start_from_an_old_tab_forgets_the_rush_of_the_old_app() {
+        for old in [
+            "/Users/a/Library/Application Support/hangar/rush",
+            "/Users/a/Library/Application Support/hangar-preview/rush",
+            "/Users/a/.hangar/rush",
+            "/tmp/hangar-rush-501",
+        ] {
+            let changes = without_old_tab(|name| match name {
+                "CLAUDE_CODE_SHELL_PREFIX" => Some(format!("{old}/shims/rush-agent").into()),
+                "RUSH_SHIM_DIR" => Some(format!("{old}/shims").into()),
+                "RUSH_DAEMON_DIR" => Some(old.into()),
+                "PATH" => Some(OLD_TAB_PATH.into()),
+                _ => None,
+            });
+            assert_eq!(
+                changes,
+                [
+                    ("RUSH_SHIM_DIR", None),
+                    ("RUSH_DAEMON_DIR", None),
+                    ("CLAUDE_CODE_SHELL_PREFIX", None),
+                    ("PATH", Some("/Users/a/hangar/bin:/usr/bin".into())),
+                ],
+                "{old}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_keeps_the_settings_of_the_user_and_of_this_app() {
+        for own in [
+            "/Users/a/work/hangar/rush",
+            "/Users/a/Library/Application Support/rusterm/rush",
+        ] {
+            let changes = without_old_tab(|name| match name {
+                "CLAUDE_CODE_SHELL_PREFIX" => Some(format!("{own}/shims/rush-agent").into()),
+                "RUSH_SHIM_DIR" => Some(format!("{own}/shims").into()),
+                "RUSH_DAEMON_DIR" => Some(own.into()),
+                "PATH" => Some(format!("{own}/shims:/usr/bin").into()),
+                _ => None,
+            });
+            assert!(changes.is_empty(), "{own}: {changes:?}");
+        }
+        assert!(without_old_tab(|_| None).is_empty());
+    }
+
+    #[test]
+    fn a_fallback_tab_opened_from_an_old_tab_drops_the_old_settings() {
+        for old in [
+            "/Users/a/Library/Application Support/hangar/rush",
+            "/Users/a/Library/Application Support/hangar-preview/rush",
+            "/Users/a/.hangar/rush",
+        ] {
+            let mut options = SpawnOptions::new("rush", "/");
+            fallback_env(&mut options, &RushDirs::under("/rt"), |name| match name {
+                "CLAUDE_CODE_SHELL_PREFIX" => Some(format!("{old}/shims/rush-agent").into()),
+                "RUSH_SHIM_DIR" => Some(format!("{old}/shims").into()),
+                "RUSH_DAEMON_DIR" => Some(old.into()),
+                "PATH" => Some(OLD_TAB_PATH.into()),
+                _ => None,
+            });
+            assert_eq!(
+                options.env_remove,
+                [
+                    "CLAUDE_CODE_SHELL_PREFIX",
+                    "RUSH_SHIM_DIR",
+                    "RUSH_DAEMON_DIR"
+                ],
+                "{old}"
+            );
+            assert_eq!(
+                options.env,
+                [("PATH".into(), "/Users/a/hangar/bin:/usr/bin".into())]
+            );
+        }
+    }
+
     #[test]
     fn a_new_tab_does_not_inherit_the_old_tmp_shims_in_path() {
         let mut options = SpawnOptions::new("rush", "/");
@@ -1379,8 +1560,8 @@ mod tests {
             "/Users/someone",
             "/Users/a-rather-long-account-name-for-a-socket-path",
         ] {
-            let stable = RushDirs::for_channel(Path::new(home), "hangar");
-            let preview = RushDirs::for_channel(Path::new(home), "hangar-preview");
+            let stable = RushDirs::for_channel(Path::new(home), "rusterm");
+            let preview = RushDirs::for_channel(Path::new(home), "rusterm-preview");
             assert_ne!(stable.daemon, preview.daemon, "{home}");
             assert_ne!(stable.shims(), preview.shims(), "{home}");
             // The stable folders stay where they were.
@@ -1391,7 +1572,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = PathBuf::from(format!("/tmp/hangar-rb-{name}-{}", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/rusterm-rb-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1457,8 +1638,8 @@ mod tests {
         inject_env(
             &mut opts,
             42,
-            Path::new("/tmp/hangar-rush-501"),
-            Path::new("/tmp/hangar-rush-501/shims"),
+            Path::new("/tmp/rusterm-rush-501"),
+            Path::new("/tmp/rusterm-rush-501/shims"),
             Path::new("/usr/local/bin/rush"),
             Some(OsStr::new("/usr/bin:/bin")),
             Some(OsStr::new("/bin/zsh")),
@@ -1470,29 +1651,29 @@ mod tests {
                 .find(|(key, _)| key == k)
                 .map(|(_, v)| v.to_string_lossy().into_owned())
         };
-        assert_eq!(get("HANGAR_SESSION_ID").as_deref(), Some("42"));
-        let brief = get("HANGAR_AGENT_BRIEF").expect("Hangar provides the startup prompt");
+        assert_eq!(get("RUSTERM_SESSION_ID").as_deref(), Some("42"));
+        let brief = get("RUSTERM_AGENT_BRIEF").expect("Rusterm provides the startup prompt");
         assert_eq!(brief, include_str!("../docs/agent-context.md"));
         assert!(!brief.contains("--when-idle"));
         assert!(!brief.contains("tab wait"));
-        assert!(!brief.contains("/tmp/hangar-rush-501"));
+        assert!(!brief.contains("/tmp/rusterm-rush-501"));
         assert_eq!(
             get("RUSH_DAEMON_DIR").as_deref(),
-            Some("/tmp/hangar-rush-501")
+            Some("/tmp/rusterm-rush-501")
         );
         assert_eq!(
             get("CLAUDE_CODE_SHELL_PREFIX").as_deref(),
-            Some("/tmp/hangar-rush-501/shims/rush-agent")
+            Some("/tmp/rusterm-rush-501/shims/rush-agent")
         );
         assert_eq!(get("RUSH_LOGIN_SHELL").as_deref(), Some("/bin/zsh"));
         assert_eq!(get("SHELL").as_deref(), Some("/usr/local/bin/rush"));
         assert_eq!(
             get("RUSH_SHIM_DIR").as_deref(),
-            Some("/tmp/hangar-rush-501/shims")
+            Some("/tmp/rusterm-rush-501/shims")
         );
         assert_eq!(
             get("PATH").as_deref(),
-            Some("/tmp/hangar-rush-501/shims:/usr/bin:/bin")
+            Some("/tmp/rusterm-rush-501/shims:/usr/bin:/bin")
         );
     }
 

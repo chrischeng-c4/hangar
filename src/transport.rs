@@ -21,8 +21,8 @@ use crate::terminal::{
 /// bracketed pastes before treating `\r` as submit.
 pub const CONTROL_SUBMIT_DELAY: Duration = Duration::from_millis(35);
 
-/// Resolves the Control Plane UDS socket path using an explicit `HANGAR_SOCKET`
-/// override when non-empty, falling back to `/tmp/hangar-ctl-<euid>.sock`.
+/// Resolves the Control Plane UDS socket path using an explicit `RUSTERM_SOCKET`
+/// override when non-empty, falling back to `/tmp/rusterm-ctl-<euid>.sock`.
 pub fn resolve_control_socket_path(override_env: Option<&OsStr>) -> PathBuf {
     if let Some(path) = override_env.filter(|v| !v.is_empty()) {
         return PathBuf::from(path);
@@ -31,7 +31,7 @@ pub fn resolve_control_socket_path(override_env: Option<&OsStr>) -> PathBuf {
 }
 
 /// Returns the Control Plane UDS socket path for this user (honoring
-/// `HANGAR_SOCKET` when set and non-empty).
+/// `RUSTERM_SOCKET` when set and non-empty).
 pub fn default_control_socket_path() -> PathBuf {
     let path =
         resolve_control_socket_path(std::env::var_os(crate::names::var!("SOCKET")).as_deref());
@@ -182,7 +182,7 @@ impl SessionTransport for InProcessTransport {
         if submit {
             let weak = Arc::downgrade(&self.terminal);
             let _ = std::thread::Builder::new()
-                .name("hangar-control-submit".into())
+                .name("rusterm-control-submit".into())
                 .spawn(move || {
                     std::thread::sleep(CONTROL_SUBMIT_DELAY);
                     if let Some(terminal) = weak.upgrade() {

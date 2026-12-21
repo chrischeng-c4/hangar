@@ -72,9 +72,9 @@ mod tests {
             "1 Claude conversation has no saved id and cannot be resumed automatically: a."
         );
         assert_eq!(
-            missing_line(&names(&["hangar:links", "weave:console"])).unwrap(),
+            missing_line(&names(&["rusterm:links", "weave:console"])).unwrap(),
             "2 Claude conversations have no saved id and cannot be resumed automatically: \
-             hangar:links, weave:console."
+             rusterm:links, weave:console."
         );
         assert_eq!(
             missing_line(&names(&["a", "b", "c", "d", "e"])).unwrap(),

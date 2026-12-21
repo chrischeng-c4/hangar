@@ -505,7 +505,7 @@ mod tests {
 
     /// A home folder of its own with these folders in it.
     fn home(test: &str, folders: &[&str]) -> PathBuf {
-        let home = std::env::temp_dir().join(format!("hangar-{test}-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("rusterm-{test}-{}", std::process::id()));
         for folder in folders {
             std::fs::create_dir_all(home.join(folder)).unwrap();
         }

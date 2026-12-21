@@ -89,9 +89,13 @@ clone_at() {
     local repo=$1 folder=$2 ref=$3
     require_clone_of "$repo" "$folder" || return 1
     [ -d "$folder" ] || git clone -q "$repo" "$folder" || return 1
-    if [ -n "$(git -C "$folder" status --porcelain --untracked-files=no)" ]; then
+    if [ -n "$(git --no-optional-locks -C "$folder" status --porcelain --untracked-files=no)" ]; then
         echo "guard: $folder has changes" >&2
         return 1
     fi
-    git -C "$folder" checkout -q "$ref"
+    # A checkout writes the index also when nothing changes, and rush is then
+    # built again.
+    [ "$(git -C "$folder" rev-parse HEAD)" = "$(git -C "$folder" rev-parse -q --verify "$ref^{commit}")" ] &&
+        ! git -C "$folder" symbolic-ref -q HEAD >/dev/null && return
+    git -C "$folder" checkout -q --detach "$ref"
 }

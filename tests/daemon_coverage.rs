@@ -3,7 +3,7 @@
 //! `src/lib.rs` daemon re-attach + Quit Choice Dialog).
 //!
 //! All tests use isolated temporary socket paths under `/tmp/hg-cov-*` and
-//! never touch `/tmp/hangar-pty-<uid>.sock` or `/tmp/hangar-ctl-<uid>.sock`.
+//! never touch `/tmp/rusterm-pty-<uid>.sock` or `/tmp/rusterm-ctl-<uid>.sock`.
 
 mod support;
 
@@ -298,7 +298,7 @@ fn daemon_reattach_restores_layout_placeholders_and_extra_cli_sessions() {
     assert!(dom.by_id("workspace-0").is_some());
     assert!(dom.by_id("workspace-1").is_some());
     assert!(dom.by_id("workspace-2").is_some());
-    assert!(dom.by_id("hangard-badge").is_some());
+    assert!(dom.by_id("rustermd-badge").is_some());
     assert!(s1.id != s2.id && s2.id != s3.id);
 
     // Opening telemetry panel and adjusting gate/debug/reset forwards through daemon client.
@@ -386,7 +386,7 @@ fn in_process_quit_dialog_and_daemon_launch_error_paths() {
 
 #[test]
 fn main_binary_cli_daemon_control_and_mcp_subcommands() {
-    let bin = env!("CARGO_BIN_EXE_hangar");
+    let bin = env!("CARGO_BIN_EXE_rusterm");
     let pty_sock = iso_sock("bin-pty");
     let ctl_sock = iso_sock("bin-ctl");
 
@@ -410,30 +410,30 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
     // Failed control-plane call when no daemon is listening.
     let fail_list = Command::new(bin)
         .args(["tab", "list"])
-        .env("HANGAR_SOCKET", &ctl_sock)
+        .env("RUSTERM_SOCKET", &ctl_sock)
         .output()
         .unwrap();
     assert!(!fail_list.status.success());
 
-    // Spawn `hangar daemon serve --socket=<pty_sock>` with isolated HANGAR_SOCKET.
+    // Spawn `rusterm daemon serve --socket=<pty_sock>` with isolated RUSTERM_SOCKET.
     let mut daemon_proc = Command::new(bin)
         .arg("daemon")
         .arg("serve")
         .arg(format!("--socket={}", pty_sock.display()))
-        .env("HANGAR_SOCKET", &ctl_sock)
+        .env("RUSTERM_SOCKET", &ctl_sock)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn hangar daemon serve");
+        .expect("spawn rusterm daemon serve");
 
     let deadline = Instant::now() + PATIENCE;
     while DaemonClient::connect(&pty_sock).is_err() {
-        assert!(Instant::now() < deadline, "hangard did not bind socket");
+        assert!(Instant::now() < deadline, "rustermd did not bind socket");
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // Spawn one session via DaemonClient and verify `hangar daemon status` observes it.
+    // Spawn one session via DaemonClient and verify `rusterm daemon status` observes it.
     let client = DaemonClient::connect(&pty_sock).unwrap();
     let info = client
         .spawn_session(sh_req(
@@ -460,17 +460,17 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
     let status_stdout = String::from_utf8_lossy(&status_out.stdout);
     assert!(status_stdout.contains("sessions=1"), "{status_stdout}");
 
-    // Run `hangar mcp` initialize handshake over stdin/stdout via real binary!
+    // Run `rusterm mcp` initialize handshake over stdin/stdout via real binary!
     let mut mcp_child = Command::new(bin)
         .arg("mcp")
-        .env("HANGAR_SOCKET", &ctl_sock)
-        .env("HANGAR_WORKSPACE", "cli-ws")
-        .env("HANGAR_SESSION_ID", info.id.to_string())
+        .env("RUSTERM_SOCKET", &ctl_sock)
+        .env("RUSTERM_WORKSPACE", "cli-ws")
+        .env("RUSTERM_SESSION_ID", info.id.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn hangar mcp");
+        .expect("spawn rusterm mcp");
     {
         let stdin = mcp_child.stdin.as_mut().unwrap();
         writeln!(
@@ -483,17 +483,17 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
     assert!(mcp_out.status.success());
     let mcp_stdout = String::from_utf8_lossy(&mcp_out.stdout);
     assert!(
-        mcp_stdout.contains("protocolVersion") && mcp_stdout.contains("\"name\":\"hangar\""),
+        mcp_stdout.contains("protocolVersion") && mcp_stdout.contains("\"name\":\"rusterm\""),
         "{mcp_stdout}"
     );
 
-    // Send SIGTERM to `hangar daemon serve` to test signal handler clean shutdown!
+    // Send SIGTERM to `rusterm daemon serve` to test signal handler clean shutdown!
     // SAFETY: sending SIGTERM to our own spawned child process.
     unsafe {
         libc::kill(daemon_proc.id() as libc::pid_t, libc::SIGTERM);
     }
     let exit = daemon_proc.wait().unwrap();
-    assert!(exit.success(), "hangard SIGTERM exit: {exit}");
+    assert!(exit.success(), "rustermd SIGTERM exit: {exit}");
     assert!(!pty_sock.exists());
     let _ = std::fs::remove_file(&ctl_sock);
 }
@@ -553,15 +553,19 @@ fn daemon_folder_change_subscriber_shutdown_and_drop_cleanup() {
     // `shell_launch()` resolves the default shell in `$HOME` (or returns a clean error).
     let _ = rusterm::shell_launch();
 
-    // `hangar daemon serve --socket=/nonexistent/...` fails cleanly with non-zero exit code.
-    let bin = env!("CARGO_BIN_EXE_hangar");
+    // `rusterm daemon serve --socket=/nonexistent/...` fails cleanly with non-zero exit code.
+    let bin = env!("CARGO_BIN_EXE_rusterm");
     let bad_bind = Command::new(bin)
-        .args(["daemon", "serve", "--socket=/nonexistent-hangar-dir/a.sock"])
+        .args([
+            "daemon",
+            "serve",
+            "--socket=/nonexistent-rusterm-dir/a.sock",
+        ])
         .output()
         .unwrap();
     assert!(!bad_bind.status.success());
 
-    // `hangar daemon serve` with an unwritable `HANGAR_SOCKET` logs a warning and still serves PTYs.
+    // `rusterm daemon serve` with an unwritable `RUSTERM_SOCKET` logs a warning and still serves PTYs.
     let warn_sock = iso_sock("ctl-warn");
     let warn_proc = Command::new(bin)
         .args([
@@ -569,15 +573,15 @@ fn daemon_folder_change_subscriber_shutdown_and_drop_cleanup() {
             "serve",
             &format!("--socket={}", warn_sock.display()),
         ])
-        .env("HANGAR_SOCKET", "/nonexistent-hangar-dir/ctl.sock")
+        .env("RUSTERM_SOCKET", "/nonexistent-rusterm-dir/ctl.sock")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn warn hangard");
+        .expect("spawn warn rustermd");
     let deadline = Instant::now() + PATIENCE;
     while !warn_sock.exists() {
-        assert!(Instant::now() < deadline, "warn hangard never bound");
+        assert!(Instant::now() < deadline, "warn rustermd never bound");
         std::thread::sleep(Duration::from_millis(20));
     }
     let stop_out = Command::new(bin)

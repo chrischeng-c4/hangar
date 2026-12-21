@@ -1161,7 +1161,7 @@ mod tests {
 
     fn scratch(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "hangar-claude-session-{label}-{}",
+            "rusterm-claude-session-{label}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1838,7 +1838,7 @@ mod tests {
     #[test]
     fn transcript_extraction_handles_exact_id_large_tail_ask_user_and_edge_cases() {
         let dir = scratch("transcript-cov");
-        let cwd = Path::new("/tmp/hangar-proj-cov");
+        let cwd = Path::new("/tmp/rusterm-proj-cov");
         let proj_dir = dir.join(encode_project_dir(cwd));
         fs::create_dir_all(&proj_dir).unwrap();
 
@@ -1881,7 +1881,7 @@ mod tests {
         assert!(!big_turn.used_ask_user_question);
 
         // `find_latest_assistant_turn` with non-existent cwd returns None cleanly.
-        assert!(find_latest_assistant_turn(Path::new("/nonexistent-hangar-dir-xyz")).is_none());
+        assert!(find_latest_assistant_turn(Path::new("/nonexistent-rusterm-dir-xyz")).is_none());
 
         fs::remove_dir_all(&dir).unwrap();
     }

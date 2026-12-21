@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # hangar calls macOS system APIs, so it builds only on macOS. The label names
+  # rusterm calls macOS system APIs, so it builds only on macOS. The label names
   # a version so that the image does not change under us, as macos-latest does.
   lint:
     name: "lint: fmt, clippy"

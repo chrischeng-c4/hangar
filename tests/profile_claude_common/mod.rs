@@ -27,7 +27,7 @@ pub fn home() -> &'static PathBuf {
         std::fs::create_dir_all(&home).unwrap();
         let home = home.canonicalize().unwrap();
         std::env::set_var("HOME", &home);
-        std::env::set_var("HANGAR_SOCKET", home.join("ctl.sock"));
+        std::env::set_var("RUSTERM_SOCKET", home.join("ctl.sock"));
         std::env::remove_var("CLAUDE_CONFIG_DIR");
         home
     })
@@ -37,7 +37,10 @@ pub fn config(profile: &str) -> PathBuf {
     if profile == "default" {
         home().join(".claude")
     } else {
-        home().join(".hangar/profiles").join(profile).join("claude")
+        home()
+            .join(".rusterm/profiles")
+            .join(profile)
+            .join("claude")
     }
 }
 
@@ -204,7 +207,7 @@ pub fn both(name: &str) -> (Value, Value) {
 pub fn agent(name: &str) -> String {
     r#"d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
 mkdir -p "$d"
-printf '{"sessionId":"sess-NAME-%s"}' "$HANGAR_PROFILE_ID" > "$d/$$.tmp"
+printf '{"sessionId":"sess-NAME-%s"}' "$RUSTERM_PROFILE_ID" > "$d/$$.tmp"
 mv "$d/$$.tmp" "$d/$$.json"
 echo ready
 while read line; do echo "got:$line"; done"#

@@ -598,7 +598,7 @@ pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new(test: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("hangar-{test}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("rusterm-{test}-{}", std::process::id()));
         std::fs::create_dir_all(&path).expect("a temporary folder");
         Self(std::fs::canonicalize(path).expect("it is there"))
     }

@@ -683,7 +683,7 @@ impl Live {
                 };
                 let transport = Arc::clone(&self.transport);
                 let spawned = std::thread::Builder::new()
-                    .name("hangar-send-enter".to_owned())
+                    .name("rusterm-send-enter".to_owned())
                     .spawn(move || {
                         std::thread::sleep(delay);
                         let _ = transport.write_user(b"\r");
@@ -790,7 +790,7 @@ impl Live {
         }
         slot.timer = Some(due);
         let _ = std::thread::Builder::new()
-            .name("hangar-search-timer".into())
+            .name("rusterm-search-timer".into())
             .spawn(move || {
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
                 waker();
@@ -1080,7 +1080,7 @@ impl Live {
                 let transport = Arc::clone(&self.transport);
                 let payload = input::paste(cmd, bracketed);
                 let _ = std::thread::Builder::new()
-                    .name("hangar-bang-run".to_owned())
+                    .name("rusterm-bang-run".to_owned())
                     .spawn(move || {
                         std::thread::sleep(Duration::from_millis(35));
                         if transport.write_user(&payload).is_ok() {

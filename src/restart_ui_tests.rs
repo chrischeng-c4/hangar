@@ -28,7 +28,7 @@ fn rusterm() -> Rusterm {
 
 type Kept = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
 
-/// A window with `hangar`, and the state and sessions it holds.
+/// A window with `rusterm`, and the state and sessions it holds.
 fn open(rusterm: Rusterm) -> (Harness, Kept) {
     let kept: Kept = Rc::default();
     let out = Rc::clone(&kept);
@@ -145,7 +145,7 @@ fn the_control_method_app_restart_answers_the_caller() {
     assert!(response
         .error
         .unwrap_or_default()
-        .contains("installed Hangar app"));
+        .contains("installed Rusterm app"));
 }
 
 #[test]

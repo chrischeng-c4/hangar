@@ -50,7 +50,7 @@ impl Daemon {
         let dir = PathBuf::from(format!("/tmp/hg-stop-{}-{n}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("pty.sock");
-        let child = Command::new(env!("CARGO_BIN_EXE_hangar"))
+        let child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", "serve", "--socket"])
             .arg(&socket)
             .env_clear()
@@ -71,7 +71,7 @@ impl Daemon {
         };
         let deadline = Instant::now() + PATIENCE;
         while DaemonClient::connect(&daemon.socket).is_err() {
-            assert!(Instant::now() < deadline, "hangard did not start");
+            assert!(Instant::now() < deadline, "rustermd did not start");
             std::thread::sleep(Duration::from_millis(10));
         }
         daemon
@@ -112,7 +112,7 @@ impl Daemon {
     fn wait_for_end(&mut self) {
         let deadline = Instant::now() + PATIENCE;
         while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "hangard did not end");
+            assert!(Instant::now() < deadline, "rustermd did not end");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(self.child.wait().unwrap().success());
@@ -150,7 +150,7 @@ fn assert_gone(pids: &[libc::pid_t]) {
     while pids.iter().any(|&pid| alive(pid)) {
         assert!(
             Instant::now() < deadline,
-            "programs still run after hangard ended: {:?}",
+            "programs still run after rustermd ended: {:?}",
             pids.iter().filter(|&&pid| alive(pid)).collect::<Vec<_>>()
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -306,7 +306,7 @@ fn closing_one_tab_kills_a_stubborn_program_soon() {
 fn daemon_stop_of_the_command_line_returns_after_the_programs() {
     let mut daemon = Daemon::start();
     let (_, pid) = daemon.open(STUBBORN);
-    let stopped = Command::new(env!("CARGO_BIN_EXE_hangar"))
+    let stopped = Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .args(["daemon", "stop", "--socket"])
         .arg(&daemon.socket)
         .env_clear()
@@ -315,7 +315,7 @@ fn daemon_stop_of_the_command_line_returns_after_the_programs() {
         .output()
         .unwrap();
     assert!(stopped.status.success(), "{stopped:?}");
-    assert!(!daemon.socket.exists(), "it returned before hangard ended");
+    assert!(!daemon.socket.exists(), "it returned before rustermd ended");
     daemon.wait_for_end();
     assert_gone(&[pid]);
 }
@@ -340,7 +340,7 @@ fn a_second_rustermd_cannot_start_while_the_first_stops() {
     let mut daemon = Daemon::start();
     let (_, pid) = daemon.open(&as_job(SAVES));
     daemon.client().shutdown().unwrap();
-    let mut second = Command::new(env!("CARGO_BIN_EXE_hangar"))
+    let mut second = Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .args(["daemon", "serve", "--socket"])
         .arg(&daemon.socket)
         .env_clear()
@@ -360,7 +360,7 @@ fn a_second_rustermd_cannot_start_while_the_first_stops() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let second = second.wait_with_output().unwrap();
-    assert!(!second.status.success(), "a second hangard ran");
+    assert!(!second.status.success(), "a second rustermd ran");
     let said = String::from_utf8_lossy(&second.stderr);
     assert!(said.contains("already running"), "{said}");
     daemon.wait_for_end();
