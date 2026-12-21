@@ -147,11 +147,12 @@ fn the_rush_daemon_keeps_the_limit_that_hangard_got() {
     let told = daemon.dir.join("rush-limits");
     let rush = daemon.dir.join("rush");
     // A stand-in: as a daemon it writes its limits, as a shell it is `sh`.
+    // It ends at once, so it is started again and may run twice at a time.
     fs::write(
         &rush,
         format!(
             "#!/bin/sh\nif [ \"$1\" = --daemon ]; then\n\
-             echo \"$(ulimit -Sn) $(ulimit -Hn)\" > '{0}.new'; mv '{0}.new' '{0}'; exit\n\
+             echo \"$(ulimit -Sn) $(ulimit -Hn)\" > '{0}.new.'$$; mv '{0}.new.'$$ '{0}'; exit\n\
              fi\nexec /bin/sh \"$@\"\n",
             told.display()
         ),
