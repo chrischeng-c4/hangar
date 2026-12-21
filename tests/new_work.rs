@@ -165,6 +165,11 @@ impl App {
                                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                                 .env("HOME", &home)
                                 .env("OUT", &out)
+                                // So that a coverage run sees the program of the line.
+                                .envs(
+                                    std::env::var_os("LLVM_PROFILE_FILE")
+                                        .map(|v| ("LLVM_PROFILE_FILE", v)),
+                                )
                                 .envs(state.tab_env.clone())
                                 .stdin(Stdio::null())
                                 .stdout(Stdio::null())
@@ -913,4 +918,121 @@ fn the_plugin_is_valid_and_its_skill_names_real_commands() {
     }
     assert!(found >= 2, "the skill shows its commands");
     assert!(skill.contains("rusterm wt new "));
+}
+
+/// The built program, as it is typed in a shell of the repository.
+fn program(world: &World, args: &[&str]) -> Command {
+    let env = world.env();
+    let mut command = Command::new(&env.exe);
+    command
+        .args(args)
+        .current_dir(&world.main)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &env.temp)
+        .env("RUSTERM_SOCKET", &world.app.socket)
+        .envs(env.git_env)
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)));
+    command
+}
+
+#[test]
+fn the_program_prints_what_it_made_and_why_it_could_not() {
+    let world = World::new();
+    let out = program(&world, &["wt", "new", "fix", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(made["branch"], "fix");
+    assert_eq!(made["session_id"], 7);
+
+    let again = program(&world, &["wt", "new", "fix"]).output().unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(said.starts_with("rusterm wt new: "), "{said}");
+    assert!(said.contains("already exists"), "{said}");
+
+    let other = program(&world, &["wt", "new", "more"]).output().unwrap();
+    assert!(other.status.success(), "{other:?}");
+    let said = String::from_utf8_lossy(&other.stdout);
+    assert!(
+        said.starts_with("Started claude in a new worktree."),
+        "{said}"
+    );
+
+    let gone = world.dir.join("gone");
+    let late = program(&world, &["wt", "exec", gone.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(late.status.code(), Some(1));
+}
+
+#[test]
+fn the_mcp_tool_makes_the_same() {
+    let world = World::new();
+    let mut child = program(&world, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, arguments) in [json!({"name": "fix"}), json!({"name": "fix"}), json!(1)]
+        .into_iter()
+        .enumerate()
+    {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "rusterm_new_worktree", "arguments": arguments}});
+        writeln!(stdin, "{call}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answers: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(answers[0]["result"]["isError"], false, "{answers:?}");
+    let text = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let made: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(made["branch"], "fix");
+    assert_eq!(answers[1]["result"]["isError"], true);
+    assert!(answers[2].to_string().contains("must be a JSON object"));
+}
+
+#[test]
+fn a_bad_session_name_task_file_or_destination_makes_nothing() {
+    let world = World::new();
+    let mut named = request("fix");
+    named.session_name = Some("two\nlines".into());
+    assert!(world.run(&named).unwrap_err().contains("session name"));
+
+    let mut from_folder = request("fix");
+    from_folder.prompt_file = Some(world.dir.0.clone());
+    assert!(world.run(&from_folder).unwrap_err().contains("not a file"));
+
+    let long = world.dir.join("long");
+    fs::write(&long, "a ".repeat(200_000)).unwrap();
+    let mut from_long = request("fix");
+    from_long.prompt_file = Some(long);
+    assert!(world.run(&from_long).unwrap_err().contains("KiB"));
+    world.nothing_made();
+
+    let elsewhere = world.dir.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, world.dir.join("repo/main-wt")).unwrap();
+    assert!(world.run(&request("fix")).unwrap_err().contains("symlink"));
+    assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
+    assert_eq!(world.branches(), "main");
+}
+
+#[test]
+fn workspaces_of_one_name_are_told_to_the_app_by_their_number() {
+    let world = World::new();
+    let first = workspace("ws", &world.main, "grouped");
+    let mut second = first.clone();
+    second["index"] = json!(1);
+    second["selected"] = json!(false);
+    world.app.set(|s| s.workspaces = vec![first, second]);
+    world.run(&request("fix")).expect("started");
+    assert_eq!(world.app.opened().unwrap()["workspace"], 0);
 }
