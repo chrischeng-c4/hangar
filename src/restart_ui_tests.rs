@@ -21,15 +21,15 @@ fn sessions_for(cx: &mut Setup) -> Rc<Sessions> {
     ))
 }
 
-fn rusterm() -> Rusterm {
+pub(super) fn rusterm() -> Rusterm {
     let tab = Session::new("~", None, Program::Shell, Status::Idle);
     Rusterm::new(vec![Workspace::new("home", vec![tab])])
 }
 
-type Kept = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
+pub(super) type Kept = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
 
 /// A window with `rusterm`, and the state and sessions it holds.
-fn open(rusterm: Rusterm) -> (Harness, Kept) {
+pub(super) fn open(rusterm: Rusterm) -> (Harness, Kept) {
     let kept: Kept = Rc::default();
     let out = Rc::clone(&kept);
     let mut harness = Harness::open(1280., 800., move |wake| {
@@ -47,15 +47,15 @@ fn open(rusterm: Rusterm) -> (Harness, Kept) {
     (harness, kept)
 }
 
-fn state_of(kept: &Kept) -> Shared {
+pub(super) fn state_of(kept: &Kept) -> Shared {
     kept.borrow().as_ref().unwrap().0
 }
 
-fn sessions_of(kept: &Kept) -> Rc<Sessions> {
+pub(super) fn sessions_of(kept: &Kept) -> Rc<Sessions> {
     Rc::clone(&kept.borrow().as_ref().unwrap().1)
 }
 
-fn press(harness: &mut Harness, id: &str) -> bool {
+pub(super) fn press(harness: &mut Harness, id: &str) -> bool {
     let found = harness.runtime_mut().activate(id).is_ok();
     harness.draw();
     harness.draw();

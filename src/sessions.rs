@@ -16,6 +16,7 @@ use weave_desktop::{Action, Sender};
 
 use crate::auto_nudge::AutoNudgeNotice;
 use crate::claude_scan::{ScanLoop, ScanOutcome, Shells};
+use crate::claude_tab;
 use crate::control::ControlServer;
 use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
 use crate::daemon_client::{DaemonClient, DaemonSessionTransport, SubscriptionHandle};
@@ -160,6 +161,8 @@ pub(crate) struct Sessions {
     undo_grace: Cell<Duration>,
     next: Cell<SessionId>,
     launch: Box<dyn Fn() -> Result<Launch, String>>,
+    /// The switch of `claude_tab` is off.
+    plain: Cell<bool>,
     clipboard: Clipboard,
     /// The home folder, with its links resolved.
     home: Option<PathBuf>,
@@ -354,6 +357,7 @@ impl Sessions {
             undo_grace: Cell::new(DEFAULT_UNDO_GRACE),
             next: Cell::new(0),
             launch: Box::new(launch),
+            plain: Cell::new(false),
             clipboard,
             home,
             woken,
@@ -719,6 +723,39 @@ impl Sessions {
         session
     }
 
+    /// Tabs that are opened from now on get the Rusterm skills and startup
+    /// text, or with `plain` neither. Writes the plugin of this build.
+    pub(crate) fn set_plain_terminal(&self, plain: bool) {
+        self.plain.set(plain);
+        if !plain {
+            if let Some(Err(err)) =
+                crate::restart_window::data_dir().map(|data| claude_tab::write_plugin(&data))
+            {
+                eprintln!("{CLI}: cannot write the plugin for Claude Code: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn is_plain_terminal(&self) -> bool {
+        self.plain.get()
+    }
+
+    /// The switch as the file keeps it.
+    pub(crate) fn apply_claude_switch(&self, _saved: &crate::store::Saved) {}
+
+    fn set_up_claude(&self, options: &mut crate::terminal::SpawnOptions) {
+        // Without a data folder there is no installation to speak of.
+        let Some(data) = crate::restart_window::data_dir() else {
+            return;
+        };
+        let on = !self.plain.get();
+        // Not one that could not be written.
+        let plugin = claude_tab::plugin_in(&data);
+        claude_tab::apply(options, plugin.as_deref(), on, |name| {
+            std::env::var_os(name)
+        });
+    }
+
     fn open_in_daemon(
         &self,
         tab_id: &str,
@@ -734,6 +771,7 @@ impl Sessions {
                 launch.options.cwd = folder.to_path_buf();
             }
             crate::ensure_rush_login_arg(&mut launch);
+            self.set_up_claude(&mut launch.options);
             tab_id::set_in(&mut launch.options.env, tab_id);
             let mut req = SpawnSessionRequest::from_options(
                 workspace.to_owned(),
@@ -788,6 +826,7 @@ impl Sessions {
         binding: &crate::profiles::Binding,
     ) -> Result<Tab, String> {
         let mut launch = (self.launch)()?;
+        self.set_up_claude(&mut launch.options);
         if let Some(folder) = folder {
             launch.options.cwd = folder.to_path_buf();
         }

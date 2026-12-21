@@ -17,6 +17,7 @@ mod build_info;
 mod cells;
 mod claude_scan;
 pub mod claude_session;
+mod claude_tab;
 pub mod cli;
 pub mod control;
 pub mod daemon;
@@ -43,7 +44,6 @@ mod move_view_tests;
 pub mod names;
 #[cfg(test)]
 mod names_pin_tests;
-mod claude_tab;
 pub mod new_work;
 mod new_workspace;
 pub mod notify;
@@ -70,6 +70,8 @@ pub mod pull_line;
 pub mod pull_request;
 #[cfg(test)]
 mod restart_ui_tests;
+#[cfg(test)]
+mod claude_tab_ui_tests;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
@@ -1197,6 +1199,8 @@ pub struct Rusterm {
     pub font_size: f32,
     /// App-level (Global) feature flags (`On` / `Off`, out-of-the-box defaults).
     pub features: GlobalFeatureFlags,
+    /// Tabs opened from now on get no Rusterm skills and no startup text.
+    pub plain_terminal: bool,
 }
 
 /// The size of the window until the host says another.
@@ -1266,6 +1270,7 @@ impl Rusterm {
             history: serde_json::Value::Null,
             telemetry_open: false,
             inspector_open: false,
+            plain_terminal: false,
             inspector_page: Default::default(),
             changes: Default::default(),
             shell_panel: Default::default(),
@@ -2156,6 +2161,7 @@ impl Rusterm {
             features: self.features,
             font_size,
             inspector_open: self.inspector_open,
+            plain_terminal: self.plain_terminal,
         }
     }
     fn save_desk(desk: &ProfileState) -> SavedDesk {
@@ -7857,6 +7863,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -8635,6 +8642,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -8711,6 +8719,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),

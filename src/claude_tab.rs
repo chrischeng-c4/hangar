@@ -1,41 +1,166 @@
 //! What a tab gets for Claude Code: the plugin with the Rusterm skills and the
 //! startup text. One switch controls both (`docs/new-work.md`).
 
-use std::ffi::OsString;
+use std::ffi::{CString, OsStr, OsString};
+use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::names::{var, CLI};
 use crate::terminal::SpawnOptions;
+
+/// The words of the card in App settings, as the owner approved them.
+pub(crate) const TITLE: &str = "Rusterm Skills and Startup Text";
+pub(crate) const TEXT: &str = "Gives Claude Code the Rusterm skill /rusterm:new-wt and a short \
+text about Rusterm tabs. Applies to tabs you open afterwards. Open tabs and running sessions keep \
+what they have.";
 
 /// The folders of more plugins that Claude Code loads (2.1.280 or later).
 pub(crate) const PLUGIN_DIRS: &str = "CLAUDE_CODE_PLUGIN_DIRS";
 /// The plugin, below the data folder of this installation.
 const FOLDER: &str = "claude-plugin";
 
-/// Writes the plugin of this build below `data` and returns its folder.
-pub(crate) fn write_plugin(_data: &Path) -> io::Result<PathBuf> {
-    Err(io::Error::other("not built yet"))
+/// The files of the plugin, as this build carries them.
+const FILES: [(&str, &str); 2] = [
+    (
+        ".claude-plugin/plugin.json",
+        include_str!("../plugin/.claude-plugin/plugin.json"),
+    ),
+    (
+        "skills/new-wt/SKILL.md",
+        include_str!("../plugin/skills/new-wt/SKILL.md"),
+    ),
+];
+
+/// The plugin folder below `data`, when it is there.
+pub(crate) fn plugin_in(data: &Path) -> Option<PathBuf> {
+    let folder = data.join(FOLDER);
+    let manifest = folder.join(FILES[0].0);
+    (!folder.is_symlink() && manifest.is_file()).then_some(folder)
 }
+
+/// Writes the plugin of this build below `data` and returns its folder. The
+/// folder is replaced in one step, so a session that loaded it always finds a
+/// whole plugin.
+pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
+    let folder = data.join(FOLDER);
+    let there = match fs::symlink_metadata(&folder) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(io::Error::other(format!(
+                "{} is not a folder",
+                folder.display()
+            )));
+        }
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    if FILES
+        .iter()
+        .all(|(name, text)| fs::read(folder.join(name)).is_ok_and(|old| old == text.as_bytes()))
+    {
+        return Ok(folder);
+    }
+    fs::create_dir_all(data)?;
+    let fresh = data.join(format!(".{FOLDER}-{}", crate::tab_id::new()));
+    let made = FILES.iter().try_for_each(|(name, text)| {
+        let file = fresh.join(name);
+        fs::create_dir_all(file.parent().unwrap_or(&fresh))?;
+        fs::write(file, text)
+    });
+    let placed = made.and_then(|()| {
+        if there {
+            swap(&fresh, &folder)
+        } else {
+            fs::rename(&fresh, &folder)
+        }
+    });
+    // Holds the old plugin now, or a new one that was not placed.
+    remove_ours(&fresh);
+    placed.map(|()| folder)
+}
+
+fn swap(one: &Path, other: &Path) -> io::Result<()> {
+    let path = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
+    let (one, other) = (path(one)?, path(other)?);
+    // SAFETY: two NUL-terminated paths that live through the call.
+    match unsafe { libc::renamex_np(one.as_ptr(), other.as_ptr(), libc::RENAME_SWAP) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Removes the files that Rusterm writes, and the folders that are then empty.
+fn remove_ours(folder: &Path) {
+    for (name, _) in FILES {
+        let file = folder.join(name);
+        let _ = fs::remove_file(&file);
+        for dir in file.ancestors().skip(1) {
+            if !dir.starts_with(folder) || fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Whether `dir` is the plugin folder of some installation of Rusterm.
+fn is_ours(dir: &Path) -> bool {
+    let data = dir.parent();
+    dir.file_name() == Some(OsStr::new(FOLDER))
+        && data
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with(CLI))
+        && data
+            .and_then(Path::parent)
+            .is_some_and(|parent| parent.ends_with("Library/Application Support"))
+}
+
+/// Set beside [`var!`]`("AGENT_CONTEXT")`, so that a Rusterm which was started
+/// from such a tab knows that it did not come from the user.
+const PLAIN: &str = var!("PLAIN_TAB");
 
 /// Sets what a new tab gets. `plugin` is the folder that was written, `on` the
 /// switch, `inherited` the environment of this process.
 pub(crate) fn apply(
-    _options: &mut SpawnOptions,
-    _plugin: Option<&Path>,
-    _on: bool,
-    _inherited: impl Fn(&str) -> Option<OsString>,
+    options: &mut SpawnOptions,
+    plugin: Option<&Path>,
+    on: bool,
+    inherited: impl Fn(&str) -> Option<OsString>,
 ) {
+    let mut remove = |name: &str| options.env_remove.push(name.into());
+    let mut dirs: Vec<PathBuf> = inherited(PLUGIN_DIRS)
+        .map(|value| {
+            std::env::split_paths(&value)
+                .filter(|dir| !dir.as_os_str().is_empty() && !is_ours(dir))
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.extend(plugin.filter(|_| on).map(Path::to_path_buf));
+    match std::env::join_paths(&dirs) {
+        Ok(value) if !dirs.is_empty() => options.env.push((PLUGIN_DIRS.into(), value)),
+        _ => remove(PLUGIN_DIRS),
+    }
+    if !on {
+        remove(var!("AGENT_BRIEF"));
+        for name in [var!("AGENT_CONTEXT"), PLAIN] {
+            let value = if name == PLAIN { "1" } else { "0" };
+            options.env.push((name.into(), value.into()));
+        }
+    } else if inherited(PLAIN).is_some() {
+        remove(PLAIN);
+        remove(var!("AGENT_CONTEXT"));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::fs;
     use std::os::unix::fs::symlink;
     use std::process::Command;
 
     use super::*;
-    use crate::names::var;
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rt-ct-{}-{name}", std::process::id()));
@@ -62,7 +187,11 @@ mod tests {
     }
 
     /// What a stand-in `claude` in a tab with these options sees.
-    fn seen(on: bool, plugin: Option<&Path>, inherited: &[(&str, &str)]) -> HashMap<String, String> {
+    fn seen(
+        on: bool,
+        plugin: Option<&Path>,
+        inherited: &[(&str, &str)],
+    ) -> HashMap<String, String> {
         let inherited: HashMap<String, String> = inherited
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -119,6 +248,16 @@ mod tests {
     }
 
     #[test]
+    fn the_daemon_is_told_what_not_to_inherit() {
+        let mut options = SpawnOptions::new("/bin/sh", "/");
+        apply(&mut options, None, false, |_| None);
+        let wire = crate::daemon::WireSpawnOptions::from(&options);
+        let sent = serde_json::to_string(&wire).unwrap();
+        let back: crate::daemon::WireSpawnOptions = serde_json::from_str(&sent).unwrap();
+        assert_eq!(back.into_spawn_options().env_remove, options.env_remove);
+    }
+
+    #[test]
     fn a_symlink_in_its_place_is_refused() {
         let data = temp("link");
         let elsewhere = temp("elsewhere");
@@ -140,10 +279,7 @@ mod tests {
 
     #[test]
     fn off_is_a_plain_terminal_also_from_inside_a_rusterm_tab() {
-        let inherited = [
-            (PLUGIN_DIRS, RELEASE),
-            (var!("AGENT_BRIEF"), "text"),
-        ];
+        let inherited = [(PLUGIN_DIRS, RELEASE), (var!("AGENT_BRIEF"), "text")];
         let got = seen(false, Some(Path::new(RELEASE)), &inherited);
         assert!(!got.contains_key(PLUGIN_DIRS));
         assert!(!got.contains_key(var!("AGENT_BRIEF")));

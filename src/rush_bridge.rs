@@ -478,10 +478,16 @@ pub(crate) fn inject_env(
     ));
     // The interactive shell consumes this before reading startup files. Never
     // interpolate workspace names, repository data or PTY output into it.
-    options.env.push((
-        OsString::from(crate::names::var!("AGENT_BRIEF")),
-        OsString::from(crate::cli::AGENT_BRIEF),
-    ));
+    let plain = options
+        .env
+        .iter()
+        .any(|(name, value)| name == crate::names::var!("AGENT_CONTEXT") && value == "0");
+    if !plain {
+        options.env.push((
+            OsString::from(crate::names::var!("AGENT_BRIEF")),
+            OsString::from(crate::cli::AGENT_BRIEF),
+        ));
+    }
     options.env.push((
         OsString::from("RUSH_DAEMON_DIR"),
         runtime_dir.as_os_str().to_os_string(),
