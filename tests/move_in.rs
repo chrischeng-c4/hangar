@@ -4332,6 +4332,68 @@ fn a_move_that_stopped_with_the_file_aside_does_not_send_the_user_to_hangar() {
     assert!(!said.contains("open Hangar."), "{said}");
 }
 
+/// The disk is full from the last check on: neither it nor "idle" is written,
+/// so `move.json` still names a move, and Hangar can be used again.
+#[test]
+fn a_file_that_is_back_is_said_also_when_idle_was_not_written() {
+    for tabs in [true, false] {
+        let sim = Sim::new();
+        if !tabs {
+            let program = hangard_pid();
+            fs::remove_file(sim.socket()).unwrap();
+            sim.world().end(program);
+        }
+        for step in [Step::SetAside, Step::Restore] {
+            sim.at(step, Edge::After, |sim| {
+                sim.world().fail_in = Some(0);
+                true
+            });
+        }
+        let (log, down) = (Log::default(), Arc::default());
+        let mut shown = window(start(&sim, &log, &down));
+        press(&mut shown, "move-stop");
+        if tabs {
+            press(&mut shown, "move-dialog-confirm");
+        }
+        until(&mut shown, "failed", |w| words(w).contains("Try again"));
+        assert!(sim.old_file().exists());
+        assert!(
+            words(&shown).contains("Your tabs were not moved"),
+            "{tabs}: {}",
+            words(&shown)
+        );
+    }
+}
+
+/// Its tabs are not behind the lock of a move that ended long ago.
+#[test]
+fn a_rusterm_in_use_starts_also_when_the_lock_cannot_be_opened() {
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    let lock = sim.data().join("move.lock");
+    let block = |blocked: bool| {
+        if blocked {
+            fs::remove_file(&lock).unwrap();
+            fs::create_dir(&lock).unwrap();
+        } else {
+            fs::remove_dir(&lock).unwrap();
+        }
+    };
+    let begun = || start(&sim, &Log::default(), &Arc::default());
+    // Something is due: the window says what is wrong.
+    block(true);
+    assert!(matches!(begun(), Begin::Window(_)));
+    block(false);
+    sim.mover().set_after(None).unwrap();
+    block(true);
+    assert!(matches!(begun(), Begin::Usual(None)));
+    // Also when Rusterm never moved anything.
+    fs::remove_file(sim.data().join("move.json")).unwrap();
+    assert!(matches!(begun(), Begin::Usual(None)));
+    fs::remove_file(sim.new_file()).unwrap();
+    assert!(matches!(begun(), Begin::Window(_)));
+}
+
 /// The first start after the move, with a tab that runs. Nothing may reach
 /// that tab before the user sees it.
 #[test]
@@ -4379,6 +4441,7 @@ fn the_report_keeps_the_keys_from_the_tabs_and_the_window_can_be_closed() {
     for key in ["w", "t", "v", "k", "j", ","] {
         let press = KeyPress::new(Key::Character(key.into()), command);
         let _ = window.runtime_mut().key(&press).unwrap();
+        assert!(!window.runtime_mut().shortcut(&press).unwrap(), "{key}");
         window.draw();
         assert!(has(&window, "move-show"), "{key}");
     }

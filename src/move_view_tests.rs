@@ -403,7 +403,7 @@ impl Real {
             }
             real.draw();
             let shown = texts_of(&real.runtime);
-            let steps = shown.iter().any(|text| text == "Moving your tabs");
+            let steps = shown.iter().any(|text| text.contains("Moving your tabs"));
             if shown.len() > 3 && (name == "Rename-progress" || !steps) {
                 break;
             }
@@ -670,6 +670,28 @@ fn tabs_that_ended_before_the_question_are_not_asked_about() {
 }
 
 #[test]
+fn tabs_that_end_while_the_question_is_open_are_not_asked_about_again() {
+    let changed = Confirmation {
+        changed: true,
+        ..Confirmation::default()
+    };
+    let script = Script::new([
+        found(Window::Closed),
+        Screen::Confirm(confirmation()),
+        Screen::Confirm(changed),
+        Screen::FoundNoTabs { window_open: false },
+    ])
+    .seen(seen(Back::Refused));
+    let mut window = open(&script);
+    until(&mut window, "found", |h| says(h, "found your Hangar tabs"));
+    press(&mut window, "move-stop");
+    until(&mut window, "asked", |h| says(h, "api-gateway"));
+    press(&mut window, "move-dialog-confirm");
+    until(&mut window, "looked", |h| says(h, "No tabs are running"));
+    assert_eq!(script.asked(), ["start", "check", "confirm", "cancel"]);
+}
+
+#[test]
 fn an_old_window_that_runs_its_tabs_says_that_they_end() {
     let script = Script::new([found(Window::OpenRunsTabs)]).seen(seen(Back::Refused));
     let mut window = open(&script);
@@ -778,6 +800,11 @@ fn a_file_that_appeared_before_the_stop_leaves_the_tabs_running() {
     until(&mut window, "said", |h| says(h, "not there before"));
     assert!(says(&window, "Rusterm did not open your tabs yet."));
     assert!(says(&window, "9 tabs are still running."));
+    assert!(!says(&window, "stopped"));
+    let mut unknown = seen(Back::Refused);
+    unknown.around.running = None;
+    script.set(|inner| inner.seen = unknown);
+    until(&mut window, "unknown", |h| !says(h, "still running"));
     assert!(!says(&window, "stopped"));
 }
 
