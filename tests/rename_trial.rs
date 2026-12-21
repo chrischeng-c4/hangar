@@ -326,6 +326,35 @@ fn a_name_that_is_already_there_is_not_taken_and_not_removed() {
     assert!(!new.exists(), "its own folder stayed");
 }
 
+/// A checkout writes the index, and then cargo builds rush again.
+#[test]
+fn a_clone_that_is_at_its_commit_is_not_touched() {
+    let scratch = Scratch::new("clone-again");
+    let clone = scratch.0.join("clone");
+    let ask = |ref_: &str| {
+        let output = guards(&format!("clone_at \"$1\" \"$2\" {ref_}"), &[repo(), &clone]);
+        assert!(output.status.success(), "{output:?}");
+        let git = clone.join(".git");
+        let written = |file: &str| fs::metadata(git.join(file)).unwrap().modified().unwrap();
+        (
+            fs::read_to_string(git.join("HEAD")).unwrap(),
+            written("HEAD"),
+            written("index"),
+        )
+    };
+    // What the script asks for: a commit, not the branch of the clone.
+    let commit = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let commit = String::from_utf8(commit.stdout).unwrap();
+    let first = ask(commit.trim());
+    assert_eq!(first.0.trim(), commit.trim());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(ask(commit.trim()), first);
+}
+
 #[test]
 fn a_clone_with_changes_is_left_as_it_is() {
     let scratch = Scratch::new("dirty");

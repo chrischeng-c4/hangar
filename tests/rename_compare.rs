@@ -32,7 +32,8 @@ fn before() -> Value {
 fn moved() -> Value {
     let mut after = before();
     after["version"] = json!(2);
-    after["profile"] = json!({"id": "default", "name": "Default"});
+    // The profile that the app has when the file names none.
+    after["profile"] = serde_json::to_value(rusterm::profiles::Profile::default()).unwrap();
     // The move writes each saved id as waiting id too.
     after["workspaces"][0]["tabs"][0]["waiting_claude_session_id"] = json!("x1");
     after

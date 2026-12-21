@@ -989,6 +989,11 @@ Everything runs in temporary folders with its own `HOME`, sockets and runtime fo
 6. rush 0.3.2, 0.3.3 and 0.7.0 as the old daemon.
 7. **An agent in a sandbox**, for example Codex, may not write to `~/Library` and may not reach the daemon there. A command must still run. Record whether the gate and the telemetry work.
 
+`scripts/try-rename.sh` does this: "old" makes the recordings of the first part, "move" runs steps 1 to 7 as cases, each with 0.6.2 and with the background program 0.3.0. The list is in `tests/fixtures/rename/README.md`. Two limits:
+
+- The buttons are pressed in the state machine (`Mover`), not in the window of the move. The window has its own tests.
+- A rush daemon of protocol 1 cannot say who uses it. While any service of Claude Code runs on the Mac, the move leaves that daemon running and says so (4.5). The trial accepts this result and checks that nothing of the daemon was ended.
+
 A stand-in cannot answer four questions. They need a test account and the user's permission, or stay open until the real update:
 
 - Whether a newer Claude Code than 2.1.353 still keeps its background service out of the terminal's process groups. The trial covers both results with stand-ins. No real background conversation is stopped for a test.
