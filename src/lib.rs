@@ -43,6 +43,7 @@ mod move_view_tests;
 pub mod names;
 #[cfg(test)]
 mod names_pin_tests;
+mod claude_tab;
 pub mod new_work;
 mod new_workspace;
 pub mod notify;
