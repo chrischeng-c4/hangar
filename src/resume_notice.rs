@@ -205,10 +205,6 @@ impl Typed {
         Some(known.is_none())
     }
 
-    pub(crate) fn take(&self, end: &str, tab_id: &str) -> bool {
-        self.reserve(end, tab_id).is_some()
-    }
-
     /// Nothing was typed.
     pub(crate) fn release(&self, end: &str) {
         let mut typed = self.0.lock().unwrap_or_else(PoisonError::into_inner);

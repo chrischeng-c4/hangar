@@ -423,12 +423,12 @@ fn two_tabs_that_resume_one_conversation_type_it_once() {
     let (end, _) = first.line().unwrap();
     let (also, _) = second.line().unwrap();
     assert_eq!((end.as_str(), also.as_str()), ("y", "y"));
-    assert!(first.typed.take(&end, &tabs[0]));
-    assert!(!second.typed.take(&also, &tabs[1]));
+    assert!(first.typed.reserve(&end, &tabs[0]).is_some());
+    assert!(second.typed.reserve(&also, &tabs[1]).is_none());
     // The same tab may try again, and one that did not type gives it back.
-    assert!(first.typed.take(&end, &tabs[0]));
+    assert!(first.typed.reserve(&end, &tabs[0]).is_some());
     first.typed.release(&end);
-    assert!(second.typed.take(&also, &tabs[1]));
+    assert!(second.typed.reserve(&also, &tabs[1]).is_some());
 }
 
 #[test]
@@ -439,7 +439,9 @@ fn a_resume_that_another_tab_just_typed_is_refused_with_the_notice() {
     at_prompt(state, &sessions, 0);
     home.processes.0.lock().unwrap().clear();
     press(&mut window, "resume-check");
-    state.0.with(|h| assert!(h.typed.take("x", "another tab")));
+    state
+        .0
+        .with(|h| assert!(h.typed.reserve("x", "another tab").is_some()));
     press(&mut window, "resume-now");
     assert!(words(&window).contains("is still open somewhere else"));
     assert_eq!(typed(&log), "");
@@ -707,7 +709,7 @@ fn nothing_is_typed_into_a_tab_that_was_closed_during_the_press() {
             h.workspaces[0].sessions.remove(0);
             h.told(told);
             // And the conversation is free for the others.
-            assert!(h.typed.take("x", "another tab"));
+            assert!(h.typed.reserve("x", "another tab").is_some());
         });
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(typed(&log), "");

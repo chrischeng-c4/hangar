@@ -1072,7 +1072,7 @@ fn a_start_types_no_conversation_that_another_tab_resumes_just_now() {
     let mut shown = hangar(vec![tab(Some("x"), None)]);
     shown.resume_saved_claude_tabs(&sessions);
     let pending = std::mem::take(&mut shown.pending_resume);
-    assert!(shown.typed.take("x", "another tab"));
+    assert!(shown.typed.reserve("x", "another tab").is_some());
     shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
     waits(first(&shown), "x");
     assert!(after_a_while(&log).is_empty());
