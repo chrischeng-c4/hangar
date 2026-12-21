@@ -185,6 +185,20 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/rush_bridge.rs", "/Users/a/.hangar"),
     ("src/rush_bridge.rs", "/Users/a/hangar/bin"),
     ("src/rush_bridge.rs", "\"HANGAR_\""),
+    // The rush folder of the old app, and a folder of the user with the word.
+    ("src/rush_bridge.rs", "\"/tmp/hangar-rush-501\","),
+    ("src/rush_bridge.rs", "/Users/a/work/hangar/rush"),
+    // Models a tab of the old app and an installation of it, beside Rusterm.
+    ("tests/beside_old_app.rs", "Support/hangar"),
+    ("tests/beside_old_app.rs", "HANGAR_"),
+    (
+        "tests/beside_old_app.rs",
+        "(\"Hangar\", \"hangar\"), (\"Hangar Preview\", \"hangar-preview\")",
+    ),
+    ("tests/beside_old_app.rs", "\".hangar/profiles/"),
+    ("tests/beside_old_app.rs", "alias h=hangar"),
+    ("tests/beside_old_app.rs", "[mcp_servers.hangar]"),
+    ("tests/beside_old_app.rs", "contains(\"hangar\")"),
 ];
 const SIGNING_IDENTITY: &str = "Hangar Local Signing";
 
