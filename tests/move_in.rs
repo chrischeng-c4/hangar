@@ -667,10 +667,13 @@ fn assert_old_bytes_kept(sim: &Sim, before: &[u8]) {
 
 // ----- the normal move ------------------------------------------------------
 
+/// It asks with the old names as the current ones. The commands of the program
+/// are not run here: with the new names they would look at the real home folder
+/// and the real sockets of whoever runs the tests.
 #[test]
 fn with_old_values_nothing_is_found() {
     let env = Env::of_this_mac(
-        &names::CURRENT,
+        &names::OLD,
         &names::OLD,
         false,
         Path::new("/nonexistent"),
@@ -678,18 +681,6 @@ fn with_old_values_nothing_is_found() {
         own_uid(),
     );
     assert!(env.is_none());
-    for command in ["move-in", "move-back"] {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = rusterm::cli::run_with_io(
-            &["hangar".into(), command.into()],
-            Path::new("/nonexistent/control.sock"),
-            None,
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, Some(1), "{command}");
-    }
 }
 
 #[test]
