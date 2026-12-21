@@ -43,14 +43,21 @@ rustermd. It sees only the processes that work in the folder of its case.
 
 Each case runs with 0.6.2 and with the background program 0.3.0. At its end
 `compare.py` finds no difference, each conversation was resumed once and never
-while it was open, and the old file still has its bytes.
+while it was open, the old file and each file that the old app wrote later still
+have their bytes, and the shell and agent files of the home folder are the same.
+After an interruption before the stop is sent, the old background program and
+all 30 claudes still run.
 
 | Cases | What happens |
 | --- | --- |
 | `whole`, `release`, `slow` | No interruption; a release build, which has no stop points; a claude that needs 5 s to save |
 | `<step>-before`, `<step>-after` | The move ends at that step and is started again |
 | `killed-…` | The same with `SIGKILL` from outside |
-| `opened-…` | 0.6.2 is opened after the interruption |
+| `opened-…` | 0.6.2 is opened after the interruption. After the stop it makes an empty tab, which is moved too |
+| `second-<step>` | The same, and the round that moves this tab is interrupted at that step |
+| `restored-…` | The old file is being put back when the next interruption comes; then 0.6.2 is opened |
+| `open` | 0.6.2 is open when Rusterm starts: nothing changes |
+| `profile`, `profile-…` | A file with a second profile, whose folder is copied; also interrupted |
 | `back`, `back-…` | The way back, also interrupted; 0.6.2 is used, and the move again |
 | `later`, `later-…` | "Start without them", and the move later, also interrupted |
 | `silent`, `damaged`, `lost` | The old program does not answer; `move.json` is cut off; the file that was set aside is gone |

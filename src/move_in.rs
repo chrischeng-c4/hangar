@@ -511,6 +511,7 @@ fn trial_stops() -> Stops {
             return true;
         }
         if words.next() == Some("hold") {
+            eprintln!("held at {wanted}");
             loop {
                 std::thread::sleep(Duration::from_secs(1));
             }

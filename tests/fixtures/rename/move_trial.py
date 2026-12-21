@@ -31,6 +31,15 @@ STEPS = ("copy_file", "check", "confirm", "copy_profiles", "set_aside",
 STOPPED = 70
 # The exit code of a test that failed: the move ended on another screen.
 NOT_MOVED = 101
+PROFILE = "0123456789abcdef0123456789abcdef"
+# What a user has in the home folder. The move changes none of it.
+SETTINGS = {
+    ".zshrc": "alias h=hangar\n",
+    ".claude.json": "{\"mcpServers\":{\"hangar\":{}}}\n",
+    ".claude/settings.json": "{\"hooks\":{}}\n",
+    ".claude/CLAUDE.md": "Use hangar tab list.\n",
+    ".codex/config.toml": "[mcp_servers.hangar]\ncommand = \"hangar\"\n",
+}
 RUSHES = ("protocol-1", "0.3.2", "0.3.3", "0.7.0")
 AT_ONCE = 4
 # A case has 40 tabs and up to 5 more, on one side of the move at a time.
@@ -100,6 +109,15 @@ class Case:
         # Each claude writes its transcript when its tab ends.
         with open(self.path + "/home/.standin/save_on_hangup", "w") as file:
             file.write(saving)
+        for setting, text in SETTINGS.items():
+            path = f"{self.path}/home/{setting}"
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as file:
+                file.write(text)
+        # Files that the old app wrote after a move began.
+        self.written = []
+        # Empty tabs that the old app opened by itself in the meantime.
+        self.extra = 0
         if background:
             os.makedirs(self.path + "/home/.standin/background")
             with open(f"{self.path}/home/.standin/background/{background}", "w"):
@@ -138,11 +156,70 @@ class Case:
         check(self.before in (read(self.old), read(self.aside())),
               "the old file is gone or changed")
 
+    def all_tabs_run(self):
+        """Before the stop is sent, nothing of the old app has ended."""
+        check(self.daemon.poll() is None, "the old background program ended")
+        check(len(claudes(self.path)) == 30,
+              "claudes left:", len(claudes(self.path)))
+
+    def open_old_app(self):
+        """0.6.2 is opened and closed again. Without its background program it
+        starts one, with one empty tab, and never resumes a conversation."""
+        starts = len(trial.starts(self.path))
+        in_place = read(self.old) == self.before
+        if self.daemon.poll() is not None:
+            self.daemon = trial.start_daemon(self.path)
+            self.extra += 1
+        trial.run_window(self.path)
+        typed = trial.starts(self.path)[starts:]
+        check(not typed, "the old app resumed", len(typed), "conversations")
+        if in_place:
+            self.old_app_saved()
+        check(self.before in (read(self.old), read(self.aside())),
+              "the set-aside file changed")
+        if read(self.old) not in (None, self.before):
+            self.written.append(read(self.old))
+
+    def old_app_saved(self):
+        """An old app that finds its file in place writes it again."""
+        self.compare(self.saved("before.json", self.before), self.old)
+        self.before = read(self.old)
+
+    def nothing_is_lost(self):
+        """No file of the old app was overwritten, and none of the user."""
+        kept = {read(os.path.join(base, name))
+                for folder in (os.path.dirname(self.old),
+                               f"{self.path}/{NEW_DATA}")
+                for base, _, names in os.walk(folder) for name in names
+                if os.path.isfile(os.path.join(base, name))}
+        check(all(text in kept for text in self.written),
+              "a file that the old app wrote is gone")
+        for setting, text in SETTINGS.items():
+            check(read(f"{self.path}/home/{setting}") == text.encode(),
+                  "the move changed", setting)
+
+    def only_extra_tabs(self, said):
+        """Whether the differences are the empty tabs of the old app, each at
+        the end of its workspace."""
+        new = [line for line in said.splitlines() if line.strip()]
+        ends = {str(w["tabs"][-1 - n].get("tab_id"))
+                for w in json.loads(read(self.new))["workspaces"]
+                for n in range(min(self.extra, len(w["tabs"])))
+                if not w["tabs"][-1 - n].get("claude_session_id")}
+        return len(new) == self.extra and all(
+            " has a new tab " in line and line.split()[-1] in ends
+            for line in new)
+
     def compare(self, before, after, *more):
         done = subprocess.run(
             [trial.PYTHON, "-I", "-B", trial.HERE + "/compare.py", before,
              after, *more], capture_output=True, text=True)
+        if done.returncode == 1 and self.extra and after == self.new:
+            check(self.only_extra_tabs(done.stdout), "compare:", done.stdout)
+            return
         check(done.returncode == 0, "compare:", done.stdout, done.stderr)
+        check(not self.extra or after != self.new,
+              "the empty tab of the old app is not in the new file")
 
     def saved(self, name, data):
         path = f"{self.path}/{name}"
@@ -190,6 +267,7 @@ class Case:
             "--resumed", self.saved("ids.json", json.dumps(ids).encode()),
             "--chains", chains)
         check(len(after) == 30 - bool(held), len(after), "claudes were started")
+        self.nothing_is_lost()
 
     def stop_rustermd(self):
         self.rustermd.terminate()
@@ -209,11 +287,22 @@ def whole(name):
     case.moved()
 
 
-def interrupted(name, step, edge):
-    case = Case(name)
+def before_the_stop(step, edge):
+    return (STEPS + ("restore",)).index(step) < STEPS.index("stop_send") or (
+        (step, edge) == ("stop_send", "before"))
+
+
+def stopped_at(case, step, edge):
     code = case.run("move", f"{step}:{edge}")
     check(code == STOPPED, "the move did not stop at", step, edge)
     case.old_bytes_are_kept()
+    if before_the_stop(step, edge):
+        case.all_tabs_run()
+
+
+def interrupted(name, step, edge):
+    case = Case(name)
+    stopped_at(case, step, edge)
     case.run("move")
     case.moved()
 
@@ -223,21 +312,20 @@ def killed(name, step, edge):
     case = Case(name)
     env = dict(trial.environment(case.path), TRIAL_ACTION="move",
                RUSTERM_TRIAL_STOP=f"{step}:{edge}:hold")
-    mover = subprocess.Popen(
-        [MOVE, "trial_move", "--exact", "--ignored"], env=env, cwd=case.path,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL)
-    state = f"{case.path}/{NEW_DATA}/move.json"
-
-    def reached():
-        found = read(state)
-        return found and json.loads(found)["step"] == step
-    trial.wait_for(f"step {step}", reached)
-    time.sleep(2)
-    check(mover.poll() is None, "the move did not wait at", step, edge)
+    with open(case.path + "/held.log", "wb") as log:
+        mover = subprocess.Popen(
+            [MOVE, "trial_move", "--exact", "--ignored", "--nocapture"],
+            env=env, cwd=case.path, stdin=subprocess.DEVNULL, stdout=log,
+            stderr=log)
+    trial.started.append(mover)
+    trial.wait_for(f"hold at {step}:{edge}", lambda:
+                   f"held at {step}:{edge}:hold".encode()
+                   in read(case.path + "/held.log"), 60)
     mover.kill()
-    mover.wait()
+    check(mover.wait() == -signal.SIGKILL, "the move ended by itself")
     case.old_bytes_are_kept()
+    if before_the_stop(step, edge):
+        case.all_tabs_run()
     case.run("move")
     case.moved()
 
@@ -245,15 +333,86 @@ def killed(name, step, edge):
 def old_app_opened(name, step, edge):
     """0.6.2 is opened after the interruption, and closed again."""
     case = Case(name)
-    check(case.run("move", f"{step}:{edge}") == STOPPED, "no stop")
-    if case.daemon.poll() is not None:
-        case.daemon = trial.start_daemon(case.path)
-    trial.run_window(case.path)
-    typed = trial.starts(case.path)[case.seen:]
-    check(not typed, "the old app resumed", len(typed), "conversations")
-    check(case.before in (read(case.old), read(case.aside())),
-          "the set-aside file changed")
+    stopped_at(case, step, edge)
+    case.open_old_app()
     case.run("move")
+    case.moved()
+
+
+def second_round(name, step):
+    """0.6.2 was opened after its tabs had been stopped, and the round that
+    moves its new tab is interrupted too."""
+    case = Case(name)
+    stopped_at(case, "stop_wait", "after")
+    case.open_old_app()
+    check(case.run("move", f"{step}:before") == STOPPED, "no stop at", step)
+    case.run("move")
+    case.moved()
+
+
+def restored(name, edge):
+    """The next start puts the old file back, and is interrupted there. Then
+    0.6.2 is opened."""
+    case = Case(name)
+    stopped_at(case, "set_aside", "after")
+    stopped_at(case, "restore", edge)
+    case.all_tabs_run()
+    case.open_old_app()
+    case.run("move")
+    case.moved()
+
+
+def old_app_stays_open(name):
+    """0.6.2 is open while Rusterm starts: nothing is stopped or changed."""
+    case = Case(name)
+    window = subprocess.Popen(
+        [trial.WINDOW, "record_window", "--exact", "--nocapture"],
+        env=trial.environment(case.path), cwd=case.path,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
+    trial.started.append(window)
+    trial.wait_for("window", lambda: os.path.exists(case.path + "/c.sock"))
+    not_moved(case, "Found { tabs: 31, window: Open")
+    check(window.poll() is None, "the old window closed too early")
+    check(window.wait(timeout=60) == 0, "the old window failed")
+    case.old_app_saved()
+    case.run("move")
+    case.moved()
+
+
+def profile(name, stop=None):
+    """A file of a build from `main`, with a profile that has a folder."""
+    case = Case(name)
+    document = json.loads(case.before)
+    folder = case.path + "/work/w1"
+    os.makedirs(folder, exist_ok=True)
+    document.update(version=2, profile_index=0, inactive=[{
+        "profile": {"id": PROFILE, "name": "Work", "features": {},
+                    "compact": False, "source": "oauth", "configured": True},
+        "selected": 0,
+        "workspaces": [{"name": "w", "folder": folder, "selected": 0, "tabs": [
+            {"tab_id": "11111111-0000-4000-8000-000000000099",
+             "folder": folder, "auth_source": "oauth"}]}]}])
+    case.before = json.dumps(document, indent=2).encode()
+    with open(case.old, "wb") as file:
+        file.write(case.before)
+    files = {"claude/settings.json": b"{}",
+             "claude/projects/w/a.jsonl": b"{\"type\":\"user\"}\n"}
+    old, new = (f"{case.path}/home/.{app}/profiles/{PROFILE}"
+                for app in ("hangar", "rusterm"))
+    for file_name, text in files.items():
+        os.makedirs(os.path.dirname(f"{old}/{file_name}"), exist_ok=True)
+        with open(f"{old}/{file_name}", "wb") as file:
+            file.write(text)
+    if stop:
+        stopped_at(case, "copy_profiles", stop)
+    case.run("move")
+    check("sign_in_again: true" in read(case.path + "/move.log").decode(),
+          "the result does not say to sign in again")
+    for file_name, text in files.items():
+        for place in (old, new):
+            check(read(f"{place}/{file_name}") == text,
+                  "a file of the profile is missing:", place, file_name)
     case.moved()
 
 
@@ -279,7 +438,8 @@ def not_moved(case, screen):
     def files():
         return {path: read(path) for folder in folders
                 for base, _, names in os.walk(folder)
-                for path in (os.path.join(base, n) for n in names)}
+                for path in (os.path.join(base, n) for n in names)
+                if os.path.isfile(path)}
     before, running = files(), claudes(case.path)
     case.run("move", codes=(NOT_MOVED,))
     said = read(case.path + "/move.log").decode().rsplit("--- move", 1)[1]
@@ -398,6 +558,7 @@ def sandboxed_agent(name):
     check(done.returncode == 0 and "it ran" in done.stdout,
           "the command did not run:", done.returncode, done.stdout, done.stderr)
     check(not os.path.exists(forbidden), "the sandbox let it write")
+    return "the command runs without a daemon, so without gate and telemetry"
 
 
 def later(name, stop=None):
@@ -425,7 +586,11 @@ def way_back(name, stop=None):
     case.stop_rustermd()
     if stop:
         check(case.run("back", stop) == STOPPED, "no stop at", stop)
-    case.run("back")
+    # The last stop point is after the whole way back.
+    if stop == "move_back:after":
+        check(not os.path.exists(case.aside()), "the way back did not end")
+    else:
+        case.run("back")
     check(read(case.old) is not None, "the old file is not back")
     case.compare(case.saved("before.json", case.before), case.old)
     first = len(trial.starts(case.path))
@@ -466,9 +631,15 @@ def cases():
     for step in STEPS:
         for edge in ("before", "after"):
             yield f"{step}-{edge}", interrupted, (step, edge)
-    for step, edge in (("copy_file", "before"), ("set_aside", "after"),
-                       ("stop_wait", "before"), ("commit", "before")):
-        yield f"killed-{step}-{edge}", killed, (step, edge)
+            yield f"killed-{step}-{edge}", killed, (step, edge)
+    for step in ("check", "confirm", "last_check", "stop_send", "stop_wait"):
+        yield f"second-{step}", second_round, (step,)
+    for edge in ("before", "after"):
+        yield f"restored-{edge}", restored, (edge,)
+    yield "open", old_app_stays_open, ()
+    yield "profile", profile, ()
+    for edge in ("before", "after"):
+        yield f"profile-{edge}", profile, (edge,)
     for step, edge in (("set_aside", "after"), ("last_check", "before"),
                        ("stop_wait", "after"), ("stop_rush", "before"),
                        ("commit", "before")):
@@ -505,7 +676,7 @@ def end_case(folder):
 def last_words(folder):
     said = []
     for log in ("move.log", "window.log", "daemon.log", "rustermd.log",
-                "rush.log"):
+                "rush.log", "held.log"):
         text = (read(f"{folder}/{log}") or b"").decode(errors="replace")
         if text.strip():
             said.append(f"  {log}: ...{text.strip()[-900:]}")

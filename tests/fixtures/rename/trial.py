@@ -387,8 +387,8 @@ def type_line(case, session, line):
                        (line + "\r").encode()).decode()})
 
 
-def wait_for(what, done):
-    end = time.monotonic() + 10
+def wait_for(what, done, seconds=10):
+    end = time.monotonic() + seconds
     while not done():
         if time.monotonic() > end:
             sys.exit(f"no {what}")

@@ -989,10 +989,13 @@ Everything runs in temporary folders with its own `HOME`, sockets and runtime fo
 6. rush 0.3.2, 0.3.3 and 0.7.0 as the old daemon.
 7. **An agent in a sandbox**, for example Codex, may not write to `~/Library` and may not reach the daemon there. A command must still run. Record whether the gate and the telemetry work.
 
-`scripts/try-rename.sh` does this: "old" makes the recordings of the first part, "move" runs steps 1 to 7 as cases, each with 0.6.2 and with the background program 0.3.0. The list is in `tests/fixtures/rename/README.md`. Two limits:
+`scripts/try-rename.sh` does this: "old" makes the recordings of the first part, "move" runs steps 1 to 6 as cases, each with 0.6.2 and with the background program 0.3.0. The list is in `tests/fixtures/rename/README.md`. Its limits:
 
 - The buttons are pressed in the state machine (`Mover`), not in the window of the move. The window has its own tests.
-- A rush daemon of protocol 1 cannot say who uses it. While any service of Claude Code runs on the Mac, the move leaves that daemon running and says so (4.5). The trial accepts this result and checks that nothing of the daemon was ended.
+- A rush daemon of protocol 1 cannot say who uses it. While any service of Claude Code runs on the Mac, the move leaves that daemon running and says so (4.5). The trial accepts this result and checks that the daemon still runs.
+- The records of the old rush daemon are imported in the first part of the trial, not after the move: the move only names their folder.
+- 0.6.2 is opened after an interruption at each kind of state (the file set aside, during the restore, the tabs stopped, in the second round), not after each single point. `tests/move_in.rs` opens a made-up old app at all of them.
+- Of step 7, a command of rush 0.7.1 runs in a sandbox that keeps it from its daemon. Without the daemon there is no gate and no telemetry. No real agent such as Codex is started.
 
 A stand-in cannot answer four questions. They need a test account and the user's permission, or stay open until the real update:
 
