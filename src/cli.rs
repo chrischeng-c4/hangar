@@ -32,7 +32,7 @@ pub fn socket_path() -> PathBuf {
     crate::control::client_socket_path()
 }
 
-fn env_default_workspace() -> Option<String> {
+pub(crate) fn env_default_workspace() -> Option<String> {
     std::env::var(crate::names::var!("WORKSPACE"))
         .ok()
         .filter(|_| crate::is_tab_owner(&socket_path(), crate::names::var!("TAB_SOCKET")))
@@ -137,6 +137,7 @@ pub enum HelpTopic {
     Pipeline,
     Agent,
     Tty,
+    Worktree,
     Workspace,
     Tab,
     Mcp,
@@ -161,6 +162,13 @@ pub enum Command {
     },
     Restart,
     Mcp,
+    /// A new worktree, tab and agent (`docs/new-work.md`).
+    NewWork {
+        request: crate::new_work::Request,
+        json: bool,
+    },
+    /// The line of the new tab: becomes the agent.
+    StartAgent(PathBuf),
     Rpc(RpcCall),
     /// Move again from the old installation (docs/rename.md, 4.10).
     MoveIn {
@@ -273,6 +281,8 @@ fn execute_parsed<W: Write, E: Write>(
             }
         },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
+        Ok(Command::NewWork { request, json }) => new_work(&request, json, socket, stdout, stderr),
+        Ok(Command::StartAgent(dir)) => crate::new_work::exec(&dir),
         Ok(Command::MoveIn { yes }) => move_in(yes, stdout, stderr),
         Ok(Command::MoveBack) => move_back(stdout, stderr),
         Ok(Command::Rpc(call)) => execute_rpc(&call, socket, stdout, stderr),
@@ -281,6 +291,115 @@ fn execute_parsed<W: Write, E: Write>(
             2
         }
     }
+}
+
+fn new_work<W: Write, E: Write>(
+    request: &crate::new_work::Request,
+    json: bool,
+    socket: &Path,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> i32 {
+    use crate::new_work::{run, Env, GROUP, VERB};
+    let done = Env::current().and_then(|mut env| {
+        env.socket = socket.to_owned();
+        run(request, &env)
+    });
+    match done {
+        Ok(done) if json => {
+            write_pretty_fallback(&done.json(), stdout);
+            0
+        }
+        Ok(done) => {
+            let _ = write!(stdout, "{}", done.text());
+            0
+        }
+        Err(why) => {
+            let _ = writeln!(stderr, "{CLI} {GROUP} {VERB}: {why}");
+            1
+        }
+    }
+}
+
+fn parse_new_work(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
+    use crate::new_work::{usage, Request, EXEC, GROUP, VERB};
+    const USAGE: &str = concat!("Usage: ", usage!());
+    let help = |arg: &str| matches!(arg, "help" | "--help" | "-h");
+    match args.first().map(String::as_str) {
+        None => return Err(USAGE.to_owned()),
+        Some(first) if help(first) => return Ok(Command::Help(HelpTopic::Worktree)),
+        Some(EXEC) => {
+            return match &args[1..] {
+                [dir] => Ok(Command::StartAgent(dir.into())),
+                _ => Err(format!("Usage: {CLI} {GROUP} {EXEC} <folder>")),
+            }
+        }
+        Some(VERB) => {}
+        Some(other) => return Err(format!("unknown subcommand '{other}'.\n{USAGE}")),
+    }
+    let mut request = Request::default();
+    let mut json = false;
+    let mut name = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            _ => (arg, None),
+        };
+        let slot = match flag {
+            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Worktree)),
+            "--bg" if inline.is_none() => {
+                request.background = true;
+                i += 1;
+                continue;
+            }
+            "--json" if inline.is_none() => {
+                json = true;
+                i += 1;
+                continue;
+            }
+            "--ws" | "--workspace" => &mut request.workspace,
+            "--branch" => &mut request.branch,
+            "--base" => &mut request.base,
+            "--agent" => &mut request.agent,
+            "--model" => &mut request.model,
+            "--session-name" => &mut request.session_name,
+            "--prompt" => &mut request.prompt,
+            "--prompt-file" => {
+                let value = match inline {
+                    Some(value) => {
+                        i += 1;
+                        value
+                    }
+                    None => take_value(args, &mut i, flag)?,
+                };
+                request.prompt_file = Some(value.into());
+                continue;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown flag '{arg}'.\n{USAGE}"));
+            }
+            _ if name.is_none() => {
+                name = Some(arg.to_owned());
+                i += 1;
+                continue;
+            }
+            _ => return Err(format!("unexpected argument '{arg}'.\n{USAGE}")),
+        };
+        *slot = Some(match inline {
+            Some(value) => {
+                i += 1;
+                value
+            }
+            None => take_value(args, &mut i, flag)?,
+        });
+    }
+    request.name = name.ok_or_else(|| format!("missing required argument <name>.\n{USAGE}"))?;
+    if request.workspace.is_none() {
+        request.workspace = default_ws.map(str::to_owned);
+    }
+    Ok(Command::NewWork { request, json })
 }
 
 /// The move of this installation, when there is an old one to move from.
@@ -479,6 +598,7 @@ pub fn parse_command(
         "msg" => Some(parse_msg(rest, default_ws)),
         "ws" | "workspace" => Some(parse_ws(rest, default_ws)),
         "tab" => Some(parse_tab(rest, default_ws)),
+        crate::new_work::GROUP => Some(parse_new_work(rest, default_ws)),
         _ => None,
     }
 }
@@ -533,6 +653,7 @@ fn parse_help(args: &[String]) -> Result<Command, String> {
         Some("ws" | "workspace") if args.len() == 1 => Ok(Command::Help(HelpTopic::Workspace)),
         Some("tab") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tab)),
         Some("mcp") if args.len() == 1 => Ok(Command::Help(HelpTopic::Mcp)),
+        Some(crate::new_work::GROUP) if args.len() == 1 => Ok(Command::Help(HelpTopic::Worktree)),
         Some(other) => Err(format!(
             "unknown help topic '{other}'. Run '{CLI} --help' for usage."
         )),
@@ -2758,6 +2879,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " --version [--json]       Show ", crate::names::app!(), ", Rush, Weave and Surface versions\n"),
             concat!("  ", crate::names::cli!(), " ws <subcommand>          Manage workspaces (alias: workspace)\n"),
             concat!("  ", crate::names::cli!(), " tab <subcommand>         Manage terminal tabs\n"),
+            concat!("  ", crate::names::cli!(), " ", crate::new_work::group!(), " ", crate::new_work::verb!(), " <name>            New worktree, tab and agent (help ", crate::new_work::group!(), ")\n"),
             concat!("  ", crate::names::cli!(), " tty -- <program> [args]  Wait for an interactive command in a temporary tab\n"),
             concat!("  ", crate::names::cli!(), " mcp                      Run MCP JSON-RPC 2.0 server over stdio\n"),
             concat!("  ", crate::names::cli!(), " help agent               Coordinate workspaces, tabs, and agents\n"),
@@ -2808,6 +2930,15 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "Run in a fresh interactive tab in the current directory. Wait for the exit code.\n",
             "Only a status summary is returned. Enter secrets in the new terminal, never in arguments.\n",
             "Closing the tab cancels the command (exit 130).\n",
+        ),
+        HelpTopic::Worktree => concat!(
+            "Usage: ",
+            crate::new_work::usage!(),
+            "\n\n",
+            "Make a new worktree on a new branch, open a tab in it and start an agent there.\n",
+            "Without --base, main is fetched from origin and the branch starts at origin/main;\n",
+            "a repository without a remote uses its local main. A folder or branch that exists\n",
+            "is an error. The task is passed to the agent as one argument.\n",
         ),
         HelpTopic::Workspace => concat!(
             "USAGE:\n",

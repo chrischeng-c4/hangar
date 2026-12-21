@@ -1,0 +1,752 @@
+//! `rusterm wt new` (#203): a new worktree on a new branch, a tab in it and an
+//! agent in the tab. See `docs/new-work.md`.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::cli::{send_request, AGENT_BRIEF};
+use crate::discover::{self, WorktreeLayout};
+use crate::names::{var, CLI};
+use crate::start_claude;
+
+macro_rules! group {
+    () => {
+        "wt"
+    };
+}
+macro_rules! verb {
+    () => {
+        "new"
+    };
+}
+/// The words of the command. The only place that names it.
+pub const GROUP: &str = group!();
+pub const VERB: &str = verb!();
+/// The second word of the line that is typed into the new tab.
+pub const EXEC: &str = "exec";
+/// The MCP tool that does the same.
+pub const TOOL: &str = "rusterm_new_worktree";
+/// The agents that can be started.
+pub const AGENTS: [&str; 1] = ["claude"];
+/// The most bytes of the first task.
+pub const PROMPT_LIMIT: usize = 256 * 1024;
+
+/// The usage line of the command.
+macro_rules! usage {
+    () => {
+        concat!(
+            crate::names::cli!(),
+            " ",
+            $crate::new_work::group!(),
+            " ",
+            $crate::new_work::verb!(),
+            " <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n",
+            "              [--agent claude] [--model <model>] [--session-name <name>]\n",
+            "              [--prompt <text> | --prompt-file <file>] [--bg] [--json]"
+        )
+    };
+}
+pub(crate) use {group, usage, verb};
+
+/// What the caller asks for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    pub name: String,
+    pub workspace: Option<String>,
+    pub branch: Option<String>,
+    pub base: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub session_name: Option<String>,
+    pub prompt: Option<String>,
+    pub prompt_file: Option<PathBuf>,
+    pub background: bool,
+}
+
+/// Where the command runs, and how long it waits.
+#[derive(Clone, Debug)]
+pub struct Env {
+    pub socket: PathBuf,
+    pub cwd: PathBuf,
+    /// The program that the tab runs to start the agent.
+    pub exe: PathBuf,
+    /// Where the private folder of the arguments is made.
+    pub temp: PathBuf,
+    /// Set for every git that is run.
+    pub git_env: Vec<(OsString, OsString)>,
+    pub fetch_limit: Duration,
+    pub launch_limit: Duration,
+    /// How long an agent that the app does not report must stay alive.
+    pub settle: Duration,
+}
+
+impl Env {
+    /// That of this process.
+    pub fn current() -> Result<Self, String> {
+        Ok(Self {
+            socket: crate::cli::socket_path(),
+            cwd: std::env::current_dir().map_err(|e| format!("no current folder: {e}"))?,
+            exe: std::env::current_exe()
+                .and_then(fs::canonicalize)
+                .map_err(|e| format!("cannot find the program of {CLI}: {e}"))?,
+            temp: std::env::temp_dir(),
+            git_env: Vec::new(),
+            fetch_limit: Duration::from_secs(60),
+            launch_limit: Duration::from_secs(60),
+            settle: Duration::from_secs(5),
+        })
+    }
+}
+
+/// What was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Started {
+    pub repository: PathBuf,
+    pub worktree: PathBuf,
+    pub branch: String,
+    pub base: String,
+    pub base_commit: String,
+    pub workspace: String,
+    pub session_id: u64,
+    pub session_name: String,
+    pub agent: String,
+}
+
+impl Started {
+    pub fn text(&self) -> String {
+        let short = self.base_commit.get(..7).unwrap_or(&self.base_commit);
+        format!(
+            "Started {} in a new worktree.\n  repository  {}\n  worktree    {}\n  branch      {}\n  base        {} ({short})\n  tab         #{} in '{}'\n  session     {}\n",
+            self.agent,
+            self.repository.display(),
+            self.worktree.display(),
+            self.branch,
+            self.base,
+            self.session_id,
+            self.workspace,
+            self.session_name,
+        )
+    }
+
+    pub fn json(&self) -> Value {
+        json!({
+            "repository": self.repository,
+            "worktree": self.worktree,
+            "branch": self.branch,
+            "base": self.base,
+            "base_commit": self.base_commit,
+            "workspace": self.workspace,
+            "session_id": self.session_id,
+            "session_name": self.session_name,
+            "agent": self.agent,
+        })
+    }
+}
+
+/// The request with everything checked that needs neither git nor the app.
+struct Checked {
+    agent: &'static str,
+    branch: String,
+    prompt: Option<String>,
+}
+
+fn check(request: &Request) -> Result<Checked, String> {
+    let agent = request.agent.as_deref().unwrap_or(AGENTS[0]);
+    let agent = AGENTS
+        .into_iter()
+        .find(|known| *known == agent)
+        .ok_or_else(|| format!("unknown agent {agent:?}. Supported: {}.", AGENTS.join(", ")))?;
+    discover::validate_worktree_name(&request.name)?;
+    let branch = request.branch.as_deref().unwrap_or(&request.name);
+    let refused = || format!("{branch:?} is not a valid branch name.");
+    if branch.starts_with('-') {
+        return Err(refused());
+    }
+    let valid = Command::new("git")
+        .args(["check-ref-format", &format!("refs/heads/{branch}")])
+        .status()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !valid.success() {
+        return Err(refused());
+    }
+    if let Some(base) = &request.base {
+        discover::validate_git_ref("base", base)?;
+    }
+    if let Some(model) = &request.model {
+        if model.is_empty() || model.starts_with('-') || model.contains(char::is_control) {
+            return Err(format!("{model:?} is not a valid model."));
+        }
+    }
+    if let Some(name) = &request.session_name {
+        if name.trim().is_empty() || start_claude::clean(name) != *name {
+            return Err(format!("{name:?} is not a valid session name."));
+        }
+    }
+    let prompt = match (&request.prompt, &request.prompt_file) {
+        (Some(_), Some(_)) => return Err("give --prompt or --prompt-file, not both.".into()),
+        (Some(text), None) => Some(text.clone()),
+        (None, Some(file)) => Some(read_prompt(file)?),
+        (None, None) => None,
+    };
+    if let Some(prompt) = &prompt {
+        check_prompt(prompt)?;
+    }
+    Ok(Checked {
+        agent,
+        branch: branch.to_owned(),
+        prompt,
+    })
+}
+
+fn read_prompt(file: &Path) -> Result<String, String> {
+    let failed = |why: String| format!("cannot read the task from {}: {why}", file.display());
+    let meta = fs::metadata(file).map_err(|e| failed(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(failed("not a file".into()));
+    }
+    let mut text = Vec::new();
+    fs::File::open(file)
+        .and_then(|f| f.take(PROMPT_LIMIT as u64 + 1).read_to_end(&mut text))
+        .map_err(|e| failed(e.to_string()))?;
+    if text.len() > PROMPT_LIMIT {
+        return Err(too_long());
+    }
+    String::from_utf8(text).map_err(|_| failed("not UTF-8 text".into()))
+}
+
+fn too_long() -> String {
+    format!("the task is longer than {} KiB.", PROMPT_LIMIT / 1024)
+}
+
+fn check_prompt(prompt: &str) -> Result<(), String> {
+    if prompt.trim().is_empty() {
+        return Err("the task is empty.".into());
+    }
+    if prompt.contains('\0') {
+        return Err("the task holds a NUL byte.".into());
+    }
+    if prompt.len() > PROMPT_LIMIT {
+        return Err(too_long());
+    }
+    // `claude -- mcp` still runs its command `mcp`.
+    if prompt.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+        return Err(format!(
+            "the task is the one word {prompt:?}, which claude would read as a command. Write a sentence."
+        ));
+    }
+    Ok(())
+}
+
+/// What the app says of the workspace that was asked for.
+struct Workspace {
+    /// What names it to the app.
+    selector: Value,
+    name: String,
+    folder: PathBuf,
+    layout: WorktreeLayout,
+}
+
+fn workspace(socket: &Path, asked: Option<&str>) -> Result<Workspace, String> {
+    let listed = send_request(socket, "workspace.list", json!({}))?;
+    let all = listed["workspaces"].as_array().cloned().unwrap_or_default();
+    let found = match asked {
+        None => all.iter().position(|w| w["selected"] == true),
+        Some(asked) => all
+            .iter()
+            .position(|w| w["name"] == asked)
+            .or_else(|| asked.parse().ok().filter(|index| *index < all.len())),
+    };
+    let entry = found.map(|i| &all[i]).ok_or_else(|| match asked {
+        Some(asked) => format!("workspace not found: {asked:?}"),
+        None => "no workspace available".into(),
+    })?;
+    let name = entry["name"].as_str().unwrap_or_default().to_owned();
+    let same = all.iter().filter(|w| w["name"] == entry["name"]).count();
+    let folder = entry["folder"]
+        .as_str()
+        .ok_or_else(|| format!("workspace {name:?} has no folder"))?;
+    Ok(Workspace {
+        selector: if same == 1 {
+            json!(name)
+        } else {
+            entry["index"].clone()
+        },
+        folder: fs::canonicalize(folder)
+            .map_err(|e| format!("folder {folder} is not accessible: {e}"))?,
+        layout: entry["worktree_layout"]
+            .as_str()
+            .map_or(Ok(WorktreeLayout::default()), WorktreeLayout::parse)?,
+        name,
+    })
+}
+
+/// The main checkout of the repository to use (`docs/new-work.md`, "Which
+/// repository").
+fn repository(cwd: &Path, workspace: &Workspace, name: &str) -> Result<PathBuf, String> {
+    let main_of = |dir: &Path| {
+        discover::worktree_target(dir, name, workspace.layout)
+            .ok()
+            .map(|(main, _)| main)
+    };
+    // Real paths, compared part by part.
+    if let (Ok(cwd), folder) = (fs::canonicalize(cwd), &workspace.folder) {
+        if let Some(main) = main_of(&cwd) {
+            let inside_a_checkout = discover::discover_workspace(&main)
+                .worktrees
+                .iter()
+                .any(|checkout| folder.starts_with(&checkout.path));
+            if main.starts_with(folder) || inside_a_checkout {
+                return Ok(main);
+            }
+        }
+    }
+    main_of(&workspace.folder).ok_or_else(|| {
+        format!(
+            "no git repository: the workspace folder {} is not in one, and the current folder has none of this workspace.",
+            workspace.folder.display()
+        )
+    })
+}
+
+/// Runs git in `dir` and returns what it printed. Nothing is ever asked for.
+fn git(env: &Env, dir: &Path, args: &[&OsStr], limit: Option<Duration>) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/usr/bin/false")
+        .env("SSH_ASKPASS", "/usr/bin/false")
+        .env("SSH_ASKPASS_REQUIRE", "force");
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(name);
+    }
+    command.envs(env.git_env.iter().map(|(k, v)| (k, v)));
+    // SAFETY: `setsid` is async-signal-safe. Without a terminal of its own, ssh
+    // cannot ask on that of the caller, and the group can be ended as one.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = send.send(bytes);
+        });
+        receive
+    }
+    let out = drain(child.stdout.take().expect("piped"));
+    let err = drain(child.stderr.take().expect("piped"));
+    let deadline = limit.map(|limit| Instant::now() + limit);
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            // SAFETY: the group that `setsid` made for this child, which is
+            // not yet reaped.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = child.wait();
+            return Err(format!(
+                "it took longer than {} seconds",
+                limit.unwrap_or_default().as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    // A program that git left behind can hold a pipe open.
+    let read = |pipe: mpsc::Receiver<Vec<u8>>| {
+        let bytes = pipe
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    };
+    let (out, err) = (read(out), read(err));
+    if status.success() {
+        Ok(out)
+    } else if err.is_empty() {
+        Err(format!("git ended with {status}"))
+    } else {
+        Err(err)
+    }
+}
+
+fn words<'a>(words: &[&'a str]) -> Vec<&'a OsStr> {
+    words.iter().map(|w| OsStr::new(*w)).collect()
+}
+
+fn commit_of(env: &Env, repo: &Path, name: &str) -> Result<String, String> {
+    let wanted = format!("{name}^{{commit}}");
+    git(
+        env,
+        repo,
+        &words(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &wanted,
+        ]),
+        None,
+    )
+    .map_err(|_| format!("there is no commit {name:?}."))
+}
+
+/// What the branch starts at, by name and commit. Fetches `main` when no base
+/// is given.
+fn base(env: &Env, repo: &Path, asked: Option<&str>) -> Result<(String, String), String> {
+    if let Some(asked) = asked {
+        return Ok((asked.to_owned(), commit_of(env, repo, asked)?));
+    }
+    let remotes = git(env, repo, &words(&["remote"]), None)?;
+    if remotes.is_empty() {
+        return Ok(("main".into(), commit_of(env, repo, "refs/heads/main")?));
+    }
+    if !remotes.lines().any(|remote| remote == "origin") {
+        return Err("there is no remote called origin. Name the start with --base <ref>.".into());
+    }
+    let fetch = words(&[
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "origin",
+        "+refs/heads/main:refs/remotes/origin/main",
+    ]);
+    git(env, repo, &fetch, Some(env.fetch_limit))
+        .map_err(|why| format!("git fetch of main from origin failed: {why}"))?;
+    let commit = commit_of(env, repo, "refs/remotes/origin/main")?;
+    Ok(("origin/main".into(), commit))
+}
+
+fn has_branch(env: &Env, repo: &Path, branch: &str) -> bool {
+    let full = format!("refs/heads/{branch}");
+    git(
+        env,
+        repo,
+        &words(&["show-ref", "--verify", "--quiet", &full]),
+        None,
+    )
+    .is_ok()
+}
+
+/// Makes the worktree and its branch, both new.
+fn add_worktree(
+    env: &Env,
+    repo: &Path,
+    target: &Path,
+    branch: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let parent = target.parent().ok_or("the worktree has no parent folder")?;
+    let made_parent = !parent.exists();
+    fs::create_dir_all(parent).map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
+    // Claimed here: git would take an empty folder of somebody else.
+    fs::create_dir(target).map_err(|e| format!("cannot make {}: {e}", target.display()))?;
+    let mut args = words(&["worktree", "add", "--no-track", "-b", branch, "--"]);
+    args.push(target.as_os_str());
+    args.push(OsStr::new(commit));
+    git(env, repo, &args, None).map(drop).map_err(|why| {
+        // Only what is empty goes.
+        let folder_stays = fs::remove_dir(target).is_err() && target.exists();
+        if made_parent {
+            let _ = fs::remove_dir(parent);
+        }
+        let mut error = format!("git worktree add failed: {why}");
+        if folder_stays {
+            error.push_str(&format!("\nLeft in place: {}.", target.display()));
+        }
+        if has_branch(env, repo, branch) {
+            error.push_str(&format!("\nLeft in place: branch {branch}."));
+        }
+        error
+    })
+}
+
+/// The name for the new session: that asked for, else `<workspace>:<name>`,
+/// with a number when an open tab has it.
+fn session_name(socket: &Path, workspace: &str, request: &Request) -> Result<String, String> {
+    let listed = send_request(socket, "tab.list", json!({}))?;
+    let others: Vec<&str> = listed["tabs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tab| tab["session_name"].as_str())
+        .collect();
+    let wanted = request
+        .session_name
+        .clone()
+        .unwrap_or_else(|| format!("{workspace}:{}", request.name));
+    Ok(start_claude::propose(Some(&wanted), None, workspace, "", None, &others).name)
+}
+
+/// `text` as one word of a shell line.
+fn quoted(text: &Path) -> Result<String, String> {
+    let text = text
+        .to_str()
+        .filter(|t| !t.contains(char::is_control))
+        .ok_or_else(|| format!("cannot type the path {}", text.display()))?;
+    Ok(format!("'{}'", text.replace('\'', r"'\''")))
+}
+
+/// The private folder that hands the arguments to the tab. Removed with it, so
+/// a line that the shell reads late starts nothing.
+struct Launch(PathBuf);
+
+const ARGUMENTS: &str = "launch.json";
+const STATUS: &str = "status";
+
+impl Launch {
+    fn new(temp: &Path, args: &[String]) -> Result<Self, String> {
+        let dir = temp.join(format!("{CLI}-wt-{}", crate::tab_id::new()));
+        let failed = |e: std::io::Error| format!("cannot write {}: {e}", dir.display());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(failed)?;
+        let launch = Self(dir.clone());
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(ARGUMENTS))
+            .and_then(|mut file| file.write_all(json!(args).to_string().as_bytes()))
+            .map_err(failed)?;
+        Ok(launch)
+    }
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only asks whether the process is there.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Returns when the agent runs in the tab.
+fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Result<(), String> {
+    let deadline = Instant::now() + env.launch_limit;
+    let mut started: Option<(libc::pid_t, Instant)> = None;
+    loop {
+        if let Ok(status) = fs::read_to_string(launch.0.join(STATUS)) {
+            if let Some(why) = status.strip_prefix("error ") {
+                return Err(why.to_owned());
+            }
+            if let (None, Some(pid)) = (started, status.strip_prefix("pid ")) {
+                started = pid.parse().ok().map(|pid| (pid, Instant::now()));
+            }
+        }
+        if let Some((pid, since)) = started {
+            if !alive(pid) {
+                return Err(format!("{agent} ended right after it started."));
+            }
+            let shown = send_request(&env.socket, "tab.status", json!({"session_id": session}));
+            if shown.is_ok_and(|tab| tab["program"] == agent) || since.elapsed() >= env.settle {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return match started {
+                Some(_) => Ok(()),
+                None => Err(format!(
+                    "{agent} did not start in the tab within {} seconds.",
+                    env.launch_limit.as_secs()
+                )),
+            };
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn run(request: &Request, env: &Env) -> Result<Started, String> {
+    let checked = check(request)?;
+    let workspace = workspace(&env.socket, request.workspace.as_deref())?;
+    let repo = repository(&env.cwd, &workspace, &request.name)?;
+    let in_repo = |why: String| format!("{why}\nRepository: {}", repo.display());
+
+    let (_, target) =
+        discover::worktree_target(&repo, &request.name, workspace.layout).map_err(in_repo)?;
+    if target.parent().is_some_and(Path::is_symlink) {
+        return Err(in_repo(
+            "refusing to follow a symlink at the worktree destination".into(),
+        ));
+    }
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(in_repo(format!("{} already exists.", target.display())));
+    }
+    let branch = checked.branch;
+    if has_branch(env, &repo, &branch) {
+        return Err(in_repo(format!("the branch {branch} already exists.")));
+    }
+    let session_name = session_name(&env.socket, &workspace.name, request).map_err(in_repo)?;
+    let mut args = vec![format!("--name={session_name}")];
+    if let Some(model) = &request.model {
+        args.push(format!("--model={model}"));
+    }
+    if let Some(prompt) = checked.prompt {
+        args.extend(["--".to_owned(), prompt]);
+    }
+    let launch = Launch::new(&env.temp, &args).map_err(in_repo)?;
+    let line = format!(
+        "{} {GROUP} {EXEC} {}",
+        quoted(&env.exe)?,
+        quoted(&launch.0)?
+    );
+    let (base, base_commit) = base(env, &repo, request.base.as_deref()).map_err(in_repo)?;
+    add_worktree(env, &repo, &target, &branch, &base_commit).map_err(in_repo)?;
+
+    let mut tab = None;
+    let started = (|| {
+        let worktree = fs::canonicalize(&target).map_err(|e| e.to_string())?;
+        let mut params = json!({"workspace": workspace.selector, "cwd": worktree, "cmd": line});
+        if request.background {
+            params["focus"] = json!(false);
+        }
+        let opened = send_request(&env.socket, "tab.open", params)?;
+        let session_id = opened["session_id"]
+            .as_u64()
+            .ok_or("the app opened no tab")?;
+        tab = Some(session_id);
+        wait_for_agent(env, &launch, session_id, checked.agent)?;
+        Ok::<_, String>((worktree, session_id))
+    })();
+    let (worktree, session_id) = started.map_err(|why| {
+        let tab = tab.map_or_else(|| "no tab".to_owned(), |id| format!("tab #{id}"));
+        in_repo(format!(
+            "{why}\nLeft in place (nothing was deleted): worktree {}, branch {branch}, {tab}.",
+            target.display()
+        ))
+    })?;
+    Ok(Started {
+        repository: repo,
+        worktree,
+        branch,
+        base,
+        base_commit,
+        workspace: workspace.name,
+        session_id,
+        session_name,
+        agent: checked.agent.to_owned(),
+    })
+}
+
+/// The program that the tab starts for `claude`: that of its own sign-in
+/// source, else the one in its `PATH`.
+fn claude_program() -> Option<PathBuf> {
+    let own = std::env::var(var!("AUTH_SOURCE")).is_ok_and(|source| source != "native");
+    if let Some(program) = std::env::var_os(var!("CLAUDE")).filter(|p| own && !p.is_empty()) {
+        return Some(program.into());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join("claude"))
+        .find(|path| {
+            fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+}
+
+fn report(dir: &Path, status: &str) {
+    let fresh = dir.join(".status");
+    if fs::write(&fresh, status).is_ok() {
+        let _ = fs::rename(fresh, dir.join(STATUS));
+    }
+}
+
+/// `wt exec <dir>`, in the new tab: becomes the agent. Returns only when it
+/// cannot.
+pub fn exec(dir: &Path) -> i32 {
+    let file = dir.join(ARGUMENTS);
+    let args = fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok());
+    // Read once.
+    let Some(mut args) = args.filter(|_| fs::remove_file(&file).is_ok()) else {
+        eprintln!("{CLI} {GROUP}: nothing to start; the command gave up.");
+        return 1;
+    };
+    let Some(program) = claude_program() else {
+        let why = "claude is not installed: it is not in the PATH of the tab.";
+        report(dir, &format!("error {why}"));
+        eprintln!("{CLI} {GROUP}: {why}");
+        return 127;
+    };
+    // Rush adds this to a `claude` that it runs without a task. It does not run
+    // this one.
+    if std::env::var_os(var!("AGENT_CONTEXT")).as_deref() != Some(OsStr::from_bytes(b"0")) {
+        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args.splice(
+            at..at,
+            ["--append-system-prompt".into(), AGENT_BRIEF.into()],
+        );
+    }
+    report(dir, &format!("pid {}", std::process::id()));
+    let why = Command::new(&program).args(args).exec();
+    report(
+        dir,
+        &format!("error cannot start {}: {why}", program.display()),
+    );
+    eprintln!("{CLI} {GROUP}: cannot start {}: {why}", program.display());
+    126
+}
+
+/// The arguments of the MCP tool.
+pub fn request_from_tool(args: &Map<String, Value>) -> Result<Request, String> {
+    let mut request = Request::default();
+    for (key, value) in args {
+        if key == "background" {
+            request.background = value.as_bool().ok_or("'background' must be a boolean.")?;
+            continue;
+        }
+        let text = value
+            .as_str()
+            .ok_or_else(|| format!("'{key}' must be a string."))?
+            .to_owned();
+        match key.as_str() {
+            "name" => request.name = text,
+            "workspace" => request.workspace = Some(text),
+            "branch" => request.branch = Some(text),
+            "base" => request.base = Some(text),
+            "agent" => request.agent = Some(text),
+            "model" => request.model = Some(text),
+            "session_name" => request.session_name = Some(text),
+            "prompt" => request.prompt = Some(text),
+            "prompt_file" => request.prompt_file = Some(text.into()),
+            _ => return Err(format!("unknown argument '{key}'.")),
+        }
+    }
+    if request.name.is_empty() {
+        return Err("'name' is required.".into());
+    }
+    Ok(request)
+}

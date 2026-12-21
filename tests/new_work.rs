@@ -257,7 +257,12 @@ impl World {
         fs::create_dir_all(dir.join("repo")).unwrap();
         git(
             &dir.0,
-            &["clone", "-q", origin.to_str().unwrap(), main.to_str().unwrap()],
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                main.to_str().unwrap(),
+            ],
         );
         let ws = workspace("ws", &main, "grouped");
         app.set(|s| s.workspaces = vec![ws]);
@@ -323,7 +328,10 @@ fn request(name: &str) -> Request {
 #[test]
 fn a_new_branch_starts_at_the_fetched_main_of_origin() {
     let world = World::new();
-    git(&world.origin, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    git(
+        &world.origin,
+        &["commit", "-q", "--allow-empty", "-m", "two"],
+    );
     let newest = git(&world.origin, &["rev-parse", "HEAD"]);
     let done = world.run(&request("fix")).expect("started");
 
@@ -396,7 +404,10 @@ fn the_task_is_one_argument_whatever_is_in_it() {
     assert_eq!(args[4..], ["--".to_owned(), task]);
     assert!(!marker.exists());
     assert_eq!(world.app.opened().unwrap()["focus"], false);
-    let line = world.app.opened().unwrap()["cmd"].as_str().unwrap().to_owned();
+    let line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(!line.contains("second line") && line.len() < 512, "{line}");
 }
 
@@ -418,12 +429,18 @@ fn the_brief_is_added_once_and_can_be_turned_off() {
     let world = World::new();
     world.run(&request("fix")).expect("started");
     let args = world.args();
-    let added = args.iter().filter(|a| *a == "--append-system-prompt").count();
+    let added = args
+        .iter()
+        .filter(|a| *a == "--append-system-prompt")
+        .count();
     assert_eq!(added, 1, "{args:?}");
     assert!(args.last().unwrap().contains("Rusterm"), "{args:?}");
     // Rush adds the text to a `claude` that it runs itself. It does not run
     // this one, so there is no second copy.
-    let line = world.app.opened().unwrap()["cmd"].as_str().unwrap().to_owned();
+    let line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(!line.starts_with("claude"), "{line}");
 
     let off = World::new();
@@ -465,7 +482,14 @@ fn from_a_linked_worktree_the_main_repository_is_used() {
     let other = world.dir.join("repo/main-wt/other");
     git(
         &world.main,
-        &["worktree", "add", "-q", "-b", "other", other.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
     );
     let mut env = world.env();
     env.cwd = other;
@@ -514,7 +538,10 @@ fn a_workspace_with_several_repositories_takes_the_one_of_the_folder() {
 fn without_a_remote_the_local_main_is_used() {
     let world = World::new();
     git(&world.main, &["remote", "remove", "origin"]);
-    git(&world.main, &["commit", "-q", "--allow-empty", "-m", "local"]);
+    git(
+        &world.main,
+        &["commit", "-q", "--allow-empty", "-m", "local"],
+    );
     let done = world.run(&request("fix")).expect("started");
     assert_eq!(done.base, "main");
     assert_eq!(done.base_commit, git(&world.main, &["rev-parse", "main"]));
@@ -673,11 +700,17 @@ fn a_tab_that_never_runs_the_line_times_out_and_starts_nothing_later() {
     env.launch_limit = Duration::from_millis(500);
     let error = left_behind(&world, &env);
     assert!(error.contains("did not start"), "{error}");
-    let line = world.app.opened().unwrap()["cmd"].as_str().unwrap().to_owned();
+    let line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let late = Command::new("/bin/sh")
         .args(["-c", &line])
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", world.dir.join("bin").display()))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+        )
         .env("OUT", world.dir.join("out"))
         .env("HOME", world.dir.join("home"))
         .output()
@@ -709,7 +742,10 @@ fn what_is_wrong_in_the_request_is_said_before_anything_is_asked() {
         &|r| r.prompt = Some("a ".repeat(new_work::PROMPT_LIMIT)),
         "KiB",
     );
-    refuse(&|r| r.prompt_file = Some("/nonexistent/x".into()), "/nonexistent/x");
+    refuse(
+        &|r| r.prompt_file = Some("/nonexistent/x".into()),
+        "/nonexistent/x",
+    );
     refuse(
         &|r| {
             r.prompt = Some("a b".into());
