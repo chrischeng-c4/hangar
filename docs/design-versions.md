@@ -42,7 +42,7 @@ A release that changes nothing on the screen skips these steps and says so in it
 3. Read the source of every Current artboard and `project/canvas.json` from the canvas, and commit them under `design/<tag>/`, for example `design/v0.7.1/`, with their paths unchanged. This is the snapshot: the `.dc.html` files are the exact screens, and a diff between two tags shows what changed. They need the Claude Design runtime to render, so they are not previews.
 4. Optional: export the Current pages as PNG with Share › Export in the canvas, by hand, and add them to the same folder.
 
-A snapshot is history. It is never rewritten later, and the test for old names of the rename (`docs/rename.md` 2.7) does not search `design/v*/`.
+A snapshot is history. It is never rewritten later, and the test for old names of the rename (`docs/rename.md` 2.7) does not search `design/v*/`. The same holds for the Stitch exports in `design/*.html` and `design/*.png`.
 
 Tried on 2026-12-21: the 84 artboards and `canvas.json` read as 85 files, 1.41 MB, with the same sha256 as the canvas. The artboards use no uploaded pictures or fonts, only Google Fonts, so the source is complete.
 
@@ -52,7 +52,7 @@ Many Current artboards show the name Hangar. Rename 10 (#162) replaces it with R
 
 ## History
 
-- Until 2026-12-18 the design was in the Stitch project "Hangar Design". The files in `design/*.html` and `design/*.png` are exports from that time and are not updated.
+- Until 2026-12-18 the design was in the Stitch project "Hangar Design". The files in `design/*.html` and `design/*.png` are exports from that time. They are history and are not updated.
 - 2026-12-18: ported to Claude Design.
 - 2026-12-21: the canvas became "Rusterm Design" and got the Current, Next and Archive pages. `docs/rename.md` planned the new title for Rename 10 (#162). It was set early, because the link does not change. The other documents get the new name in Rename 10.
 - There is no snapshot of 0.6.2 or earlier: the canvas keeps no history that can be read. The first snapshot is `design/v0.7.1/`.

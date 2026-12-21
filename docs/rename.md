@@ -157,10 +157,10 @@ The app writes **no** setting, hook or shell file of Claude Code, Codex, agy or 
 | `scripts/*.sh`, `scripts/hive-preview`, `scripts/rush-migrate.py`, CI job, `rush.pair` | new names | `rush.pair` must be v0.7.1 |
 | Signing identity `Hangar Local Signing` | **proposal: keep** | It also signs rush. A new certificate would change the signature of rush and lose its grants too. Nobody sees the name except in the keychain |
 | `README.md`, `AGENTS.md`, `docs/`, `skills/hangar/` | new names, `skills/rusterm/` | The history stays: closed issues, tags, commit messages |
-| `design/*.html`, canvas "Hangar Design" | canvas title "Rusterm Design" | The link stays. In 10, the Current and Next artboards show Rusterm where they name this app, so that the snapshot `design/v0.7.1/` shows 0.7.1 (`docs/design-versions.md`). Archive artboards and the snapshots are not rewritten. The title was set early, on 2026-12-21 (#189); the documents still change in 10 |
+| `design/*.html`, canvas "Hangar Design" | canvas title "Rusterm Design" | The link stays. In 10, the Current and Next artboards show Rusterm where they name this app, so that the snapshot `design/v0.7.1/` shows 0.7.1 (`docs/design-versions.md`). Archive artboards, the snapshots and the Stitch exports in `design/*.html` and `design/*.png` are history and are not rewritten. The title was set early, on 2026-12-21 (#189); the documents still change in 10 |
 | Repository address | `chrischeng-c4/rusterm` | By the user at the release. GitHub redirects the old address as long as no new repository takes the name |
 
-A test keeps the rename complete: it searches all tracked files for the old name and fails outside a short list (the reader of an old installation, this document, the history, and the design snapshots in `design/v*/`).
+A test keeps the rename complete: it searches all tracked files for the old name and fails outside a short list (the reader of an old installation, this document, the history, the design snapshots in `design/v*/` and the Stitch exports in `design/*.html`).
 
 ## 3. What macOS asks again
 
@@ -607,7 +607,7 @@ The same command serves a user who comes back from Hangar with data in both plac
 
 ## 5. Screens
 
-Canvas "Hangar Design", page "Next 0.7.1: Rename to Rusterm" (until 2026-12-21 "Rename to Rusterm"). It also holds the five tab notices of 5.1. The user approved all 20 screens and their texts on 2026-12-20. The screens are in English like the upgrade screens of today.
+Canvas "Hangar Design", page "Next 0.7.1: Rename to Rusterm" (until 2026-12-21 "Rename to Rusterm"). It also holds the five tab notices of 5.1. Each screen moves to a Current page with the pull request after which `main` shows it (`docs/design-versions.md`). For the screens of the move that is 9, because until then a build with the old names never shows them (section 7). The user approved all 20 screens and their texts on 2026-12-20. The screens are in English like the upgrade screens of today.
 
 | Artboard | When it appears |
 |---|---|
