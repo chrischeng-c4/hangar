@@ -157,10 +157,10 @@ The app writes **no** setting, hook or shell file of Claude Code, Codex, agy or 
 | `scripts/*.sh`, `scripts/hive-preview`, `scripts/rush-migrate.py`, CI job, `rush.pair` | new names | `rush.pair` must be v0.7.1 |
 | Signing identity `Hangar Local Signing` | **proposal: keep** | It also signs rush. A new certificate would change the signature of rush and lose its grants too. Nobody sees the name except in the keychain |
 | `README.md`, `AGENTS.md`, `docs/`, `skills/hangar/` | new names, `skills/rusterm/` | The history stays: closed issues, tags, commit messages |
-| `design/*.html`, canvas "Hangar Design" | canvas title "Rusterm Design" | The link stays. Old artboards are not rewritten |
+| `design/*.html`, canvas "Hangar Design" | canvas title "Rusterm Design" | The link stays. In 10, the Current and Next artboards show Rusterm where they name this app, so that the snapshot `design/v0.7.1/` shows 0.7.1 (`docs/design-versions.md`). Archive artboards, the snapshots and the Stitch exports in `design/*.html` and `design/*.png` are history and are not rewritten. The title was set early, on 2026-12-21 (#189); the documents still change in 10 |
 | Repository address | `chrischeng-c4/rusterm` | By the user at the release. GitHub redirects the old address as long as no new repository takes the name |
 
-A test keeps the rename complete: it searches all tracked files for the old name and fails outside a short list (the reader of an old installation, this document, the history).
+A test keeps the rename complete: it searches all tracked files for the old name and fails outside a short list (the reader of an old installation, this document, the history, the design snapshots in `design/v*/` and the Stitch exports in `design/*.html`).
 
 ## 3. What macOS asks again
 
@@ -607,7 +607,7 @@ The same command serves a user who comes back from Hangar with data in both plac
 
 ## 5. Screens
 
-Canvas "Hangar Design", page "Rename to Rusterm". The user approved all 20 screens and their texts on 2026-12-20. The screens are in English like the upgrade screens of today.
+Canvas "Hangar Design", page "Next 0.7.1: Rename to Rusterm" (until 2026-12-21 "Rename to Rusterm"). It also holds the five tab notices of 5.1. Each screen moves to a Current page with the pull request after which `main` shows it (`docs/design-versions.md`). For the screens of the move that is 9, because until then a build with the old names never shows them (section 7). The user approved all 20 screens and their texts on 2026-12-20. The screens are in English like the upgrade screens of today.
 
 | Artboard | When it appears |
 |---|---|
@@ -727,7 +727,7 @@ Tests come first in each one. New logic and mechanical renaming are never in the
 | 7 | New logic | The screens, written with the values of `names.rs`, and the start from an old tab (4.4). A build with the old names never shows them (below) | new `src/move_view.rs`, `src/move_view_tests.rs`; `src/lib.rs`, `src/main.rs` | 5, 6, approved screens |
 | 8 | Mechanical | Library, types, modules, comments, test names. The program keeps its name: `[[bin]] name = "hangar"`. **No value, no visible text, no file name of the program changes** | nearly all of `src/` and `tests/`, `Cargo.toml`, `Cargo.lock`, `build.rs` | 1 to 7, **alone** |
 | 9 | **The switch** | New values in `names.rs` and in the scripts, name of the program, MCP names, protocol fields, version 0.7.1, `rush.pair` v0.7.1, CI. The list of allowed old names as a test, for `src/`, `tests/`, `scripts/` | `src/names.rs`, `Cargo.toml`, `Cargo.lock`, `rush.pair`, `scripts/`, `.github/workflows/`, `src/mcp.rs`, `src/build_info.rs`, the tests that name a value or `CARGO_BIN_EXE_hangar` | 8, **rush v0.7.1 released**, the trial on this branch passed; **alone** |
-| 10 | Documents | README, AGENTS, skill folder, other documents. The test for old names then covers all tracked files | `README.md`, `AGENTS.md`, `docs/`, `skills/`, `design/`, the list of the test | 9 |
+| 10 | Documents | README, AGENTS, skill folder, other documents. On the canvas, the Current and Next artboards show Rusterm where they name this app (2.7). The test for old names then covers all tracked files | `README.md`, `AGENTS.md`, `docs/`, `skills/`, `design/`, the list of the test | 9 |
 | T | Trial | Section 8 as a script. Its first part, the behavior of the real 0.6.2, comes early | new `scripts/try-rename.sh`, new `tests/fixtures/` | first part: none. Second part: 7, the correction of #164, and rush v0.7.1 or a candidate of it by commit |
 
 **At the same time:** 1, 2 and the first part of T. Then 3 and 4. Then 5 and 6. Then 7 with the second part of T. 8, 9 and 10 one after the other. Within each group no file appears twice.

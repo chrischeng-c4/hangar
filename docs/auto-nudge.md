@@ -121,5 +121,5 @@ The screens were ported from the Stitch project `projects/1243902359836146073`. 
   - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Tab-settings (ported from Stitch screen `46a99edcc08c43b6a79539a6b09f7a21`)
   - Exported previews: `design/tab-settings-dialog.html`, `design/tab-settings-dialog.png`
 - **Quit Choice Dialog (`hangard` Detach vs Quit all)**:
-  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Quit-hangar (ported from Stitch screen `073bfff5bcbd4f44ab3ab98813656974`)
+  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Quit-hangar (ported from Stitch screen `073bfff5bcbd4f44ab3ab98813656974`). It is archived: it was never built in this form. The dialog on `main` is https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Restart-quit-dialog
   - Exported previews: `design/quit-choice-dialog.html`, `design/quit-choice-dialog.png`
