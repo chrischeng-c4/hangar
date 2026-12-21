@@ -842,6 +842,19 @@ Tests come first in each one. New logic and mechanical renaming are never in the
 
 **While 8 is open, nothing else is merged**, also no fix. If a fix cannot wait, it is merged first, and 8 is made again: its replacements are a script in the pull request, so it is run again on the new `main` and not merged by hand. 9 is small after 1, 2 and 8, and has the same freeze. The branch of 9 is prepared before rush v0.7.1 is out; it is merged only after it.
 
+**What the script of 8 does.** `scripts/rename-code.py [folder]` reads the Rust files as tokens, so that it can tell code, comments and strings apart. It finds its targets when it runs and has no list of places. A reviewer runs it on the parent commit and compares the result.
+
+| Where | What it does |
+|---|---|
+| Identifiers | `hangard` becomes `rustermd`, `Hangar` becomes `Rusterm`, also inside longer names. If the new name is in the file already, it stops and changes nothing |
+| Comments | The words `Hangar` and `hangard`, and `hangar` outside of backquotes. A path, a variable, a file name or a command stays until 9 changes the value itself, so a comment is right in each commit. "Hangar 0.6.2" and "old hangard" stay |
+| Strings | Stay, with two exceptions that follow an identifier: a name that a format string takes from the code (`{hangar}`), and the path of a renamed test (`tests::…`). Each one is printed |
+| Fields of a type that is written to a file (`Serialize`, `Deserialize`) | It stops: the name of the field is a value |
+| Files of the old installation: `old_*.rs`, `move_*.rs` in `src/` and `tests/` | `Hangar` means the old app there. Only the crate path, the type `Hangar` and a variable of this type change. A name that such a file shares with another one (`HangarRuns`) stays in both |
+| `Cargo.toml`, `Cargo.lock`, `tests/hangar_ui.rs` | Package `rusterm`, with `[[bin]] name = "hangar"`; the file gets the new name |
+
+Everything is computed before the first file is written. The script is removed in 10.
+
 **The old app's behavior is pinned early.** The first part of T builds 0.6.2 from its tag and the hangard of 0.3.0 from its commit, and records each line of the table "Why the old file is set aside" and the answers to `Status` and `Shutdown`, and which programs live on after the stop. These recordings are the fixtures of 3 and 5. So the dangerous assumptions are tested before code depends on them. This has already corrected one: the old hangard does not end every program of its tabs (4.2).
 
 What the tests must show. Some have a name here, because the review asked for exactly these:
