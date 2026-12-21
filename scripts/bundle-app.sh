@@ -1071,7 +1071,9 @@ if [[ -n "$STAGE_DIR" ]]; then
     echo "==> Staged $APP_DIR"
     exit 0
 fi
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"
+# A test names another program here, so that the Mac does not learn of its app.
+LSREGISTER="${RUSTERM_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+"$LSREGISTER" -f "$APP_DIR"
 
 if [[ "$APP_ONLY" -eq 0 ]]; then
     mkdir -p "$NAMES_BIN_DIR"
