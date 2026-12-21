@@ -396,8 +396,8 @@ fn a_comment_about_an_older_app_stays() {
     becomes(
         "older",
         "src/lib.rs",
-        "// The old `hangard` stops, an older Hangar, the previous hangard, an old [`Hangar`].\n// A bold Hangar.\n",
-        "// The old `hangard` stops, an older Hangar, the previous hangard, an old [`Hangar`].\n// A bold Rusterm.\n",
+        "// The old `hangard` stops, an older Hangar, the previous hangard, an old [`Hangar`].\n// A bold Hangar, an old\n// Hangar.\n",
+        "// The old `hangard` stops, an older Hangar, the previous hangard, an old [`Hangar`].\n// A bold Rusterm, an old\n// Hangar.\n",
     );
 }
 
@@ -469,4 +469,14 @@ fn a_manifest_or_a_file_in_the_way_is_refused() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Cargo.toml"));
     assert_eq!(tree.read("src/a.rs"), "struct Hangar;\n");
+}
+
+#[test]
+fn an_open_quote_does_not_reach_the_next_paragraph() {
+    becomes(
+        "quote",
+        "src/lib.rs",
+        "// A 5\" pipe of Hangar\n// and Hangar\n//\n// \"Hangar\" and Hangar\n",
+        "// A 5\" pipe of Hangar\n// and Rusterm\n//\n// \"Hangar\" and Rusterm\n",
+    );
 }
