@@ -55,6 +55,7 @@ Hangar 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源不
 - `src/discover.rs`：零子行程 workspace 結構探索（`repo` / `group` / `folder`）與 sibling git worktree（Grouped 或 Alongside）建立。
 - `src/control.rs`：`0600` 本地 Unix domain socket 控制面（`/tmp/hangar-ctl-<uid>.sock`）。
 - `src/cli.rs`、`src/mcp.rs`：`hangar` CLI（`profile`、`ws`、`tab`、`pipeline`）與 MCP stdio server（`hangar mcp`，27 個工具，啟用 Hive 時另有 7 個）。
+- `src/open_files.rs`：`hangard` 啟動時提高自己的開檔上限，讓分頁數不受 macOS 預設的 256 限制；分頁的程式仍使用原本的上限（詳見 `docs/open-files.md`）。
 - `src/hive/`、`src/hive_view.rs`：由 `hangard` 持有的 SQLite 工作流、Claude Code／Codex／agy 背景任務，以及側欄 Pipelines 和 Settings → Agent profiles。需以 `HANGAR_HIVE=1` 啟動，預設關閉。
 - `src/links.rs`：`⌘+Click` 偵測（`http(s)://` URL、`path:line:col`、`! <cmd>` 區塊）、可視 `! <cmd>` 浮動按鈕掃描與非阻塞 `/usr/bin/open`。可能執行程式的檔案只用 `open -R` 在 Finder 顯示（`src/opening.rs`）。
 - `src/notify.rs`：背景 macOS Notification Center 通知與 Dock 提醒（純 Obj-C runtime FFI）。
