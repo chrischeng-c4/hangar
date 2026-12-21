@@ -316,6 +316,44 @@ fn is_of_an_old_tab(path: &Path) -> bool {
     }
 }
 
+/// What a start from a tab of the old app changes in its environment, before
+/// anything reads it: the settings that lead to the rush of the old app.
+/// Every tab inherits from this process, also one that does not run rush.
+/// Settings of the user stay.
+#[must_use]
+pub fn without_old_tab(
+    inherited: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, Option<OsString>)> {
+    let old_tmp = format!("{}-rush-", crate::names::OLD.cli);
+    let of_old = |shims: &Path| {
+        let mut names = names_upwards(shims);
+        is_of_an_old_tab(shims)
+            || (names.next() == Some("shims")
+                && names.next().is_some_and(|name| name.starts_with(&old_tmp)))
+    };
+    let mut changes = Vec::new();
+    let mut forget = |name: &'static str, shims: &dyn Fn(PathBuf) -> PathBuf| {
+        if inherited(name).is_some_and(|value| of_old(&shims(value.into()))) {
+            changes.push((name, None));
+        }
+    };
+    forget("RUSH_SHIM_DIR", &|dir| dir);
+    forget("RUSH_DAEMON_DIR", &|dir| dir.join("shims"));
+    forget("CLAUDE_CODE_SHELL_PREFIX", &|program| {
+        program.parent().map(Path::to_owned).unwrap_or_default()
+    });
+    if let Some(path) = inherited("PATH") {
+        let all: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        let kept: Vec<&PathBuf> = all.iter().filter(|dir| !of_old(dir)).collect();
+        if kept.len() < all.len() {
+            // Entries that came out of `split_paths` hold no separator.
+            let path = std::env::join_paths(kept).unwrap_or_default();
+            changes.push(("PATH", Some(path)));
+        }
+    }
+    changes
+}
+
 /// `path` without the rusterm shim folders, and whether it had any.
 fn without_shims(path: &OsStr, shims: &Path) -> (OsString, bool) {
     let all: Vec<PathBuf> = std::env::split_paths(path).collect();
@@ -1414,6 +1452,52 @@ mod repair_tests {
         for name in ["RUSTERM_SESSION_ID", "RUSTERM_AGENT_BRIEF"] {
             assert!(has(&options, name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_start_from_an_old_tab_forgets_the_rush_of_the_old_app() {
+        for old in [
+            "/Users/a/Library/Application Support/hangar/rush",
+            "/Users/a/Library/Application Support/hangar-preview/rush",
+            "/Users/a/.hangar/rush",
+            "/tmp/hangar-rush-501",
+        ] {
+            let changes = without_old_tab(|name| match name {
+                "CLAUDE_CODE_SHELL_PREFIX" => Some(format!("{old}/shims/rush-agent").into()),
+                "RUSH_SHIM_DIR" => Some(format!("{old}/shims").into()),
+                "RUSH_DAEMON_DIR" => Some(old.into()),
+                "PATH" => Some(OLD_TAB_PATH.into()),
+                _ => None,
+            });
+            assert_eq!(
+                changes,
+                [
+                    ("RUSH_SHIM_DIR", None),
+                    ("RUSH_DAEMON_DIR", None),
+                    ("CLAUDE_CODE_SHELL_PREFIX", None),
+                    ("PATH", Some("/Users/a/hangar/bin:/usr/bin".into())),
+                ],
+                "{old}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_keeps_the_settings_of_the_user_and_of_this_app() {
+        for own in [
+            "/Users/a/work/hangar/rush",
+            "/Users/a/Library/Application Support/rusterm/rush",
+        ] {
+            let changes = without_old_tab(|name| match name {
+                "CLAUDE_CODE_SHELL_PREFIX" => Some(format!("{own}/shims/rush-agent").into()),
+                "RUSH_SHIM_DIR" => Some(format!("{own}/shims").into()),
+                "RUSH_DAEMON_DIR" => Some(own.into()),
+                "PATH" => Some(format!("{own}/shims:/usr/bin").into()),
+                _ => None,
+            });
+            assert!(changes.is_empty(), "{own}: {changes:?}");
+        }
+        assert!(without_old_tab(|_| None).is_empty());
     }
 
     #[test]

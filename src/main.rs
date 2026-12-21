@@ -29,6 +29,12 @@ fn main() -> ExitCode {
     for name in old_install::inherited(names, &rusterm::names::CURRENT, &rusterm::names::OLD) {
         std::env::remove_var(name);
     }
+    for (name, value) in rusterm::rush_bridge::without_old_tab(|name| std::env::var_os(name)) {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
     if let Some(code) = rusterm::auth::entry() {
         return code;
     }

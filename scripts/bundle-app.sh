@@ -962,6 +962,16 @@ elif [[ -s "$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE" ]]; then
     RUSTERM_RUSH_SHA="$(<"$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE")"
     export RUSTERM_RUSH_SHA
 fi
+# These channels do not install Rush. A Rush before 0.7.1 does not know the RUSTERM_ variables, so an
+# agent in a tab gets no text about the app, and its commands are not counted for that tab.
+FIRST_RUSH=0.7.1
+if [[ "$APP_ONLY" -eq 1 && -x "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" ]]; then
+    RUSH_HERE="$("$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" --version --json 2>/dev/null 9>&- |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || echo unknown)"
+    if [[ ! "$RUSH_HERE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! version_at_least "$RUSH_HERE" "$FIRST_RUSH"; then
+        echo "warning: the installed rush is $RUSH_HERE. $APP_NAME needs rush $FIRST_RUSH or later: until then agents in its tabs get no text about $APP_NAME. Run scripts/bundle-app.sh without --app-only and --preview to install both." >&2
+    fi
+fi
 # The report is read whole first: a reader that stops early would end the program with SIGPIPE.
 validate_rush() {
     local report
