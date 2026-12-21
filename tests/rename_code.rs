@@ -272,3 +272,15 @@ fn lifetimes_characters_and_raw_names_are_read_right() {
         "fn f<'a>(x: &'a str) -> char { let _ = ('\\'', b'\"', '\\u{1F600}', br##\"hangar \"# \"##); rusterm(x) }\n",
     );
 }
+
+#[test]
+fn a_comment_keeps_a_name_that_is_also_a_value() {
+    becomes(
+        "value-in-comment",
+        "src/lib.rs",
+        "// The field `hangard_protocol` and the function `ask_hangard`.\n\
+         fn ask_hangard(hangard_protocol: u32) { json[\"hangard_protocol\"] = hangard_protocol; }\n",
+        "// The field `hangard_protocol` and the function `ask_rustermd`.\n\
+         fn ask_rustermd(rustermd_protocol: u32) { json[\"hangard_protocol\"] = rustermd_protocol; }\n",
+    );
+}
