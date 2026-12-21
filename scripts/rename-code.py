@@ -20,7 +20,7 @@ BASE = {"hangar", "Hangar", "HANGAR", "hangard"}
 OLD_FILE = re.compile(r"(src|tests)/(old|move)_[a-z_]+\.rs")
 
 TOKEN = re.compile(
-    r"""(?P<line>//[^\n]*)
+    r"""(?P<line>//[^\n]*(?:\n[ \t]*//[^\n]*)*)
       | (?P<block>/\*)
       | (?P<raw>\b(?:br|cr|r)(?P<hash>\#*)")
       | (?P<string>(?:\b[bc])?"(?:[^"\\]|\\.)*")
@@ -34,6 +34,10 @@ KINDS = ("line", "string", "char", "lifetime", "ident", "other")
 # A piece of a comment without blanks, quotes and brackets around it.
 WORD = re.compile(r"[^\s`\"'(),;\[\]]+")
 VERSION_AFTER = re.compile(r"\s+(?:of\s+)?v?\d+\.\d")
+OLDER = re.compile(r"\b(?:old|older|previous|earlier)\s+(?://[/!]?\s+)?[\[`]*$", re.I)
+# An empty line of a comment. A quote that is open there does not go on.
+PARAGRAPH = re.compile(r"\n[ \t]*//[/!]?[ \t]*(?=\n)")
+CODE_NAME = re.compile(r"&?(?:mut )?\w+(?:::\w+)*(?:\(\))?")
 
 
 class Refused(Exception):
@@ -80,36 +84,46 @@ def code_of(found):
     return [i for i, (kind, text) in enumerate(found) if kind != "comment" and not text.isspace()]
 
 
-def written_fields(found):
-    """Old names in a type that derives Serialize or Deserialize."""
-    code = [found[i] for i in code_of(found)]
-    texts = [text for _, text in code]
-    bad = set()
-    for i, (kind, text) in enumerate(code):
-        if kind != "ident" or text not in ("Serialize", "Deserialize"):
+def type_names(found):
+    """The old names of fields and variants: (position, name, is it written)."""
+    at = code_of(found)
+    texts = [found[i][1] for i in at]
+    result = []
+    for i, text in enumerate(texts):
+        if text not in ("struct", "enum") or found[at[i]][0] != "ident":
             continue
-        # Only inside `#[derive(…)]`: go back to the `derive` of this list.
-        j = i
-        while j and (code[j][0] == "ident" or texts[j] in ",:"):
-            j -= 1
-        if texts[j] != "(" or texts[j - 1] != "derive":
-            continue
-        while j < len(code) and texts[j] not in ("struct", "enum"):
-            j += 1
-        while j < len(code) and texts[j] not in ("{", "(", ";"):
-            j += 1
-        depth = 0
-        while j < len(code):
-            depth += texts[j] in ("{", "(", "[")
-            depth -= texts[j] in ("}", ")", "]")
-            after = texts[j + 1] if j + 1 < len(code) else ""
-            field = texts[j - 1] in ("{", ",", "pub", ")", "]") and after in (":", ",", "}", "{", "(")
-            if code[j][0] == "ident" and has_old(texts[j]) and field:
-                bad.add(texts[j])
-            if not depth:
+        # The attributes before it, back to the end of the item before.
+        start = i
+        while start and texts[start - 1] not in (";", "}", "{"):
+            start -= 1
+        # An attribute can hold braces, but `derive` does not.
+        head = " ".join(texts[start:i])
+        written = re.search(r"derive \([^)]*\b(Serialize|Deserialize)\b", head) is not None
+        # The body starts at the first bracket that is not in the generics.
+        j, angle, where = i + 1, 0, False
+        while j < len(texts):
+            where |= texts[j] == "where"
+            if texts[j] == "<":
+                angle += 1
+            elif texts[j] == ">" and texts[j - 1] != "-":
+                angle -= 1
+            elif not angle and (texts[j] in "{;" or (texts[j] == "(" and not where)):
                 break
             j += 1
-    return bad
+        depth = 0
+        while j < len(texts):
+            depth += texts[j] in ("{", "(", "[")
+            depth -= texts[j] in ("}", ")", "]")
+            if not depth:
+                break
+            before, after = texts[j - 1], texts[j + 1 : j + 3]
+            first = before in ("{", ",", "]", ")", "pub", "(")
+            field = after[:1] == [":"] and after != [":", ":"]
+            variant = after[:1] and after[0] in (",", "}", "=", "{", "(")
+            if found[at[j]][0] == "ident" and has_old(texts[j]) and first and (field or variant):
+                result.append((at[j], texts[j], written))
+            j += 1
+    return result
 
 
 def old_file_names(found):
@@ -118,7 +132,8 @@ def old_file_names(found):
     texts = [found[i][1] for i in code]
     # A variable of the type `Hangar` is the window of this app.
     window = any(
-        texts[i] == "hangar" and re.match(r":(&('\w+)?(mut)?)?Hangar\b", "".join(texts[i + 1 : i + 6]))
+        texts[i] == "hangar"
+        and re.match(r":(&('\w+)?(mut)?)?(\w+::)*Hangar\b", "".join(texts[i + 1 : i + 14]))
         for i in range(len(code))
     )
     change = set()
@@ -126,33 +141,55 @@ def old_file_names(found):
         path = texts[i] == "hangar" and texts[i + 1 : i + 3] == [":", ":"]
         if path or texts[i] == "Hangar" or (window and texts[i] == "hangar"):
             change.add(at)
-    return change
+    return change, window
+
+
+def inside(before, after, mark):
+    """Whether a place in a comment is between two of `mark`."""
+    before, after = PARAGRAPH.split(before)[-1], PARAGRAPH.split(after)[0]
+    if (before.count(mark) + after.count(mark)) % 2:
+        # One of them has no partner: only the line counts.
+        before = before.rsplit("\n", 1)[-1]
+    return before.count(mark) % 2 == 1
 
 
 def comment(text, names, values):
+    def name(piece):
+        """A name or a path of the code, like `&crate::Hangar` or `f()`."""
+        parts = re.split(r"(\W+)", piece)
+        for i, part in enumerate(parts):
+            crate = part == "hangar" and i + 1 < len(parts) and parts[i + 1].startswith("::")
+            if crate or part == "Hangar" or (part in names and part not in BASE | values):
+                parts[i] = renamed(part)
+        return "".join(parts)
+
     def word(match):
         piece, start = match.group(), match.start()
         bare = piece.rstrip(".:!?")
         if not has_old(bare):
             return piece
-        if bare in values:
-            return piece
-        if bare in names and bare not in BASE:
-            return names[bare] + piece[len(bare) :]
-        if bare.startswith("hangar::"):
-            return renamed(piece)
-        possessive = re.match(r"(Hangar|hangard|hangar)(-(?!preview|hive)[a-z]+)?$", bare)
-        if not possessive:
-            return piece
         before, after = text[:start], text[match.end() :]
-        # A version or the word "old" says that the old app is meant.
-        if VERSION_AFTER.match(after) or re.search(r"\bold\s+$", before, re.I):
+        # A version or a word like "old" says that the old app is meant.
+        if VERSION_AFTER.match(after) or OLDER.search(before):
             return piece
-        # In backquotes `hangar` is the command.
-        line = before.rsplit("\n", 1)[-1]
-        if bare == "hangar" and line.count("`") % 2:
+        if inside(before, after, "`"):
+            # Only a name of the code changes. `hangar` alone is the command,
+            # and anything longer is a command or a text on the screen.
+            span = before.rsplit("`", 1)[1] + piece + re.split(r"[`\n]", after, maxsplit=1)[0]
+            if span == "hangar" or not CODE_NAME.fullmatch(span):
+                return piece
+            return renamed(piece) if span == "hangard" else name(piece)
+        if inside(before, after, '"'):
             return piece
-        return renamed(piece)
+        if "::" in bare or (bare in names and bare not in BASE):
+            return name(piece)
+        # "Hangar Preview" and "Hangar Material" are names, and so is what
+        # follows "named".
+        if re.match(r"\s(Preview|Material)\b", after) or re.search(r"\b(named|called)\s$", before):
+            return piece
+        if re.fullmatch(r"(Hangar|hangard|hangar)(-(?!preview|hive)[a-z]+)?", bare):
+            return renamed(piece)
+        return piece
 
     return WORD.sub(word, text)
 
@@ -163,13 +200,15 @@ def string(text, variables, functions):
         return match.group(1) + variables.get(name, name) + match.group(3)
 
     # `{name}` of a format string, but not `{{name}}`.
-    text = re.sub(r"((?<!\{)(?:\{\{)*\{)([A-Za-z_]\w*)([:}])", capture, text)
+    text = re.sub(r"((?<![{$])(?:\{\{)*\{)([A-Za-z_]\w*)([:}])", capture, text)
     return re.sub(r"(::)([A-Za-z_]\w*)\b", lambda m: m[1] + functions.get(m[2], m[2]), text)
 
 
 def cargo_toml(text):
-    if 'name = "hangar"\n' not in text or "[[bin]]" in text:
+    if 'name = "hangar"\n' not in text.split("[[bin]]")[0]:
         return text
+    if "[[bin]]" in text:
+        raise Refused("Cargo.toml: there is a [[bin]] already")
     head, rest = text.split("[package]\n", 1)
     package, mark, rest = rest.partition("\n[")
     package = package.replace('name = "hangar"\n', 'name = "rusterm"\n', 1)
@@ -192,7 +231,10 @@ def cargo_lock(text):
 
 def plan(root):
     """The new text of each file that changes, and what a person should read."""
-    paths = [*root.glob("src/**/*.rs"), *root.glob("tests/**/*.rs"), root / "build.rs"]
+    # Below tests/fixtures are sources for the old app: scripts/try-rename.sh
+    # builds them in a clone of 0.6.2.
+    tests = [p for p in root.glob("tests/**/*.rs") if p.relative_to(root).parts[1] != "fixtures"]
+    paths = [*root.glob("src/**/*.rs"), *tests, root / "build.rs"]
     read = {}
     for path in sorted(p for p in paths if p.is_file()):
         name = path.relative_to(root).as_posix()
@@ -224,7 +266,7 @@ def plan(root):
     changes, notes = {}, []
     for name, found in read.items():
         old = name in old_files
-        at = old_file_names(found) if old else None
+        at, window = old_file_names(found) if old else (None, False)
         local = {
             t: renamed(t)
             for i, (k, t) in enumerate(found)
@@ -233,8 +275,13 @@ def plan(root):
         for taken in sorted(set(local.values()) & idents[name]):
             raise Refused(f"{name}: the name {taken} exists already")
         if not old:
-            for field in sorted(written_fields(found) & set(local)):
-                raise Refused(f"{name}: the field {field} is written to a file, its name is a value")
+            for i, field, written in type_names(found):
+                if field not in local:
+                    continue
+                if written:
+                    raise Refused(f"{name}: the name {field} is written to a file, so it is a value")
+                line = 1 + sum(t.count("\n") for _, t in found[:i])
+                notes.append(f"{name}:{line}: field or variant {field}")
         result, line = [], 1
         for i, (kind, text) in enumerate(found):
             new = text
@@ -242,10 +289,15 @@ def plan(root):
                 new = local[text]
             elif kind == "comment":
                 new = text.replace("hangar::", "rusterm::") if old else comment(text, names, values)
+                for n, left in enumerate(new.split("\n")):
+                    if not old and has_old(left):
+                        notes.append(f"{name}:{line + n}: comment left: {left.strip()}")
             elif kind == "string":
-                new = string(text, {} if old else local, functions)
+                new = string(text, local if window or not old else {}, functions)
                 if new != text:
                     notes.append(f"{name}:{line}: string {text} -> {new}")
+                for left in sorted(set(re.findall(r"\w+", new)) & set(functions)):
+                    notes.append(f"{name}:{line}: string left: {new} names {left}")
             result.append(new)
             line += text.count("\n")
         if "".join(result) != "".join(t for _, t in found):

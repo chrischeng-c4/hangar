@@ -108,7 +108,7 @@ fn check(dir: &Path, wrong: &mut Vec<String>) {
         }
         let source = std::fs::read_to_string(&path).unwrap();
         for (line, value, before) in literals(&source) {
-            // Thread names are internal and are renamed with the code.
+            // Thread names are internal and change in Rename 9 (docs/rename.md, 2.7).
             if !before.ends_with(".name(") && without_identifiers(&value).contains("hangar") {
                 wrong.push(format!("{}:{line}: {value:?}", path.display()));
             }
