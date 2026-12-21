@@ -11,6 +11,8 @@ use std::time::Duration;
 use hangar::auto_nudge::{attach_auto_nudge, AutoNudgeConfig};
 use hangar::daemon::{default_pty_socket_path, DaemonServer};
 use hangar::daemon_client::DaemonClient;
+use hangar::move_view::{self, Begin};
+use hangar::old_install;
 use hangar::window_args::{classify, Launch, WindowArgs};
 use surface_app::Runtime;
 use surface_platform::{Clipboard, HostConfig, HostError, Options};
@@ -22,6 +24,11 @@ extern "C" fn handle_daemon_signal(_sig: libc::c_int) {
 }
 
 fn main() -> ExitCode {
+    // First, before there is a thread: a tab of the old app hands them on.
+    let names = std::env::vars_os().map(|(name, _)| name);
+    for name in old_install::inherited(names, &hangar::names::CURRENT, &hangar::names::OLD) {
+        std::env::remove_var(name);
+    }
     if let Some(code) = hangar::auth::entry() {
         return code;
     }
@@ -49,7 +56,7 @@ fn main() -> ExitCode {
     };
 
     match run_gui(&window) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("{CLI}: {err}");
             ExitCode::FAILURE
@@ -194,7 +201,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_gui(window: &WindowArgs) -> Result<(), HostError> {
+fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
     let mut options = Options {
         width: 1280,
         height: 800,
@@ -214,6 +221,16 @@ fn run_gui(window: &WindowArgs) -> Result<(), HostError> {
     if let Some(reason) = &arrival_failed {
         eprintln!("{CLI}: {reason}");
     }
+    // Decides before the window opens whether tabs of the old app are moved
+    // first. The window that a restart opens looks too, once the old one is gone.
+    let begun = if sample || smoke || arrival_failed.is_some() {
+        Begin::Usual(None)
+    } else {
+        move_view::at_start()
+    };
+    if let Begin::End(code) = begun {
+        return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+    }
     let pty_socket = default_pty_socket_path();
     let mut config = HostConfig::new(options).with_left_option_as_meta();
     for font in hangar::fonts() {
@@ -228,6 +245,16 @@ fn run_gui(window: &WindowArgs) -> Result<(), HostError> {
         if !sample && !smoke {
             hangar::notify::enable_os_notifications();
         }
+        let arrival = match begun {
+            Begin::Window(moving) => {
+                let app = move_view::app(wake, &hangar::names::CURRENT, *moving);
+                let runtime =
+                    Runtime::new(app).map_err(|error| HostError::new(error.to_string()))?;
+                return Ok(Rc::new(RefCell::new(runtime)));
+            }
+            Begin::Usual(arrival) => arrival,
+            Begin::End(_) => None,
+        };
         let app = if let Some(reason) = &arrival_failed {
             hangar::restart_failed_app(wake, reason.clone())
         } else if sample {
@@ -241,18 +268,20 @@ fn run_gui(window: &WindowArgs) -> Result<(), HostError> {
                 std::sync::Arc::new(hangar::notify::MacOsNotifier),
             )
         } else {
-            hangar::live_app_auto_daemon(
+            hangar::live_app_after_move(
                 wake,
                 launch,
                 clipboard,
                 file,
                 std::sync::Arc::new(hangar::notify::MacOsNotifier),
                 pty_socket,
+                arrival,
             )
         };
         let runtime = Runtime::new(app).map_err(|error| HostError::new(error.to_string()))?;
         Ok(Rc::new(RefCell::new(runtime)))
     })
+    .map(|()| ExitCode::SUCCESS)
 }
 
 /// Where the window keeps its workspaces. `None` for `--sample` and

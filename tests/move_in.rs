@@ -151,6 +151,9 @@ impl Processes for Machinery {
     fn program(&self, pid: u32) -> Option<PathBuf> {
         self.world().programs.get(&pid).cloned()
     }
+    fn pause(&self, time: Duration) {
+        self.sleep(time);
+    }
 }
 
 impl Machine for Machinery {
@@ -213,7 +216,10 @@ type Hook = Box<dyn FnMut(&Sim) -> bool + Send>;
 
 #[derive(Clone)]
 struct Sim {
-    root: Arc<Scratch>,
+    root: PathBuf,
+    /// Removes `root` with the last one that has it. The thread that listens
+    /// never ends, so it has none.
+    _scratch: Option<Arc<Scratch>>,
     world: Shared,
     hooks: Arc<Mutex<Vec<(Step, Edge, Hook)>>>,
 }
@@ -259,7 +265,8 @@ impl Sim {
         fs::create_dir_all(root.join("s")).unwrap();
         fs::create_dir_all(root.join("home/work")).unwrap();
         let sim = Self {
-            root: Arc::new(Scratch(root)),
+            _scratch: Some(Arc::new(Scratch(root.clone()))),
+            root,
             world: Arc::default(),
             hooks: Arc::default(),
         };
@@ -306,7 +313,7 @@ impl Sim {
         self.world.lock().unwrap()
     }
     fn home(&self) -> PathBuf {
-        self.root.0.join("home")
+        self.root.join("home")
     }
     fn work(&self) -> String {
         self.home().join("work").to_string_lossy().into_owned()
@@ -332,7 +339,6 @@ impl Sim {
     }
     fn socket(&self) -> PathBuf {
         self.root
-            .0
             .join("s")
             .join(format!("hangar-pty-{}.sock", own_uid()))
     }
@@ -405,7 +411,10 @@ impl Sim {
     fn listen(&self) {
         let _ = fs::remove_file(self.socket());
         let listener = UnixListener::bind(self.socket()).unwrap();
-        let sim = self.clone();
+        let sim = Self {
+            _scratch: None,
+            ..self.clone()
+        };
         std::thread::spawn(move || {
             let mut held = Vec::new();
             for stream in listener.incoming() {
@@ -496,7 +505,7 @@ impl Sim {
             &names::OLD,
             false,
             &self.home(),
-            &self.root.0.join("s"),
+            &self.root.join("s"),
             own_uid(),
         )
         .unwrap();
@@ -508,9 +517,9 @@ impl Sim {
             home: self.home(),
             data: self.data(),
             program: "rusterm".into(),
-            daemon_socket: self.root.0.join("s/new-pty.sock"),
-            control_socket: self.root.0.join("s/new-ctl.sock"),
-            tmp: self.root.0.join("s"),
+            daemon_socket: self.root.join("s/new-pty.sock"),
+            control_socket: self.root.join("s/new-ctl.sock"),
+            tmp: self.root.join("s"),
             machine: machine.clone(),
             signals: machine.clone(),
             clock: machine.clone(),
@@ -2252,7 +2261,7 @@ fn the_adapters_of_the_mac_answer_and_end_only_what_they_are_given() {
         &names::OLD,
         true,
         &sim.home(),
-        &sim.root.0.join("s"),
+        &sim.root.join("s"),
         own_uid(),
     )
     .expect("two installations");
@@ -2778,6 +2787,38 @@ fn no_failed_write_sync_or_rename_loses_a_tab() {
     }
 }
 
+/// The two kinds of trouble in one run: the program ends at each point, and a
+/// write of the next start fails.
+fn a_crash_and_then_a_failed_write(nth: usize) {
+    for (step, edge) in points() {
+        let what = format!("{} {edge:?}, then failure {nth}", step.name());
+        let sim = Sim::new();
+        let universe = items_of(&sim.old_file());
+        sim.at(step, edge, |_| false);
+        drive(&mut sim.mover());
+        sim.hooks.lock().unwrap().clear();
+        sim.world().fail_in = Some(nth);
+        drive(&mut sim.mover());
+        sim.world().fail_in = None;
+        settle(&sim, &universe, &what);
+    }
+}
+
+#[test]
+fn a_crash_and_then_an_early_failed_write_lose_no_tab() {
+    a_crash_and_then_a_failed_write(0);
+}
+
+#[test]
+fn a_crash_and_then_a_failed_write_lose_no_tab() {
+    a_crash_and_then_a_failed_write(2);
+}
+
+#[test]
+fn a_crash_and_then_a_late_failed_write_lose_no_tab() {
+    a_crash_and_then_a_failed_write(5);
+}
+
 #[test]
 fn a_window_opened_at_the_dialog_keeps_the_old_name() {
     let sim = Sim::new();
@@ -3229,7 +3270,7 @@ fn a_tab_that_appears_just_before_the_empty_hangard_is_stopped_is_asked_about() 
 #[test]
 fn the_preview_channel_has_folders_of_its_own() {
     let sim = Sim::new();
-    let sockets = sim.root.0.join("s");
+    let sockets = sim.root.join("s");
     let env = Env::of_this_mac(
         &names::NEW,
         &names::OLD,
@@ -3306,19 +3347,28 @@ fn a_rusterm_file_deleted_by_hand_after_a_move_is_an_ordinary_start() {
 
 #[test]
 fn many_unclear_session_files_are_read_again_together() {
-    let sim = Sim::new();
-    for n in 0..6 {
-        write(&sim.session_file(5000 + n), "{");
-    }
-    let started = std::time::Instant::now();
-    let mut mover = sim.mover();
-    mover.start(&mut silent);
-    mover.check(&mut silent);
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(3500),
-        "{:?}",
-        started.elapsed()
-    );
+    // The clock is the one of the simulation, so this counts the readings.
+    let waited = |files: u32| {
+        let sim = Sim::new();
+        for pid in (920..920 + files).map(made) {
+            {
+                let mut world = sim.world();
+                let member = world.add(pid, claude(1), &["/bin/sleep"]);
+                member.pgid = claude(1);
+                member.sid = shell(1);
+            }
+            write(&sim.session_file(pid), "{");
+        }
+        let mut mover = sim.mover();
+        mover.start(&mut silent);
+        mover.check(&mut silent);
+        mover.confirm(&mut silent);
+        let waited = sim.world().elapsed;
+        waited
+    };
+    let (none, one) = (waited(0), waited(1));
+    assert!(one >= none + Duration::from_secs(1), "{none:?} {one:?}");
+    assert_eq!(waited(6), one, "six files take as long as one");
 }
 
 // ----- the third review ----------------------------------------------------
@@ -3739,7 +3789,7 @@ fn a_daemon_that_is_left_running_in_the_second_round_is_reported() {
 #[test]
 fn an_env_on_a_temporary_folder_looks_only_there_for_the_old_rush_daemon() {
     let sim = Sim::new();
-    let tmp = sim.root.0.join("s");
+    let tmp = sim.root.join("s");
     let env = Env::of_this_mac(
         &names::NEW,
         &names::OLD,
@@ -4027,4 +4077,632 @@ fn a_running_rusterm_is_said_with_one_text() {
     let (code, _, err) = say_move_in(&mut sim.mover(), true, &mut io::empty());
     assert_eq!(code, 1);
     assert_eq!(err, format!("{} move-in: {text}\n", names::CLI));
+}
+
+// ----- the window of the move and the starts after it (5.0) -----------------
+
+use hangar::move_view::{app, begin, Begin, Outside};
+use hangar::old_rush::Import;
+use weave_desktop::testing::Harness;
+
+/// This program in the process table: a start from Finder.
+const ME: u32 = made(950);
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn said(log: &Log) -> Vec<String> {
+    log.lock().unwrap().clone()
+}
+
+/// What the move does outside, written down. The service starts unless `down`.
+fn outside(log: &Log, down: &Arc<Mutex<bool>>) -> Outside {
+    let note = |what: &str| {
+        let (log, what) = (log.clone(), what.to_owned());
+        move || log.lock().unwrap().push(what.clone())
+    };
+    let (import, service) = (note("import"), note("service"));
+    let (relaunch, old) = (note("relaunch"), note("old app"));
+    let down = Arc::clone(down);
+    Outside {
+        import: Box::new(move |_| {
+            import();
+            Some(Import::Ok)
+        }),
+        start_service: Box::new(move || {
+            service();
+            if *down.lock().unwrap() {
+                Err("no".into())
+            } else {
+                Ok(())
+            }
+        }),
+        relaunch: Box::new(move || {
+            relaunch();
+            true
+        }),
+        open_old: Box::new(move || {
+            old();
+            true
+        }),
+    }
+}
+
+/// A start of Rusterm. The lock can look held for a moment, as in
+/// [`open_released`].
+fn start(sim: &Sim, log: &Log, down: &Arc<Mutex<bool>>) -> Begin {
+    sim.world().add(ME, 1, &["/x/rusterm"]);
+    for _ in 0..200 {
+        let raised = std::cell::Cell::new(false);
+        let raise = |_| {
+            raised.set(true);
+            true
+        };
+        let begun = begin(Some(sim.env()), outside(log, down), ME, &raise, &|| {
+            panic!("started again")
+        });
+        if !raised.get() {
+            return begun;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the lock is held");
+}
+
+fn window(begun: Begin) -> Harness {
+    let Begin::Window(moving) = begun else {
+        panic!("no window of the move");
+    };
+    Harness::open(1280., 800., move |wake| {
+        app(move || wake.wake(), &names::NEW, *moving)
+    })
+}
+
+fn until(window: &mut Harness, what: &str, mut done: impl FnMut(&Harness) -> bool) {
+    for _ in 0..1500 {
+        window.draw();
+        if done(window) {
+            return;
+        }
+        window.take_wake(Duration::from_millis(10));
+    }
+    panic!("never happened: {what}");
+}
+
+fn press(window: &mut Harness, id: &str) {
+    until(window, id, |w| {
+        let dom = w.runtime().dom();
+        dom.by_id(id)
+            .is_some_and(|node| !dom.get(node).unwrap().is_disabled())
+    });
+    window.runtime_mut().activate(id).expect(id);
+}
+
+#[test]
+fn the_window_moves_all_tabs_and_imports_before_it_starts_the_service() {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    sim.world().rush_source = Some(PathBuf::from("/x/old-rush"));
+    let (log, down) = (Log::default(), Arc::default());
+    let mut shown = window(start(&sim, &log, &down));
+    press(&mut shown, "move-stop");
+    until(&mut shown, "asked", |w| {
+        let dom = w.runtime().dom();
+        dom.by_id("move-dialog-confirm")
+            .is_some_and(|id| !dom.get(id).unwrap().is_disabled())
+    });
+    assert!(said(&log).is_empty());
+    assert_eq!(sim.world().stops_received, 0);
+    press(&mut shown, "move-dialog-confirm");
+    until(&mut shown, "opened again", |_| {
+        said(&log).last().is_some_and(|last| last == "relaunch")
+    });
+    assert_eq!(said(&log), ["import", "service", "relaunch"]);
+    assert_all_kept(&sim, &before);
+    // The lock is free before the new start needs it.
+    let begun = start(&sim, &log, &down);
+    assert!(matches!(begun, Begin::Usual(Some(_))), "the report is due");
+    assert_eq!(said(&log).len(), 3, "nothing is done twice");
+}
+
+#[test]
+fn a_crash_after_the_commit_goes_on_with_the_import_and_the_service() {
+    let sim = Sim::new();
+    sim.world().rush_source = Some(PathBuf::from("/x/old-rush"));
+    moved(&drive(&mut sim.mover()));
+    let (log, down) = (Log::default(), Arc::default());
+    let mut shown = window(start(&sim, &log, &down));
+    until(&mut shown, "opened again", |_| said(&log).len() == 3);
+    assert_eq!(said(&log), ["import", "service", "relaunch"]);
+}
+
+#[test]
+fn a_service_that_does_not_start_imports_once_and_can_be_tried_again() {
+    let sim = Sim::new();
+    sim.world().rush_source = Some(PathBuf::from("/x/old-rush"));
+    moved(&drive(&mut sim.mover()));
+    let (log, down) = (Log::default(), Arc::new(Mutex::new(true)));
+    let mut shown = window(start(&sim, &log, &down));
+    press(&mut shown, "move-again");
+    *down.lock().unwrap() = false;
+    until(&mut shown, "said", |_| {
+        said(&log).contains(&"service".into())
+    });
+    for _ in 0..50 {
+        if said(&log).contains(&"relaunch".into()) {
+            break;
+        }
+        if shown.runtime().dom().by_id("move-again").is_some() {
+            press(&mut shown, "move-again");
+        }
+        shown.take_wake(Duration::from_millis(50));
+        shown.draw();
+    }
+    let log = said(&log);
+    assert_eq!(log.iter().filter(|one| *one == "import").count(), 1);
+    assert_eq!(log.last().unwrap(), "relaunch");
+}
+
+#[test]
+fn open_hangar_restores_the_old_file_before_it_opens_it() {
+    let sim = Sim::new();
+    let before = fs::read(sim.old_file()).unwrap();
+    moved(&drive(&mut sim.mover()));
+    assert!(!sim.old_file().exists());
+    let (log, down) = (Log::default(), Arc::new(Mutex::new(true)));
+    let mut shown = window(start(&sim, &log, &down));
+    // The process of this test is the real one: `ME` would be a second Rusterm.
+    sim.world().end(ME);
+    press(&mut shown, "move-open-old");
+    until(&mut shown, "the old app", |_| {
+        said(&log).contains(&"old app".into())
+    });
+    assert_eq!(fs::read(sim.old_file()).unwrap(), before);
+    assert!(!sim.new_file().exists());
+}
+
+#[test]
+fn the_report_is_due_until_it_was_seen() {
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    let (log, down) = (Log::default(), Arc::default());
+    assert_eq!(sim.mover().after(), Some(After::Service));
+    for due in [After::Tabs, After::Report] {
+        sim.mover().set_after(Some(due)).unwrap();
+        assert_eq!(sim.mover().after(), Some(due));
+        assert!(!sim.mover().needs_window());
+        let begun = start(&sim, &log, &down);
+        assert!(matches!(begun, Begin::Usual(Some(_))), "{due:?}");
+    }
+    sim.mover().set_after(None).unwrap();
+    assert!(matches!(start(&sim, &log, &down), Begin::Usual(None)));
+    assert!(said(&log).is_empty());
+}
+
+fn words(window: &Harness) -> String {
+    let dom = window.runtime().dom();
+    let mut all = String::new();
+    let mut left: Vec<_> = dom.by_id("window").into_iter().collect();
+    while let Some(id) = left.pop() {
+        all.push_str(dom.get(id).unwrap().name());
+        all.push('\n');
+        left.extend(dom.children(id));
+    }
+    all
+}
+
+/// An empty Rusterm beside the tabs of Hangar would write a file of its own,
+/// and the move would never be offered again.
+#[test]
+fn a_start_that_cannot_look_shows_the_reason_and_no_empty_app() {
+    let sim = Sim::new();
+    // A file is where the folder of Rusterm belongs.
+    write(&sim.data(), "");
+    let (log, down) = (Log::default(), Arc::default());
+    let mut shown = window(start(&sim, &log, &down));
+    until(&mut shown, "failed", |w| {
+        words(w).contains("Rusterm did not open your tabs yet: ")
+    });
+    assert!(!words(&shown).contains("stopped"), "{}", words(&shown));
+    fs::remove_file(sim.data()).unwrap();
+    press(&mut shown, "move-again");
+    until(&mut shown, "found", |w| {
+        words(w).contains("found your Hangar tabs")
+    });
+    assert!(said(&log).is_empty());
+}
+
+/// The old file has its other name here, so opening Hangar is no way on.
+#[test]
+fn a_move_that_stopped_with_the_file_aside_does_not_send_the_user_to_hangar() {
+    let sim = Sim::new();
+    sim.at(Step::LastCheck, Edge::Before, |sim| {
+        sim.world().unreadable = true;
+        true
+    });
+    let (log, down) = (Log::default(), Arc::default());
+    let mut shown = window(start(&sim, &log, &down));
+    press(&mut shown, "move-stop");
+    press(&mut shown, "move-dialog-confirm");
+    until(&mut shown, "failed", |w| {
+        words(w).contains("cannot list the processes")
+    });
+    assert!(!sim.old_file().exists());
+    let said = words(&shown);
+    assert!(!said.contains("have not changed"), "{said}");
+    assert!(!said.contains("open Hangar."), "{said}");
+}
+
+/// The disk is full from the last check on: neither it nor "idle" is written,
+/// so `move.json` still names a move, and Hangar can be used again.
+#[test]
+fn a_file_that_is_back_is_said_also_when_idle_was_not_written() {
+    for tabs in [true, false] {
+        let sim = Sim::new();
+        if !tabs {
+            let program = hangard_pid();
+            fs::remove_file(sim.socket()).unwrap();
+            sim.world().end(program);
+        }
+        for step in [Step::SetAside, Step::Restore] {
+            sim.at(step, Edge::After, |sim| {
+                sim.world().fail_in = Some(0);
+                true
+            });
+        }
+        let (log, down) = (Log::default(), Arc::default());
+        let mut shown = window(start(&sim, &log, &down));
+        press(&mut shown, "move-stop");
+        if tabs {
+            press(&mut shown, "move-dialog-confirm");
+        }
+        until(&mut shown, "failed", |w| words(w).contains("Try again"));
+        assert!(sim.old_file().exists());
+        assert!(
+            words(&shown).contains("Your tabs were not moved"),
+            "{tabs}: {}",
+            words(&shown)
+        );
+    }
+}
+
+/// Its tabs are not behind the lock of a move that ended long ago.
+#[test]
+fn a_rusterm_in_use_starts_also_when_the_lock_cannot_be_opened() {
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    let lock = sim.data().join("move.lock");
+    let block = |blocked: bool| {
+        if blocked {
+            fs::remove_file(&lock).unwrap();
+            fs::create_dir(&lock).unwrap();
+        } else {
+            fs::remove_dir(&lock).unwrap();
+        }
+    };
+    let begun = || start(&sim, &Log::default(), &Arc::default());
+    // Something is due: the window says what is wrong.
+    block(true);
+    assert!(matches!(begun(), Begin::Window(_)));
+    block(false);
+    sim.mover().set_after(None).unwrap();
+    block(true);
+    assert!(matches!(begun(), Begin::Usual(None)));
+    // Also when Rusterm never moved anything.
+    fs::remove_file(sim.data().join("move.json")).unwrap();
+    assert!(matches!(begun(), Begin::Usual(None)));
+    fs::remove_file(sim.new_file()).unwrap();
+    assert!(matches!(begun(), Begin::Window(_)));
+}
+
+/// The first start after the move, with a tab that runs. Nothing may reach
+/// that tab before the user sees it.
+#[test]
+fn the_report_keeps_the_keys_from_the_tabs_and_the_window_can_be_closed() {
+    use surface_app::{Key, KeyPress, Modifiers};
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    sim.mover().set_after(Some(After::Tabs)).unwrap();
+    let (log, down) = (Log::default(), Arc::default());
+    let Begin::Usual(Some(arrival)) = start(&sim, &log, &down) else {
+        panic!("no report");
+    };
+    let socket = sim.root.join("s/pty.sock");
+    let server = hangar::daemon::DaemonServer::start(&socket).expect("a background program");
+    let at = socket.clone();
+    let mut window = Harness::open(1280., 800., move |wake| {
+        hangar::live_app_after_move(
+            move || wake.wake(),
+            || {
+                let mut options = hangar::terminal::SpawnOptions::new("/bin/sh", "/")
+                    .args(["-c", "echo ready; exec cat"])
+                    .env("PATH", "/usr/bin:/bin");
+                options.inherit_env = false;
+                Ok(hangar::Launch {
+                    options,
+                    fallback: false,
+                })
+            },
+            surface_platform::Clipboard::memory(),
+            None,
+            Arc::new(hangar::notify::NoopNotifier),
+            at,
+            Some(arrival),
+        )
+    });
+    let has = |w: &Harness, id: &str| w.runtime().dom().by_id(id).is_some();
+    until(&mut window, "the report", |w| has(w, "move-show"));
+    until(&mut window, "a tab", |_| {
+        server.state().list_sessions().len() == 1
+    });
+    let command = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    for key in ["w", "t", "v", "k", "j", ","] {
+        let press = KeyPress::new(Key::Character(key.into()), command);
+        let _ = window.runtime_mut().key(&press).unwrap();
+        assert!(!window.runtime_mut().shortcut(&press).unwrap(), "{key}");
+        window.draw();
+        assert!(has(&window, "move-show"), "{key}");
+    }
+    assert_eq!(server.state().list_sessions().len(), 1);
+
+    // A close has to be answered where the user can see it.
+    assert!(!window.runtime_mut().request_close().unwrap());
+    window.draw();
+    assert!(has(&window, "quit-dialog") && has(&window, "move-show"));
+    window.runtime_mut().activate("quit-cancel").unwrap();
+    window.draw();
+    assert!(!has(&window, "quit-dialog") && has(&window, "move-show"));
+
+    window.runtime_mut().activate("move-show").unwrap();
+    until(&mut window, "the tab", |w| has(w, "terminal-grid-0"));
+    assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
+    assert!(!has(&window, "settings-dialog"));
+    drop(window);
+    server.shutdown();
+    server.join();
+}
+
+#[test]
+fn only_an_old_installation_or_an_open_move_gets_the_window() {
+    let sim = Sim::new();
+    assert!(sim.mover().needs_window(), "old tabs run");
+    // Nothing of the old app: no file, no program, no socket.
+    let program = hangard_pid();
+    fs::remove_file(sim.old_file()).unwrap();
+    fs::remove_file(sim.socket()).unwrap();
+    sim.world().end(program);
+    assert!(!sim.mover().needs_window(), "a first start");
+    let (log, down) = (Log::default(), Arc::default());
+    assert!(matches!(start(&sim, &log, &down), Begin::Usual(None)));
+    // Rusterm's own file beside an old installation: it does not ask.
+    let sim = Sim::new();
+    write(&sim.new_file(), "{}");
+    assert!(!sim.mover().needs_window());
+    write(&sim.data().join("move.json"), "broken");
+    assert!(sim.mover().needs_window(), "a state that cannot be read");
+}
+
+#[test]
+fn an_interrupted_move_gets_the_window_at_each_step() {
+    for (step, edge) in points() {
+        let sim = Sim::new();
+        sim.at(step, edge, |_| false);
+        let _ = drive(&mut sim.mover());
+        sim.hooks.lock().unwrap().clear();
+        let mut mover = sim.mover();
+        let needs = mover.needs_window();
+        let screen = mover.start(&mut silent);
+        assert_eq!(
+            needs,
+            screen != Screen::Normal,
+            "{step:?} {edge:?}: {screen:?}"
+        );
+    }
+}
+
+#[test]
+fn a_second_start_brings_the_first_window_to_the_front() {
+    let sim = Sim::new();
+    let _first = sim.mover();
+    let (log, down) = (Log::default(), Arc::default());
+    let raised = Mutex::new(Vec::new());
+    let raise = |pid| {
+        raised.lock().unwrap().push(pid);
+        true
+    };
+    let begun = begin(Some(sim.env()), outside(&log, &down), ME, &raise, &|| {
+        panic!("started again")
+    });
+    assert!(matches!(begun, Begin::End(0)));
+    assert_eq!(*raised.lock().unwrap(), [std::process::id()]);
+}
+
+#[test]
+fn a_start_in_an_old_tab_starts_again_outside_of_it() {
+    let sim = Sim::new();
+    // `rusterm` typed in the shell of the first tab.
+    sim.world().add(ME, shell(1), &["/x/rusterm"]);
+    let (log, down) = (Log::default(), Arc::default());
+    for (works, code) in [(true, 0), (false, 1)] {
+        let again = Mutex::new(0);
+        let begun = begin(
+            Some(sim.env()),
+            outside(&log, &down),
+            ME,
+            &|_| panic!("raised"),
+            &|| {
+                // The new one needs the lock.
+                drop(sim.mover());
+                *again.lock().unwrap() += 1;
+                works
+            },
+        );
+        assert!(matches!(begun, Begin::End(got) if got == code));
+        assert_eq!(*again.lock().unwrap(), 1);
+    }
+    assert!(!sim.data().join("move.json").exists());
+}
+
+#[test]
+fn the_confirmation_counts_the_tabs_and_names_the_background_conversation() {
+    let sim = Sim::new();
+    // Tab `d` keeps conversation 4, and a background job has it.
+    sim.world().add(made(801), 1, &["/usr/local/bin/claude"]);
+    write(
+        &sim.session_file(made(801)),
+        json!({ "pid": made(801), "sessionId": conversation(4), "kind": "bg" }).to_string(),
+    );
+    let mut mover = sim.mover();
+    let _ = mover.start(&mut silent);
+    let Screen::Confirm(asked) = mover.check(&mut silent) else {
+        panic!("not asked");
+    };
+    assert_eq!((asked.tabs, asked.resumable, asked.others), (4, 3, 1));
+    assert_eq!(asked.background, ["name-d"]);
+    // The tabs hold their own conversations, and that is no background.
+    let sim = Sim::new();
+    let mut mover = sim.mover();
+    let _ = mover.start(&mut silent);
+    let Screen::Confirm(asked) = mover.check(&mut silent) else {
+        panic!("not asked");
+    };
+    assert!(asked.background.is_empty(), "{:?}", asked.background);
+}
+
+#[test]
+fn what_a_screen_says_beside_its_own_values() {
+    let sim = Sim::new();
+    let around = sim.mover().around();
+    assert_eq!(around.running, Some(4));
+    assert_eq!((around.resumable, around.others), (3, 1));
+    assert_eq!(around.unanswered, None);
+    moved(&drive(&mut sim.mover()));
+    assert_eq!(sim.mover().around().running, Some(0));
+    assert_eq!(sim.mover().moving(), 4);
+
+    let sim = Sim::new();
+    sim.world().silent = usize::MAX;
+    let around = sim.mover().around();
+    assert_eq!(around.running, None);
+    assert_eq!(around.unanswered, Some(5), "the time it was asked for");
+}
+
+/// The files below a folder, with their bytes.
+fn all_files(folder: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            all.extend(all_files(&path));
+        } else if let Ok(bytes) = fs::read(&path) {
+            all.insert(path, bytes);
+        }
+    }
+    all
+}
+
+#[test]
+fn the_button_and_the_command_give_the_same_answer() {
+    type Change = fn(&Sim);
+    let cases: [(&str, Change); 5] = [
+        ("free", |_| {}),
+        ("held", |sim| {
+            let id = conversation(1);
+            sim.world()
+                .add(made(904), 1, &["/usr/local/bin/claude", "--resume", &id]);
+        }),
+        ("an old window", |sim| {
+            let program = sim.hangar_program();
+            sim.world().add(made(9000), 1, &[&program]);
+        }),
+        ("Rusterm", |sim| {
+            sim.world().add(made(905), 1, &["/x/rusterm"]);
+        }),
+        ("no list", |sim| sim.world().unreadable = true),
+    ];
+    for (what, change) in cases {
+        let sim = Sim::new();
+        moved(&drive(&mut sim.mover()));
+        change(&sim);
+        let mut mover = sim.mover();
+        let before = all_files(&sim.home());
+        let button = mover.way_back();
+        assert!(all_files(&sim.home()) == before, "{what}: it only looks");
+        assert_eq!(button.is_ok(), what == "free", "{what}: {button:?}");
+        assert_eq!(button, mover.move_back().map(|_| ()), "{what}");
+    }
+}
+
+#[test]
+fn the_profile_of_a_held_conversation_has_its_name() {
+    let sim = Sim::new();
+    with_profile(&sim);
+    assert_eq!(sim.mover().profile_name(PROFILE).as_deref(), Some("Work"));
+    moved(&drive(&mut sim.mover()));
+    assert_eq!(sim.mover().profile_name(PROFILE).as_deref(), Some("Work"));
+    assert_eq!(sim.mover().profile_name("other"), None);
+}
+
+#[test]
+fn start_without_them_changes_nothing_of_the_old_app() {
+    let sim = Sim::new();
+    fs::write(sim.old_file(), "broken").unwrap();
+    let old = all_files(&sim.support("hangar"));
+    let mut mover = sim.mover();
+    assert_eq!(mover.start(&mut silent), Screen::FileUnreadable);
+    mover.start_without().unwrap();
+    assert_eq!(read_json(&sim.new_file())["version"], 2);
+    assert!(mover.start_without().is_err(), "never over a file");
+    assert!(!mover.needs_window());
+    assert_eq!(mover.start(&mut silent), Screen::Normal);
+    assert_eq!(all_files(&sim.support("hangar")), old);
+    assert_eq!(sim.world().stops_received, 0);
+}
+
+/// Another answer than the window gives would open Rusterm again and again.
+#[test]
+fn what_is_left_of_the_old_app_alone_is_an_ordinary_start() {
+    let sim = Sim::new();
+    let program = hangard_pid();
+    fs::rename(sim.old_file(), sim.aside()).unwrap();
+    fs::remove_file(sim.socket()).unwrap();
+    sim.world().end(program);
+    let command = sim.hangar_program();
+    sim.world().add(made(906), 1, &[&command, "mcp"]);
+    write(
+        &sim.data().join("move.json"),
+        r#"{"format":1,"step":"idle"}"#,
+    );
+    let mut mover = sim.mover();
+    assert_eq!(mover.start(&mut silent), Screen::Normal);
+    assert!(!mover.needs_window());
+}
+
+/// In a process of its own, as the environment belongs to all tests.
+#[test]
+fn a_start_without_a_home_folder_ends_only_with_the_new_names() {
+    const INSIDE: &str = "RUSTERM_TEST_WITHOUT_HOME";
+    if std::env::var_os(INSIDE).is_some() {
+        assert!(std::env::var_os("HOME").is_none());
+        let begun = hangar::move_view::at_start();
+        if hangar::names::CURRENT == hangar::names::OLD {
+            assert!(matches!(begun, Begin::Usual(None)));
+        } else {
+            assert!(matches!(begun, Begin::End(1)));
+        }
+        return;
+    }
+    let done = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_start_without_a_home_folder_ends_only_with_the_new_names",
+        ])
+        .env_remove("HOME")
+        .env(INSIDE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(done.status.success() && said.contains("1 passed"), "{said}");
 }

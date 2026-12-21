@@ -1,0 +1,207 @@
+{
+ "canvas": "Rusterm Design, version 1797830926-96dc",
+ "screens": {
+  "Rename-cannot-reach": [
+   "Rusterm cannot reach hangard",
+   "The service that runs your tabs (hangard) is there but does not answer.",
+   "Nothing was started or stopped. Your tabs may still be running.",
+   "hangard did not answer within 10 seconds.",
+   "Close window",
+   "Try again"
+  ],
+  "Rename-checking": [
+   "Rusterm found your Hangar tabs",
+   "Hangar is now called Rusterm. Your tabs still run in the old version. Rusterm can copy your workspaces and settings, and open the same tabs here.",
+   "9 tabs are still running. Closing this window does not stop them.",
+   "Moving stops all 9 tabs. Running commands and agent turns end.",
+   "Close window",
+   "Stop all and move…",
+   "Afterwards Rusterm reopens your tabs. A tab with a saved Claude session ID runs claude --resume. All other tabs reopen as plain shells in the same folder.",
+   "Hangar and its data stay on this Mac.",
+   "Stop all 9 tabs and move to Rusterm?",
+   "All 9 tabs stop now. Unsaved work in running programs is lost. This cannot be undone.",
+   "4 tabs have a saved Claude session ID and resume their conversation.",
+   "5 tabs have none and reopen as plain shells.",
+   "Checking Claude conversations…",
+   "Cancel",
+   "Stop 9 tabs and move"
+  ],
+  "Rename-confirm-changed": [
+   "Rusterm found your Hangar tabs",
+   "Hangar is now called Rusterm. Your tabs still run in the old version. Rusterm can copy your workspaces and settings, and open the same tabs here.",
+   "9 tabs are still running. Closing this window does not stop them.",
+   "Moving stops all 9 tabs. Running commands and agent turns end.",
+   "Close window",
+   "Stop all and move…",
+   "Afterwards Rusterm reopens your tabs. A tab with a saved Claude session ID runs claude --resume. All other tabs reopen as plain shells in the same folder.",
+   "Hangar and its data stay on this Mac.",
+   "Stop all 9 tabs and move to Rusterm?",
+   "All 9 tabs stop now. Unsaved work in running programs is lost. This cannot be undone.",
+   "4 tabs have a saved Claude session ID and resume their conversation.",
+   "5 tabs have none and reopen as plain shells.",
+   "Something changed since the last check. Nothing was stopped.",
+   "1 Claude conversation may not be resumed automatically: api-gateway.",
+   "Cancel",
+   "Stop 9 tabs and move"
+  ],
+  "Rename-confirm": [
+   "Rusterm found your Hangar tabs",
+   "Hangar is now called Rusterm. Your tabs still run in the old version. Rusterm can copy your workspaces and settings, and open the same tabs here.",
+   "9 tabs are still running. Closing this window does not stop them.",
+   "Moving stops all 9 tabs. Running commands and agent turns end.",
+   "Close window",
+   "Stop all and move…",
+   "Afterwards Rusterm reopens your tabs. A tab with a saved Claude session ID runs claude --resume. All other tabs reopen as plain shells in the same folder.",
+   "Hangar and its data stay on this Mac.",
+   "Stop all 9 tabs and move to Rusterm?",
+   "All 9 tabs stop now. Unsaved work in running programs is lost. This cannot be undone.",
+   "4 tabs have a saved Claude session ID and resume their conversation.",
+   "5 tabs have none and reopen as plain shells.",
+   "1 Claude conversation may not be resumed automatically: api-gateway.",
+   "1 Claude conversation runs in the background. Rusterm does not open it a second time.",
+   "Cancel",
+   "Stop 9 tabs and move"
+  ],
+  "Rename-done-not-resumed": [
+   "Your tabs are now in Rusterm",
+   "Hangar and its data are still on this Mac. Do not use both at the same time.",
+   "9 tabs are open again. 3 Claude conversations were resumed.",
+   "1 Claude conversation was not resumed, because Rusterm could not tell whether it still runs: api-gateway. Rusterm keeps its ID and checks again at the next start.",
+   "Sign in again in each profile that you added.",
+   "Show my tabs",
+   "macOS may ask again for access to your folders, because Rusterm is a new app for it.",
+   "In scripts, use the command rusterm instead of hangar."
+  ],
+  "Rename-done": [
+   "Your tabs are now in Rusterm",
+   "Hangar and its data are still on this Mac. Do not use both at the same time.",
+   "9 tabs are open again. 4 Claude conversations were resumed.",
+   "1 Claude conversation still runs in the background. It was not opened a second time.",
+   "The command statistics of rush start at zero. The old ones could not be read.",
+   "Show my tabs",
+   "macOS may ask again for access to your folders, because Rusterm is a new app for it.",
+   "In scripts, use the command rusterm instead of hangar."
+  ],
+  "Rename-failed-after-background": [
+   "The move did not finish",
+   "Your tabs were stopped, but the service that runs your tabs in Rusterm (rustermd) did not start.",
+   "Hangar still works. Your workspaces, settings and saved Claude conversations are still there.",
+   "1 Claude conversation still runs in the background: api-gateway. Hangar would open it a second time.",
+   "Open Hangar",
+   "Try again",
+   "To use Hangar again, first end this conversation with claude agents."
+  ],
+  "Rename-failed-after-profile": [
+   "The move did not finish",
+   "Your tabs were stopped, but the service that runs your tabs in Rusterm (rustermd) did not start.",
+   "Hangar still works. Your workspaces, settings and saved Claude conversations are still there.",
+   "1 Claude conversation still runs in the background: api-gateway. Hangar would open it a second time.",
+   "Open Hangar",
+   "Try again",
+   "To use Hangar again, first end this conversation with claude agents.",
+   "It belongs to the profile Work. To see it there, run: CLAUDE_CONFIG_DIR=~/.hangar/profiles/3f2a…/claude claude agents"
+  ],
+  "Rename-failed-after": [
+   "The move did not finish",
+   "Your tabs were stopped, but the service that runs your tabs in Rusterm (rustermd) did not start.",
+   "Hangar still works. Your workspaces, settings and saved Claude conversations are still there.",
+   "Open Hangar to get your tabs back, or try again here. Do not do both.",
+   "Open Hangar",
+   "Try again",
+   "Hangar reopens your tabs. A tab with a saved Claude session ID runs claude --resume. All other tabs reopen as plain shells in the same folder."
+  ],
+  "Rename-failed-before": [
+   "Your tabs were not moved",
+   "Rusterm could not copy your workspaces and settings: there is not enough space on the disk.",
+   "Nothing was stopped. Your 9 tabs are still running in Hangar.",
+   "Close window",
+   "Try again",
+   "To go on working now, open Hangar. Your workspaces and settings there have not changed."
+  ],
+  "Rename-file-missing": [
+   "Rusterm cannot read your Hangar workspaces",
+   "The file with your workspaces and settings is missing.",
+   "9 tabs are still running. Closing this window does not stop them.",
+   "Close window",
+   "Start without them",
+   "Open Hangar once. Then quit it and choose “僅關閉視窗（保留 Sessions）”. Hangar writes the file from the tabs that are running. Then open Rusterm again.",
+   "“Start without them” opens an empty Rusterm. Hangar and its tabs stay as they are."
+  ],
+  "Rename-file-unreadable": [
+   "Rusterm cannot read your Hangar workspaces",
+   "The file with your workspaces and settings is damaged. Rusterm did not change it.",
+   "9 tabs are still running. Closing this window does not stop them.",
+   "Close window",
+   "Start without them",
+   "“Start without them” opens an empty Rusterm. Hangar and its tabs stay as they are."
+  ],
+  "Rename-found-hangar-open": [
+   "Rusterm found your Hangar tabs",
+   "Hangar is now called Rusterm. Your tabs still run in the old version. Rusterm can copy your workspaces and settings, and open the same tabs here.",
+   "9 tabs are still running. Closing this window does not stop them.",
+   "Moving stops all 9 tabs. Running commands and agent turns end.",
+   "Hangar is still open. Quit it and choose “僅關閉視窗（保留 Sessions）”. Your tabs keep running.",
+   "Close window",
+   "Stop all and move…",
+   "Afterwards Rusterm reopens your tabs. A tab with a saved Claude session ID runs claude --resume. All other tabs reopen as plain shells in the same folder.",
+   "Hangar and its data stay on this Mac."
+  ],
+  "Rename-found-no-tabs": [
+   "Rusterm found your Hangar workspaces",
+   "Hangar is now called Rusterm. Rusterm can copy your workspaces and settings, and open the same tabs here.",
+   "No tabs are running in Hangar. Nothing has to stop.",
+   "Close window",
+   "Move to Rusterm",
+   "Afterwards Rusterm reopens your tabs. A tab with a saved Claude session ID runs claude --resume. All other tabs reopen as plain shells in the same folder.",
+   "Hangar and its data stay on this Mac."
+  ],
+  "Rename-found": [
+   "Rusterm found your Hangar tabs",
+   "Hangar is now called Rusterm. Your tabs still run in the old version. Rusterm can copy your workspaces and settings, and open the same tabs here.",
+   "9 tabs are still running. Closing this window does not stop them.",
+   "Moving stops all 9 tabs. Running commands and agent turns end.",
+   "Close window",
+   "Stop all and move…",
+   "Afterwards Rusterm reopens your tabs. A tab with a saved Claude session ID runs claude --resume. All other tabs reopen as plain shells in the same folder.",
+   "Hangar and its data stay on this Mac."
+  ],
+  "Rename-hangar-opened": [
+   "The move did not finish",
+   "Your tabs were stopped, but Rusterm did not open them yet.",
+   "Hangar was opened during the move. Quit it and choose “僅關閉視窗（保留 Sessions）”, then try again.",
+   "Your workspaces, settings and saved Claude conversations are still there.",
+   "Close window",
+   "Try again",
+   "Rusterm asks again before it stops the tabs that run there now."
+  ],
+  "Rename-own-file-appeared": [
+   "The move did not finish",
+   "Your tabs were stopped, but Rusterm did not open them yet.",
+   "Rusterm found workspaces that were not there before. They were not overwritten.",
+   "Your workspaces, settings and saved Claude conversations are still there.",
+   "Open Hangar",
+   "Try again",
+   "Move the file workspaces.json out of the folder ~/Library/Application Support/rusterm, then try again."
+  ],
+  "Rename-progress": [
+   "Moving your tabs to Rusterm",
+   "Keep this window open, and do not open Hangar until this is finished.",
+   "Workspaces and settings copied",
+   "Claude conversations saved",
+   "Stopping 9 tabs… This can take up to 30 seconds.",
+   "Start the service that runs your tabs (rustermd)",
+   "Open your tabs again",
+   "If this window closes, open Rusterm again."
+  ],
+  "Rename-still-stopping": [
+   "The move did not finish",
+   "Hangar was told to stop, but not all of its programs have ended yet.",
+   "All tabs in Hangar are ending. This can no longer be cancelled.",
+   "Your workspaces, settings and saved Claude conversations are still there.",
+   "Close window",
+   "Check again",
+   "“Check again” goes on with the move when they have ended. Do not open Hangar yet.",
+   "If it stays like this, restart your Mac and open Rusterm again."
+  ]
+ }
+}

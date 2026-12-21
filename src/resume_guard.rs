@@ -340,7 +340,6 @@ impl Guard {
 
     /// For the move: the time the recorded holders ended. What is written
     /// after it has another writer.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn holders_gone(mut self, at: SystemTime) -> Self {
         self.holders_gone = Some(at);
         self
@@ -464,6 +463,27 @@ impl Guard {
             chain,
             written,
         }))
+    }
+
+    /// Whether a background job of Claude Code has the conversation `id`.
+    pub(crate) fn runs_in_background(&mut self, id: &str) -> bool {
+        if !is_valid_session_id(id) {
+            return false;
+        }
+        let mut jobs = Vec::new();
+        for folder in &self.folders {
+            let living = folder.living(&self.alive).unwrap_or_default();
+            jobs.extend(living.into_iter().filter(|process| process.background));
+        }
+        let chain = self.chain(id, true).unwrap_or_else(|| vec![id.to_owned()]);
+        jobs.iter().any(|job| {
+            chain.contains(&job.id)
+                || opened_session(&self.args(job.pid))
+                    .is_some_and(|from| chain.iter().any(|id| names(&from, id)))
+                || self
+                    .chain(&job.id, false)
+                    .is_some_and(|own| own.iter().any(|other| other == id))
+        })
     }
 
     /// Whether `pid` is unsure in each of the folders `at`.

@@ -37,7 +37,7 @@ mod live;
 mod look;
 pub mod mcp;
 pub mod move_in;
-mod move_view;
+pub mod move_view;
 #[cfg(test)]
 mod move_view_tests;
 pub mod names;
@@ -1126,6 +1126,10 @@ pub struct Hangar {
     pub(crate) restart_ask: Option<stop_check::Ask>,
     /// Why the last restart did not finish, until the user dismisses it.
     pub(crate) restart_error: Option<String>,
+    /// The report of the move, until the user presses "Show my tabs".
+    pub(crate) arrived: Option<move_view::Arrived>,
+    /// When the old tabs ended, for the first resume after the move.
+    pub(crate) holders_gone: Option<std::time::SystemTime>,
     /// True once the user confirmed quitting via the Quit Choice Dialog.
     quit_confirmed: bool,
     /// Whether this window is connected to a live `hangard` background daemon.
@@ -1233,6 +1237,8 @@ impl Hangar {
             update_needs_stop: false,
             restart_ask: None,
             restart_error: None,
+            arrived: None,
+            holders_gone: None,
             quit_confirmed: false,
             daemon_connected: false,
             daemon_pid: None,
@@ -1307,6 +1313,7 @@ impl Hangar {
             || self.workspace_menu.is_some()
             || self.workspace_sort_menu
             || self.picker.is_some()
+            || self.arrived.is_some()
     }
 
     fn next_activity_seq(&mut self) -> u64 {
@@ -2118,8 +2125,14 @@ impl Hangar {
         hangar
     }
 
+    /// What a window without a file shows: one workspace with one shell.
+    pub(crate) fn first_start() -> Self {
+        let home = Session::new("~", None, Program::Shell, Status::Idle);
+        Self::new(vec![Workspace::new("home", vec![home])])
+    }
+
     /// What of this is there again after a restart.
-    fn saved(&self) -> Saved {
+    pub(crate) fn saved(&self) -> Saved {
         let font_size =
             ((self.font_size - FONT_SIZE_DEFAULT).abs() > f32::EPSILON).then_some(self.font_size);
         Saved {
@@ -2292,13 +2305,21 @@ impl Hangar {
         // Asked before anything is typed, so no line of this start is among
         // the processes.
         let places = resume_guard::Places::current();
+        let gone = self.holders_gone.take();
+        let guard_of = |id: &str| {
+            let guard = resume_guard::Guard::of(&places, id);
+            match gone {
+                Some(at) => guard.holders_gone(at),
+                None => guard,
+            }
+        };
         // All made now: a later one would see the Claudes this start types.
         let mut guards: std::collections::HashMap<String, resume_guard::Guard> = self
             .profiles
             .iter()
             .map(|desk| {
                 let id = desk.profile.binding().profile_id;
-                let guard = resume_guard::Guard::of(&places, &id);
+                let guard = guard_of(&id);
                 (id, guard)
             })
             .collect();
@@ -2358,9 +2379,9 @@ impl Hangar {
                         resume_once::leave_the_conversation(session);
                         None
                     } else {
-                        let guard = guards.entry(binding.profile_id.clone()).or_insert_with(|| {
-                            resume_guard::Guard::of(&places, &binding.profile_id)
-                        });
+                        let guard = guards
+                            .entry(binding.profile_id.clone())
+                            .or_insert_with(|| guard_of(&binding.profile_id));
                         let kept = match resume_once::decide(session, guard, |end| {
                             !got.insert(end.to_owned())
                         }) {
@@ -3029,6 +3050,20 @@ pub fn live_app_auto_daemon(
     notifier: Arc<dyn notify::Notifier>,
     socket_path: PathBuf,
 ) -> WeaveApp {
+    live_app_after_move(wake, launch, clipboard, file, notifier, socket_path, None)
+}
+
+/// [`live_app_auto_daemon`], for the first start after the move: with
+/// `arrival` the window shows the report of the move first.
+pub fn live_app_after_move(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+    socket_path: PathBuf,
+    arrival: Option<Box<move_view::Arrival>>,
+) -> WeaveApp {
     // The opt-in preview launcher runs alongside an installed Hangar. Never
     // restore live sessions from its layout or claim its GUI control socket.
     let preview = std::env::var_os(crate::names::var!("HIVE_PREVIEW")).as_deref()
@@ -3113,6 +3148,9 @@ pub fn live_app_auto_daemon(
             control::default_socket_path()
         }
     });
+    // Only now: the windows above open the app again, and that start needs the
+    // lock of the move.
+    move_view::expect(arrival);
     window(
         wake,
         launch,
@@ -3302,10 +3340,7 @@ fn window(
         } else {
             let mut h = match kept {
                 Some(saved) => Hangar::restored(&saved, |path| sessions.shown_folder(path)),
-                None => {
-                    let home = Session::new("~", None, Program::Shell, Status::Idle);
-                    Hangar::new(vec![Workspace::new("home", vec![home])])
-                }
+                None => Hangar::first_start(),
             };
             h.daemon_connected = sessions.is_daemon_connected();
             h.daemon_pid = sessions.daemon_pid();
@@ -3318,8 +3353,10 @@ fn window(
         hangar.sign_in_tx = Some(sign_in_tx);
         hangar.hive_link = hive_link;
         sessions.set_font_size(hangar.font_size);
+        hangar.holders_gone = move_view::take_ended();
         hangar.resume_saved_claude_tabs(&sessions);
         hangar.start_shown(&sessions);
+        move_view::arrive(&mut hangar);
         let first = hangar.shown_live();
         if sessions.is_daemon_connected() {
             sessions.save_daemon_layout(hangar.daemon_layout());
@@ -3793,7 +3830,36 @@ fn view_of(
     let shortcut_ui = ui.clone();
     let shortcut_focus = Rc::clone(&focus_queue);
     cx.shortcuts(move || shortcuts(state, set_state, &shortcut_ui, &shortcut_focus));
-    move || state.with(|hangar| view::window(hangar, (state, set_state), &ui))
+    move || {
+        state.with(|hangar| match &hangar.arrived {
+            Some(arrived) => move_view::arrived_view(
+                &names::CURRENT,
+                arrived,
+                hangar.window,
+                show_tabs(set_state, &ui),
+                dialog::quit_dialog(hangar, (state, set_state), &ui)
+                    .into_iter()
+                    .chain(dialog::restart_ask(hangar, (state, set_state), &ui)),
+            ),
+            None => view::window(hangar, (state, set_state), &ui),
+        })
+    }
+}
+
+/// "Show my tabs" of the report.
+fn show_tabs(set_state: WriteSignal<Hangar>, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut shown = None;
+        set_state.update(|hangar| {
+            hangar.arrived = None;
+            shown = hangar.shown_live();
+        });
+        move_view::report_was_seen();
+        if let Some(sessions) = &ui {
+            sessions.focus(shown);
+        }
+    })
 }
 
 pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>) {
@@ -5554,6 +5620,10 @@ fn shortcuts(
     let key = |text: &str| Key::Character(text.to_owned());
     let to = |apply: fn(&mut Hangar)| select(set_state, ui, apply);
     let shared = (state, set_state);
+    // The tabs are behind the report: a key would change what nobody sees.
+    if state.with(|h| h.arrived.is_some()) {
+        return Vec::new();
+    }
     if let Some(id) = state.with(|h| h.panel.login) {
         let live = ui.as_ref().and_then(|s| s.live(id));
         let copy = live.clone();
