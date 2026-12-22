@@ -188,7 +188,7 @@ fd9_is_lock() {
   [ -n "$lock_ino" ] && [ "$lock_ino" = "$fd_ino" ]
 }
 case "$1" in
-  metadata) echo '{}'; exit 0 ;;
+  metadata) echo '{"packages":[],"resolve":{"root":"root 1.0.0 (stand)","nodes":[]}}'; exit 0 ;;
   build)
     echo "$PWD $*" >> "$HOME/cargo.log"
     if fd9_is_lock; then echo "cargo fd9 open" >> "$HOME/cargo.log"; fi ;;

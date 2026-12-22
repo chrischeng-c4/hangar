@@ -30,7 +30,7 @@ const RPC_TIMEOUT: Duration = Duration::from_millis(500);
 const SOCKET_PATH_MAX: usize = 103;
 /// How often the shims and the daemon are checked while tabs run.
 pub(crate) const REPAIR_INTERVAL: Duration = Duration::from_secs(2);
-const SHIM_NAMES: [&str; 4] = ["rush-agent", "sh", "bash", "zsh"];
+const SHIM_NAMES: [&str; 5] = ["rush-agent", "rush", "sh", "bash", "zsh"];
 
 /// Full telemetry & concurrency gate snapshot returned by `rush --daemon`
 /// on `rpc.sock` for `{"op":"status"}\n` (Frozen Contract v1).
@@ -403,11 +403,18 @@ pub(crate) fn fallback_env(
 }
 
 /// Creates `<runtime_dir>` (`0700`) and `<runtime_dir>/shims` (`0700`) with
-/// symlinks `rush-agent`, `sh`, `bash`, `zsh` -> `rush_program`. A link that
+/// symlinks `rush-agent`, `rush`, `sh`, `bash`, `zsh` -> `rush_program`. A link that
 /// points elsewhere is replaced in one step, so a running tab always finds it.
 pub(crate) fn setup_shims(runtime_dir: &Path, rush_program: &Path) -> io::Result<PathBuf> {
     ensure_private_dir(runtime_dir)?;
     let shims_dir = runtime_dir.join("shims");
+    // A rush found in the shim folder would make each link point at itself.
+    if rush_program.parent() == Some(shims_dir.as_path()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is in the shim folder", rush_program.display()),
+        ));
+    }
     ensure_private_dir(&shims_dir)?;
     for name in SHIM_NAMES {
         let link = shims_dir.join(name);
@@ -1619,7 +1626,7 @@ mod tests {
         fs::remove_dir_all(runtime).unwrap();
     }
     #[test]
-    fn setup_shims_creates_0700_dirs_and_all_four_symlinks() {
+    fn setup_shims_creates_0700_dirs_and_all_five_symlinks() {
         let dir = scratch("shims");
         let runtime = dir.join("runtime");
         let rush = dir.join("rush");
@@ -1631,10 +1638,26 @@ mod tests {
             std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        for name in ["rush-agent", "sh", "bash", "zsh"] {
+        // `rush` in a tab is the program of the tab (docs/bundled-rush.md).
+        for name in ["rush-agent", "rush", "sh", "bash", "zsh"] {
             let link = shims.join(name);
             assert_eq!(std::fs::read_link(&link).unwrap(), rush, "{name}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_shim_never_points_at_the_shim_folder_itself() {
+        let dir = scratch("shims-loop");
+        let runtime = dir.join("runtime");
+        let shims = setup_shims(&runtime, Path::new("/bin/sh")).unwrap();
+        // A rush found on the PATH of a tab would be the shim `rush` itself.
+        let error = setup_shims(&runtime, &shims.join("rush")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read_link(shims.join("rush")).unwrap(),
+            Path::new("/bin/sh")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
