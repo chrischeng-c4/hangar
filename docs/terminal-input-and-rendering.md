@@ -161,11 +161,11 @@ A tab that the window runs and a tab of `rustermd` behave the same.
   - Both `terminal-input` and `terminal-screen` opt into Surface's `translate_command_keys()`. When the IME reports a non-ASCII or unidentified key, macOS supplies the matching key from the last ASCII-capable layout.
   - `Live::key` handles `⌘C` and `⌘V` once. Copy uses the grid selection and paste respects the terminal's bracketed paste mode. Search and dialog fields retain their editor actions. During active composition, the IME owns the keys.
 
-### Text being composed (#225, proposed, not built)
+### Text being composed (#225, approved, not built)
 
-Artboard, waiting for approval: [start, middle, covered text, end of line, after Enter](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-ime-composition).
+Artboard, approved by the owner on 2026-12-23: [start, middle, covered text, end of line, after Enter](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-ime-composition).
 
-Today `Live::input_view` draws the composed text in a hidden field over the grid, as running text with a transparent caret. The proposal is that Rusterm draws it in the grid:
+The look was approved as drawn. Today `Live::input_view` draws the composed text in a hidden field over the grid, as running text with a transparent caret. Instead, Rusterm draws it in the grid:
 
 - **Cells** are those of the terminal (`unicode-width`): a Chinese character or a Zhuyin symbol (U+3105–U+312F) takes two, a Latin letter or a space one, and a tone mark `ˊ ˇ ˋ ˙` one.
 - **Look**: the composed cells are opaque, with the terminal foreground and a thin underline. The part that the input method names with a range has the selection colour behind it and a thick underline in the cursor colour.
@@ -177,7 +177,12 @@ Today `Live::input_view` draws the composed text in a hidden field over the grid
 
 Limit: the characters stay in place after Enter when the program echoes them where its cursor is. A program that lays out its own input box can wrap a long line at another place.
 
-To check before the code: the Surface revision in use keeps the composition in its text editor, and no way for an app to read the text and its range was found. If there is none, open an issue in Surface first.
+**Needed from Surface first** (read on 2026-12-23 in revision `905d876`, which Rusterm uses, and in `main` at `7b92e41`):
+
+- The data exists and its types are public: `Runtime::editor(id)` gives `TextEditor`, and `TextEditor::composition()` gives the text and the selected byte range.
+- An application cannot reach it. No method of the `Application` trait receives the `Runtime`, `View` has no handler for a composition (`on_input` is for confirmed text), and `InputSnapshot` has neither the composed text nor its range.
+- Wanted: a handler on a text input, for example `View::on_composition(|Option<Composition>| message)`, called when the composed text or its selection changes and with `None` when it ends.
+- Surface draws its underline under the composed text in the foreground colour of the field, so a field with a transparent foreground hides both. The candidate window follows the caret of the field, whose running text does not use the cells of the grid: check by hand that it is close enough.
 
 ### Claude Code `! <long shell>` Smart Paste (`paste_for_app` / `unwrap_bang_command`)
 
