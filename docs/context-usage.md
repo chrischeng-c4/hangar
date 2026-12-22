@@ -1,8 +1,8 @@
 # Context usage of Claude Code (#209)
 
-Issue: #209, part of the 0.8.0 epic #214. Decided by the owner on 2026-12-22. This document settles the open points of #209 before any test or code (step 2 of `AGENTS.md`). It is **Planned**: no code yet. The artboards (step 3) wait for the owner's approval, see section 8.
+Issue: #209, part of the 0.8.0 epic #214. Decided by the owner on 2026-12-22. This document settles the open points of #209 before any test or code (step 2 of `AGENTS.md`). The design of the Inspector was changed and approved by the owner on 2026-12-22 (section 8): model and effort, context, and cost have their own rows.
 
-The Inspector shows how full the context of a Claude Code session is. The tab list marks a tab whose context is nearly full. The data comes from the status line of Claude Code. A fallback reads the token counts from the conversation file.
+The Inspector shows the model, how full the context of a Claude Code session is, and what the conversation cost. The tab list marks a tab whose context is nearly full. The data comes from the status line of Claude Code. A fallback reads the token counts from the conversation file.
 
 ## 1. Sources
 
@@ -17,6 +17,10 @@ Claude Code runs the `statusLine` command and writes a JSON object to its standa
 | `context_window.total_input_tokens` | The token count | Input including cache reads and writes, from the most recent API response. `0` before the first answer |
 | `context_window.context_window_size` | Size of the window | Kept, not shown |
 | `model.display_name` | The model name, for example "Opus 5.5" | |
+| `effort.level` | The effort, for example "medium" | Absent when the model has no effort levels |
+| `cost.total_cost_usd` | The cost of the conversation | Claude Code's own estimate at list price. It can differ from the bill. It starts again at $0 after `/clear` |
+
+`total_input_tokens` and `total_output_tokens` describe the context now, not the whole conversation, so the tokens below the cost come from the conversation file (1.3).
 
 When the command runs (docs): once when a session starts, also when it is resumed; then after each new assistant message, after `/compact`, on a mode change and on an optional timer. Updates are debounced by 300 ms, and a run that is still going is cancelled when a new update comes. The environment of the command has the environment of `claude` (`RUSTERM_TAB_ID` is there, checked), and `COLUMNS`.
 
@@ -25,6 +29,26 @@ The official docs say the main conversation's numbers describe "the live context
 ### 1.2 The conversation file (the fallback)
 
 The last record with `type: "assistant"` and `isSidechain: false` has `message.usage` with `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. Their sum is the number of tokens in the context. The file gives no limit for the window, so the fallback shows a number of tokens and never a percentage (see #209). Records with `isSidechain: true` (subagents) are skipped. Checked on a real conversation file on 2026-12-22, looking at field names and numbers only.
+
+The same record has `message.model` (an id such as `claude-opus-5-5`) and a top-level `effort`. The id is shown as a name ("Opus 5.5") when it has the form `claude-<family>-<version>`, with an optional date at the end; another id is shown as it is.
+
+### 1.3 The tokens of the whole conversation
+
+They are summed over all main answers of the conversation file:
+
+- **Each answer once.** One answer is written as several records with the same `message.id` and the same usage. The last record of an id counts.
+- **Input** is `input_tokens` + `cache_creation_input_tokens`; **output** is `output_tokens`. Input read from the cache is left out, because every request reads the whole conversation again. Input written to the cache counts: Claude Code writes nearly all new input to the cache. In a real file of 7,662 answers `input_tokens` alone was 17 thousand and the cache writes 18.5 million, so without them the number would say nothing.
+- **Subagents are not in it.** Their answers are in files of their own.
+- **Whole or nothing.** The file is read from its start in steps of at most 32 MiB, and after that only what was added. No total is shown until the end was reached once. There is also no total for a file over 1 GiB, for a line over 16 MiB, or when a whole line of an answer cannot be read, because the sum would be partial. A last line without its line end is not counted yet. A file that became shorter or was replaced is read again from its start.
+
+### 1.4 What the cost covers
+
+Checked on 2026-12-22 in real conversation files, on numbers only. Claude Code writes `cost-state` records with its running total there:
+
+- **After a resume the cost goes on.** The total never fell from one record to the next in the files that were looked at, with the same start time over many days.
+- **Subagents are in the cost.** This is concluded from the size of the totals: some are several times what the tokens of the main conversation can cost. The docs do not say it.
+
+So the cost can cover more work than the token line below it. `cost-state` is not documented and is written only now and then, so Rusterm does not read it: without the status line there is no cost.
 
 ## 2. How Rusterm gets the status line data without a change in `~/.claude`
 
@@ -63,44 +87,48 @@ All runs used Claude Code 2.1.354 in a pseudo terminal with a temporary `HOME`, 
 
 ### 2.3 The integration switch
 
-The switch "Rusterm Skills and Startup Text" (#203) controls this too, with the same rule: it acts on tabs opened afterwards. Off means a plain terminal: no `RUSTERM_CLAUDE_SETTINGS`, no `--settings`, so nothing is connected to the status line. Old records are not read when the switch is off for that tab.
+The switch "Rusterm Skills and Startup Text" (#203) controls this too, with the same rule: it acts on tabs opened afterwards. Off means a plain terminal: no `RUSTERM_CLAUDE_SETTINGS`, no `--settings`, so nothing is connected to the status line. A record is removed when the shell of its tab starts, so a tab without the connection has none.
 
-Whether the fallback still shows when the switch is Off: **proposed: yes.** It changes nothing in Claude, and it reads the same conversation file as the session name and the resume list already do. Its data is only a token count. The artboard shows this case, and the owner decides (section 8).
+Whether the fallback still shows when the switch is Off: **yes.** It changes nothing in Claude, and it reads the same conversation file as the session name and the resume list already do. Its data is the model, the effort and token counts, and never a cost. The owner accepted this on 2026-12-22. The artboard for the switch Off was not drawn again; this case looks like the card "No percentage" of the approved artboard.
 
 ## 3. How the data reaches the right tab
 
 - Record file: `<data folder of the channel>/context/<tab id>.json` (`~/Library/Application Support/rusterm/` or `rusterm-preview/`, so the two apps stay apart), written by the wrapper. `<tab id>` is `RUSTERM_TAB_ID`; it must have the form of a tab id (a UUID), or nothing is written, because the environment can be copied wrongly. The wrapper writes only below that folder: it makes the `context` folder with mode 0700 if it is missing, refuses it if it is a link or not owned by the user, and refuses a record path that is a link. If the variable is missing, nothing is written. The match by session id (below) stays the real check: a wrong tab id can at worst make a record that no tab accepts.
-- The record keeps only: `session_id`, `used_percentage` (number or null), `total_input_tokens`, `model` (display name), and `written_at` (seconds). No `cwd`, no path of the transcript, no cost, no text of the conversation. Fields that are not numbers or short strings are dropped. The file is at most 4 KiB.
-- The app reads the record on the thread that already reads Claude session files (`src/claude_scan.rs` for tabs of `rustermd`, the live thread for the others), never on the UI thread. A file that is missing, larger than the limit, not JSON or not complete is ignored and changes nothing else. A rename makes a half-written record impossible, and a record read twice gives the same result.
+- The record keeps only: `session_id`, `used_percentage` (number or null), `tokens` (`total_input_tokens`), `model` (display name), `effort`, `cost_usd` (`total_cost_usd`), and `written_at` (seconds). No `cwd`, no path of the transcript, no text of the conversation. Fields that are not numbers or short strings are dropped. The file is at most 4 KiB.
+- The app reads the records and the conversation file on a thread of its own, never on the UI thread. It looks every 2 seconds at the tabs of the shown workspace that run Claude, and sleeps when there is none. The conversation file is read only for the tab in the Inspector, and only when its size or time changed. A file that is missing, larger than the limit, not JSON or not complete is ignored and changes nothing else. A rename makes a half-written record impossible, and a record read twice gives the same result.
 - **Match.** The record is used only when `session_id` equals the conversation id that Rusterm found for the tab (`ClaudeSessionInfo`, `src/claude_session.rs`) and the tab runs Claude now. So a record of an older conversation, of another tab or of a program that ended is never shown.
 - **Moved tab, resumed conversation.** The tab id does not change, so the record follows the tab. A resumed conversation has the same session id, and Claude runs the command once at the start, so the record is fresh. Until the first answer the percentage is `null`: the Inspector shows tokens only if there are any, else no row.
 - **`/clear`.** Claude starts a new conversation with a new `session_id` and runs the command. The old record no longer matches, so it goes away at once. The percentage of the new conversation is `null` until its first answer.
 - **Compaction.** After `/compact` the percentage is `null` or small until the next answer (docs). The value shown is the last non-null one only while the session id is the same and the new record has not replaced it; a `null` record clears the percentage, so a value from before the compaction is not shown as present.
-- **Old values.** The record is removed or ignored when the Claude program of the tab ends, or when another conversation starts in the tab. No timer is used: a record of a running, idle session stays correct, because the context does not change while Claude waits.
+- **Old values.** The record is removed when Claude ends in the tab and when the shell of the tab starts; a record of another conversation is ignored. No age limit is used: a record of a running, idle session stays correct, because the context does not change while Claude waits.
 
 ## 4. What is kept
 
-Only the percentage, the token count, the model name and the time of the record, in the record file and in memory. Nothing of this goes into the saved tab state, into the logs or into a message to another program. The record file is removed when the tab closes and when the app starts (stale files). The fallback keeps the token count in memory only.
+Only the percentage, the token count, the model name, the effort, the cost and the time of the record, in the record file and in memory. Nothing of this goes into the saved tab state, into the logs or into a message to another program. The record file is removed when Claude ends in the tab, when the shell of the tab starts, and at the start of the app when no saved tab has its id. The record of a closed tab stays until then, so that a tab that is brought back still has it. What is read from the conversation file is kept in memory only: the model, the effort, the token counts, and the ids of the answers, to count each once.
 
 ## 5. Behaviour (from #209, made exact)
 
 | Case | Inspector | Tab list |
 |---|---|---|
-| Record with a percentage | Row "Context", percentage with a bar, and the model name | Mark when the percentage is at or above the limit (section 6) |
-| Percentage is `null`, tokens from the status line or from the fallback | Row "Context" with the token count (for example "148k tokens") and the model name if known. No bar, no percentage | No mark: without a limit nothing is "nearly full" |
-| No record, no fallback data | No row. No guess | No mark |
-| The program is not Claude, or has ended | No row | No mark |
-| Switch Off | Fallback only: tokens, no percentage, no model name | No mark |
-| Subagent answers | No change: the fallback skips `isSidechain` records, and the status line gives the main conversation | No change |
+| Record with a percentage | MODEL "Opus 5.5 · medium effort". CONTEXT: a gray bar with the percentage, below it "84k tokens in the context" | Mark when the percentage is at or above the limit (section 6) |
+| Percentage at or above the limit | The bar and the percentage are amber, with the words "Nearly full" and an icon above | Mark with the percentage |
+| Percentage is `null`, tokens from the status line or the fallback | CONTEXT "148k tokens". No bar, no percentage | No mark: without a limit nothing is "nearly full" |
+| The model has no effort levels | MODEL has only the name | |
+| Record with a cost above 0 | COST "About $4.80", below it "142k input, 38k output tokens". Under half a cent: "Under $0.01". The token line waits until the totals are whole (1.3) | |
+| No cost | TOKENS USED "305k input, 71k output" when the totals are whole, else no row. A cost is never guessed | |
+| No percentage, no tokens and no cost (a new conversation) | None of the rows, also when the model is known | No mark |
+| The program is not Claude, or has ended | None of the rows | No mark |
+| Switch Off, or not connected | Fallback only: MODEL, CONTEXT with tokens, TOKENS USED | No mark |
+| Subagent answers | The context does not change: the fallback skips `isSidechain` records, and the status line gives the main conversation. The cost covers them (1.4) | No change |
 | Broken, half-written or very large file or message | Ignored. The last good value stays until the match rule of section 3 removes it | Same |
 
-The fallback reads the last 256 KiB of the conversation file at most (the limit that `JSONL_TAIL_WINDOW_BYTES` already sets), only when the Inspector or the tab list needs the value, at most once in 2 seconds for each tab, and on the thread of section 3. With both sources, the status line wins while its record matches.
+The rows stand below SUBTASKS and above CHANGES. The model, the effort and the context of the fallback come from the last 256 KiB of the conversation file, so they are there at once also for a very large file. With both sources, the status line wins while its record matches.
 
-## 6. The limit for "nearly full": proposal
+## 6. The limit for "nearly full"
 
-**Proposal: 80 %** of the percentage that Claude Code gives. Reason: since v2.1.336 the percentage counts against the auto-compact window, so 100 % is where Claude starts to compact. At 80 % there is room to finish a task or to run `/compact` yourself, and a mark that stays on for most of a long session would be noise. Only a real percentage is compared. A token count alone never marks a tab.
+**80 %** (accepted by the owner on 2026-12-22) of the percentage that Claude Code gives. Reason: since v2.1.336 the percentage counts against the auto-compact window, so 100 % is where Claude starts to compact. At 80 % there is room to finish a task or to run `/compact` yourself, and a mark that stays on for most of a long session would be noise. Only a real percentage is compared. A token count alone never marks a tab.
 
-The Inspector colors the bar the same way: normal below 80 %, the warning color from 80 %. The words say it too ("Nearly full"), because color alone is not enough. The owner decides the number with the artboards.
+The Inspector colors the bar the same way: gray below 80 %, so that it does not look like the blue bar of TASK, and the warning color from 80 %. The words say it too ("Nearly full"), because color alone is not enough.
 
 ## 7. Acceptance criteria and planned tests
 
@@ -113,20 +141,23 @@ All tests use a stand-in for `claude` and made-up files. No test reads the real 
 | Broken, half-written or very large input changes nothing else; no blocking of the UI thread | `record_broken_json_ignored`, `record_larger_than_limit_ignored`, `record_half_written_never_seen`, `reading_runs_off_the_ui_thread`, `transcript_tail_bounded` | unit and integration |
 | `--settings` reaches Claude only with the switch on | `settings_argument_on_off`, `user_settings_flag_kept`, `claude_version_unchanged`, `custom_profile_and_resume` (with Rush, paired with rush 0.8.0) | integration with the stand-in |
 | Record matches the tab | `record_of_other_session_ignored`, `clear_changes_session_id`, `resume_keeps_record_valid` | unit |
+| Cost and effort (approved design) | `record_takes_only_the_allowed_fields`, `cost_words`, `no_cost_is_never_guessed`, `model_without_effort_shows_only_its_name`, `cost_and_token_rows` | unit and window |
+| Totals of the conversation | `totals_count_each_answer_once`, `totals_leave_out_cache_reads_and_subagents`, `totals_grow_with_the_file`, `totals_are_whole_or_nothing`, `totals_start_again_for_a_shorter_file` | unit |
 | No conversation text is kept | `record_has_only_allowed_fields` | unit |
 | `docs/inspector.md` describes it | This file, linked from sections 1.1 and 8 of `docs/inspector.md` | review |
 
 ## 8. Design and approval
 
-Built without prior approval of the artboards (decision of the owner, 2026-12-22; changes go to 0.8.1). Artboards are on the Next page of the canvas "Rusterm Design" (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy): Inspector normal, nearly full, tokens only and no data; tab list marked and not marked; the case with the switch Off. Links: [Inspector](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-inspector), [tab list](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-tab-list), [switch Off](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-switch-off). The owner accepted the design and the three proposals below on 2026-12-22.
+Artboards on the canvas "Rusterm Design" (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy), Next page:
 
-Open points for the owner, with the proposal in each:
+- [Inspector: model, effort and cost](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-inspector-model), approved by the owner on 2026-12-22 for 0.8.0. It replaces [the first Inspector artboard](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-inspector).
+- [Tab list](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-tab-list), accepted on 2026-12-22 and not changed.
+- [Switch Off](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-switch-off) was not drawn again. The Inspector follows the card "No percentage" of the approved artboard.
 
-1. The limit "nearly full": 80 % (section 6).
-2. With the switch Off the fallback (tokens only) still shows (section 2.3).
-3. The change in Rush: `--settings` from `RUSTERM_CLAUDE_SETTINGS`, paired with rush 0.8.0 (section 2.2).
-4. A tab with a user `--settings` argument, or with a shell that is not Rush, uses the fallback only.
+Decided by the owner on 2026-12-22: the limit of 80 % (section 6), the fallback with the switch Off (2.3), only a real percentage marks a tab, and the cost is shown, with the tokens as an addition. The last one changes #209, which listed the cost as not in scope.
+
+Still open: the change in Rush that passes `RUSTERM_CLAUDE_SETTINGS` as `--settings` (2.2). Until Rush has it, no tab is connected, so every tab shows the fallback: no percentage, no cost and no mark. A tab with a `--settings` argument of the user, or with a shell that is not Rush, stays with the fallback also then.
 
 ## 9. Not in scope
 
-Codex and agy, cost, rate limits (#209). Related: #63.
+Codex and agy, rate limits (#209), and the cost of tabs without the status line. Related: #63.

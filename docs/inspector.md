@@ -38,6 +38,7 @@ Every panel has one status line at the top, in the same place for every state, w
 | Overview: subtasks | Count of active sub-task records | `Session.subtasks` | **Today** |
 | Overview: changes | `5 files +120 -34` | `worktree_diff::inspect` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | **Today**: `ChangesWorker` (`src/inspector.rs:223`) counts it on its own thread, and `changes` (`src/inspector.rs:573`) draws the line |
 | Overview: resources | Processes, CPU, memory of the tab | `SessionMetrics` (`src/sys_metrics.rs:54`) | Totals **today** (`telemetry_view.rs` shows them). Inspector line **today** (`resources`, `src/inspector.rs:603`) |
+| Overview: model, context, cost | Claude Code only: the model and effort, how full the context is, and the cost or the tokens of the conversation. Between sub-tasks and changes | `src/context_usage.rs`, described in [context-usage.md](context-usage.md) | #209, in 0.8.0 |
 | Status line | The state of the agent, one line at the top. Every state is shown in `Main-status-line` | `Session.status` | see 1.3 |
 | Overview: pull request | PR or MR of the branch: number, title, review and checks, in words. Placed last in the Overview, below Resources. Its heading shows only when a line exists | `src/pull_line.rs` (`section`), lookup in `src/pull_request.rs` | **Today** for agent tabs (#65, section 3.2). Not for shell tabs |
 | Processes page | Commands, time, CPU, memory, ports | `src/process_page.rs`, rows from `Sessions::processes` | **Today** (#64, section 3.1) |
@@ -437,7 +438,7 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 
 - Profiles and the sign-in method (PR #66). The Overview bottom row in #63 that holds the profile, the sign-in method and Auto-Ask is left out until #66 is merged.
 - Reading agent transcripts.
-- Model and context usage of agy. Claude Code is planned in [context-usage.md](context-usage.md) (#209).
+- Model and context usage of agy. The rows MODEL, CONTEXT and COST of Claude Code are described in [context-usage.md](context-usage.md) (#209).
 - Full diff, the conversation, host-wide CPU or rush statistics.
 - Stopping a process from the Inspector (#64).
 - Creating, merging or commenting on a pull request (#65).
