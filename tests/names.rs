@@ -395,18 +395,36 @@ fn the_old_name_is_only_where_the_old_app_is_meant() {
     }
 }
 
-/// The version, the rush build and the names belong together: rush 0.7.1 is
-/// the first one that reads the new variables.
+/// The version, the rush build and the names belong together. From 0.7.0 the
+/// pair tag is `v` plus the version of the app, and the version is 0.7.1 or
+/// later: rush 0.7.1 is the first one that reads the new variables. The commit
+/// is checked for its form only, because it changes at each release.
 #[test]
 fn the_version_the_rush_build_and_the_names_changed_together() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
     assert_eq!(rusterm::names::CURRENT, rusterm::names::NEW);
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.1");
-    let pair = read("rush.pair");
-    assert!(pair.contains("\ntag=v0.7.1\n"), "{pair}");
+    let version = env!("CARGO_PKG_VERSION");
+    let numbers: Vec<u32> = version
+        .split('.')
+        .map(|part| part.parse().unwrap_or_else(|_| panic!("{version}")))
+        .collect();
+    assert_eq!(numbers.len(), 3, "{version}");
     assert!(
-        pair.contains("\ncommit=5890618e1fb2d7e28111c982e9f234eac0a18b2f\n"),
+        (numbers[0], numbers[1], numbers[2]) >= (0, 7, 1),
+        "{version}"
+    );
+    let pair = read("rush.pair");
+    assert!(pair.contains(&format!("\ntag=v{version}\n")), "{pair}");
+    let commit = pair
+        .lines()
+        .find_map(|line| line.strip_prefix("commit="))
+        .unwrap_or("");
+    assert!(
+        commit.len() == 40
+            && commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "{pair}"
     );
     assert!(read("scripts/names.sh").contains("NAMES_BUILT_PROGRAM=\"rusterm\""));
