@@ -1054,6 +1054,14 @@ python3 -I "$SCRIPT_DIR/licenses.py" "$LICENCES_STAGE" "$RUSTERM_DIR" "$WORK_TMP
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"
 
+# The rush of the pair goes into the app with its fixed identifier. It is signed and checked here,
+# before the app is touched: a failure must not leave an installed app half updated.
+RUSH_HELPER_READY="$WORK_TMP/rush"
+cp "$RUSH_BIN" "$RUSH_HELPER_READY"
+chmod 755 "$RUSH_HELPER_READY"
+sign_path "$RUSH_HELPER_READY" "$RUSH_SIGN_IDENTIFIER"
+validate_rush "$RUSH_HELPER_READY"
+
 APP_DIR="${STAGE_DIR:-$NAMES_APPS_DIR}/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -1105,20 +1113,24 @@ ICNS_DEST_STAGE="$RESOURCES_DIR/.AppIcon.icns.tmp.$$"
 cp "$ICNS_STAGE" "$ICNS_DEST_STAGE"
 mv -f "$ICNS_DEST_STAGE" "$RESOURCES_DIR/AppIcon.icns"
 
-# The rush of the pair goes into the app with its fixed identifier. It is signed first, and the app is
-# signed without --deep: --deep would sign it again under the name of its file.
+# The app names the commit of its rush in Resources (Helpers is for code only). A running Rusterm
+# refuses a rush without it, so it is away while the program changes.
+RUSH_SHA_FILE="$RESOURCES_DIR/$NAMES_RUSH_SHA_FILE"
+rm -f "$RUSH_SHA_FILE"
 HELPERS_DIR="$CONTENTS_DIR/Helpers"
 mkdir -p "$HELPERS_DIR"
+# What a run that was stopped left behind.
+rm -f "$HELPERS_DIR"/.rush.tmp.*
 RUSH_HELPER_STAGE="$HELPERS_DIR/.rush.tmp.$$"
-cp "$RUSH_BIN" "$RUSH_HELPER_STAGE"
-chmod 755 "$RUSH_HELPER_STAGE"
-sign_path "$RUSH_HELPER_STAGE" "$RUSH_SIGN_IDENTIFIER"
-validate_rush "$RUSH_HELPER_STAGE"
+cp "$RUSH_HELPER_READY" "$RUSH_HELPER_STAGE"
 mv -f "$RUSH_HELPER_STAGE" "$HELPERS_DIR/rush"
+printf '%s\n' "$RUSTERM_RUSH_SHA" > "$RUSH_SHA_FILE.tmp"
+mv -f "$RUSH_SHA_FILE.tmp" "$RUSH_SHA_FILE"
 rm -rf "$RESOURCES_DIR/Licenses"
 cp -R "$LICENCES_STAGE" "$RESOURCES_DIR/Licenses"
 
-# Sign the bundle and register it with LaunchServices
+# Sign the bundle and register it with LaunchServices. Without --deep, which would sign rush again
+# under the name of its file.
 codesign --force --sign "$SIGN_IDENTITY" "$APP_DIR"
 /usr/bin/codesign --verify --deep --strict "$APP_DIR"
 if [[ -n "$STAGE_DIR" ]]; then

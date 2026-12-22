@@ -6,6 +6,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::rush_bridge::RushDirs;
+
 /// Names the shell to run, as a path or as a name on `PATH`.
 pub const SHELL_VARIABLE: &str = crate::names::var!("SHELL");
 const DEFAULT_SHELL: &str = "rush";
@@ -52,14 +54,17 @@ impl std::error::Error for ShellError {}
 /// The shell for a new session, from rusterm's own environment. The order is
 /// in [`resolve_shell_in_app`].
 pub fn default_shell() -> Result<Shell, ShellError> {
-    let value = |name| std::env::var_os(name);
-    let chosen = value(SHELL_VARIABLE);
-    // Only a start that nothing named looks at the rush of the app.
-    let app = chosen
-        .as_ref()
-        .is_none_or(|chosen| chosen.is_empty())
-        .then(crate::app_rush::current)
-        .flatten();
+    shell_from(|name| std::env::var_os(name), crate::app_rush::current)
+}
+
+/// The same with the environment `value` and the rush of the app `app`, which is
+/// only asked when `RUSTERM_SHELL` names nothing.
+fn shell_from(
+    value: impl Fn(&str) -> Option<OsString>,
+    app: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Shell, ShellError> {
+    let chosen = value(SHELL_VARIABLE).filter(|chosen| !chosen.is_empty());
+    let app = if chosen.is_none() { app() } else { None };
     resolve_shell_in_app(
         chosen.as_deref(),
         app.as_deref(),
@@ -98,7 +103,7 @@ pub fn resolve_shell_in_app(
         let program = if value.as_bytes().contains(&b'/') {
             Some(PathBuf::from(value)).filter(|p| is_executable(p))
         } else {
-            search(value, path)
+            search(value, path, home)
         };
         return program
             .map(found)
@@ -110,7 +115,7 @@ pub fn resolve_shell_in_app(
             home.map(|home| Path::new(home).join(INSTALLED))
                 .filter(|p| p.is_absolute() && is_executable(p))
         })
-        .or_else(|| search(OsStr::new(DEFAULT_SHELL), path))
+        .or_else(|| search(OsStr::new(DEFAULT_SHELL), path, home))
         .map(found)
         .or_else(|| {
             login
@@ -124,14 +129,30 @@ pub fn resolve_shell_in_app(
         .ok_or(ShellError::NotFound)
 }
 
-fn search(name: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
+fn search(name: &OsStr, path: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    // The shim folder of a tab has a `rush` that only points at the real one. It
+    // is known by its place: a folder of the user can have a `rush-agent` too.
+    let shims = home.filter(|_| name == DEFAULT_SHELL).map(|home| {
+        [crate::names::CLI, crate::names::CLI_PREVIEW]
+            .map(|channel| RushDirs::for_channel(Path::new(home), channel).shims())
+    });
     std::env::split_paths(path?)
         // A relative entry would depend on the folder of the session.
         .filter(|folder| folder.is_absolute())
-        // The shim folder of a tab has a `rush` that only points at the real one.
-        .filter(|folder| name != DEFAULT_SHELL || !folder.join("rush-agent").is_symlink())
+        .filter(|folder| {
+            !shims
+                .iter()
+                .flatten()
+                .any(|shims| same_folder(shims, folder))
+        })
         .map(|folder| folder.join(name))
         .find(|candidate| is_executable(candidate))
+}
+
+/// Whether both paths name one folder, also through a link.
+fn same_folder(one: &Path, other: &Path) -> bool {
+    one == other
+        || matches!((one.canonicalize(), other.canonicalize()), (Ok(one), Ok(other)) if one == other)
 }
 
 fn is_executable(path: &Path) -> bool {

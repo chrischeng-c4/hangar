@@ -96,6 +96,13 @@ pub(crate) fn probe(path: &std::path::Path) -> Option<String> {
             .strip_prefix("rush ")?,
     )
 }
+/// The commit that the rush at `path` reports, with `-dirty` when it was built
+/// from changed files.
+pub(crate) fn revision(path: &std::path::Path) -> Option<String> {
+    probe(path)?
+        .split_once('@')
+        .map(|(_, commit)| commit.to_owned())
+}
 fn read_version(path: &std::path::Path, json: bool, env: &[(&str, &str)]) -> Option<String> {
     // A wrapper may hang, flood stdout or leave it open in a descendant.
     // A version fits in the socket buffer. Read only after exit, without blocking.

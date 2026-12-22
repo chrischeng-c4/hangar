@@ -403,7 +403,7 @@ pub(crate) fn fallback_env(
 }
 
 /// Creates `<runtime_dir>` (`0700`) and `<runtime_dir>/shims` (`0700`) with
-/// symlinks `rush-agent`, `sh`, `bash`, `zsh` -> `rush_program`. A link that
+/// symlinks `rush-agent`, `rush`, `sh`, `bash`, `zsh` -> `rush_program`. A link that
 /// points elsewhere is replaced in one step, so a running tab always finds it.
 pub(crate) fn setup_shims(runtime_dir: &Path, rush_program: &Path) -> io::Result<PathBuf> {
     ensure_private_dir(runtime_dir)?;

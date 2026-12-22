@@ -27,12 +27,17 @@ source "$root/scripts/home-paths.sh"
     echo "error: $name.app has no rush in Contents/Helpers: build it again with scripts/bundle-app.sh" >&2
     exit 1
 }
+[[ -s "$app/Contents/Resources/$NAMES_RUSH_SHA_FILE" ]] || {
+    echo "error: $name.app does not name the commit of its rush in Contents/Resources/$NAMES_RUSH_SHA_FILE: build it again with scripts/bundle-app.sh" >&2
+    exit 1
+}
 [[ -s "$app/Contents/Resources/Licenses/THIRD-PARTY.txt" ]] || {
     echo "error: $name.app has no licence texts in Contents/Resources/Licenses: build it again with scripts/bundle-app.sh" >&2
     exit 1
 }
-assert_no_builder_path "$binary" "$exe" || exit 1
-assert_no_builder_path rush "$app/Contents/Helpers/rush" || exit 1
+builder_paths=("$root" "${RUSTERM_DIR:-}" "${RUSH_DIR:-}" "${CARGO_HOME:-}")
+assert_no_builder_path "$binary" "$exe" "${builder_paths[@]}" || exit 1
+assert_no_builder_path rush "$app/Contents/Helpers/rush" "${builder_paths[@]}" || exit 1
 /usr/bin/codesign --verify --deep --strict "$app"
 version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist")"
 arch="$(/usr/bin/lipo -archs "$exe" | tr ' ' '-')"

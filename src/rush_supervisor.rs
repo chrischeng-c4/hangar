@@ -1,5 +1,6 @@
 // Runs on the single RushBridge polling thread, never on the UI or PTY threads.
 use super::*;
+use crate::build_info::revision;
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -8,11 +9,6 @@ pub(super) struct Supervisor {
     check: Option<Instant>,
     state: String,
     failed: bool,
-}
-fn revision(path: &Path) -> Option<String> {
-    crate::build_info::probe(path)?
-        .split_once('@')
-        .map(|(_, id)| id.to_string())
 }
 fn rpc(dir: &Path, op: &str, pid: u32) -> bool {
     rpc_roundtrip(dir, &json!({"op":op,"pid":pid}))

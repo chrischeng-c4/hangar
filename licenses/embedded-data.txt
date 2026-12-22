@@ -1,0 +1,7 @@
+# Data of others that a crate holds in its source. Its licence is not in the folder of
+# the crate but in third-party/<folder> of the same repository. scripts/licenses.py puts
+# these texts into THIRD-PARTY.txt. It stops when a listed folder has no licence text,
+# and when a repository has a data folder in third-party/ that is not listed here.
+# crate | folder | what it is and whose
+surface-material | material-symbols | Material Symbols path data, Copyright Google LLC
+surface-material | androidx-loading-contours | AndroidX Loading Indicator contours, Copyright 2024 The Android Open Source Project

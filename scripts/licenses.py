@@ -16,6 +16,8 @@ It never leaves a crate out without a word. Only a crate that is listed in
 STANDARD_DIR/no-text-in-package.txt may go without a text of its own: it gets the
 standard text of its SPDX licence (STANDARD_DIR/spdx/<id>.txt) with its authors, and
 THIRD-PARTY.txt says so.
+
+Data of others inside a crate is listed in STANDARD_DIR/embedded-data.txt.
 """
 import hashlib
 import json
@@ -39,14 +41,14 @@ def load(path):
     return json.loads(text) if text.strip() else {}
 
 
-def linked(meta):
+def linked(meta, program):
     """The packages that the program links in: the normal dependencies of the root."""
     packages = {p["id"]: p for p in meta.get("packages", [])}
     resolve = meta.get("resolve") or {}
     root = resolve.get("root")
     nodes = {n["id"]: n for n in resolve.get("nodes", [])}
     if root is None:
-        return []
+        fail("the cargo metadata of %s has no root package, so its crates are not known" % program)
     seen, todo = set(), [root]
     while todo:
         current = todo.pop()
@@ -76,6 +78,47 @@ def texts_in(folder):
             if os.path.isfile(path) and ASSET_NAMES.search(name):
                 found.append(path)
     return found
+
+
+def repository(folder):
+    """The folder of the git checkout that `folder` is in, at most four levels up, or None."""
+    for _ in range(5):
+        if os.path.exists(os.path.join(folder, ".git")):
+            return folder
+        folder = os.path.dirname(folder)
+    return None
+
+
+def embedded_data(packages, standard):
+    """The licences of data inside the linked crates, as (label, text), and what is wrong."""
+    listed = []
+    with open(os.path.join(standard, "embedded-data.txt"), encoding="utf-8") as f:
+        for line in f:
+            if line.strip() and not line.startswith("#"):
+                listed.append([part.strip() for part in line.split("|", 2)])
+    known = {folder for _, folder, _ in listed}
+    found, wrong, roots = [], [], set()
+    for package in packages:
+        root = repository(os.path.dirname(package["manifest_path"]))
+        if root:
+            roots.add(root)
+        for crate, folder, what in listed:
+            if crate != package["name"]:
+                continue
+            files = texts_in(os.path.join(root, "third-party", folder)) if root else []
+            if files:
+                label = "%s, in %s %s" % (what, crate, package["version"])
+                found.append((label, "\n".join(read(f) for f in files)))
+            else:
+                wrong.append("%s (data in %s %s)" % (folder, crate, package["version"]))
+    for root in sorted(roots):
+        third = os.path.join(root, "third-party")
+        for name in sorted(os.listdir(third)) if os.path.isdir(third) else []:
+            path = os.path.join(third, name)
+            # A crate there is in the metadata itself when it is linked in.
+            if os.path.isdir(path) and name not in known and not os.path.exists(os.path.join(path, "Cargo.toml")):
+                wrong.append("%s (not listed in licenses/embedded-data.txt)" % path)
+    return found, wrong
 
 
 def licence_files(package):
@@ -166,7 +209,15 @@ def main():
     groups = {}  # text -> [packages]
     missing = []
     for program, meta_path in programs:
-        for package in linked(load(meta_path)):
+        packages = linked(load(meta_path), program)
+        data, wrong = embedded_data(packages, standard)
+        if wrong:
+            fail("no licence text for data linked into %s: %s" % (program, "; ".join(wrong)))
+        for label, body in data:
+            names = groups.setdefault(body, [])
+            if label not in names:
+                names.append(label)
+        for package in packages:
             files = licence_files(package)
             if not files and standard_text(package, standard):
                 body = standard_text(package, standard)
