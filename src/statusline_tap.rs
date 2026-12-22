@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::context_usage::{chain_command, record_dir, write_record, ChainEnv, Record};
+use crate::context_usage::{chain_command, euid, record_dir, write_record, ChainEnv, Record};
 
 /// The most of the input that is read at all; a larger one is cut.
 const READ_LIMIT: u64 = 16 << 20;
@@ -71,6 +71,8 @@ fn prepare(input: &[u8]) -> Option<String> {
         config_dir,
         state_file,
         managed: MANAGED.iter().map(PathBuf::from).collect(),
+        home,
+        user: euid(),
     };
     chain_command(&env, &project)
 }

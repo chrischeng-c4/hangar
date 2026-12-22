@@ -28,6 +28,10 @@ fn world(label: &str) -> World {
     for dir in [&home, &config, &project.join(".claude")] {
         fs::create_dir_all(dir).unwrap();
     }
+    // Claude records resolved paths, and the temporary folder can have links.
+    let resolved = |path: PathBuf| fs::canonicalize(path).unwrap();
+    let (root, home) = (resolved(root), resolved(home));
+    let (config, project) = (resolved(config), resolved(project));
     World {
         root,
         home,
@@ -243,6 +247,29 @@ fn tap_trusted_folder_runs_project_command() {
         format!(
             r#"{{"projects":{{"{}":{{"hasTrustDialogAccepted":true}}}}}}"#,
             w.project.display()
+        ),
+    )
+    .unwrap();
+    let out = w.run(Some(TAB), w.input("10").as_bytes());
+    assert_eq!(out.stdout, b"PROJECT\n");
+}
+
+/// Dotfiles: `~` is the root of a repository, and `~/repo` has none of its own.
+#[test]
+fn tap_a_repository_in_the_home_folder_keeps_local_settings_in_the_project() {
+    let mut w = world("dotfiles");
+    w.project = w.home.join("repo");
+    for (dir, says) in [(&w.home, "HOME"), (&w.project, "PROJECT")] {
+        fs::create_dir_all(dir.join(".claude")).unwrap();
+        let text = format!(r#"{{"statusLine":{{"type":"command","command":"echo {says}"}}}}"#);
+        fs::write(dir.join(".claude/settings.local.json"), text).unwrap();
+    }
+    fs::create_dir_all(w.home.join(".git")).unwrap();
+    fs::write(
+        w.config.join(".claude.json"),
+        format!(
+            r#"{{"projects":{{"{}":{{"hasTrustDialogAccepted":true}}}}}}"#,
+            w.home.display()
         ),
     )
     .unwrap();

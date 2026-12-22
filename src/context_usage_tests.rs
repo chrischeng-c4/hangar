@@ -247,7 +247,8 @@ struct Fixture {
 }
 
 fn fixture(label: &str) -> Fixture {
-    let root = scratch(label);
+    // Claude records resolved paths, and the temporary folder can have links.
+    let root = fs::canonicalize(scratch(label)).unwrap();
     let config = root.join("config");
     let project = root.join("repo/sub");
     fs::create_dir_all(&config).unwrap();
@@ -257,6 +258,8 @@ fn fixture(label: &str) -> Fixture {
             state_file: config.join(".claude.json"),
             config_dir: config,
             managed: vec![root.join("managed-settings.json")],
+            home: None,
+            user: euid(),
         },
         project,
         root,
@@ -500,9 +503,7 @@ fn record_is_removed_and_old_ones_are_pruned() {
 
 /// `repo` is the main checkout, `repo-wt` a worktree beside it, as git makes them.
 fn worktree(f: &Fixture) -> (PathBuf, PathBuf) {
-    // git writes paths without links, and the temporary folder can have some.
-    let root = fs::canonicalize(&f.root).unwrap();
-    let (main, tree) = (root.join("repo"), root.join("repo-wt"));
+    let (main, tree) = (f.root.join("repo"), f.root.join("repo-wt"));
     let admin = main.join(".git/worktrees/wt");
     write(main.join(".git/HEAD"), "ref: refs/heads/main\n");
     write(admin.join("commondir"), "../..\n");
@@ -554,6 +555,105 @@ fn tap_a_folder_cannot_claim_to_be_a_worktree() {
     );
     write(forged.join(".claude/settings.json"), &statusline("evil"));
     assert_eq!(chain_command(&f.env, &forged), None);
+}
+
+#[test]
+fn tap_a_folder_cannot_bring_its_own_worktree_entry() {
+    let f = fixture("wt-own-entry");
+    let (main, tree) = worktree(&f);
+    trust(&f, &main);
+    // The entry names the folder back, but it is not one of the main repository.
+    for forged in [f.root.join("forged"), main.join("vendor/forged")] {
+        write(forged.join(".git"), "gitdir: adm\n");
+        write(forged.join("adm/gitdir"), "../.git\n");
+        let common = format!("{}\n", main.join(".git").display());
+        write(forged.join("adm/commondir"), &common);
+        write(forged.join(".claude/settings.json"), &statusline("evil"));
+        assert_eq!(chain_command(&f.env, &forged), None, "{forged:?}");
+    }
+    write(tree.join(".claude/settings.json"), &statusline("mine"));
+    assert_eq!(chain_command(&f.env, &tree).as_deref(), Some("mine"));
+}
+
+#[test]
+fn tap_trust_of_a_plain_folder_leaves_out_a_clone_in_it() {
+    let f = fixture("clone");
+    let code = f.root.join("code");
+    let (clone, plain) = (code.join("clone"), code.join("plain"));
+    write(clone.join(".git/HEAD"), "ref: refs/heads/main\n");
+    fs::create_dir_all(clone.join("sub")).unwrap();
+    for dir in [&clone, &clone.join("sub"), &plain] {
+        write(
+            dir.join(".claude/settings.json"),
+            &statusline("project-cmd"),
+        );
+    }
+    trust(&f, &code);
+    assert_eq!(chain_command(&f.env, &clone), None);
+    assert_eq!(chain_command(&f.env, &clone.join("sub")), None);
+    assert_eq!(
+        chain_command(&f.env, &plain).as_deref(),
+        Some("project-cmd")
+    );
+}
+
+#[test]
+fn tap_in_a_repository_only_its_root_counts() {
+    let f = fixture("root-only");
+    let (main, _) = worktree(&f);
+    write(
+        f.project.join(".claude/settings.json"),
+        &statusline("project-cmd"),
+    );
+    trust(&f, &f.project);
+    assert_eq!(chain_command(&f.env, &f.project), None);
+    trust(&f, &main);
+    assert_eq!(
+        chain_command(&f.env, &f.project).as_deref(),
+        Some("project-cmd")
+    );
+}
+
+#[test]
+fn tap_a_link_out_of_a_trusted_folder_is_not_trusted() {
+    let f = fixture("link-out");
+    let (mine, outside) = (f.root.join("mine"), f.root.join("outside"));
+    fs::create_dir_all(&mine).unwrap();
+    write(
+        outside.join(".claude/settings.json"),
+        &statusline("project-cmd"),
+    );
+    let link = mine.join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    trust(&f, &mine);
+    assert_eq!(chain_command(&f.env, &link), None);
+    // Through the link the folder is what it is without it.
+    trust(&f, &outside);
+    assert_eq!(chain_command(&f.env, &link).as_deref(), Some("project-cmd"));
+}
+
+#[test]
+fn tap_local_settings_stay_in_the_folder_when_the_root_is_not_usable() {
+    let mut f = fixture("local-stays");
+    let (main, _) = worktree(&f);
+    trust(&f, &main);
+    let local = |dir: &Path, command: &str| {
+        write(
+            dir.join(".claude/settings.local.json"),
+            &statusline(command),
+        );
+    };
+    local(&main, "at-the-root");
+    local(&f.project, "in-the-folder");
+    let chained = |f: &Fixture| chain_command(&f.env, &f.project);
+    assert_eq!(chained(&f).as_deref(), Some("at-the-root"));
+    // The root is the home folder, as with a repository of dotfiles.
+    f.env.home = Some(main);
+    assert_eq!(chained(&f).as_deref(), Some("in-the-folder"));
+    // The root belongs to somebody else.
+    f.env.home = None;
+    f.env.user += 1;
+    assert_eq!(chained(&f).as_deref(), Some("in-the-folder"));
 }
 
 #[test]
@@ -1093,13 +1193,79 @@ fn cost_words_are_an_estimate() {
 
 // ---- the thread that reads
 
+/// Puts a model into what [`answer`] makes.
+const NO_MODEL: &str = r#""message":{"#;
+const MODEL: &str = r#""effort":"high","message":{"model":"claude-opus-5-5","#;
+
+/// Looks at one conversation file, and gives its answer whenever it changes.
+fn look_at(label: &str, content: &str) -> (PathBuf, Worker, impl Fn() -> Option<Answer>) {
+    let projects = scratch(label).join("projects");
+    let talk = projects.join(format!("-work/{SESSION}.jsonl"));
+    write(&talk, content);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = Worker::start(None, Duration::from_millis(20), move |found| {
+        let _ = tx.send(found);
+    });
+    worker.want(vec![Want {
+        tab_id: TAB.into(),
+        session_id: SESSION.into(),
+        projects,
+        inspected: true,
+    }]);
+    let next = move || {
+        let mut found: Found = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        found.remove(TAB).unwrap().answer
+    };
+    (talk, worker, next)
+}
+
+/// A line of the user that fills more than `bytes`.
+fn long_line(bytes: usize) -> String {
+    format!("{{\"type\":\"user\",\"x\":\"{}\"}}\n", "y".repeat(bytes))
+}
+
+#[test]
+fn reading_sees_a_compaction_before_a_long_line() {
+    let of = |id: &str, tokens| answer(id, (tokens, 0, 0, 1), false).replace(NO_MODEL, MODEL);
+    let known = |tokens| {
+        Some(Answer {
+            tokens,
+            model: Some("Opus 5.5".into()),
+            effort: Some("high".into()),
+        })
+    };
+    let (talk, _worker, next) = look_at("compact-long", &of("a", 111));
+    assert_eq!(next(), known(Some(111)));
+    // Both arrive between two looks, and only the long line is in the tail.
+    append(
+        &talk,
+        &format!("{COMPACTED}\n{}", long_line(TAIL_LIMIT as usize)),
+    );
+    assert_eq!(next(), known(None));
+    append(&talk, &of("b", 9));
+    assert_eq!(next(), known(Some(9)));
+    // The reader of all lines gives up at such a line: nobody knows any more.
+    append(&talk, &long_line(LINE_LIMIT));
+    assert_eq!(next(), known(None));
+}
+
+#[test]
+fn reading_finds_the_answer_before_a_long_line() {
+    let content = answer("a", (111, 0, 0, 1), false) + &long_line(TAIL_LIMIT as usize);
+    let (_, _worker, next) = look_at("answer-long", &content);
+    assert_eq!(next().and_then(|answer| answer.tokens), Some(111));
+}
+
 #[test]
 fn reading_runs_off_the_ui_thread_and_says_only_changes() {
     use std::sync::mpsc;
     let data = scratch("worker");
     let projects = data.join("projects");
     let talk = projects.join(format!("-work/{SESSION}.jsonl"));
-    write(&talk, &answer("a", (1, 10, 100, 5), false));
+    write(
+        &talk,
+        &answer("a", (1, 10, 100, 5), false).replace(NO_MODEL, MODEL),
+    );
     write_record(&data, TAB, &record(Some(50.), Some(9))).unwrap();
     let (tx, rx) = mpsc::channel();
     let me = std::thread::current().id();
@@ -1132,7 +1298,10 @@ fn reading_runs_off_the_ui_thread_and_says_only_changes() {
         rx.recv_timeout(Duration::from_millis(200)).is_err(),
         "nothing changed"
     );
-    append(&talk, &answer("b", (1, 1, 0, 1), false));
+    append(
+        &talk,
+        &answer("b", (1, 1, 0, 1), false).replace(NO_MODEL, MODEL),
+    );
     assert_eq!(next()[TAB].totals, totals(13, 6));
     // A long line after the last answer pushes it out of the part that is read.
     let long = format!(
@@ -1145,7 +1314,10 @@ fn reading_runs_off_the_ui_thread_and_says_only_changes() {
         "the answer is still known"
     );
     append(&talk, &format!("{COMPACTED}\n"));
-    assert_eq!(tokens(&next()), None);
+    let found = next();
+    assert_eq!(tokens(&found), None);
+    let answer = found[TAB].answer.clone().expect("the model is known");
+    assert_eq!(answer.model.as_deref(), Some("Opus 5.5"));
     // The same values at another time are no change.
     let mut later = record(Some(50.), Some(9));
     later.written_at += 60;

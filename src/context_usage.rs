@@ -138,7 +138,7 @@ pub(crate) fn record_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("context")
 }
 
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     // SAFETY: no arguments, no failure.
     unsafe { libc::geteuid() }
 }
@@ -322,6 +322,10 @@ pub(crate) struct ChainEnv {
     pub state_file: PathBuf,
     /// The files of managed settings.
     pub managed: Vec<PathBuf>,
+    /// The home folder.
+    pub home: Option<PathBuf>,
+    /// The number of the user.
+    pub user: u32,
 }
 
 /// The state file can be large; this is a bound, not a typical size.
