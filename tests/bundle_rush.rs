@@ -458,6 +458,8 @@ fn temporary_files_of_a_run_that_was_stopped_are_removed() {
         fs::create_dir_all(contents.join(folder)).unwrap();
         fs::write(contents.join(folder).join(left), "half a program").unwrap();
     }
+    // A codesign that was stopped can leave this beside the program.
+    fs::write(contents.join("MacOS/rusterm.cstemp"), "half a signature").unwrap();
     let resources = contents.join("Resources");
     fs::create_dir_all(&resources).unwrap();
     fs::write(resources.join(".AppIcon.icns.tmp.1234"), "half an icon").unwrap();
@@ -500,6 +502,30 @@ fn a_second_install_of_the_same_rush_keeps_the_one_before() {
             Some(old.clone())
         );
     }
+}
+
+#[test]
+fn an_installed_rush_that_hangs_does_not_stop_the_install() {
+    let stand = Stand::new("hangs");
+    let local = stand.root.join(".local/bin");
+    let hangs = "#!/bin/sh\nexec sleep 120\n";
+    bundle_support::write_executable(&local.join("rush"), hangs);
+    let started = std::time::Instant::now();
+    ok(&stand.command(&["--skip-build"]).output().unwrap());
+    assert!(
+        started.elapsed().as_secs() < 120,
+        "the install waited for the old rush"
+    );
+    // It does not say its commit, so it is kept as another version.
+    assert_eq!(
+        fs::read_to_string(local.join("rush.previous")).unwrap(),
+        hangs
+    );
+    let report = run(
+        local.join("rush").to_str().unwrap(),
+        &["--version", "--json"],
+    );
+    assert!(text(&report).contains(&stand.commit), "{}", text(&report));
 }
 
 #[test]
