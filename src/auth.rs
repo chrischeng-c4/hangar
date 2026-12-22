@@ -328,6 +328,15 @@ impl Binding {
     /// Use only a reference to the key. Never persist the helper in the
     /// shared settings file, where it would also take precedence over OAuth.
     pub(crate) fn configure(&self, cmd: &mut Command) -> Result<(), String> {
+        self.configure_with(cmd, None)
+    }
+
+    /// [`Self::configure`] with the status line that Rusterm gives Claude.
+    fn configure_with(
+        &self,
+        cmd: &mut Command,
+        _status_line: Option<serde_json::Value>,
+    ) -> Result<(), String> {
         if !self.valid() {
             return Err("Invalid profile binding".into());
         }
@@ -942,6 +951,25 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
         fs::remove_dir_all(home).unwrap();
     }
 
+    /// Only one `--settings` counts for Claude. Part of the test below, which has
+    /// a home folder of its own.
+    fn an_api_key_profile_has_one_settings_argument(api: &Binding, oauth: &Binding) {
+        let line = serde_json::json!({"type":"command","command":"tap"});
+        for (binding, helper) in [(api, true), (oauth, false)] {
+            let mut cmd = Command::new("claude");
+            binding
+                .configure_with(&mut cmd, Some(line.clone()))
+                .unwrap();
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert_eq!(args.len(), 2, "{args:?}");
+            assert_eq!(args[0], "--settings");
+            let settings: serde_json::Value = serde_json::from_str(args[1]).unwrap();
+            assert_eq!(settings["statusLine"], line);
+            assert_eq!(settings["apiKeyHelper"].is_string(), helper);
+            assert_eq!(settings["env"].is_object(), helper);
+        }
+    }
+
     #[test]
     fn isolated_environment_and_login_commands() {
         // Never mutate process-wide HOME in a parallel test or read a real Keychain item.
@@ -1008,6 +1036,7 @@ esac"#,
         let args: Vec<_> = c.get_args().collect();
         assert_eq!(args[0], "--settings");
         assert!(args[1].to_str().unwrap().contains("apiKeyHelper"));
+        an_api_key_profile_has_one_settings_argument(&api, &oauth);
         for mode in [Binding::default(), api, oauth.clone()] {
             let mut opts = SpawnOptions::new("/bin/rush", &dir)
                 .env("RUSH_SHIM_DIR", "/old")

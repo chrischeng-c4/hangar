@@ -449,8 +449,12 @@ fn the_brief_is_added_once_and_can_be_turned_off() {
     assert!(!line.starts_with("claude"), "{line}");
 
     let off = World::new();
-    off.app
-        .set(|s| s.tab_env = vec![("RUSTERM_AGENT_CONTEXT".into(), "0".into())]);
+    off.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AGENT_CONTEXT".into(), "0".into()),
+            ("RUSTERM_CLAUDE_SETTINGS".into(), "{}".into()),
+        ];
+    });
     off.run(&request("fix")).expect("started");
     assert_eq!(off.args(), ["--name=ws:fix"]);
 }
