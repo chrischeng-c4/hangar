@@ -21,6 +21,7 @@ struct Held {
     asked: Vec<(String, Option<u64>)>,
     /// The next request of this kind loses its connection.
     cut: Option<(String, Cut)>,
+    subscribers: Vec<UnixStream>,
 }
 
 /// When a connection ends.
@@ -92,6 +93,13 @@ impl SlowDaemon {
         self.held.0.lock().unwrap().cut = Some((op.to_owned(), when));
     }
 
+    /// As `rustermd` does to a subscriber that did not read for 2 s.
+    pub fn cut_subscriptions(&self) {
+        for stream in self.held.0.lock().unwrap().subscribers.drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     /// The kinds of all requests that arrived, in their order.
     pub fn order(&self) -> Vec<String> {
         let held = self.held.0.lock().unwrap();
@@ -126,6 +134,10 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
     while requests.read_line(&mut line).is_ok_and(|count| count > 0) {
         let request: serde_json::Value = serde_json::from_str(&line).expect("json");
         let op = request["op"].as_str().unwrap_or_default().to_owned();
+        if op == "subscribe" {
+            let stream = to_client.try_clone().expect("clone");
+            held.0.lock().unwrap().subscribers.push(stream);
+        }
         wait(held, &op, request["id"].as_u64());
         let cut = {
             let mut state = held.0.lock().unwrap();

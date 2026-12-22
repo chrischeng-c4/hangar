@@ -31,7 +31,13 @@ pub struct App {
 
 impl App {
     pub fn open(tag: &str) -> Self {
+        Self::with(tag, Clipboard::memory(), |_| {})
+    }
+
+    /// `before` finds the `rustermd` that the window is going to attach to.
+    pub fn with(tag: &str, clipboard: Clipboard, before: impl FnOnce(&DaemonClient)) -> Self {
         let daemon = SlowDaemon::start(tag);
+        before(&DaemonClient::connect(&daemon.direct).expect("connect"));
         let control = daemon.socket.with_extension("ctl");
         let (path, ctl) = (daemon.socket.clone(), control.clone());
         let mut harness = Harness::open(1000., 600., move |wake| {
@@ -43,7 +49,7 @@ impl App {
                         fallback: false,
                     })
                 },
-                Clipboard::memory(),
+                clipboard,
                 None,
                 Arc::new(rusterm::notify::NoopNotifier),
                 path,
@@ -136,7 +142,10 @@ pub fn command(harness: &mut Harness, letter: &str, shift: bool) {
         ..Modifiers::default()
     };
     let press = KeyPress::new(Key::Character(letter.into()), modifiers);
-    assert!(harness.runtime_mut().shortcut(&press).expect("shortcut"));
+    // The terminal has the first look at a key, as in the app.
+    if !harness.runtime_mut().key(&press).expect("key") {
+        assert!(harness.runtime_mut().shortcut(&press).expect("shortcut"));
+    }
     harness.draw();
 }
 
