@@ -206,9 +206,12 @@ fn keep_previous(
             return;
         }
         // The same version with another signature: what came before it still counts.
-        let before = former.join("rush.previous");
-        if before.is_file() {
-            let _ = point_at(previous, &fs::read_link(&before).unwrap_or(before));
+        // The file itself, not a link to it: that file can be `previous`, and a link
+        // to itself would lose it.
+        if let Ok(before) = former.join("rush.previous").canonicalize() {
+            if previous.canonicalize().ok().as_ref() != Some(&before) {
+                let _ = point_at(previous, &before);
+            }
             return;
         }
     }

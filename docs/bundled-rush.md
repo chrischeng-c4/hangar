@@ -35,7 +35,7 @@
 - **直接從 DMG 或 macOS 的隨機唯讀位置（App Translocation）啟動**：app 的路徑不穩定，副本的路徑不變，退出 DMG 後分頁仍可用。
 - 只複製檔案內容，副本不帶 quarantine 屬性；這份檔案來自使用者已經開啟、簽章完整的 app。
 
-舊版本的副本不自動刪除，因為舊分頁可能仍在使用。每份約 4–5 MB（macOS 版 rush 0.7.1 為 4.3 MB），每次升版多一份；清理另開 issue（#212）。複製失敗時（例如磁碟已滿）寫一行訊息到 stderr，改用順序中的下一個。不在 app bundle 內執行（`cargo run`）時沒有內附的 rush，順序與以前相同。
+舊版本的副本不自動刪除，因為舊分頁可能仍在使用。每份約 4–5 MB（macOS 版 rush 0.7.1 為 4.3 MB），每次升版多一份。以固定身分簽章時，同一版本在本機重新安裝也可能多一份，因為簽章可能改變檔案內容。清理另開 issue（#212）。複製失敗時（例如磁碟已滿）寫一行訊息到 stderr，改用順序中的下一個。不在 app bundle 內執行（`cargo run`）時沒有內附的 rush，順序與以前相同。
 
 ### daemon 換版
 
@@ -47,7 +47,14 @@
 
 找不到相符的上一版時，面板顯示 Restart required，舊 daemon 照常工作，不會停止或失敗。
 
-已知限制（0.8.0）：每份副本只記一個上一版。daemon 執行 A 且一直忙碌，期間連續更新到 B 再到 C 時，C 的上一版是 B，與執行中的 A 不符，面板顯示 Restart required。A 照常工作，直到使用者重新啟動 daemon。
+已知限制（0.8.0）：每份副本只記一個上一版。daemon 執行 A 且一直忙碌，期間連續更新到 B 再到 C 時，C 的上一版是 B，與執行中的 A 不符，面板顯示 Restart required。A 照常工作。
+
+處理方式：這裡的 daemon 是這個通道的 `rush --daemon`，**不是 rustermd**；停止 rustermd 會結束所有分頁。
+
+1. 等所有分頁的命令都執行完，並確認 Rush 面板的 Gate 沒有執行中或排隊的工作。
+2. 從 `~/Library/Application Support/<通道>/rush/daemon.pid`（路徑太長時是 `~/.<通道>/rush/daemon.pid`）取得 PID，用 `ps -p <PID> -o command` 確認是 `rush --daemon --dir <該資料夾>`。
+3. 執行 `kill <PID>`（SIGTERM，不要用 `-9`）。daemon 會先存下統計再結束，分頁不受影響。
+4. Rusterm 視窗開著而且有 rush 分頁時，約 2 秒內會以目前的版本重新啟動 daemon。
 
 ## 分頁裡輸入 `rush`
 

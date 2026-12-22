@@ -1103,6 +1103,8 @@ cat > "$CONTENTS_DIR/Info.plist" << PLIST
 PLIST
 
 # Atomically place binary via fresh temp file (new inode for Apple Silicon vnode cache)
+# What a run that was stopped left behind goes first: codesign refuses an app with half a program.
+rm -f "$MACOS_DIR/$NAMES_PROGRAM_TMP"* "$RESOURCES_DIR"/.AppIcon.icns.tmp.*
 RUSTERM_BIN_STAGE="$MACOS_DIR/${NAMES_PROGRAM_TMP}$$"
 cp "$RUSTERM_BIN" "$RUSTERM_BIN_STAGE"
 chmod 755 "$RUSTERM_BIN_STAGE"
@@ -1141,6 +1143,14 @@ fi
 LSREGISTER="${RUSTERM_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
 "$LSREGISTER" -f "$APP_DIR"
 
+# The commit that the rush $1 reports, or nothing.
+rush_commit() {
+    local report
+    report="$("$1" --version --json 9>&- </dev/null 2>/dev/null)" || return 0
+    python3 -c 'import json,sys
+print(json.load(sys.stdin).get("git_sha") or "")' <<<"$report" 2>/dev/null || return 0
+}
+
 if [[ "$APP_ONLY" -eq 0 ]]; then
     mkdir -p "$NAMES_BIN_DIR"
     RUSH_STAGE="$NAMES_BIN_DIR/.$NAMES_RUSH_PROGRAM.tmp.$$"
@@ -1148,7 +1158,9 @@ if [[ "$APP_ONLY" -eq 0 ]]; then
     chmod 755 "$RUSH_STAGE"
     sign_path "$RUSH_STAGE" "$RUSH_SIGN_IDENTIFIER"
     validate_rush "$RUSH_STAGE"
-    if [[ -x "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" ]]; then
+    # The same commit again is no earlier version: the one before it stays, as the daemon may run it.
+    if [[ -x "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" \
+        && "$(rush_commit "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM")" != "$RUSTERM_RUSH_SHA" ]]; then
         cp "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" "$RUSH_STAGE.previous"
         mv -f "$RUSH_STAGE.previous" "$NAMES_BIN_DIR/$NAMES_RUSH_PREVIOUS_FILE"
     fi
