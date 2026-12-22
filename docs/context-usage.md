@@ -1,0 +1,126 @@
+# Context usage of Claude Code (#209)
+
+Issue: #209, part of the 0.8.0 epic #214. Decided by the owner on 2026-12-22. This document settles the open points of #209 before any test or code (step 2 of `AGENTS.md`). It is **Planned**: no code yet. The artboards (step 3) wait for the owner's approval, see section 8.
+
+The Inspector shows how full the context of a Claude Code session is. The tab list marks a tab whose context is nearly full. The data comes from the status line of Claude Code. A fallback reads the token counts from the conversation file.
+
+## 1. Sources
+
+### 1.1 The status line (the real percentage)
+
+Claude Code runs the `statusLine` command and writes a JSON object to its standard input. Fields used here, from the [official status line docs](https://code.claude.com/docs/en/statusline) and checked on Claude Code 2.1.354:
+
+| Field | Use | Notes |
+|---|---|---|
+| `session_id` | Match the data to the conversation of the tab | Changes after `/clear` |
+| `context_window.used_percentage` | The percentage | `null` early in a session and after `/compact` until the next answer. Since v2.1.336 it is a percentage of the auto-compact window, so 100 % is about where Claude compacts. Before that it was a percentage of `context_window_size` |
+| `context_window.total_input_tokens` | The token count | Input including cache reads and writes, from the most recent API response. `0` before the first answer |
+| `context_window.context_window_size` | Size of the window | Kept, not shown |
+| `model.display_name` | The model name, for example "Opus 5.6" | |
+
+When the command runs (docs): once when a session starts, also when it is resumed; then after each new assistant message, after `/compact`, on a mode change and on an optional timer. Updates are debounced by 300 ms, and a run that is still going is cancelled when a new update comes. The environment of the command has the environment of `claude` (`RUSTERM_TAB_ID` is there, checked), and `COLUMNS`.
+
+The official docs say the main conversation's numbers describe "the live context window from the most recent API response" and name no subagent field in `context_window`. Subagents are handled in section 5 by the fallback rule, and a test with made-up input covers the status line.
+
+### 1.2 The conversation file (the fallback)
+
+The last record with `type: "assistant"` and `isSidechain: false` has `message.usage` with `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. Their sum is the number of tokens in the context. The file gives no limit for the window, so the fallback shows a number of tokens and never a percentage (see #209). Records with `isSidechain: true` (subagents) are skipped. Checked on a real conversation file on 2026-12-22, looking at field names and numbers only.
+
+## 2. How Rusterm gets the status line data without a change in `~/.claude`
+
+### 2.1 What was tried (2026-12-22)
+
+All runs used Claude Code 2.1.354 in a pseudo terminal with a temporary `HOME`, a temporary `CLAUDE_CONFIG_DIR` and a made-up API key, so no real folder and no real account was touched. A temporary `settings.json` with its own `statusLine` stood for the user's command.
+
+| Try | Result |
+|---|---|
+| `--settings '{"statusLine":{...}}'` with a command of Rusterm | The command runs at the start of the session and gets the JSON on stdin. The user's own `statusLine` in the config folder is **not** run: `--settings` replaces the key. The docs say the same: the command line is above project and user settings, and the key is not merged |
+| `--settings` with a wrapper that saves stdin and the environment, then pipes the same stdin into the user's command | The user's command got a byte-identical input (compared with `cmp`), and its output is the status line on the screen. `RUSTERM_TAB_ID`, `CLAUDE_CONFIG_DIR` and `CLAUDECODE=1` are in the environment of the wrapper |
+| An environment variable that sets or adds settings | None exists in the [environment variable list](https://code.claude.com/docs/en/env-vars) |
+| A plugin (#203) that sets `statusLine` | The plugin reference lists no `statusLine` among the keys a plugin sets, so the plugin of #203 cannot do it |
+| A hook | Hooks get no `context_window` data |
+
+### 2.2 Decision: `--settings` with a wrapper that chains the user's command
+
+- Rusterm adds `--settings <json>` to a Claude launch. The JSON has one key: `statusLine` with `type: "command"` and the command `rusterm statusline-tap`. No file in `~/.claude` or in a project is written or changed.
+- Rush adds the argument, like it adds `--append-system-prompt` for the brief today: Rusterm puts the JSON in the environment variable `RUSTERM_CLAUDE_SETTINGS` of the tab, and Rush passes it as one `--settings` argument to a supported Claude launch. It follows the same rules as the brief (profiles, resumed conversation, no change for `claude --version` or `claude mcp`) and the same switch. This needs a change in Rush, to be paired with rush 0.8.0 (#207, #214). Without it nothing is connected, and the fallback still works.
+- Rush does not add it when the command line already has `--settings`: the user's choice wins, and that tab uses the fallback.
+- A tab whose shell is not Rush (zsh fallback) has no argument. It uses the fallback. No shim and no change of `PATH` is made for this.
+- `rusterm statusline-tap` does three things in this order, and never fails the status line:
+  1. Reads stdin (at most 1 MiB) into memory.
+  2. Writes the record (section 3) to the runtime folder of Rusterm with a temporary file and a rename. Any error here is ignored.
+  3. Finds the user's own command and runs it with the same stdin, the same environment and the same working directory, and passes its stdout, stderr and exit code on unchanged.
+- **Finding the user's command.** It is the `statusLine` that Claude would have used without the argument: the first of local project settings (`.claude/settings.local.json`), shared project settings (`.claude/settings.json`) and user settings (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`) that has one, in the folder `workspace.project_dir` of the input. Only the `command` string is read. A `statusLine` of managed settings is not seen: managed settings are above `--settings`, so Claude runs that command itself and Rusterm gets no data, which is the same as no connection.
+- **No user command.** The wrapper prints nothing and exits 0. The screen of Claude must show no status line, as before. A run on 2026-12-22 with a command that printed nothing showed no status line text; the test with the stand-in `claude` checks it again.
+- **The user's command is slow, fails or is missing.** The record is written before the command starts, so Rusterm still has the data. A slow command is cancelled by Claude on the next update, the same as without the wrapper (the wrapper passes the signal on to its child). A failing command gives its exit code and output. A missing command gives the error that the shell gives. The wrapper adds no text of its own.
+- **Refresh interval.** `refreshInterval` of the user's own `statusLine` is lost, because the key `statusLine` is replaced as a whole. The wrapper copies `padding` and `refreshInterval` of the user's setting into the JSON that Rusterm builds, if the user has them, so the look does not change. Rusterm builds the JSON when the tab starts, so a later change of the user's setting is seen by the next tab.
+
+### 2.3 The integration switch
+
+The switch "Rusterm Skills and Startup Text" (#203) controls this too, with the same rule: it acts on tabs opened afterwards. Off means a plain terminal: no `RUSTERM_CLAUDE_SETTINGS`, no `--settings`, so nothing is connected to the status line. Old records are not read when the switch is off for that tab.
+
+Whether the fallback still shows when the switch is Off: **proposed: yes.** It changes nothing in Claude, and it reads the same conversation file as the session name and the resume list already do. Its data is only a token count. The artboard shows this case, and the owner decides (section 8).
+
+## 3. How the data reaches the right tab
+
+- Record file: `<runtime folder of the channel>/context/<tab id>.json`, written by the wrapper (the folder of the channel is the one of the control socket, so the normal and the Preview app stay apart). `<tab id>` is `RUSTERM_TAB_ID`, which is set once per tab and stays when the tab is restored. If the variable is missing, nothing is written.
+- The record keeps only: `session_id`, `used_percentage` (number or null), `total_input_tokens`, `model` (display name), and `written_at` (seconds). No `cwd`, no path of the transcript, no cost, no text of the conversation. Fields that are not numbers or short strings are dropped. The file is at most 4 KiB.
+- The app reads the record on the thread that already reads Claude session files (`src/claude_scan.rs` for tabs of `rustermd`, the live thread for the others), never on the UI thread. A file that is missing, larger than the limit, not JSON or not complete is ignored and changes nothing else. A rename makes a half-written record impossible, and a record read twice gives the same result.
+- **Match.** The record is used only when `session_id` equals the conversation id that Rusterm found for the tab (`ClaudeSessionInfo`, `src/claude_session.rs`) and the tab runs Claude now. So a record of an older conversation, of another tab or of a program that ended is never shown.
+- **Moved tab, resumed conversation.** The tab id does not change, so the record follows the tab. A resumed conversation has the same session id, and Claude runs the command once at the start, so the record is fresh. Until the first answer the percentage is `null`: the Inspector shows tokens only if there are any, else no row.
+- **`/clear`.** Claude starts a new conversation with a new `session_id` and runs the command. The old record no longer matches, so it goes away at once. The percentage of the new conversation is `null` until its first answer.
+- **Compaction.** After `/compact` the percentage is `null` or small until the next answer (docs). The value shown is the last non-null one only while the session id is the same and the new record has not replaced it; a `null` record clears the percentage, so a value from before the compaction is not shown as present.
+- **Old values.** The record is removed or ignored when the Claude program of the tab ends, or when another conversation starts in the tab. No timer is used: a record of a running, idle session stays correct, because the context does not change while Claude waits.
+
+## 4. What is kept
+
+Only the percentage, the token count, the model name and the time of the record, in the record file and in memory. Nothing of this goes into the saved tab state, into the logs or into a message to another program. The record file is removed when the tab closes and when the app starts (stale files). The fallback keeps the token count in memory only.
+
+## 5. Behaviour (from #209, made exact)
+
+| Case | Inspector | Tab list |
+|---|---|---|
+| Record with a percentage | Row "Context", percentage with a bar, and the model name | Mark when the percentage is at or above the limit (section 6) |
+| Percentage is `null`, tokens from the status line or from the fallback | Row "Context" with the token count (for example "148k tokens") and the model name if known. No bar, no percentage | No mark: without a limit nothing is "nearly full" |
+| No record, no fallback data | No row. No guess | No mark |
+| The program is not Claude, or has ended | No row | No mark |
+| Switch Off | Fallback only: tokens, no percentage, no model name | No mark |
+| Subagent answers | No change: the fallback skips `isSidechain` records, and the status line gives the main conversation | No change |
+| Broken, half-written or very large file or message | Ignored. The last good value stays until the match rule of section 3 removes it | Same |
+
+The fallback reads the last 256 KiB of the conversation file at most (the limit that `JSONL_TAIL_WINDOW_BYTES` already sets), only when the Inspector or the tab list needs the value, at most once in 2 seconds for each tab, and on the thread of section 3. With both sources, the status line wins while its record matches.
+
+## 6. The limit for "nearly full": proposal
+
+**Proposal: 80 %** of the percentage that Claude Code gives. Reason: since v2.1.336 the percentage counts against the auto-compact window, so 100 % is where Claude starts to compact. At 80 % there is room to finish a task or to run `/compact` yourself, and a mark that stays on for most of a long session would be noise. Only a real percentage is compared. A token count alone never marks a tab.
+
+The Inspector colors the bar the same way: normal below 80 %, the warning color from 80 %. The words say it too ("Nearly full"), because color alone is not enough. The owner decides the number with the artboards.
+
+## 7. Acceptance criteria and planned tests
+
+All tests use a stand-in for `claude` and made-up files. No test reads the real `~/.claude` (#183), and the folder of the conversation files is given as an argument.
+
+| Criterion (#209) | Test (planned name) | Level |
+|---|---|---|
+| Each point of "Behaviour" | `context_row_percentage`, `context_row_tokens_only`, `context_row_absent_without_data`, `tab_mark_at_limit_only`, `no_mark_for_tokens_only`, `ended_program_clears_value`, `new_conversation_clears_value`, `switch_off_shows_fallback_only`, `subagent_does_not_change_number` | unit and integration |
+| The user's command gets the same input, its output is unchanged | `tap_passes_stdin_stdout_exit_code`, `tap_user_command_slow_is_cancelled_with_its_parent`, `tap_user_command_fails`, `tap_user_command_missing`, `tap_without_user_command_prints_nothing`, `tap_precedence_local_project_user` | integration with a stand-in command |
+| Broken, half-written or very large input changes nothing else; no blocking of the UI thread | `record_broken_json_ignored`, `record_larger_than_limit_ignored`, `record_half_written_never_seen`, `reading_runs_off_the_ui_thread`, `transcript_tail_bounded` | unit and integration |
+| `--settings` reaches Claude only with the switch on | `settings_argument_on_off`, `user_settings_flag_kept`, `claude_version_unchanged`, `custom_profile_and_resume` (with Rush, paired with rush 0.8.0) | integration with the stand-in |
+| Record matches the tab | `record_of_other_session_ignored`, `clear_changes_session_id`, `resume_keeps_record_valid` | unit |
+| No conversation text is kept | `record_has_only_allowed_fields` | unit |
+| `docs/inspector.md` describes it | This file, linked from sections 1.1 and 8 of `docs/inspector.md` | review |
+
+## 8. Design and approval
+
+Artboards are on the Next page of the canvas "Rusterm Design" (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy): Inspector normal, nearly full, tokens only and no data; tab list marked and not marked; the case with the switch Off. The links are added here when the owner has approved them.
+
+Open points for the owner, with the proposal in each:
+
+1. The limit "nearly full": 80 % (section 6).
+2. With the switch Off the fallback (tokens only) still shows (section 2.3).
+3. The change in Rush: `--settings` from `RUSTERM_CLAUDE_SETTINGS`, paired with rush 0.8.0 (section 2.2).
+4. A tab with a user `--settings` argument, or with a shell that is not Rush, uses the fallback only.
+
+## 9. Not in scope
+
+Codex and agy, cost, rate limits (#209). Related: #63.

@@ -437,7 +437,7 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 
 - Profiles and the sign-in method (PR #66). The Overview bottom row in #63 that holds the profile, the sign-in method and Auto-Ask is left out until #66 is merged.
 - Reading agent transcripts.
-- Model and context usage (Claude Code and agy status line command, later).
+- Model and context usage of agy. Claude Code is planned in [context-usage.md](context-usage.md) (#209).
 - Full diff, the conversation, host-wide CPU or rush statistics.
 - Stopping a process from the Inspector (#64).
 - Creating, merging or commenting on a pull request (#65).
