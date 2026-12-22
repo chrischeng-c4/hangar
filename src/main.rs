@@ -245,6 +245,11 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
     if let Begin::End(code) = begun {
         return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
     }
+    // The rush of the app is taken now: a later update of the app must not change
+    // what the tabs of this window run. The tabs report an error themselves.
+    if !sample && !smoke {
+        let _ = rusterm::terminal::default_shell();
+    }
     let pty_socket = default_pty_socket_path();
     let mut config = HostConfig::new(options).with_left_option_as_meta();
     for font in rusterm::fonts() {

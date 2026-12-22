@@ -1086,7 +1086,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
             let id = session.live;
             if let (Some(shell), Some(id), false) = (fallback, id, session.fallback_dismissed) {
                 let message = format!(
-                    "rush was not found at ~/.local/bin/rush or on PATH. This tab uses {}.",
+                    "rush was not found in the app, at ~/.local/bin/rush or on PATH. This tab uses {}.",
                     shell.display()
                 );
                 let banner = BannerView::new("shell-fallback", &message)

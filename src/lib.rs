@@ -10,6 +10,7 @@
 use crate::claude_session::ClaudeSessionInfo;
 use crate::names::{APP, CLI, DAEMON};
 use crate::strip::StripController;
+mod app_rush;
 pub mod auth;
 use crate::tab_id::TabRef;
 pub mod auto_nudge;

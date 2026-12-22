@@ -1,0 +1,4 @@
+Creative Commons Zero v1.0 Universal (CC0-1.0)
+
+{copyright} dedicated this work to the public domain. The full legal code is at
+https://creativecommons.org/publicdomain/zero/1.0/legalcode

@@ -6,7 +6,8 @@
 
 | 內容 | 路徑 |
 |---|---|
-| `shims/`（`rush-agent`、`sh`、`bash`、`zsh`，指向目前的 `rush`） | `~/Library/Application Support/rusterm/rush/shims` |
+| `shims/`（`rush-agent`、`rush`、`sh`、`bash`、`zsh`，指向目前的 `rush`） | `~/Library/Application Support/rusterm/rush/shims` |
+| `bin/`（App 內附 rush 的穩定副本，分頁與 daemon 執行的程式；見 [bundled-rush.md](bundled-rush.md)） | `~/Library/Application Support/rusterm/rush/bin` |
 | `rush --daemon` 目錄（`rpc.sock`、`rpc.fifo`、`daemon.lock` 等） | `~/Library/Application Support/rusterm/rush` |
 
 macOS 的 Unix socket 路徑上限是 104 bytes（含結尾的 NUL）。`<daemon 目錄>/rpc.sock` 超過上限時（家目錄路徑很長），只有 daemon 目錄改用 `~/.rusterm/rush`；`shims/` 不動。`rush --daemon` 只有一個 `--dir`，所以 socket 不能單獨搬走。兩者權限都是 `0700`。
