@@ -139,6 +139,10 @@ pub trait SessionTransport: Send + Sync {
     /// kept current where that costs something.
     fn set_shown(&self, shown: bool);
 
+    /// Makes [`Self::user_input_seq`] and [`Self::program_status`] those of
+    /// this moment. It may wait, so the thread that draws does not call it.
+    fn sync_state(&self) -> io::Result<()>;
+
     /// False while the screen is one from before the session was hidden, and
     /// changed since. A click must not act on it.
     fn is_current(&self) -> bool;
@@ -290,6 +294,10 @@ impl SessionTransport for InProcessTransport {
     }
 
     fn set_shown(&self, _shown: bool) {}
+
+    fn sync_state(&self) -> io::Result<()> {
+        Ok(())
+    }
 
     fn is_current(&self) -> bool {
         true

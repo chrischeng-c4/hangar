@@ -290,6 +290,7 @@ impl Sessions {
             })
             .ok()?;
             let sub_readers = Arc::clone(&readers);
+            let heard = readers.heard();
             let sub_woken = woken.clone();
             let sub_telemetry = telemetry.clone();
             let sub_notices = Arc::clone(&auto_nudge_notices);
@@ -320,7 +321,7 @@ impl Sessions {
                         }
                         let _ = sub_woken.send(session_id);
                     }
-                    DaemonPush::Shutdown => {}
+                    DaemonPush::Shutdown => heard.end(),
                 })
                 .ok()?;
             Some(DaemonRuntime {

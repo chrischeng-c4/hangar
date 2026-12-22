@@ -1044,8 +1044,6 @@ impl Live {
         let changed = self.shown.borrow().snapshot.size != before;
         if changed {
             let mut shown = self.shown.borrow_mut();
-            shown.selection = None;
-            shown.gesture = None;
             shown.redraw();
         }
         changed
@@ -3064,6 +3062,9 @@ mod tests {
         }
         fn set_shown(&self, shown: bool) {
             self.inner.set_shown(shown);
+        }
+        fn sync_state(&self) -> std::io::Result<()> {
+            self.inner.sync_state()
         }
         fn is_current(&self) -> bool {
             self.inner.is_current()

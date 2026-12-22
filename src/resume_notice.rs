@@ -286,6 +286,10 @@ impl Press {
                 Err(state) => Outcome::Refused(state),
             }
         } else {
+            // This is not the thread that draws, so it may ask.
+            if let Some(transport) = &self.transport {
+                let _ = transport.sync_state();
+            }
             let seq = self.transport.as_ref().map_or(0, |t| t.user_input_seq());
             match (self.click.line(), self.transport) {
                 (Err(state), _) => Outcome::Refused(state),
@@ -311,7 +315,7 @@ impl Press {
 
 impl Line {
     fn type_for(self, tab_id: &str) -> Outcome {
-        if self.transport.user_input_seq() != self.seq {
+        if !crate::resume_once::untouched(self.transport.as_ref(), self.seq) {
             return Outcome::NotTyped;
         }
         let Some(new) = self.typed.reserve(&self.end, tab_id) else {

@@ -83,7 +83,7 @@ Each tab has one queue for everything that changes it: keys, pastes, mouse repor
 
 **Closing a tab** removes what is still in its queue, ends a write that waits, and then closes the tab in `rustermd`. **`rustermd` gone**: the queue fails, and further input is refused. A key does nothing then, and a control command answers `failed to write to terminal: …`, as today.
 
-**The resume guard** compares the count of user input before and after its check, and types only when it did not change. In the window this count includes the keys that are in the queue, so a key that `rustermd` has not confirmed yet also stops the guard. The line that the guard types at an empty prompt goes through the same queue, behind those keys.
+**The resume guard** asks `rustermd` for this count on a worker right before it types, so it also sees keys of another client that no read has brought yet. Without an answer it does not type. If the window was busy and the answer is older than 250 ms, it asks again. It compares the count of user input before and after its check, and types only when it did not change. In the window this count includes the keys that are in the queue, so a key that `rustermd` has not confirmed yet also stops the guard. The line that the guard types at an empty prompt goes through the same queue, behind those keys.
 
 ## Control commands (third pull request)
 

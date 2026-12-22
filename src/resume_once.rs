@@ -4,12 +4,15 @@
 
 use crate::names::CLI;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::claude_session::{is_valid_session_id, ClaudeSessionInfo};
 use crate::profiles::{Binding, DEFAULT};
 use crate::resume_guard::{Answer, Free, Guard, Places, Why, WATCH};
 use crate::resume_notice::State;
 use crate::sessions::Sessions;
+use crate::transport::SessionTransport;
 use crate::{Program, Rusterm, Session, Status};
 
 /// A tab whose conversation is asked about off the thread that draws.
@@ -20,10 +23,16 @@ pub(crate) struct Pending {
     pub places: Places,
     /// What the user had typed into the shell by then.
     pub input_seq: u64,
+    pub transport: Arc<dyn SessionTransport>,
+    /// When it was last asked whether that is still so, and the answer.
+    pub untouched: Option<(Instant, bool)>,
     /// The saved id of the tab then. Another one later is another Claude.
     pub seen: Option<String>,
     pub look: Look,
 }
+
+/// How old the answer to [`untouched`] may be when the line is typed.
+const FRESH: Duration = Duration::from_millis(250);
 
 /// What is left to ask.
 pub(crate) enum Look {
@@ -116,12 +125,32 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
     ready
 }
 
+/// Whether nobody has typed into the tab since `seq`. The holder of the
+/// terminal is asked, and without its answer it is `false`. May wait.
+pub(crate) fn untouched(transport: &dyn SessionTransport, seq: u64) -> bool {
+    transport.sync_state().is_ok() && transport.user_input_seq() == seq
+}
+
+/// Asks for each tab, right before its line may be typed.
+fn ask_untouched(found: &mut [(Pending, Found)]) {
+    for (wait, found) in found {
+        if matches!(found, Found::Free { .. }) {
+            let same = untouched(wait.transport.as_ref(), wait.input_seq);
+            wait.untouched = Some((Instant::now(), same));
+        }
+    }
+}
+
 /// Runs [`look`] off this thread, and hands what it found on.
 pub(crate) fn watch(
     pending: Vec<Pending>,
     done: impl FnOnce(Vec<(Pending, Found)>) + Send + 'static,
 ) {
-    std::thread::spawn(move || done(look(pending)));
+    std::thread::spawn(move || {
+        let mut found = look(pending);
+        ask_untouched(&mut found);
+        done(found);
+    });
 }
 
 /// The saved id and the waiting id of `tab`, as far as they are safe.
@@ -292,6 +321,18 @@ impl Rusterm {
     /// Types what was found free, into a tab that the user has not used since.
     /// The others keep their id.
     pub(crate) fn resume_confirmed(&mut self, found: Vec<(Pending, Found)>, sessions: &Sessions) {
+        // The window was busy meanwhile: what was asked is too old to type on.
+        let (old, found): (Vec<_>, Vec<_>) = found.into_iter().partition(|(wait, _)| {
+            wait.untouched
+                .is_some_and(|(asked, same)| same && asked.elapsed() > FRESH)
+        });
+        if let Some(tx) = self.resume_tx.clone().filter(|_| !old.is_empty()) {
+            std::thread::spawn(move || {
+                let mut old = old;
+                ask_untouched(&mut old);
+                tx.send(old);
+            });
+        }
         for (wait, found) in found {
             let elsewhere = |end: &str| {
                 self.profiles.iter().flat_map(|p| &p.workspaces).any(|w| {
@@ -324,7 +365,8 @@ impl Rusterm {
                 }
                 continue;
             }
-            let used = live.transport().user_input_seq() != wait.input_seq
+            let used = wait.untouched.is_some_and(|(_, same)| !same)
+                || live.transport().user_input_seq() != wait.input_seq
                 || live.exit().is_some()
                 || live.claude_session().is_some();
             match found {

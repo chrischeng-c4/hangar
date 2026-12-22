@@ -192,6 +192,23 @@ struct Shared {
     asked: AtomicU64,
     /// The last question failed because `rustermd` is gone.
     lost: AtomicBool,
+    /// It said that it ends, or its messages ended. It does not come back.
+    ended: AtomicBool,
+}
+
+/// Dropped with the thread that hears the messages of `rustermd`.
+pub(crate) struct Heard(Arc<Shared>);
+
+impl Heard {
+    pub(crate) fn end(&self) {
+        self.0.ended.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Heard {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 /// The threads that read the tabs of one window. They end with it, and are not
@@ -219,6 +236,7 @@ impl Readers {
                 changed: Condvar::new(),
                 asked: AtomicU64::new(0),
                 lost: AtomicBool::new(false),
+                ended: AtomicBool::new(false),
             }),
         });
         let wake: Arc<dyn Fn(SessionId) + Send + Sync> = Arc::new(wake);
@@ -246,7 +264,11 @@ impl Readers {
     }
 
     pub(crate) fn lost(&self) -> bool {
-        self.shared.lost.load(Ordering::Acquire)
+        self.shared.ended.load(Ordering::Acquire) || self.shared.lost.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn heard(&self) -> Heard {
+        Heard(Arc::clone(&self.shared))
     }
 
     fn show(&self, id: SessionId, shown: bool) {
@@ -322,6 +344,7 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, wake: &dyn Fn(Ses
 /// A tab of `rustermd` in the window. What is read comes from the mirror.
 pub(crate) struct WindowTransport {
     id: SessionId,
+    client: Arc<DaemonClient>,
     direct: Arc<DaemonSessionTransport>,
     mirror: Arc<Mirror>,
     readers: Arc<Readers>,
@@ -367,6 +390,7 @@ impl WindowTransport {
         readers.shared.changed.notify_all();
         Self {
             id: info.id,
+            client: Arc::clone(client),
             direct: Arc::new(direct),
             mirror,
             readers: Arc::clone(readers),
@@ -508,6 +532,14 @@ impl SessionTransport for WindowTransport {
         self.readers.show(self.id, shown);
     }
 
+    fn sync_state(&self) -> io::Result<()> {
+        let asked = self.readers.shared.asked.fetch_add(1, Ordering::AcqRel) + 1;
+        let turn = self.mirror.quiet_turn();
+        let reply = self.client.program_status(self.id)?;
+        self.mirror.take_state(asked, turn, reply);
+        Ok(())
+    }
+
     fn is_current(&self) -> bool {
         !self.mirror.old.load(Ordering::Acquire)
     }
@@ -561,6 +593,42 @@ mod tests {
         readers.mark(tab.id);
         until("the key of another", || tab.user_input_seq() == start + 2);
         server.shutdown();
+    }
+
+    /// No reader hears of the key of the other client here.
+    #[test]
+    fn the_guard_before_a_resume_sees_a_key_that_no_read_has_seen() {
+        let (server, client, _readers, tab) = attached("guard");
+        until("the first read", || lock(&tab.mirror.state).asked > 0);
+        let seq = tab.user_input_seq();
+        assert!(crate::resume_once::untouched(&tab, seq));
+        client.write_user(tab.id, b"b").unwrap();
+        assert_eq!(tab.user_input_seq(), seq, "read already");
+        assert!(!crate::resume_once::untouched(&tab, seq));
+        server.shutdown();
+    }
+
+    #[test]
+    fn the_guard_before_a_resume_refuses_without_an_answer() {
+        let (server, _client, _readers, tab) = attached("no-answer");
+        let seq = tab.user_input_seq();
+        server.shutdown();
+        assert!(!crate::resume_once::untouched(&tab, seq));
+    }
+
+    /// No tab changes here, so no reader asks and finds out.
+    #[test]
+    fn the_end_of_rustermd_is_known_without_a_question() {
+        let (server, client, readers, tab) = attached("end");
+        until("the first read", || lock(&tab.mirror.state).asked > 0);
+        let heard = readers.heard();
+        let subscription = client.subscribe(move |_| {
+            let _ = &heard;
+        });
+        assert!(!readers.lost());
+        server.shutdown();
+        until("the end", || readers.lost());
+        drop(subscription);
     }
 
     #[test]

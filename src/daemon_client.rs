@@ -1224,6 +1224,10 @@ impl SessionTransport for DaemonSessionTransport {
 
     fn set_shown(&self, _shown: bool) {}
 
+    fn sync_state(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     fn is_current(&self) -> bool {
         true
     }
