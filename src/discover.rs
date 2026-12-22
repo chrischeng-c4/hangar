@@ -1,6 +1,7 @@
 //! Zero-spawn workspace structure discovery and sibling git worktree helpers.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -165,6 +166,64 @@ impl WorktreeLayout {
     }
 }
 
+/// The name of the folder above, for a folder that is named `main`.
+fn above_main(folder: &Path) -> Option<&OsStr> {
+    (folder.file_name()? == "main").then(|| folder.parent()?.file_name())?
+}
+
+/// The name of a workspace on `folder` that the user gave none
+/// (`docs/worktree-layout.md`). It reads only the path.
+pub fn default_name(folder: Option<&Path>) -> String {
+    let name = folder.map_or_else(String::new, |folder| {
+        above_main(folder)
+            .or(folder.file_name())
+            .unwrap_or(folder.as_os_str())
+            .to_string_lossy()
+            .replace(char::is_control, "?")
+    });
+    if name.is_empty() {
+        "~".to_owned()
+    } else {
+        name
+    }
+}
+
+/// The layout that a new workspace on `folder` starts with: that of its main
+/// checkout, which it looks for on the disk.
+pub fn default_layout(folder: &Path) -> WorktreeLayout {
+    match main_checkout(folder) {
+        Ok(main) => layout_of_main(&main),
+        Err(_) => layout_of_main(folder),
+    }
+}
+
+/// [`default_layout`] for a folder that is its own main checkout. It reads
+/// only the path.
+pub(crate) fn layout_of_main(main: &Path) -> WorktreeLayout {
+    match above_main(main) {
+        Some(_) => WorktreeLayout::Alongside,
+        None => WorktreeLayout::Grouped,
+    }
+}
+
+/// The main checkout of the repository that holds `folder`. For a worktree of
+/// a bare repository it is that worktree.
+fn main_checkout(folder: &Path) -> Result<PathBuf, String> {
+    let canon_input = fs::canonicalize(folder).map_err(|err| {
+        format!(
+            "repository path {} is not accessible: {err}",
+            folder.display()
+        )
+    })?;
+    let checkout_root = find_checkout_root(&canon_input)
+        .ok_or_else(|| format!("{} is not inside a git repository", canon_input.display()))?;
+    match resolve_repo_dirs(&checkout_root) {
+        Some((Some(main), _)) => Ok(main),
+        Some((None, _)) => Ok(checkout_root),
+        None => Err(format!("{} is not a git repository", canon_input.display())),
+    }
+}
+
 /// The preview and creation paths must agree even from a linked checkout.
 pub fn worktree_target(
     repo_root: &Path,
@@ -172,22 +231,7 @@ pub fn worktree_target(
     layout: WorktreeLayout,
 ) -> Result<(PathBuf, PathBuf), String> {
     validate_worktree_name(name)?;
-    let canon_input = fs::canonicalize(repo_root).map_err(|err| {
-        format!(
-            "repository path {} is not accessible: {err}",
-            repo_root.display()
-        )
-    })?;
-    let checkout_root = find_checkout_root(&canon_input)
-        .ok_or_else(|| format!("{} is not inside a git repository", canon_input.display()))?;
-    let base_repo = match resolve_repo_dirs(&checkout_root) {
-        Some((Some(main), _)) => main,
-        Some((None, _)) => checkout_root,
-        None => {
-            return Err(format!("{} is not a git repository", canon_input.display()));
-        }
-    };
-
+    let base_repo = main_checkout(repo_root)?;
     let parent = base_repo
         .parent()
         .ok_or_else(|| format!("repository {} has no parent directory", base_repo.display()))?;

@@ -512,6 +512,21 @@ fn alongside_puts_the_worktree_beside_the_main_checkout() {
 }
 
 #[test]
+fn alongside_from_a_linked_worktree_goes_beside_the_main_checkout() {
+    let world = World::new();
+    let other = world.dir.join("elsewhere/other");
+    let path = other.to_str().unwrap();
+    git(&world.main, &["worktree", "add", "-q", "-b", "other", path]);
+    let ws = workspace("ws", &world.main, "alongside");
+    world.app.set(|s| s.workspaces = vec![ws]);
+    let mut env = world.env();
+    env.cwd = other;
+    let done = new_work::run(&request("fix"), &env).expect("started");
+    assert_eq!(done.repository, world.main);
+    assert_eq!(done.worktree, world.dir.join("repo/fix"));
+}
+
+#[test]
 fn from_a_linked_worktree_the_main_repository_is_used() {
     let world = World::new();
     let other = world.dir.join("repo/main-wt/other");

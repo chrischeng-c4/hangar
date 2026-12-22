@@ -6,6 +6,8 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::discover::{self, WorktreeLayout};
+
 /// The most folders that are listed.
 const ROWS: usize = 50;
 
@@ -96,10 +98,13 @@ pub(crate) enum Answer {
     Listed {
         text: String,
         rows: Vec<Row>,
+        /// What a new workspace on the folder starts with.
+        layout: WorktreeLayout,
     },
     Checked {
         text: String,
-        folder: Result<PathBuf, &'static str>,
+        /// The folder, and what a new workspace on it starts with.
+        folder: Result<(PathBuf, WorktreeLayout), &'static str>,
     },
     Picked(PathBuf),
 }
@@ -110,7 +115,10 @@ pub(crate) const FOLDER_FIELD: &str = "workspace-folder";
 /// The open "New workspace" or "Workspace settings" dialog.
 #[derive(Default)]
 pub(crate) struct Form {
-    pub layout: crate::discover::WorktreeLayout,
+    /// The layout, once the user has chosen it (or pre-filled in Edit mode).
+    pub layout: Option<WorktreeLayout>,
+    /// The layout that the last answer about the folder gave.
+    pub default_layout: WorktreeLayout,
     /// `None` when creating a new workspace, `Some(index)` when editing an
     /// existing workspace's settings.
     pub editing: Option<usize>,
@@ -144,9 +152,11 @@ impl Form {
         index: usize,
         folder: String,
         name: String,
+        layout: WorktreeLayout,
         return_focus_to: Option<String>,
     ) -> Self {
         Self {
+            layout: Some(layout),
             editing: Some(index),
             folder,
             name: Some(name),
@@ -174,7 +184,8 @@ impl Form {
     }
 
     /// The folders for the text that is in the field arrived.
-    pub fn list_arrived(&mut self, rows: Vec<Row>) {
+    pub fn list_arrived(&mut self, rows: Vec<Row>, layout: WorktreeLayout) {
+        self.default_layout = layout;
         self.rows = rows;
         self.rows_for.clone_from(&self.folder);
         self.chosen = None;
@@ -210,13 +221,19 @@ impl Form {
             .then(|| self.rows[self.chosen.unwrap_or(0)].path.clone())
     }
 
-    /// What the Name field shows: the last part of the folder until the user
-    /// writes a name.
+    /// The layout of the workspace, and the choice that is shown.
+    pub fn layout(&self) -> WorktreeLayout {
+        self.layout.unwrap_or(self.default_layout)
+    }
+
+    /// What the Name field shows: the name that the folder gives until the
+    /// user writes one.
     pub fn name_shown(&self, home: Option<&Path>) -> String {
         match &self.name {
             Some(name) => name.clone(),
-            None => expanded(&self.folder, home)
-                .map_or_else(String::new, |path| last_part(&without_dots(&path))),
+            None => expanded(&self.folder, home).map_or_else(String::new, |path| {
+                discover::default_name(Some(&without_dots(&path)))
+            }),
         }
     }
 
@@ -224,16 +241,9 @@ impl Form {
     pub fn name_for(&self, folder: &Path) -> String {
         match self.name.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => name.replace(char::is_control, "?"),
-            _ => last_part(folder),
+            _ => discover::default_name(Some(folder)),
         }
     }
-}
-
-fn last_part(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .replace(char::is_control, "?")
 }
 
 /// `path` with each `..` taken out along with the part before it. It reads
@@ -329,6 +339,24 @@ pub(crate) fn matching(text: &str, home: Option<&Path>) -> Vec<Row> {
         .collect()
 }
 
+/// The layout that a new workspace on the folder that `text` names starts
+/// with. A guarded folder is not looked into: the user may still be typing.
+pub(crate) fn layout_for(text: &str, home: Option<&Path>) -> WorktreeLayout {
+    let Some(folder) = expanded(text, home) else {
+        return WorktreeLayout::default();
+    };
+    let real = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+    let guarded = |path: &Path| guarded_depth(path, home);
+    // Where a link leads is not what the user typed.
+    let closed = guarded(&real).is_some()
+        && guarded(&folder).is_none_or(|(depth, name)| depth == 1 || name == "library");
+    if closed {
+        discover::layout_of_main(&folder)
+    } else {
+        discover::default_layout(&folder)
+    }
+}
+
 /// Whether the folder behind `entry` gets the git mark. `None` when there is
 /// no folder behind it. The type that the listing gave is used, so that only
 /// a link is followed, and a guarded folder is not looked into.
@@ -412,8 +440,29 @@ mod tests {
 
     #[test]
     fn a_name_is_the_last_part_of_a_folder() {
-        assert_eq!(last_part(Path::new("/a/b/")), "b");
-        assert_eq!(last_part(Path::new("/")), "/");
+        let name = |path| Form::default().name_for(Path::new(path));
+        assert_eq!(name("/a/b/"), "b");
+        assert_eq!(name("/"), "/");
+    }
+
+    #[test]
+    fn no_layout_looks_into_a_protected_folder_of_the_home() {
+        let home = home(
+            "layout",
+            &["repo/main/.git/worktrees/w", "Documents/deep", "plain"],
+        );
+        let gitdir = home.join("repo/main/.git/worktrees/w");
+        for folder in ["Documents", "Documents/deep", "plain"] {
+            let link = format!("gitdir: {}\n", gitdir.display());
+            std::fs::write(home.join(folder).join(".git"), link).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join("Documents/deep"), home.join("link")).unwrap();
+        let layouts = ["~/plain", "~/Documents", "~/Documents/deep", "~/link"]
+            .map(|text| layout_for(text, Some(&home)));
+        std::fs::remove_dir_all(&home).unwrap();
+        use WorktreeLayout::{Alongside, Grouped};
+        // The folder in it is one that the user chose to look into.
+        assert_eq!(layouts, [Alongside, Grouped, Alongside, Grouped]);
     }
 
     #[test]
@@ -443,6 +492,7 @@ mod tests {
                     git: false,
                 })
                 .collect(),
+            WorktreeLayout::Grouped,
         );
         form
     }
@@ -499,7 +549,7 @@ mod tests {
     fn a_new_list_has_no_chosen_row() {
         let mut form = listed("/a", &["/ab", "/ac"]);
         form.choose(false);
-        form.list_arrived(Vec::new());
+        form.list_arrived(Vec::new(), WorktreeLayout::Grouped);
         assert_eq!(form.chosen(), None);
     }
 

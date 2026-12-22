@@ -1769,3 +1769,164 @@ fn quick_tab_picker_covers_plain_folder_existing_row_and_worktree_errors() {
     window.press("quick-tab-row-0");
     assert!(!window.has("quick-tab-picker-dialog"));
 }
+
+/// The choice of "Worktree location" that is on.
+fn layout(window: &Window) -> &'static str {
+    let dom = window.runtime().dom();
+    let on = |id: &str| {
+        let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
+        dom.get(node).unwrap().is_checked() == Some(true)
+    };
+    match (on("ws-grouped"), on("ws-alongside")) {
+        (true, false) => "grouped",
+        (false, true) => "alongside",
+        both => panic!("not one choice: {both:?}"),
+    }
+}
+
+/// `<scratch>/shop/main`, a repository, with the linked worktree
+/// `<scratch>/shop/linked`, and the repository `<scratch>/plain`.
+fn shop(test: &str) -> Scratch {
+    let scratch = Scratch::new(test);
+    let main = scratch.0.join("shop/main");
+    init_git_repo(&main, "main");
+    let added = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(&main)
+        .args(["worktree", "add", "-q", "-b", "linked", "../linked"])
+        .status()
+        .unwrap();
+    assert!(added.success());
+    init_git_repo(&scratch.0.join("plain"), "main");
+    scratch
+}
+
+/// The window with the dialog, which keeps its workspaces in `file`.
+fn keeping_dialog(file: &Path) -> Window {
+    let mut window = Window::keeping(
+        || {
+            Ok(rusterm::Launch {
+                options: sh(WHERE),
+                fallback: false,
+            })
+        },
+        file.to_path_buf(),
+    );
+    window.see("in:;");
+    window.press("new-workspace");
+    window
+}
+
+#[test]
+fn a_folder_named_main_gives_the_repo_name_and_alongside() {
+    let scratch = shop("main-shown");
+    let file = scratch.0.join("workspaces.json");
+    let mut window = keeping_dialog(&file);
+    assert_eq!(layout(&window), "grouped");
+    window.type_text(&at(&scratch, "shop/main"));
+    window.draw();
+    assert_eq!(value(&window, NAME), "shop");
+    window.wait("Alongside", |w| layout(w) == "alongside");
+
+    // It follows the folder until the user chooses.
+    retype(&mut window, &at(&scratch, "plain"));
+    assert_eq!(value(&window, NAME), "plain");
+    window.wait("Grouped", |w| layout(w) == "grouped");
+    retype(&mut window, &at(&scratch, "shop/linked"));
+    assert_eq!(value(&window, NAME), "linked");
+    window.wait("Alongside for a linked worktree", |w| {
+        layout(w) == "alongside"
+    });
+
+    retype(&mut window, &at(&scratch, "shop/main"));
+    window.enter();
+    window.wait("the workspace", |w| w.has("workspace-1"));
+    assert_eq!(window.name("workspace-1"), "shop");
+    wait_saved_json(&file, "the name and the layout", |v| {
+        v["workspaces"][1]["name"] == "shop" && v["workspaces"][1]["worktree_layout"] == "alongside"
+    });
+}
+
+#[test]
+fn a_layout_that_the_user_chose_stays_when_the_folder_changes() {
+    let scratch = shop("main-chosen");
+    let file = scratch.0.join("workspaces.json");
+    let mut window = keeping_dialog(&file);
+    window.type_text(&at(&scratch, "shop/linked"));
+    window.wait("Alongside", |w| layout(w) == "alongside");
+    // The choice that is on takes no press, so this is the one to choose.
+    window.press("ws-grouped");
+    click(&mut window, FOLDER);
+    retype(&mut window, &at(&scratch, "shop/main"));
+    wait_for_rows(&mut window, &[at(&scratch, "shop/main")]);
+    assert_eq!(layout(&window), "grouped");
+    window.enter();
+    window.wait("the workspace", |w| w.has("workspace-1"));
+    assert_eq!(window.name("workspace-1"), "shop");
+    wait_saved_json(&file, "the chosen layout", |v| {
+        v["workspaces"][1]["name"] == "shop" && v["workspaces"][1]["worktree_layout"] == "grouped"
+    });
+}
+
+#[test]
+fn create_gives_the_right_layout_before_the_folders_are_listed() {
+    let scratch = shop("main-fast");
+    let gate = Gate::holding(Reading::List);
+    let mut window = gate.window();
+    window.type_text(&at(&scratch, "shop/linked"));
+    window.enter();
+    window.wait("the workspace", |w| w.has("workspace-1"));
+    window.press("rename-workspace");
+    assert!(window.has(SETTINGS_DIALOG));
+    assert_eq!(layout(&window), "alongside");
+    gate.open(Reading::List);
+}
+
+#[test]
+fn settings_keep_the_layout_and_a_cleared_name_takes_the_repo_name() {
+    let scratch = shop("main-settings");
+    let file = scratch.0.join("workspaces.json");
+    let mut window = keeping_dialog(&file);
+    window.type_text(&at(&scratch, "plain"));
+    window.enter();
+    window.wait("the workspace", |w| w.has("workspace-1"));
+
+    window.press("rename-workspace");
+    retype(&mut window, &at(&scratch, "shop/main"));
+    wait_for_rows(&mut window, &[at(&scratch, "shop/main")]);
+    assert_eq!(value(&window, NAME), "plain");
+    assert_eq!(layout(&window), "grouped");
+    click(&mut window, NAME);
+    retype(&mut window, "");
+    window.enter();
+    window.wait("the settings close", |w| !w.has(SETTINGS_DIALOG));
+    assert_eq!(window.name("workspace-1"), "shop");
+    wait_saved_json(&file, "the name, and the same layout", |v| {
+        v["workspaces"][1]["name"] == "shop" && v["workspaces"][1]["worktree_layout"] == "grouped"
+    });
+}
+
+#[test]
+fn the_picker_puts_a_worktree_where_the_command_does() {
+    for (choice, place) in [("grouped", "shop/main-wt"), ("alongside", "shop")] {
+        for start in ["shop/main", "shop/linked"] {
+            let scratch = shop("main-picker");
+            let mut window = open_dialog();
+            window.type_text(&at(&scratch, start));
+            wait_for_rows(&mut window, &[at(&scratch, start)]);
+            if layout(&window) != choice {
+                window.press(&format!("ws-{choice}"));
+            }
+            click(&mut window, &format!("{DIALOG}-confirm"));
+            window.wait("the workspace", |w| w.has("workspace-1"));
+            window.press("quick-open-tab");
+            click(&mut window, "quick-tab-worktree-input");
+            window.type_text("picked");
+            window.press("quick-tab-worktree-create");
+            window.wait("its shell", |w| w.has("session-1"));
+            let made = scratch.0.join(place).join("picked/.git");
+            assert!(made.exists(), "{choice} from {start}");
+        }
+    }
+}
