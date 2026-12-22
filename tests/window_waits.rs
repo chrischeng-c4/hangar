@@ -11,7 +11,8 @@ use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use rusterm::Launch;
 use support::slow_daemon::SlowDaemon;
 use support::{sh, PATIENCE};
-use surface_app::{Key, KeyPress, Modifiers};
+use surface::Rect;
+use surface_app::{Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -257,9 +258,9 @@ fn a_new_size_and_output_at_the_same_time_end_with_both() {
     });
 }
 
-#[test]
-fn a_click_does_not_run_what_a_tab_showed_before_it_was_hidden() {
-    let mut app = App::open("old-click");
+/// `click` does nothing while the shown screen of the tab is an old one.
+fn an_old_screen_ignores(tag: &str, click: impl FnOnce(&mut Harness)) {
+    let mut app = App::open(tag);
     app.direct.write_user(0, b"! echo ran-it\r").expect("write");
     let run = "bang-run-0-0";
     wait(&mut app.harness, "the button", |h| {
@@ -273,7 +274,7 @@ fn a_click_does_not_run_what_a_tab_showed_before_it_was_hidden() {
     app.daemon.hold(&["snapshot"], LATE);
     command(&mut app.harness, "[", true);
     assert!(app.harness.runtime().dom().by_id(run).is_some(), "old");
-    app.harness.runtime_mut().activate(run).expect("a press");
+    click(&mut app.harness);
     app.harness.draw();
     app.daemon.release();
     wait(&mut app.harness, "the current screen", |h| {
@@ -283,6 +284,51 @@ fn a_click_does_not_run_what_a_tab_showed_before_it_was_hidden() {
     let lines = app.direct.tail_lines(0, 200).expect("tail");
     let ran = lines.iter().any(|line| line.contains("got-echo ran-it"));
     assert!(!ran, "{lines:?}");
+}
+
+#[test]
+fn a_click_does_not_run_what_a_tab_showed_before_it_was_hidden() {
+    an_old_screen_ignores("old-click", |harness| {
+        harness
+            .runtime_mut()
+            .activate("bang-run-0-0")
+            .expect("a press");
+    });
+}
+
+#[test]
+fn a_command_click_does_not_run_what_a_tab_showed_before_it_was_hidden() {
+    an_old_screen_ignores("old-link", |harness| {
+        let at = second_row(harness);
+        command_click(harness, PointerPhase::Down, at);
+        command_click(harness, PointerPhase::Up, at);
+    });
+}
+
+/// A place in the second row. The cells of the harness are 8 by 16 pixels.
+fn second_row(harness: &Harness) -> (f32, f32) {
+    let dom = harness.runtime().dom();
+    let grid = dom.by_id("terminal-grid-0").expect("a grid");
+    let bounds = harness.runtime().computed().expect("a layout").nodes[grid.index()].bounds;
+    (bounds.x + 4. * 8. + 1., bounds.y + 17.)
+}
+
+fn command_click(harness: &mut Harness, phase: PointerPhase, position: (f32, f32)) {
+    harness
+        .runtime_mut()
+        .dispatch_pointer_input(PointerInput {
+            phase,
+            button: Some(PointerButton::Primary),
+            position,
+            bounds: Rect::default(),
+            modifiers: Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+            click_count: u32::from(phase == PointerPhase::Down) as _,
+        })
+        .expect("the pointer is taken");
+    harness.draw();
 }
 
 #[test]
