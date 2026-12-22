@@ -1,5 +1,6 @@
 # The names of the macOS channels, their install folders and their temporary names. Sourced by
-# bundle-app.sh, package-dmg.sh, create-signing-identity.sh and hive-preview. It only sets variables.
+# bundle-app.sh, package-dmg.sh, check-app.sh, check-dmg.sh, draft-release.sh,
+# create-signing-identity.sh and hive-preview. It only sets variables.
 # Every value here is one that another program or a user can see: a change is a change of the
 # installed names. tests/bundle_names.rs pins them.
 
@@ -38,6 +39,7 @@ NAMES_RUSH_TARGET_PREFIX="rush-for-"
 # Temporary files and folders. The templates are given to mktemp.
 NAMES_WORK_TMP="/tmp/rusterm-bundle.XXXXXX"
 NAMES_SIGNING_TMP="/tmp/rusterm-signing.XXXXXX"
+NAMES_CHECK_TMP="/tmp/rusterm-check.XXXXXX"
 NAMES_PROGRAM_TMP=".rusterm.tmp."
 NAMES_IMAGE_TMP=".rusterm-image.XXXXXXXX"
 NAMES_DMG_WORK="Rusterm.dmg"

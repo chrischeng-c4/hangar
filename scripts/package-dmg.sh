@@ -1,5 +1,11 @@
 #!/bin/bash
 # Package one signed channel. Never install, register or launch another copy.
+# Writes the .dmg and its .dmg.sha256.
+#
+# Environment:
+#   RUSTERM_DMG_DIR    The folder for the two files (default: target/release of this checkout)
+#   RUSTERM_DMG_WAIT   Seconds between two tries of a busy hdiutil (default: 5)
+#   RUSTERM_HDIUTIL    Another hdiutil (tests)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$root/scripts/names.sh"
@@ -41,15 +47,41 @@ assert_no_builder_path rush "$app/Contents/Helpers/rush" "${builder_paths[@]}" |
 /usr/bin/codesign --verify --deep --strict "$app"
 version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist")"
 arch="$(/usr/bin/lipo -archs "$exe" | tr ' ' '-')"
-output="$root/target/release/${name// /-}-$version-$arch.dmg"
-mkdir -p "$(dirname "$output")"
-work="$(mktemp -d "$root/target/release/$NAMES_IMAGE_TMP")"
+folder="${RUSTERM_DMG_DIR:-$root/target/release}"
+file="${name// /-}-$version-$arch.dmg"
+mkdir -p "$folder"
+folder="$(cd "$folder" && pwd)"
+hdiutil="${RUSTERM_HDIUTIL:-/usr/bin/hdiutil}"
+work="$(mktemp -d "$folder/$NAMES_IMAGE_TMP")"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/image"
 /usr/bin/ditto "$app" "$work/image/$name.app"
 ln -s /Applications "$work/image/Applications"
-/usr/bin/hdiutil create -fs HFS+ -format UDZO -volname "$name" \
-    -srcfolder "$work/image" "$work/$NAMES_DMG_WORK"
-/usr/bin/hdiutil verify "$work/$NAMES_DMG_WORK"
-mv -f "$work/$NAMES_DMG_WORK" "$output"
-/usr/bin/shasum -a 256 "$output"
+
+# On a build machine hdiutil can fail with "Resource busy" while another process looks at the new
+# volume. Only that error is tried again, five times in all.
+create_image() {
+    local attempt said
+    for attempt in 1 2 3 4 5; do
+        rm -f "$work/$NAMES_DMG_WORK"
+        if said="$("$hdiutil" create -fs HFS+ -format UDZO -volname "$name" \
+            -srcfolder "$work/image" "$work/$NAMES_DMG_WORK" 2>&1)"; then
+            echo "$said"
+            return 0
+        fi
+        echo "$said" >&2
+        [[ "$said" == *"Resource busy"* && "$attempt" -lt 5 ]] || return 1
+        echo "hdiutil is busy (try $attempt of 5)" >&2
+        sleep "${RUSTERM_DMG_WAIT:-5}"
+    done
+}
+create_image
+"$hdiutil" verify "$work/$NAMES_DMG_WORK"
+# The checksum names the file without its folder, so that it can be checked after a download.
+mv "$work/$NAMES_DMG_WORK" "$work/$file"
+(cd "$work" && /usr/bin/shasum -a 256 "$file") > "$work/$file.sha256"
+rm -f "$folder/$file.sha256"
+mv -f "$work/$file" "$folder/$file"
+mv -f "$work/$file.sha256" "$folder/$file.sha256"
+echo "$folder/$file"
+cat "$folder/$file.sha256"
