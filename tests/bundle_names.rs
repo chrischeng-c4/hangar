@@ -53,14 +53,6 @@ impl Scratch {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         path
     }
-
-    fn program(&self, relative: &str, text: &str) -> PathBuf {
-        let path = self.0.join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, text).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
 }
 
 impl Drop for Scratch {
