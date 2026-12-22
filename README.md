@@ -222,7 +222,7 @@ Rusterm 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，�
 
 ## Rush 加速與遙測面板
 
-當分頁使用 `rush` 作為 shell 時，rusterm 會自動在 `~/Library/Application Support/rusterm/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `RUSTERM_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
+當分頁使用 `rush` 作為 shell 時，rusterm 會自動在 `~/Library/Application Support/rusterm/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`rush`、`sh`、`bash`、`zsh`），並為每個分頁注入 `RUSTERM_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
 
 - 這些檔案不放在 `/tmp`：啟動分頁前和之後每 2 秒檢查一次，缺少或指向舊執行檔的 shim 會重建，沒回應的 daemon 會重啟。
 - shims 建不起來時，分頁照常啟動但不注入 `CLAUDE_CODE_SHELL_PREFIX` 與 shim `PATH`，原因寫到 stderr。
