@@ -446,18 +446,60 @@ fn a_rush_that_cannot_be_signed_leaves_the_installed_app_as_it_was() {
 }
 
 #[test]
-fn a_temporary_rush_of_a_run_that_was_stopped_is_removed() {
+fn temporary_files_of_a_run_that_was_stopped_are_removed() {
     let stand = Stand::new("leftover");
-    let helpers = stand.root.join("stage/Rusterm.app/Contents/Helpers");
-    fs::create_dir_all(&helpers).unwrap();
-    fs::write(helpers.join(".rush.tmp.1234"), "half a program").unwrap();
+    let contents = stand.root.join("stage/Rusterm.app/Contents");
+    // The folder, what is left there, and what is there after the next run.
+    let folders = [
+        ("Helpers", ".rush.tmp.1234", "rush"),
+        ("MacOS", ".rusterm.tmp.1234", "rusterm"),
+    ];
+    for (folder, left, _) in folders {
+        fs::create_dir_all(contents.join(folder)).unwrap();
+        fs::write(contents.join(folder).join(left), "half a program").unwrap();
+    }
+    let resources = contents.join("Resources");
+    fs::create_dir_all(&resources).unwrap();
+    fs::write(resources.join(".AppIcon.icns.tmp.1234"), "half an icon").unwrap();
     let (output, _) = stand.stage(None, true);
     ok(&output);
-    let names: Vec<_> = fs::read_dir(&helpers)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
+    let names = |folder: &Path| -> Vec<_> {
+        fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    for (folder, _, program) in folders {
+        assert_eq!(names(&contents.join(folder)), [program]);
+    }
+    let left: Vec<_> = names(&resources)
+        .into_iter()
+        .filter(|name| name.contains("tmp"))
         .collect();
-    assert_eq!(names, ["rush"]);
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_second_install_of_the_same_rush_keeps_the_one_before() {
+    let stand = Stand::new("twice");
+    let local = stand.root.join(".local/bin");
+    let old = format!(
+        "#!/bin/sh\necho '{}'\n",
+        stand.rush_json("0.7.0", &"0".repeat(40))
+    );
+    bundle_support::write_executable(&local.join("rush"), &old);
+    for _ in 0..2 {
+        ok(&stand.command(&["--skip-build"]).output().unwrap());
+        let report = run(
+            local.join("rush").to_str().unwrap(),
+            &["--version", "--json"],
+        );
+        assert!(text(&report).contains(&stand.commit), "{}", text(&report));
+        assert_eq!(
+            fs::read_to_string(local.join("rush.previous")).ok(),
+            Some(old.clone())
+        );
+    }
 }
 
 #[test]

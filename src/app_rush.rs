@@ -622,6 +622,26 @@ mod tests {
     }
 
     #[test]
+    fn going_back_to_the_first_signature_keeps_the_saved_old_install() {
+        let scratch = Scratch::new("signature-back");
+        let bin = scratch.bin();
+        let local = scratch.0.join("local-bin");
+        scratch.file("local-bin/rush", &program(OTHER, ""));
+        let one = scratch.file("a/rush", &program(COMMIT, "signed once"));
+        let two = scratch.file("b/rush", &program(COMMIT, "signed twice"));
+        // The first copy saves the program itself, and the second links to that file.
+        for source in [&one, &two, &one, &two] {
+            let copy = install_copy(source, &bin, COMMIT, Some(&local)).unwrap();
+            assert_eq!(
+                fs::read(copy.with_extension("previous")).unwrap(),
+                program(OTHER, "")
+            );
+            // From here on only the saved one is left.
+            let _ = fs::remove_file(local.join("rush"));
+        }
+    }
+
+    #[test]
     fn going_back_to_a_version_makes_the_one_in_between_its_previous() {
         let scratch = Scratch::new("back");
         let bin = scratch.bin();
