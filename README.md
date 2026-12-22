@@ -281,7 +281,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | **浮動 `▷`／`❐` 按鈕** | 只在 `! <cmd>` 指令建議右側顯示。滑鼠移到執行（`▷`）或複製（`❐`）按鈕時，整條指令連同續行會淡淡反白，移開就恢復。按住期間若指令或位置變動，放開時會取消點擊。操作後焦點留在終端機。已送出、執行中及排隊中的指令列不顯示按鈕。 |
 | **雙指捏合** | 動態調整終端機字體大小（`9.0`–`28.0` px） |
 
-設計稿在 Claude Design 畫布「Rusterm Design」：https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main （匯出檔為 `design/main-window.html`，截圖 `design/main-window.png`）。此畫面移植自 Stitch 專案「Hangar Design」（`projects/1243902359836146073`），該專案只作參考，不再更新。
+設計稿在 Claude Design 畫布「Rusterm Design」：https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-inspector （匯出檔為 `design/main-window.html`，截圖 `design/main-window.png`）。此畫面移植自 Stitch 專案「Hangar Design」（`projects/1243902359836146073`），該專案只作參考，不再更新。
 
 ## 字型
 

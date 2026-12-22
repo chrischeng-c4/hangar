@@ -189,11 +189,11 @@ All tests use a stand-in for `claude` and made-up files. No test reads the real 
 
 ## 8. Design and approval
 
-Artboards on the canvas "Rusterm Design" (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy), Next page:
+Artboards on the canvas "Rusterm Design" (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy), on the page "Current: Main window" since #215:
 
 - [Inspector: model, effort and cost](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-inspector-model), approved by the owner on 2026-12-22 for 0.8.0. It replaces [the first Inspector artboard](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-inspector).
 - [Tab list](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-tab-list), accepted on 2026-12-22 and not changed.
-- [Switch Off](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-switch-off) was not drawn again. The Inspector follows the card "No percentage" of the approved artboard.
+- [Switch Off](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-context-switch-off) was not drawn again and is on Archive. The Inspector follows the card "No percentage" of the approved artboard.
 
 Decided by the owner on 2026-12-22: the limit of 80 % (section 6), the fallback with the switch Off (2.3), only a real percentage marks a tab, and the cost is shown, with the tokens as an addition. The last one changes #209, which listed the cost as not in scope.
 
