@@ -256,6 +256,8 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | `⌘P` | 開啟／關閉跨 workspace 分頁搜尋面板（Go to tab；以 `↑` `↓` 選取、`Enter` 切換、`Esc` 或 `⌘P` 關閉） |
 | `⌘1`–`⌘9` | 側欄順序的第 1 到第 9 個 workspace；篩選中也按全部 workspace 計算，沒有那個編號就不動作 |
 | `⌘↑` `⌘↓` | 上一個、下一個 workspace |
+| `⌃⌘1`–`⌃⌘9` | 切換選單順序的第 1 到第 9 個 Profile（Default 是 1）；沒有那個編號就不動作 |
+| `⌃⌘↑` `⌃⌘↓` | 上一個、下一個 Profile（頭尾相接） |
 | `⌘⇧↑` `⌘⇧↓` | 將目前 workspace 在側欄上移／下移排序 |
 | `⌘J` | 在目前 Profile 跳到下一個等待中（`Waiting`）的 session |
 | `⌘⇧J` | 依序跨 Profile 尋找下一個等待中的 session |

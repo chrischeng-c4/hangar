@@ -1,6 +1,6 @@
 # Profile shortcuts
 
-Issue: #218. Planned for 0.8.1, after 0.8.0 (#214). The keys and the version were decided by the owner on 2026-12-22. Not built yet.
+Issue: #218. Planned for 0.8.1, after 0.8.0 (#214). The keys and the version were decided by the owner on 2026-12-22.
 
 Design: [Profile switcher with shortcuts](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-profile-shortcuts), approved by the owner on 2026-12-22.
 
@@ -28,17 +28,17 @@ These points come from reading the code. Not checked yet: the default shortcuts 
 - A dialog blocks the keys. An open menu closes and the profile changes. The current private sign-in terminal keeps only its own keys.
 - With the cursor in the workspace filter the keys work. Each profile keeps its own filter.
 - During the composition of a character no shortcut works, as today.
-- To confirm with a test first: `select_profile` closes the search bar and the telemetry panel in the state only. From the code, the search marks on the tab that is left and the sampling for the panel stay on, for a click too. A switch must end both.
+- A switch also clears the search marks on the tab that is left and ends the sampling for the telemetry panel. Before, both stayed on after a click in the switcher; a test showed it.
 
 ## What the user sees
 
 - Switcher menu: `⌃⌘1` to `⌃⌘9` at the right of the first nine profiles. No marks with one profile. A long name is cut before the mark.
-- Shortcut bar: `⌃⌘1-9 Profile` after `⌘1-9 Workspace`, with two or more profiles and a window of at least 1000 px.
+- Shortcut bar: `⌃⌘1-9 Profile` after `⌘1-9 Workspace`, with two or more profiles and a window of at least 1180 px. The plan said 1000 px, but measured with the real fonts the bar needs about 1120 px for all hints and the size of the terminal. Below 1180 px the bar is as before.
 - No message after a switch: the switcher, the sidebar and the tabs change at once.
 - The two profile buttons (two short names) have no room for marks and stay as they are; the menu behind `⋮` shows them.
 
 ## Tests
 
-In `tests/profiles.rs`, written before the code and after the approval of the artboard: each point of "Behaviour" and "What the user sees", the order and the wrap with one, two, three and ten profiles, a Zhuyin symbol for a digit through `key_stroke`, and the bar at 999, 1000 and 1280 px. The acceptance criteria are in #218.
+In `src/profile_keys_tests.rs`, written before the code and after the approval of the artboard: each point of "Behaviour" and "What the user sees", the order and the wrap with one, two, three and ten profiles, a Zhuyin symbol for a digit through `key_stroke`, and the bar at 1179, 1180 and 1280 px. The room for the texts is measured with the fonts of the window. The acceptance criteria are in #218.
 
 By hand in a real macOS window: every key, with an English layout and with Zhuyin.

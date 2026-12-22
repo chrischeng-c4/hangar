@@ -83,6 +83,34 @@ fn switch(state: Shared, ui: &Ui, index: usize) -> Action {
     })
 }
 
+/// Switches to the profile that `target` picks, for a key. It leaves the
+/// window and the keyboard as they are when that is no other profile.
+pub(crate) fn switch_by_key(
+    state: Shared,
+    ui: &Ui,
+    target: impl Fn(&Rusterm) -> usize + 'static,
+) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let index = state.0.with(&target);
+        if state
+            .0
+            .with(|h| index < h.profiles.len() && index != h.profile_index && !h.has_dialog_open())
+        {
+            show(state.1, &ui, |h| {
+                h.select_profile(index);
+                go(h, Page::Closed)
+            });
+        }
+    })
+}
+
+/// The key that selects the profile at `index`: none after the ninth, and
+/// none when there is no other profile to go to.
+fn key_mark(index: usize, count: usize) -> Option<String> {
+    (count > 1 && index < 9).then(|| format!("⌃⌘{}", index + 1))
+}
+
 /// The text of the switcher button. `hidden` counts the tabs of the other
 /// profiles that wait.
 fn button_label(name: &str, hidden: usize) -> String {
@@ -229,33 +257,34 @@ pub(crate) fn switcher(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     )
 }
 
-/// A row of the switcher menu, in the UI font.
-fn menu_row(id: &str, label: &str, art: Option<MaterialSymbol>, checked: bool, press: Action) -> V {
-    let lead = art.map(|art| {
-        inline(
-            12.,
-            [view::symbol(
-                &format!("{id}-symbol"),
-                art,
-                ON_SURFACE_VARIANT,
-            )],
-        )
-    });
-    let mut children = vec![pad(12.)];
-    if let Some(lead) = lead {
-        children.extend([lead, pad(12.)]);
+/// A row of the switcher menu, in the UI font. A row without `art` keeps its
+/// room, so that the labels are in one line. `mark` is the key of the row.
+fn menu_row(
+    id: &str,
+    label: &str,
+    art: Option<(MaterialSymbol, Color)>,
+    mark: Option<&str>,
+    press: Action,
+) -> V {
+    let lead = match art {
+        Some((art, color)) => view::symbol(&format!("{id}-symbol"), art, color),
+        None => pad(18.),
+    };
+    let mut children = vec![
+        pad(12.),
+        group(
+            "",
+            Style::row().width(Length::Px(18.)).align(Align::Center),
+            [lead],
+        ),
+        pad(12.),
+        medium(label, 13., ON_SURFACE),
+        spacer(),
+    ];
+    if let Some(mark) = mark {
+        children.push(mono(mark, 11., ON_SURFACE_VARIANT));
     }
-    children.extend([medium(label, 13., ON_SURFACE), spacer()]);
-    if checked {
-        children.extend([
-            view::symbol(
-                &format!("{id}-check"),
-                MaterialSymbol::Check,
-                ON_SURFACE_VARIANT,
-            ),
-            pad(12.),
-        ]);
-    }
+    children.push(pad(12.));
     view::control(
         id,
         label,
@@ -277,15 +306,18 @@ fn menu(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let mut label = short(&p.profile.name, 21);
-            if p.waiting() != 0 {
-                label.push_str(&format!(" · {}", p.waiting()))
-            }
+            let waiting = match p.waiting() {
+                0 => String::new(),
+                count => format!(" · {count}"),
+            };
+            // The name gives way to the number and the key beside it.
+            let room = 18_usize.saturating_sub(waiting.chars().count());
+            let label = short(&p.profile.name, room) + &waiting;
             menu_row(
                 &format!("profile-pick-{i}"),
                 &label,
-                None,
-                i == app.profile_index,
+                (i == app.profile_index).then_some((MaterialSymbol::Check, PRIMARY)),
+                key_mark(i, app.profiles.len()).as_deref(),
                 switch(state, ui, i),
             )
         })
@@ -298,15 +330,15 @@ fn menu(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     rows.push(menu_row(
         "profile-add",
         "Add profile…",
-        Some(MaterialSymbol::Add),
-        false,
+        Some((MaterialSymbol::Add, ON_SURFACE_VARIANT)),
+        None,
         open(state, Page::New),
     ));
     rows.push(menu_row(
         "profile-manage",
         "Manage profiles…",
-        Some(MaterialSymbol::Settings),
-        false,
+        Some((MaterialSymbol::Settings, ON_SURFACE_VARIANT)),
+        None,
         open(state, Page::Settings),
     ));
     let opts = MenuAtOptions::new("profile-menu", "Profiles", (12., 88.))

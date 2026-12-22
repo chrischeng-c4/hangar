@@ -3,7 +3,7 @@
 use super::*;
 use std::cell::RefCell;
 use surface::NodeId;
-use surface_app::{Event, KeyOutcome, KeyStroke};
+use surface_app::{Event, KeyOutcome, KeyStroke, Runtime};
 use weave_desktop::testing::Harness;
 
 type Kept = Rc<RefCell<Option<(Shared, Ui)>>>;
@@ -21,27 +21,57 @@ const COMMAND: Modifiers = Modifiers {
     meta: true,
 };
 
+/// The app of a window with what `make` gives, and a place to find it.
+fn app_with(
+    wake: impl Fn() + Send + Sync + 'static,
+    make: impl FnOnce(&mut Setup) -> (Rusterm, Ui) + 'static,
+) -> (WeaveApp, Kept) {
+    let kept: Kept = Rc::default();
+    let out = Rc::clone(&kept);
+    let app = WeaveApp::new(wake, move |cx| {
+        let (rusterm, ui) = make(cx);
+        let state = signal(rusterm);
+        *out.borrow_mut() = Some((state, ui.clone()));
+        view_of(cx, state, ui, None)
+    });
+    (app, kept)
+}
+
 fn show_window(
     width: f32,
     make: impl FnOnce(&mut Setup) -> (Rusterm, Ui) + 'static,
 ) -> (Harness, Shared, Ui) {
-    let kept: Kept = Rc::default();
-    let out = Rc::clone(&kept);
-    let mut window = Harness::open(width, 800., move |wake| {
-        WeaveApp::new(
-            move || wake.wake(),
-            move |cx| {
-                let (rusterm, ui) = make(cx);
-                let state = signal(rusterm);
-                *out.borrow_mut() = Some((state, ui.clone()));
-                view_of(cx, state, ui, None)
-            },
-        )
+    let mut kept = None;
+    let mut window = Harness::open(width, 800., |wake| {
+        let (app, made) = app_with(move || wake.wake(), make);
+        kept = Some(made);
+        app
     });
     window.draw();
     window.draw();
-    let (state, ui) = kept.borrow().clone().expect("the window was made");
+    let (state, ui) = kept.unwrap().borrow().clone().expect("the window was made");
     (window, state, ui)
+}
+
+/// The same window measured with its own fonts: `Harness` counts 8 px for
+/// every character, and the measures are kept.
+fn measured(
+    width: f32,
+    make: impl FnOnce(&mut Setup) -> (Rusterm, Ui) + 'static,
+) -> Runtime<WeaveApp> {
+    let mut fonts = surface_wgpu::TextSystem::default();
+    for font in crate::fonts() {
+        fonts.add_font(font);
+    }
+    let mut window = Runtime::new(app_with(|| {}, make).0).expect("a window");
+    window.set_viewport(width, 800.).expect("a view");
+    for _ in 0..4 {
+        window.wake().expect("a wake");
+        window
+            .render_extended(width, 800., &mut fonts)
+            .expect("a frame");
+    }
+    window
 }
 
 /// Default and `count - 1` more, each with two workspaces. No program runs.
@@ -72,39 +102,41 @@ fn still(count: usize, width: f32) -> (Harness, Shared) {
 /// both. The shells are open before the window, so that no switch starts one
 /// in the folder of a real profile.
 fn running(width: f32) -> (Harness, Shared, Rc<Sessions>) {
-    let (window, state, ui) = show_window(width, |cx| {
-        let (woken, _) = cx.channel();
-        let (answered, _) = cx.channel();
-        let (telemetry, _) = cx.channel();
-        let (system, _) = cx.channel();
-        let sessions = Rc::new(Sessions::new(
-            || {
-                let mut options = SpawnOptions::new("/bin/sh", "/");
-                options.args = vec!["-c".into(), "echo needle; read x".into()];
-                Ok(Launch {
-                    options,
-                    fallback: false,
-                })
-            },
-            Clipboard::memory(),
-            woken,
-            answered,
-            telemetry,
-            system,
-            Arc::new(|_, _| {}),
-        ));
-        let space = |name: &str| {
-            let tab = || sessions.open(Some(Path::new("/")), Some(name));
-            let mut space = Workspace::new(name, vec![tab(), tab()]);
-            space.selected = 1;
-            space
-        };
-        let mut rusterm = Rusterm::new(vec![space("home")]);
-        let work = rusterm.add_profile("Work").unwrap();
-        rusterm.profiles[work].workspaces = vec![space("office")];
-        (rusterm, Some(sessions))
-    });
+    let (window, state, ui) = show_window(width, shells);
     (window, state, ui.expect("sessions"))
+}
+
+fn shells(cx: &mut Setup) -> (Rusterm, Ui) {
+    let (woken, _) = cx.channel();
+    let (answered, _) = cx.channel();
+    let (telemetry, _) = cx.channel();
+    let (system, _) = cx.channel();
+    let sessions = Rc::new(Sessions::new(
+        || {
+            let mut options = SpawnOptions::new("/bin/sh", "/");
+            options.args = vec!["-c".into(), "echo needle; read x".into()];
+            Ok(Launch {
+                options,
+                fallback: false,
+            })
+        },
+        Clipboard::memory(),
+        woken,
+        answered,
+        telemetry,
+        system,
+        Arc::new(|_, _| {}),
+    ));
+    let space = |name: &str| {
+        let tab = || sessions.open(Some(Path::new("/")), Some(name));
+        let mut space = Workspace::new(name, vec![tab(), tab()]);
+        space.selected = 1;
+        space
+    };
+    let mut rusterm = Rusterm::new(vec![space("home")]);
+    let work = rusterm.add_profile("Work").unwrap();
+    rusterm.profiles[work].workspaces = vec![space("office")];
+    (rusterm, Some(sessions))
 }
 
 /// Presses the chord as the platform does. True when a shortcut took it.
@@ -130,8 +162,12 @@ fn selected(state: Shared) -> usize {
 }
 
 fn texts(window: &Harness, id: &str) -> Vec<(String, surface::Rect)> {
-    let dom = window.runtime().dom();
-    let computed = window.runtime().computed().unwrap();
+    texts_of(window.runtime(), id)
+}
+
+fn texts_of(window: &Runtime<WeaveApp>, id: &str) -> Vec<(String, surface::Rect)> {
+    let dom = window.dom();
+    let computed = window.computed().unwrap();
     let mut left: Vec<NodeId> = vec![dom.by_id(id).unwrap_or_else(|| panic!("missing {id}"))];
     let mut texts = Vec::new();
     while let Some(node) = left.pop() {
@@ -150,16 +186,15 @@ fn says(window: &Harness, id: &str, words: &str) -> bool {
 }
 
 /// Every text of `id` is inside it, and none covers the next one.
-fn assert_fits(window: &Harness, id: &str) {
-    let dom = window.runtime().dom();
-    let node = dom.by_id(id).unwrap();
-    let outer = window.runtime().computed().unwrap().nodes[node.index()].bounds;
+fn assert_fits(window: &Runtime<WeaveApp>, id: &str) {
+    let node = window.dom().by_id(id).unwrap();
+    let outer = window.computed().unwrap().nodes[node.index()].bounds;
     let mut end = outer.x;
-    for (text, bounds) in texts(window, id) {
-        assert!(bounds.x >= end - 0.5, "{text:?} is covered in {id}");
+    for (text, bounds) in texts_of(window, id) {
+        assert!(bounds.x >= end - 0.5, "{text:?} at {bounds:?}, after {end}");
         end = bounds.x + bounds.width;
     }
-    assert!(end <= outer.x + outer.width + 0.5, "{id} is too narrow");
+    assert!(end <= outer.x + outer.width + 0.5, "{end} in {outer:?}");
 }
 
 #[test]
@@ -360,17 +395,18 @@ fn the_menu_shows_the_key_of_the_first_nine_profiles() {
 
 #[test]
 fn a_long_name_leaves_room_for_its_key() {
-    let (mut window, state) = still(3, 1280.);
-    state.1.update(|h| {
-        h.profiles[1].profile.name = "Research and prototypes of the team".into();
-        for space in &mut h.profiles[1].workspaces {
+    let window = measured(1280., |_| {
+        let mut rusterm = profiles(3);
+        rusterm.profiles[1].profile.name = "Research and prototypes of the team".into();
+        for space in &mut rusterm.profiles[1].workspaces {
             space.sessions[0].status = Status::Waiting;
         }
+        rusterm.panel.page = profile_view::Page::Menu;
+        (rusterm, None)
     });
-    click(&mut window, "profile-menu-button");
-    let row = texts(&window, "profile-pick-1");
+    let row = texts_of(&window, "profile-pick-1");
     assert!(row.iter().any(|(text, _)| text.contains('…')), "{row:?}");
-    assert!(says(&window, "profile-pick-1", "⌃⌘2"), "{row:?}");
+    assert!(row.iter().any(|(text, _)| text == "⌃⌘2"), "{row:?}");
     assert_fits(&window, "profile-pick-1");
 }
 
@@ -378,8 +414,8 @@ fn a_long_name_leaves_room_for_its_key() {
 fn the_bar_names_the_profile_keys_when_there_is_a_choice_and_room() {
     for (count, width, shown) in [
         (2, 1280., true),
-        (2, 1000., true),
-        (2, 999., false),
+        (2, 1180., true),
+        (2, 1179., false),
         (1, 1280., false),
     ] {
         let (window, _) = still(count, width);
@@ -394,9 +430,9 @@ fn the_bar_names_the_profile_keys_when_there_is_a_choice_and_room() {
         }
     }
     // With the size of the terminal at the end of the bar.
-    let (window, _, _) = running(1000.);
-    let bar = texts(&window, "status-bar");
+    let window = measured(1180., shells);
+    let bar = texts_of(&window, "status-bar");
     assert!(bar.iter().any(|(text, _)| text.contains(" × ")), "{bar:?}");
-    assert!(says(&window, "status-bar", "⌃⌘1-9"), "{bar:?}");
+    assert!(bar.iter().any(|(text, _)| text == "⌃⌘1-9"), "{bar:?}");
     assert_fits(&window, "status-bar");
 }

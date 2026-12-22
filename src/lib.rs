@@ -1332,6 +1332,25 @@ impl Rusterm {
             || self.arrived.is_some()
     }
 
+    /// Whether a dialog is open that a key must not leave behind. A menu is
+    /// not one: it closes when something else is shown.
+    fn has_dialog_open(&self) -> bool {
+        !matches!(
+            self.panel.page,
+            profile_view::Page::Closed | profile_view::Page::Menu
+        ) || self.panel.login.is_some()
+            || self.hive.is_some()
+            || self.form.is_some()
+            || self.quick_tab_picker.is_some()
+            || self.close_confirm.is_some()
+            || self.app_settings_open
+            || self.tab_settings_open
+            || self.quit_dialog.is_some()
+            || self.restart_ask.is_some()
+            || self.picker.is_some()
+            || self.arrived.is_some()
+    }
+
     fn next_activity_seq(&mut self) -> u64 {
         self.activity_clock = self.activity_clock.saturating_add(1);
         self.activity_clock
@@ -3958,8 +3977,12 @@ fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) 
     let mut previous = None;
     let mut shown = None;
     let mut search_query = None;
+    // Another profile closes these; the sessions have to know.
+    let mut search_closed = false;
+    let mut telemetry_closed = false;
     state.update(|rusterm| {
         previous = rusterm.shown_live();
+        let (search_open, telemetry_open) = (rusterm.search_open, rusterm.telemetry_open);
         let before = (
             rusterm.selected,
             rusterm.current().map(|w| (w.selected, w.sessions.len())),
@@ -3980,12 +4003,25 @@ fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) 
                 .reveal_now(rusterm.selected, rusterm.moves);
         }
         shown = rusterm.shown_live();
+        search_closed = search_open && !rusterm.search_open;
+        telemetry_closed = telemetry_open && !rusterm.telemetry_open;
+        if search_closed {
+            rusterm.search_match = (0, 0);
+        }
         if rusterm.search_open && shown != previous {
             search_query = Some(rusterm.search_query.clone());
             rusterm.search_match = (0, 0);
         }
     });
     if let Some(sessions) = ui {
+        if telemetry_closed {
+            sessions.set_telemetry_open(false);
+        }
+        if search_closed {
+            if let Some(left) = previous.and_then(|id| sessions.live(id)) {
+                left.clear_search();
+            }
+        }
         if let Some(query) = search_query {
             if let Some(prev_live) = previous.and_then(|id| sessions.live(id)) {
                 prev_live.clear_search();
@@ -5784,6 +5820,27 @@ fn shortcuts(
             key(&digit.to_string()),
             command,
             select_workspace_at(state, set_state, ui, digit - 1),
+        ));
+    }
+    // Control added to the keys of the workspaces: the same for profiles.
+    let command_control = Modifiers {
+        control: true,
+        ..command
+    };
+    for digit in 1..=9 {
+        shortcuts.push(Shortcut::new(
+            key(&digit.to_string()),
+            command_control,
+            profile_view::switch_by_key(shared, ui, move |_| digit - 1),
+        ));
+    }
+    for (arrow, forward) in [(Key::ArrowUp, false), (Key::ArrowDown, true)] {
+        shortcuts.push(Shortcut::new(
+            arrow,
+            command_control,
+            profile_view::switch_by_key(shared, ui, move |h| {
+                step(h.profile_index, h.profiles.len(), forward)
+            }),
         ));
     }
     // Shift changes the character the layout reports, so both forms are listed.
