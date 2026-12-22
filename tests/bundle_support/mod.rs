@@ -267,7 +267,7 @@ impl Stand {
 case "$1" in
   metadata)
     f="$STAND_DIR/$(basename "$PWD").json"
-    if [ -f "$f" ]; then cat "$f"; else echo '{}'; fi ;;
+    if [ -f "$f" ]; then cat "$f"; else echo '{"packages":[],"resolve":{"root":"root 1.0.0 (stand)","nodes":[]}}'; fi ;;
   build)
     echo "BUILD $PWD ENCODED=$CARGO_ENCODED_RUSTFLAGS CFLAGS=$CFLAGS" >> "$HOME/cargo-build.log"
     target=""; prev=""

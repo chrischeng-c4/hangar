@@ -395,3 +395,179 @@ fn every_crate_in_the_list_of_the_missing_has_a_standard_text_to_use() {
         );
     }
 }
+
+#[test]
+fn the_app_names_the_commit_of_its_rush() {
+    let stand = Stand::new("sha");
+    let (output, stage) = stand.stage(None, true);
+    ok(&output);
+    let sha = stage.join("Rusterm.app/Contents/Resources/rush.sha");
+    assert_eq!(fs::read_to_string(sha).unwrap().trim(), stand.commit);
+}
+
+#[test]
+fn a_rush_that_cannot_be_signed_leaves_the_installed_app_as_it_was() {
+    let stand = Stand::new("halfway");
+    let install = || {
+        stand
+            .command(&["--app-only", "--skip-build"])
+            .output()
+            .unwrap()
+    };
+    ok(&install());
+    let contents = stand.root.join("Applications/Rusterm.app/Contents");
+    let files = [
+        "Info.plist",
+        "MacOS/rusterm",
+        "Helpers/rush",
+        "Resources/rush.sha",
+    ];
+    let read = || files.map(|file| fs::read(contents.join(file)).unwrap());
+    let before = read();
+    stand.programs("0.7.1", &stand.commit, "another build");
+    // The folder of the stand-in cargo comes first on the PATH of the script.
+    let codesign = stand.root.join(".cargo/bin/codesign");
+    bundle_support::write_executable(
+        &codesign,
+        "#!/bin/bash\nfor arg in \"$@\"; do\n\
+         [ \"$arg\" = com.faberline.rush ] && { echo 'cannot sign' >&2; exit 1; }\n\
+         done\nexec /usr/bin/codesign \"$@\"\n",
+    );
+    let output = install();
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("cannot sign"), "{}", text(&output));
+    for (file, (old, new)) in files.iter().zip(before.iter().zip(read().iter())) {
+        assert!(old == new, "{file} was changed");
+    }
+    // With a signature the same build goes in.
+    fs::remove_file(codesign).unwrap();
+    ok(&install());
+    assert!(read()[1] != before[1], "the next build was not installed");
+}
+
+#[test]
+fn a_temporary_rush_of_a_run_that_was_stopped_is_removed() {
+    let stand = Stand::new("leftover");
+    let helpers = stand.root.join("stage/Rusterm.app/Contents/Helpers");
+    fs::create_dir_all(&helpers).unwrap();
+    fs::write(helpers.join(".rush.tmp.1234"), "half a program").unwrap();
+    let (output, _) = stand.stage(None, true);
+    ok(&output);
+    let names: Vec<_> = fs::read_dir(&helpers)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["rush"]);
+}
+
+#[test]
+fn an_app_with_the_checkout_in_a_program_cannot_go_into_a_dmg() {
+    let stand = Stand::new("dmg-checkout");
+    let output = packaged(&stand, |app| {
+        let rush = helper(app);
+        let mut bytes = fs::read(&rush).unwrap();
+        bytes.extend_from_slice(bundle_support::repo_root().as_os_str().as_encoded_bytes());
+        fs::write(&rush, bytes).unwrap();
+    });
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("rush program contains the path"),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn an_app_that_does_not_name_the_commit_of_its_rush_cannot_go_into_a_dmg() {
+    let stand = Stand::new("dmg-sha");
+    let output = packaged(&stand, |app| {
+        fs::remove_file(app.join("Contents/Resources/rush.sha")).unwrap();
+    });
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("rush.sha"), "{}", text(&output));
+}
+
+/// A stand-in checkout of Surface with the data folders `data`, linked in.
+fn surface(stand: &Stand, data: &[&str]) {
+    let material = stand.crate_folder("surface/crates/surface-material", &[]);
+    let root = stand.root.join("stand/crates/surface");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join("LICENSE"), "Surface licence\n").unwrap();
+    for name in data {
+        let folder = root.join("third-party").join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("LICENSE-APACHE"), format!("Text of {name}\n")).unwrap();
+    }
+    // A crate there has its own entry in the metadata when it is linked in.
+    let krate = root.join("third-party/some-crate");
+    fs::create_dir_all(&krate).unwrap();
+    fs::write(krate.join("Cargo.toml"), "").unwrap();
+    stand.metadata(
+        &stand.rusterm_src,
+        &[("surface-material", "0.1.0", "MIT", &material)],
+    );
+}
+
+const DATA: [&str; 2] = ["material-symbols", "androidx-loading-contours"];
+
+#[test]
+fn the_licences_of_data_inside_a_crate_go_with_the_app() {
+    let stand = Stand::new("data");
+    surface(&stand, &DATA);
+    let (output, stage) = stand.stage(None, true);
+    ok(&output);
+    let file = stage.join("Rusterm.app/Contents/Resources/Licenses/THIRD-PARTY.txt");
+    let all = fs::read_to_string(file).unwrap();
+    for needle in [
+        "Surface licence",
+        "Text of material-symbols",
+        "Text of androidx-loading-contours",
+        "Copyright Google LLC",
+        "Copyright 2024 The Android Open Source Project",
+    ] {
+        assert!(
+            all.contains(needle),
+            "THIRD-PARTY.txt lacks {needle}:\n{all}"
+        );
+    }
+}
+
+#[test]
+fn data_that_is_missing_or_not_listed_stops_the_build() {
+    for (tag, data, said) in [
+        ("data-gone", &DATA[..1], "androidx-loading-contours"),
+        (
+            "data-new",
+            &[DATA[0], DATA[1], "new-icons"][..],
+            "new-icons",
+        ),
+    ] {
+        let stand = Stand::new(tag);
+        surface(&stand, data);
+        let (output, stage) = stand.stage(None, true);
+        assert!(!output.status.success(), "{}", text(&output));
+        assert!(text(&output).contains(said), "{}", text(&output));
+        assert!(!stage.join("Rusterm.app").exists());
+    }
+}
+
+#[test]
+fn metadata_without_a_root_package_stops_the_build() {
+    let stand = Stand::new("noroot");
+    let file = stand.root.join("stand/rusterm-src.json");
+    for body in [
+        "",
+        "{}",
+        "{\"packages\":[],\"resolve\":{\"root\":null,\"nodes\":[]}}",
+    ] {
+        fs::write(&file, body).unwrap();
+        let (output, stage) = stand.stage(None, true);
+        assert!(!output.status.success(), "{body}: {}", text(&output));
+        assert!(
+            text(&output).contains("no root package"),
+            "{}",
+            text(&output)
+        );
+        assert!(!stage.join("Rusterm.app").exists());
+    }
+}

@@ -317,13 +317,58 @@ mod tests {
 
     #[test]
     fn the_shim_folder_of_a_tab_is_not_taken_for_rush_on_the_path() {
-        let (tab, shim) = with_program("app-shims", "shims/rush");
-        std::os::unix::fs::symlink("rush", shim.parent().unwrap().join("rush-agent")).unwrap();
-        let path = shim.parent().unwrap().to_str().unwrap();
+        for channel in [crate::names::CLI, crate::names::CLI_PREVIEW] {
+            let shims = format!("Library/Application Support/{channel}/rush/shims");
+            let (home, shim) = with_program("app-shims", &format!("{shims}/rush"));
+            let folder = shim.parent().unwrap();
+            assert_eq!(
+                resolve_app(
+                    None,
+                    None,
+                    home.to_str().unwrap(),
+                    folder.to_str().unwrap(),
+                    "/bin/sh"
+                ),
+                shell("/bin/sh", true),
+                "{channel}"
+            );
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_of_the_user_with_a_rush_agent_is_not_the_shim_folder() {
+        let (own, rush) = with_program("own-agent", "tools/rush");
+        let folder = rush.parent().unwrap();
+        std::os::unix::fs::symlink("rush", folder.join("rush-agent")).unwrap();
         assert_eq!(
-            resolve_app(None, None, "/no/such", path, "/bin/sh"),
-            shell("/bin/sh", true)
+            resolve_app(None, None, "/no/such", folder.to_str().unwrap(), "/bin/sh"),
+            shell(&rush, false)
         );
-        std::fs::remove_dir_all(tab).unwrap();
+        std::fs::remove_dir_all(own).unwrap();
+    }
+
+    #[test]
+    fn a_new_tab_asks_for_the_rush_of_the_app_unless_the_variable_names_a_shell() {
+        let (app, inside) = with_program("wired.app", "copy/rush");
+        let with = |chosen: Option<&str>, app: &dyn Fn() -> Option<PathBuf>| {
+            shell_from(
+                |name| match name {
+                    SHELL_VARIABLE => chosen.map(OsString::from),
+                    "SHELL" => Some("/bin/sh".into()),
+                    _ => None,
+                },
+                app,
+            )
+        };
+        let found = || Some(inside.clone());
+        assert_eq!(with(None, &found), shell(&inside, false));
+        assert_eq!(with(Some(""), &found), shell(&inside, false));
+        assert_eq!(with(None, &|| None), shell("/bin/sh", true));
+        assert_eq!(
+            with(Some("/bin/sh"), &|| panic!("the app was asked")),
+            shell("/bin/sh", false)
+        );
+        std::fs::remove_dir_all(app).unwrap();
     }
 }

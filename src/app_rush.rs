@@ -234,6 +234,28 @@ mod tests {
 
     const COMMIT: &str = "5890618e1fb2d7e28111c982e9f234eac0a18b2f";
     const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
+    const THIRD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    /// A stand-in rush that [`says`] can read the commit of. `note` makes its
+    /// bytes differ, as another signature does.
+    fn program(commit: &str, note: &str) -> Vec<u8> {
+        format!("rush {commit} {note}").into_bytes()
+    }
+
+    fn says(path: &Path) -> Option<String> {
+        let text = fs::read_to_string(path).ok()?;
+        let mut words = text.split(' ');
+        (words.next() == Some("rush")).then(|| words.next().map(str::to_owned))?
+    }
+
+    fn install_copy(
+        source: &Path,
+        bin: &Path,
+        commit: &str,
+        legacy: Option<&Path>,
+    ) -> io::Result<PathBuf> {
+        install_bytes(&fs::read(source)?, bin, commit, legacy, &says)
+    }
 
     /// A folder of its own for one test, removed at the end.
     struct Scratch(PathBuf);
@@ -470,39 +492,174 @@ mod tests {
     }
 
     #[test]
-    fn the_first_copy_takes_the_old_install_as_previous() {
+    fn the_first_copy_takes_the_old_install_of_another_commit_as_previous() {
         let scratch = Scratch::new("legacy");
-        let bin = scratch.bin();
         let local = scratch.0.join("local-bin");
-        scratch.file("local-bin/rush", b"installed by the script");
-        scratch.file("local-bin/rush.previous", b"the one before");
-        // The same program as the new one: the one before it is the previous.
-        let new = install_copy(
-            &scratch.file("a/rush", b"installed by the script"),
-            &bin,
-            COMMIT,
-            Some(&local),
-        )
-        .unwrap();
+        // The same commit, signed again: its bytes differ, but it is no other version.
+        scratch.file("local-bin/rush", &program(COMMIT, "signed before"));
+        scratch.file("local-bin/rush.previous", &program(OTHER, ""));
+        let source = scratch.file("a/rush", &program(COMMIT, "signed now"));
+        let new = install_copy(&source, &scratch.bin(), COMMIT, Some(&local)).unwrap();
+        let previous = new.with_extension("previous");
+        assert_eq!(fs::read(&previous).unwrap(), program(OTHER, ""));
+        // The installed one is taken when it is another commit.
+        scratch.file("local-bin/rush", &program(THIRD, ""));
+        let bin = scratch.0.join("state2-bin");
+        let new = install_copy(&source, &bin, COMMIT, Some(&local)).unwrap();
+        let previous = new.with_extension("previous");
+        assert_eq!(fs::read(&previous).unwrap(), program(THIRD, ""));
+    }
+
+    #[test]
+    fn a_program_that_does_not_name_its_commit_is_no_previous() {
+        let scratch = Scratch::new("unknown");
+        let local = scratch.0.join("local-bin");
+        scratch.file("local-bin/rush", b"says nothing");
+        let source = scratch.file("a/rush", &program(COMMIT, ""));
+        let new = install_copy(&source, &scratch.bin(), COMMIT, Some(&local)).unwrap();
+        assert!(fs::symlink_metadata(new.with_extension("previous")).is_err());
+    }
+
+    #[test]
+    fn the_same_commit_signed_again_keeps_the_previous_of_the_first() {
+        let scratch = Scratch::new("resigned");
+        let bin = scratch.bin();
+        install_copy(&scratch.file("a/rush", b"old"), &bin, OTHER, None).unwrap();
+        install_copy(&scratch.file("b/rush", b"new"), &bin, COMMIT, None).unwrap();
+        let again = install_copy(&scratch.file("c/rush", b"signed"), &bin, COMMIT, None).unwrap();
         assert_eq!(
-            fs::read(new.with_extension("previous")).unwrap(),
-            b"the one before"
+            fs::read(again.with_extension("previous")).unwrap(),
+            b"old",
+            "the daemon still runs the old commit"
         );
-        // Another program: the installed one is the previous.
-        let bin2 = scratch.0.join("state2-bin");
-        fs::create_dir_all(&bin2).unwrap();
-        fs::set_permissions(&bin2, fs::Permissions::from_mode(0o700)).unwrap();
-        let newer = install_copy(
-            &scratch.file("b/rush", b"newer"),
-            &bin2,
-            COMMIT,
-            Some(&local),
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(newer.with_extension("previous")).unwrap(),
-            b"installed by the script"
-        );
+    }
+
+    #[test]
+    fn going_back_to_a_version_makes_the_one_in_between_its_previous() {
+        let scratch = Scratch::new("back");
+        let bin = scratch.bin();
+        let (a, b) = (scratch.file("a/rush", b"a"), scratch.file("b/rush", b"b"));
+        install_copy(&scratch.file("c/rush", b"c"), &bin, THIRD, None).unwrap();
+        let first = install_copy(&a, &bin, COMMIT, None).unwrap();
+        assert_eq!(fs::read(first.with_extension("previous")).unwrap(), b"c");
+        install_copy(&b, &bin, OTHER, None).unwrap();
+        let back = install_copy(&a, &bin, COMMIT, None).unwrap();
+        assert_eq!(first, back);
+        assert_eq!(fs::read(back.with_extension("previous")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn a_first_copy_that_was_cut_short_gets_its_previous_later() {
+        let scratch = Scratch::new("cut");
+        let bin = scratch.bin();
+        let source = scratch.file("a/rush", &program(COMMIT, ""));
+        let new = install_copy(&source, &bin, COMMIT, None).unwrap();
+        assert!(!new.with_extension("previous").exists());
+        // As it is when the program ended after the copy and before the rest.
+        fs::remove_file(bin.join("current")).unwrap();
+        scratch.file("local-bin/rush", &program(OTHER, ""));
+        let local = scratch.0.join("local-bin");
+        install_copy(&source, &bin, COMMIT, Some(&local)).unwrap();
+        let previous = new.with_extension("previous");
+        assert_eq!(fs::read(&previous).unwrap(), program(OTHER, ""));
+    }
+
+    #[test]
+    fn two_first_uses_at_once_both_get_the_copy() {
+        let scratch = Scratch::new("race");
+        for round in 0..50 {
+            let bin = scratch.0.join(format!("state-{round}/rush/bin"));
+            let source = scratch.file("app/rush", b"the program");
+            let gate = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        gate.wait();
+                        let copy = install_copy(&source, &bin, COMMIT, None).unwrap();
+                        assert_eq!(fs::read(copy).unwrap(), b"the program");
+                    });
+                }
+            });
+        }
+    }
+
+    /// Puts a stand-in app named `name` there, or changes the one that is there,
+    /// and returns its program.
+    fn app(scratch: &Scratch, name: &str, commit: Option<&str>, rush: &[u8]) -> PathBuf {
+        scratch.file(&format!("{name}/Contents/Helpers/rush"), rush);
+        let sha = scratch.file(&format!("{name}/Contents/Resources/rush.sha"), b"");
+        match commit {
+            Some(commit) => fs::write(sha, format!("{commit}\n")).unwrap(),
+            None => fs::remove_file(sha).unwrap(),
+        }
+        scratch.file(&format!("{name}/Contents/MacOS/rusterm"), b"app")
+    }
+
+    fn folders(bin: &Path) -> usize {
+        fs::read_dir(bin).map_or(0, |all| {
+            all.filter(|e| e.as_ref().unwrap().file_type().unwrap().is_dir())
+                .count()
+        })
+    }
+
+    #[test]
+    fn a_running_window_keeps_its_rush_when_the_app_is_replaced_or_moved() {
+        for name in ["Rusterm.app", "Rusterm Preview.app"] {
+            let scratch = Scratch::new("swap");
+            let bin = scratch.bin();
+            let exe = app(&scratch, name, Some(COMMIT), b"mine");
+            let window = Resolver::new();
+            let mine = window.current(&exe, &bin, COMMIT, None).unwrap().unwrap();
+            assert_eq!(fs::read(&mine).unwrap(), b"mine");
+
+            app(&scratch, name, Some(OTHER), b"the next one");
+            let again = window.current(&exe, &bin, COMMIT, None).unwrap();
+            assert_eq!(again.as_ref(), Some(&mine));
+            assert_eq!(folders(&bin), 1, "the next rush under the old commit");
+
+            fs::rename(scratch.0.join(name), scratch.0.join("Moved.app")).unwrap();
+            let again = window.current(&exe, &bin, COMMIT, None).unwrap();
+            assert_eq!(again, Some(mine));
+        }
+    }
+
+    #[test]
+    fn a_rush_that_the_app_names_with_another_commit_or_none_is_refused() {
+        let scratch = Scratch::new("other");
+        let bin = scratch.bin();
+        let window = Resolver::new();
+        for commit in [Some(OTHER), None] {
+            let exe = app(&scratch, "Rusterm.app", commit, b"rush");
+            let error = window.current(&exe, &bin, COMMIT, None).unwrap_err();
+            assert!(error.to_string().contains("commit"), "{error}");
+            assert_eq!(folders(&bin), 0);
+        }
+        // A failure is not kept: the next tab looks again.
+        let exe = app(&scratch, "Rusterm.app", Some(COMMIT), b"rush");
+        assert!(window.current(&exe, &bin, COMMIT, None).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_kept_copy_is_checked_again_for_each_tab() {
+        let scratch = Scratch::new("kept");
+        let bin = scratch.bin();
+        let exe = app(&scratch, "Rusterm.app", Some(COMMIT), b"rush");
+        let window = Resolver::new();
+        let copy = window.current(&exe, &bin, COMMIT, None).unwrap().unwrap();
+        fs::write(&copy, b"changed").unwrap();
+        assert!(window.current(&exe, &bin, COMMIT, None).is_err());
+        // Removed: it is made again from the app.
+        fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+        let again = window.current(&exe, &bin, COMMIT, None).unwrap().unwrap();
+        assert_eq!(fs::read(again).unwrap(), b"rush");
+    }
+
+    #[test]
+    fn outside_an_app_there_is_no_rush_and_no_error() {
+        let scratch = Scratch::new("outside");
+        let exe = scratch.file("target/release/rusterm", b"app");
+        let found = Resolver::new().current(&exe, &scratch.bin(), COMMIT, None);
+        assert_eq!(found.unwrap(), None);
     }
 
     #[test]
