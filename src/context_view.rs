@@ -4,7 +4,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -14,12 +13,12 @@ use weave_desktop::Setup;
 use weave_reactive::{effect, ReadSignal, WriteSignal};
 
 use crate::context_usage::{
-    cost_words, count_words, shown, tokens_words, Found, Shown, Want, Worker, PERIOD,
+    cost_words, count_words, folders, shown, tokens_words, Folders, Found, Shown, Want, Worker,
+    PERIOD,
 };
 use crate::inspector::{bar, fitted, part, section, CONTENT};
 use crate::look::{ON_SURFACE, ON_SURFACE_VARIANT, WAITING, WARNING_CONTAINER};
 use crate::profiles::Binding;
-use crate::sessions::Sessions;
 use crate::view::{group, icon, medium, text, V};
 use crate::{Program, Rusterm, Session, Workspace};
 
@@ -211,17 +210,12 @@ fn all(app: &Rusterm) -> impl Iterator<Item = &Session> {
 }
 
 /// Keeps the reader on the tabs that are shown.
-pub(crate) fn watch(
-    cx: &mut Setup,
-    state: ReadSignal<Rusterm>,
-    set_state: WriteSignal<Rusterm>,
-    sessions: &Rc<Sessions>,
-) {
-    let Some(home) = sessions.home().map(std::path::Path::to_path_buf) else {
+pub(crate) fn watch(cx: &mut Setup, state: ReadSignal<Rusterm>, set_state: WriteSignal<Rusterm>) {
+    let Some(Folders { data, home }) = folders() else {
         return;
     };
     let (found, founds) = cx.channel::<Found>();
-    let worker = Worker::start(crate::restart_window::data_dir(), PERIOD, move |next| {
+    let worker = Worker::start(Some(data), PERIOD, move |next| {
         found.send(next);
     });
     worker.prune(

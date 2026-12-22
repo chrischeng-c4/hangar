@@ -2883,6 +2883,12 @@ pub fn app(wake: impl Fn() + Send + Sync + 'static, rusterm: Rusterm) -> WeaveAp
     WeaveApp::new(wake, |cx| view_of(cx, signal(rusterm), None, None))
 }
 
+/// Lets the windows of this program read and keep the context usage of Claude
+/// Code below `home` (`docs/context-usage.md`). Without it they do neither.
+pub fn use_context_folders(home: &Path) {
+    context_usage::set_folders(home);
+}
+
 /// The shell to start in a new tab.
 pub struct Launch {
     pub options: SpawnOptions,
@@ -3519,7 +3525,7 @@ fn window(
         });
         start_claude_view::watch(cx, state, set_state, &sessions);
         process_page::watch(state, Rc::clone(&sessions));
-        context_view::watch(cx, state, set_state, &sessions);
+        context_view::watch(cx, state, set_state);
         cx.receive(ticks, move |()| set_state.update(|_| {}));
         cx.receive(counts, move |(folder, changes)| {
             set_state.update(|h| match changes {

@@ -762,12 +762,13 @@ impl Sessions {
         claude_tab::apply(options, plugin.as_deref(), on, |name| {
             std::env::var_os(name)
         });
-        // What an earlier shell of this tab left. Without the connection
-        // nothing would replace it.
-        crate::context_usage::remove_record(&data, tab_id);
-        let settings = std::env::current_exe().ok().and_then(|exe| {
-            let user = binding.directory().map(|dir| dir.join("settings.json"));
-            crate::context_usage::launch_settings(&exe, user.as_deref())
+        let settings = crate::context_usage::folders().and_then(|folders| {
+            // What an earlier shell of this tab left. Without the connection
+            // nothing would replace it.
+            crate::context_usage::remove_record(&folders.data, tab_id);
+            let user = binding.config(&folders.home).join("settings.json");
+            let exe = std::env::current_exe().ok()?;
+            crate::context_usage::launch_settings(&exe, Some(&user))
         });
         claude_tab::connect(options, settings, on);
     }

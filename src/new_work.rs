@@ -710,6 +710,15 @@ pub fn exec(dir: &Path) -> i32 {
             ["--append-system-prompt".into(), AGENT_BRIEF.into()],
         );
     }
+    // The same for the settings, unless the arguments have their own.
+    let settings = std::env::var(var!("CLAUDE_SETTINGS")).ok();
+    if let Some(settings) = settings.filter(|text| !text.is_empty()) {
+        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        let own = |arg: &String| arg == "--settings" || arg.starts_with("--settings=");
+        if !args[..at].iter().any(own) {
+            args.splice(at..at, ["--settings".into(), settings]);
+        }
+    }
     report(dir, &format!("pid {}", std::process::id()));
     let why = Command::new(&program).args(args).exec();
     report(

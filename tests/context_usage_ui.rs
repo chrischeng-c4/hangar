@@ -24,6 +24,7 @@ fn home() -> &'static PathBuf {
         let home = std::fs::canonicalize(home).unwrap();
         std::env::set_var("HOME", &home);
         std::env::remove_var("CLAUDE_CONFIG_DIR");
+        rusterm::use_context_folders(&home);
         home
     })
 }

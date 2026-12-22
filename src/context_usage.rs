@@ -11,6 +11,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -55,9 +56,9 @@ fn valid_session_id(id: &str) -> bool {
 }
 
 fn percentage(value: Option<&Value>) -> Option<f64> {
-    value?
-        .as_f64()
-        .filter(|p| p.is_finite() && (0. ..=100.).contains(p))
+    let percent = value?.as_f64().filter(|p| p.is_finite() && *p >= 0.)?;
+    // Over the limit is full.
+    Some(percent.min(100.))
 }
 
 fn token_count(value: Option<&Value>) -> Option<u64> {
@@ -254,8 +255,8 @@ pub(crate) fn prune_records(data_dir: &Path, keep: &HashSet<String>, age: Durati
 }
 
 /// The settings that a Claude launch gets with `--settings`: only the status
-/// line, with `exe` as the wrapper. The two numbers of the user's own status
-/// line in `user_settings` stay, because the key is replaced as a whole.
+/// line, with `exe` as the wrapper. How the user's own status line in
+/// `user_settings` looks stays, because the key is replaced as a whole.
 pub(crate) fn launch_settings(exe: &Path, user_settings: Option<&Path>) -> Option<String> {
     let exe = exe.to_str().filter(|exe| !exe.contains(char::is_control))?;
     let mut line = json!({
@@ -269,8 +270,48 @@ pub(crate) fn launch_settings(exe: &Path, user_settings: Option<&Path>) -> Optio
                 line[name] = number.clone();
             }
         }
+        if let Some(hide) = user
+            .get("hideVimModeIndicator")
+            .filter(|value| value.is_boolean())
+        {
+            line["hideVimModeIndicator"] = hide.clone();
+        }
     }
     Some(json!({ "statusLine": line }).to_string())
+}
+
+/// The folders of the context usage.
+#[derive(Clone, Debug)]
+pub(crate) struct Folders {
+    /// The data folder of the channel, for the records.
+    pub data: PathBuf,
+    /// The home folder, for the settings and the conversations of Claude.
+    pub home: PathBuf,
+}
+
+static FOLDERS: OnceLock<Folders> = OnceLock::new();
+
+/// Names the folders. Only the program does it: a window without them, as in
+/// most tests, reads and removes nothing of the user (#183).
+pub(crate) fn set_folders(home: &Path) {
+    let _ = FOLDERS.set(Folders {
+        data: home
+            .join("Library/Application Support")
+            .join(crate::instance_name()),
+        home: home.to_path_buf(),
+    });
+}
+
+pub(crate) fn folders() -> Option<Folders> {
+    // A unit test has the folder that it set, for both.
+    #[cfg(test)]
+    if let Some(data) = crate::restart_window::data_dir() {
+        return Some(Folders {
+            home: data.clone(),
+            data,
+        });
+    }
+    FOLDERS.get().cloned()
 }
 
 /// Where the wrapper looks.
@@ -290,12 +331,8 @@ fn settings(path: &Path, follow: bool) -> Option<Value> {
     serde_json::from_slice(&read_plain(path, INPUT_LIMIT, follow)?).ok()
 }
 
-fn flag(settings: &Option<Value>, name: &str) -> bool {
-    settings
-        .as_ref()
-        .and_then(|s| s.get(name))
-        .and_then(Value::as_bool)
-        == Some(true)
+fn flag(settings: &Option<Value>, name: &str) -> Option<bool> {
+    settings.as_ref()?.get(name)?.as_bool()
 }
 
 fn command_of(settings: &Option<Value>) -> Option<String> {
@@ -307,8 +344,40 @@ fn command_of(settings: &Option<Value>) -> Option<String> {
     (!command.trim().is_empty()).then(|| command.to_owned())
 }
 
-/// Whether Claude Code recorded trust for `project_dir` or a folder above it.
-fn trusted(state_file: &Path, project_dir: &Path) -> bool {
+/// The root of the git repository that holds `dir`, by its `.git`.
+fn repository(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
+        .map(Path::to_path_buf)
+}
+
+/// The main checkout of the worktree at `root`; `root` itself when it is none.
+/// The `.git` file of a worktree names its folder in the main repository. Any
+/// folder can hold such a file, so the main repository has to name it too.
+fn main_checkout(root: &Path) -> PathBuf {
+    let read = |path: PathBuf| {
+        let bytes = read_plain(&path, 4096, false)?;
+        Some(String::from_utf8(bytes).ok()?.trim().to_owned())
+    };
+    let main = || {
+        let link = root.join(".git");
+        let text = read(link.clone())?;
+        let admin = fs::canonicalize(root.join(text.strip_prefix("gitdir:")?.trim())).ok()?;
+        let back = fs::canonicalize(admin.join(read(admin.join("gitdir"))?)).ok()?;
+        if back != fs::canonicalize(link).ok()? {
+            return None;
+        }
+        let common = fs::canonicalize(admin.join(read(admin.join("commondir"))?)).ok()?;
+        // A bare repository has no main checkout.
+        (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
+    };
+    main().unwrap_or_else(|| root.to_path_buf())
+}
+
+/// Whether Claude Code recorded trust for `project_dir`. In a repository the
+/// trust is that of its root, for a worktree of the main checkout. A plain
+/// folder above counts too, but not another repository around it.
+fn trusted(state_file: &Path, project_dir: &Path, root: Option<&Path>) -> bool {
     let Some(bytes) = read_plain(state_file, STATE_LIMIT, true) else {
         return false;
     };
@@ -318,18 +387,26 @@ fn trusted(state_file: &Path, project_dir: &Path) -> bool {
     let Some(projects) = state.get("projects").and_then(Value::as_object) else {
         return false;
     };
+    let recorded = |dir: &Path| {
+        projects
+            .get(dir.to_string_lossy().as_ref())
+            .and_then(|p| p.get("hasTrustDialogAccepted"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    // Claude can have recorded the path with its links or without them.
     let real = fs::canonicalize(project_dir).ok();
-    [Some(project_dir.to_path_buf()), real]
+    let above = [Some(project_dir.to_path_buf()), real]
         .into_iter()
         .flatten()
-        .flat_map(|dir| dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>())
-        .any(|dir| {
-            projects
-                .get(dir.to_string_lossy().as_ref())
-                .and_then(|p| p.get("hasTrustDialogAccepted"))
-                .and_then(Value::as_bool)
-                == Some(true)
-        })
+        .any(|start| {
+            let own = repository(&start);
+            start.ancestors().any(|dir| {
+                let around = repository(dir);
+                (around.is_none() || around == own) && recorded(dir)
+            })
+        });
+    above || root.is_some_and(recorded)
 }
 
 /// The status line command that Claude Code itself would have run without the
@@ -339,23 +416,32 @@ fn trusted(state_file: &Path, project_dir: &Path) -> bool {
 /// itself; here they can only switch the chain off.
 pub(crate) fn chain_command(env: &ChainEnv, project_dir: &Path) -> Option<String> {
     let managed: Vec<Option<Value>> = env.managed.iter().map(|p| settings(p, true)).collect();
-    if managed
-        .iter()
-        .any(|m| flag(m, "allowManagedHooksOnly") || flag(m, "disableAllHooks"))
-    {
+    if managed.iter().any(|m| {
+        flag(m, "allowManagedHooksOnly") == Some(true) || flag(m, "disableAllHooks") == Some(true)
+    }) {
         return None;
     }
+    let root = repository(project_dir).map(|root| main_checkout(&root));
     let user = settings(&env.config_dir.join("settings.json"), true);
-    let claude = project_dir.join(".claude");
-    let local = settings(&claude.join("settings.local.json"), false);
-    let project = settings(&claude.join("settings.json"), false);
-    if [&user, &local, &project]
-        .into_iter()
-        .any(|s| flag(s, "disableAllHooks"))
-    {
+    // Claude reads the shared settings where it was started, and the local ones
+    // at the root of the repository, for a worktree in the main checkout.
+    let project = settings(&project_dir.join(".claude/settings.json"), false);
+    let local = root.as_deref().unwrap_or(project_dir);
+    let local = settings(&local.join(".claude/settings.local.json"), false);
+    let trusted = trusted(&env.state_file, project_dir, root.as_deref());
+    let off = |settings| flag(settings, "disableAllHooks");
+    let off = if trusted {
+        off(&local).or(off(&project)).or(off(&user)) == Some(true)
+    } else {
+        // Such a folder can switch off, but not on again.
+        [&local, &project, &user]
+            .into_iter()
+            .any(|settings| off(settings) == Some(true))
+    };
+    if off {
         return None;
     }
-    if trusted(&env.state_file, project_dir) {
+    if trusted {
         if let Some(command) = command_of(&local).or_else(|| command_of(&project)) {
             return Some(command);
         }
@@ -366,8 +452,8 @@ pub(crate) fn chain_command(env: &ChainEnv, project_dir: &Path) -> Option<String
 /// The last answer of the main conversation, from the conversation file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Answer {
-    /// What the context held.
-    pub tokens: u64,
+    /// What the context held. `None` since a compaction.
+    pub tokens: Option<u64>,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
@@ -421,8 +507,16 @@ fn open_plain(path: &Path) -> Option<(fs::File, fs::Metadata)> {
     meta.is_file().then_some((file, meta))
 }
 
+fn is_compaction(line: &Value) -> bool {
+    let is = |name: &str, value: &str| line.get(name).and_then(Value::as_str) == Some(value);
+    is("type", "system")
+        && is("subtype", "compact_boundary")
+        && line.get("isSidechain").and_then(Value::as_bool) != Some(true)
+}
+
 /// The last answer of the main conversation in the tail of a conversation
-/// file, subagents left out.
+/// file, subagents left out. After a compaction its model still counts, but
+/// not its tokens.
 pub(crate) fn last_answer(path: &Path) -> Option<Answer> {
     let (mut file, meta) = open_plain(path)?;
     let start = meta.len().saturating_sub(TAIL_LIMIT);
@@ -435,22 +529,36 @@ pub(crate) fn last_answer(path: &Path) -> Option<Answer> {
         // The first line is cut.
         lines.next();
     }
-    lines
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(is_main_answer)
-        .find_map(|line| {
-            let message = line.get("message")?;
-            let usage = message.get("usage")?;
-            let tokens = usage_part(usage, "input_tokens")
-                .saturating_add(usage_part(usage, "cache_creation_input_tokens"))
-                .saturating_add(usage_part(usage, "cache_read_input_tokens"));
-            (tokens > 0).then(|| Answer {
-                tokens,
+    let mut compacted = false;
+    for line in lines.rev() {
+        let Ok(line) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if is_compaction(&line) {
+            compacted = true;
+        }
+        let Some(message) = line.get("message").filter(|_| is_main_answer(&line)) else {
+            continue;
+        };
+        let Some(usage) = message.get("usage") else {
+            continue;
+        };
+        let tokens = usage_part(usage, "input_tokens")
+            .saturating_add(usage_part(usage, "cache_creation_input_tokens"))
+            .saturating_add(usage_part(usage, "cache_read_input_tokens"));
+        if tokens > 0 {
+            return Some(Answer {
+                tokens: (!compacted).then_some(tokens),
                 model: model_name(message.get("model")).map(|id| model_of_id(&id)),
                 effort: effort_name(line.get("effort")),
-            })
-        })
+            });
+        }
+    }
+    compacted.then_some(Answer {
+        tokens: None,
+        model: None,
+        effort: None,
+    })
 }
 
 /// The tokens of the whole conversation, without input read from the cache.
@@ -605,7 +713,7 @@ pub(crate) fn shown(
             .map(|percent| percent.round() as u8),
         tokens: record
             .and_then(|r| r.tokens)
-            .or(answer.map(|answer| answer.tokens)),
+            .or(answer.and_then(|answer| answer.tokens)),
         cost_usd: record.and_then(|r| r.cost_usd),
         totals,
     };
@@ -662,6 +770,9 @@ pub(crate) fn cost_words(cost: f64) -> String {
 /// The time between two looks at the files.
 pub(crate) const PERIOD: Duration = Duration::from_secs(2);
 
+/// The conversation files that stay known while other tabs are looked at.
+const KEPT_TALKS: usize = 16;
+
 /// A tab that runs Claude and is looked at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Want {
@@ -680,6 +791,20 @@ pub(crate) struct Usage {
     pub record: Option<Record>,
     pub answer: Option<Answer>,
     pub totals: Option<Totals>,
+}
+
+impl Usage {
+    /// Whether both show the same. The time of the record is not shown.
+    fn same(&self, other: &Usage) -> bool {
+        let untimed = |usage: &Usage| {
+            let mut usage = usage.clone();
+            if let Some(record) = &mut usage.record {
+                record.written_at = 0;
+            }
+            usage
+        };
+        untimed(self) == untimed(other)
+    }
 }
 
 /// By the id of the tab.
@@ -710,10 +835,25 @@ impl Talk {
         if version == self.version && !self.more {
             return;
         }
+        let version_len = version.as_ref().map_or(0, |(_, len, _)| *len);
         match &version {
             Some((path, ..)) => {
                 if version != self.version {
-                    self.answer = last_answer(path);
+                    let grew = self
+                        .version
+                        .as_ref()
+                        .is_some_and(|(was, len, _)| was == path && len <= &version_len);
+                    let before = self.answer.take().filter(|_| grew);
+                    self.answer = match (last_answer(path), before) {
+                        // Pushed out of the tail by a long line.
+                        (None, before) => before,
+                        // Only the compaction is in the tail.
+                        (Some(now), Some(before)) if now.model.is_none() => Some(Answer {
+                            tokens: now.tokens,
+                            ..before
+                        }),
+                        (now, _) => now,
+                    };
                 }
                 self.more = self.totals.step(path);
             }
@@ -781,11 +921,14 @@ fn work(
         match ask {
             Ok(Ask::Want(tabs)) => {
                 wants = tabs;
-                talks.retain(|(projects, id), _| {
-                    wants
-                        .iter()
-                        .any(|w| w.session_id == *id && w.projects == *projects)
-                });
+                // Another workspace may be shown for a moment only.
+                if talks.len() > KEPT_TALKS {
+                    talks.retain(|(projects, id), _| {
+                        wants
+                            .iter()
+                            .any(|w| w.session_id == *id && w.projects == *projects)
+                    });
+                }
             }
             Ok(Ask::Forget(tab_id)) => {
                 if let Some(data) = data_dir {
@@ -823,7 +966,12 @@ fn work(
             })
             .collect();
         due = Instant::now() + if more { Duration::ZERO } else { period };
-        if next != last {
+        let same = next.len() == last.len()
+            && next
+                .iter()
+                .zip(&last)
+                .all(|((tab, now), (was_tab, was))| tab == was_tab && now.same(was));
+        if !same {
             last.clone_from(&next);
             found(next);
         }

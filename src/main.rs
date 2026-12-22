@@ -282,6 +282,9 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
                 std::sync::Arc::new(rusterm::notify::MacOsNotifier),
             )
         } else {
+            if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+                rusterm::use_context_folders(std::path::Path::new(&home));
+            }
             rusterm::live_app_after_move(
                 wake,
                 launch,

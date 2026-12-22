@@ -635,7 +635,7 @@ fn settings_keep_the_look_that_the_user_chose() {
 // ---- the fallback
 
 fn tail_tokens(path: &Path) -> Option<u64> {
-    last_answer(path).and_then(|answer| answer.tokens.into())
+    last_answer(path).and_then(|answer| answer.tokens)
 }
 
 /// The line that Claude Code 2.1.355 writes when it compacts.
@@ -944,7 +944,7 @@ fn totals_of_a_file_without_answers_are_none() {
 
 fn last(tokens: u64) -> Answer {
     Answer {
-        tokens: tokens.into(),
+        tokens: Some(tokens),
         model: Some("Opus 5.5".into()),
         effort: Some("low".into()),
     }
@@ -1125,7 +1125,7 @@ fn reading_runs_off_the_ui_thread_and_says_only_changes() {
     assert_eq!((&found[TAB].answer, found[TAB].totals), (&None, None));
     worker.want(vec![want(true)]);
     let found = next();
-    let tokens = |found: &Found| -> Option<u64> { found[TAB].answer.clone()?.tokens.into() };
+    let tokens = |found: &Found| -> Option<u64> { found[TAB].answer.clone()?.tokens };
     assert_eq!(tokens(&found), Some(111));
     assert_eq!(found[TAB].totals, totals(11, 5));
     assert!(
