@@ -8372,6 +8372,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cleared_name_of_a_folder_named_main_is_the_folder_above() {
+        for (folder, name) in [
+            ("/repos/rusterm/main", "rusterm"),
+            ("/repos/rusterm/main/", "rusterm"),
+            ("/repos/a\nb/main", "a?b"),
+            // Any other folder keeps its last part.
+            ("/repos/rusterm", "rusterm"),
+            ("/repos/rusterm/main-wt", "main-wt"),
+            ("/repos/rusterm/Main", "Main"),
+            ("/repos/main/docs", "docs"),
+            // There is no name above it.
+            ("/main", "main"),
+            ("/", "/"),
+        ] {
+            let mut app = rusterm();
+            app.workspaces[0].folder = Some(PathBuf::from(folder));
+            app.rename_workspace(0, "given");
+            assert_eq!(app.workspaces[0].name, "given", "{folder}");
+            app.rename_workspace(0, " ");
+            assert_eq!(app.workspaces[0].name, name, "renamed: {folder}");
+
+            let mut app = rusterm();
+            app.workspaces[0].name = "given".to_owned();
+            // A new folder alone changes no name.
+            app.update_workspace(0, Some(PathBuf::from(folder)), None);
+            assert_eq!(app.workspaces[0].name, "given", "{folder}");
+            app.update_workspace(0, None, Some(""));
+            assert_eq!(app.workspaces[0].name, name, "updated: {folder}");
+        }
+    }
+
+    #[test]
     fn rename_workspace_trims_and_falls_back_to_folder_or_tilde() {
         let mut app = rusterm();
         app.workspaces[0].folder = Some(PathBuf::from("/Users/dev/checkout/api-gateway"));
