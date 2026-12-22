@@ -1314,22 +1314,14 @@ impl Rusterm {
         Some(inspector::next_change(since, (self.clock)()))
     }
 
+    /// Whether a dialog or a menu is open.
     fn has_modal_open(&self) -> bool {
-        self.panel.page != profile_view::Page::Closed
-            || self.panel.login.is_some()
-            || self.hive.is_some()
-            || self.form.is_some()
-            || self.quick_tab_picker.is_some()
-            || self.close_confirm.is_some()
-            || self.app_settings_open
-            || self.tab_settings_open
-            || self.quit_dialog.is_some()
+        self.has_dialog_open()
+            || self.panel.page == profile_view::Page::Menu
             || self.tab_list
             || self.tab_menu.is_some()
             || self.workspace_menu.is_some()
             || self.workspace_sort_menu
-            || self.picker.is_some()
-            || self.arrived.is_some()
     }
 
     /// Whether a dialog is open that a key must not leave behind. A menu is
@@ -3972,17 +3964,55 @@ fn change(state: WriteSignal<Rusterm>, apply: impl Fn(&mut Rusterm) + 'static) -
     action(move || state.update(|rusterm| apply(rusterm)))
 }
 
+/// The search bar and the telemetry panel of the shown tab. Another profile
+/// closes them in the state, and the sessions have to know.
+#[derive(Default)]
+pub(crate) struct Panels {
+    tab: Option<SessionId>,
+    search: bool,
+    telemetry: bool,
+}
+
+impl Panels {
+    pub(crate) fn open_in(rusterm: &Rusterm) -> Self {
+        Self {
+            tab: rusterm.shown_live(),
+            search: rusterm.search_open,
+            telemetry: rusterm.telemetry_open,
+        }
+    }
+
+    /// Those that are not open in `rusterm` any more.
+    pub(crate) fn closed_in(self, rusterm: &Rusterm) -> Self {
+        Self {
+            search: self.search && !rusterm.search_open,
+            telemetry: self.telemetry && !rusterm.telemetry_open,
+            ..self
+        }
+    }
+
+    /// Clears the search marks and ends the sampling for the panel.
+    pub(crate) fn end(&self, sessions: &Sessions) {
+        if self.telemetry {
+            sessions.set_telemetry_open(false);
+        }
+        if self.search {
+            if let Some(live) = self.tab.and_then(|id| sessions.live(id)) {
+                live.clear_search();
+            }
+        }
+    }
+}
+
 /// Applies `apply`, and then gives the keyboard to the terminal that is shown.
 fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) {
     let mut previous = None;
     let mut shown = None;
     let mut search_query = None;
-    // Another profile closes these; the sessions have to know.
-    let mut search_closed = false;
-    let mut telemetry_closed = false;
+    let mut closed = Panels::default();
     state.update(|rusterm| {
         previous = rusterm.shown_live();
-        let (search_open, telemetry_open) = (rusterm.search_open, rusterm.telemetry_open);
+        let panels = Panels::open_in(rusterm);
         let before = (
             rusterm.selected,
             rusterm.current().map(|w| (w.selected, w.sessions.len())),
@@ -4003,25 +4033,14 @@ fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) 
                 .reveal_now(rusterm.selected, rusterm.moves);
         }
         shown = rusterm.shown_live();
-        search_closed = search_open && !rusterm.search_open;
-        telemetry_closed = telemetry_open && !rusterm.telemetry_open;
-        if search_closed {
-            rusterm.search_match = (0, 0);
-        }
+        closed = panels.closed_in(rusterm);
         if rusterm.search_open && shown != previous {
             search_query = Some(rusterm.search_query.clone());
             rusterm.search_match = (0, 0);
         }
     });
     if let Some(sessions) = ui {
-        if telemetry_closed {
-            sessions.set_telemetry_open(false);
-        }
-        if search_closed {
-            if let Some(left) = previous.and_then(|id| sessions.live(id)) {
-                left.clear_search();
-            }
-        }
+        closed.end(sessions);
         if let Some(query) = search_query {
             if let Some(prev_live) = previous.and_then(|id| sessions.live(id)) {
                 prev_live.clear_search();

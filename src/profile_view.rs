@@ -501,7 +501,9 @@ fn submit_name(state: Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut changed = false;
+        let mut closed = Panels::default();
         state.1.update(|h| {
+            let panels = Panels::open_in(h);
             let name = h.panel.name.clone();
             let creating = h.panel.page == Page::New;
             let result = if creating {
@@ -522,9 +524,11 @@ fn submit_name(state: Shared, ui: &Ui) -> Action {
                     changed = creating;
                 }
             }
+            closed = panels.closed_in(h);
         });
-        if changed {
-            if let Some(s) = &ui {
+        if let Some(s) = &ui {
+            closed.end(s);
+            if changed {
                 s.show(None)
             }
         }
