@@ -1853,7 +1853,9 @@ fn a_layout_that_the_user_chose_stays_when_the_folder_changes() {
     let scratch = shop("main-chosen");
     let file = scratch.0.join("workspaces.json");
     let mut window = keeping_dialog(&file);
-    window.type_text(&at(&scratch, "plain"));
+    window.type_text(&at(&scratch, "shop/linked"));
+    window.wait("Alongside", |w| layout(w) == "alongside");
+    // The choice that is on takes no press, so this is the one to choose.
     window.press("ws-grouped");
     click(&mut window, FOLDER);
     retype(&mut window, &at(&scratch, "shop/main"));
@@ -1907,12 +1909,15 @@ fn settings_keep_the_layout_and_a_cleared_name_takes_the_repo_name() {
 
 #[test]
 fn the_picker_puts_a_worktree_where_the_command_does() {
-    for (choice, place) in [("ws-grouped", "shop/main-wt"), ("ws-alongside", "shop")] {
+    for (choice, place) in [("grouped", "shop/main-wt"), ("alongside", "shop")] {
         for start in ["shop/main", "shop/linked"] {
             let scratch = shop("main-picker");
             let mut window = open_dialog();
             window.type_text(&at(&scratch, start));
-            window.press(choice);
+            wait_for_rows(&mut window, &[at(&scratch, start)]);
+            if layout(&window) != choice {
+                window.press(&format!("ws-{choice}"));
+            }
             click(&mut window, &format!("{DIALOG}-confirm"));
             window.wait("the workspace", |w| w.has("workspace-1"));
             window.press("quick-open-tab");
