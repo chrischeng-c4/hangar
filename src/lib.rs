@@ -74,6 +74,7 @@ mod restart_ui_tests;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
+pub mod statusline_tap;
 pub mod sort;
 pub mod start_claude;
 #[cfg(test)]

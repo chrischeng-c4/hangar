@@ -4,8 +4,12 @@
 //! of the user's own status line command, the fallback from the conversation
 //! file, and what the Inspector and the tab list show.
 
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
 
 /// From this percentage a tab counts as nearly full (docs/context-usage.md, 6).
 pub(crate) const NEARLY_FULL: u8 = 80;
@@ -26,19 +30,69 @@ pub(crate) struct Record {
     pub written_at: u64,
 }
 
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn percentage(value: Option<&Value>) -> Option<f64> {
+    value?.as_f64().filter(|p| p.is_finite() && (0. ..=100.).contains(p))
+}
+
+fn token_count(value: Option<&Value>) -> Option<u64> {
+    value?.as_u64().filter(|&n| n > 0)
+}
+
+fn model_name(value: Option<&Value>) -> Option<String> {
+    let name = value?.as_str()?.trim();
+    (!name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control))
+        .then(|| name.to_owned())
+}
+
 impl Record {
     /// The record of the JSON that Claude Code gives the status line command.
-    pub(crate) fn from_status(_input: &[u8], _now: u64) -> Option<Record> {
-        unimplemented!()
+    pub(crate) fn from_status(input: &[u8], now: u64) -> Option<Record> {
+        let json: Value = serde_json::from_slice(input).ok()?;
+        let session_id = json.get("session_id")?.as_str()?;
+        if !valid_session_id(session_id) {
+            return None;
+        }
+        let window = json.get("context_window");
+        Some(Record {
+            session_id: session_id.to_owned(),
+            used_percentage: percentage(window.and_then(|w| w.get("used_percentage"))),
+            tokens: token_count(window.and_then(|w| w.get("total_input_tokens"))),
+            model: model_name(json.get("model").and_then(|m| m.get("display_name"))),
+            written_at: now,
+        })
     }
 
     pub(crate) fn to_json(&self) -> String {
-        unimplemented!()
+        json!({
+            "session_id": self.session_id,
+            "used_percentage": self.used_percentage,
+            "tokens": self.tokens,
+            "model": self.model,
+            "written_at": self.written_at,
+        })
+        .to_string()
     }
 
     /// A record file's content.
-    pub(crate) fn parse(_bytes: &[u8]) -> Option<Record> {
-        unimplemented!()
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Record> {
+        let json: Value = serde_json::from_slice(bytes).ok()?;
+        let session_id = json.get("session_id")?.as_str()?;
+        if !valid_session_id(session_id) {
+            return None;
+        }
+        Some(Record {
+            session_id: session_id.to_owned(),
+            used_percentage: percentage(json.get("used_percentage")),
+            tokens: token_count(json.get("tokens")),
+            model: model_name(json.get("model")),
+            written_at: json.get("written_at").and_then(Value::as_u64).unwrap_or(0),
+        })
     }
 }
 
@@ -47,15 +101,88 @@ pub(crate) fn record_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("context")
 }
 
+fn euid() -> u32 {
+    // SAFETY: no arguments, no failure.
+    unsafe { libc::geteuid() }
+}
+
+fn bad(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message.to_owned())
+}
+
+/// The record file of a tab, for a tab id of the form that Rusterm makes.
+fn record_file(data_dir: &Path, tab_id: &str) -> Option<PathBuf> {
+    (crate::tab_id::normalized(tab_id).as_deref() == Some(tab_id))
+        .then(|| record_dir(data_dir).join(format!("{tab_id}.json")))
+}
+
+/// The folder of the records, made when it is missing. A link, or a folder of
+/// somebody else, is refused.
+fn private_dir(data_dir: &Path) -> io::Result<PathBuf> {
+    let dir = record_dir(data_dir);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && meta.uid() == euid() => Ok(dir),
+        Ok(_) => Err(bad("the folder of the records is not a plain folder of this user")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(data_dir)?;
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            Ok(dir)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Writes the record of a tab. Only below `data_dir`, and for a tab id of the
 /// form of a UUID.
-pub(crate) fn write_record(_data_dir: &Path, _tab_id: &str, _record: &Record) -> io::Result<()> {
-    unimplemented!()
+pub(crate) fn write_record(data_dir: &Path, tab_id: &str, record: &Record) -> io::Result<()> {
+    let target = record_file(data_dir, tab_id).ok_or_else(|| bad("not a tab id"))?;
+    let dir = private_dir(data_dir)?;
+    if fs::symlink_metadata(&target).is_ok_and(|meta| !meta.is_file()) {
+        return Err(bad("the record file is not a plain file"));
+    }
+    let temp = dir.join(format!(".{tab_id}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)?;
+        file.write_all(record.to_json().as_bytes())?;
+        fs::rename(&temp, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// The bytes of a plain file of at most `limit` bytes. A link is refused when
+/// `follow` is false.
+fn read_plain(path: &Path, limit: u64, follow: bool) -> Option<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    if !follow {
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 /// The record of a tab. A link, a large file or a broken one gives `None`.
-pub(crate) fn read_record(_data_dir: &Path, _tab_id: &str) -> Option<Record> {
-    unimplemented!()
+pub(crate) fn read_record(data_dir: &Path, tab_id: &str) -> Option<Record> {
+    let path = record_file(data_dir, tab_id)?;
+    let dir = fs::symlink_metadata(record_dir(data_dir)).ok()?;
+    if !dir.is_dir() {
+        return None;
+    }
+    Record::parse(&read_plain(&path, RECORD_LIMIT, false)?)
 }
 
 /// Where the wrapper looks.
@@ -68,16 +195,116 @@ pub(crate) struct ChainEnv {
     pub managed: Vec<PathBuf>,
 }
 
+/// The state file can be large; this is a bound, not a typical size.
+const STATE_LIMIT: u64 = 32 << 20;
+
+fn settings(path: &Path, follow: bool) -> Option<Value> {
+    serde_json::from_slice(&read_plain(path, INPUT_LIMIT, follow)?).ok()
+}
+
+fn flag(settings: &Option<Value>, name: &str) -> bool {
+    settings.as_ref().and_then(|s| s.get(name)).and_then(Value::as_bool) == Some(true)
+}
+
+fn command_of(settings: &Option<Value>) -> Option<String> {
+    let line = settings.as_ref()?.get("statusLine")?;
+    if line.get("type").is_some_and(|kind| kind != "command") {
+        return None;
+    }
+    let command = line.get("command")?.as_str()?;
+    (!command.trim().is_empty()).then(|| command.to_owned())
+}
+
+/// Whether Claude Code recorded trust for `project_dir` or a folder above it.
+fn trusted(state_file: &Path, project_dir: &Path) -> bool {
+    let Some(bytes) = read_plain(state_file, STATE_LIMIT, true) else {
+        return false;
+    };
+    let Ok(state) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(projects) = state.get("projects").and_then(Value::as_object) else {
+        return false;
+    };
+    let real = fs::canonicalize(project_dir).ok();
+    [Some(project_dir.to_path_buf()), real]
+        .into_iter()
+        .flatten()
+        .flat_map(|dir| dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>())
+        .any(|dir| {
+            projects
+                .get(dir.to_string_lossy().as_ref())
+                .and_then(|p| p.get("hasTrustDialogAccepted"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
+}
+
 /// The status line command that Claude Code itself would have run without the
-/// wrapper, or `None` when nothing may run.
-pub(crate) fn chain_command(_env: &ChainEnv, _project_dir: &Path) -> Option<String> {
-    unimplemented!()
+/// wrapper, or `None` when nothing may run. The settings of a project come from
+/// a repository: they count only for a folder that Claude recorded as trusted.
+/// Policy files are above `--settings`, so Claude runs a managed command
+/// itself; here they can only switch the chain off.
+pub(crate) fn chain_command(env: &ChainEnv, project_dir: &Path) -> Option<String> {
+    let managed: Vec<Option<Value>> = env.managed.iter().map(|p| settings(p, true)).collect();
+    if managed
+        .iter()
+        .any(|m| flag(m, "allowManagedHooksOnly") || flag(m, "disableAllHooks"))
+    {
+        return None;
+    }
+    let user = settings(&env.config_dir.join("settings.json"), true);
+    let claude = project_dir.join(".claude");
+    let local = settings(&claude.join("settings.local.json"), false);
+    let project = settings(&claude.join("settings.json"), false);
+    if [&user, &local, &project].into_iter().any(|s| flag(s, "disableAllHooks")) {
+        return None;
+    }
+    if trusted(&env.state_file, project_dir) {
+        if let Some(command) = command_of(&local).or_else(|| command_of(&project)) {
+            return Some(command);
+        }
+    }
+    command_of(&user)
 }
 
 /// The tokens of the last answer of the main conversation in the tail of a
 /// conversation file, subagents left out.
-pub(crate) fn transcript_tokens(_path: &Path) -> Option<u64> {
-    unimplemented!()
+pub(crate) fn transcript_tokens(path: &Path) -> Option<u64> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let start = meta.len().saturating_sub(TAIL_LIMIT);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_LIMIT).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    if start > 0 {
+        // The first line is cut.
+        lines.next();
+    }
+    lines
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record.get("type").and_then(Value::as_str) == Some("assistant"))
+        .filter(|record| record.get("isSidechain").and_then(Value::as_bool) != Some(true))
+        .find_map(|record| {
+            let usage = record.get("message")?.get("usage")?;
+            let part = |name: &str| usage.get(name).and_then(Value::as_u64);
+            let sum = part("input_tokens")
+                .into_iter()
+                .chain(part("cache_creation_input_tokens"))
+                .chain(part("cache_read_input_tokens"))
+                .sum::<u64>();
+            (sum > 0).then_some(sum)
+        })
 }
 
 /// What the Inspector shows for the context of a tab.
@@ -92,23 +319,40 @@ pub(crate) enum Shown {
 /// tab, `running` whether Claude runs in it, `connected` whether the switch was
 /// on for the tab, `fallback` the tokens of the conversation file.
 pub(crate) fn shown(
-    _record: Option<&Record>,
-    _session_id: Option<&str>,
-    _running: bool,
-    _connected: bool,
-    _fallback: Option<u64>,
+    record: Option<&Record>,
+    session_id: Option<&str>,
+    running: bool,
+    connected: bool,
+    fallback: Option<u64>,
 ) -> Shown {
-    unimplemented!()
+    if !running {
+        return Shown::None;
+    }
+    let record = record
+        .filter(|r| connected && session_id == Some(r.session_id.as_str()));
+    let model = record.and_then(|r| r.model.clone());
+    if let Some(percent) = record.and_then(|r| r.used_percentage) {
+        return Shown::Percent { percent: percent.round() as u8, model };
+    }
+    match record.and_then(|r| r.tokens).or(fallback) {
+        Some(tokens) => Shown::Tokens { tokens, model },
+        None => Shown::None,
+    }
 }
 
 impl Shown {
     /// The tab list marks only a real percentage at or above the limit.
     pub(crate) fn nearly_full(&self) -> bool {
-        unimplemented!()
+        matches!(self, Shown::Percent { percent, .. } if *percent >= NEARLY_FULL)
     }
 }
 
 /// `148k tokens`, `950 tokens`, `1.2M tokens`.
-pub(crate) fn tokens_words(_tokens: u64) -> String {
-    unimplemented!()
+pub(crate) fn tokens_words(tokens: u64) -> String {
+    match tokens {
+        1 => "1 token".to_owned(),
+        0..=999 => format!("{tokens} tokens"),
+        1000..=999_499 => format!("{}k tokens", (tokens + 500) / 1000),
+        _ => format!("{:.1}M tokens", tokens as f64 / 1_000_000.),
+    }
 }
