@@ -27,8 +27,9 @@ const READS: [&str; 5] = [
     "status",
 ];
 
-/// Prints a line for each line it gets.
-const ECHO: &str = "stty -echo; echo ready; while read x; do echo \"got-$x\"; done";
+/// Prints a line for each line it gets, and a command as it is.
+const ECHO: &str = "stty -echo; echo ready; while read x; do \
+    case $x in !*) echo \"$x\";; *) echo \"got-$x\";; esac; done";
 
 struct App {
     harness: Harness,
@@ -254,6 +255,34 @@ fn a_new_size_and_output_at_the_same_time_end_with_both() {
         let now = app.direct.snapshot(0).expect("snapshot").size.columns;
         text.contains("got-after") && now < before && shown == Some(u32::from(now))
     });
+}
+
+#[test]
+fn a_click_does_not_run_what_a_tab_showed_before_it_was_hidden() {
+    let mut app = App::open("old-click");
+    app.direct.write_user(0, b"! echo ran-it\r").expect("write");
+    let run = "bang-run-0-0";
+    wait(&mut app.harness, "the button", |h| {
+        h.runtime().dom().by_id(run).is_some()
+    });
+    app.second_tab();
+    // The command leaves the screen while the tab is hidden.
+    for n in 0..60 {
+        app.print(0, &format!("line-{n}"));
+    }
+    app.daemon.hold(&["snapshot"], LATE);
+    command(&mut app.harness, "[", true);
+    assert!(app.harness.runtime().dom().by_id(run).is_some(), "old");
+    app.harness.runtime_mut().activate(run).expect("a press");
+    app.harness.draw();
+    app.daemon.release();
+    wait(&mut app.harness, "the current screen", |h| {
+        grid(h, 0).contains("got-line-59")
+    });
+    app.print(0, "end");
+    let lines = app.direct.tail_lines(0, 200).expect("tail");
+    let ran = lines.iter().any(|line| line.contains("got-echo ran-it"));
+    assert!(!ran, "{lines:?}");
 }
 
 #[test]
