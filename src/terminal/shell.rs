@@ -40,8 +40,8 @@ impl fmt::Display for ShellError {
             ),
             ShellError::NotFound => write!(
                 f,
-                "no {DEFAULT_SHELL} in ~/{INSTALLED} or on PATH, and $SHELL is not an \
-                 executable file; set {SHELL_VARIABLE} to the path of the shell"
+                "no {DEFAULT_SHELL} in the app, in ~/{INSTALLED} or on PATH, and $SHELL is not \
+                 an executable file; set {SHELL_VARIABLE} to the path of the shell"
             ),
         }
     }
@@ -49,11 +49,20 @@ impl fmt::Display for ShellError {
 
 impl std::error::Error for ShellError {}
 
-/// The shell for a new session, from rusterm's own environment.
+/// The shell for a new session, from rusterm's own environment. The order is
+/// in [`resolve_shell_in_app`].
 pub fn default_shell() -> Result<Shell, ShellError> {
     let value = |name| std::env::var_os(name);
-    resolve_shell(
-        value(SHELL_VARIABLE).as_deref(),
+    let chosen = value(SHELL_VARIABLE);
+    // Only a start that nothing named looks at the rush of the app.
+    let app = chosen
+        .as_ref()
+        .is_none_or(|chosen| chosen.is_empty())
+        .then(crate::app_rush::current)
+        .flatten();
+    resolve_shell_in_app(
+        chosen.as_deref(),
+        app.as_deref(),
         value("HOME").as_deref(),
         value("PATH").as_deref(),
         value("SHELL").as_deref(),
@@ -81,7 +90,6 @@ pub fn resolve_shell_in_app(
     path: Option<&OsStr>,
     login: Option<&OsStr>,
 ) -> Result<Shell, ShellError> {
-    let _ = app;
     let found = |program| Shell {
         program,
         fallback: false,
@@ -96,8 +104,12 @@ pub fn resolve_shell_in_app(
             .map(found)
             .ok_or_else(|| ShellError::NotExecutable(value.to_owned()));
     }
-    home.map(|home| Path::new(home).join(INSTALLED))
-        .filter(|p| p.is_absolute() && is_executable(p))
+    app.map(Path::to_path_buf)
+        .filter(|p| is_executable(p))
+        .or_else(|| {
+            home.map(|home| Path::new(home).join(INSTALLED))
+                .filter(|p| p.is_absolute() && is_executable(p))
+        })
         .or_else(|| search(OsStr::new(DEFAULT_SHELL), path))
         .map(found)
         .or_else(|| {
@@ -116,6 +128,8 @@ fn search(name: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path?)
         // A relative entry would depend on the folder of the session.
         .filter(|folder| folder.is_absolute())
+        // The shim folder of a tab has a `rush` that only points at the real one.
+        .filter(|folder| name != DEFAULT_SHELL || !folder.join("rush-agent").is_symlink())
         .map(|folder| folder.join(name))
         .find(|candidate| is_executable(candidate))
 }
@@ -262,6 +276,16 @@ mod tests {
         for folder in [home, bin, app] {
             std::fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    #[test]
+    fn an_app_from_a_disk_image_has_a_rush_when_the_mac_has_no_other() {
+        let (app, inside) = with_program("app-only.app", "Contents/Helpers/rush");
+        assert_eq!(
+            resolve_app(None, Some(&inside), "/no/such", "/usr/bin:/bin", "/bin/sh"),
+            shell(&inside, false)
+        );
+        std::fs::remove_dir_all(app).unwrap();
     }
 
     #[test]

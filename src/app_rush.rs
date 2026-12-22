@@ -6,29 +6,193 @@
 //! or an eject of the disk image never changes or removes the program of a
 //! running tab or daemon.
 
-use std::io;
+use sha2::{Digest, Sha256};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The rush inside the app bundle that has the program `exe`, when there is one.
+/// The program of the rush in the app, below `Contents`.
+const HELPER: &str = "Contents/Helpers/rush";
+/// What the folder name of a copy is made of: the commit, and this many hex
+/// digits of the hash of the program.
+const HASH_DIGITS: usize = 12;
+
 pub(crate) fn in_bundle(exe: &Path) -> Option<PathBuf> {
-    let _ = exe;
-    None
+    let bundle = crate::restart_window::bundle_of(exe)?;
+    let rush = bundle.join(HELPER);
+    let meta = fs::metadata(&rush).ok()?;
+    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(rush)
 }
 
-/// Makes the copy of `source` below `bin` (the folder of the copies) and
-/// returns the path of the copy.
-///
-/// `commit` is the 40 hex digits of the paired rush commit. `legacy` is the
-/// folder `~/.local/bin`, where the first copy looks for a rush that an older
-/// daemon may still run.
+fn hash_of(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn refuse(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+/// Makes sure `path` is a folder of this user that no link stands for and that
+/// nobody else can write to. Makes it (mode 0700) when it is not there.
+fn own_folder(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_err() {
+        DirBuilder::new().mode(0o700).create(path)?;
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(refuse(format!("{} is a link", path.display())));
+    }
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(refuse(format!("{} is not a folder of this user", path.display())));
+    }
+    if meta.permissions().mode() & 0o022 != 0 {
+        return Err(refuse(format!("others can write {}", path.display())));
+    }
+    Ok(())
+}
+
+fn temporary(folder: &Path, name: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    folder.join(format!(".{name}.tmp.{}.{seq}", std::process::id()))
+}
+
+/// Writes `bytes` to `path` through a temporary name and a rename.
+fn write_atomically(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = temporary(path.parent().unwrap_or(Path::new(".")), name);
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Points the link `link` at `target`, in one step.
+fn point_at(link: &Path, target: &Path) -> io::Result<()> {
+    let name = link.file_name().and_then(|n| n.to_str()).unwrap_or("link");
+    let tmp = temporary(link.parent().unwrap_or(Path::new(".")), name);
+    symlink(target, &tmp)?;
+    fs::rename(&tmp, link).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// A regular file that no link stands for.
+fn is_plain_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
 pub(crate) fn install_copy(
     source: &Path,
     bin: &Path,
     commit: &str,
     legacy: Option<&Path>,
 ) -> io::Result<PathBuf> {
-    let _ = (source, bin, commit, legacy);
-    Err(io::Error::other("not written yet"))
+    if commit.len() != 40 || !commit.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the rush commit is not a full lower-case commit id",
+        ));
+    }
+    let bytes = fs::read(source)?;
+    let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    own_folder(bin)?;
+    let folder = bin.join(format!("{commit}-{}", &hash[..HASH_DIGITS]));
+    let copy = folder.join("rush");
+    let fresh = fs::symlink_metadata(&folder).is_err();
+    own_folder(&folder)?;
+    if fs::symlink_metadata(&copy).is_ok() {
+        // Never replaced: a tab can run it.
+        if !is_plain_file(&copy) {
+            return Err(refuse(format!("{} is a link or not a file", copy.display())));
+        }
+    } else {
+        write_atomically(&copy, &bytes, 0o755)?;
+    }
+    // Checked before a tab uses it, every time.
+    if hash_of(&copy)? != hash {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} does not match the rush of the app", copy.display()),
+        ));
+    }
+    if fresh || !is_plain_file(&folder.join("rush.sha")) {
+        write_atomically(&folder.join("rush.sha"), format!("{commit}\n").as_bytes(), 0o644)?;
+    }
+    let current = bin.join("current");
+    let former = fs::read_link(&current)
+        .ok()
+        .map(|name| bin.join(name))
+        .filter(|former| former != &folder);
+    let previous = folder.join("rush.previous");
+    if fresh {
+        keep_previous(&previous, former.as_deref(), &bytes, legacy);
+    }
+    let _ = point_at(&current, Path::new(folder.file_name().unwrap_or_default()));
+    Ok(copy)
+}
+
+/// `rush.previous` of a new copy: the copy that was current, or else the rush
+/// that the install script left in `legacy` that is not this one.
+fn keep_previous(previous: &Path, former: Option<&Path>, new: &[u8], legacy: Option<&Path>) {
+    if let Some(former) = former {
+        let program = former.join("rush");
+        if is_plain_file(&program) {
+            let _ = point_at(previous, &program);
+            return;
+        }
+    }
+    let Some(legacy) = legacy else { return };
+    for name in ["rush", "rush.previous"] {
+        let candidate = legacy.join(name);
+        if let Ok(bytes) = fs::read(&candidate) {
+            if bytes != new && !bytes.is_empty() {
+                let _ = write_atomically(previous, &bytes, 0o755);
+                return;
+            }
+        }
+    }
+}
+
+/// The rush for a new tab, from the app this program runs in. `None` outside
+/// an app, or when the copy cannot be made (the reason goes to stderr).
+pub(crate) fn current() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let source = in_bundle(&exe)?;
+    let commit = option_env!(crate::names::var!("RUSH_SHA"))?;
+    let dirs = crate::rush_bridge::default_dirs()?;
+    let legacy = std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin"));
+    match install_copy(&source, &dirs.root.join("bin"), commit, legacy.as_deref()) {
+        Ok(copy) => Some(copy),
+        Err(error) => {
+            eprintln!("{}: cannot use the rush of the app: {error}", crate::names::CLI);
+            None
+        }
+    }
 }
 
 #[cfg(test)]

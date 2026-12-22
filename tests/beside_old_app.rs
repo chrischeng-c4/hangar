@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+mod bundle_support;
+use bundle_support::Stand;
+
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::DaemonClient;
 use rusterm::terminal::SpawnOptions;
@@ -213,25 +216,10 @@ fn a_program_that_does_not_end_fails_the_test() {
 }
 
 fn install(scratch: &Scratch, channel: &str) -> Output {
-    // The program of this checkout, where a release build would be.
-    let target = scratch.0.join("target");
-    fs::create_dir_all(target.join("release")).unwrap();
-    let program = target.join("release/rusterm");
-    if !program.exists() {
-        fs::copy(env!("CARGO_BIN_EXE_rusterm"), program).unwrap();
-    }
-    let mut command = Command::new("/bin/bash");
-    command
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/bundle-app.sh"))
-        .args([channel, "--skip-build"])
-        .env("HOME", &scratch.0)
-        .env("RUSTERM_TARGET_DIR", &target)
-        .env("RUSH_TARGET_DIR", scratch.0.join("rush-target"))
-        .env("RUSTERM_SIGN_IDENTITY", "no-such-identity-for-a-test")
-        // The Mac must not learn of an app in a temporary folder.
-        .env("RUSTERM_LSREGISTER", "/usr/bin/true")
-        .env_remove("RUSH_SHA");
-    within(command, Duration::from_secs(120), &target)
+    // The programs and the rush of this checkout are stand-ins (tests/bundle_support).
+    let stand = Stand::at(scratch.0.clone());
+    let command = stand.command(&[channel, "--skip-build"]);
+    within(command, Duration::from_secs(120), &stand.target)
 }
 
 #[test]
@@ -267,10 +255,10 @@ fn an_install_beside_an_old_app_changes_nothing_of_it() {
     }
 }
 
-/// An older rush does not know the new variables, and these channels leave it
-/// as it is.
+/// The app has its own rush now, so an old rush on the Mac is neither needed nor
+/// changed, and the install no longer says anything about it.
 #[test]
-fn an_install_that_leaves_an_old_rush_says_so() {
+fn an_install_leaves_an_old_rush_as_it_is_and_says_nothing() {
     for (channel, version) in [("--app-only", "0.3.3"), ("--preview", "unknown")] {
         let scratch = Scratch::new(&channel[2..]);
         old_home(&scratch, version);
@@ -278,12 +266,11 @@ fn an_install_that_leaves_an_old_rush_says_so() {
             // The first versions do not know `--json`.
             scratch.write(".local/bin/rush", "#!/bin/sh\nexit 2\n", 0o755);
         }
+        let before = fs::read(scratch.0.join(".local/bin/rush")).unwrap();
         let output = install(&scratch, channel);
         assert!(output.status.success(), "{output:?}");
         let said = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            said.contains(version) && said.contains("rush 0.7.1 or later"),
-            "{channel}: {said}"
-        );
+        assert!(!said.contains("rush 0.7.1 or later"), "{channel}: {said}");
+        assert_eq!(fs::read(scratch.0.join(".local/bin/rush")).unwrap(), before);
     }
 }

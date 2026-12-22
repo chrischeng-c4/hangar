@@ -105,33 +105,53 @@ impl Stand {
     pub fn new(tag: &str) -> Self {
         let root = std::env::temp_dir().join(format!("rusterm-stand-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
+        Self::at(root)
+    }
+
+    /// The stand-ins inside `root`, which is the home folder of the test, with the
+    /// programs in the target folders. Calling it again for the same folder is fine.
+    pub fn at(root: PathBuf) -> Self {
+        let stand = Self::bare_at(root);
+        stand.place(&stand.commit.clone());
+        stand
+    }
+
+    /// The same without programs in the target folders.
+    pub fn bare_at(root: PathBuf) -> Self {
         fs::create_dir_all(&root).unwrap();
         let stand = root.join("stand");
         let rush_src = stand.join("rush-src");
         let rusterm_src = stand.join("rusterm-src");
-        fs::create_dir_all(&rush_src).unwrap();
-        fs::create_dir_all(&rusterm_src).unwrap();
-        fs::write(
-            rush_src.join("Cargo.toml"),
-            format!("[package]\nname = \"rush\"\nversion = \"{RUSH_VERSION}\"\n"),
-        )
-        .unwrap();
-        fs::write(rush_src.join("LICENSE"), "The rush licence text\n").unwrap();
-        git(&rush_src, &["init", "-q"]);
-        git(&rush_src, &["add", "-A"]);
-        git(&rush_src, &["commit", "-q", "-m", "rush"]);
-        let commit = git(&rush_src, &["rev-parse", "HEAD"]);
-        fs::write(
-            rusterm_src.join("Cargo.toml"),
-            format!("[package]\nname = \"rusterm\"\nversion = \"{}\"\n", cargo_version()),
-        )
-        .unwrap();
-        fs::write(rusterm_src.join("LICENSE"), "The rusterm licence text\n").unwrap();
         let target = root.join("target");
         let rush_target = root.join("rush-target");
+        let fresh = !rush_src.join(".git").exists();
+        if fresh {
+            fs::create_dir_all(&rush_src).unwrap();
+            fs::create_dir_all(&rusterm_src).unwrap();
+            fs::write(
+                rush_src.join("Cargo.toml"),
+                format!("[package]\nname = \"rush\"\nversion = \"{RUSH_VERSION}\"\n"),
+            )
+            .unwrap();
+            fs::write(rush_src.join("LICENSE"), "The rush licence text\n").unwrap();
+            git(&rush_src, &["init", "-q"]);
+            git(&rush_src, &["config", "uploadpack.allowReachableSHA1InWant", "true"]);
+            git(&rush_src, &["add", "-A"]);
+            git(&rush_src, &["commit", "-q", "-m", "rush"]);
+            git(&rush_src, &["tag", &format!("v{}", cargo_version())]);
+            fs::write(
+                rusterm_src.join("Cargo.toml"),
+                format!("[package]\nname = \"rusterm\"\nversion = \"{}\"\n", cargo_version()),
+            )
+            .unwrap();
+            fs::write(rusterm_src.join("LICENSE"), "The rusterm licence text\n").unwrap();
+        }
+        let commit = git(&rush_src, &["rev-parse", "HEAD"]);
         for dir in [&target, &rush_target] {
-            fs::create_dir_all(dir.join("release")).unwrap();
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            if !dir.exists() {
+                fs::create_dir_all(dir.join("release")).unwrap();
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         let stand = Self {
             root,
@@ -142,7 +162,7 @@ impl Stand {
             rush_target,
         };
         stand.install_cargo();
-        stand.programs(RUSH_VERSION, &stand.commit.clone(), "");
+        stand.make(RUSH_VERSION, &stand.commit.clone(), "");
         stand
     }
 
@@ -152,19 +172,29 @@ impl Stand {
         )
     }
 
-    /// Puts the two programs into the target folders, as a build would. `note`
-    /// is text that the Rusterm program carries.
-    pub fn programs(&self, version: &str, sha: &str, note: &str) {
+    /// Makes the two programs in `made/`. `note` is text that the Rusterm program carries.
+    pub fn make(&self, version: &str, sha: &str, note: &str) {
         let made = self.root.join("made");
-        let rush = compile(&made, "rush", &self.rush_json(version, sha), "");
-        let rusterm = compile(
+        compile(&made, "rush", &self.rush_json(version, sha), "");
+        compile(
             &made,
             "rusterm",
             &format!("{{\"expected_rush_sha\":\"{}\",\"expected_rush_tag\":null}}", self.commit),
             note,
         );
-        fs::copy(&rush, self.rush_target.join("release/rush")).unwrap();
-        fs::copy(&rusterm, self.target.join("release/rusterm")).unwrap();
+    }
+
+    /// Puts the two programs into the target folders, as a build would.
+    pub fn place(&self, _sha: &str) {
+        let made = self.root.join("made");
+        fs::copy(made.join("rush"), self.rush_target.join("release/rush")).unwrap();
+        fs::copy(made.join("rusterm"), self.target.join("release/rusterm")).unwrap();
+    }
+
+    /// Makes and places the programs.
+    pub fn programs(&self, version: &str, sha: &str, note: &str) {
+        self.make(version, sha, note);
+        self.place(sha);
     }
 
     /// Packages for the licence texts: `(name, version, spdx, folder)`.
@@ -218,6 +248,10 @@ impl Stand {
     }
 
     fn install_cargo(&self) {
+        // A test that put a cargo of its own there keeps it.
+        if self.root.join(".cargo/bin/cargo").exists() {
+            return;
+        }
         write_executable(
             &self.root.join(".cargo/bin/cargo"),
             r##"#!/bin/bash
@@ -279,6 +313,9 @@ esac
 
 impl Drop for Stand {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        // A stand inside the folder of a test is removed with that folder.
+        if self.root.starts_with(std::env::temp_dir()) && self.root.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rusterm-stand-")) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }

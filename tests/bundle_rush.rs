@@ -270,3 +270,45 @@ fn an_app_with_the_home_folder_in_a_program_cannot_go_into_a_dmg() {
     assert!(!output.status.success(), "{}", text(&output));
     assert!(text(&output).contains("home folder"), "{}", text(&output));
 }
+
+#[test]
+fn the_notices_of_rush_are_taken_as_they_are_when_its_tag_has_them() {
+    let mut stand = Stand::new("notices");
+    // A crate of rush without a text would stop the build, but rush's own list is used instead.
+    let bare = stand.crate_folder("bare", &[("README.md", "no licence here\n")]);
+    stand.metadata(&stand.rush_src, &[("bare", "1.0.0", "MIT", &bare)]);
+    fs::write(stand.rush_src.join("THIRD_PARTY_NOTICES"), "Rush lists its crates\n").unwrap();
+    // The checkout must stay clean, so the file is committed.
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&stand.rush_src)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "notices"]);
+    let head = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&stand.rush_src)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    stand.commit = head.trim().to_owned();
+    stand.programs("0.7.1", &stand.commit.clone(), "");
+    let (output, stage) = stand.stage(None, true);
+    ok(&output);
+    let licences = stage.join("Rusterm.app/Contents/Resources/Licenses");
+    assert_eq!(
+        fs::read_to_string(licences.join("rush-THIRD_PARTY_NOTICES")).unwrap(),
+        "Rush lists its crates\n"
+    );
+}

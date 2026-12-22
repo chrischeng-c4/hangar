@@ -21,6 +21,18 @@ plist="$app/Contents/Info.plist"
     echo "Expected $name.app ($identifier)" >&2
     exit 1
 }
+# An app from an older build has no rush, no licence texts, or a path of the builder in a program.
+source "$root/scripts/home-paths.sh"
+[[ -x "$app/Contents/Helpers/rush" ]] || {
+    echo "error: $name.app has no rush in Contents/Helpers: build it again with scripts/bundle-app.sh" >&2
+    exit 1
+}
+[[ -s "$app/Contents/Resources/Licenses/THIRD-PARTY.txt" ]] || {
+    echo "error: $name.app has no licence texts in Contents/Resources/Licenses: build it again with scripts/bundle-app.sh" >&2
+    exit 1
+}
+assert_no_builder_path "$binary" "$exe" || exit 1
+assert_no_builder_path rush "$app/Contents/Helpers/rush" || exit 1
 /usr/bin/codesign --verify --deep --strict "$app"
 version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist")"
 arch="$(/usr/bin/lipo -archs "$exe" | tr ' ' '-')"

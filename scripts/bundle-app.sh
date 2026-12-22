@@ -5,9 +5,13 @@ set -euo pipefail
 #
 # Usage:
 #   bundle-app.sh                    Build & install ~/.local/bin/rush, ~/Applications/Rusterm.app, and ~/.local/bin/rusterm
-#   bundle-app.sh --app-only         Install Rusterm and its CLI without changing Rush
+#   bundle-app.sh --app-only         Install Rusterm and its CLI; ~/.local/bin/rush is not touched
 #   bundle-app.sh --preview          Install Rusterm Preview.app and rusterm-preview only
 #   bundle-app.sh --stage-dir <dir>  Build a signed bundle without installing or registering it
+#
+# Every channel has the paired rush inside the app (Contents/Helpers/rush, signed as com.faberline.rush),
+# the licence texts (Contents/Resources/Licenses) and no path of the home folder. Only the default
+# run, without --app-only, --preview or --stage-dir, also installs ~/.local/bin/rush.
 #   bundle-app.sh --icon-only <path> Generate AppIcon.icns only at <path> (for testing/preview)
 #   bundle-app.sh --skip-build       Package & install using pre-built release binaries
 #   bundle-app.sh --print-target-dirs Print RUSTERM_TARGET_DIR and RUSH_TARGET_DIR for this checkout, then exit (no build)
@@ -46,6 +50,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/names.sh"
+source "$SCRIPT_DIR/home-paths.sh"
 
 if [[ -z "${RUSTERM_DIR:-}" ]]; then
     if [[ -f "$SCRIPT_DIR/../Cargo.toml" ]] && grep -q 'name = "rusterm"' "$SCRIPT_DIR/../Cargo.toml"; then
@@ -312,9 +317,7 @@ require_build_dir() {
 
 if [[ -z "$ICON_ONLY_OUT" ]]; then
     require_target_dir "$RUSTERM_TARGET_DIR"
-    if [[ "$APP_ONLY" -eq 0 ]]; then
-        require_target_dir "$RUSH_TARGET_DIR"
-    fi
+    require_target_dir "$RUSH_TARGET_DIR"
     if [[ -n "$STAGE_DIR" ]]; then
         require_own_dir "$STAGE_DIR"
     fi
@@ -909,12 +912,11 @@ plan_rush() {
     [[ "$RUSH_COMMIT_EXPECT" =~ ^[0-9a-f]{40}$ ]] || fail "RUSH_SHA is not a full commit id"
 }
 
-# Which Rush revision and tag the build must have. The fetch happens only when Rush is built.
+# Which Rush revision and tag the build must have. The fetch happens when Rush is built, and for the
+# licence texts when it is not.
 RUSH_COMMIT_EXPECT=""
 RUSH_TAG_EXPECT=""
-if [[ "$APP_ONLY" -eq 0 || "$PREPARE_RUSH" -eq 1 ]]; then
-    plan_rush
-fi
+plan_rush
 if [[ "$PREPARE_RUSH" -eq 1 ]]; then
     if [[ -n "$RUSH_DIR" ]]; then
         echo "$RUSH_DIR"
@@ -928,50 +930,60 @@ fi
 # Decide the signing identity once, before the long build, so a missing identity warns early.
 resolve_sign_identity
 
-# 1. Build Rush (unless --skip-build or an app-only channel)
-if [[ "$APP_ONLY" -eq 0 ]]; then
-    if [[ "$SKIP_BUILD" -eq 0 ]]; then
-        if [[ -n "$RUSH_DIR" ]]; then
-            RUSH_SRC="$RUSH_DIR"
-        else
-            prepare_rush_source "$RUSH_COMMIT_EXPECT" "$RUSH_TAG_EXPECT"
-        fi
-        [[ -f "$RUSH_SRC/Cargo.toml" ]] || fail "Rush Cargo.toml not found at $RUSH_SRC/Cargo.toml"
-        require_build_dir "$RUSH_SRC" "$RUSH_TARGET_DIR"
-        echo "==> Building rush ${RUSH_TAG_EXPECT:-overridden} at $RUSH_COMMIT_EXPECT (release, target-dir: $RUSH_TARGET_DIR)..."
-        (cd "$RUSH_SRC" && cargo build "${CARGO_FLAGS[@]}" --locked --target-dir "$RUSH_TARGET_DIR" 9>&-)
-    fi
+# The Rush source: the override, or the checked copy of the pair. Its checkout is clean, so that its
+# build reports the revision and a clean tree.
+if [[ -n "$RUSH_DIR" ]]; then
+    RUSH_SRC="$RUSH_DIR"
+else
+    prepare_rush_source "$RUSH_COMMIT_EXPECT" "$RUSH_TAG_EXPECT"
+fi
+[[ -f "$RUSH_SRC/Cargo.toml" ]] || fail "Rush Cargo.toml not found at $RUSH_SRC/Cargo.toml"
 
-    RUSH_BIN="$RUSH_TARGET_DIR/release/rush"
-    if [[ ! -x "$RUSH_BIN" ]]; then
-        fail "built rush binary missing at $RUSH_BIN"
+# The paths of this build are mapped to fixed names, so that no program carries the home folder of the
+# person who built it. The flags of the caller stay. BUILD_ENCODED is for CARGO_ENCODED_RUSTFLAGS.
+# CFLAGS is only set when no path has a space, as C compilers read it split at spaces.
+build_flags() {
+    local sep=$'\x1f' flags="" path name real
+    if [[ -n "${CARGO_ENCODED_RUSTFLAGS+x}" ]]; then
+        flags="$CARGO_ENCODED_RUSTFLAGS"
+    elif [[ -n "${RUSTFLAGS:-}" ]]; then
+        flags="${RUSTFLAGS// /$sep}"
     fi
+    BUILD_CFLAGS="${CFLAGS:-}"
+    # The most general first: the last mapping that fits is the one that is used.
+    for pair in "HOME:$HOME" "cargo:${CARGO_HOME:-}" "rusterm:$RUSTERM_DIR" "rush:$RUSH_SRC"; do
+        name="${pair%%:*}"
+        path="${pair#*:}"
+        while IFS= read -r real; do
+            flags+="${flags:+$sep}--remap-path-prefix=$real=/build/$name"
+            if [[ "$real" != *[[:space:]]* ]]; then
+                BUILD_CFLAGS+="${BUILD_CFLAGS:+ }-ffile-prefix-map=$real=/build/$name"
+            fi
+        done < <(path_spellings "$path")
+    done
+    BUILD_ENCODED="$flags"
+}
+build_flags
+
+# 1. Build Rush (unless --skip-build)
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    require_build_dir "$RUSH_SRC" "$RUSH_TARGET_DIR"
+    echo "==> Building rush ${RUSH_TAG_EXPECT:-overridden} at $RUSH_COMMIT_EXPECT (release, target-dir: $RUSH_TARGET_DIR)..."
+    (cd "$RUSH_SRC" && CARGO_ENCODED_RUSTFLAGS="$BUILD_ENCODED" CFLAGS="$BUILD_CFLAGS" \
+        cargo build "${CARGO_FLAGS[@]}" --locked --target-dir "$RUSH_TARGET_DIR" 9>&-)
 fi
 
-# Validate Rush, but install it only after the app has been built and signed. The channels that
-# leave Rush alone use the revision that is already installed.
-if [[ "$APP_ONLY" -eq 0 ]]; then
-    export RUSTERM_RUSH_SHA="$RUSH_COMMIT_EXPECT"
-    export RUSTERM_RUSH_TAG="$RUSH_TAG_EXPECT"
-    RUSH_EXPECT_VERSION=""
-    if [[ -n "$RUSH_TAG_EXPECT" ]]; then RUSH_EXPECT_VERSION="${RUSH_TAG_EXPECT#v}"; fi
-    export RUSH_EXPECT_VERSION
-elif [[ -n "${RUSH_SHA:-}" ]]; then
-    export RUSTERM_RUSH_SHA="$RUSH_SHA"
-elif [[ -s "$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE" ]]; then
-    RUSTERM_RUSH_SHA="$(<"$NAMES_BIN_DIR/$NAMES_RUSH_SHA_FILE")"
-    export RUSTERM_RUSH_SHA
+RUSH_BIN="$RUSH_TARGET_DIR/release/rush"
+if [[ ! -x "$RUSH_BIN" ]]; then
+    fail "built rush binary missing at $RUSH_BIN"
 fi
-# These channels do not install Rush. A Rush before 0.7.1 does not know the RUSTERM_ variables, so an
-# agent in a tab gets no text about the app, and its commands are not counted for that tab.
-FIRST_RUSH=0.7.1
-if [[ "$APP_ONLY" -eq 1 && -x "$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" ]]; then
-    RUSH_HERE="$("$NAMES_BIN_DIR/$NAMES_RUSH_PROGRAM" --version --json 2>/dev/null 9>&- |
-        python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || echo unknown)"
-    if [[ ! "$RUSH_HERE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! version_at_least "$RUSH_HERE" "$FIRST_RUSH"; then
-        echo "warning: the installed rush is $RUSH_HERE. $APP_NAME needs rush $FIRST_RUSH or later: until then agents in its tabs get no text about $APP_NAME. Run scripts/bundle-app.sh without --app-only and --preview to install both." >&2
-    fi
-fi
+
+# Validate Rush, but install it only after the app has been built and signed.
+export RUSTERM_RUSH_SHA="$RUSH_COMMIT_EXPECT"
+export RUSTERM_RUSH_TAG="$RUSH_TAG_EXPECT"
+RUSH_EXPECT_VERSION=""
+if [[ -n "$RUSH_TAG_EXPECT" ]]; then RUSH_EXPECT_VERSION="${RUSH_TAG_EXPECT#v}"; fi
+export RUSH_EXPECT_VERSION
 # The report is read whole first: a reader that stops early would end the program with SIGPIPE.
 validate_rush() {
     local report
@@ -989,9 +1001,7 @@ if b.get("dirty") is not False:
 if b.get("protocol_version")!=2:
     sys.exit("Rush protocol version mismatch")' <<<"$report"
 }
-if [[ "$APP_ONLY" -eq 0 ]]; then
-    validate_rush "$RUSH_BIN"
-fi
+validate_rush "$RUSH_BIN"
 
 # 2. Build (unless --skip-build) and assemble ~/Applications/Rusterm.app
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
@@ -1001,7 +1011,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     fi
     require_build_dir "$RUSTERM_DIR" "$RUSTERM_TARGET_DIR"
     echo "==> Building rusterm (release, target-dir: $RUSTERM_TARGET_DIR)..."
-    (cd "$RUSTERM_DIR" && cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSTERM_TARGET_DIR" 9>&-)
+    (cd "$RUSTERM_DIR" && CARGO_ENCODED_RUSTFLAGS="$BUILD_ENCODED" CFLAGS="$BUILD_CFLAGS" \
+        cargo build "${CARGO_FLAGS[@]}" --target-dir "$RUSTERM_TARGET_DIR" 9>&-)
 fi
 
 RUSTERM_BIN="$RUSTERM_TARGET_DIR/release/$NAMES_BUILT_PROGRAM"
@@ -1019,6 +1030,26 @@ if want and report.get("expected_rush_sha")!=want:
     sys.exit("Rusterm does not match the requested Rush build")
 if tag and report.get("expected_rush_tag")!=tag:
     sys.exit("Rusterm does not match the requested Rush tag")' <<<"$RUSTERM_REPORT"
+
+# No program of the app may carry a path of this machine. Checked on what is packaged, also for a
+# --skip-build of an older build.
+assert_no_builder_path rusterm "$RUSTERM_BIN" "$RUSTERM_DIR" "$RUSH_SRC" "${CARGO_HOME:-}" || exit 1
+assert_no_builder_path rush "$RUSH_BIN" "$RUSTERM_DIR" "$RUSH_SRC" "${CARGO_HOME:-}" || exit 1
+
+# The licence texts of both programs. A crate without one stops the script, before an app is made.
+licence_metadata() {
+    local dir="$1" out="$2" triple
+    triple="$(uname -m | sed 's/^arm64$/aarch64/')-apple-darwin"
+    local flags=(--format-version 1 --locked --filter-platform "$triple")
+    if [[ "$CARGO_OFFLINE" == "1" ]]; then flags+=(--offline); fi
+    (cd "$dir" && cargo metadata "${flags[@]}" 9>&-) > "$out" \
+        || fail "cargo metadata failed in $dir, so the licence texts cannot be collected"
+}
+LICENCES_STAGE="$WORK_TMP/Licenses"
+licence_metadata "$RUSTERM_DIR" "$WORK_TMP/rusterm-metadata.json"
+licence_metadata "$RUSH_SRC" "$WORK_TMP/rush-metadata.json"
+python3 -I "$SCRIPT_DIR/licenses.py" "$LICENCES_STAGE" "$RUSTERM_DIR" "$WORK_TMP/rusterm-metadata.json" \
+    "$RUSH_SRC" "$WORK_TMP/rush-metadata.json" 9>&- || exit 1
 
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"
@@ -1074,8 +1105,21 @@ ICNS_DEST_STAGE="$RESOURCES_DIR/.AppIcon.icns.tmp.$$"
 cp "$ICNS_STAGE" "$ICNS_DEST_STAGE"
 mv -f "$ICNS_DEST_STAGE" "$RESOURCES_DIR/AppIcon.icns"
 
-# Deep-sign bundle and register with LaunchServices
-sign_path "$APP_DIR"
+# The rush of the pair goes into the app with its fixed identifier. It is signed first, and the app is
+# signed without --deep: --deep would sign it again under the name of its file.
+HELPERS_DIR="$CONTENTS_DIR/Helpers"
+mkdir -p "$HELPERS_DIR"
+RUSH_HELPER_STAGE="$HELPERS_DIR/.rush.tmp.$$"
+cp "$RUSH_BIN" "$RUSH_HELPER_STAGE"
+chmod 755 "$RUSH_HELPER_STAGE"
+sign_path "$RUSH_HELPER_STAGE" "$RUSH_SIGN_IDENTIFIER"
+validate_rush "$RUSH_HELPER_STAGE"
+mv -f "$RUSH_HELPER_STAGE" "$HELPERS_DIR/rush"
+rm -rf "$RESOURCES_DIR/Licenses"
+cp -R "$LICENCES_STAGE" "$RESOURCES_DIR/Licenses"
+
+# Sign the bundle and register it with LaunchServices
+codesign --force --sign "$SIGN_IDENTITY" "$APP_DIR"
 /usr/bin/codesign --verify --deep --strict "$APP_DIR"
 if [[ -n "$STAGE_DIR" ]]; then
     echo "==> Staged $APP_DIR"

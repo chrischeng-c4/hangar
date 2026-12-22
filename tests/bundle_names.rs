@@ -5,6 +5,9 @@
 //! Nothing here installs into the real home folder, registers an app or signs
 //! with a real identity: every run uses its own HOME and a stage folder.
 
+mod bundle_support;
+use bundle_support::Stand;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -101,24 +104,11 @@ fn plist_value(plist: &Path, key: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// Runs an app-only stage of one channel and returns its bundle folder. The
-/// built program is a stand-in that prints an empty report.
+/// Stages the app of one channel and returns its bundle folder. The built
+/// programs are the stand-ins of tests/bundle_support.
 fn stage(scratch: &Scratch, preview: bool) -> PathBuf {
-    let target = scratch.folder("target", 0o755);
-    scratch.folder("target/release", 0o755);
-    scratch.program("target/release/rusterm", "#!/bin/sh\necho '{}'\n");
-    let stage = scratch.0.join("stage");
-    let stage_text = stage.to_str().unwrap();
-    let target_text = target.to_str().unwrap();
-    let mut arguments = vec!["--skip-build", "--stage-dir", stage_text];
-    if preview {
-        arguments.insert(0, "--preview");
-    }
-    let output = bash(&bundle_script(), &arguments, scratch)
-        .env("RUSTERM_TARGET_DIR", target_text)
-        .env("RUSH_TARGET_DIR", scratch.0.join("rush"))
-        .output()
-        .unwrap();
+    let stand = Stand::at(scratch.0.clone());
+    let (output, stage) = stand.stage(preview.then_some("--preview"), true);
     assert!(output.status.success(), "{}", text(&output));
     let name = if preview {
         "Rusterm Preview"

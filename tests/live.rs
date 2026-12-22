@@ -431,7 +431,7 @@ fn a_fallback_shell_is_announced_in_its_tab() {
     });
     assert_eq!(
         window.name("shell-fallback"),
-        "rush was not found at ~/.local/bin/rush or on PATH. This tab uses /bin/sh."
+        "rush was not found in the app, at ~/.local/bin/rush or on PATH. This tab uses /bin/sh."
     );
 }
 

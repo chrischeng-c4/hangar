@@ -30,7 +30,7 @@ const RPC_TIMEOUT: Duration = Duration::from_millis(500);
 const SOCKET_PATH_MAX: usize = 103;
 /// How often the shims and the daemon are checked while tabs run.
 pub(crate) const REPAIR_INTERVAL: Duration = Duration::from_secs(2);
-const SHIM_NAMES: [&str; 4] = ["rush-agent", "sh", "bash", "zsh"];
+const SHIM_NAMES: [&str; 5] = ["rush-agent", "rush", "sh", "bash", "zsh"];
 
 /// Full telemetry & concurrency gate snapshot returned by `rush --daemon`
 /// on `rpc.sock` for `{"op":"status"}\n` (Frozen Contract v1).
@@ -408,6 +408,13 @@ pub(crate) fn fallback_env(
 pub(crate) fn setup_shims(runtime_dir: &Path, rush_program: &Path) -> io::Result<PathBuf> {
     ensure_private_dir(runtime_dir)?;
     let shims_dir = runtime_dir.join("shims");
+    // A rush found in the shim folder would make each link point at itself.
+    if rush_program.parent() == Some(shims_dir.as_path()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is in the shim folder", rush_program.display()),
+        ));
+    }
     ensure_private_dir(&shims_dir)?;
     for name in SHIM_NAMES {
         let link = shims_dir.join(name);
