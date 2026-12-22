@@ -66,7 +66,12 @@ printf '\033]7501;state=working:app=claude-code\033\\'; read x"#,
         s = sessions.display()
     );
     let mut window = Window::keeping(
-        move || Ok(Launch { options: sh(&script), fallback: false }),
+        move || {
+            Ok(Launch {
+                options: sh(&script),
+                fallback: false,
+            })
+        },
         file,
     );
     window.resize(WIDE.0, WIDE.1);
@@ -86,7 +91,10 @@ fn context_row_percentage() {
     let row = window.name("inspector-context");
     assert_eq!(row, "Context 42%, Opus 5.5");
     let texts = window.texts();
-    assert!(texts.contains("CONTEXT") && texts.contains("42%") && texts.contains("Opus 5.5"), "{texts}");
+    assert!(
+        texts.contains("CONTEXT") && texts.contains("42%") && texts.contains("Opus 5.5"),
+        "{texts}"
+    );
     assert!(!texts.contains("Nearly full"));
     assert!(!window.has("session-0-context"), "no chip below the limit");
 }
@@ -98,8 +106,14 @@ fn nearly_full_marks_the_inspector_and_the_tab() {
     ready(&mut window);
     window.wait("the row", |w| w.has("inspector-context"));
     let texts = window.texts();
-    assert!(texts.contains("Nearly full") && texts.contains("86%"), "{texts}");
-    assert_eq!(window.name("inspector-context"), "Context 86%, nearly full, Opus 5.5");
+    assert!(
+        texts.contains("Nearly full") && texts.contains("86%"),
+        "{texts}"
+    );
+    assert_eq!(
+        window.name("inspector-context"),
+        "Context 86%, nearly full, Opus 5.5"
+    );
     assert!(window.has("session-0-context"));
     assert_eq!(window.name("session-0-context"), "Context 86% full");
 }
@@ -110,7 +124,10 @@ fn context_row_tokens_only() {
     let mut window = claude(3, "sess-3");
     ready(&mut window);
     window.wait("the row", |w| w.has("inspector-context"));
-    assert_eq!(window.name("inspector-context"), "Context 148k tokens, Opus 5.5");
+    assert_eq!(
+        window.name("inspector-context"),
+        "Context 148k tokens, Opus 5.5"
+    );
     assert!(window.texts().contains("148k tokens"));
     assert!(!window.has("session-0-context"), "tokens never mark a tab");
 }
@@ -140,13 +157,19 @@ fn a_changed_record_changes_the_row() {
     record(6, "sess-6", Some(50.), None);
     let mut window = claude(6, "sess-6");
     ready(&mut window);
-    window.wait("50", |w| w.has("inspector-context") && w.name("inspector-context").starts_with("Context 50%"));
+    window.wait("50", |w| {
+        w.has("inspector-context") && w.name("inspector-context").starts_with("Context 50%")
+    });
     record(6, "sess-6", Some(91.), None);
-    window.wait("91", |w| w.has("inspector-context") && w.name("inspector-context").starts_with("Context 91%"));
+    window.wait("91", |w| {
+        w.has("inspector-context") && w.name("inspector-context").starts_with("Context 91%")
+    });
     assert!(window.has("session-0-context"));
     // A null percentage (after /compact) clears the percentage and the mark.
     record(6, "sess-6", None, None);
-    window.wait("cleared", |w| !w.has("inspector-context") && !w.has("session-0-context"));
+    window.wait("cleared", |w| {
+        !w.has("inspector-context") && !w.has("session-0-context")
+    });
 }
 
 #[allow(dead_code)]

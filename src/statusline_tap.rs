@@ -82,7 +82,11 @@ fn input_file(input: &[u8]) -> Option<File> {
     if let Some(home) = var("HOME") {
         folders.insert(
             0,
-            record_dir(&home.join("Library/Application Support").join(crate::instance_name())),
+            record_dir(
+                &home
+                    .join("Library/Application Support")
+                    .join(crate::instance_name()),
+            ),
         );
     }
     folders.into_iter().find_map(|folder| {
@@ -106,7 +110,10 @@ fn input_file(input: &[u8]) -> Option<File> {
 /// replace this process.
 pub fn run() -> i32 {
     let mut input = Vec::new();
-    let _ = std::io::stdin().lock().take(READ_LIMIT).read_to_end(&mut input);
+    let _ = std::io::stdin()
+        .lock()
+        .take(READ_LIMIT)
+        .read_to_end(&mut input);
     let Some(command) = prepare(&input) else {
         return 0;
     };

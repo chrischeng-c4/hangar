@@ -33,11 +33,15 @@ pub(crate) struct Record {
 fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn percentage(value: Option<&Value>) -> Option<f64> {
-    value?.as_f64().filter(|p| p.is_finite() && (0. ..=100.).contains(p))
+    value?
+        .as_f64()
+        .filter(|p| p.is_finite() && (0. ..=100.).contains(p))
 }
 
 fn token_count(value: Option<&Value>) -> Option<u64> {
@@ -122,7 +126,9 @@ fn private_dir(data_dir: &Path) -> io::Result<PathBuf> {
     let dir = record_dir(data_dir);
     match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() && meta.uid() == euid() => Ok(dir),
-        Ok(_) => Err(bad("the folder of the records is not a plain folder of this user")),
+        Ok(_) => Err(bad(
+            "the folder of the records is not a plain folder of this user",
+        )),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(data_dir)?;
             fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -203,7 +209,11 @@ fn settings(path: &Path, follow: bool) -> Option<Value> {
 }
 
 fn flag(settings: &Option<Value>, name: &str) -> bool {
-    settings.as_ref().and_then(|s| s.get(name)).and_then(Value::as_bool) == Some(true)
+    settings
+        .as_ref()
+        .and_then(|s| s.get(name))
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
 fn command_of(settings: &Option<Value>) -> Option<String> {
@@ -257,7 +267,10 @@ pub(crate) fn chain_command(env: &ChainEnv, project_dir: &Path) -> Option<String
     let claude = project_dir.join(".claude");
     let local = settings(&claude.join("settings.local.json"), false);
     let project = settings(&claude.join("settings.json"), false);
-    if [&user, &local, &project].into_iter().any(|s| flag(s, "disableAllHooks")) {
+    if [&user, &local, &project]
+        .into_iter()
+        .any(|s| flag(s, "disableAllHooks"))
+    {
         return None;
     }
     if trusted(&env.state_file, project_dir) {
@@ -328,11 +341,13 @@ pub(crate) fn shown(
     if !running {
         return Shown::None;
     }
-    let record = record
-        .filter(|r| connected && session_id == Some(r.session_id.as_str()));
+    let record = record.filter(|r| connected && session_id == Some(r.session_id.as_str()));
     let model = record.and_then(|r| r.model.clone());
     if let Some(percent) = record.and_then(|r| r.used_percentage) {
-        return Shown::Percent { percent: percent.round() as u8, model };
+        return Shown::Percent {
+            percent: percent.round() as u8,
+            model,
+        };
     }
     match record.and_then(|r| r.tokens).or(fallback) {
         Some(tokens) => Shown::Tokens { tokens, model },

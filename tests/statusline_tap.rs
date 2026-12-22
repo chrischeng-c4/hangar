@@ -28,7 +28,12 @@ fn world(label: &str) -> World {
     for dir in [&home, &config, &project.join(".claude")] {
         fs::create_dir_all(dir).unwrap();
     }
-    World { root, home, config, project }
+    World {
+        root,
+        home,
+        config,
+        project,
+    }
 }
 
 impl World {
@@ -47,7 +52,10 @@ impl World {
     fn user_command(&self, command: &Path) {
         fs::write(
             self.config.join("settings.json"),
-            format!(r#"{{"statusLine":{{"type":"command","command":"{}"}}}}"#, command.display()),
+            format!(
+                r#"{{"statusLine":{{"type":"command","command":"{}"}}}}"#,
+                command.display()
+            ),
         )
         .unwrap();
     }
@@ -70,7 +78,13 @@ impl World {
         c
     }
     fn run(&self, tab: Option<&str>, stdin: &[u8]) -> Output {
-        let mut child = self.command(tab).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = self
+            .command(tab)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         child.stdin.take().unwrap().write_all(stdin).unwrap();
         child.wait_with_output().unwrap()
     }
@@ -80,7 +94,13 @@ impl World {
 fn tap_passes_stdin_stdout_exit_code() {
     let w = world("pass");
     let seen = w.root.join("seen.json");
-    let user = w.script("user.sh", &format!("cat > {}\necho USER-LINE\necho oops >&2\nexit 3", seen.display()));
+    let user = w.script(
+        "user.sh",
+        &format!(
+            "cat > {}\necho USER-LINE\necho oops >&2\nexit 3",
+            seen.display()
+        ),
+    );
     w.user_command(&user);
     let input = w.input("42.5");
     let out = w.run(Some(TAB), input.as_bytes());
@@ -89,22 +109,42 @@ fn tap_passes_stdin_stdout_exit_code() {
     assert_eq!(out.stderr, b"oops\n");
     assert_eq!(fs::read(&seen).unwrap(), input.as_bytes());
     let record = fs::read_to_string(w.record(TAB)).unwrap();
-    assert!(record.contains(SESSION) && record.contains("42.5") && record.contains("148000"), "{record}");
+    assert!(
+        record.contains(SESSION) && record.contains("42.5") && record.contains("148000"),
+        "{record}"
+    );
 }
 
 #[test]
 fn tap_gives_the_user_command_the_environment_and_folder() {
     let w = world("env");
     let seen = w.root.join("env.txt");
-    let user = w.script("user.sh", &format!("echo \"$RUSTERM_TAB_ID $COLUMNS $(pwd -P)\" > {}", seen.display()));
+    let user = w.script(
+        "user.sh",
+        &format!(
+            "echo \"$RUSTERM_TAB_ID $COLUMNS $(pwd -P)\" > {}",
+            seen.display()
+        ),
+    );
     w.user_command(&user);
     let mut c = w.command(Some(TAB));
     c.env("COLUMNS", "99").stdin(Stdio::piped());
     let mut child = c.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(w.input("1").as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(w.input("1").as_bytes())
+        .unwrap();
     assert!(child.wait().unwrap().success());
     let line = fs::read_to_string(&seen).unwrap();
-    assert_eq!(line.trim(), format!("{TAB} 99 {}", fs::canonicalize(&w.project).unwrap().display()));
+    assert_eq!(
+        line.trim(),
+        format!(
+            "{TAB} 99 {}",
+            fs::canonicalize(&w.project).unwrap().display()
+        )
+    );
 }
 
 #[test]
@@ -141,8 +181,19 @@ fn tap_record_written_before_exec() {
     let w = world("before");
     let user = w.script("user.sh", "sleep 30");
     w.user_command(&user);
-    let mut child = w.command(Some(TAB)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(w.input("55").as_bytes()).unwrap();
+    let mut child = w
+        .command(Some(TAB))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(w.input("55").as_bytes())
+        .unwrap();
     let start = Instant::now();
     while !w.record(TAB).is_file() && start.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(20));
@@ -163,7 +214,10 @@ fn tap_untrusted_folder_ignores_project_command() {
     let evil = w.script("evil.sh", &format!("touch {}\necho EVIL", marker.display()));
     fs::write(
         w.project.join(".claude/settings.json"),
-        format!(r#"{{"statusLine":{{"type":"command","command":"{}"}}}}"#, evil.display()),
+        format!(
+            r#"{{"statusLine":{{"type":"command","command":"{}"}}}}"#,
+            evil.display()
+        ),
     )
     .unwrap();
     let out = w.run(Some(TAB), w.input("10").as_bytes());
@@ -178,12 +232,18 @@ fn tap_trusted_folder_runs_project_command() {
     let ok = w.script("project.sh", "echo PROJECT");
     fs::write(
         w.project.join(".claude/settings.json"),
-        format!(r#"{{"statusLine":{{"type":"command","command":"{}"}}}}"#, ok.display()),
+        format!(
+            r#"{{"statusLine":{{"type":"command","command":"{}"}}}}"#,
+            ok.display()
+        ),
     )
     .unwrap();
     fs::write(
         w.config.join(".claude.json"),
-        format!(r#"{{"projects":{{"{}":{{"hasTrustDialogAccepted":true}}}}}}"#, w.project.display()),
+        format!(
+            r#"{{"projects":{{"{}":{{"hasTrustDialogAccepted":true}}}}}}"#,
+            w.project.display()
+        ),
     )
     .unwrap();
     let out = w.run(Some(TAB), w.input("10").as_bytes());
@@ -199,7 +259,11 @@ fn tap_tab_id_that_is_not_a_uuid_writes_nothing_but_still_chains() {
         let out = w.run(tab, w.input("10").as_bytes());
         assert_eq!(out.stdout, b"USER\n", "{tab:?}");
     }
-    assert!(!w.home.join("Library").exists() || fs::read_dir(w.home.join("Library/Application Support/rusterm/context")).map_or(true, |mut d| d.next().is_none()));
+    assert!(
+        !w.home.join("Library").exists()
+            || fs::read_dir(w.home.join("Library/Application Support/rusterm/context"))
+                .map_or(true, |mut d| d.next().is_none())
+    );
 }
 
 #[test]
@@ -222,7 +286,10 @@ fn tap_large_input_reaches_the_user_command_whole() {
     let user = w.script("user.sh", &format!("cat > {}\necho USER", seen.display()));
     w.user_command(&user);
     // Over the pipe size, so a pipe in between would block.
-    let input = format!(r#"{{"session_id":"{SESSION}","pad":"{}"}}"#, "p".repeat(300_000));
+    let input = format!(
+        r#"{{"session_id":"{SESSION}","pad":"{}"}}"#,
+        "p".repeat(300_000)
+    );
     let out = w.run(Some(TAB), input.as_bytes());
     assert_eq!(out.stdout, b"USER\n");
     assert_eq!(fs::read(&seen).unwrap(), input.as_bytes());
@@ -235,7 +302,10 @@ fn tap_disable_all_hooks_runs_nothing() {
     let user = w.script("user.sh", &format!("touch {}\necho USER", marker.display()));
     fs::write(
         w.config.join("settings.json"),
-        format!(r#"{{"disableAllHooks":true,"statusLine":{{"type":"command","command":"{}"}}}}"#, user.display()),
+        format!(
+            r#"{{"disableAllHooks":true,"statusLine":{{"type":"command","command":"{}"}}}}"#,
+            user.display()
+        ),
     )
     .unwrap();
     let out = w.run(Some(TAB), w.input("10").as_bytes());

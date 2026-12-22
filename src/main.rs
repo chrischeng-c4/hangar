@@ -26,7 +26,10 @@ extern "C" fn handle_daemon_signal(_sig: libc::c_int) {
 fn main() -> ExitCode {
     // First of all, and with the environment as Claude Code made it: the
     // status line wrapper ends with the user's own command (#209).
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "statusline-tap") {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "statusline-tap")
+    {
         return ExitCode::from(rusterm::statusline_tap::run() as u8);
     }
     // First, before there is a thread: a tab of the old app hands them on.

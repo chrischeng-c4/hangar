@@ -19,13 +19,13 @@ mod claude_scan;
 pub mod claude_session;
 mod claude_tab;
 pub mod cli;
+pub(crate) mod context_usage;
+#[cfg(test)]
+mod context_usage_tests;
 pub mod control;
 pub mod daemon;
 pub mod daemon_client;
 mod daemon_upgrade;
-pub(crate) mod context_usage;
-#[cfg(test)]
-mod context_usage_tests;
 mod dialog;
 pub mod discover;
 mod folder;
@@ -78,12 +78,12 @@ mod restart_ui_tests;
 pub mod rush_bridge;
 mod sample;
 mod sessions;
-pub mod statusline_tap;
 pub mod sort;
 pub mod start_claude;
 #[cfg(test)]
 mod start_claude_tests;
 mod start_claude_view;
+pub mod statusline_tap;
 mod stop_check;
 mod store;
 mod strip;
