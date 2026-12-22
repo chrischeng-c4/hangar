@@ -81,7 +81,7 @@ All runs used Claude Code 2.1.354 in a pseudo terminal with a temporary `HOME`, 
   - An empty variable adds nothing.
 - **The variable is not a secret.** It holds the path of the program and three settings of the look. So Rush exports it as usual, and `wt exec` reads it.
 - `rusterm wt new` starts `claude` without Rush, so `wt exec` adds the argument itself from the same variable, also with a task, and not with `RUSTERM_AGENT_CONTEXT=0`.
-- **Tabs with a sign-in of their own.** There, `claude` is a program of Rusterm (`src/auth.rs`) that refuses `--settings`, because settings can choose another account. It lets the settings of the status line through: a JSON object whose only key is `statusLine`. Anything else is refused as before. With an API key, Rusterm has settings of its own; both go into one `--settings`, because only one counts. Rusterm types `"$RUSTERM_CLAUDE"` in these tabs. Rush adds the settings there too, when the command is the value that `RUSTERM_CLAUDE` had when Rush started. rush 0.8.1 is released only after a Rusterm that lets the status line through, because an older one would refuse to start Claude.
+- **Tabs with a sign-in of their own.** There, `claude` is a program of Rusterm (`src/auth.rs`) that refuses `--settings`, because settings can choose another account. It lets the settings of the status line through: `--settings <json>`, once, where the JSON is an object whose only key is `statusLine`, written exactly as Rusterm writes it. Anything else is refused as before: another key, a key twice, a file, `--settings=…`, a second `--settings`. With an API key, Rusterm has settings of its own; both go into one `--settings`, because only one counts. Rusterm types `"$RUSTERM_CLAUDE"` in these tabs. Rush adds the settings there too, when the command is the value that `RUSTERM_CLAUDE` had when Rush started. rush 0.8.1 is released only after a Rusterm that lets the status line through, because an older one would refuse to start Claude.
 - Rush does not add it when the command line already has `--settings`: the user's choice wins, and that tab uses the fallback.
 - A tab whose shell is not Rush (zsh fallback) has no argument. It uses the fallback. No shim and no change of `PATH` is made for this.
 - `rusterm statusline-tap` does three things in this order, and never fails the status line:
@@ -104,6 +104,24 @@ All runs used Claude Code 2.1.354 in a pseudo terminal with a temporary `HOME`, 
 - **The user's command is slow, fails or is missing.** The record is written before the command starts. Everything after the `exec` is the command's own: a slow one is cancelled by Claude on the next update, a failing one gives its exit code and output, a missing one gives the shell's error. The wrapper adds no text of its own.
 - **A missing or broken record never changes** what the user's command gets or prints: the write is best effort, with every error ignored.
 - **`refreshInterval`, `padding` and `hideVimModeIndicator`** of the user's own `statusLine` are lost, because the key is replaced as a whole. When Rusterm builds the JSON it copies these three values from the user-level setting, if there are any, so the look does not change. A project-level value is not copied (the folder is not known when the tab starts); this is a known limit.
+
+#### What each way to start Claude shows
+
+"Fallback" is the model, the effort, the tokens in the context and TOKENS USED. "All" is that with the percentage, the bar, the cost and the mark in the tab list. 0.8.1 stands for Rusterm 0.8.1 with rush 0.8.1.
+
+| How Claude starts | 0.8.0 | 0.8.1 |
+|---|---|---|
+| `claude` typed in a tab, also with a task that is more than one plain word, or by `rusterm tab open --cmd` | Fallback | All |
+| A line that Rusterm types: start, start with a name, resume, resume after a restart | Fallback | All |
+| The same in a tab with its own sign-in, by account or by API key | Fallback | All |
+| `rusterm wt new`, in any tab | All | All |
+| `claude <one word>`, `claude attach <id>`, an option that Rush does not know, the user's own `--append-system-prompt` or `--settings` | Fallback | Fallback |
+| The same with `--settings` in a tab with its own sign-in | Claude does not start, as before | As before |
+| A tab whose shell is not Rush | Fallback | Fallback |
+| A tab whose shell has run since before the update | Fallback | Fallback, until its shell starts again |
+| The integration switch Off, also `rusterm wt new` | Fallback | Fallback |
+| `RUSTERM_AGENT_CONTEXT=0` set by the user | Fallback | Fallback |
+| `claude -p`, a script, Hive: Claude without a screen in the tab | No rows of its own | No rows of its own |
 
 ### 2.3 The integration switch
 
