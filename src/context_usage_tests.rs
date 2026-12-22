@@ -24,7 +24,7 @@ fn status(percentage: &str, tokens: u64) -> String {
     format!(
         r#"{{"session_id":"{SESSION}","transcript_path":"/x/y.jsonl","cwd":"/work/secret-name",
         "model":{{"id":"claude-opus-5-5","display_name":"Opus 5.5"}},
-        "cost":{{"total_cost_usd":1.5}},
+        "cost":{{"total_cost_usd":4.8,"total_duration_ms":5}},"effort":{{"level":"medium"}},
         "context_window":{{"total_input_tokens":{tokens},"total_output_tokens":9,
         "context_window_size":1000000,"used_percentage":{percentage}}}}}"#
     )
@@ -36,6 +36,8 @@ fn record(percent: Option<f64>, tokens: Option<u64>) -> Record {
         used_percentage: percent,
         tokens,
         model: Some("Opus 5.5".into()),
+        effort: Some("medium".into()),
+        cost_usd: None,
         written_at: 100,
     }
 }
@@ -52,11 +54,13 @@ fn record_takes_only_the_allowed_fields() {
             used_percentage: Some(42.5),
             tokens: Some(148_000),
             model: Some("Opus 5.5".into()),
+            effort: Some("medium".into()),
+            cost_usd: Some(4.8),
             written_at: 7,
         }
     );
     let json = r.to_json();
-    for forbidden in ["secret-name", "transcript", "cost", "cwd", "/x/y"] {
+    for forbidden in ["secret-name", "transcript", "duration", "cwd", "/x/y"] {
         assert!(!json.contains(forbidden), "{forbidden} in {json}");
     }
     assert!(json.len() < RECORD_LIMIT as usize);
@@ -119,6 +123,8 @@ fn record_has_only_allowed_fields() {
     assert_eq!(
         keys,
         [
+            "cost_usd",
+            "effort",
             "model",
             "session_id",
             "tokens",
@@ -449,7 +455,74 @@ fn chain_settings_file_over_the_limit_is_ignored() {
     assert_eq!(chain_command(&f.env, &f.project), None);
 }
 
+#[test]
+fn record_cost_and_effort_of_the_wrong_kind_are_dropped() {
+    let read = |cost: &str, effort: &str| {
+        let json = format!(
+            r#"{{"session_id":"s1","cost":{{"total_cost_usd":{cost}}},"effort":{{"level":{effort}}}}}"#
+        );
+        let r = Record::from_status(json.as_bytes(), 1).unwrap();
+        (r.cost_usd, r.effort)
+    };
+    assert_eq!(read("0", "\"xhigh\""), (None, Some("xhigh".into())));
+    assert_eq!(read("-1", "7"), (None, None));
+    assert_eq!(read("\"4\"", "\"a b\""), (None, None));
+    assert_eq!(read("0.004", "null"), (Some(0.004), None));
+}
+
+#[test]
+fn record_is_removed_and_old_ones_are_pruned() {
+    let data = scratch("remove");
+    const OTHER: &str = "0b9f8c5e-2d57-4f0a-9d6e-3a1c7b8e4f11";
+    write_record(&data, TAB, &record(None, None)).unwrap();
+    write_record(&data, OTHER, &record(None, None)).unwrap();
+    write(record_dir(&data).join("notes.txt"), "of somebody else");
+    prune_records(&data, &[OTHER.to_owned()].into());
+    assert_eq!(read_record(&data, TAB), None);
+    assert!(read_record(&data, OTHER).is_some());
+    assert!(record_dir(&data).join("notes.txt").is_file());
+    remove_record(&data, OTHER);
+    assert_eq!(read_record(&data, OTHER), None);
+    remove_record(&data, "../notes");
+}
+
+// ---- the settings of a Claude launch
+
+#[test]
+fn settings_have_only_the_status_line() {
+    let exe = Path::new("/Apps/It's here/rusterm");
+    let json: serde_json::Value =
+        serde_json::from_str(&launch_settings(exe, None).unwrap()).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({ "statusLine": {
+            "type": "command",
+            "command": r"'/Apps/It'\''s here/rusterm' statusline-tap",
+        }})
+    );
+}
+
+#[test]
+fn settings_keep_the_numbers_of_the_user() {
+    let f = fixture("settings-user");
+    let user = f.env.config_dir.join("settings.json");
+    write(
+        &user,
+        r#"{"env":{"A":"b"},"statusLine":{"type":"command","command":"mine","padding":0,"refreshInterval":5}}"#,
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&launch_settings(Path::new("/r"), Some(&user)).unwrap()).unwrap();
+    assert_eq!(json["statusLine"]["padding"], 0);
+    assert_eq!(json["statusLine"]["refreshInterval"], 5);
+    assert_eq!(json.as_object().unwrap().len(), 1);
+    assert!(!json.to_string().contains("mine"));
+}
+
 // ---- the fallback
+
+fn tail_tokens(path: &Path) -> Option<u64> {
+    last_answer(path).map(|answer| answer.tokens)
+}
 
 fn assistant(tokens: (u64, u64, u64), side: bool) -> String {
     format!(
@@ -468,7 +541,7 @@ fn fallback_sums_the_input_side_of_the_last_main_answer() {
         assistant((2, 726, 109_935), false),
     ];
     write(&file, &lines.join("\n"));
-    assert_eq!(transcript_tokens(&file), Some(2 + 726 + 109_935));
+    assert_eq!(tail_tokens(&file), Some(2 + 726 + 109_935));
 }
 
 #[test]
@@ -483,20 +556,20 @@ fn subagent_does_not_change_number() {
         ]
         .join("\n"),
     );
-    assert_eq!(transcript_tokens(&file), Some(15));
+    assert_eq!(tail_tokens(&file), Some(15));
 }
 
 #[test]
 fn fallback_none_for_missing_broken_or_empty() {
     let dir = scratch("fb-none");
-    assert_eq!(transcript_tokens(&dir.join("missing.jsonl")), None);
+    assert_eq!(tail_tokens(&dir.join("missing.jsonl")), None);
     write(dir.join("a.jsonl"), "{broken\nnot json at all\n");
-    assert_eq!(transcript_tokens(&dir.join("a.jsonl")), None);
+    assert_eq!(tail_tokens(&dir.join("a.jsonl")), None);
     write(
         dir.join("b.jsonl"),
         r#"{"type":"user","message":{"content":"x"}}"#,
     );
-    assert_eq!(transcript_tokens(&dir.join("b.jsonl")), None);
+    assert_eq!(tail_tokens(&dir.join("b.jsonl")), None);
 }
 
 #[test]
@@ -511,7 +584,7 @@ fn transcript_tail_bounded() {
         text.push_str(filler);
     }
     write(&file, &text);
-    assert_eq!(transcript_tokens(&file), None);
+    assert_eq!(tail_tokens(&file), None);
     // A huge last line (no newline) does not crash or allocate beyond the tail.
     write(
         &file,
@@ -521,7 +594,7 @@ fn transcript_tail_bounded() {
             "y".repeat(3 * TAIL_LIMIT as usize)
         ),
     );
-    assert_eq!(transcript_tokens(&file), None);
+    assert_eq!(tail_tokens(&file), None);
 }
 
 #[test]
@@ -529,123 +602,316 @@ fn fallback_ignores_a_link() {
     let dir = scratch("fb-link");
     write(dir.join("real.jsonl"), &assistant((1, 1, 1), false));
     std::os::unix::fs::symlink(dir.join("real.jsonl"), dir.join("c.jsonl")).unwrap();
-    assert_eq!(transcript_tokens(&dir.join("c.jsonl")), None);
+    assert_eq!(tail_tokens(&dir.join("c.jsonl")), None);
+}
+
+// ---- the model of the conversation file
+
+#[test]
+fn last_answer_has_the_model_and_the_effort() {
+    let file = scratch("fb-model").join("c.jsonl");
+    let line = |model: &str, effort: &str| {
+        format!(
+            r#"{{"type":"assistant","isSidechain":false,{effort}"message":{{"id":"m","model":"{model}","usage":{{"input_tokens":7}}}}}}"#
+        )
+    };
+    write(&file, &line("claude-opus-5-5", r#""effort":"high","#));
+    let answer = last_answer(&file).unwrap();
+    assert_eq!(answer.model.as_deref(), Some("Opus 5.5"));
+    assert_eq!(answer.effort.as_deref(), Some("high"));
+    write(&file, &line("claude-haiku-4-5-20251001", ""));
+    let answer = last_answer(&file).unwrap();
+    assert_eq!(answer.model.as_deref(), Some("Haiku 4.5"));
+    assert_eq!(answer.effort, None);
+}
+
+#[test]
+fn model_ids_become_names_only_in_the_known_form() {
+    for (id, name) in [
+        ("claude-opus-5-5", "Opus 5.5"),
+        ("claude-sonnet-5", "Sonnet 5"),
+        ("claude-3-5-haiku-20241022", "Haiku 3.5"),
+        ("claude-opus-5-5[1m]", "Opus 5.5"),
+        (
+            "us.anthropic.claude-opus-5-5-v1:0",
+            "us.anthropic.claude-opus-5-5-v1:0",
+        ),
+        ("my-model", "my-model"),
+        ("claude-new-kind-5", "claude-new-kind-5"),
+    ] {
+        assert_eq!(model_of_id(id), name);
+    }
+}
+
+// ---- the totals of the conversation
+
+/// A record of the answer `id`: input, cache writes, cache reads, output.
+fn answer(id: &str, usage: (u64, u64, u64, u64), side: bool) -> String {
+    format!(
+        "{{\"type\":\"assistant\",\"isSidechain\":{side},\"message\":{{\"id\":\"{id}\",\"usage\":{{\"input_tokens\":{},\"cache_creation_input_tokens\":{},\"cache_read_input_tokens\":{},\"output_tokens\":{}}}}}}}\n",
+        usage.0, usage.1, usage.2, usage.3
+    )
+}
+
+fn append(path: &Path, text: &str) {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+/// Reads to the end of the file.
+fn read_all(reader: &mut TotalsReader, path: &Path) -> Option<Totals> {
+    while reader.step(path) {}
+    reader.totals()
+}
+
+fn totals(input: u64, output: u64) -> Option<Totals> {
+    Some(Totals { input, output })
+}
+
+#[test]
+fn totals_count_each_answer_once() {
+    let file = scratch("sum-once").join("c.jsonl");
+    // The last record of an answer counts.
+    let text = [
+        answer("a", (2, 100, 0, 1), false),
+        answer("a", (2, 100, 0, 30), false),
+        "{\"type\":\"user\",\"message\":{\"content\":\"\\\"assistant\\\"\"}}\n".to_owned(),
+        answer("b", (3, 200, 0, 40), false),
+        answer("a", (2, 100, 0, 30), false),
+    ];
+    write(&file, &text.concat());
+    assert_eq!(
+        read_all(&mut TotalsReader::default(), &file),
+        totals(305, 70)
+    );
+}
+
+#[test]
+fn totals_leave_out_cache_reads_and_subagents() {
+    let file = scratch("sum-cache").join("c.jsonl");
+    let text = answer("a", (1, 10, 900_000, 5), false) + &answer("s", (7, 7, 7, 7), true);
+    write(&file, &text);
+    assert_eq!(read_all(&mut TotalsReader::default(), &file), totals(11, 5));
+}
+
+#[test]
+fn totals_grow_with_the_file() {
+    let file = scratch("sum-grow").join("c.jsonl");
+    write(&file, &answer("a", (1, 10, 0, 5), false));
+    let mut reader = TotalsReader::default();
+    assert_eq!(read_all(&mut reader, &file), totals(11, 5));
+    // A line that is not whole yet waits for its end.
+    let next = answer("b", (1, 1, 0, 1), false);
+    let (start, end) = next.split_at(40);
+    append(&file, start);
+    assert_eq!(read_all(&mut reader, &file), totals(11, 5));
+    append(&file, end);
+    assert_eq!(read_all(&mut reader, &file), totals(13, 6));
+}
+
+#[test]
+fn totals_are_whole_or_nothing() {
+    let dir = scratch("sum-whole");
+    let file = dir.join("c.jsonl");
+    // Several steps: nothing is said before the last one.
+    let mut text = answer("a", (1, 10, 0, 5), false);
+    let filler = format!("{{\"type\":\"user\",\"x\":\"{}\"}}\n", "y".repeat(1 << 20));
+    while text.len() <= TOTALS_STEP as usize {
+        text.push_str(&filler);
+    }
+    text.push_str(&answer("b", (1, 1, 0, 1), false));
+    write(&file, &text);
+    let mut reader = TotalsReader::default();
+    assert!(reader.step(&file), "more is left");
+    assert_eq!(reader.totals(), None);
+    assert_eq!(read_all(&mut reader, &file), totals(13, 6));
+    // An answer that cannot be read would make the sum partial.
+    let broken = dir.join("broken.jsonl");
+    write(
+        &broken,
+        &(answer("a", (1, 1, 0, 1), false) + "{\"type\":\"assistant\",\"mess\n"),
+    );
+    assert_eq!(read_all(&mut TotalsReader::default(), &broken), None);
+    // So would a line that is too long to be kept.
+    let long = dir.join("long.jsonl");
+    write(
+        &long,
+        &(answer("a", (1, 1, 0, 1), false) + &"y".repeat(LINE_LIMIT + 2)),
+    );
+    assert_eq!(read_all(&mut TotalsReader::default(), &long), None);
+    // And a file over the limit is not read at all.
+    let huge = dir.join("huge.jsonl");
+    write(&huge, &answer("a", (1, 1, 0, 1), false));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&huge)
+        .unwrap()
+        .set_len(TOTALS_LIMIT + 1)
+        .unwrap();
+    assert_eq!(read_all(&mut TotalsReader::default(), &huge), None);
+}
+
+#[test]
+fn totals_start_again_for_a_shorter_file() {
+    let dir = scratch("sum-shorter");
+    let file = dir.join("c.jsonl");
+    write(
+        &file,
+        &(answer("a", (1, 10, 0, 5), false) + &answer("b", (1, 1, 0, 1), false)),
+    );
+    let mut reader = TotalsReader::default();
+    assert_eq!(read_all(&mut reader, &file), totals(13, 6));
+    write(&file, &answer("c", (1, 1, 0, 1), false));
+    assert_eq!(read_all(&mut reader, &file), totals(2, 1));
+    // Replaced by another file, also a longer one.
+    write(
+        dir.join("new"),
+        &answer("d", (500, 0, 0, 500), false).repeat(9),
+    );
+    fs::rename(dir.join("new"), &file).unwrap();
+    assert_eq!(read_all(&mut reader, &file), totals(500, 500));
+    fs::remove_file(&file).unwrap();
+    assert_eq!(read_all(&mut reader, &file), None);
+}
+
+#[test]
+fn totals_of_a_file_without_answers_are_none() {
+    let file = scratch("sum-none").join("c.jsonl");
+    write(&file, "{\"type\":\"user\"}\n");
+    assert_eq!(read_all(&mut TotalsReader::default(), &file), None);
 }
 
 // ---- what is shown
 
-fn pct(percent: u8) -> Shown {
-    Shown::Percent {
-        percent,
+fn last(tokens: u64) -> Answer {
+    Answer {
+        tokens,
         model: Some("Opus 5.5".into()),
+        effort: Some("low".into()),
     }
+}
+
+fn pct(percent: f64) -> Shown {
+    shown(
+        Some(&record(Some(percent), Some(100))),
+        Some(SESSION),
+        true,
+        None,
+        None,
+    )
+    .unwrap()
 }
 
 #[test]
 fn context_row_percentage() {
     let r = record(Some(42.4), Some(100));
-    assert_eq!(shown(Some(&r), Some(SESSION), true, true, None), pct(42));
-    let r = record(Some(42.5), None);
-    assert_eq!(shown(Some(&r), Some(SESSION), true, true, None), pct(43));
+    let s = shown(Some(&r), Some(SESSION), true, None, None).unwrap();
+    assert_eq!((s.percent, s.tokens), (Some(42), Some(100)));
+    assert_eq!(s.model_words().as_deref(), Some("Opus 5.5 · medium effort"));
+    assert_eq!(pct(42.5).percent, Some(43));
 }
 
 #[test]
 fn context_row_tokens_only() {
     let r = record(None, Some(148_000));
-    assert_eq!(
-        shown(Some(&r), Some(SESSION), true, true, Some(1)),
-        Shown::Tokens {
-            tokens: 148_000,
-            model: Some("Opus 5.5".into())
-        }
-    );
+    let s = shown(Some(&r), Some(SESSION), true, Some(&last(1)), None).unwrap();
+    assert_eq!((s.percent, s.tokens), (None, Some(148_000)));
     // The status line has no tokens yet: the conversation file gives them.
     let r = record(None, None);
-    assert_eq!(
-        shown(Some(&r), Some(SESSION), true, true, Some(9_000)),
-        Shown::Tokens {
-            tokens: 9_000,
-            model: Some("Opus 5.5".into())
-        }
-    );
+    let s = shown(Some(&r), Some(SESSION), true, Some(&last(9_000)), None).unwrap();
+    assert_eq!((s.percent, s.tokens), (None, Some(9_000)));
 }
 
 #[test]
 fn context_row_absent_without_data() {
-    assert_eq!(shown(None, Some(SESSION), true, true, None), Shown::None);
+    assert_eq!(shown(None, Some(SESSION), true, None, None), None);
+    // A new conversation: only the model is known.
     let r = record(None, None);
-    assert_eq!(
-        shown(Some(&r), Some(SESSION), true, true, None),
-        Shown::None
-    );
+    assert_eq!(shown(Some(&r), Some(SESSION), true, None, None), None);
+}
+
+#[test]
+fn model_without_effort_shows_only_its_name() {
+    let mut r = record(Some(5.), None);
+    r.effort = None;
+    // The status line says that the model has no effort: the file does not add one.
+    let s = shown(Some(&r), Some(SESSION), true, Some(&last(1)), None).unwrap();
+    assert_eq!(s.model_words().as_deref(), Some("Opus 5.5"));
 }
 
 #[test]
 fn record_of_other_session_ignored() {
-    let r = record(Some(90.), None);
-    assert_eq!(
-        shown(Some(&r), Some("other"), true, true, None),
-        Shown::None
-    );
-    assert_eq!(shown(Some(&r), None, true, true, None), Shown::None);
-    assert_eq!(
-        shown(Some(&r), Some("other"), true, true, Some(5)),
-        Shown::Tokens {
-            tokens: 5,
-            model: None
-        }
-    );
+    let mut r = record(Some(90.), None);
+    r.cost_usd = Some(3.);
+    assert_eq!(shown(Some(&r), Some("other"), true, None, None), None);
+    assert_eq!(shown(Some(&r), None, true, None, None), None);
+    let s = shown(Some(&r), Some("other"), true, Some(&last(5)), None).unwrap();
+    assert_eq!((s.percent, s.tokens, s.cost_usd), (None, Some(5), None));
 }
 
 #[test]
 fn ended_program_clears_value() {
     let r = record(Some(90.), Some(5));
+    let all = Totals {
+        input: 1,
+        output: 1,
+    };
     assert_eq!(
-        shown(Some(&r), Some(SESSION), false, true, Some(5)),
-        Shown::None
+        shown(Some(&r), Some(SESSION), false, Some(&last(5)), Some(all)),
+        None
     );
 }
 
 #[test]
 fn switch_off_shows_fallback_only() {
-    let r = record(Some(90.), Some(5));
+    // Without the connection there is no record.
+    let all = Totals {
+        input: 305_000,
+        output: 71_000,
+    };
+    let s = shown(None, Some(SESSION), true, Some(&last(148_000)), Some(all)).unwrap();
     assert_eq!(
-        shown(Some(&r), Some(SESSION), true, false, Some(148_000)),
-        Shown::Tokens {
-            tokens: 148_000,
-            model: None
-        }
+        (s.percent, s.tokens, s.cost_usd),
+        (None, Some(148_000), None)
     );
-    assert_eq!(
-        shown(Some(&r), Some(SESSION), true, false, None),
-        Shown::None
-    );
+    assert_eq!(s.model_words().as_deref(), Some("Opus 5.5 · low effort"));
+    assert_eq!(s.totals, Some(all));
+}
+
+#[test]
+fn no_cost_is_never_guessed() {
+    let r = record(Some(10.), Some(5));
+    let all = Totals {
+        input: 1,
+        output: 1,
+    };
+    let s = shown(Some(&r), Some(SESSION), true, None, Some(all)).unwrap();
+    assert_eq!((s.cost_usd, s.totals), (None, Some(all)));
 }
 
 #[test]
 fn null_percentage_after_compaction_clears_the_percentage() {
-    let before = record(Some(95.), Some(900_000));
-    let after = record(None, None);
-    assert!(shown(Some(&before), Some(SESSION), true, true, None).nearly_full());
-    assert!(!shown(Some(&after), Some(SESSION), true, true, None).nearly_full());
+    let mut after = record(None, None);
+    after.cost_usd = Some(1.);
+    let s = shown(Some(&after), Some(SESSION), true, None, None).unwrap();
+    assert!(pct(95.).nearly_full());
+    assert!(!s.nearly_full());
+    assert_eq!((s.percent, s.cost_usd), (None, Some(1.)));
 }
 
 #[test]
 fn tab_mark_at_limit_only() {
-    assert!(!pct(79).nearly_full());
-    assert!(pct(80).nearly_full());
-    assert!(pct(100).nearly_full());
+    assert!(!pct(79.).nearly_full());
+    assert!(pct(80.).nearly_full());
+    assert!(pct(100.).nearly_full());
     assert_eq!(NEARLY_FULL, 80);
 }
 
 #[test]
 fn no_mark_for_tokens_only() {
-    assert!(!Shown::Tokens {
-        tokens: 999_000,
-        model: None
-    }
-    .nearly_full());
-    assert!(!Shown::None.nearly_full());
+    let s = shown(None, Some(SESSION), true, Some(&last(999_000)), None).unwrap();
+    assert!(!s.nearly_full());
 }
 
 #[test]
@@ -655,4 +921,64 @@ fn tokens_are_words() {
     assert_eq!(tokens_words(148_000), "148k tokens");
     assert_eq!(tokens_words(148_499), "148k tokens");
     assert_eq!(tokens_words(1_200_000), "1.2M tokens");
+    assert_eq!(count_words(999), "999");
+    assert_eq!(count_words(142_000), "142k");
+}
+
+#[test]
+fn cost_words_are_an_estimate() {
+    assert_eq!(cost_words(4.8), "About $4.80");
+    assert_eq!(cost_words(13.204), "About $13.20");
+    assert_eq!(cost_words(0.004), "Under $0.01");
+    assert_eq!(cost_words(0.005), "About $0.01");
+}
+
+// ---- the thread that reads
+
+#[test]
+fn reading_runs_off_the_ui_thread_and_says_only_changes() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let data = scratch("worker");
+    let projects = data.join("projects");
+    let talk = projects.join(format!("-work/{SESSION}.jsonl"));
+    write(&talk, &answer("a", (1, 10, 100, 5), false));
+    write_record(&data, TAB, &record(Some(50.), Some(9))).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let me = std::thread::current().id();
+    let worker = Worker::start(
+        Some(data.clone()),
+        Duration::from_millis(20),
+        move |found| {
+            assert_ne!(std::thread::current().id(), me);
+            let _ = tx.send(found);
+        },
+    );
+    let want = |inspected| Want {
+        tab_id: TAB.into(),
+        session_id: SESSION.into(),
+        projects: projects.clone(),
+        inspected,
+    };
+    let next = || rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    // Not inspected: the record, and nothing of the conversation file.
+    worker.want(vec![want(false)]);
+    let found = next();
+    assert_eq!(found[TAB].record, Some(record(Some(50.), Some(9))));
+    assert_eq!((&found[TAB].answer, found[TAB].totals), (&None, None));
+    worker.want(vec![want(true)]);
+    let found = next();
+    assert_eq!(found[TAB].answer.as_ref().unwrap().tokens, 111);
+    assert_eq!(found[TAB].totals, totals(11, 5));
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "nothing changed"
+    );
+    append(&talk, &answer("b", (1, 1, 0, 1), false));
+    assert_eq!(next()[TAB].totals, totals(13, 6));
+    worker.forget(TAB.into());
+    assert_eq!(next()[TAB].record, None);
+    assert_eq!(read_record(&data, TAB), None);
+    worker.want(Vec::new());
+    assert!(next().is_empty());
 }

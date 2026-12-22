@@ -290,6 +290,23 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn settings_argument_on_off() {
+        let set = |on, settings: Option<&str>| {
+            let mut options = SpawnOptions::new("/bin/sh", "/");
+            connect(&mut options, settings.map(str::to_owned), on);
+            (options.env, options.env_remove)
+        };
+        let name = || OsString::from("RUSTERM_CLAUDE_SETTINGS");
+        assert_eq!(
+            set(true, Some("{}")),
+            (vec![(name(), "{}".into())], Vec::new())
+        );
+        // Nothing of the tab that this app was started from stays.
+        assert_eq!(set(false, Some("{}")), (Vec::new(), vec![name()]));
+        assert_eq!(set(true, None), (Vec::new(), vec![name()]));
+    }
+
     const PREVIEW: &str = "/Users/a/Library/Application Support/rusterm-preview/claude-plugin";
     const RELEASE: &str = "/Users/a/Library/Application Support/rusterm/claude-plugin";
 
