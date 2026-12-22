@@ -56,13 +56,14 @@ Both were taken on 2026-12-22 while #227 was open, so both have the differences 
 
 | Folder | Canvas version | Content |
 |---|---|---|
-| `design/v0.7.1/` | `1797949897-ab6e` | 69 artboards and `canvas.json` |
-| `design/v0.8.0/` | `1797949936-4975` | 72 artboards and `canvas.json` |
+| `design/v0.7.1/` | `1797950506-4583` | 68 artboards and `canvas.json` |
+| `design/v0.8.0/` | `1797950517-70de` | 71 artboards and `canvas.json` |
 
 `design/v0.7.1/` was taken after 0.7.1, from the artboards as corrected for #191. To keep it to what 0.7.1 showed, the source of `v0.7.1` was compared with the source of 0.8.0 (`8047afc`), and:
 
 - Three artboards of screens that 0.7.1 did not have are left out: `Dialogs/App-settings-claude-skills` (the switch of #203), `Next-context-inspector-model` and `Next-context-tab-list` (#209).
 - The notice of the shell fallback has the words of 0.7.1. The words "in the app," of #207 were drawn after this snapshot.
+- The corrections from the review of the pull request (shortcut bar, context row, Inspector button, texts of the Telemetry view, the workspace dialogs) show parts that are the same in `v0.7.1` and `8047afc`, so both snapshots have them.
 - It has **no artboard for App settings**. The one with the card of #203 shows a switch that 0.7.1 did not have, and the older one, on Archive, lacks buttons that 0.7.1 had.
 - `canvas.json` is the index of that canvas version, unchanged. It also lists the three artboards above and the Next and Archive ones, whose files are not in the folder.
 
