@@ -2007,6 +2007,83 @@ esac
         .is_some());
 }
 
+/// Settings can choose another account, so a profile refuses them. Those of the
+/// status line are from Rusterm itself (docs/context-usage.md, 2.2).
+#[test]
+fn claude_shim_lets_only_the_status_line_through() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let home = TempDir::new("profile-line");
+    let shim = home.path().join("claude");
+    let binary = home.path().join(".local/bin/claude");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    symlink(env!("CARGO_BIN_EXE_rusterm"), &shim).unwrap();
+    let body = r#"#!/bin/sh
+case "$*" in
+"auth status --json") printf '{"loggedIn":true,"authMethod":"claude.ai"}';;
+*) printf '%s\n' "$@";;
+esac
+"#;
+    fs::write(&binary, body).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(&shim);
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("RUSTERM_PROFILE_ID", "c".repeat(32))
+            .env("RUSTERM_AUTH_SOURCE", "oauth");
+        if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", path);
+        }
+        cmd.args(args).output().unwrap()
+    };
+    let line = r#"{"statusLine":{"command":"'/a b' statusline-tap","padding":3,"type":"command"}}"#;
+    let joined = format!("--settings={line}");
+    let file = home.path().join("line.json");
+    fs::write(&file, line).unwrap();
+    for args in [
+        &["--settings", line, "--resume", "abc"][..],
+        &["--resume", "abc", "--settings", line],
+    ] {
+        let out = run(args);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {error}");
+        let got: Vec<&str> = text.lines().collect();
+        assert_eq!(got.len(), 4, "{text}");
+        assert_eq!(
+            (got[0], &got[2..]),
+            ("--settings", &["--resume", "abc"][..])
+        );
+        let (got, want): (Value, Value) = (
+            serde_json::from_str(got[1]).unwrap(),
+            serde_json::from_str(line).unwrap(),
+        );
+        assert_eq!(got, want);
+    }
+    let more = r#"{"apiKeyHelper":"y","statusLine":{"command":"x","type":"command"}}"#;
+    let twice = r#"{"statusLine":{"command":"x"},"statusLine":{"command":"y"}}"#;
+    let twice_inside = r#"{"statusLine":{"command":"x","command":"y"}}"#;
+    for args in [
+        &["--settings", more][..],
+        &["--settings", twice],
+        &["--settings", twice_inside],
+        &["--settings", r#"{"env":{}}"#],
+        &["--settings", r#"{"statusLine":"x"}"#],
+        &["--settings", &line[..line.len() - 1]],
+        &["--settings", file.to_str().unwrap()],
+        &["--settings", ""],
+        &["--settings"],
+        &[&joined],
+        &["--settings", line, "--settings", line],
+        &["--settings", line, &joined],
+        &["--settings", line, "--bare"],
+    ] {
+        let out = run(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Conflicting"));
+    }
+}
+
 #[test]
 fn claude_shim_checks_identity_before_forwarding_commands() {
     use std::os::unix::fs::{symlink, PermissionsExt};

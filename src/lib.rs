@@ -20,6 +20,10 @@ mod claude_scan;
 pub mod claude_session;
 mod claude_tab;
 pub mod cli;
+pub(crate) mod context_usage;
+#[cfg(test)]
+mod context_usage_tests;
+mod context_view;
 pub mod control;
 pub mod daemon;
 pub mod daemon_client;
@@ -81,6 +85,7 @@ pub mod start_claude;
 #[cfg(test)]
 mod start_claude_tests;
 mod start_claude_view;
+pub mod statusline_tap;
 mod stop_check;
 mod store;
 mod strip;
@@ -1181,6 +1186,8 @@ pub struct Rusterm {
     inspector_page: process_page::InspectorPage,
     /// The changed files of the folders that the Inspector showed.
     changes: std::collections::HashMap<PathBuf, inspector::Changes>,
+    /// What Claude Code used, of the tabs that run it in the shown workspace.
+    context: context_usage::Found,
     shell_panel: start_claude::ShellPanel,
     /// The pull request answer of the tab that the Inspector shows.
     pull_line: Option<pull_line::Line>,
@@ -1275,6 +1282,7 @@ impl Rusterm {
             plain_terminal: false,
             inspector_page: Default::default(),
             changes: Default::default(),
+            context: Default::default(),
             shell_panel: Default::default(),
             pull_line: None,
             clock: Rc::new(Instant::now),
@@ -2876,6 +2884,12 @@ pub fn app(wake: impl Fn() + Send + Sync + 'static, rusterm: Rusterm) -> WeaveAp
     WeaveApp::new(wake, |cx| view_of(cx, signal(rusterm), None, None))
 }
 
+/// Lets the windows of this program read and keep the context usage of Claude
+/// Code below `home` (`docs/context-usage.md`). Without it they do neither.
+pub fn use_context_folders(home: &Path) {
+    context_usage::set_folders(home);
+}
+
 /// The shell to start in a new tab.
 pub struct Launch {
     pub options: SpawnOptions,
@@ -3512,6 +3526,7 @@ fn window(
         });
         start_claude_view::watch(cx, state, set_state, &sessions);
         process_page::watch(state, Rc::clone(&sessions));
+        context_view::watch(cx, state, set_state);
         cx.receive(ticks, move |()| set_state.update(|_| {}));
         cx.receive(counts, move |(folder, changes)| {
             set_state.update(|h| match changes {

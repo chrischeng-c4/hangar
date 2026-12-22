@@ -507,7 +507,7 @@ impl Transcripts {
     }
 
     /// The transcript of this session, in whichever project it is.
-    fn place(&mut self, projects: &Path, id: &str) -> Option<PathBuf> {
+    pub(crate) fn place(&mut self, projects: &Path, id: &str) -> Option<PathBuf> {
         let key = (projects.to_owned(), id.to_owned());
         if let Some(path) = self.places.get(&key).filter(|path| path.is_file()) {
             return Some(path.clone());
