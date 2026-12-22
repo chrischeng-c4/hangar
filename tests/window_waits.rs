@@ -65,11 +65,13 @@ fn the_last_screen_is_shown_and_the_ones_between_are_skipped() {
     let mut app = App::open("last");
     app.settle();
     let before = app.daemon.asked("snapshot", Some(0));
-    app.daemon.hold(&["snapshot"], Duration::from_millis(600));
+    // Held until all lines are there, however long that takes.
+    app.daemon.hold(&["snapshot"], Duration::from_secs(60));
     for n in 0..8 {
         app.print(0, &format!("line-{n}"));
         app.harness.take_wake(Duration::from_millis(20));
     }
+    app.daemon.release();
     wait(&mut app.harness, "the last line", |h| {
         grid(h, 0).contains("got-line-7")
     });

@@ -757,8 +757,11 @@ mod tests {
         let start = tab.user_input_seq();
         tab.write_user(b"a").unwrap();
         assert_eq!(tab.user_input_seq(), start + 1);
+        // One that is on its way was asked before the key; the next one not.
+        until("the key is sent", || lock(&tab.mirror.typed).open == 0);
+        let asked = readers.shared.asked.load(Ordering::Acquire);
         readers.mark(tab.id);
-        until("a read", || lock(&tab.mirror.state).asked > 1);
+        until("a read", || lock(&tab.mirror.state).asked > asked);
         assert_eq!(tab.user_input_seq(), start + 1, "counted twice");
         client.write_user(tab.id, b"b").unwrap();
         readers.mark(tab.id);
@@ -803,6 +806,12 @@ mod tests {
     fn a_write_that_failed_does_not_hide_a_later_one_of_another() {
         let (server, client, readers, tab) = attached("failed");
         let start = tab.user_input_seq();
+        let quiet = || {
+            let work = lock(&readers.shared.work);
+            let tab = &work.tabs[&tab.id];
+            !(tab.state_due || tab.state_asked || tab.screen_due || tab.screen_asked)
+        };
+        until("the first reads", quiet);
         // As a write that never arrived.
         tab.mirror.input_starts(1);
         tab.mirror.input_ends(false);
