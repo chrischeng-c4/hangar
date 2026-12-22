@@ -160,7 +160,7 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Pr
 
 側欄只有工作區清單會上下捲動。Profile、搜尋、排序與底部工具列保持可見。需要更多列時，到 **Manage profiles… → Compact** 切換為單行。隱藏 Profile 的通知僅顯示 Profile 與狀態。
 
-在 **Workspace settings** 選 **Alongside** 後，從 `spec-platform/main` 建立 `wt-probe` 會放在 `spec-platform/wt-probe`。原本的 **Grouped** 仍為預設，路徑是 `spec-platform/main-wt/wt-probe`。既有 worktree 保持原位。快速開啟、CLI 與 MCP 共用這項設定。
+在 **Workspace settings** 選 **Alongside** 後，從 `spec-platform/main` 建立 `wt-probe` 會放在 `spec-platform/wt-probe`。原本的 **Grouped** 仍為預設（主 checkout 在名為 `main` 的資料夾時，新 workspace 自動用 **Alongside**，名稱取上一層資料夾，見 [docs/worktree-layout.md](docs/worktree-layout.md)），路徑是 `spec-platform/main-wt/wt-probe`。既有 worktree 保持原位。快速開啟、CLI 與 MCP 共用這項設定。
 
 ```sh
 rusterm ws update --worktree-layout alongside
