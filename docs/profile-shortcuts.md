@@ -2,7 +2,7 @@
 
 Issue: #218. Planned for 0.8.1, after 0.8.0 (#214). The keys and the version were decided by the owner on 2026-12-22. Not built yet.
 
-Design: [Profile switcher with shortcuts](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-profile-shortcuts), waiting for approval.
+Design: [Profile switcher with shortcuts](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-profile-shortcuts), approved by the owner on 2026-12-22.
 
 ## Keys
 
