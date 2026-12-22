@@ -304,7 +304,7 @@ pub fn ensure_worktree(
     })
 }
 
-fn validate_worktree_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_worktree_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("worktree name must not be empty".to_owned());
     }
@@ -327,7 +327,7 @@ fn validate_worktree_name(name: &str) -> Result<(), String> {
     }
 }
 
-fn validate_git_ref(label: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_git_ref(label: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{label} must not be empty"));
     }

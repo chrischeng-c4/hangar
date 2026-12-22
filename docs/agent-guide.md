@@ -27,6 +27,16 @@ For isolated edits, add `--worktree api-check --branch feat/api-check --base mai
 
 `--cmd` submits shell input immediately, even with `--reuse` on a matching live tab. Avoid combining them. Never construct commands from untrusted text. Opening a tab does not prove the worker is ready.
 
+## Start a separate piece of work
+
+`rusterm wt new <name>` makes a new worktree and branch from the latest `origin/main`, opens a tab in it and starts Claude Code with a first task. It never reuses a folder or a branch. See [new-work.md](new-work.md).
+
+```sh
+rusterm wt new fix-login --model sonnet --prompt-file task.md --bg --json
+```
+
+Write a task that stands on its own: the goal, the files, and what "done" means. Afterwards check the tab with `rusterm tab read <id>`.
+
 ## Hand interactive input to the user
 
 A pipe can supply ordinary stdin. A password prompt that disables echo needs a terminal (TTY). If a command failed, check for partial effects before retrying. For a user-requested interactive command, use a temporary foreground tab. In Claude Code the user can run this in `!` mode, replacing `tool login` with the intended command.
