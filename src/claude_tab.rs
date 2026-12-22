@@ -199,6 +199,25 @@ mod tests {
         plugin: Option<&Path>,
         inherited: &[(&str, &str)],
     ) -> HashMap<String, String> {
+        launched(on, plugin, inherited, true)
+    }
+
+    /// The same for a daemon from before `env_remove`, which ignores it and
+    /// adds the startup text of its own.
+    fn seen_by_an_old_daemon(
+        on: bool,
+        plugin: Option<&Path>,
+        inherited: &[(&str, &str)],
+    ) -> HashMap<String, String> {
+        launched(on, plugin, inherited, false)
+    }
+
+    fn launched(
+        on: bool,
+        plugin: Option<&Path>,
+        inherited: &[(&str, &str)],
+        knows_env_remove: bool,
+    ) -> HashMap<String, String> {
         let inherited: HashMap<String, String> = inherited
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -210,10 +229,20 @@ mod tests {
         // As a terminal does it: what is inherited, without `env_remove`, with `env`.
         let mut command = Command::new("/usr/bin/env");
         command.env_clear().envs(&inherited);
-        for name in &options.env_remove {
-            command.env_remove(name);
+        if knows_env_remove {
+            for name in &options.env_remove {
+                command.env_remove(name);
+            }
         }
         command.envs(options.env.iter().map(|(k, v)| (k, v)));
+        if !knows_env_remove
+            && !options
+                .env
+                .iter()
+                .any(|(k, v)| k == var!("AGENT_CONTEXT") && v == "0")
+        {
+            command.env(var!("AGENT_BRIEF"), "text");
+        }
         let out = command.output().unwrap();
         String::from_utf8(out.stdout)
             .unwrap()
@@ -238,20 +267,46 @@ mod tests {
             fs::read_to_string(&manifest).unwrap(),
             include_str!("../plugin/.claude-plugin/plugin.json")
         );
-        // An older version, and a file that is not of Rusterm.
+        // An older version.
         fs::write(&manifest, "old").unwrap();
         write_plugin(&data).unwrap();
         assert_ne!(fs::read_to_string(&manifest).unwrap(), "old");
         assert_eq!(files(&data).len(), 2, "no temporary folder stays");
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_somebody_else_stays_where_it_is_and_nothing_is_replaced() {
+        let data = temp("foreign");
+        let folder = write_plugin(&data).unwrap();
+        let manifest = folder.join(".claude-plugin/plugin.json");
         fs::write(folder.join("notes.txt"), "mine").unwrap();
         fs::write(&manifest, "old").unwrap();
-        write_plugin(&data).unwrap();
-        let kept: Vec<String> = files(&data)
-            .into_iter()
-            .filter(|f| f.ends_with("notes.txt"))
+        let said = write_plugin(&data).unwrap_err().to_string();
+        assert!(said.contains("notes.txt"), "{said}");
+        assert_eq!(
+            fs::read_to_string(folder.join("notes.txt")).unwrap(),
+            "mine"
+        );
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "old");
+        let names: Vec<String> = fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(kept.len(), 1, "a file of somebody else is not removed");
+        assert_eq!(names, ["claude-plugin"], "no hidden folder is left");
         fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn off_also_works_with_a_daemon_that_does_not_know_env_remove() {
+        let inherited = [(PLUGIN_DIRS, RELEASE)];
+        let got = seen_by_an_old_daemon(false, None, &inherited);
+        assert_eq!(got.get(PLUGIN_DIRS).map_or("", String::as_str), "");
+        // The text is there, but rush does not add it.
+        assert_eq!(got[var!("AGENT_CONTEXT")], "0");
+        let on = seen_by_an_old_daemon(true, None, &[]);
+        assert_eq!(on[var!("AGENT_BRIEF")], "text");
+        assert!(!on.contains_key(var!("AGENT_CONTEXT")));
     }
 
     #[test]
@@ -282,13 +337,18 @@ mod tests {
         let inherited = format!("/mine:{PREVIEW}:~/more");
         let got = seen(true, Some(own), &[(PLUGIN_DIRS, &inherited)]);
         assert_eq!(got[PLUGIN_DIRS], format!("/mine:~/more:{RELEASE}"));
+        // Only the two folders of the app are ours, not any other name that
+        // starts the same.
+        let other = "/Users/a/Library/Application Support/rusterm-other/claude-plugin";
+        let got = seen(true, Some(own), &[(PLUGIN_DIRS, other)]);
+        assert_eq!(got[PLUGIN_DIRS], format!("{other}:{RELEASE}"));
     }
 
     #[test]
     fn off_is_a_plain_terminal_also_from_inside_a_rusterm_tab() {
         let inherited = [(PLUGIN_DIRS, RELEASE), (var!("AGENT_BRIEF"), "text")];
         let got = seen(false, Some(Path::new(RELEASE)), &inherited);
-        assert!(!got.contains_key(PLUGIN_DIRS));
+        assert_eq!(got.get(PLUGIN_DIRS).map_or("", String::as_str), "");
         assert!(!got.contains_key(var!("AGENT_BRIEF")));
         assert_eq!(got[var!("AGENT_CONTEXT")], "0");
 
