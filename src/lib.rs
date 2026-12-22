@@ -22,6 +22,9 @@ pub mod control;
 pub mod daemon;
 pub mod daemon_client;
 mod daemon_upgrade;
+pub(crate) mod context_usage;
+#[cfg(test)]
+mod context_usage_tests;
 mod dialog;
 pub mod discover;
 mod folder;
