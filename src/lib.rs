@@ -1677,28 +1677,17 @@ impl Rusterm {
         workspace.set_pinned(tab_index, pinned)
     }
 
-    /// Renames the workspace at `index`. Trims whitespace and falls back to the
-    /// folder basename or `"~"` when empty.
+    /// Renames the workspace at `index`. Trims whitespace and falls back to
+    /// [`discover::default_name`] when empty.
     pub fn rename_workspace(&mut self, index: usize, name: &str) {
         let Some(workspace) = self.workspaces.get_mut(index) else {
             return;
         };
         let trimmed = name.trim();
-        let next = if !trimmed.is_empty() {
-            trimmed.replace(char::is_control, "?")
-        } else if let Some(folder) = workspace.folder.as_deref() {
-            let base = folder
-                .file_name()
-                .unwrap_or(folder.as_os_str())
-                .to_string_lossy()
-                .replace(char::is_control, "?");
-            if base.is_empty() {
-                "~".to_owned()
-            } else {
-                base
-            }
+        let next = if trimmed.is_empty() {
+            discover::default_name(workspace.folder.as_deref())
         } else {
-            "~".to_owned()
+            trimmed.replace(char::is_control, "?")
         };
         workspace.name = next;
         self.apply_workspace_sort();
@@ -1706,7 +1695,7 @@ impl Rusterm {
 
     /// Updates the workspace at `index` with a new `folder` and/or `name`
     /// without disturbing existing sessions. When `name` is `Some("")` (or
-    /// whitespace), derives the name from the (possibly updated) folder basename.
+    /// whitespace), derives the name from the (possibly updated) folder.
     pub fn update_workspace(
         &mut self,
         index: usize,
@@ -1729,21 +1718,10 @@ impl Rusterm {
         }
         if let Some(raw_name) = name {
             let trimmed = raw_name.trim();
-            let next = if !trimmed.is_empty() {
-                trimmed.replace(char::is_control, "?")
-            } else if let Some(folder) = workspace.folder.as_deref() {
-                let base = folder
-                    .file_name()
-                    .unwrap_or(folder.as_os_str())
-                    .to_string_lossy()
-                    .replace(char::is_control, "?");
-                if base.is_empty() {
-                    "~".to_owned()
-                } else {
-                    base
-                }
+            let next = if trimmed.is_empty() {
+                discover::default_name(workspace.folder.as_deref())
             } else {
-                "~".to_owned()
+                trimmed.replace(char::is_control, "?")
             };
             workspace.name = next;
         }
@@ -4102,9 +4080,7 @@ pub(crate) fn open_workspace_settings_for(
             rusterm.tab_menu = None;
             rusterm.workspace_menu = None;
             rusterm.workspace_sort_menu = false;
-            let mut form = Form::for_edit(index, folder, name, return_focus_to);
-            form.layout = layout;
-            rusterm.form = Some(form);
+            rusterm.form = Some(Form::for_edit(index, folder, name, layout, return_focus_to));
         });
         if let (Some(sessions), Some(text)) = (&ui, initial) {
             sessions.list(text);
@@ -4262,11 +4238,11 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
         })
     };
     match answer {
-        Answer::Listed { text, rows } => {
+        Answer::Listed { text, rows, layout } => {
             if fits(&text) {
                 set_state.update(|rusterm| {
                     if let Some(form) = &mut rusterm.form {
-                        form.list_arrived(rows);
+                        form.list_arrived(rows, layout);
                     }
                 });
             }
@@ -4283,8 +4259,8 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
                 return;
             };
             match folder {
-                Ok(folder) => match editing {
-                    None => create_workspace((state, set_state), sessions, &folder),
+                Ok((folder, layout)) => match editing {
+                    None => create_workspace((state, set_state), sessions, &folder, layout),
                     Some(index) => {
                         save_workspace_settings((state, set_state), sessions, index, &folder)
                     }
@@ -4308,7 +4284,13 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
 }
 
 /// Closes the dialog and shows a new workspace with one shell in `folder`.
-fn create_workspace((state, set_state): Shared, sessions: &Rc<Sessions>, folder: &Path) {
+/// `layout` is what it gets when the user chose none.
+fn create_workspace(
+    (state, set_state): Shared,
+    sessions: &Rc<Sessions>,
+    folder: &Path,
+    layout: discover::WorktreeLayout,
+) {
     let Some(ws_name) =
         state.with(|rusterm| rusterm.form.as_ref().map(|form| form.name_for(folder)))
     else {
@@ -4328,7 +4310,7 @@ fn create_workspace((state, set_state): Shared, sessions: &Rc<Sessions>, folder:
         };
         let mut workspace = Workspace::new(&form.name_for(folder), vec![session]);
         workspace.folder = Some(folder.to_path_buf());
-        workspace.worktree_layout = form.layout;
+        workspace.worktree_layout = form.layout.unwrap_or(layout);
         rusterm.add_workspace(workspace);
         // So that the side bar shows it.
         rusterm.filter.clear();
@@ -4350,7 +4332,7 @@ fn save_workspace_settings(
         };
         let final_name = form.name_for(folder);
         if let Some(ws) = rusterm.workspaces.get_mut(index) {
-            ws.worktree_layout = form.layout;
+            ws.worktree_layout = form.layout();
         }
         rusterm.update_workspace(index, Some(folder.to_path_buf()), Some(&final_name));
         shown = rusterm.shown_live();
@@ -6464,12 +6446,13 @@ fn rpc_workspace_create(
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let layout = requested_layout(params)?.unwrap_or_default();
+    let layout = requested_layout(params)?;
     let folder_raw = params
         .get("folder")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "missing required parameter 'folder'".to_owned())?;
     let folder = expand_dir_path(folder_raw, sessions.home(), None)?;
+    let layout = layout.unwrap_or_else(|| discover::default_layout(&folder));
     let select = params
         .get("select")
         .and_then(serde_json::Value::as_bool)
@@ -6481,11 +6464,7 @@ fn rpc_workspace_create(
         .filter(|s| !s.is_empty())
     {
         Some(custom) => custom.replace(char::is_control, "?"),
-        None => folder
-            .file_name()
-            .unwrap_or(folder.as_os_str())
-            .to_string_lossy()
-            .replace(char::is_control, "?"),
+        None => discover::default_name(Some(&folder)),
     };
 
     let session = sessions.start_in(
@@ -8107,6 +8086,7 @@ mod tests {
                     git: false,
                 })
                 .into(),
+            Default::default(),
         );
         form.choose(false);
         let ui = with_dialog(form);
@@ -8385,6 +8365,38 @@ mod tests {
         assert!(next_if_changed(&mut last, &rusterm).is_some());
         // Repeating with no change triggers no save.
         assert!(next_if_changed(&mut last, &rusterm).is_none());
+    }
+
+    #[test]
+    fn a_cleared_name_of_a_folder_named_main_is_the_folder_above() {
+        for (folder, name) in [
+            ("/repos/rusterm/main", "rusterm"),
+            ("/repos/rusterm/main/", "rusterm"),
+            ("/repos/a\nb/main", "a?b"),
+            // Any other folder keeps its last part.
+            ("/repos/rusterm", "rusterm"),
+            ("/repos/rusterm/main-wt", "main-wt"),
+            ("/repos/rusterm/Main", "Main"),
+            ("/repos/main/docs", "docs"),
+            // There is no name above it.
+            ("/main", "main"),
+            ("/", "/"),
+        ] {
+            let mut app = rusterm();
+            app.workspaces[0].folder = Some(PathBuf::from(folder));
+            app.rename_workspace(0, "given");
+            assert_eq!(app.workspaces[0].name, "given", "{folder}");
+            app.rename_workspace(0, " ");
+            assert_eq!(app.workspaces[0].name, name, "renamed: {folder}");
+
+            let mut app = rusterm();
+            app.workspaces[0].name = "given".to_owned();
+            // A new folder alone changes no name.
+            app.update_workspace(0, Some(PathBuf::from(folder)), None);
+            assert_eq!(app.workspaces[0].name, "given", "{folder}");
+            app.update_workspace(0, None, Some(""));
+            assert_eq!(app.workspaces[0].name, name, "updated: {folder}");
+        }
     }
 
     #[test]

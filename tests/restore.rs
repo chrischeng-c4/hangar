@@ -858,3 +858,50 @@ fn workspace_pin_workspace_sort_and_tab_sort_persist_and_restore() {
     assert_eq!(after["workspaces"][1].get("pinned"), None);
     assert_eq!(after["workspaces"][1].get("tab_sort"), None);
 }
+
+/// Workspaces on a folder named `main` from before there was a rule for them.
+#[test]
+fn saved_workspaces_on_a_folder_named_main_keep_their_name_and_layout() {
+    let (_scratch, root) = scratch("named-main");
+    let folder = root.join("shop/main");
+    std::fs::create_dir_all(folder.join(".git")).unwrap();
+    let file = root.join("workspaces.json");
+    let workspace = |name: &str| {
+        json!({ "name": name, "folder": text(&folder), "selected": 0,
+                "tabs": [{ "folder": text(&folder) }] })
+    };
+    let mut beside = workspace("beside");
+    beside["worktree_layout"] = json!("alongside");
+    let mut below = workspace("below");
+    below["worktree_layout"] = json!("grouped");
+    put(
+        &file,
+        &json!({
+            "version": 1,
+            "selected": 0,
+            "workspaces": [workspace("main"), beside, below],
+        }),
+    );
+    let mut kept = open(&file);
+    for (index, name) in ["main", "beside", "below"].iter().enumerate() {
+        assert_eq!(kept.window.name(&format!("workspace-{index}")), *name);
+    }
+    kept.window.chord("t");
+    let value = saved(&file, "the new tab", |v| {
+        v["workspaces"][0]["tabs"].as_array().map(Vec::len) == Some(2)
+    });
+    let found: Vec<_> = value["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ws| (ws["name"].clone(), ws["worktree_layout"].clone()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (json!("main"), json!("grouped")),
+            (json!("beside"), json!("alongside")),
+            (json!("below"), json!("grouped")),
+        ]
+    );
+}

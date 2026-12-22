@@ -20,6 +20,7 @@ use crate::claude_tab;
 use crate::control::ControlServer;
 use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
 use crate::daemon_client::{DaemonClient, SubscriptionHandle};
+use crate::discover;
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest};
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
@@ -254,6 +255,7 @@ impl Sessions {
                     new_workspace::matching(&query.text, home.as_deref())
                 };
                 answered.send(Answer::Listed {
+                    layout: new_workspace::layout_for(&query.text, home.as_deref()),
                     text: query.text,
                     rows,
                 });
@@ -263,7 +265,10 @@ impl Sessions {
             let (home, answered) = (home.clone(), answered.clone());
             Newest::new(move |text: String| {
                 before_read(Reading::Create, &text);
-                let folder = new_workspace::usable(&text, home.as_deref());
+                let folder = new_workspace::usable(&text, home.as_deref()).map(|folder| {
+                    let layout = discover::default_layout(&folder);
+                    (folder, layout)
+                });
                 answered.send(Answer::Checked { text, folder });
             })
         };

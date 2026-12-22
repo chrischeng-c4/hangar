@@ -162,7 +162,7 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Pr
 
 側欄只有工作區清單會上下捲動。Profile、搜尋、排序與底部工具列保持可見。需要更多列時，到 **Manage profiles… → Compact** 切換為單行。隱藏 Profile 的通知僅顯示 Profile 與狀態。
 
-在 **Workspace settings** 選 **Alongside** 後，從 `spec-platform/main` 建立 `wt-probe` 會放在 `spec-platform/wt-probe`。原本的 **Grouped** 仍為預設，路徑是 `spec-platform/main-wt/wt-probe`。既有 worktree 保持原位。快速開啟、CLI 與 MCP 共用這項設定。
+在 **Workspace settings** 選 **Alongside** 後，從 `spec-platform/main` 建立 `wt-probe` 會放在 `spec-platform/wt-probe`。**Grouped** 的路徑則是 `spec-platform/main-wt/wt-probe`。主 checkout 在名為 `main` 的資料夾時，新 workspace 預設用 **Alongside**，其他用 **Grouped**。從 `spec-platform/main` 建立且沒有取名的 workspace 叫 `spec-platform`。既有 workspace 的名稱與設定不變，規則見 [docs/worktree-layout.md](docs/worktree-layout.md)。既有 worktree 保持原位。快速開啟、CLI 與 MCP 共用這項設定。
 
 ```sh
 rusterm ws update --worktree-layout alongside
@@ -318,7 +318,8 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 
 - 執行 `./scripts/bundle-app.sh --app-only` 更新正式版；App 內附配對的 Rush，不改 `~/.local/bin/rush`。需要測試版本時，執行 `./scripts/bundle-app.sh --preview`。重複建置同一版本會更新相同位置。
 - 兩個版本各自使用 `~/Library/Application Support/` 下的 `rusterm/` 和 `rusterm-preview/`，以及各自的控制 socket、PTY 服務和 Rush 執行目錄。兩邊的 Default 都沿用本機的 `~/.claude/`。
-- 執行 `./scripts/package-dmg.sh` 封裝已安裝的正式版，或加上 `--preview` 封裝測試版。DMG 會放在 `target/release/`，只包含 App 和 Applications 捷徑；App 內有配對的 Rush 與授權文字，沒有的舊 App 不會被打包。`rusterm` 指令不在 DMG 裡（#213）。
+- 發行用的 DMG 由 GitHub Actions 建置：推送標籤 `v<版本>` 後，workflow `dmg` 會打包、檢查，並放到草稿 release，由使用者發佈。App 是 ad-hoc 簽章且未經公證，所以下載後第一次開啟會被 Gatekeeper 擋下，更新後 macOS 也可能重新詢問隱私權限。發行用的簽章設定在 `.github/workflows/dmg.yml` 開頭的 `RUSTERM_SIGN_IDENTITY`。步驟見[在 GitHub 上打包 DMG](docs/release-dmg.md)。以下是在本機打包的方式。
+- 執行 `./scripts/package-dmg.sh` 封裝已安裝的正式版，或加上 `--preview` 封裝測試版。DMG 和它的 `.sha256` 會放在 `target/release/`（可用 `RUSTERM_DMG_DIR` 改變），只包含 App 和 Applications 捷徑；App 內有配對的 Rush 與授權文字，沒有的舊 App 不會被打包。`rusterm` 指令不在 DMG 裡（#213）。
 - 只想打包、不想安裝時，可用 `./scripts/bundle-app.sh --stage-dir <暫存目錄>`，再將 App 路徑傳給 `./scripts/package-dmg.sh`。測試版兩步都加上 `--preview`。備份建議保存為 ZIP，避免 macOS 把每份備份當成可啟動的 App。
 
 建立 DMG 和本機簽章（固定身分或 ad hoc）不需要加入 Apple Developer Program。透過網路下載時，macOS 可能阻擋未經公證的程式。若要對外發行並通過 Gatekeeper 的標準檢查，需用 Developer ID Application 憑證簽署並完成 Apple 公證。

@@ -2280,3 +2280,186 @@ fn tty_survives_rush_upgrade_while_waiting() {
     drop(new);
     fs::remove_dir_all(runtime).unwrap();
 }
+
+/// Sends one MCP tool call to the window and returns what the tool gives.
+fn mcp_tool(win: &mut ControlWindow, tool: &str, arguments: Value) -> Value {
+    let socket = win.socket.clone();
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments },
+    });
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let input = std::io::Cursor::new(format!("{request}\n").into_bytes());
+        let served = rusterm::mcp::serve_io(input, &mut out, &socket);
+        let _ = tx.send(served.map(|()| String::from_utf8(out).unwrap()));
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let raw = loop {
+        if let Ok(served) = rx.try_recv() {
+            break served.expect("MCP is served");
+        }
+        assert!(Instant::now() < deadline, "no MCP answer");
+        win.harness.take_wake(Duration::from_millis(10));
+    };
+    let answer: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+    assert_ne!(answer["result"]["isError"], true, "{answer}");
+    serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// Runs a command line of the `rusterm` CLI against the window.
+fn cli(win: &mut ControlWindow, args: &[&str]) -> Value {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    match rusterm::cli::parse_command(&args, None) {
+        Some(Ok(rusterm::cli::Command::Rpc(call))) => win.rpc_ok(call.method, call.params),
+        other => panic!("not a call: {other:?}"),
+    }
+}
+
+/// `<root>/shop/main` with the linked worktree `<root>/shop/linked`.
+fn shop(root: &Path) -> (PathBuf, PathBuf) {
+    let main = root.join("shop/main");
+    init_repo(&main, "main");
+    let linked = root.join("shop/linked");
+    run_git(
+        &main,
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+    (main, linked)
+}
+
+#[test]
+fn a_new_workspace_takes_its_name_and_layout_from_a_folder_named_main() {
+    let tmp = TempDir::new("named-main");
+    let (main, linked) = shop(tmp.path());
+    let inside = main.join("docs");
+    fs::create_dir(&inside).unwrap();
+    let other = tmp.path().join("plain");
+    init_repo(&other, "main");
+    // A linked worktree may be named `main` too. Its main checkout is not.
+    let trunk = tmp.path().join("depot/trunk");
+    init_repo(&trunk, "trunk");
+    let depot = tmp.path().join("depot/main");
+    run_git(
+        &trunk,
+        &["worktree", "add", "-b", "main", depot.to_str().unwrap()],
+    );
+    let no_repo = tmp.path().join("notes/main");
+    fs::create_dir_all(&no_repo).unwrap();
+
+    let mut win = ControlWindow::open("named-main", None);
+    for (folder, name, layout) in [
+        (&main, "shop", "alongside"),
+        (&linked, "linked", "alongside"),
+        (&inside, "docs", "alongside"),
+        (&other, "plain", "grouped"),
+        (&trunk, "trunk", "grouped"),
+        (&depot, "depot", "grouped"),
+        (&no_repo, "notes", "alongside"),
+    ] {
+        let folder = folder.to_str().unwrap();
+        let made = [
+            win.rpc_ok("workspace.create", json!({ "folder": folder })),
+            win.rpc_ok(
+                "workspace.create",
+                json!({ "folder": folder, "name": "  ", "select": false }),
+            ),
+            cli(&mut win, &["rusterm", "ws", "create", folder]),
+            mcp_tool(
+                &mut win,
+                "rusterm_create_workspace",
+                json!({ "folder": folder }),
+            ),
+        ];
+        for (way, ws) in ["rpc", "background", "cli", "mcp"].iter().zip(made) {
+            assert_eq!(ws["name"], name, "{way}: {folder}");
+            assert_eq!(ws["worktree_layout"], layout, "{way}: {folder}");
+        }
+    }
+}
+
+#[test]
+fn a_given_name_or_layout_wins_over_a_folder_named_main() {
+    let tmp = TempDir::new("given");
+    let (main, _) = shop(tmp.path());
+    let folder = main.to_str().unwrap();
+    let mut win = ControlWindow::open("given", None);
+
+    let named = win.rpc_ok(
+        "workspace.create",
+        json!({ "folder": folder, "name": "main" }),
+    );
+    assert_eq!(named["name"], "main");
+    assert_eq!(named["worktree_layout"], "alongside");
+    let cleared = win.rpc_ok(
+        "workspace.update",
+        json!({ "workspace": named["index"], "name": "" }),
+    );
+    assert_eq!(cleared["name"], "shop");
+
+    for ws in [
+        cli(
+            &mut win,
+            &[
+                "rusterm",
+                "ws",
+                "create",
+                folder,
+                "--worktree-layout",
+                "grouped",
+            ],
+        ),
+        mcp_tool(
+            &mut win,
+            "rusterm_create_workspace",
+            json!({ "folder": folder, "worktree_layout": "grouped" }),
+        ),
+    ] {
+        assert_eq!(ws["name"], "shop");
+        assert_eq!(ws["worktree_layout"], "grouped");
+        // Neither a cleared name nor a new folder changes a layout.
+        let updated = win.rpc_ok(
+            "workspace.update",
+            json!({ "workspace": ws["index"], "name": "", "folder": folder }),
+        );
+        assert_eq!(updated["worktree_layout"], "grouped");
+    }
+}
+
+#[test]
+fn a_worktree_goes_to_the_same_place_from_the_command_and_mcp() {
+    for (layout, place) in [("grouped", "shop/main-wt"), ("alongside", "shop")] {
+        let tmp = TempDir::new("place");
+        let (main, linked) = shop(tmp.path());
+        let mut win = ControlWindow::open("place", None);
+        win.rpc_ok(
+            "workspace.create",
+            json!({ "folder": main, "name": "ws", "worktree_layout": layout }),
+        );
+        let linked = linked.to_str().unwrap();
+        let open = ["rusterm", "tab", "open", "--worktree"];
+        for (name, tab) in [
+            ("a", cli(&mut win, &[&open[..], &["a"]].concat())),
+            (
+                "b",
+                cli(&mut win, &[&open[..], &["b", "--cwd", linked]].concat()),
+            ),
+            (
+                "c",
+                mcp_tool(&mut win, "rusterm_open_tab", json!({ "worktree": "c" })),
+            ),
+            (
+                "d",
+                mcp_tool(
+                    &mut win,
+                    "rusterm_open_tab",
+                    json!({ "worktree": "d", "cwd": linked }),
+                ),
+            ),
+        ] {
+            let expected = tmp.path().join(place).join(name);
+            assert_eq!(tab["path"], expected.to_str().unwrap(), "{layout}: {name}");
+        }
+    }
+}
