@@ -330,6 +330,26 @@ impl Drop for SubscriptionHandle {
     }
 }
 
+/// The requests that this thread has made, by their kind. The thread that
+/// draws the window must not wait for rustermd, and the tests look here. A
+/// release build keeps no list.
+pub fn requests_of_this_thread() -> Vec<String> {
+    REQUESTS.with_borrow(Clone::clone)
+}
+
+thread_local! {
+    static REQUESTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_request(request: &DaemonRequest) {
+    if cfg!(debug_assertions) {
+        let op = serde_json::to_value(request)
+            .ok()
+            .and_then(|value| Some(value.get("op")?.as_str()?.to_owned()));
+        REQUESTS.with_borrow_mut(|requests| requests.extend(op));
+    }
+}
+
 /// Thread-safe client connected to a `rustermd` PTY daemon over UDS.
 pub struct DaemonClient {
     socket_path: PathBuf,
@@ -437,6 +457,7 @@ impl DaemonClient {
     }
 
     fn request(&self, req: DaemonRequest) -> io::Result<DaemonResponse> {
+        note_request(&req);
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         match conn.call(&req) {
             Ok(resp) => Ok(resp),

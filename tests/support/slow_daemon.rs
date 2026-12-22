@@ -1,0 +1,141 @@
+//! A stand-in for a `rustermd` that is late. It passes each request on to a
+//! real one in the test, after as long as the test says for this kind of
+//! request. Nothing here makes load.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use rusterm::daemon::DaemonServer;
+
+#[derive(Default)]
+struct Held {
+    /// How long each kind of request waits, by its `op`.
+    delays: HashMap<String, Duration>,
+    asked: Vec<(String, Option<u64>)>,
+}
+
+type Shared = Arc<(Mutex<Held>, Condvar)>;
+
+pub struct SlowDaemon {
+    /// Where the window connects.
+    pub socket: PathBuf,
+    /// The real one, for the test itself.
+    pub direct: PathBuf,
+    pub server: DaemonServer,
+    held: Shared,
+}
+
+impl SlowDaemon {
+    pub fn start(tag: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = |end: &str| {
+            PathBuf::from(format!(
+                "/tmp/rt-slow-{}-{tag}-{n}{end}",
+                std::process::id()
+            ))
+        };
+        let (socket, direct) = (name(".sock"), name("-real.sock"));
+        let _ = std::fs::remove_file(&socket);
+        let server = DaemonServer::start(&direct).expect("daemon");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let held = Shared::default();
+        let (shared, upstream) = (Arc::clone(&held), direct.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let (shared, upstream) = (Arc::clone(&shared), upstream.clone());
+                std::thread::spawn(move || relay(client, &upstream, &shared));
+            }
+        });
+        Self {
+            socket,
+            direct,
+            server,
+            held,
+        }
+    }
+
+    /// From now on requests of these kinds wait for `delay`.
+    pub fn hold(&self, ops: &[&str], delay: Duration) {
+        let mut held = self.held.0.lock().unwrap();
+        for op in ops {
+            held.delays.insert((*op).to_owned(), delay);
+        }
+    }
+
+    /// Lets every request through, also those that wait now.
+    pub fn release(&self) {
+        self.held.0.lock().unwrap().delays.clear();
+        self.held.1.notify_all();
+    }
+
+    /// How many requests of this kind arrived, for one tab or for all.
+    pub fn asked(&self, op: &str, id: Option<u64>) -> usize {
+        let held = self.held.0.lock().unwrap();
+        let of = |(name, tab): &&(String, Option<u64>)| name == op && (id.is_none() || *tab == id);
+        held.asked.iter().filter(of).count()
+    }
+}
+
+impl Drop for SlowDaemon {
+    fn drop(&mut self) {
+        self.release();
+        self.server.shutdown();
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(&self.direct);
+    }
+}
+
+fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
+    let Ok(server) = UnixStream::connect(upstream) else {
+        return;
+    };
+    let mut requests = BufReader::new(client.try_clone().expect("clone"));
+    let mut answers = BufReader::new(server.try_clone().expect("clone"));
+    let (mut to_client, mut to_server) = (client, server);
+    let mut line = String::new();
+    while requests.read_line(&mut line).is_ok_and(|count| count > 0) {
+        let request: serde_json::Value = serde_json::from_str(&line).expect("json");
+        let op = request["op"].as_str().unwrap_or_default().to_owned();
+        wait(held, &op, request["id"].as_u64());
+        if to_server.write_all(line.as_bytes()).is_err() {
+            break;
+        }
+        loop {
+            line.clear();
+            if !answers.read_line(&mut line).is_ok_and(|count| count > 0)
+                || to_client.write_all(line.as_bytes()).is_err()
+            {
+                let _ = to_client.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            // A subscription has answers without end.
+            if op != "subscribe" {
+                break;
+            }
+        }
+        line.clear();
+    }
+    let _ = to_server.shutdown(std::net::Shutdown::Both);
+}
+
+fn wait(held: &Shared, op: &str, id: Option<u64>) {
+    let start = Instant::now();
+    let mut state = held.0.lock().unwrap();
+    state.asked.push((op.to_owned(), id));
+    while let Some(left) = state
+        .delays
+        .get(op)
+        .and_then(|delay| delay.checked_sub(start.elapsed()))
+        .filter(|left| !left.is_zero())
+    {
+        state = held.1.wait_timeout(state, left).unwrap().0;
+    }
+}
