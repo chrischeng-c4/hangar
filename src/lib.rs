@@ -91,6 +91,7 @@ mod store;
 mod strip;
 pub mod sys_metrics;
 mod tab_id;
+mod tab_input;
 mod telemetry_view;
 pub mod terminal;
 pub mod transport;
@@ -3922,7 +3923,8 @@ pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
         rusterm.quit_dialog = None;
         rusterm.quit_confirmed = true;
     });
-    // The tabs run on in rustermd, so nothing is lost by closing at once.
+    // The tabs run on in rustermd, and get what was typed last.
+    sessions.flush_input(Duration::from_secs(1));
     sessions.close_window();
 }
 

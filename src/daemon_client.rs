@@ -33,9 +33,11 @@ use crate::terminal::{
     Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
     ProgramStatus, Prompt, SearchMatch, Size, Snapshot,
 };
-use crate::transport::{CopyDone, SearchDone, SessionTransport};
+use crate::transport::{ClearDone, CopyDone, FollowDone, SearchDone, SessionTransport};
 
 pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a request without an end of its own looks whether to stop.
+const LOOK_UP: Duration = Duration::from_millis(200);
 /// The most connections that are kept while no request uses them.
 const IDLE_CONNECTIONS: usize = 4;
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -314,6 +316,52 @@ impl RpcConn {
     }
 }
 
+impl RpcConn {
+    /// [`Self::call`] without an end of its own: `stop` is asked now and then.
+    fn call_patiently(
+        &mut self,
+        req: &DaemonRequest,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<DaemonResponse> {
+        let mut payload = serde_json::to_vec(req)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        payload.push(b'\n');
+        // Both halves are one socket, so this is for reading too.
+        self.writer.set_read_timeout(Some(LOOK_UP))?;
+        self.writer.set_write_timeout(Some(LOOK_UP))?;
+        let mut go_on = |err: io::Error| match err.kind() {
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                if stop() {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(err),
+        };
+        let mut left = payload.as_slice();
+        while !left.is_empty() {
+            match self.writer.write(left) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => left = &left[count..],
+                Err(err) => go_on(err)?,
+            }
+        }
+        // Bytes, because these stay when a wait ends in the middle of a line.
+        let mut line = Vec::new();
+        loop {
+            match self.reader.read_until(b'\n', &mut line) {
+                Ok(_) if line.last() == Some(&b'\n') => break,
+                Ok(_) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Err(err) => go_on(err)?,
+            }
+        }
+        self.writer.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        self.writer.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        serde_json::from_slice(&line).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+}
+
 /// Handle to a background subscription reader thread. Dropping it closes the
 /// subscription UDS stream cleanly without affecting any daemon sessions.
 pub struct SubscriptionHandle {
@@ -500,11 +548,15 @@ impl DaemonClient {
     /// closed: a late answer on it could be taken for the next one.
     fn call_on(&self, mut conn: RpcConn, req: &DaemonRequest) -> io::Result<DaemonResponse> {
         let resp = conn.call(req)?;
+        self.keep(conn);
+        Ok(resp)
+    }
+
+    fn keep(&self, conn: RpcConn) {
         let mut idle = self.idle();
         if idle.len() < IDLE_CONNECTIONS {
             idle.push(conn);
         }
-        Ok(resp)
     }
 
     pub fn hello(&self, client_protocol: u32) -> io::Result<HelloInfo> {
@@ -598,10 +650,36 @@ impl DaemonClient {
     }
 
     pub fn write_user(&self, id: SessionId, bytes: &[u8]) -> io::Result<()> {
-        expect_ok(self.request(DaemonRequest::WriteUser {
+        expect_ok(self.request(Self::write_request(id, bytes))?)
+    }
+
+    pub(crate) fn write_request(id: SessionId, bytes: &[u8]) -> DaemonRequest {
+        DaemonRequest::WriteUser {
             id,
             bytes_b64: BASE64.encode(bytes),
-        })?)
+        }
+    }
+
+    /// Asks once and waits however long it takes, until `stop` says so. It
+    /// is not sent again, whatever happens. An answer other than an error is
+    /// not told apart.
+    pub(crate) fn ask_patiently(
+        &self,
+        req: &DaemonRequest,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        note_request(req);
+        let idle = self.idle().pop();
+        let mut conn = match idle {
+            Some(conn) => conn,
+            None => RpcConn::connect(&self.socket_path)?,
+        };
+        let resp = conn.call_patiently(req, stop)?;
+        self.keep(conn);
+        match resp {
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            _ => Ok(()),
+        }
     }
 
     pub fn send_control_input(&self, id: SessionId, text: &str, submit: bool) -> io::Result<()> {
@@ -1208,6 +1286,23 @@ impl SessionTransport for DaemonSessionTransport {
     fn clear_scrollback(&self) -> bool {
         self.client.clear_scrollback(self.id).unwrap_or(false)
     }
+
+    fn follow_match(&self, query: &str, found: SearchMatch, done: FollowDone) {
+        done(self.scroll_to_match(query, found));
+    }
+
+    fn clear_later(&self, done: ClearDone) {
+        done(self.clear_scrollback());
+    }
+
+    fn write_later(&self, steps: Vec<(Duration, Vec<u8>)>) -> io::Result<()> {
+        steps.into_iter().try_for_each(|(pause, bytes)| {
+            thread::sleep(pause);
+            self.write_user(&bytes)
+        })
+    }
+
+    fn flush(&self, _end: Instant) {}
 
     /// Rebuilds the line from the screen that is shown, so a `rustermd` that
     /// is already running needs no new request. `None` for a line that is

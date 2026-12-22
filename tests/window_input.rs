@@ -82,7 +82,13 @@ fn keys_a_paste_a_size_and_scrolling_do_not_wait() {
     });
     assert_eq!(made, [""; 0], "asked on the thread of the window");
     app.daemon.release();
-    assert_eq!(printed(&app, 0, "got-aaa"), ["got-aaa"]);
+    text(&mut app, "end");
+    enter(&mut app);
+    // Each was done three times.
+    assert_eq!(
+        printed(&app, 0, "got-end"),
+        ["got-aaa", "got-", "got-", "got-end"]
+    );
 }
 
 #[test]

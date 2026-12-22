@@ -286,9 +286,21 @@ struct SearchSlot {
     cost: Duration,
     /// When a thread will wake the window for a search that has to wait.
     timer: Option<Instant>,
+    /// Counts the lists of matches that were shown.
+    list: u64,
+    /// Matches of this list that a scroll went to, and where each was then.
+    followed: Vec<(SearchMatch, SearchMatch)>,
+    /// The scrollback is gone, and the window has not shown it.
+    cleared: bool,
 }
 
 impl SearchSlot {
+    /// What a scroll finds of the list before this one says nothing now.
+    fn new_list(&mut self) {
+        self.list += 1;
+        self.followed.clear();
+    }
+
     /// A search holds the screen of its tab, so a long one leaves twice its
     /// own time to the program before the next.
     fn due(&self) -> Option<Instant> {
@@ -686,14 +698,8 @@ impl Live {
                 } else {
                     Duration::from_millis(50)
                 };
-                let transport = Arc::clone(&self.transport);
-                let spawned = std::thread::Builder::new()
-                    .name("rusterm-send-enter".to_owned())
-                    .spawn(move || {
-                        std::thread::sleep(delay);
-                        let _ = transport.write_user(b"\r");
-                    });
-                if spawned.is_err() {
+                let enter = vec![(delay, b"\r".to_vec())];
+                if self.transport.write_later(enter).is_err() {
                     let _ = self.transport.write_user(b"\r");
                 }
             } else {
@@ -739,6 +745,8 @@ impl Live {
     /// Takes the screen as it is now, and the answer of a search that has
     /// arrived.
     pub fn refresh(&self) {
+        self.take_cleared();
+        self.take_followed();
         self.take_answer();
         let changed = self.take_snapshot();
         self.search_again();
@@ -862,15 +870,9 @@ impl Live {
         if matches.is_none() && !jump {
             return false;
         }
-        let mut matches = matches.unwrap_or_default();
-        if let Some(&latest) = matches.last().filter(|_| jump) {
-            self.take_snapshot();
-            let query = self.shown.borrow().search_query.clone();
-            if let Some(now) = self.transport.scroll_to_match(&query, latest) {
-                follow(&mut matches, latest, now);
-            }
-            self.take_snapshot();
-        }
+        let matches = matches.unwrap_or_default();
+        let latest = matches.last().copied().filter(|_| jump);
+        self.slot().new_list();
         let last = matches.len().checked_sub(1);
         let mut shown = self.shown.borrow_mut();
         shown.search_current = match (jump, shown.search_current) {
@@ -879,7 +881,55 @@ impl Live {
         };
         shown.search_matches = matches;
         shown.redraw();
+        drop(shown);
+        if let Some(latest) = latest {
+            self.go_to(latest);
+        }
         true
+    }
+
+    /// Scrolls to a match. Where it is by then can come later.
+    fn go_to(&self, found: SearchMatch) {
+        let query = self.shown.borrow().search_query.clone();
+        let slot = Arc::clone(&self.search_slot);
+        let list = self.slot().list;
+        let wake = self.wake_from_elsewhere();
+        self.transport.follow_match(
+            &query,
+            found,
+            Box::new(move |now| {
+                let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.list == list {
+                    slot.followed.extend(now.map(|now| (found, now)));
+                }
+                drop(slot);
+                wake();
+            }),
+        );
+        self.take_followed();
+        self.take_snapshot();
+    }
+
+    /// Wakes the window, unless it is called on this thread.
+    fn wake_from_elsewhere(&self) -> impl Fn() + Send + 'static {
+        let waker = self.waker.borrow().clone();
+        let asker = std::thread::current().id();
+        move || {
+            if std::thread::current().id() != asker {
+                waker.iter().for_each(|wake| wake());
+            }
+        }
+    }
+
+    /// Moves the matches to where a scroll has found them.
+    fn take_followed(&self) {
+        let followed = std::mem::take(&mut self.slot().followed);
+        for (found, now) in followed {
+            let mut shown = self.shown.borrow_mut();
+            let gone = follow(&mut shown.search_matches, found, now);
+            shown.search_current = shown.search_current.map(|i| i.saturating_sub(gone));
+            shown.redraw();
+        }
     }
 
     /// What was asked for and not yet shown is no longer wanted.
@@ -890,6 +940,7 @@ impl Live {
             .unwrap_or_else(PoisonError::into_inner);
         slot.query += 1;
         slot.answer = None;
+        slot.new_list();
         slot.running = false;
         slot.stale = false;
     }
@@ -950,7 +1001,7 @@ impl Live {
     /// `(current_1based, total)`.
     pub fn step_search(&self, forward: bool) -> (usize, usize) {
         self.refresh();
-        let (query, found) = {
+        let found = {
             let mut shown = self.shown.borrow_mut();
             let total = shown.search_matches.len();
             if total == 0 {
@@ -963,14 +1014,9 @@ impl Live {
                 (None, false) => total - 1,
             };
             shown.search_current = Some(next);
-            (shown.search_query.clone(), shown.search_matches[next])
+            shown.search_matches[next]
         };
-        if let Some(now) = self.transport.scroll_to_match(&query, found) {
-            let mut shown = self.shown.borrow_mut();
-            let gone = follow(&mut shown.search_matches, found, now);
-            shown.search_current = shown.search_current.map(|i| i.saturating_sub(gone));
-        }
-        self.take_snapshot();
+        self.go_to(found);
         self.shown.borrow_mut().redraw();
         self.search_count()
     }
@@ -993,8 +1039,19 @@ impl Live {
 
     /// Clears saved scrollback history and redraws at the bottom of the screen.
     /// The selection and the matches name lines that are gone.
+    /// For a tab of `rustermd` that is when it has answered.
     pub fn clear_scrollback(&self) {
-        if !self.transport.clear_scrollback() {
+        let slot = Arc::clone(&self.search_slot);
+        let wake = self.wake_from_elsewhere();
+        self.transport.clear_later(Box::new(move |cleared| {
+            slot.lock().unwrap_or_else(PoisonError::into_inner).cleared |= cleared;
+            wake();
+        }));
+        self.take_cleared();
+    }
+
+    fn take_cleared(&self) {
+        if !std::mem::take(&mut self.slot().cleared) {
             return;
         }
         self.drop_answers();
@@ -1095,17 +1152,10 @@ impl Live {
         let bracketed = self.shown.borrow().snapshot.bracketed_paste;
         if self.is_claude_code() {
             if self.send(b"!") {
-                let transport = Arc::clone(&self.transport);
-                let payload = input::paste(cmd, bracketed);
-                let _ = std::thread::Builder::new()
-                    .name("rusterm-bang-run".to_owned())
-                    .spawn(move || {
-                        std::thread::sleep(Duration::from_millis(35));
-                        if transport.write_user(&payload).is_ok() {
-                            std::thread::sleep(Duration::from_millis(20));
-                            let _ = transport.write_user(b"\r");
-                        }
-                    });
+                let _ = self.transport.write_later(vec![
+                    (Duration::from_millis(35), input::paste(cmd, bracketed)),
+                    (Duration::from_millis(20), b"\r".to_vec()),
+                ]);
             }
         } else {
             let mut bytes = input::paste(cmd, bracketed);
@@ -3056,6 +3106,23 @@ mod tests {
         }
         fn clear_scrollback(&self) -> bool {
             self.inner.clear_scrollback()
+        }
+        fn follow_match(
+            &self,
+            query: &str,
+            found: SearchMatch,
+            done: crate::transport::FollowDone,
+        ) {
+            self.inner.follow_match(query, found, done);
+        }
+        fn clear_later(&self, done: crate::transport::ClearDone) {
+            self.inner.clear_later(done);
+        }
+        fn write_later(&self, steps: Vec<(Duration, Vec<u8>)>) -> std::io::Result<()> {
+            self.inner.write_later(steps)
+        }
+        fn flush(&self, end: Instant) {
+            self.inner.flush(end);
         }
         fn logical_line(&self, line: usize) -> Option<LogicalLine> {
             self.inner.logical_line(line)

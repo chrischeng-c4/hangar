@@ -575,6 +575,14 @@ impl Sessions {
             .count()
     }
 
+    /// Waits until the tabs have what was typed, for `most` at the most.
+    pub(crate) fn flush_input(&self, most: Duration) {
+        let end = Instant::now() + most;
+        for live in self.all_live().iter().chain(&self.all_parked_live()) {
+            live.transport().flush(end);
+        }
+    }
+
     /// Requests the window host to close immediately without re-invoking
     /// `close_requested`.
     pub fn close_window(&self) {

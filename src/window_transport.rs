@@ -9,15 +9,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::daemon::{ProgramStatusReply, SessionInfo};
 use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport};
 use crate::live::SessionId;
+use crate::tab_input::{self, Change};
 use crate::terminal::{
     ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot,
 };
-use crate::transport::{CopyDone, SearchDone, SessionTransport};
+use crate::transport::{ClearDone, CopyDone, FollowDone, SearchDone, SessionTransport};
 
 /// Two, so that the tab the user goes to is read while the answer for the one
 /// before is late.
@@ -30,7 +31,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Whether an error means that `rustermd` is gone, and not one answer of it.
-fn daemon_gone(error: &io::Error) -> bool {
+pub(crate) fn daemon_gone(error: &io::Error) -> bool {
     use io::ErrorKind::{
         BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected, NotFound,
         UnexpectedEof,
@@ -87,9 +88,9 @@ struct Mirror {
 }
 
 impl Mirror {
-    fn input_starts(&self, counts: bool) {
+    fn input_starts(&self, writes: u64) {
         let mut typed = lock(&self.typed);
-        typed.count += u64::from(counts);
+        typed.count += writes;
         typed.open += 1;
         typed.turn += 1;
     }
@@ -196,6 +197,38 @@ struct Shared {
     ended: AtomicBool,
 }
 
+impl Shared {
+    fn mark(&self, id: SessionId) -> bool {
+        let mut work = lock(&self.work);
+        let Some(tab) = work.tabs.get_mut(&id) else {
+            return false;
+        };
+        (tab.state_due, tab.screen_due) = (true, true);
+        drop(work);
+        self.changed.notify_all();
+        true
+    }
+}
+
+/// Has the tab counted and read as its queue goes on.
+struct Input {
+    id: SessionId,
+    mirror: Arc<Mirror>,
+    readers: Arc<Shared>,
+}
+
+impl tab_input::Heard for Input {
+    fn starts(&self, writes: u64) {
+        self.mirror.input_starts(writes);
+    }
+
+    fn ends(&self, typed: bool) {
+        self.mirror.input_ends(typed);
+        // rustermd sends no wake for what the window itself changes.
+        self.readers.mark(self.id);
+    }
+}
+
 /// Dropped with the thread that hears the messages of `rustermd`.
 pub(crate) struct Heard(Arc<Shared>);
 
@@ -253,14 +286,7 @@ impl Readers {
 
     /// The tab changed. `false` for a tab that is not one of these.
     pub(crate) fn mark(&self, id: SessionId) -> bool {
-        let mut work = lock(&self.shared.work);
-        let Some(tab) = work.tabs.get_mut(&id) else {
-            return false;
-        };
-        (tab.state_due, tab.screen_due) = (true, true);
-        drop(work);
-        self.shared.changed.notify_all();
-        true
+        self.shared.mark(id)
     }
 
     pub(crate) fn lost(&self) -> bool {
@@ -348,6 +374,7 @@ pub(crate) struct WindowTransport {
     direct: Arc<DaemonSessionTransport>,
     mirror: Arc<Mirror>,
     readers: Arc<Readers>,
+    input: tab_input::Queue,
 }
 
 impl WindowTransport {
@@ -388,7 +415,13 @@ impl WindowTransport {
             },
         );
         readers.shared.changed.notify_all();
+        let input = Input {
+            id: info.id,
+            mirror: Arc::clone(&mirror),
+            readers: Arc::clone(&readers.shared),
+        };
         Self {
+            input: tab_input::Queue::new(client, info.id, Arc::new(input)),
             id: info.id,
             client: Arc::clone(client),
             direct: Arc::new(direct),
@@ -397,9 +430,22 @@ impl WindowTransport {
         }
     }
 
-    /// `rustermd` sends no wake for what the window itself changes.
-    fn changed(&self) {
-        self.readers.mark(self.id);
+    /// Whether the program can take input, as far as the window knows.
+    fn takes_input(&self) -> io::Result<()> {
+        if lock(&self.mirror.state).exit.is_some() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if self.readers.lost() {
+            // Asked again, in case it answers now.
+            self.readers.mark(self.id);
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(())
+    }
+
+    /// Without a queue there is nobody left to tell.
+    fn put(&self, change: Change) {
+        let _ = self.input.put(change);
     }
 }
 
@@ -416,33 +462,33 @@ impl Drop for WindowTransport {
 
 impl SessionTransport for WindowTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
-        self.mirror.input_starts(!bytes.is_empty());
-        let written = self.direct.write_user(bytes);
-        self.mirror.input_ends(false);
-        if written.is_err() {
-            self.changed();
-        }
-        written
+        self.takes_input()?;
+        self.input.put(Change::Write(bytes.to_vec()))
+    }
+
+    fn write_later(&self, steps: Vec<(Duration, Vec<u8>)>) -> io::Result<()> {
+        self.takes_input()?;
+        self.input.put(Change::Steps(steps))
     }
 
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
-        self.direct.send_control_input(text, submit)
+        self.takes_input()?;
+        self.input.put(Change::Control {
+            text: text.to_owned(),
+            submit,
+        })
     }
 
     fn resize(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> io::Result<()> {
-        let done = self.direct.resize(cols, rows, cell_w, cell_h);
-        self.changed();
-        done
+        self.input.put(Change::Size(cols, rows, cell_w, cell_h))
     }
 
     fn scroll(&self, delta_lines: i32) {
-        self.direct.scroll(delta_lines);
-        self.changed();
+        self.put(Change::Scroll(delta_lines));
     }
 
     fn scroll_to_bottom(&self) {
-        self.direct.scroll_to_bottom();
-        self.changed();
+        self.put(Change::ToBottom);
     }
 
     fn snapshot(&self) -> Arc<Snapshot> {
@@ -473,7 +519,7 @@ impl SessionTransport for WindowTransport {
     }
 
     fn acknowledge_status(&self) {
-        self.direct.acknowledge_status();
+        self.put(Change::Acknowledge);
     }
 
     /// Asks `rustermd` and waits.
@@ -483,13 +529,7 @@ impl SessionTransport for WindowTransport {
 
     /// Asks `rustermd` and waits.
     fn type_at_prompt(&self, line: &str) -> io::Result<Prompt> {
-        self.mirror.input_starts(false);
-        let typed = self.direct.type_at_prompt(line);
-        // An answer that was lost may mean that it was typed.
-        let refused = matches!(typed, Ok(prompt) if prompt != Prompt::Ready);
-        self.mirror.input_ends(!refused);
-        self.changed();
-        typed
+        self.input.type_at_prompt(line)
     }
 
     fn pid(&self) -> Option<u32> {
@@ -497,7 +537,7 @@ impl SessionTransport for WindowTransport {
     }
 
     fn terminate(&self) {
-        self.direct.terminate();
+        self.input.close();
     }
 
     fn wait(&self) {
@@ -512,16 +552,31 @@ impl SessionTransport for WindowTransport {
         self.direct.search(query, done);
     }
 
+    /// Asks `rustermd` and waits.
     fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
         let now = self.direct.scroll_to_match(query, found);
-        self.changed();
+        self.readers.mark(self.id);
         now
     }
 
+    /// Asks `rustermd` and waits.
     fn clear_scrollback(&self) -> bool {
         let cleared = self.direct.clear_scrollback();
-        self.changed();
+        self.readers.mark(self.id);
         cleared
+    }
+
+    fn follow_match(&self, query: &str, found: SearchMatch, done: FollowDone) {
+        let query = query.to_owned();
+        self.put(Change::ToMatch { query, found, done });
+    }
+
+    fn clear_later(&self, done: ClearDone) {
+        self.put(Change::Clear(done));
+    }
+
+    fn flush(&self, end: Instant) {
+        self.input.flush(end);
     }
 
     fn logical_line(&self, line: usize) -> Option<LogicalLine> {
@@ -550,7 +605,6 @@ mod tests {
     use super::*;
     use crate::daemon::{DaemonServer, SpawnSessionRequest};
     use crate::terminal::SpawnOptions;
-    use std::time::Instant;
 
     fn until(what: &str, done: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
@@ -636,7 +690,7 @@ mod tests {
         let (server, client, readers, tab) = attached("failed");
         let start = tab.user_input_seq();
         // As a write that never arrived.
-        tab.mirror.input_starts(true);
+        tab.mirror.input_starts(1);
         tab.mirror.input_ends(false);
         assert_eq!(tab.user_input_seq(), start + 1);
         readers.mark(tab.id);

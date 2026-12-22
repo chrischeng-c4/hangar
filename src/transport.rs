@@ -9,7 +9,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::input;
 use crate::terminal::{
@@ -44,6 +44,12 @@ pub type SearchDone = Box<dyn FnOnce(Option<Vec<SearchMatch>>) + Send>;
 
 /// Takes the text of [`SessionTransport::copy_between`].
 pub type CopyDone = Box<dyn FnOnce(String) + Send>;
+
+/// Takes the answer of [`SessionTransport::follow_match`].
+pub type FollowDone = Box<dyn FnOnce(Option<SearchMatch>) + Send>;
+
+/// Takes the answer of [`SessionTransport::clear_later`].
+pub type ClearDone = Box<dyn FnOnce(bool) + Send>;
 
 /// Abstract transport to a single running terminal session.
 ///
@@ -132,6 +138,21 @@ pub trait SessionTransport: Send + Sync {
     /// Clears scrollback history. False when it was not cleared.
     fn clear_scrollback(&self) -> bool;
 
+    /// [`Self::scroll_to_match`] for the thread that draws: `done` gets the
+    /// answer before this returns, or later from another thread. It is
+    /// dropped when the session closes first.
+    fn follow_match(&self, query: &str, found: SearchMatch, done: FollowDone);
+
+    /// [`Self::clear_scrollback`] in the same way.
+    fn clear_later(&self, done: ClearDone);
+
+    /// Writes each part after its pause, without waiting here. After a part
+    /// that fails the rest is not written.
+    fn write_later(&self, steps: Vec<(Duration, Vec<u8>)>) -> io::Result<()>;
+
+    /// Waits until what was written is on its way, but not after `end`.
+    fn flush(&self, end: Instant);
+
     /// Returns the unwrapped logical line containing `line`, if available.
     fn logical_line(&self, line: usize) -> Option<LogicalLine>;
 
@@ -151,7 +172,7 @@ pub trait SessionTransport: Send + Sync {
 /// In-process [`SessionTransport`] backed directly by a local [`Terminal`].
 pub struct InProcessTransport {
     terminal: Arc<Terminal>,
-    user_input_seq: AtomicU64,
+    user_input_seq: Arc<AtomicU64>,
 }
 
 impl InProcessTransport {
@@ -162,7 +183,7 @@ impl InProcessTransport {
     pub fn from_arc(terminal: Arc<Terminal>) -> Self {
         Self {
             terminal,
-            user_input_seq: AtomicU64::new(0),
+            user_input_seq: Arc::default(),
         }
     }
 
@@ -288,6 +309,36 @@ impl SessionTransport for InProcessTransport {
         self.terminal.clear_scrollback();
         true
     }
+
+    fn follow_match(&self, query: &str, found: SearchMatch, done: FollowDone) {
+        done(self.scroll_to_match(query, found));
+    }
+
+    fn clear_later(&self, done: ClearDone) {
+        done(self.clear_scrollback());
+    }
+
+    fn write_later(&self, steps: Vec<(Duration, Vec<u8>)>) -> io::Result<()> {
+        let terminal = Arc::downgrade(&self.terminal);
+        let typed = Arc::clone(&self.user_input_seq);
+        std::thread::Builder::new()
+            .name("rusterm-write-later".into())
+            .spawn(move || {
+                for (pause, bytes) in steps {
+                    std::thread::sleep(pause);
+                    let Some(terminal) = terminal.upgrade() else {
+                        return;
+                    };
+                    if terminal.write(&bytes).is_err() {
+                        return;
+                    }
+                    typed.fetch_add(u64::from(!bytes.is_empty()), Ordering::AcqRel);
+                }
+            })?;
+        Ok(())
+    }
+
+    fn flush(&self, _end: Instant) {}
 
     fn logical_line(&self, line: usize) -> Option<LogicalLine> {
         self.terminal.logical_line(line)
