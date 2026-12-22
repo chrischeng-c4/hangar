@@ -86,6 +86,7 @@ Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm ski
 |---|---|---|
 | `CLAUDE_CODE_PLUGIN_DIRS` | the user's folders, then Rusterm's | the user's folders only |
 | Startup text (`RUSTERM_AGENT_BRIEF`) | as before | not set; `RUSTERM_AGENT_CONTEXT=0`, so neither rush nor `wt new` adds it |
+| Status line of Claude (`RUSTERM_CLAUDE_SETTINGS`, [context-usage.md](context-usage.md)) | `--settings` for Claude, with the wrapper of Rusterm | not set |
 
 - **An older `rustermd` (0.7.1 from before this change) does not know the new `env_remove` field** and adds the startup text itself. Off is still plain there: the window also sends `RUSTERM_AGENT_CONTEXT=0`, which Rush honours, and an empty `CLAUDE_CODE_PLUGIN_DIRS` where it has no folder of the user's to keep. The variable `RUSTERM_AGENT_BRIEF` may then be in the tab, but nothing reads it. A restart of `rustermd` is not needed.
 - Off also wins when the environment of Rusterm itself has these variables, for example when it was started from a Rusterm tab. A `RUSTERM_AGENT_CONTEXT=0` that the user set stays when the switch is on.

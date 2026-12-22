@@ -328,6 +328,15 @@ impl Binding {
     /// Use only a reference to the key. Never persist the helper in the
     /// shared settings file, where it would also take precedence over OAuth.
     pub(crate) fn configure(&self, cmd: &mut Command) -> Result<(), String> {
+        self.configure_with(cmd, None)
+    }
+
+    /// [`Self::configure`] with the status line that Rusterm gives Claude.
+    fn configure_with(
+        &self,
+        cmd: &mut Command,
+        status_line: Option<serde_json::Value>,
+    ) -> Result<(), String> {
         if !self.valid() {
             return Err("Invalid profile binding".into());
         }
@@ -346,6 +355,11 @@ impl Binding {
             cmd.env_remove(key);
         }
         cmd.env("CLAUDE_CONFIG_DIR", self.ensure_config()?);
+        // Claude takes one `--settings`, so all of them are in one.
+        let mut settings = serde_json::Map::new();
+        if let Some(line) = status_line {
+            settings.insert("statusLine".into(), line);
+        }
         if self.auth_source == AuthSource::ApiKey {
             let exe = std::env::current_exe()
                 .and_then(fs::canonicalize)
@@ -359,8 +373,15 @@ impl Binding {
                 ))?
                 .replace('\'', "'\\''");
             let helper = format!("exec '{quoted}' __claude-key {}", self.profile_id);
-            let settings = serde_json::json!({"apiKeyHelper":helper,"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}});
-            cmd.args(["--settings", &settings.to_string()]);
+            settings.insert("apiKeyHelper".into(), helper.into());
+            settings.insert(
+                "env".into(),
+                serde_json::json!({"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}),
+            );
+        }
+        if !settings.is_empty() {
+            let settings = serde_json::Value::Object(settings).to_string();
+            cmd.args(["--settings", &settings]);
         }
         Ok(())
     }
@@ -559,7 +580,7 @@ fn launch() -> Result<(), String> {
     if fs::canonicalize(&executable).ok() == std::env::current_exe().ok() {
         return Err("Invalid Claude executable".into());
     }
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut cmd = Command::new(&executable);
     if args.first().is_some_and(|a| a == "auth") && args.get(1).is_some_and(|a| a == "status") {
         binding.require_key()?;
@@ -572,6 +593,7 @@ fn launch() -> Result<(), String> {
         login.auth_source = AuthSource::OAuth;
         login.configure(&mut cmd)?;
     } else {
+        let status_line = take_status_line(&mut args);
         if args.iter().any(|a| {
             a == "--settings"
                 || a.to_string_lossy().starts_with("--settings=")
@@ -586,9 +608,30 @@ fn launch() -> Result<(), String> {
             &executable,
             &std::env::current_dir().map_err(|e| e.to_string())?,
         )?;
-        binding.configure(&mut cmd)?;
+        binding.configure_with(&mut cmd, status_line)?;
     }
     Err(cmd.args(args).exec().to_string())
+}
+
+/// Takes the first `--settings` out of `args` when Rusterm made it: a status
+/// line and nothing else, which cannot choose an account. Any other stays, to
+/// be refused.
+fn take_status_line(args: &mut Vec<OsString>) -> Option<serde_json::Value> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let at = args[..end].iter().position(|a| a == "--settings")?;
+    let text = args[..end].get(at + 1)?.to_str()?;
+    let mut settings: serde_json::Value = serde_json::from_str(text).ok()?;
+    // Not the same for a key that is there twice, for example.
+    let written = settings.to_string();
+    if written != text || settings.as_object()?.len() != 1 {
+        return None;
+    }
+    let line = settings.get_mut("statusLine")?.take();
+    if !line.is_object() {
+        return None;
+    }
+    args.drain(at..at + 2);
+    Some(line)
 }
 
 // The helper must be invoked directly by the official CLI, through a pipe.
@@ -942,6 +985,25 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
         fs::remove_dir_all(home).unwrap();
     }
 
+    /// Only one `--settings` counts for Claude. Part of the test below, which has
+    /// a home folder of its own.
+    fn an_api_key_profile_has_one_settings_argument(api: &Binding, oauth: &Binding) {
+        let line = serde_json::json!({"type":"command","command":"tap"});
+        for (binding, helper) in [(api, true), (oauth, false)] {
+            let mut cmd = Command::new("claude");
+            binding
+                .configure_with(&mut cmd, Some(line.clone()))
+                .unwrap();
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert_eq!(args.len(), 2, "{args:?}");
+            assert_eq!(args[0], "--settings");
+            let settings: serde_json::Value = serde_json::from_str(args[1]).unwrap();
+            assert_eq!(settings["statusLine"], line);
+            assert_eq!(settings["apiKeyHelper"].is_string(), helper);
+            assert_eq!(settings["env"].is_object(), helper);
+        }
+    }
+
     #[test]
     fn isolated_environment_and_login_commands() {
         // Never mutate process-wide HOME in a parallel test or read a real Keychain item.
@@ -1008,6 +1070,7 @@ esac"#,
         let args: Vec<_> = c.get_args().collect();
         assert_eq!(args[0], "--settings");
         assert!(args[1].to_str().unwrap().contains("apiKeyHelper"));
+        an_api_key_profile_has_one_settings_argument(&api, &oauth);
         for mode in [Binding::default(), api, oauth.clone()] {
             let mut opts = SpawnOptions::new("/bin/rush", &dir)
                 .env("RUSH_SHIM_DIR", "/old")
