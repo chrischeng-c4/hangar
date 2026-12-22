@@ -7,6 +7,7 @@
 - [Hive 本機工作流](docs/hive.md)（試用功能，預設關閉。Agent Profiles、平行派工、交叉審查和本機驗收）
 - [Control Plane, CLI & MCP Server](docs/control-plane.md)（`rusterm` CLI、`/tmp/rusterm-ctl-<uid>.sock` JSON-RPC、`rusterm mcp`）
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
+- [The window never waits for rustermd](docs/window-and-rustermd.md)（視窗的主執行緒不等 `rustermd`：背景讀畫面、每個分頁依序送出輸入、控制指令移出主執行緒；#174 的設計）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 - [Tab Inspector](docs/inspector.md)（分頁右側 Inspector 的技術文件與設計：狀態、資料來源、後台資料契約、`Start Claude` 命名規則、還原與測試對照）
 - [Ember bridge](docs/ember-bridge.md)（本機 agent session 透過 Ember 接任務的設計；2026-12-20 核准，排在 0.7.0 之後實作）
