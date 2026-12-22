@@ -1,0 +1,97 @@
+# Builds the DMG of the main channel, checks it, and for a version tag puts it
+# on a draft release. The owner publishes the draft. See docs/release-dmg.md.
+name: dmg
+
+on:
+  # From the Actions page. On a tag it does the same as the push of the tag.
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  # A change of the packaging or of the pair shows here, before a tag, whether
+  # the DMG can still be made. Such a run cannot write to the repository.
+  pull_request:
+    paths:
+      - .github/workflows/dmg.yml
+      - scripts/**
+      - licenses/**
+      - rush.pair
+      - rust-toolchain.toml
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - src/app_rush.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dmg-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The only place that sets the signing. The keychain of the runner has no
+  # identity of this name, so bundle-app.sh signs ad hoc.
+  RUSTERM_SIGN_IDENTITY: ad-hoc
+
+jobs:
+  dmg:
+    name: "dmg: build, package, check"
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag names the version and the pair
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: ./scripts/release-check.sh "$TAG"
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: 1.99.1
+      # No build cache: a release holds nothing that another run has built.
+      - name: Fetch the crates of Cargo.lock
+        run: cargo fetch --locked
+      - name: Build the app
+        env:
+          CARGO_OFFLINE: "0"
+          CARGO_BUILD_JOBS: "3"
+        run: ./scripts/bundle-app.sh --stage-dir "$RUNNER_TEMP/stage"
+      - name: Package the DMG
+        env:
+          RUSTERM_DMG_DIR: dist
+        run: ./scripts/package-dmg.sh "$RUNNER_TEMP/stage/Rusterm.app"
+      # Also the proof that a real app uses the rush inside it (#207).
+      - name: Check the app in the DMG
+        run: ./scripts/check-dmg.sh dist/Rusterm-*-arm64.dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dmg
+          path: dist/Rusterm-*.dmg*
+          if-no-files-found: error
+          retention-days: 14
+
+  # The only job that can write. It builds nothing and runs only for a tag.
+  draft:
+    name: "draft release"
+    if: github.event_name != 'pull_request' && github.ref_type == 'tag'
+    needs: [dmg]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dmg
+          path: dist
+      - name: Put the DMG on a draft release
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: ./scripts/draft-release.sh "$TAG" dist
