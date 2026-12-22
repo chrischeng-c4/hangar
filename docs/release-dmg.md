@@ -11,6 +11,30 @@
 
 只想要 DMG、不發版時，在 Actions 頁面對任何分支手動執行 `dmg`，從該次執行的 artifact 下載（保留 14 天）。對標籤手動執行等於重跑該標籤。
 
+## 推送標籤後失敗時
+
+**不要移動或重建標籤。** 失敗時還沒有任何東西公開。先看是哪個 job 失敗：
+
+    gh run list --workflow dmg --branch v<版本>
+    gh run view <run id> --log-failed
+
+**`draft release` 失敗，`dmg` 已通過**：DMG 已做好並檢查過，是同一次執行的 artifact，保留 14 天。
+
+1. 暫時性的錯誤（網路、GitHub 故障）：只重跑失敗的 job。它使用同一個標籤、commit 與 artifact，不會重新建置。
+
+       gh run rerun <run id> --failed
+
+2. 重跑仍失敗，或腳本本身有錯：在本機用同一個腳本建立草稿。它使用自己的 `gh` 登入，保護也相同（核對 SHA-256、不更動已發佈的 release）。腳本有錯時先在 `main` 修好，再從 `main` 的 checkout 執行；標籤不用動。
+
+       gh run download <run id> --name dmg --dir <新的空資料夾>
+       GH_REPO=chrischeng-c4/rusterm ./scripts/draft-release.sh v<版本> <該資料夾>
+
+草稿只做到一半時，兩種方式都會沿用它並換掉附檔。訊息說有多份草稿時，先在 Releases 頁面刪除不需要的那一份。
+
+**`dmg` 失敗**：沒有可發行的 DMG。暫時性的錯誤同樣用 `gh run rerun <run id> --failed`，會重新建置。若是內容有錯，重跑沒有用，因為標籤指向的 commit 不會變；停下來由使用者決定怎麼處理。為了避免這種情況，打標籤前先確認要發行的 commit 已經有一次通過的 `dmg` 執行：
+
+    gh workflow run dmg --ref main
+
 ## 三種觸發方式
 
 | 觸發 | 建置與檢查 | artifact | 草稿 release |
