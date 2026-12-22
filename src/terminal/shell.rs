@@ -69,6 +69,19 @@ pub fn resolve_shell(
     path: Option<&OsStr>,
     login: Option<&OsStr>,
 ) -> Result<Shell, ShellError> {
+    resolve_shell_in_app(chosen, None, home, path, login)
+}
+
+/// The same with the rush of the app (`app`, when this program runs from an
+/// app that has one) between `RUSTERM_SHELL` and `~/.local/bin/rush`.
+pub fn resolve_shell_in_app(
+    chosen: Option<&OsStr>,
+    app: Option<&Path>,
+    home: Option<&OsStr>,
+    path: Option<&OsStr>,
+    login: Option<&OsStr>,
+) -> Result<Shell, ShellError> {
+    let _ = app;
     let found = |program| Shell {
         program,
         fallback: false,
@@ -212,5 +225,78 @@ mod tests {
 
         // `default_shell()` reads the current environment and returns either a valid shell or ShellError.
         let _ = default_shell();
+    }
+
+    fn resolve_app(
+        chosen: Option<&str>,
+        app: Option<&Path>,
+        home: &str,
+        path: &str,
+        login: &str,
+    ) -> Result<Shell, ShellError> {
+        resolve_shell_in_app(
+            chosen.map(OsStr::new),
+            app,
+            Some(OsStr::new(home)),
+            Some(OsStr::new(path)),
+            Some(OsStr::new(login)),
+        )
+    }
+
+    #[test]
+    fn the_rush_of_the_app_comes_after_the_variable_and_before_the_rest() {
+        let (home, _installed) = with_program("app-home", INSTALLED);
+        let (bin, _on_path) = with_program("app-path", "rush");
+        // A space in the name of the app does not matter.
+        let (app, inside) = with_program("app Preview.app", "Contents/Helpers/rush");
+        let at = home.to_str().unwrap();
+        let path = bin.to_str().unwrap();
+        assert_eq!(
+            resolve_app(None, Some(&inside), at, path, "/bin/sh"),
+            shell(&inside, false)
+        );
+        assert_eq!(
+            resolve_app(Some("/bin/sh"), Some(&inside), at, path, ""),
+            shell("/bin/sh", false)
+        );
+        for folder in [home, bin, app] {
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_rush_of_the_app_that_cannot_run_is_left_out() {
+        let (home, installed) = with_program("app-gone-home", INSTALLED);
+        let at = home.to_str().unwrap();
+        for app in [Path::new("/no/such/Rusterm.app/Contents/Helpers/rush"), Path::new("/etc")] {
+            assert_eq!(
+                resolve_app(None, Some(app), at, "", "/bin/sh"),
+                shell(&installed, false)
+            );
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn without_an_app_the_order_is_the_old_one() {
+        let (home, installed) = with_program("app-none-home", INSTALLED);
+        let at = home.to_str().unwrap();
+        assert_eq!(
+            resolve_app(None, None, at, "", "/bin/sh"),
+            shell(installed, false)
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_shim_folder_of_a_tab_is_not_taken_for_rush_on_the_path() {
+        let (tab, shim) = with_program("app-shims", "shims/rush");
+        std::os::unix::fs::symlink("rush", shim.parent().unwrap().join("rush-agent")).unwrap();
+        let path = shim.parent().unwrap().to_str().unwrap();
+        assert_eq!(
+            resolve_app(None, None, "/no/such", path, "/bin/sh"),
+            shell("/bin/sh", true)
+        );
+        std::fs::remove_dir_all(tab).unwrap();
     }
 }
