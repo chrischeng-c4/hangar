@@ -908,6 +908,7 @@ impl Live {
         );
         self.take_followed();
         self.take_snapshot();
+        self.shown.borrow_mut().redraw();
     }
 
     /// Wakes the window, unless it is called on this thread.
@@ -1017,7 +1018,6 @@ impl Live {
             shown.search_matches[next]
         };
         self.go_to(found);
-        self.shown.borrow_mut().redraw();
         self.search_count()
     }
 

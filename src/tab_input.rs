@@ -69,6 +69,15 @@ impl Change {
         }
     }
 
+    /// Whether it changes the screen without output of the program, which is
+    /// what `rustermd` tells.
+    fn moves(&self) -> bool {
+        !matches!(
+            self,
+            Self::Write(_) | Self::Steps(_) | Self::Control { .. } | Self::Acknowledge
+        )
+    }
+
     /// How many writes of the user `rustermd` counts for it.
     fn writes(&self) -> u64 {
         match self {
@@ -103,8 +112,9 @@ impl Change {
 pub(crate) trait Heard: Send + Sync {
     /// Own writes were taken, before any is sent.
     fn starts(&self, writes: u64);
-    /// A change is done or given up. `typed` for a prompt line that counts.
-    fn ends(&self, typed: bool);
+    /// A change is done or given up. `typed` for a prompt line that counts,
+    /// `look` when the tab is another one now and `rustermd` does not say so.
+    fn ends(&self, typed: bool, look: bool);
 }
 
 #[derive(Default)]
@@ -241,7 +251,7 @@ impl Shared {
         waiting.bytes = 0;
         let dropped = std::mem::take(&mut waiting.changes);
         for _ in &dropped {
-            self.heard.ends(false);
+            self.heard.ends(false, true);
         }
         dropped
     }
@@ -278,6 +288,7 @@ impl Shared {
                 }
             };
             let bytes = change.bytes();
+            let moves = change.moves();
             let (sent, typed) = self.carry_out(change, &mut counted);
             let dropped = {
                 let mut waiting = lock(&self.waiting);
@@ -290,7 +301,7 @@ impl Shared {
                 gone.then(|| self.drop_all(&mut waiting))
             };
             drop(dropped);
-            self.heard.ends(typed);
+            self.heard.ends(typed, moves || sent.is_err());
         }
     }
 

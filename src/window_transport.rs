@@ -222,10 +222,11 @@ impl tab_input::Heard for Input {
         self.mirror.input_starts(writes);
     }
 
-    fn ends(&self, typed: bool) {
+    fn ends(&self, typed: bool, look: bool) {
         self.mirror.input_ends(typed);
-        // rustermd sends no wake for what the window itself changes.
-        self.readers.mark(self.id);
+        if look {
+            self.readers.mark(self.id);
+        }
     }
 }
 
