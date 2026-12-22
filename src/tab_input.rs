@@ -10,12 +10,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::daemon::DaemonRequest;
+use crate::daemon::{DaemonRequest, DaemonResponse};
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::terminal::{Prompt, SearchMatch, INPUT_LIMIT};
-use crate::transport::{ClearDone, FollowDone};
+use crate::transport::{ClearDone, FollowDone, Hold, MakeSteps, Now, SentDone, Steps};
 
 /// How long a worker stays without work, so that not every key starts one.
 const LINGER: Duration = Duration::from_secs(2);
@@ -31,9 +31,6 @@ pub(crate) enum Change {
     /// Bytes of the user. Each stays a write of its own: a program tells a
     /// paste from an Enter by that.
     Write(Vec<u8>),
-    /// Writes with a pause before each. After one that failed, the rest is
-    /// not sent.
-    Steps(Vec<(Duration, Vec<u8>)>),
     Control {
         text: String,
         submit: bool,
@@ -49,6 +46,14 @@ pub(crate) enum Change {
     Clear(ClearDone),
     Acknowledge,
     AtPrompt(PromptLine),
+    /// Typed as the tab is when it is this one's turn. `bytes` is about how
+    /// many that will be.
+    Checked {
+        bytes: usize,
+        make: MakeSteps,
+        done: SentDone,
+    },
+    Hold(Hold),
 }
 
 /// A line that is typed only at an empty prompt, for a caller that waits.
@@ -63,8 +68,8 @@ impl Change {
     fn bytes(&self) -> usize {
         match self {
             Self::Write(bytes) => bytes.len(),
-            Self::Steps(steps) => steps.iter().map(|(_, bytes)| bytes.len()).sum(),
             Self::Control { text, .. } => text.len(),
+            Self::Checked { bytes, .. } => *bytes,
             _ => 0,
         }
     }
@@ -74,7 +79,7 @@ impl Change {
     fn moves(&self) -> bool {
         !matches!(
             self,
-            Self::Write(_) | Self::Steps(_) | Self::Control { .. } | Self::Acknowledge
+            Self::Write(_) | Self::Control { .. } | Self::Acknowledge | Self::Hold(_)
         )
     }
 
@@ -82,7 +87,8 @@ impl Change {
     fn writes(&self) -> u64 {
         match self {
             Self::Write(bytes) => u64::from(!bytes.is_empty()),
-            Self::Steps(steps) => steps.iter().filter(|(_, b)| !b.is_empty()).count() as u64,
+            // Not known yet, and the tab may not count as untouched.
+            Self::Checked { .. } => 1,
             _ => 0,
         }
     }
@@ -309,10 +315,15 @@ impl Shared {
         let id = self.id;
         let sent = match change {
             Change::Write(bytes) => self.write(&bytes, counted),
-            Change::Steps(steps) => steps.into_iter().try_for_each(|(pause, bytes)| {
-                self.pause(pause)?;
-                self.write(&bytes, counted)
-            }),
+            Change::Checked { make, done, .. } => {
+                let typed = self.write_checked(make, counted);
+                done(matches!(typed, Ok(true)));
+                typed.map(|_| ())
+            }
+            Change::Hold(until) => {
+                until(&|| self.stop.load(Ordering::Acquire));
+                Ok(())
+            }
             Change::Control { text, submit } => {
                 // It is not among the writes of the user.
                 self.ask(&DaemonRequest::SendControlInput { id, text, submit })
@@ -361,6 +372,45 @@ impl Shared {
         (sent, false)
     }
 
+    fn write_all(&self, steps: Steps, counted: &mut Option<u64>) -> io::Result<()> {
+        steps.into_iter().try_for_each(|(pause, bytes)| {
+            self.pause(pause)?;
+            self.write(&bytes, counted)
+        })
+    }
+
+    /// Looks at the tab, and types what `make` says of it at once. The count
+    /// of the writes is asked last, so little can come in between.
+    fn write_checked(&self, make: MakeSteps, counted: &mut Option<u64>) -> io::Result<bool> {
+        let odd = || io::Error::from(io::ErrorKind::InvalidData);
+        let id = self.id;
+        let DaemonResponse::Snapshot { snapshot } = self.answer(&DaemonRequest::Snapshot { id })?
+        else {
+            return Err(odd());
+        };
+        let DaemonResponse::ProgramStatus(state) =
+            self.answer(&DaemonRequest::ProgramStatus { id })?
+        else {
+            return Err(odd());
+        };
+        *counted = Some(state.user_input_seq);
+        let scrolled = snapshot.scroll_offset > 0;
+        let steps = make(&Now {
+            screen: Arc::new(snapshot),
+            exit: state.exit,
+            status: state.status,
+            typed: state.user_input_seq,
+        });
+        if steps.is_empty() {
+            return Ok(false);
+        }
+        self.write_all(steps, counted)?;
+        if scrolled {
+            let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id });
+        }
+        Ok(true)
+    }
+
     /// Sleeps, but not in a tab that closes.
     fn pause(&self, pause: Duration) -> io::Result<()> {
         let end = Instant::now() + pause;
@@ -383,6 +433,10 @@ impl Shared {
 
     /// Asks once, however long the answer takes.
     fn ask(&self, request: &DaemonRequest) -> io::Result<()> {
+        self.answer(request).map(|_| ())
+    }
+
+    fn answer(&self, request: &DaemonRequest) -> io::Result<DaemonResponse> {
         let start = Instant::now();
         let mut said = false;
         self.client.ask_patiently(request, &mut || {

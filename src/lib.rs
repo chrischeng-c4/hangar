@@ -25,6 +25,7 @@ pub(crate) mod context_usage;
 mod context_usage_tests;
 mod context_view;
 pub mod control;
+mod copies;
 pub mod daemon;
 pub mod daemon_client;
 mod daemon_upgrade;
@@ -2444,8 +2445,6 @@ impl Rusterm {
                                     binding: binding.clone(),
                                     places: places.clone(),
                                     input_seq: live.transport().user_input_seq(),
-                                    transport: Arc::clone(live.transport()),
-                                    untouched: None,
                                     seen: session.claude_session_id.clone(),
                                     look: resume_once::Look::Again { saved, free },
                                 });
@@ -4834,8 +4833,6 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
                         binding: binding.clone(),
                         places: resume_guard::Places::current(),
                         input_seq: live.transport().user_input_seq(),
-                        transport: Arc::clone(live.transport()),
-                        untouched: None,
                         seen: s.claude_session_id.clone(),
                         look: resume_once::Look::First {
                             tab: Box::new(s.clone()),

@@ -18,8 +18,9 @@ use crate::auto_nudge::AutoNudgeNotice;
 use crate::claude_scan::{ScanLoop, ScanOutcome, Shells};
 use crate::claude_tab;
 use crate::control::ControlServer;
+use crate::copies::Copies;
 use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
-use crate::daemon_client::{DaemonClient, SubscriptionHandle};
+use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest};
@@ -27,7 +28,7 @@ use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
 use crate::tab_id;
 use crate::transport::{self, SessionTransport};
-use crate::window_transport::{Readers, WindowTransport};
+use crate::window_transport::{Listener, Readers, WindowTransport};
 use crate::{
     folder, git_head, look, shown_state, shown_summary, Launch, Program, Reading, Session, Status,
 };
@@ -138,7 +139,7 @@ struct DaemonRuntime {
     client: Arc<DaemonClient>,
     /// Keep what the window knows of the tabs current.
     readers: Arc<Readers>,
-    _subscription: SubscriptionHandle,
+    _subscription: Listener,
     daemon_pid: u32,
 }
 
@@ -168,6 +169,8 @@ pub(crate) struct Sessions {
     /// The switch of `claude_tab` is off.
     plain: Cell<bool>,
     clipboard: Clipboard,
+    /// The copies of all tabs: ⌘C in one is for ⌘V in any.
+    copies: Copies,
     /// The home folder, with its links resolved.
     home: Option<PathBuf>,
     woken: Sender<SessionId>,
@@ -290,40 +293,38 @@ impl Sessions {
             })
             .ok()?;
             let sub_readers = Arc::clone(&readers);
-            let heard = readers.heard();
             let sub_woken = woken.clone();
             let sub_telemetry = telemetry.clone();
             let sub_notices = Arc::clone(&auto_nudge_notices);
-            let sub = client
-                .subscribe(move |push| match push {
-                    DaemonPush::Wake { session_id } => {
-                        // The window hears of it when the tab has been read.
-                        if !sub_readers.mark(session_id) {
-                            let _ = sub_woken.send(session_id);
-                        }
-                    }
-                    DaemonPush::Telemetry { snapshot } => {
-                        let _ = sub_telemetry.send(*snapshot);
-                    }
-                    DaemonPush::AutoNudgeFired {
-                        session_id,
-                        reason,
-                        debounce_ms,
-                    } => {
-                        if let Ok(mut map) = sub_notices.lock() {
-                            map.insert(
-                                session_id,
-                                AutoNudgeNotice {
-                                    reason,
-                                    debounce_ms,
-                                },
-                            );
-                        }
+            let sub = Listener::start(&client, &readers, move |push| match push {
+                DaemonPush::Wake { session_id } => {
+                    // The window hears of it when the tab has been read.
+                    if !sub_readers.mark(session_id) {
                         let _ = sub_woken.send(session_id);
                     }
-                    DaemonPush::Shutdown => heard.end(),
-                })
-                .ok()?;
+                }
+                DaemonPush::Telemetry { snapshot } => {
+                    let _ = sub_telemetry.send(*snapshot);
+                }
+                DaemonPush::AutoNudgeFired {
+                    session_id,
+                    reason,
+                    debounce_ms,
+                } => {
+                    if let Ok(mut map) = sub_notices.lock() {
+                        map.insert(
+                            session_id,
+                            AutoNudgeNotice {
+                                reason,
+                                debounce_ms,
+                            },
+                        );
+                    }
+                    let _ = sub_woken.send(session_id);
+                }
+                DaemonPush::Shutdown => {}
+            })
+            .ok()?;
             Some(DaemonRuntime {
                 client,
                 readers,
@@ -358,6 +359,7 @@ impl Sessions {
             launch: Box::new(launch),
             plain: Cell::new(false),
             clipboard,
+            copies: Copies::default(),
             home,
             woken,
             lists,
@@ -484,6 +486,7 @@ impl Sessions {
         live.set_waker(move || {
             woken.send(id);
         });
+        live.set_copies(&self.copies);
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
@@ -913,6 +916,7 @@ impl Sessions {
             Live::start_with_visibility(id, options, self.clipboard.clone(), visible, move |id| {
                 woken.send(id);
             })?;
+        live.set_copies(&self.copies);
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());

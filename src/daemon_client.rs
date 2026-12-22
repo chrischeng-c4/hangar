@@ -15,7 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -33,11 +33,15 @@ use crate::terminal::{
     Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
     ProgramStatus, Prompt, SearchMatch, Size, Snapshot,
 };
-use crate::transport::{ClearDone, CopyDone, FollowDone, SearchDone, SessionTransport};
+use crate::transport::{
+    ClearDone, CopyDone, FollowDone, Hold, MakeSteps, Now, SearchDone, SentDone, SessionTransport,
+};
 
 pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a request without an end of its own looks whether to stop.
 const LOOK_UP: Duration = Duration::from_millis(200);
+/// The most requests without an end of their own at a time.
+const PATIENT: usize = 24;
 /// The most connections that are kept while no request uses them.
 const IDLE_CONNECTIONS: usize = 4;
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -316,6 +320,16 @@ impl RpcConn {
     }
 }
 
+/// One of the requests of [`DaemonClient::ask_patiently`].
+struct Turn<'a>(&'a (Mutex<usize>, Condvar));
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0 .0.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0 .1.notify_one();
+    }
+}
+
 impl RpcConn {
     /// [`Self::call`] without an end of its own: `stop` is asked now and then.
     fn call_patiently(
@@ -406,6 +420,7 @@ pub struct DaemonClient {
     /// Connections that no request uses now. Each request has one for itself,
     /// so no thread waits for the answer to another.
     idle: Mutex<Vec<RpcConn>>,
+    patient: (Mutex<usize>, Condvar),
     /// It was said in the log that this `rustermd` misses a request.
     unsupported_noted: AtomicBool,
     search_failure_noted: AtomicBool,
@@ -419,6 +434,7 @@ impl DaemonClient {
         let conn = RpcConn::connect(&socket_path)?;
         let client = Self {
             socket_path,
+            patient: Default::default(),
             idle: Mutex::new(vec![conn]),
             unsupported_noted: AtomicBool::new(false),
             search_failure_noted: AtomicBool::new(false),
@@ -441,6 +457,7 @@ impl DaemonClient {
         let conn = RpcConn::connect(&socket_path)?;
         Ok(Self {
             socket_path,
+            patient: Default::default(),
             idle: Mutex::new(vec![conn]),
             unsupported_noted: AtomicBool::new(false),
             search_failure_noted: AtomicBool::new(false),
@@ -661,14 +678,15 @@ impl DaemonClient {
     }
 
     /// Asks once and waits however long it takes, until `stop` says so. It
-    /// is not sent again, whatever happens. An answer other than an error is
-    /// not told apart.
+    /// is not sent again, whatever happens. At most [`PATIENT`] of these are
+    /// on their way: each has a connection, and the app may have few files.
     pub(crate) fn ask_patiently(
         &self,
         req: &DaemonRequest,
         stop: &mut dyn FnMut() -> bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<DaemonResponse> {
         note_request(req);
+        let _turn = self.turn(stop)?;
         let idle = self.idle().pop();
         let mut conn = match idle {
             Some(conn) => conn,
@@ -678,8 +696,25 @@ impl DaemonClient {
         self.keep(conn);
         match resp {
             DaemonResponse::Error { message } => Err(io::Error::other(message)),
-            _ => Ok(()),
+            resp => Ok(resp),
         }
+    }
+
+    fn turn(&self, stop: &mut dyn FnMut() -> bool) -> io::Result<Turn<'_>> {
+        let mut taken = self
+            .patient
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while *taken >= PATIENT {
+            if stop() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let wait = self.patient.1.wait_timeout(taken, LOOK_UP);
+            taken = wait.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        *taken += 1;
+        Ok(Turn(&self.patient))
     }
 
     pub fn send_control_input(&self, id: SessionId, text: &str, submit: bool) -> io::Result<()> {
@@ -933,6 +968,7 @@ impl DaemonClient {
     }
 
     fn send_shutdown(&self, only_answering: bool, sent: impl FnOnce()) -> io::Result<()> {
+        note_request(&DaemonRequest::Shutdown);
         // Asked first, because a rustermd that stops answers nothing. It has
         // its own connection, so a late answer cannot be taken for the ack.
         let status = RpcConn::connect(&self.socket_path)
@@ -976,6 +1012,20 @@ impl DaemonClient {
         &self,
         on_push: impl Fn(DaemonPush) + Send + 'static,
     ) -> io::Result<SubscriptionHandle> {
+        let mut subscription = self.open_subscription()?;
+        let stream = subscription.stream()?;
+        let handle = thread::Builder::new()
+            .name("rustermd-sub".into())
+            .spawn(move || {
+                subscription.hear(&on_push);
+            })?;
+        Ok(SubscriptionHandle {
+            stream,
+            thread: Some(handle),
+        })
+    }
+
+    pub(crate) fn open_subscription(&self) -> io::Result<Subscription> {
         let mut stream = crate::peer::connect(&self.socket_path)?;
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let mut payload = serde_json::to_vec(&DaemonRequest::Subscribe)
@@ -992,36 +1042,42 @@ impl DaemonClient {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         expect_ok(resp)?;
 
-        let handle = thread::Builder::new()
-            .name("rustermd-sub".into())
-            .spawn(move || {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            if let Ok(push) = serde_json::from_str::<DaemonPush>(trimmed) {
-                                let done = matches!(push, DaemonPush::Shutdown);
-                                on_push(push);
-                                if done {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })?;
+        Ok(Subscription { reader })
+    }
+}
 
-        Ok(SubscriptionHandle {
-            stream,
-            thread: Some(handle),
-        })
+/// The messages of `rustermd`, on a connection of their own.
+pub(crate) struct Subscription {
+    reader: BufReader<UnixStream>,
+}
+
+impl Subscription {
+    /// Its connection, to end it from another thread.
+    pub(crate) fn stream(&self) -> io::Result<UnixStream> {
+        self.reader.get_ref().try_clone()
+    }
+
+    /// Hands on each message until the connection ends. True when `rustermd`
+    /// said that it ends itself.
+    pub(crate) fn hear(&mut self, on_push: &dyn Fn(DaemonPush)) -> bool {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if !self
+                .reader
+                .read_line(&mut line)
+                .is_ok_and(|count| count > 0)
+            {
+                return false;
+            }
+            if let Ok(push) = serde_json::from_str::<DaemonPush>(line.trim()) {
+                let ends = matches!(push, DaemonPush::Shutdown);
+                on_push(push);
+                if ends {
+                    return true;
+                }
+            }
+        }
     }
 }
 
@@ -1295,11 +1351,30 @@ impl SessionTransport for DaemonSessionTransport {
         done(self.clear_scrollback());
     }
 
-    fn write_later(&self, steps: Vec<(Duration, Vec<u8>)>) -> io::Result<()> {
-        steps.into_iter().try_for_each(|(pause, bytes)| {
+    fn write_checked(&self, _size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        let screen = Arc::new(self.client.snapshot(self.id)?);
+        let state = self.client.program_status(self.id)?;
+        let scrolled = screen.scroll_offset > 0;
+        let steps = make(&Now {
+            screen,
+            exit: state.exit,
+            status: state.status,
+            typed: state.user_input_seq,
+        });
+        let typed = !steps.is_empty();
+        let written = steps.into_iter().try_for_each(|(pause, bytes)| {
             thread::sleep(pause);
             self.write_user(&bytes)
-        })
+        });
+        if typed && scrolled {
+            self.scroll_to_bottom();
+        }
+        done(typed && written.is_ok());
+        written
+    }
+
+    fn hold_input(&self, until: Hold) {
+        until(&|| false);
     }
 
     fn flush(&self, _end: Instant) {}

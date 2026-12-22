@@ -4,27 +4,33 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::net::Shutdown;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::daemon::{ProgramStatusReply, SessionInfo};
-use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport};
+use crate::daemon::{DaemonPush, ProgramStatusReply, SessionInfo, DAEMON_PROTOCOL_VERSION};
+use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport, Subscription};
 use crate::live::SessionId;
 use crate::tab_input::{self, Change};
 use crate::terminal::{
     ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot,
 };
-use crate::transport::{ClearDone, CopyDone, FollowDone, SearchDone, SessionTransport};
+use crate::transport::{
+    ClearDone, CopyDone, FollowDone, Hold, MakeSteps, SearchDone, SentDone, SessionTransport,
+};
 
 /// Two, so that the tab the user goes to is read while the answer for the one
 /// before is late.
 const SCREEN_READERS: usize = 2;
 /// The pause before a question that failed is asked again.
 const AGAIN: Duration = Duration::from_millis(250);
+/// The same while `rustermd` cannot be reached.
+const LATER: Duration = Duration::from_secs(1);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -48,11 +54,9 @@ pub(crate) fn daemon_gone(error: &io::Error) -> bool {
     )
 }
 
-fn timed_out(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    )
+/// Whether `rustermd` answered, and the answer is an error.
+fn said_no(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Other && error.raw_os_error().is_none()
 }
 
 /// The state of a tab as last read.
@@ -82,7 +86,8 @@ struct Mirror {
     state: Mutex<State>,
     folder: Arc<Mutex<PathBuf>>,
     branch: Arc<Mutex<Option<String>>>,
-    /// The screen is from before the tab was hidden, and it changed since.
+    /// The screen was never read, or is from before the tab was hidden and it
+    /// changed since.
     old: AtomicBool,
     typed: Mutex<Typed>,
 }
@@ -147,6 +152,11 @@ impl Mirror {
 struct Entry {
     mirror: Arc<Mirror>,
     shown: bool,
+    /// Its screen was read once. That is done for a hidden tab too, so that
+    /// it has one to show.
+    read: bool,
+    /// The question for its screen is from before it was shown.
+    asked_before: bool,
     /// It changed since the last question for its state, or for its screen.
     state_due: bool,
     screen_due: bool,
@@ -167,10 +177,13 @@ impl Work {
     /// The next tab to read, with the mark taken off.
     fn take(&mut self, screens: bool) -> Option<(SessionId, Arc<Mirror>)> {
         if screens {
-            let (&id, tab) = self
-                .tabs
-                .iter_mut()
-                .find(|(_, tab)| tab.shown && tab.screen_due && !tab.screen_asked)?;
+            let due = |tab: &Entry| tab.screen_due && !tab.screen_asked;
+            let find = |wanted: &dyn Fn(&Entry) -> bool| {
+                let found = self.tabs.iter().find(|(_, tab)| due(tab) && wanted(tab));
+                found.map(|(&id, _)| id)
+            };
+            let id = find(&|tab| tab.shown).or_else(|| find(&|tab| !tab.read))?;
+            let tab = self.tabs.get_mut(&id)?;
             (tab.screen_due, tab.state_due, tab.screen_asked) = (false, false, true);
             return Some((id, Arc::clone(&tab.mirror)));
         }
@@ -210,6 +223,15 @@ impl Shared {
     }
 }
 
+impl Shared {
+    fn mark_all(&self) {
+        for tab in lock(&self.work).tabs.values_mut() {
+            (tab.state_due, tab.screen_due) = (true, true);
+        }
+        self.changed.notify_all();
+    }
+}
+
 /// Has the tab counted and read as its queue goes on.
 struct Input {
     id: SessionId,
@@ -230,18 +252,95 @@ impl tab_input::Heard for Input {
     }
 }
 
-/// Dropped with the thread that hears the messages of `rustermd`.
-pub(crate) struct Heard(Arc<Shared>);
+/// Hears the messages of `rustermd`, also after their connection broke:
+/// `rustermd` drops a subscriber that did not read for 2 s, for example on a
+/// Mac that slept. Dropping it ends the subscription.
+pub(crate) struct Listener(Arc<Listening>);
 
-impl Heard {
-    pub(crate) fn end(&self) {
-        self.0.ended.store(true, Ordering::Release);
+#[derive(Default)]
+struct Listening {
+    /// The connection now, and whether to stop.
+    now: Mutex<(Option<UnixStream>, bool)>,
+    changed: Condvar,
+}
+
+impl Listener {
+    pub(crate) fn start(
+        client: &Arc<DaemonClient>,
+        readers: &Arc<Readers>,
+        on_push: impl Fn(DaemonPush) + Send + 'static,
+    ) -> io::Result<Self> {
+        let shared = Arc::<Listening>::default();
+        let first = client.open_subscription()?;
+        lock(&shared.now).0 = Some(first.stream()?);
+        let pid = client.hello(DAEMON_PROTOCOL_VERSION)?.daemon_pid;
+        let (listening, client) = (Arc::clone(&shared), Arc::clone(client));
+        let readers = Arc::clone(&readers.shared);
+        thread::Builder::new()
+            .name("rustermd-sub".into())
+            .spawn(move || {
+                let mut next = Some(first);
+                while let Some(mut subscription) = next {
+                    if subscription.hear(&on_push) {
+                        readers.ended.store(true, Ordering::Release);
+                        return;
+                    }
+                    next = listening.again(&client, &readers, pid);
+                }
+            })?;
+        Ok(Self(shared))
     }
 }
 
-impl Drop for Heard {
+/// The thread is not waited for: it may ask for something just now.
+impl Drop for Listener {
     fn drop(&mut self) {
-        self.end();
+        let stream = {
+            let mut now = lock(&self.0.now);
+            now.1 = true;
+            now.0.take()
+        };
+        self.0.changed.notify_all();
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+impl Listening {
+    /// Subscribes again, as soon as the same `rustermd` answers. `None` when
+    /// it is another one, whose tabs have the same numbers, or at the end.
+    fn again(&self, client: &DaemonClient, readers: &Shared, pid: u32) -> Option<Subscription> {
+        loop {
+            if lock(&self.now).1 {
+                return None;
+            }
+            match client.hello(DAEMON_PROTOCOL_VERSION) {
+                Ok(info) if info.daemon_pid != pid => {
+                    readers.ended.store(true, Ordering::Release);
+                    return None;
+                }
+                Ok(_) => {
+                    if let Ok(next) = client.open_subscription() {
+                        let mut now = lock(&self.now);
+                        if now.1 {
+                            return None;
+                        }
+                        now.0 = next.stream().ok();
+                        drop(now);
+                        // What changed meanwhile, nobody has said.
+                        readers.mark_all();
+                        return Some(next);
+                    }
+                }
+                Err(error) if daemon_gone(&error) => readers.lost.store(true, Ordering::Release),
+                Err(_) => {}
+            }
+            let now = lock(&self.now);
+            if !now.1 {
+                drop(self.changed.wait_timeout(now, LATER));
+            }
+        }
     }
 }
 
@@ -294,16 +393,13 @@ impl Readers {
         self.shared.ended.load(Ordering::Acquire) || self.shared.lost.load(Ordering::Acquire)
     }
 
-    pub(crate) fn heard(&self) -> Heard {
-        Heard(Arc::clone(&self.shared))
-    }
-
     fn show(&self, id: SessionId, shown: bool) {
         let mut work = lock(&self.shared.work);
         if let Some(tab) = work.tabs.get_mut(&id) {
             // What a hidden tab printed is still marked. The rest is current.
             if shown && !tab.shown && (tab.screen_due || tab.screen_asked) {
                 tab.mirror.old.store(true, Ordering::Release);
+                tab.asked_before = tab.screen_asked;
             }
             tab.shown = shown;
         }
@@ -335,17 +431,17 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, wake: &dyn Fn(Ses
             mirror.take_state(asked, turn, reply);
             if screens {
                 mirror.take_screen(client.snapshot(id)?);
-                mirror.old.store(false, Ordering::Release);
             }
             Ok(())
         });
-        shared
-            .lost
-            .store(answer.as_ref().is_err_and(daemon_gone), Ordering::Release);
-        // The last change is never skipped, however late the answer is.
-        let again = answer.as_ref().is_err_and(timed_out);
+        let gone = answer.as_ref().is_err_and(daemon_gone);
+        let news = shared.lost.swap(gone, Ordering::AcqRel) != gone || answer.is_ok();
+        // The last change is never skipped, whatever kept the answer away.
+        // Only an answer that says no is one, as for a tab that is closed.
+        let again = answer.as_ref().is_err_and(|error| !said_no(error))
+            && !shared.ended.load(Ordering::Acquire);
         if again {
-            thread::sleep(AGAIN);
+            thread::sleep(if gone { LATER } else { AGAIN });
         }
         let mut work = lock(&shared.work);
         if work.stop {
@@ -358,13 +454,23 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, wake: &dyn Fn(Ses
             } else {
                 tab.state_asked = false;
             }
+            if screens && answer.is_ok() {
+                tab.read = true;
+                if std::mem::take(&mut tab.asked_before) {
+                    tab.screen_due = true;
+                } else {
+                    mirror.old.store(false, Ordering::Release);
+                }
+            }
             tab.state_due |= again;
             tab.screen_due |= again && screens;
         }
         drop(work);
         // Another reader may take what this one could not.
         shared.changed.notify_all();
-        wake(id);
+        if news {
+            wake(id);
+        }
     }
 }
 
@@ -398,7 +504,7 @@ impl WindowTransport {
             }),
             folder,
             branch,
-            old: AtomicBool::new(false),
+            old: AtomicBool::new(true),
             typed: Mutex::new(Typed {
                 count: info.user_input_seq,
                 ..Typed::default()
@@ -409,6 +515,8 @@ impl WindowTransport {
             Entry {
                 mirror: Arc::clone(&mirror),
                 shown: false,
+                read: false,
+                asked_before: false,
                 state_due: true,
                 screen_due: true,
                 state_asked: false,
@@ -467,9 +575,17 @@ impl SessionTransport for WindowTransport {
         self.input.put(Change::Write(bytes.to_vec()))
     }
 
-    fn write_later(&self, steps: Vec<(Duration, Vec<u8>)>) -> io::Result<()> {
+    fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
         self.takes_input()?;
-        self.input.put(Change::Steps(steps))
+        self.input.put(Change::Checked {
+            bytes: size,
+            make,
+            done,
+        })
+    }
+
+    fn hold_input(&self, until: Hold) {
+        self.put(Change::Hold(until));
     }
 
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
@@ -676,10 +792,7 @@ mod tests {
     fn the_end_of_rustermd_is_known_without_a_question() {
         let (server, client, readers, tab) = attached("end");
         until("the first read", || lock(&tab.mirror.state).asked > 0);
-        let heard = readers.heard();
-        let subscription = client.subscribe(move |_| {
-            let _ = &heard;
-        });
+        let subscription = Listener::start(&client, &readers, |_| {}).unwrap();
         assert!(!readers.lost());
         server.shutdown();
         until("the end", || readers.lost());

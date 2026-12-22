@@ -4,11 +4,12 @@
 //! callers from whether a session's PTY lives in-process ([`InProcessTransport`])
 //! or in a background `rustermd` daemon process.
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::input;
@@ -50,6 +51,37 @@ pub type FollowDone = Box<dyn FnOnce(Option<SearchMatch>) + Send>;
 
 /// Takes the answer of [`SessionTransport::clear_later`].
 pub type ClearDone = Box<dyn FnOnce(bool) + Send>;
+
+/// A session at the moment when something is about to be typed into it.
+pub struct Now {
+    pub screen: Arc<Snapshot>,
+    pub exit: Option<ExitStatus>,
+    pub status: Option<ProgramStatus>,
+    /// As [`SessionTransport::user_input_seq`].
+    pub typed: u64,
+}
+
+impl Now {
+    pub fn is_claude_code(&self) -> bool {
+        let app = self
+            .status
+            .as_ref()
+            .and_then(|status| status.app.as_deref());
+        app == Some("claude-code")
+    }
+}
+
+/// Writes, each after its pause.
+pub type Steps = Vec<(Duration, Vec<u8>)>;
+
+/// Says what to type into a session as it is now. Nothing for no steps.
+pub type MakeSteps = Box<dyn FnOnce(&Now) -> Steps + Send>;
+
+/// Hears whether the first step was typed.
+pub type SentDone = Box<dyn FnOnce(bool) + Send>;
+
+/// Returns when the input behind it may go on, or when it is told to stop.
+pub type Hold = Box<dyn FnOnce(&dyn Fn() -> bool) + Send>;
 
 /// Abstract transport to a single running terminal session.
 ///
@@ -146,9 +178,15 @@ pub trait SessionTransport: Send + Sync {
     /// [`Self::clear_scrollback`] in the same way.
     fn clear_later(&self, done: ClearDone);
 
-    /// Writes each part after its pause, without waiting here. After a part
-    /// that fails the rest is not written.
-    fn write_later(&self, steps: Vec<(Duration, Vec<u8>)>) -> io::Result<()>;
+    /// Asks how the session is, right before `make` says what to type, and
+    /// scrolls to the bottom when something was typed. Without an answer
+    /// nothing is typed. For the thread that draws: `done` hears of it before
+    /// this returns, or later from another thread. It is dropped when the
+    /// session closes first. `size` is about how many bytes it will be.
+    fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()>;
+
+    /// Later input waits until `until` returns.
+    fn hold_input(&self, until: Hold);
 
     /// Waits until what was written is on its way, but not after `end`.
     fn flush(&self, end: Instant);
@@ -170,10 +208,15 @@ pub trait SessionTransport: Send + Sync {
 }
 
 /// In-process [`SessionTransport`] backed directly by a local [`Terminal`].
+#[derive(Clone)]
 pub struct InProcessTransport {
     terminal: Arc<Terminal>,
     user_input_seq: Arc<AtomicU64>,
+    /// The input behind a [`SessionTransport::hold_input`] that goes on.
+    held: Arc<Mutex<Option<VecDeque<Later>>>>,
 }
+
+type Later = Box<dyn FnOnce(&InProcessTransport) -> io::Result<()> + Send>;
 
 impl InProcessTransport {
     pub fn new(terminal: Terminal) -> Self {
@@ -184,6 +227,7 @@ impl InProcessTransport {
         Self {
             terminal,
             user_input_seq: Arc::default(),
+            held: Arc::default(),
         }
     }
 
@@ -198,15 +242,77 @@ impl InProcessTransport {
     pub(crate) fn terminate_within(&self, grace: std::time::Duration) {
         self.terminal.terminate_within(grace);
     }
-}
 
-impl SessionTransport for InProcessTransport {
-    fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
+    /// Runs it now, or behind the input that waits.
+    fn in_turn(&self, later: Later) -> io::Result<()> {
+        {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(held) = &mut *held {
+                held.push_back(later);
+                return Ok(());
+            }
+        }
+        later(self)
+    }
+
+    fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
         self.terminal.write(bytes)?;
         if !bytes.is_empty() {
             self.user_input_seq.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
+    }
+
+    fn write_later(&self, steps: Steps) -> io::Result<()> {
+        let terminal = Arc::downgrade(&self.terminal);
+        let typed = Arc::clone(&self.user_input_seq);
+        std::thread::Builder::new()
+            .name("rusterm-write-later".into())
+            .spawn(move || {
+                for (pause, bytes) in steps {
+                    std::thread::sleep(pause);
+                    let Some(terminal) = terminal.upgrade() else {
+                        return;
+                    };
+                    if terminal.write(&bytes).is_err() {
+                        return;
+                    }
+                    typed.fetch_add(u64::from(!bytes.is_empty()), Ordering::AcqRel);
+                }
+            })?;
+        Ok(())
+    }
+
+    fn checked_now(&self, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        let now = Now {
+            screen: self.terminal.snapshot(),
+            exit: self.terminal.exit_status(),
+            status: self.terminal.program_status(),
+            typed: self.user_input_seq(),
+        };
+        let mut steps = make(&now);
+        let typed = !steps.is_empty();
+        // Later writes of the caller stay behind what needs no pause.
+        let at_once = steps.iter().take_while(|(pause, _)| pause.is_zero());
+        let later = steps.split_off(at_once.count());
+        let mut written = steps
+            .iter()
+            .try_for_each(|(_, bytes)| self.write_now(bytes));
+        if written.is_ok() && !later.is_empty() {
+            written = self.write_later(later);
+        }
+        if typed && now.screen.scroll_offset > 0 {
+            self.scroll_to_bottom();
+        }
+        done(typed && written.is_ok());
+        written
+    }
+}
+
+impl SessionTransport for InProcessTransport {
+    fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
+        let bytes = bytes.to_vec();
+        self.in_turn(Box::new(move |to| to.write_now(&bytes)))
     }
 
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
@@ -318,24 +424,40 @@ impl SessionTransport for InProcessTransport {
         done(self.clear_scrollback());
     }
 
-    fn write_later(&self, steps: Vec<(Duration, Vec<u8>)>) -> io::Result<()> {
-        let terminal = Arc::downgrade(&self.terminal);
-        let typed = Arc::clone(&self.user_input_seq);
-        std::thread::Builder::new()
-            .name("rusterm-write-later".into())
-            .spawn(move || {
-                for (pause, bytes) in steps {
-                    std::thread::sleep(pause);
-                    let Some(terminal) = terminal.upgrade() else {
-                        return;
-                    };
-                    if terminal.write(&bytes).is_err() {
-                        return;
-                    }
-                    typed.fetch_add(u64::from(!bytes.is_empty()), Ordering::AcqRel);
+    fn write_checked(&self, _size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        self.in_turn(Box::new(move |to| to.checked_now(make, done)))
+    }
+
+    fn hold_input(&self, until: Hold) {
+        let hold: Later = Box::new(move |to| {
+            until(&|| to.terminal.exit_status().is_some());
+            Ok(())
+        });
+        {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(held) = &mut *held {
+                held.push_back(hold);
+                return;
+            }
+            *held = Some(VecDeque::from([hold]));
+        }
+        let to = self.clone();
+        let run = move || loop {
+            let next = {
+                let mut held = to.held.lock().unwrap_or_else(PoisonError::into_inner);
+                let next = held.as_mut().and_then(VecDeque::pop_front);
+                if next.is_none() {
+                    *held = None;
                 }
-            })?;
-        Ok(())
+                next
+            };
+            let Some(next) = next else { return };
+            let _ = next(&to);
+        };
+        let thread = std::thread::Builder::new().name("rusterm-held-input".into());
+        if thread.spawn(run).is_err() {
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
     }
 
     fn flush(&self, _end: Instant) {}
