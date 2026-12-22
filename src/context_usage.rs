@@ -356,8 +356,9 @@ fn repository(dir: &Path) -> Option<PathBuf> {
 }
 
 /// The main checkout of the worktree at `root`; `root` itself when it is none.
-/// The `.git` file of a worktree names its folder in the main repository. Any
-/// folder can hold such a file, so the main repository has to name it too.
+/// The `.git` file of a worktree names its entry in the main repository. Any
+/// folder can hold such a file and bring an entry of its own, so the entry has
+/// to be one of the main repository, and has to name the file back.
 fn main_checkout(root: &Path) -> PathBuf {
     let read = |path: PathBuf| {
         let bytes = read_plain(&path, 4096, false)?;
@@ -372,16 +373,20 @@ fn main_checkout(root: &Path) -> PathBuf {
             return None;
         }
         let common = fs::canonicalize(admin.join(read(admin.join("commondir"))?)).ok()?;
+        if admin.parent()? != common.join("worktrees") {
+            return None;
+        }
         // A bare repository has no main checkout.
         (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
     };
     main().unwrap_or_else(|| root.to_path_buf())
 }
 
-/// Whether Claude Code recorded trust for `project_dir`. In a repository the
-/// trust is that of its root, for a worktree of the main checkout. A plain
-/// folder above counts too, but not another repository around it.
-fn trusted(state_file: &Path, project_dir: &Path, root: Option<&Path>) -> bool {
+/// Whether Claude Code recorded trust for `dir`, a resolved path. In a
+/// repository only its root counts, `root`, for a worktree that of the main
+/// checkout. Elsewhere a folder above counts too: none of them is in a
+/// repository, or `dir` would be.
+fn trusted(state_file: &Path, dir: &Path, root: Option<&Path>) -> bool {
     let Some(bytes) = read_plain(state_file, STATE_LIMIT, true) else {
         return false;
     };
@@ -398,19 +403,25 @@ fn trusted(state_file: &Path, project_dir: &Path, root: Option<&Path>) -> bool {
             .and_then(Value::as_bool)
             == Some(true)
     };
-    // Claude can have recorded the path with its links or without them.
-    let real = fs::canonicalize(project_dir).ok();
-    let above = [Some(project_dir.to_path_buf()), real]
-        .into_iter()
-        .flatten()
-        .any(|start| {
-            let own = repository(&start);
-            start.ancestors().any(|dir| {
-                let around = repository(dir);
-                (around.is_none() || around == own) && recorded(dir)
-            })
-        });
-    above || root.is_some_and(recorded)
+    match root {
+        Some(root) => recorded(root),
+        None => dir.ancestors().any(recorded),
+    }
+}
+
+/// Whether Claude keeps the local settings at `root`, the root of a repository,
+/// and not in the folder where it was started.
+fn keeps_local_settings(env: &ChainEnv, root: &Path) -> bool {
+    let home = env
+        .home
+        .as_ref()
+        .and_then(|home| fs::canonicalize(home).ok());
+    let own = |path: &Path| fs::symlink_metadata(path).map(|meta| meta.uid() == env.user);
+    home.as_deref() != Some(root)
+        && own(root).unwrap_or(false)
+        && own(&root.join(".git")).unwrap_or(false)
+        // There can be no such folder.
+        && own(&root.join(".claude")).unwrap_or_else(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 /// The status line command that Claude Code itself would have run without the
@@ -425,14 +436,21 @@ pub(crate) fn chain_command(env: &ChainEnv, project_dir: &Path) -> Option<String
     }) {
         return None;
     }
-    let root = repository(project_dir).map(|root| main_checkout(&root));
     let user = settings(&env.config_dir.join("settings.json"), true);
+    // A link in a trusted folder can lead out of it.
+    let Ok(dir) = fs::canonicalize(project_dir) else {
+        return command_of(&user).filter(|_| flag(&user, "disableAllHooks") != Some(true));
+    };
+    let root = repository(&dir).map(|root| main_checkout(&root));
     // Claude reads the shared settings where it was started, and the local ones
     // at the root of the repository, for a worktree in the main checkout.
-    let project = settings(&project_dir.join(".claude/settings.json"), false);
-    let local = root.as_deref().unwrap_or(project_dir);
+    let project = settings(&dir.join(".claude/settings.json"), false);
+    let local = root
+        .as_deref()
+        .filter(|root| keeps_local_settings(env, root))
+        .unwrap_or(&dir);
     let local = settings(&local.join(".claude/settings.local.json"), false);
-    let trusted = trusted(&env.state_file, project_dir, root.as_deref());
+    let trusted = trusted(&env.state_file, &dir, root.as_deref());
     let off = |settings| flag(settings, "disableAllHooks");
     let off = if trusted {
         off(&local).or(off(&project)).or(off(&user)) == Some(true)
@@ -518,6 +536,20 @@ fn is_compaction(line: &Value) -> bool {
         && line.get("isSidechain").and_then(Value::as_bool) != Some(true)
 }
 
+/// What an answer says. `None` for one without tokens.
+fn answer_of(line: &Value) -> Option<Answer> {
+    let message = line.get("message")?;
+    let usage = message.get("usage")?;
+    let tokens = usage_part(usage, "input_tokens")
+        .saturating_add(usage_part(usage, "cache_creation_input_tokens"))
+        .saturating_add(usage_part(usage, "cache_read_input_tokens"));
+    (tokens > 0).then(|| Answer {
+        tokens: Some(tokens),
+        model: model_name(message.get("model")).map(|id| model_of_id(&id)),
+        effort: effort_name(line.get("effort")),
+    })
+}
+
 /// The last answer of the main conversation in the tail of a conversation
 /// file, subagents left out. After a compaction its model still counts, but
 /// not its tokens.
@@ -541,21 +573,11 @@ pub(crate) fn last_answer(path: &Path) -> Option<Answer> {
         if is_compaction(&line) {
             compacted = true;
         }
-        let Some(message) = line.get("message").filter(|_| is_main_answer(&line)) else {
-            continue;
-        };
-        let Some(usage) = message.get("usage") else {
-            continue;
-        };
-        let tokens = usage_part(usage, "input_tokens")
-            .saturating_add(usage_part(usage, "cache_creation_input_tokens"))
-            .saturating_add(usage_part(usage, "cache_read_input_tokens"));
-        if tokens > 0 {
-            return Some(Answer {
-                tokens: (!compacted).then_some(tokens),
-                model: model_name(message.get("model")).map(|id| model_of_id(&id)),
-                effort: effort_name(line.get("effort")),
-            });
+        if let Some(mut answer) = answer_of(&line).filter(|_| is_main_answer(&line)) {
+            if compacted {
+                answer.tokens = None;
+            }
+            return Some(answer);
         }
     }
     compacted.then_some(Answer {
@@ -586,12 +608,36 @@ pub(crate) struct TotalsReader {
     answers: HashMap<String, Totals>,
     sum: Totals,
     whole: Option<Totals>,
+    /// The last answer so far, without its tokens after a compaction.
+    last: Option<Answer>,
+    /// The end of the file was reached.
+    done: bool,
     failed: bool,
 }
 
 impl TotalsReader {
     pub(crate) fn totals(&self) -> Option<Totals> {
         self.whole.filter(|sum| *sum != Totals::default())
+    }
+
+    /// The last answer of the conversation. `tail` is what [`last_answer`]
+    /// found just before the last step.
+    fn answer(&mut self, tail: Option<Answer>) -> Option<Answer> {
+        match tail {
+            Some(answer) if answer.tokens.is_some() || answer.model.is_some() => {
+                // Otherwise the steps keep it, and they can be ahead of `tail`.
+                if self.failed {
+                    self.last = Some(answer.clone());
+                }
+                Some(answer)
+            }
+            _ if self.done => self.last.clone(),
+            // A compaction can be in what was not read.
+            _ => self.last.clone().map(|last| Answer {
+                tokens: None,
+                ..last
+            }),
+        }
     }
 
     fn fail(&mut self) -> bool {
@@ -615,6 +661,7 @@ impl TotalsReader {
                 ..Self::default()
             };
         }
+        self.done = false;
         if self.failed {
             return false;
         }
@@ -647,18 +694,29 @@ impl TotalsReader {
             return true;
         }
         self.whole = Some(self.sum);
+        self.done = true;
         false
     }
 
-    /// Adds one line. `None` when it is an answer that cannot be read.
+    /// Adds one line. `None` when it cannot be read and may be an answer or a
+    /// compaction.
     fn add(&mut self, line: &[u8]) -> Option<()> {
         // Most lines are something else, and some are long.
-        if !String::from_utf8_lossy(line).contains("\"assistant\"") {
+        let text = String::from_utf8_lossy(line);
+        if !text.contains("\"assistant\"") && !text.contains("\"compact_boundary\"") {
             return Some(());
         }
         let line: Value = serde_json::from_slice(line).ok()?;
+        if is_compaction(&line) {
+            if let Some(last) = &mut self.last {
+                last.tokens = None;
+            }
+        }
         if !is_main_answer(&line) {
             return Some(());
+        }
+        if let Some(answer) = answer_of(&line) {
+            self.last = Some(answer);
         }
         let message = line.get("message")?;
         let Some(usage) = message.get("usage").filter(|usage| usage.is_object()) else {
@@ -839,27 +897,11 @@ impl Talk {
         if version == self.version && !self.more {
             return;
         }
-        let version_len = version.as_ref().map_or(0, |(_, len, _)| *len);
         match &version {
             Some((path, ..)) => {
-                if version != self.version {
-                    let grew = self
-                        .version
-                        .as_ref()
-                        .is_some_and(|(was, len, _)| was == path && len <= &version_len);
-                    let before = self.answer.take().filter(|_| grew);
-                    self.answer = match (last_answer(path), before) {
-                        // Pushed out of the tail by a long line.
-                        (None, before) => before,
-                        // Only the compaction is in the tail.
-                        (Some(now), Some(before)) if now.model.is_none() => Some(Answer {
-                            tokens: now.tokens,
-                            ..before
-                        }),
-                        (now, _) => now,
-                    };
-                }
+                let tail = last_answer(path);
                 self.more = self.totals.step(path);
+                self.answer = self.totals.answer(tail);
             }
             None => *self = Self::default(),
         }

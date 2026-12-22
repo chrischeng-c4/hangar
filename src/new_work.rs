@@ -701,23 +701,16 @@ pub fn exec(dir: &Path) -> i32 {
         eprintln!("{CLI} {GROUP}: {why}");
         return 127;
     };
-    // Rush adds this to a `claude` that it runs without a task. It does not run
-    // this one.
+    // Rush adds these to a `claude` that it runs. It does not run this one, and
+    // these arguments have no settings of their own.
     if std::env::var_os(var!("AGENT_CONTEXT")).as_deref() != Some(OsStr::from_bytes(b"0")) {
-        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
-        args.splice(
-            at..at,
-            ["--append-system-prompt".into(), AGENT_BRIEF.into()],
-        );
-    }
-    // The same for the settings, unless the arguments have their own.
-    let settings = std::env::var(var!("CLAUDE_SETTINGS")).ok();
-    if let Some(settings) = settings.filter(|text| !text.is_empty()) {
-        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
-        let own = |arg: &String| arg == "--settings" || arg.starts_with("--settings=");
-        if !args[..at].iter().any(own) {
-            args.splice(at..at, ["--settings".into(), settings]);
+        let mut more = vec!["--append-system-prompt".to_owned(), AGENT_BRIEF.to_owned()];
+        let settings = std::env::var(var!("CLAUDE_SETTINGS")).ok();
+        if let Some(settings) = settings.filter(|text| !text.trim().is_empty()) {
+            more.extend(["--settings".to_owned(), settings]);
         }
+        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args.splice(at..at, more);
     }
     report(dir, &format!("pid {}", std::process::id()));
     let why = Command::new(&program).args(args).exec();
