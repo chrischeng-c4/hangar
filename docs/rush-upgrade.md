@@ -31,6 +31,8 @@ Rusterm 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
 
 用 `./scripts/bundle-app.sh --prepare-rush` 只執行第 1 至 4 步並印出資料夾路徑，不建置。
 
+Rush 也在 app 內（`Contents/Helpers/rush`，見 [bundled-rush.md](bundled-rush.md)）。`--app-only`、`--preview` 與 `--stage-dir` 都會建置並核對配對的 Rush 放進 app，只是不安裝 `~/.local/bin/rush`；這時也需要 Rush 的原始碼（快取中已有核對過的 commit 時不需要網路）。
+
 開發用的覆寫仍然有效，輸出會說明配對已被覆寫：
 
 - `RUSH_DIR=<路徑>`：改用指定的 Rush checkout。不指定 `RUSH_SHA` 時，預期 commit 為該 checkout 的 HEAD，且不檢查標籤。

@@ -20,12 +20,12 @@ description: 在 macOS 建置、安裝、升版、打包 DMG 或整理重複的 
 
 | 需求 | 正式版 | Preview |
 | --- | --- | --- |
-| 安裝並沿用現有 Rush | `./scripts/bundle-app.sh --app-only` | `./scripts/bundle-app.sh --preview` |
+| 安裝 App（內附配對的 Rush，不動 `~/.local/bin/rush`） | `./scripts/bundle-app.sh --app-only` | `./scripts/bundle-app.sh --preview` |
 | 只建置與簽章 | `./scripts/bundle-app.sh --stage-dir "$stage"` | `./scripts/bundle-app.sh --preview --stage-dir "$stage"` |
 | 封裝已安裝的 App | `./scripts/package-dmg.sh` | `./scripts/package-dmg.sh --preview` |
 | 封裝暫存的 App | `./scripts/package-dmg.sh "$stage/Rusterm.app"` | `./scripts/package-dmg.sh --preview "$stage/Rusterm Preview.app"` |
 
-為 `stage` 選本次專用的隱藏或 `.noindex` 暫存目錄。打包後移除本次產生的暫存副本。裸跑 `bundle-app.sh` 也會更新共用 Rush，只有使用者要求一起升級時才用。Preview 升正式版要重新依正式版規格打包，直接更改外層檔名會留下錯誤的識別碼與資料路徑。
+每個通道的 App 都內附配對的 Rush（`Contents/Helpers/rush`）和授權文字，打包前檢查執行檔不含建置者的路徑；`package-dmg.sh` 會拒絕缺少這些的舊 App，所以 DMG 要用新的暫存 App 打包。為 `stage` 選本次專用的隱藏或 `.noindex` 暫存目錄。打包後移除本次產生的暫存副本。裸跑 `bundle-app.sh` 也會更新共用 Rush，只有使用者要求一起升級時才用。Preview 升正式版要重新依正式版規格打包，直接更改外層檔名會留下錯誤的識別碼與資料路徑。
 
 3. 檢查 `Info.plist` 的名稱、識別碼和執行檔，執行 `codesign --verify --deep --strict`，再核對 CLI 連結和版本。DMG 用 `hdiutil verify` 驗證，可唯讀掛載檢查內容後卸載。簽章使用 `--print-sign-identity` 顯示的身分，顯示 `adhoc` 時先告知使用者，重裝後 macOS 會再次詢問權限。兩種本機簽章都未經 Apple 公證。使用者要求保持關閉時，別啟動 GUI 或 daemon。
 4. 若更新失敗，保留原始備份，依同一通道回復 App 與 CLI。資料格式已升級時先另存新資料，再按需還原對應版本的狀態檔。回報實際安裝、備份、DMG 路徑，以及是否有執行中的舊服務。

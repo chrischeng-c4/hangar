@@ -1,0 +1,33 @@
+# Crates whose published package has no licence file. For these, scripts/licenses.py
+# uses the standard text of their SPDX licence from licenses/spdx/ with the authors of
+# the crate (cargo metadata), and says so in THIRD-PARTY.txt. A crate that is not listed
+# here and has no licence text stops the build. Check a crate before adding it:
+# its repository should hold the text. Names only; the version does not matter.
+block
+block2
+codespan-reporting
+dispatch
+dispatch2
+gpu-alloc
+gpu-alloc-types
+gpu-descriptor
+gpu-descriptor-types
+hexf-parse
+malloc_buf
+naga
+objc-sys
+objc2
+objc2-app-kit
+objc2-core-data
+objc2-core-foundation
+objc2-core-graphics
+objc2-core-image
+objc2-encode
+objc2-foundation
+objc2-io-surface
+objc2-metal
+objc2-quartz-core
+profiling
+spirv
+svg_fmt
+taffy
