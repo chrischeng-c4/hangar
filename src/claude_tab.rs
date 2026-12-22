@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::names::{app, cli, var, CLI};
+use crate::names::{app, cli, var, CLI, CLI_PREVIEW};
 use crate::terminal::SpawnOptions;
 
 /// The words of the card in App settings, as the owner approved them.
@@ -69,6 +69,15 @@ pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
     {
         return Ok(folder);
     }
+    if there {
+        if let Some(other) = foreign(&folder, &folder) {
+            return Err(io::Error::other(format!(
+                "{} holds {}, which is not of {CLI}. It is left as it is, and the plugin is not updated. Move it away to update the plugin.",
+                folder.display(),
+                other.strip_prefix(&folder).unwrap_or(&other).display()
+            )));
+        }
+    }
     fs::create_dir_all(data)?;
     let fresh = data.join(format!(".{FOLDER}-{}", crate::tab_id::new()));
     let made = FILES.iter().try_for_each(|(name, text)| {
@@ -86,6 +95,30 @@ pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
     // Holds the old plugin now, or a new one that was not placed.
     remove_ours(&fresh);
     placed.map(|()| folder)
+}
+
+/// The first thing below `dir` that Rusterm did not write.
+fn foreign(root: &Path, dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.strip_prefix(root).ok()?;
+        let ours_below = FILES
+            .iter()
+            .any(|(file, _)| Path::new(file).starts_with(name));
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+        if !ours_below {
+            return Some(path);
+        }
+        if is_dir {
+            if let Some(other) = foreign(root, &path) {
+                return Some(other);
+            }
+        } else if !FILES.iter().any(|(file, _)| Path::new(file) == name) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn swap(one: &Path, other: &Path) -> io::Result<()> {
@@ -118,7 +151,7 @@ fn is_ours(dir: &Path) -> bool {
         && data
             .and_then(Path::file_name)
             .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with(CLI))
+            .is_some_and(|name| name == CLI || name == CLI_PREVIEW)
         && data
             .and_then(Path::parent)
             .is_some_and(|parent| parent.ends_with("Library/Application Support"))
@@ -147,7 +180,12 @@ pub(crate) fn apply(
     dirs.extend(plugin.filter(|_| on).map(Path::to_path_buf));
     match std::env::join_paths(&dirs) {
         Ok(value) if !dirs.is_empty() => options.env.push((PLUGIN_DIRS.into(), value)),
-        _ => remove(PLUGIN_DIRS),
+        _ => {
+            remove(PLUGIN_DIRS);
+            // A daemon from before `env_remove` ignores it, and a tab
+            // would inherit what the daemon has.
+            options.env.push((PLUGIN_DIRS.into(), OsString::new()));
+        }
     }
     if !on {
         remove(var!("AGENT_BRIEF"));

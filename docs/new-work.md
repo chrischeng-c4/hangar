@@ -31,7 +31,7 @@ For the MCP tool the current folder is that of the `rusterm mcp` process.
 - The branch is `<name>`, or `--branch`.
 - With `--base <ref>`, nothing is fetched.
 - Without it, `main` is fetched from `origin` and the branch starts at `origin/main`. A fetch that fails, or takes longer than 60 seconds, is an error and nothing is made: starting from an old `main` without saying so is what this command is there to avoid. A repository without any remote uses its local `main`. A repository with remotes but none called `origin` needs `--base`.
-- git never asks for a password here (`GIT_TERMINAL_PROMPT=0`, ssh in batch mode): nobody sees the question.
+- git never asks for a password here: `GIT_TERMINAL_PROMPT=0`, no terminal (git runs in its own session, so ssh cannot ask for a host key or a passphrase) and `GIT_ASKPASS` and `SSH_ASKPASS` are `/usr/bin/false`. An `ssh` option of the user (`GIT_SSH_COMMAND`, `core.sshCommand`) is not changed. Known limit: a credential helper of git, for example the keychain, can still answer without a question.
 - The new branch tracks nothing, so a plain `git push` cannot reach `main`.
 
 ## Always new
@@ -87,10 +87,11 @@ Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm ski
 | `CLAUDE_CODE_PLUGIN_DIRS` | the user's folders, then Rusterm's | the user's folders only |
 | Startup text (`RUSTERM_AGENT_BRIEF`) | as before | not set; `RUSTERM_AGENT_CONTEXT=0`, so neither rush nor `wt new` adds it |
 
+- **An older `rustermd` (0.7.1 from before this change) does not know the new `env_remove` field** and adds the startup text itself. Off is still plain there: the window also sends `RUSTERM_AGENT_CONTEXT=0`, which Rush honours, and an empty `CLAUDE_CODE_PLUGIN_DIRS` where it has no folder of the user's to keep. The variable `RUSTERM_AGENT_BRIEF` may then be in the tab, but nothing reads it. A restart of `rustermd` is not needed.
 - Off also wins when the environment of Rusterm itself has these variables, for example when it was started from a Rusterm tab. A `RUSTERM_AGENT_CONTEXT=0` that the user set stays when the switch is on.
 - The variable is in the [official list of environment variables](https://code.claude.com/docs/en/env-vars): `:` between paths, absolute or `~` paths, Claude Code 2.1.280 or later. An older version ignores it and starts as before.
 - No argument is added to `claude`, rush needs no change, and it works in every shell. `--plugin-dir` of the user still works.
-- The plugin is in `claude-plugin/` in the data folder of the installation (the Preview app has its own). The app writes it at each start when the switch is on, so an update or a move needs nothing. The new folder is complete before it takes the place of the old one in one step (`renamex_np`), and it is never emptied, so a running session does not lose the skill. Only files that Rusterm writes are removed. A symlink in that place is refused.
+- The plugin is in `claude-plugin/` in the data folder of the installation (the Preview app has its own). The app writes it at each start when the switch is on, so an update or a move needs nothing. The new folder is complete before it takes the place of the old one in one step (`renamex_np`), and it is never emptied, so a running session does not lose the skill. Only files that Rusterm writes are removed. A symlink in that place is refused, and so is a folder that holds a file that Rusterm did not write: it is left as it is, an error is printed, and the plugin is not updated.
 - An `env` block in the user's `settings.json` that sets the same variable wins over the tab's value.
 - Nothing is written to `~/.claude`, and a session outside Rusterm does not get the skill.
 - `rusterm mcp` still sends the startup text as its instructions: the user registered it, so that is their choice.
