@@ -9,6 +9,8 @@
 3. workflow `dmg` 建置、打包、檢查，然後建立**草稿** release，附上 `Rusterm-<版本>-arm64.dmg` 與 `.sha256`。
 4. 使用者在草稿補上更新內容，然後發佈。workflow 不會發佈。
 
+**不要自己建立 release**，不論是用 `gh release create` 還是網頁，等 workflow 建立草稿。先發佈的 release 不會得到 DMG（見下一節）。先建立的草稿會得到檔案，但沒有「未經公證、如何第一次開啟」的說明，要自己補上。
+
 只想要 DMG、不發版時，在 Actions 頁面對任何分支手動執行 `dmg`，從該次執行的 artifact 下載（保留 14 天）。對標籤手動執行等於重跑該標籤。
 
 ## 推送標籤後失敗時
@@ -30,6 +32,12 @@
        GH_REPO=chrischeng-c4/rusterm ./scripts/draft-release.sh v<版本> <該資料夾>
 
 草稿只做到一半時，兩種方式都會沿用它並換掉附檔。訊息說有多份草稿時，先在 Releases 頁面刪除不需要的那一份。
+
+**訊息說 `<標籤> is already published`**：有人在 workflow 完成前就發佈了 release。腳本不更動已發佈的 release，所以重跑也會同樣失敗，而公開的 release 沒有 DMG。用上面第 2 點的 `gh run download` 取得檢查過的檔案。要不要補到已公開的 release 由使用者決定，決定後執行：
+
+    gh release upload v<版本> <該資料夾>/Rusterm-<版本>-arm64.dmg <該資料夾>/Rusterm-<版本>-arm64.dmg.sha256
+
+不要加 `--clobber`：已經有同名檔案時應該停下來。補上檔案後，也在說明加上「未經公證、如何第一次開啟」。
 
 **`dmg` 失敗**：沒有可發行的 DMG。暫時性的錯誤同樣用 `gh run rerun <run id> --failed`，會重新建置。若是內容有錯，重跑沒有用，因為標籤指向的 commit 不會變；停下來由使用者決定怎麼處理。為了避免這種情況，打標籤前先確認要發行的 commit 已經有一次通過的 `dmg` 執行：
 
