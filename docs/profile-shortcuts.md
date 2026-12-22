@@ -33,7 +33,7 @@ These points come from reading the code. Not checked yet: the default shortcuts 
 ## What the user sees
 
 - Switcher menu: `⌃⌘1` to `⌃⌘9` at the right of the first nine profiles. No marks with one profile. A long name is cut before the mark.
-- Shortcut bar: `⌃⌘1-9 Profile` after `⌘1-9 Workspace`, with two or more profiles and a window of at least 1180 px. The plan said 1000 px, but measured with the real fonts the bar needs about 1120 px for all hints and the size of the terminal. Below 1180 px the bar is as before.
+- Shortcut bar: `⌃⌘1-9 Profile` after `⌘1-9 Workspace`, with two or more profiles and a window of at least 1180 px. The plan said 1000 px, but measured with the real fonts the bar needs about 1120 px for all hints and the size of the terminal. Below 1180 px the bar is as before. The owner agreed on 2026-12-22.
 - No message after a switch: the switcher, the sidebar and the tabs change at once.
 - The two profile buttons (two short names) have no room for marks and stay as they are; the menu behind `⋮` shows them.
 
