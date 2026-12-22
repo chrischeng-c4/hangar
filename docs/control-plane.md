@@ -154,6 +154,10 @@ When `tab.open` receives `worktree`:
    - If the local branch exists, runs `git worktree add -- <wt_path> <branch>`.
    - Otherwise runs `git worktree add -b <branch> -- <wt_path> [base]`.
 
+### New work (`wt new`)
+
+`rusterm wt new` and the MCP tool `rusterm_new_worktree` are not RPC methods. They run git in their own process and use `workspace.list`, `tab.list`, `tab.open` and `tab.status`. See [new-work.md](new-work.md).
+
 ## 3. `~/.local/bin/rusterm` CLI & Workflows
 
 `scripts/bundle-app.sh` symlinks `~/.local/bin/rusterm` to `~/Applications/Rusterm.app/Contents/MacOS/rusterm`. When invoked with `profile`, `ws`/`workspace`, `tab`, `tty`, `msg`, `config`, `mcp`, or `help`/`--help`/`-h`, the binary runs in zero-dependency CLI/MCP mode (`src/cli.rs`) without launching a GUI window. For `tty`, everything following `--` belongs to the child program, including any `--json` option.

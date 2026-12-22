@@ -1,0 +1,1038 @@
+//! `rusterm wt new` (#203). The app is a stand-in on a socket of its own that
+//! runs the typed line with `/bin/sh`; `claude` is a script; `origin` is a
+//! folder. No network, no window, no real home folder.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusterm::new_work::{self, Env, Request, Started};
+use serde_json::{json, Map, Value};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// A folder of one test, removed with it.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/rt-nw-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).expect("a test folder");
+        Self(fs::canonicalize(&path).expect("its real path"))
+    }
+
+    fn join(&self, part: &str) -> PathBuf {
+        self.0.join(part)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn git_env(home: &Path) -> Vec<(OsString, OsString)> {
+    [
+        ("HOME", home.to_str().unwrap()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@example.invalid"),
+    ]
+    .map(|(k, v)| (k.into(), v.into()))
+    .to_vec()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .envs(git_env(dir))
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    git(path, &["init", "-q", "-b", "main"]);
+    git(path, &["commit", "-q", "--allow-empty", "-m", "one"]);
+}
+
+fn script(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// What `claude` does: notes its arguments and stays.
+const STAYS: &str = r#"printf '%s\0' "$@" > "$OUT/args.tmp"
+printf '%s' "$0" > "$OUT/program"
+pwd -P > "$OUT/cwd"
+/bin/mv "$OUT/args.tmp" "$OUT/args"
+exec /bin/sleep 8"#;
+
+#[derive(Default)]
+struct AppState {
+    workspaces: Vec<Value>,
+    tabs: Vec<Value>,
+    requests: Vec<Value>,
+    /// Set in the environment of the new tab.
+    tab_env: Vec<(String, String)>,
+    /// What `tab.status` names as the program.
+    program: String,
+    /// Whether the typed line is run.
+    run_line: bool,
+    children: Vec<Arc<Mutex<Child>>>,
+}
+
+struct App {
+    socket: PathBuf,
+    state: Arc<Mutex<AppState>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl App {
+    fn start(dir: &Dir) -> Self {
+        let socket = dir.join("s");
+        let listener = UnixListener::bind(&socket).expect("a socket");
+        listener.set_nonblocking(true).unwrap();
+        let state = Arc::new(Mutex::new(AppState {
+            program: "shell".into(),
+            run_line: true,
+            ..AppState::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, end) = (Arc::clone(&state), Arc::clone(&stop));
+        let bin = dir.join("bin");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        script(&bin.join("claude"), STAYS);
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let thread = thread::spawn(move || {
+            while !end.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut line = String::new();
+                if BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap_or(0)
+                    == 0
+                {
+                    continue;
+                }
+                let request: Value = serde_json::from_str(&line).expect("a request");
+                let mut state = seen.lock().unwrap();
+                state.requests.push(request.clone());
+                let params = &request["params"];
+                let result = match request["method"].as_str().unwrap() {
+                    "workspace.list" => json!({ "workspaces": state.workspaces }),
+                    "tab.list" => json!({ "tabs": state.tabs }),
+                    "tab.open" => {
+                        if state.run_line {
+                            let mut shell = Command::new("/bin/sh");
+                            shell
+                                .args(["-c", params["cmd"].as_str().expect("a line")])
+                                .current_dir(params["cwd"].as_str().expect("a folder"))
+                                .env_clear()
+                                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                                .env("HOME", &home)
+                                .env("OUT", &out)
+                                // So that a coverage run sees the program of the line.
+                                .envs(
+                                    std::env::var_os("LLVM_PROFILE_FILE")
+                                        .map(|v| ("LLVM_PROFILE_FILE", v)),
+                                )
+                                .envs(state.tab_env.clone())
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null());
+                            let child = Arc::new(Mutex::new(shell.spawn().expect("sh")));
+                            state.children.push(Arc::clone(&child));
+                            // Reaped as a shell reaps its program.
+                            thread::spawn(move || loop {
+                                if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(10));
+                            });
+                        }
+                        json!({ "session_id": 7, "workspace": "ws" })
+                    }
+                    "tab.status" => json!({ "session_id": 7, "program": state.program }),
+                    other => panic!("unexpected method {other}"),
+                };
+                let reply = json!({"id": request["id"], "ok": true, "result": result});
+                let _ = writeln!(stream, "{reply}");
+            }
+        });
+        Self {
+            socket,
+            state,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn set(&self, change: impl FnOnce(&mut AppState)) {
+        change(&mut self.state.lock().unwrap());
+    }
+
+    fn methods(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .requests
+            .iter()
+            .map(|r| r["method"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn opened(&self) -> Option<Value> {
+        let state = self.state.lock().unwrap();
+        state
+            .requests
+            .iter()
+            .find(|r| r["method"] == "tab.open")
+            .map(|r| r["params"].clone())
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        // Only the stand-ins that this test started.
+        if let Ok(state) = self.state.lock() {
+            for child in &state.children {
+                let _ = child.lock().unwrap().kill();
+            }
+        }
+    }
+}
+
+/// A repository `<dir>/repo/main` with an `origin`, and a workspace on it.
+struct World {
+    app: App,
+    dir: Dir,
+    main: PathBuf,
+    origin: PathBuf,
+}
+
+fn workspace(name: &str, folder: &Path, layout: &str) -> Value {
+    json!({"index": 0, "name": name, "folder": folder, "selected": true,
+           "worktree_layout": layout})
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = Dir::new();
+        let app = App::start(&dir);
+        let origin = dir.join("origin");
+        init(&origin);
+        let main = dir.join("repo/main");
+        fs::create_dir_all(dir.join("repo")).unwrap();
+        git(
+            &dir.0,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                main.to_str().unwrap(),
+            ],
+        );
+        let ws = workspace("ws", &main, "grouped");
+        app.set(|s| s.workspaces = vec![ws]);
+        Self {
+            app,
+            dir,
+            main,
+            origin,
+        }
+    }
+
+    fn env(&self) -> Env {
+        let temp = self.dir.join("tmp");
+        fs::create_dir_all(&temp).unwrap();
+        Env {
+            socket: self.app.socket.clone(),
+            cwd: self.main.clone(),
+            exe: PathBuf::from(env!("CARGO_BIN_EXE_rusterm")),
+            temp,
+            git_env: git_env(&self.dir.0),
+            fetch_limit: Duration::from_secs(20),
+            launch_limit: Duration::from_secs(20),
+            settle: Duration::from_millis(400),
+        }
+    }
+
+    fn run(&self, request: &Request) -> Result<Started, String> {
+        new_work::run(request, &self.env())
+    }
+
+    /// The arguments that `claude` got.
+    fn args(&self) -> Vec<String> {
+        let path = self.dir.join("out/args");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "claude did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let text = fs::read_to_string(path).unwrap();
+        text.split_terminator('\0').map(str::to_owned).collect()
+    }
+
+    fn branches(&self) -> String {
+        git(&self.main, &["branch", "--format=%(refname:short)"])
+    }
+
+    /// No worktree, no branch and no tab.
+    fn nothing_made(&self) {
+        assert!(!self.dir.join("repo/main-wt/fix").exists());
+        assert!(!self.dir.join("repo/fix").exists());
+        assert_eq!(self.branches(), "main");
+        assert_eq!(self.app.opened(), None);
+    }
+}
+
+fn request(name: &str) -> Request {
+    Request {
+        name: name.into(),
+        ..Request::default()
+    }
+}
+
+#[test]
+fn a_new_branch_starts_at_the_fetched_main_of_origin() {
+    let world = World::new();
+    git(
+        &world.origin,
+        &["commit", "-q", "--allow-empty", "-m", "two"],
+    );
+    let newest = git(&world.origin, &["rev-parse", "HEAD"]);
+    let done = world.run(&request("fix")).expect("started");
+
+    let worktree = world.dir.join("repo/main-wt/fix");
+    assert_eq!(done.repository, world.main);
+    assert_eq!(done.worktree, worktree);
+    assert_eq!(done.branch, "fix");
+    assert_eq!(done.base, "origin/main");
+    assert_eq!(done.base_commit, newest);
+    assert_eq!(done.session_id, 7);
+    assert_eq!(done.session_name, "ws:fix");
+    assert_eq!(done.agent, "claude");
+    assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), newest);
+    assert_eq!(git(&worktree, &["branch", "--show-current"]), "fix");
+    // It tracks nothing, so a plain push cannot reach main.
+    let tracked = git(&world.main, &["config", "--get-regexp", "^branch\\."]);
+    assert!(!tracked.contains("branch.fix."), "{tracked}");
+
+    let opened = world.app.opened().expect("a tab");
+    assert_eq!(opened["cwd"], json!(worktree));
+    assert_eq!(opened["workspace"], "ws");
+    assert_eq!(opened.get("focus"), None);
+    assert_eq!(opened.get("reuse_existing"), None);
+    let args = world.args();
+    assert_eq!(args[0], "--name=ws:fix");
+    assert_eq!(args[1], "--append-system-prompt");
+    assert_eq!(args.len(), 3, "no task, no `--`: {args:?}");
+    let cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(cwd.trim()), worktree);
+    let left: Vec<_> = fs::read_dir(world.dir.join("tmp")).unwrap().collect();
+    assert!(left.is_empty(), "the arguments stay on disk: {left:?}");
+
+    let text = done.text();
+    for part in [
+        world.main.to_str().unwrap(),
+        worktree.to_str().unwrap(),
+        "origin/main",
+        &newest[..7],
+        "#7",
+        "ws:fix",
+    ] {
+        assert!(text.contains(part), "{part} is not in {text}");
+    }
+    let json = done.json();
+    assert_eq!(json["repository"], json!(world.main));
+    assert_eq!(json["worktree"], json!(worktree));
+    assert_eq!(json["branch"], "fix");
+    assert_eq!(json["base"], "origin/main");
+    assert_eq!(json["base_commit"], newest);
+    assert_eq!(json["session_id"], 7);
+    assert_eq!(json["session_name"], "ws:fix");
+}
+
+#[test]
+fn the_task_is_one_argument_whatever_is_in_it() {
+    let world = World::new();
+    let marker = world.dir.join("ran");
+    let task = format!(
+        "-p it's \"two\" $HOME `touch {m}` $(touch {m}); touch {m}\nsecond line\t\\ 漢字 ",
+        m = marker.display()
+    );
+    let mut wanted = request("fix");
+    wanted.prompt = Some(task.clone());
+    wanted.model = Some("haiku".into());
+    wanted.background = true;
+    world.run(&wanted).expect("started");
+
+    let args = world.args();
+    assert_eq!(args[..2], ["--name=ws:fix", "--model=haiku"]);
+    assert_eq!(args[4..], ["--".to_owned(), task]);
+    assert!(!marker.exists());
+    assert_eq!(world.app.opened().unwrap()["focus"], false);
+    let line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!line.contains("second line") && line.len() < 512, "{line}");
+}
+
+#[test]
+fn a_long_task_from_a_file_arrives_whole() {
+    let world = World::new();
+    let task = "word $x 'y'\n".repeat(16_000);
+    assert!(task.len() > 180_000);
+    let file = world.dir.join("task.md");
+    fs::write(&file, &task).unwrap();
+    let mut wanted = request("fix");
+    wanted.prompt_file = Some(file);
+    world.run(&wanted).expect("started");
+    assert_eq!(world.args().last(), Some(&task));
+}
+
+#[test]
+fn the_brief_is_added_once_and_can_be_turned_off() {
+    let world = World::new();
+    world.run(&request("fix")).expect("started");
+    let args = world.args();
+    let added = args
+        .iter()
+        .filter(|a| *a == "--append-system-prompt")
+        .count();
+    assert_eq!(added, 1, "{args:?}");
+    assert!(args.last().unwrap().contains("Rusterm"), "{args:?}");
+    // Rush adds the text to a `claude` that it runs itself. It does not run
+    // this one, so there is no second copy.
+    let line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!line.starts_with("claude"), "{line}");
+
+    let off = World::new();
+    off.app
+        .set(|s| s.tab_env = vec![("RUSTERM_AGENT_CONTEXT".into(), "0".into())]);
+    off.run(&request("fix")).expect("started");
+    assert_eq!(off.args(), ["--name=ws:fix"]);
+}
+
+#[test]
+fn a_tab_with_its_own_sign_in_starts_the_claude_it_names() {
+    let world = World::new();
+    let own = world.dir.join("own/claude");
+    script(&own, STAYS);
+    world.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AUTH_SOURCE".into(), "oauth".into()),
+            ("RUSTERM_CLAUDE".into(), own.to_str().unwrap().into()),
+        ];
+    });
+    world.run(&request("fix")).expect("started");
+    world.args();
+    let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert_eq!(Path::new(&program), own);
+}
+
+#[test]
+fn alongside_puts_the_worktree_beside_the_main_checkout() {
+    let world = World::new();
+    let ws = workspace("ws", &world.main, "alongside");
+    world.app.set(|s| s.workspaces = vec![ws]);
+    let done = world.run(&request("fix")).expect("started");
+    assert_eq!(done.worktree, world.dir.join("repo/fix"));
+}
+
+#[test]
+fn from_a_linked_worktree_the_main_repository_is_used() {
+    let world = World::new();
+    let other = world.dir.join("repo/main-wt/other");
+    git(
+        &world.main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    let mut env = world.env();
+    env.cwd = other;
+    let done = new_work::run(&request("fix"), &env).expect("started");
+    assert_eq!(done.repository, world.main);
+    assert_eq!(done.worktree, world.dir.join("repo/main-wt/fix"));
+}
+
+#[test]
+fn a_repository_that_is_not_of_the_workspace_is_never_used() {
+    let world = World::new();
+    // Its path starts with the same text as the workspace folder.
+    let near = world.dir.join("repo/main-x");
+    init(&near);
+    let link = world.dir.join("link");
+    symlink(&near, &link).unwrap();
+    let mut env = world.env();
+    env.cwd = link;
+    let done = new_work::run(&request("fix"), &env).expect("started");
+    assert_eq!(done.repository, world.main);
+    assert_eq!(git(&near, &["branch", "--format=%(refname:short)"]), "main");
+}
+
+#[test]
+fn a_workspace_with_several_repositories_takes_the_one_of_the_folder() {
+    let world = World::new();
+    let group = world.dir.join("group");
+    let api = group.join("api");
+    init(&api);
+    init(&group.join("web"));
+    let ws = workspace("ws", &group, "grouped");
+    world.app.set(|s| s.workspaces = vec![ws]);
+    let mut env = world.env();
+    env.cwd = group.clone();
+    let refused = new_work::run(&request("fix"), &env).expect_err("no repository");
+    assert!(refused.contains("repository"), "{refused}");
+    assert_eq!(world.app.opened(), None);
+
+    env.cwd = api.clone();
+    let done = new_work::run(&request("fix"), &env).expect("started");
+    assert_eq!(done.repository, api);
+    assert_eq!(done.worktree, group.join("api-wt/fix"));
+}
+
+#[test]
+fn without_a_remote_the_local_main_is_used() {
+    let world = World::new();
+    git(&world.main, &["remote", "remove", "origin"]);
+    git(
+        &world.main,
+        &["commit", "-q", "--allow-empty", "-m", "local"],
+    );
+    let done = world.run(&request("fix")).expect("started");
+    assert_eq!(done.base, "main");
+    assert_eq!(done.base_commit, git(&world.main, &["rev-parse", "main"]));
+}
+
+#[test]
+fn remotes_without_origin_need_a_base() {
+    let world = World::new();
+    git(&world.main, &["remote", "rename", "origin", "elsewhere"]);
+    let refused = world.run(&request("fix")).expect_err("no origin");
+    assert!(refused.contains("--base"), "{refused}");
+    world.nothing_made();
+}
+
+#[test]
+fn a_failed_fetch_makes_nothing() {
+    let world = World::new();
+    let gone = world.dir.join("gone");
+    git(
+        &world.main,
+        &["remote", "set-url", "origin", gone.to_str().unwrap()],
+    );
+    let refused = world.run(&request("fix")).expect_err("no fetch");
+    assert!(refused.contains("fetch"), "{refused}");
+    assert!(refused.contains(world.main.to_str().unwrap()), "{refused}");
+    world.nothing_made();
+
+    // With a base nothing is fetched.
+    let mut wanted = request("fix");
+    wanted.base = Some("main".into());
+    let done = world.run(&wanted).expect("started");
+    assert_eq!(done.base, "main");
+}
+
+#[test]
+fn a_fetch_has_a_time_limit_and_asks_for_nothing() {
+    let world = World::new();
+    git(
+        &world.main,
+        &["remote", "set-url", "origin", "ssh://example.invalid/x"],
+    );
+    let ssh = world.dir.join("ssh");
+    let seen = world.dir.join("seen");
+    script(
+        &ssh,
+        &format!(
+            "echo \"$GIT_TERMINAL_PROMPT $SSH_ASKPASS_REQUIRE $SSH_ASKPASS\" > {}\nexec /bin/sleep 30",
+            seen.display()
+        ),
+    );
+    let mut env = world.env();
+    env.fetch_limit = Duration::from_millis(1500);
+    env.git_env
+        .push(("GIT_SSH_COMMAND".into(), ssh.into_os_string()));
+    let began = Instant::now();
+    let refused = new_work::run(&request("fix"), &env).expect_err("too long");
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert!(refused.contains("fetch"), "{refused}");
+    let seen = fs::read_to_string(seen).expect("ssh ran");
+    assert_eq!(seen.trim(), "0 force /usr/bin/false");
+    world.nothing_made();
+}
+
+#[test]
+fn an_existing_folder_or_branch_is_an_error_and_nothing_changes() {
+    let world = World::new();
+    let folder = world.dir.join("repo/main-wt/fix");
+    fs::create_dir_all(&folder).unwrap();
+    let refused = world.run(&request("fix")).expect_err("the folder exists");
+    assert!(refused.contains(folder.to_str().unwrap()), "{refused}");
+    assert_eq!(world.branches(), "main");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    fs::remove_dir(&folder).unwrap();
+
+    git(&world.main, &["branch", "fix"]);
+    let refused = world.run(&request("fix")).expect_err("the branch exists");
+    assert!(refused.contains("branch"), "{refused}");
+    assert!(!folder.exists());
+    assert_eq!(world.app.opened(), None);
+}
+
+#[test]
+fn what_git_refuses_leaves_nothing_behind() {
+    let world = World::new();
+    // `main/sub` cannot exist beside `main`.
+    let mut wanted = request("fix");
+    wanted.branch = Some("main/sub".into());
+    let refused = world.run(&wanted).expect_err("git refuses");
+    assert!(refused.contains("git worktree add"), "{refused}");
+    world.nothing_made();
+}
+
+#[test]
+fn a_session_name_that_an_open_tab_has_gets_a_number() {
+    let world = World::new();
+    world
+        .app
+        .set(|s| s.tabs = vec![json!({"session_name": "ws:fix"})]);
+    assert_eq!(world.run(&request("fix")).unwrap().session_name, "ws:fix-2");
+
+    let named = World::new();
+    named
+        .app
+        .set(|s| s.tabs = vec![json!({"session_name": "Review"})]);
+    let mut wanted = request("fix");
+    wanted.session_name = Some("review".into());
+    assert_eq!(named.run(&wanted).unwrap().session_name, "review-2");
+    assert_eq!(named.args()[0], "--name=review-2");
+}
+
+/// The error of a start that failed after the worktree was made.
+fn left_behind(world: &World, env: &Env) -> String {
+    let error = new_work::run(&request("fix"), env).expect_err("no agent");
+    let worktree = world.dir.join("repo/main-wt/fix");
+    assert!(worktree.is_dir(), "nothing is deleted: {error}");
+    for part in [worktree.to_str().unwrap(), "branch fix", "#7"] {
+        assert!(error.contains(part), "{part} is not in {error}");
+    }
+    error
+}
+
+#[test]
+fn an_agent_that_is_not_installed_is_named() {
+    let world = World::new();
+    fs::remove_file(world.dir.join("bin/claude")).unwrap();
+    let error = left_behind(&world, &world.env());
+    assert!(error.contains("claude is not installed"), "{error}");
+}
+
+#[test]
+fn an_agent_that_ends_at_once_is_an_error() {
+    let world = World::new();
+    script(&world.dir.join("bin/claude"), "exit 3");
+    let mut env = world.env();
+    env.settle = Duration::from_secs(3);
+    let error = left_behind(&world, &env);
+    assert!(error.contains("ended"), "{error}");
+}
+
+#[test]
+fn the_app_that_reports_the_agent_ends_the_wait() {
+    let world = World::new();
+    world.app.set(|s| s.program = "claude".into());
+    let mut env = world.env();
+    env.settle = Duration::from_secs(60);
+    let began = Instant::now();
+    new_work::run(&request("fix"), &env).expect("started");
+    assert!(began.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn a_tab_that_never_runs_the_line_times_out_and_starts_nothing_later() {
+    let world = World::new();
+    world.app.set(|s| s.run_line = false);
+    let mut env = world.env();
+    env.launch_limit = Duration::from_millis(500);
+    let error = left_behind(&world, &env);
+    assert!(error.contains("did not start"), "{error}");
+    let line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let late = Command::new("/bin/sh")
+        .args(["-c", &line])
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+        )
+        .env("OUT", world.dir.join("out"))
+        .env("HOME", world.dir.join("home"))
+        .output()
+        .unwrap();
+    assert!(!late.status.success());
+    assert!(!world.dir.join("out/args").exists());
+}
+
+#[test]
+fn what_is_wrong_in_the_request_is_said_before_anything_is_asked() {
+    let world = World::new();
+    let refuse = |change: &dyn Fn(&mut Request), part: &str| {
+        let mut wanted = request("fix");
+        change(&mut wanted);
+        let error = world.run(&wanted).expect_err(part);
+        assert!(error.contains(part), "{part} is not in {error}");
+    };
+    refuse(&|r| r.agent = Some("codex".into()), "claude");
+    refuse(&|r| r.name = "a/b".into(), "name");
+    refuse(&|r| r.name = "-a".into(), "name");
+    refuse(&|r| r.name = "a b".into(), "branch");
+    refuse(&|r| r.branch = Some("-x".into()), "branch");
+    refuse(&|r| r.base = Some("-x".into()), "base");
+    refuse(&|r| r.model = Some("-x".into()), "model");
+    refuse(&|r| r.prompt = Some(" \n".into()), "empty");
+    refuse(&|r| r.prompt = Some("a\0b".into()), "NUL");
+    refuse(&|r| r.prompt = Some("mcp".into()), "one word");
+    refuse(
+        &|r| r.prompt = Some("a ".repeat(new_work::PROMPT_LIMIT)),
+        "KiB",
+    );
+    refuse(
+        &|r| r.prompt_file = Some("/nonexistent/x".into()),
+        "/nonexistent/x",
+    );
+    refuse(
+        &|r| {
+            r.prompt = Some("a b".into());
+            r.prompt_file = Some("/x".into());
+        },
+        "--prompt-file",
+    );
+    assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
+    world.nothing_made();
+}
+
+#[test]
+fn a_missing_base_or_workspace_or_app_makes_nothing() {
+    let world = World::new();
+    let mut wanted = request("fix");
+    wanted.base = Some("no-such-ref".into());
+    assert!(world.run(&wanted).unwrap_err().contains("no-such-ref"));
+    let mut wanted = request("fix");
+    wanted.workspace = Some("nowhere".into());
+    assert!(world.run(&wanted).unwrap_err().contains("nowhere"));
+    let mut env = world.env();
+    env.socket = world.dir.join("no-app");
+    let refused = new_work::run(&request("fix"), &env).expect_err("no app");
+    assert!(refused.contains("not running"), "{refused}");
+    world.nothing_made();
+}
+
+#[test]
+fn the_tool_takes_the_same_request() {
+    let args: Map<String, Value> = serde_json::from_value(json!({
+        "name": "fix", "workspace": "ws", "branch": "b", "base": "main",
+        "agent": "claude", "model": "haiku", "session_name": "n",
+        "prompt": "do it now", "background": true
+    }))
+    .unwrap();
+    let wanted = Request {
+        name: "fix".into(),
+        workspace: Some("ws".into()),
+        branch: Some("b".into()),
+        base: Some("main".into()),
+        agent: Some("claude".into()),
+        model: Some("haiku".into()),
+        session_name: Some("n".into()),
+        prompt: Some("do it now".into()),
+        prompt_file: None,
+        background: true,
+    };
+    assert_eq!(new_work::request_from_tool(&args), Ok(wanted));
+    let file: Map<String, Value> =
+        serde_json::from_value(json!({"name": "fix", "prompt_file": "/t"})).unwrap();
+    let read = new_work::request_from_tool(&file).unwrap();
+    assert_eq!(read.prompt_file, Some(PathBuf::from("/t")));
+    for (wrong, part) in [
+        (json!({}), "name"),
+        (json!({"name": 3}), "name"),
+        (json!({"name": "fix", "background": "yes"}), "background"),
+        (json!({"name": "fix", "cmd": "x"}), "cmd"),
+    ] {
+        let args = serde_json::from_value(wrong).unwrap();
+        let error = new_work::request_from_tool(&args).expect_err(part);
+        assert!(error.contains(part), "{error}");
+    }
+
+    let tools = rusterm::mcp::tool_definitions();
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == new_work::TOOL)
+        .expect("the tool is listed");
+    assert_eq!(tool["inputSchema"]["required"], json!(["name"]));
+}
+
+fn words(line: &[&str]) -> Vec<String> {
+    line.iter().map(|w| (*w).to_owned()).collect()
+}
+
+#[test]
+fn the_command_and_its_help() {
+    let parsed = |line: &[&str]| rusterm::cli::parse_command(&words(line), None).unwrap();
+    for good in [
+        &["rusterm", "wt", "new", "fix"][..],
+        &[
+            "rusterm",
+            "wt",
+            "new",
+            "fix",
+            "--ws",
+            "ws",
+            "--branch=b",
+            "--base",
+            "main",
+            "--agent",
+            "claude",
+            "--model=haiku",
+            "--session-name",
+            "n",
+            "--prompt",
+            "-do it",
+            "--bg",
+            "--json",
+        ],
+        &["rusterm", "wt", "new", "fix", "--prompt-file=/t"],
+        &["rusterm", "wt", "--help"],
+        &["rusterm", "wt", "new", "--help"],
+        &["rusterm", "help", "wt"],
+    ] {
+        assert!(parsed(good).is_ok(), "{good:?}: {:?}", parsed(good));
+    }
+    for (bad, part) in [
+        (&["rusterm", "wt"][..], "Usage"),
+        (&["rusterm", "wt", "remove", "x"], "remove"),
+        (&["rusterm", "wt", "new"], "name"),
+        (&["rusterm", "wt", "new", "a", "b"], "'b'"),
+        (&["rusterm", "wt", "new", "a", "--force"], "--force"),
+        (&["rusterm", "wt", "new", "a", "--prompt"], "--prompt"),
+        (&["rusterm", "wt", "exec"], "exec"),
+    ] {
+        let error = parsed(bad).expect_err(part);
+        assert!(error.contains(part), "{bad:?}: {error}");
+    }
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let socket = Path::new("/nonexistent");
+    let line = words(&["rusterm", "--help"]);
+    rusterm::cli::run_with_io(&line, socket, None, &mut out, &mut err);
+    let help = String::from_utf8(out).unwrap();
+    assert!(help.contains("rusterm wt new <name>"), "{help}");
+}
+
+#[test]
+fn the_plugin_is_valid_and_its_skill_names_real_commands() {
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin");
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(plugin.join(".claude-plugin/plugin.json")).expect("a manifest"),
+    )
+    .expect("JSON");
+    assert_eq!(manifest["name"], "rusterm");
+    assert!(manifest["description"].as_str().is_some());
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+
+    let skill = fs::read_to_string(plugin.join("skills/new-wt/SKILL.md")).expect("the skill");
+    let front = skill
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---\n"))
+        .expect("frontmatter")
+        .0;
+    assert!(front.contains("name: new-wt") && front.contains("description: "));
+
+    let mut found = 0;
+    let commands = skill
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("rusterm "));
+    for command in commands {
+        found += 1;
+        // Placeholders stand for one word each.
+        let line: Vec<String> = command
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '[', ']']).replace(['<', '>'], ""))
+            .map(|w| if w == "id" { "3".into() } else { w })
+            .collect();
+        let parsed = rusterm::cli::parse_command(&line, None).expect(command);
+        assert!(parsed.is_ok(), "{command}: {parsed:?}");
+    }
+    assert!(found >= 2, "the skill shows its commands");
+    assert!(skill.contains("rusterm wt new "));
+}
+
+/// The built program, as it is typed in a shell of the repository.
+fn program(world: &World, args: &[&str]) -> Command {
+    let env = world.env();
+    let mut command = Command::new(&env.exe);
+    command
+        .args(args)
+        .current_dir(&world.main)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &env.temp)
+        .env("RUSTERM_SOCKET", &world.app.socket)
+        .envs(env.git_env)
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)));
+    command
+}
+
+#[test]
+fn the_program_prints_what_it_made_and_why_it_could_not() {
+    let world = World::new();
+    let out = program(&world, &["wt", "new", "fix", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(made["branch"], "fix");
+    assert_eq!(made["session_id"], 7);
+
+    let again = program(&world, &["wt", "new", "fix"]).output().unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(said.starts_with("rusterm wt new: "), "{said}");
+    assert!(said.contains("already exists"), "{said}");
+
+    let other = program(&world, &["wt", "new", "more"]).output().unwrap();
+    assert!(other.status.success(), "{other:?}");
+    let said = String::from_utf8_lossy(&other.stdout);
+    assert!(
+        said.starts_with("Started claude in a new worktree."),
+        "{said}"
+    );
+
+    let gone = world.dir.join("gone");
+    let late = program(&world, &["wt", "exec", gone.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(late.status.code(), Some(1));
+}
+
+#[test]
+fn the_mcp_tool_makes_the_same() {
+    let world = World::new();
+    let mut child = program(&world, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, arguments) in [json!({"name": "fix"}), json!({"name": "fix"}), json!(1)]
+        .into_iter()
+        .enumerate()
+    {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "rusterm_new_worktree", "arguments": arguments}});
+        writeln!(stdin, "{call}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answers: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(answers[0]["result"]["isError"], false, "{answers:?}");
+    let text = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let made: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(made["branch"], "fix");
+    assert_eq!(answers[1]["result"]["isError"], true);
+    assert!(answers[2].to_string().contains("must be a JSON object"));
+}
+
+#[test]
+fn a_bad_session_name_task_file_or_destination_makes_nothing() {
+    let world = World::new();
+    let mut named = request("fix");
+    named.session_name = Some("two\nlines".into());
+    assert!(world.run(&named).unwrap_err().contains("session name"));
+
+    let mut from_folder = request("fix");
+    from_folder.prompt_file = Some(world.dir.0.clone());
+    assert!(world.run(&from_folder).unwrap_err().contains("not a file"));
+
+    let long = world.dir.join("long");
+    fs::write(&long, "a ".repeat(200_000)).unwrap();
+    let mut from_long = request("fix");
+    from_long.prompt_file = Some(long);
+    assert!(world.run(&from_long).unwrap_err().contains("KiB"));
+    world.nothing_made();
+
+    let elsewhere = world.dir.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, world.dir.join("repo/main-wt")).unwrap();
+    assert!(world.run(&request("fix")).unwrap_err().contains("symlink"));
+    assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
+    assert_eq!(world.branches(), "main");
+}
+
+#[test]
+fn workspaces_of_one_name_are_told_to_the_app_by_their_number() {
+    let world = World::new();
+    let first = workspace("ws", &world.main, "grouped");
+    let mut second = first.clone();
+    second["index"] = json!(1);
+    second["selected"] = json!(false);
+    world.app.set(|s| s.workspaces = vec![first, second]);
+    world.run(&request("fix")).expect("started");
+    assert_eq!(world.app.opened().unwrap()["workspace"], 0);
+}

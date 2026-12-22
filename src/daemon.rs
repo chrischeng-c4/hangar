@@ -82,6 +82,9 @@ pub struct WireSpawnOptions {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    /// What the tab must not inherit from the daemon. An older one ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_remove: Vec<String>,
     pub inherit_env: bool,
     pub columns: u16,
     pub rows: u16,
@@ -110,6 +113,11 @@ impl From<&SpawnOptions> for WireSpawnOptions {
                     )
                 })
                 .collect(),
+            env_remove: opts
+                .env_remove
+                .iter()
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect(),
             inherit_env: opts.inherit_env,
             columns: opts.columns,
             rows: opts.rows,
@@ -131,7 +139,7 @@ impl WireSpawnOptions {
                 .into_iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v)))
                 .collect(),
-            env_remove: Vec::new(),
+            env_remove: self.env_remove.into_iter().map(OsString::from).collect(),
             inherit_env: self.inherit_env,
             columns: self.columns,
             rows: self.rows,

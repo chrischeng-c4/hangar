@@ -168,6 +168,10 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         );
     };
 
+    if tool_name == crate::new_work::TOOL {
+        return jsonrpc_result(id, new_work(params_obj, socket));
+    }
+
     let pipeline = tool_name
         .strip_prefix("rusterm_pipeline_")
         .filter(|_| crate::hive::enabled());
@@ -215,6 +219,30 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
             )
         }
         Err(err) => jsonrpc_result(id, tool_error_result(&err)),
+    }
+}
+
+/// The tool that runs `wt new` in this process.
+fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
+    let done = (|| {
+        let args = match params.get("arguments") {
+            Some(Value::Object(args)) => args,
+            _ => return Err("Invalid tool arguments: 'arguments' must be a JSON object.".into()),
+        };
+        let mut request = crate::new_work::request_from_tool(args)?;
+        if request.workspace.is_none() {
+            request.workspace = crate::cli::env_default_workspace();
+        }
+        let mut env = crate::new_work::Env::current()?;
+        env.socket = socket.to_owned();
+        crate::new_work::run(&request, &env)
+    })();
+    match done {
+        Ok(done) => json!({
+            "content": [{"type": "text", "text": done.json().to_string()}],
+            "isError": false
+        }),
+        Err(err) => tool_error_result(&err),
     }
 }
 
@@ -482,6 +510,27 @@ fn workspace_selector_schema(description: &str) -> Value {
 pub fn tool_definitions() -> Value {
     let mut tools = json!([
         {"name":"rusterm_list_profiles","description":concat!("List ", crate::names::app!(), " profiles visible to the caller."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {
+            "name": crate::new_work::TOOL,
+            "description": concat!("Start a separate piece of work: a new git worktree on a new branch from the latest origin/main, a new ", crate::names::app!(), " tab in it and Claude Code with a first task. Never reuses a folder or a branch. It returns when the agent runs."),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Short name of the worktree and, by default, of the branch."},
+                    "workspace": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "base": {"type": "string", "description": "Start here instead; nothing is fetched."},
+                    "agent": {"type": "string", "enum": ["claude"]},
+                    "model": {"type": "string"},
+                    "session_name": {"type": "string"},
+                    "prompt": {"type": "string", "description": "The first task: goal, files, what done means."},
+                    "prompt_file": {"type": "string", "description": "Absolute path of a file with the first task, instead of 'prompt'."},
+                    "background": {"type": "boolean", "description": "Do not focus the new tab."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
         {"name":"rusterm_current_profile","description":concat!("Show the calling ", crate::names::app!(), " profile and its default authentication source."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"rusterm_select_profile","description":"Select a profile by name or ID from outside a tab.","inputSchema":{"type":"object","properties":{"profile":{"type":"string"}},"required":["profile"],"additionalProperties":false}},
         {
