@@ -3,7 +3,7 @@ name: rusterm
 description: 在 macOS 建置、安裝、升版、打包 DMG 或整理重複的 Rusterm 終端 App，區分正式版 Rusterm 和 Rusterm Preview 測試版。適用於本機發版、回復、關閉或保留 rustermd 終端等要求。一般分頁操作與 Claude 帳號設定不需此技能。
 ---
 
-# Rusterm 本機發版
+# Rusterm 發版
 
 在使用者指定的 Rusterm Rust checkout 操作。若從全域技能連結進入，解析本檔的實體路徑即可找到 `skills/rusterm/` 上兩層的專案根目錄。先核對 `Cargo.toml` 的 package name、工作樹狀態，以及 [AGENTS.md](../../AGENTS.md) 的通道表。若目前分支的腳本不同，先查看 `./scripts/bundle-app.sh --help`。
 
@@ -12,6 +12,17 @@ description: 在 macOS 建置、安裝、升版、打包 DMG 或整理重複的 
 - 「正式版、上版、升正式版」對應 `~/Applications/Rusterm.app` 和 `~/.local/bin/rusterm`。只要測試或 Beta 時用 `~/Applications/Rusterm Preview.app` 和 `~/.local/bin/rusterm-preview`。不要為分支、Profile 或版本號另外安裝 App。
 - 只要求建置或 DMG 時，採用暫存打包。明確要求安裝才更動 Applications。保留未提交的修改，說明本機建置是否包含這些變更。本機升版不代表獲准推送、發佈或變更其他專案。
 - 從明確的執行檔路徑查 `--version --json` 和 `daemon status`。辨識使用中的 socket、daemon PID 和終端數。若狀態查詢失敗，核對程序與 socket，避免將協定不相容誤判為沒有工作。確認使用者有授權停止對應終端後，才用該版本的 `daemon stop --socket <已核對路徑>`。避免用名稱批次殺程序。不要自行登入、讀取金鑰或輸出終端內容。
+
+## 發行用的 DMG
+
+GitHub Actions 的 workflow `dmg` 建置發行用的 DMG，不在本機建置。細節見 [docs/release-dmg.md](../../docs/release-dmg.md)。
+
+1. 確認 `Cargo.toml` 的版本與 `rush.pair` 相符，而且要發行的 commit 在 `main` 上、CI 已通過。
+2. 使用者同意後，建立並推送標籤 `v<版本>`。
+3. 等 workflow 完成。它檢查 DMG 內的 App，然後建立草稿 release。失敗時先看是哪個步驟；重跑會換掉草稿的附檔，不會更動已發佈的 release。
+4. 在草稿補上更新內容，由使用者發佈。保留「未經公證、如何第一次開啟」的說明。
+
+只要 DMG、不發版時，用 `gh workflow run dmg --ref <分支>`，再從該次執行下載 artifact。下面的本機打包用於測試版，或沒有推送的修改。
 
 ## 建置、安裝與回復
 
