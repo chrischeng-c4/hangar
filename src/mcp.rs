@@ -548,14 +548,18 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "worktree_layout": {"type":"string","enum":["grouped","alongside"]},
+                    "worktree_layout": {
+                        "type": "string",
+                        "enum": ["grouped","alongside"],
+                        "description": "Where new worktrees go: `<checkout>-wt/<name>` or beside the main checkout. Defaults to alongside when the main checkout is in a folder named `main`, else to grouped."
+                    },
                     "folder": {
                         "type": "string",
                         "description": "Path to the workspace root folder (supports '~' expansion)."
                     },
                     "name": {
                         "type": "string",
-                        "description": "Optional display name for the workspace; defaults to the folder basename."
+                        "description": "Optional display name for the workspace; defaults to the folder basename, or to the name of the folder above for a folder named `main`."
                     },
                     "select": {
                         "type": "boolean",

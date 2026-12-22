@@ -29,6 +29,7 @@ The rule is in `src/discover.rs` and nowhere else: `default_name` and `default_l
 `default_name` reads only the path, so the Name field follows each key. `default_layout` reads the disk, and the window never does that on its own thread: a disk may not answer. The answers of the two threads that look at the folder carry the layout.
 
 - The list of folders brings the layout that the window shows. Until it comes, the last one stays, as the rows do. A folder that macOS guards (`~/Documents`, a volume) is not looked into for this; only its path counts.
+- Only a press on the other choice counts as a choice of the user: the control takes no press on the one that is on.
 - The check before Create brings the layout that the workspace gets, so a fast Enter gives the right one too.
 
 ## Where a worktree goes
