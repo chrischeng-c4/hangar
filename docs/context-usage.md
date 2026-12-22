@@ -4,6 +4,11 @@ Issue: #209, part of the 0.8.0 epic #214. Decided by the owner on 2026-12-22. Th
 
 The Inspector shows the model, how full the context of a Claude Code session is, and what the conversation cost. The tab list marks a tab whose context is nearly full. The data comes from the status line of Claude Code. A fallback reads the token counts from the conversation file.
 
+**What 0.8.0 shows, and what it does not.** The status line reaches Rusterm only when Rush passes `RUSTERM_CLAUDE_SETTINGS` to Claude (section 2.2), and rush 0.8.0 is released without that. The owner decided on 2026-12-22:
+
+- **Rusterm 0.8.0** shows the fallback: the model, the effort, the tokens in the context and TOKENS USED. It does **not** show the percentage, the bar, "Nearly full", the cost or the mark in the tab list yet. The code for them is there and has no data. The one exception is a `claude` that `rusterm wt new` starts, because Rusterm itself adds the argument there.
+- **Rusterm 0.8.1 with rush 0.8.1** adds them.
+
 ## 1. Sources
 
 ### 1.1 The status line (the real percentage)
@@ -69,7 +74,7 @@ All runs used Claude Code 2.1.354 in a pseudo terminal with a temporary `HOME`, 
 ### 2.2 Decision: `--settings` with a wrapper that chains the user's command
 
 - Rusterm adds `--settings <json>` to a Claude launch. The JSON has one key: `statusLine` with `type: "command"` and the command `rusterm statusline-tap`. No file in `~/.claude` or in a project is written or changed.
-- Rush adds the argument, like it adds `--append-system-prompt` for the brief today: Rusterm puts the JSON in the environment variable `RUSTERM_CLAUDE_SETTINGS` of the tab, and Rush passes it as one `--settings` argument to a supported Claude launch. It follows the same rules as the brief (profiles, resumed conversation, no change for `claude --version` or `claude mcp`) and the same switch. This needs a change in Rush, to be paired with rush 0.8.0 (#207, #214). Without it nothing is connected, and the fallback still works.
+- Rush adds the argument, like it adds `--append-system-prompt` for the brief today: Rusterm puts the JSON in the environment variable `RUSTERM_CLAUDE_SETTINGS` of the tab, and Rush passes it as one `--settings` argument to a supported Claude launch. It follows the same rules as the brief (profiles, resumed conversation, no change for `claude --version` or `claude mcp`) and the same switch. This needs a change in Rush that comes with rush 0.8.1. Without it nothing is connected, and the fallback still works. One rule differs from the brief: the argument is also added when the command line has a task, because a session with a task has a status line too. An empty variable adds nothing.
 - `rusterm wt new` starts `claude` without Rush, so `wt exec` adds the argument itself, by the same rule.
 - Rush does not add it when the command line already has `--settings`: the user's choice wins, and that tab uses the fallback.
 - A tab whose shell is not Rush (zsh fallback) has no argument. It uses the fallback. No shim and no change of `PATH` is made for this.
