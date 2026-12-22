@@ -17,6 +17,7 @@ mod build_info;
 mod cells;
 mod claude_scan;
 pub mod claude_session;
+mod claude_tab;
 pub mod cli;
 pub mod control;
 pub mod daemon;
@@ -43,6 +44,7 @@ mod move_view_tests;
 pub mod names;
 #[cfg(test)]
 mod names_pin_tests;
+pub mod new_work;
 mod new_workspace;
 pub mod notify;
 pub mod old_install;
@@ -60,6 +62,8 @@ pub mod resume_guard;
 pub(crate) mod resume_notice;
 mod resume_once;
 use profiles::{AuthSource, Binding, ProfileState};
+#[cfg(test)]
+mod claude_tab_ui_tests;
 mod process_page;
 #[cfg(test)]
 mod process_page_tests;
@@ -425,6 +429,7 @@ fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorksp
 /// the font size and whether the Inspector is open.
 fn apply_saved_app_settings(rusterm: &mut Rusterm, saved: &Saved) {
     rusterm.features = saved.features;
+    rusterm.plain_terminal = saved.plain_terminal;
     rusterm.inspector_open = saved.inspector_open;
     if let Some(font_size) = saved.font_size {
         rusterm.set_font_size(font_size);
@@ -1195,6 +1200,8 @@ pub struct Rusterm {
     pub font_size: f32,
     /// App-level (Global) feature flags (`On` / `Off`, out-of-the-box defaults).
     pub features: GlobalFeatureFlags,
+    /// Tabs opened from now on get no Rusterm skills and no startup text.
+    pub plain_terminal: bool,
 }
 
 /// The size of the window until the host says another.
@@ -1264,6 +1271,7 @@ impl Rusterm {
             history: serde_json::Value::Null,
             telemetry_open: false,
             inspector_open: false,
+            plain_terminal: false,
             inspector_page: Default::default(),
             changes: Default::default(),
             shell_panel: Default::default(),
@@ -2154,6 +2162,7 @@ impl Rusterm {
             features: self.features,
             font_size,
             inspector_open: self.inspector_open,
+            plain_terminal: self.plain_terminal,
         }
     }
     fn save_desk(desk: &ProfileState) -> SavedDesk {
@@ -3389,6 +3398,8 @@ fn window(
         rusterm.hive_link = hive_link;
         sessions.set_font_size(rusterm.font_size);
         rusterm.holders_gone = move_view::take_ended();
+        // Before the first tab of this window starts.
+        sessions.apply_claude_switch(&rusterm.saved());
         rusterm.resume_saved_claude_tabs(&sessions);
         rusterm.start_shown(&sessions);
         move_view::arrive(&mut rusterm);
@@ -4937,6 +4948,15 @@ pub(crate) fn close_app_settings((state, set_state): Shared, ui: &Ui) {
     set_state.update(|rusterm| rusterm.app_settings_open = false);
     if let Some(sessions) = ui {
         sessions.focus(state.with(Rusterm::shown_live));
+    }
+}
+
+/// The switch for the Rusterm skills and startup text, for tabs opened from now
+/// on.
+pub(crate) fn set_plain_terminal((_, set_state): Shared, ui: &Ui, plain: bool) {
+    set_state.update(|rusterm| rusterm.plain_terminal = plain);
+    if let Some(sessions) = ui {
+        sessions.set_plain_terminal(plain);
     }
 }
 
@@ -7855,6 +7875,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -8633,6 +8654,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -8709,6 +8731,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),

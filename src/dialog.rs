@@ -1133,6 +1133,17 @@ pub(crate) fn app_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
             action(move || crate::set_global_auto_nudge(state, &ui, enabled))
         },
     );
+    let ui_claude = ui.clone();
+    let claude_row = feature_flag_row_2(
+        "app-claude",
+        crate::claude_tab::TITLE,
+        crate::claude_tab::TEXT,
+        !app.plain_terminal,
+        move |on| {
+            let ui = ui_claude.clone();
+            action(move || crate::set_plain_terminal(state, &ui, !on))
+        },
+    );
     let close_btn = View::new(
         Node::new(Role::Button, "Close")
             .id("app-settings-close")
@@ -1211,6 +1222,7 @@ pub(crate) fn app_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
         [
             section_heading,
             auto_nudge_row,
+            claude_row,
             group(
                 "",
                 Style::column().gap(6.),

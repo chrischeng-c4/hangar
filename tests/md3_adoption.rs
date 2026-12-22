@@ -751,6 +751,19 @@ fn app_settings_show_the_same_build_as_the_cli_even_in_a_narrow_window() {
     ));
     for (width, height) in [(1024., 680.), (400., 480.), (360., 400.)] {
         render_with_fonts(&mut runtime, width, height, &mut ts);
+        // The versions are the last thing of the body; a short window
+        // scrolls to them. The wheel is beside the segmented controls,
+        // which take it for themselves.
+        let body = runtime_bounds(&runtime, "app-settings-body");
+        runtime
+            .dispatch(Event::Scroll {
+                x: body.x + body.width - 4.,
+                y: body.y + body.height - 4.,
+                delta_x: 0.,
+                delta_y: 1000.,
+            })
+            .unwrap();
+        render_with_fonts(&mut runtime, width, height, &mut ts);
         let card = runtime_bounds(&runtime, "app-build-versions");
         let panel = runtime_bounds(&runtime, "app-settings-dialog");
         let close = runtime_bounds(&runtime, "app-settings-close");

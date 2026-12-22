@@ -117,6 +117,9 @@ pub(crate) struct Saved {
     /// Whether the Tab Inspector is open. A file of an older version has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inspector_open: bool,
+    /// The switch of `claude_tab` is off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_terminal: bool,
 }
 
 impl std::ops::Deref for Saved {
@@ -528,6 +531,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),

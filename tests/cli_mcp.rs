@@ -950,9 +950,10 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
     // 4. tools/list completeness
     assert_eq!(responses[3]["id"], json!(3));
     let tools = responses[3]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 28);
     let expected_names = [
         "rusterm_list_profiles",
+        "rusterm_new_worktree",
         "rusterm_current_profile",
         "rusterm_select_profile",
         "rusterm_list_workspaces",
