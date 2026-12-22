@@ -302,6 +302,51 @@ fn a_dialog_blocks_the_keys_and_a_menu_closes() {
 }
 
 #[test]
+fn every_dialog_blocks_the_keys_and_every_menu_closes() {
+    let ask = |h: &mut Rusterm| h.restart_ask = Some(stop_check::Ask::new(stop_check::Stop::Quit));
+    let (mut window, state, _) = running(1280.);
+    state.1.update(ask);
+    window.draw();
+    digit(&mut window, 2);
+    assert_eq!(selected(state), 0, "the restart question");
+
+    let (mut window, state) = still(3, 1280.);
+    assert!(press(&mut window, Key::Character("p".into()), COMMAND));
+    digit(&mut window, 2);
+    assert_eq!(selected(state), 0, "Go to tab");
+    assert!(state.0.with(|h| h.picker.is_some()), "it stays open");
+
+    let menus: [fn(&mut Rusterm); 2] = [|h| h.tab_list = true, |h| h.workspace_sort_menu = true];
+    for (index, open) in menus.into_iter().enumerate() {
+        let (mut window, state) = still(3, 1280.);
+        state.1.update(open);
+        window.draw();
+        assert!(state.0.with(Rusterm::has_modal_open), "menu {index}");
+        assert!(digit(&mut window, 2));
+        assert_eq!(selected(state), 1, "menu {index}");
+        assert!(state.0.with(|h| !h.has_modal_open()), "menu {index}");
+    }
+}
+
+#[test]
+fn nothing_goes_on_behind_the_restart_question() {
+    let (mut window, state, sessions) = running(1280.);
+    state.1.update(|h| {
+        h.telemetry_open = true;
+        h.restart_ask = Some(stop_check::Ask::new(stop_check::Stop::Quit));
+    });
+    window.draw();
+    // From the command line.
+    let to = serde_json::json!({"profile": "Work"});
+    let answer = dispatch_control(state, &sessions, "profile.select", &to);
+    assert!(answer.is_err(), "{answer:?}");
+    assert_eq!(selected(state), 0);
+    // Escape is for the question, not for the panel under it.
+    press(&mut window, Key::Escape, Modifiers::default());
+    assert!(state.0.with(|h| h.telemetry_open), "the panel closed");
+}
+
+#[test]
 fn a_switch_shows_the_last_tab_with_the_keyboard_and_ends_nothing() {
     let (mut window, state, sessions) = running(1280.);
     let live = |profile: usize, tab: usize| {
@@ -327,18 +372,34 @@ fn a_switch_shows_the_last_tab_with_the_keyboard_and_ends_nothing() {
     }
 }
 
-/// Switches to Work with the key, or with the button of the switcher.
-fn switch_to_work(window: &mut Harness, with_key: bool) {
-    if with_key {
-        assert!(digit(window, 2), "no key");
-    } else {
-        click(window, "profile-1");
+/// The ways to another profile, and the index of the one they lead to.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Key,
+    Click,
+    NewProfile,
+}
+const WAYS: [(Way, usize); 3] = [(Way::Key, 1), (Way::Click, 1), (Way::NewProfile, 2)];
+
+fn leave(window: &mut Harness, way: Way) {
+    match way {
+        Way::Key => assert!(digit(window, 2), "no key"),
+        Way::Click => click(window, "profile-1"),
+        Way::NewProfile => {
+            click(window, "profile-menu-button");
+            click(window, "profile-add");
+            click(window, "profile-name");
+            let name = Event::Text("Third".into());
+            window.runtime_mut().dispatch(name).unwrap();
+            window.draw();
+            click(window, "profile-confirm");
+        }
     }
 }
 
 #[test]
 fn a_switch_clears_the_search_marks_of_the_tab_that_is_left() {
-    for with_key in [false, true] {
+    for (way, target) in WAYS {
         let (mut window, state, sessions) = running(1280.);
         let id = state.0.with(Rusterm::shown_live).unwrap();
         let live = sessions.live(id).unwrap();
@@ -352,16 +413,16 @@ fn a_switch_clears_the_search_marks_of_the_tab_that_is_left() {
             h.search_query = "needle".into();
         });
         window.draw();
-        switch_to_work(&mut window, with_key);
-        assert_eq!(selected(state), 1);
+        leave(&mut window, way);
+        assert_eq!(selected(state), target, "{way:?}");
         assert!(state.0.with(|h| !h.search_open));
-        assert_eq!(live.search_count(), (0, 0), "key: {with_key}");
+        assert_eq!(live.search_count(), (0, 0), "{way:?}");
     }
 }
 
 #[test]
 fn a_switch_ends_the_sampling_for_the_telemetry_panel() {
-    for with_key in [false, true] {
+    for (way, target) in WAYS {
         let (mut window, state, sessions) = running(1280.);
         assert!(press(
             &mut window,
@@ -372,10 +433,10 @@ fn a_switch_ends_the_sampling_for_the_telemetry_panel() {
             }
         ));
         assert!(sessions.telemetry_sampling(), "the panel is open");
-        switch_to_work(&mut window, with_key);
-        assert_eq!(selected(state), 1);
+        leave(&mut window, way);
+        assert_eq!(selected(state), target, "{way:?}");
         assert!(state.0.with(|h| !h.telemetry_open));
-        assert!(!sessions.telemetry_sampling(), "key: {with_key}");
+        assert!(!sessions.telemetry_sampling(), "{way:?}");
     }
 }
 
@@ -429,10 +490,29 @@ fn the_bar_names_the_profile_keys_when_there_is_a_choice_and_room() {
             assert_eq!(bar[at - 1..=at + 1], ["Workspace", "⌃⌘1-9", "Profile"]);
         }
     }
-    // With the size of the terminal at the end of the bar.
-    let window = measured(1180., shells);
-    let bar = texts_of(&window, "status-bar");
-    assert!(bar.iter().any(|(text, _)| text.contains(" × ")), "{bar:?}");
-    assert!(bar.iter().any(|(text, _)| text == "⌃⌘1-9"), "{bar:?}");
-    assert_fits(&window, "status-bar");
+    // With the size of the terminal at the end of the bar. An open panel or
+    // search adds a hint for Escape, which needs the room below 1280 px.
+    let plain: fn(&mut Rusterm) = |_| {};
+    let search: fn(&mut Rusterm) = |h| h.search_open = true;
+    let telemetry: fn(&mut Rusterm) = |h| h.telemetry_open = true;
+    for (width, open, shown, escape) in [
+        (1180., plain, true, None),
+        (1180., search, false, Some("Close find")),
+        (1180., telemetry, false, Some("Terminal")),
+        (1279., search, false, Some("Close find")),
+        (1280., search, true, Some("Close find")),
+        (1280., telemetry, true, Some("Terminal")),
+    ] {
+        let window = measured(width, move |cx| {
+            let (mut rusterm, ui) = shells(cx);
+            open(&mut rusterm);
+            (rusterm, ui)
+        });
+        let bar = texts_of(&window, "status-bar");
+        let has = |words: &str| bar.iter().any(|(text, _)| text == words);
+        assert!(bar.iter().any(|(text, _)| text.contains(" × ")), "{bar:?}");
+        assert_eq!(has("⌃⌘1-9"), shown, "{width}, {escape:?}: {bar:?}");
+        assert!(escape.is_none_or(has), "{width}, {escape:?}: {bar:?}");
+        assert_fits(&window, "status-bar");
+    }
 }
