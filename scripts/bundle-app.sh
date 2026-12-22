@@ -1104,7 +1104,8 @@ PLIST
 
 # Atomically place binary via fresh temp file (new inode for Apple Silicon vnode cache)
 # What a run that was stopped left behind goes first: codesign refuses an app with half a program.
-rm -f "$MACOS_DIR/$NAMES_PROGRAM_TMP"* "$RESOURCES_DIR"/.AppIcon.icns.tmp.*
+# A codesign that was stopped can leave a .cstemp file, which it then refuses too.
+rm -f "$MACOS_DIR/$NAMES_PROGRAM_TMP"* "$MACOS_DIR/$EXECUTABLE.cstemp" "$RESOURCES_DIR"/.AppIcon.icns.tmp.*
 RUSTERM_BIN_STAGE="$MACOS_DIR/${NAMES_PROGRAM_TMP}$$"
 cp "$RUSTERM_BIN" "$RUSTERM_BIN_STAGE"
 chmod 755 "$RUSTERM_BIN_STAGE"
@@ -1143,12 +1144,16 @@ fi
 LSREGISTER="${RUSTERM_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
 "$LSREGISTER" -f "$APP_DIR"
 
-# The commit that the rush $1 reports, or nothing.
+# The commit that the rush $1 reports. Nothing when it does not say one within 5 seconds: the app is
+# already in place here, and an old rush that hangs must not stop the rest of the install.
 rush_commit() {
-    local report
-    report="$("$1" --version --json 9>&- </dev/null 2>/dev/null)" || return 0
-    python3 -c 'import json,sys
-print(json.load(sys.stdin).get("git_sha") or "")' <<<"$report" 2>/dev/null || return 0
+    python3 -c 'import json,subprocess,sys
+try:
+    report=subprocess.run([sys.argv[1],"--version","--json"],stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=5,check=True).stdout
+    print(json.loads(report).get("git_sha") or "")
+except Exception:
+    pass' "$1" 9>&-
 }
 
 if [[ "$APP_ONLY" -eq 0 ]]; then

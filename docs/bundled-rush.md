@@ -52,9 +52,9 @@
 處理方式：這裡的 daemon 是這個通道的 `rush --daemon`，**不是 rustermd**；停止 rustermd 會結束所有分頁。
 
 1. 等所有分頁的命令都執行完，並確認 Rush 面板的 Gate 沒有執行中或排隊的工作。
-2. 從 `~/Library/Application Support/<通道>/rush/daemon.pid`（路徑太長時是 `~/.<通道>/rush/daemon.pid`）取得 PID，用 `ps -p <PID> -o command` 確認是 `rush --daemon --dir <該資料夾>`。
+2. 從 `~/Library/Application Support/<通道>/rush/daemon.pid`（路徑太長時是 `~/.<通道>/rush/daemon.pid`）取得 PID，用 `ps -ww -p <PID> -o command` 確認是 `rush --daemon --dir <該資料夾>`；由自動換版啟動的 daemon 是 `rush --daemon --candidate --dir <該資料夾>`。`-ww` 避免長路徑被截斷。
 3. 執行 `kill <PID>`（SIGTERM，不要用 `-9`）。daemon 會先存下統計再結束，分頁不受影響。
-4. Rusterm 視窗開著而且有 rush 分頁時，約 2 秒內會以目前的版本重新啟動 daemon。
+4. 有 rush 分頁在執行時，約 2 秒內會以目前的版本重新啟動 daemon。分頁由 rustermd 執行時，不需要開著視窗。
 
 ## 分頁裡輸入 `rush`
 
