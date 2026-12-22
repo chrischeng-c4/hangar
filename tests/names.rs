@@ -410,7 +410,10 @@ fn the_version_the_rush_build_and_the_names_changed_together() {
         .map(|part| part.parse().unwrap_or_else(|_| panic!("{version}")))
         .collect();
     assert_eq!(numbers.len(), 3, "{version}");
-    assert!((numbers[0], numbers[1], numbers[2]) >= (0, 7, 1), "{version}");
+    assert!(
+        (numbers[0], numbers[1], numbers[2]) >= (0, 7, 1),
+        "{version}"
+    );
     let pair = read("rush.pair");
     assert!(pair.contains(&format!("\ntag=v{version}\n")), "{pair}");
     let commit = pair
