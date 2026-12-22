@@ -1,15 +1,22 @@
 //! The context usage of Claude Code (#209, docs/context-usage.md).
 //!
-//! Pure parts only: the record that the status line wrapper writes, the choice
-//! of the user's own status line command, the fallback from the conversation
-//! file, and what the Inspector and the tab list show.
+//! The record that the status line wrapper writes, the choice of the user's own
+//! status line command, the fallback and the totals from the conversation file,
+//! what the Inspector and the tab list show, and the thread that reads it all.
+//! The window part is `context_view`.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
+
+use crate::claude_session::Transcripts;
 
 /// From this percentage a tab counts as nearly full (docs/context-usage.md, 6).
 pub(crate) const NEARLY_FULL: u8 = 80;
@@ -19,6 +26,12 @@ pub(crate) const RECORD_LIMIT: u64 = 4096;
 pub(crate) const INPUT_LIMIT: u64 = 1 << 20;
 /// The tail of a conversation file that the fallback reads.
 pub(crate) const TAIL_LIMIT: u64 = 256 * 1024;
+/// The most that one step of the totals reads.
+pub(crate) const TOTALS_STEP: u64 = 32 << 20;
+/// A larger conversation file gets no totals.
+pub(crate) const TOTALS_LIMIT: u64 = 1 << 30;
+/// Nor does one with a longer line.
+pub(crate) const LINE_LIMIT: usize = 16 << 20;
 
 /// What the status line gave, and nothing of the conversation.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +40,9 @@ pub(crate) struct Record {
     pub used_percentage: Option<f64>,
     pub tokens: Option<u64>,
     pub model: Option<String>,
+    pub effort: Option<String>,
+    /// The estimate of Claude Code for the conversation.
+    pub cost_usd: Option<f64>,
     pub written_at: u64,
 }
 
@@ -54,6 +70,16 @@ fn model_name(value: Option<&Value>) -> Option<String> {
         .then(|| name.to_owned())
 }
 
+fn effort_name(value: Option<&Value>) -> Option<String> {
+    let name = value?.as_str()?;
+    (!name.is_empty() && name.len() <= 16 && name.bytes().all(|b| b.is_ascii_lowercase()))
+        .then(|| name.to_owned())
+}
+
+fn cost(value: Option<&Value>) -> Option<f64> {
+    value?.as_f64().filter(|c| c.is_finite() && *c > 0.)
+}
+
 impl Record {
     /// The record of the JSON that Claude Code gives the status line command.
     pub(crate) fn from_status(input: &[u8], now: u64) -> Option<Record> {
@@ -68,6 +94,8 @@ impl Record {
             used_percentage: percentage(window.and_then(|w| w.get("used_percentage"))),
             tokens: token_count(window.and_then(|w| w.get("total_input_tokens"))),
             model: model_name(json.get("model").and_then(|m| m.get("display_name"))),
+            effort: effort_name(json.get("effort").and_then(|e| e.get("level"))),
+            cost_usd: cost(json.get("cost").and_then(|c| c.get("total_cost_usd"))),
             written_at: now,
         })
     }
@@ -78,6 +106,8 @@ impl Record {
             "used_percentage": self.used_percentage,
             "tokens": self.tokens,
             "model": self.model,
+            "effort": self.effort,
+            "cost_usd": self.cost_usd,
             "written_at": self.written_at,
         })
         .to_string()
@@ -95,6 +125,8 @@ impl Record {
             used_percentage: percentage(json.get("used_percentage")),
             tokens: token_count(json.get("tokens")),
             model: model_name(json.get("model")),
+            effort: effort_name(json.get("effort")),
+            cost_usd: cost(json.get("cost_usd")),
             written_at: json.get("written_at").and_then(Value::as_u64).unwrap_or(0),
         })
     }
@@ -191,6 +223,56 @@ pub(crate) fn read_record(data_dir: &Path, tab_id: &str) -> Option<Record> {
     Record::parse(&read_plain(&path, RECORD_LIMIT, false)?)
 }
 
+/// Removes the record of a tab, if there is one.
+pub(crate) fn remove_record(data_dir: &Path, tab_id: &str) {
+    let real = fs::symlink_metadata(record_dir(data_dir)).is_ok_and(|meta| meta.is_dir());
+    if let Some(path) = record_file(data_dir, tab_id).filter(|_| real) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Removes the records that are older than `age` and not of a tab in `keep`.
+/// Another window with its own tabs can use the same folder.
+pub(crate) fn prune_records(data_dir: &Path, keep: &HashSet<String>, age: Duration) {
+    for entry in fs::read_dir(record_dir(data_dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name();
+        let Some(tab_id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+            continue;
+        };
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|since| since >= age));
+        if old && !keep.contains(tab_id) {
+            remove_record(data_dir, tab_id);
+        }
+    }
+}
+
+/// The settings that a Claude launch gets with `--settings`: only the status
+/// line, with `exe` as the wrapper. The two numbers of the user's own status
+/// line in `user_settings` stay, because the key is replaced as a whole.
+pub(crate) fn launch_settings(exe: &Path, user_settings: Option<&Path>) -> Option<String> {
+    let exe = exe.to_str().filter(|exe| !exe.contains(char::is_control))?;
+    let mut line = json!({
+        "type": "command",
+        "command": format!("'{}' statusline-tap", exe.replace('\'', r"'\''")),
+    });
+    let user = user_settings.and_then(|path| settings(path, true));
+    if let Some(user) = user.as_ref().and_then(|user| user.get("statusLine")) {
+        for name in ["padding", "refreshInterval"] {
+            if let Some(number) = user.get(name).filter(|value| value.is_number()) {
+                line[name] = number.clone();
+            }
+        }
+    }
+    Some(json!({ "statusLine": line }).to_string())
+}
+
 /// Where the wrapper looks.
 pub(crate) struct ChainEnv {
     /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -281,18 +363,68 @@ pub(crate) fn chain_command(env: &ChainEnv, project_dir: &Path) -> Option<String
     command_of(&user)
 }
 
-/// The tokens of the last answer of the main conversation in the tail of a
-/// conversation file, subagents left out.
-pub(crate) fn transcript_tokens(path: &Path) -> Option<u64> {
-    let mut file = OpenOptions::new()
+/// The last answer of the main conversation, from the conversation file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Answer {
+    /// What the context held.
+    pub tokens: u64,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// The name of a model id: `Opus 5.5` for `claude-opus-5-5`. An id of another
+/// form is its own name.
+pub(crate) fn model_of_id(id: &str) -> String {
+    let known = || {
+        let bare = id.strip_prefix("claude-")?;
+        let bare = bare.split_once('[').map_or(bare, |(bare, _)| bare);
+        let mut family = None;
+        let mut version = Vec::new();
+        for part in bare.split('-') {
+            let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            if digits && part.len() == 8 {
+                // The date of the release.
+            } else if digits && part.len() <= 2 {
+                version.push(part);
+            } else if part.bytes().all(|b| b.is_ascii_lowercase()) && family.is_none() {
+                family = Some(part);
+            } else {
+                return None;
+            }
+        }
+        let family = family.filter(|name| !name.is_empty())?;
+        (1..=2).contains(&version.len()).then(|| {
+            let (first, rest) = family.split_at(1);
+            format!("{}{rest} {}", first.to_ascii_uppercase(), version.join("."))
+        })
+    };
+    known().unwrap_or_else(|| id.to_owned())
+}
+
+/// Whether a line of a conversation file is an answer of the main conversation.
+fn is_main_answer(line: &Value) -> bool {
+    line.get("type").and_then(Value::as_str) == Some("assistant")
+        && line.get("isSidechain").and_then(Value::as_bool) != Some(true)
+}
+
+fn usage_part(usage: &Value, name: &str) -> u64 {
+    usage.get(name).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn open_plain(path: &Path) -> Option<(fs::File, fs::Metadata)> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
+    meta.is_file().then_some((file, meta))
+}
+
+/// The last answer of the main conversation in the tail of a conversation
+/// file, subagents left out.
+pub(crate) fn last_answer(path: &Path) -> Option<Answer> {
+    let (mut file, meta) = open_plain(path)?;
     let start = meta.len().saturating_sub(TAIL_LIMIT);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
@@ -306,59 +438,206 @@ pub(crate) fn transcript_tokens(path: &Path) -> Option<u64> {
     lines
         .rev()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|record| record.get("type").and_then(Value::as_str) == Some("assistant"))
-        .filter(|record| record.get("isSidechain").and_then(Value::as_bool) != Some(true))
-        .find_map(|record| {
-            let usage = record.get("message")?.get("usage")?;
-            let part = |name: &str| usage.get(name).and_then(Value::as_u64);
-            let sum = part("input_tokens")
-                .into_iter()
-                .chain(part("cache_creation_input_tokens"))
-                .chain(part("cache_read_input_tokens"))
-                .sum::<u64>();
-            (sum > 0).then_some(sum)
+        .filter(is_main_answer)
+        .find_map(|line| {
+            let message = line.get("message")?;
+            let usage = message.get("usage")?;
+            let tokens = usage_part(usage, "input_tokens")
+                .saturating_add(usage_part(usage, "cache_creation_input_tokens"))
+                .saturating_add(usage_part(usage, "cache_read_input_tokens"));
+            (tokens > 0).then(|| Answer {
+                tokens,
+                model: model_name(message.get("model")).map(|id| model_of_id(&id)),
+                effort: effort_name(line.get("effort")),
+            })
         })
 }
 
-/// What the Inspector shows for the context of a tab.
+/// The tokens of the whole conversation, without input read from the cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    pub input: u64,
+    pub output: u64,
+}
+
+/// Sums the answers of a conversation file, in steps and then only what was
+/// added. It says a sum only when it was at the end of the file once, and none
+/// when a part could not be read.
+#[derive(Default)]
+pub(crate) struct TotalsReader {
+    /// The device and the number of the file that was read.
+    file: Option<(u64, u64)>,
+    offset: u64,
+    /// The start of a line whose end was not read yet.
+    rest: Vec<u8>,
+    /// Each answer once, by its id: one is written as several lines.
+    answers: HashMap<String, Totals>,
+    sum: Totals,
+    whole: Option<Totals>,
+    failed: bool,
+}
+
+impl TotalsReader {
+    pub(crate) fn totals(&self) -> Option<Totals> {
+        self.whole.filter(|sum| *sum != Totals::default())
+    }
+
+    fn fail(&mut self) -> bool {
+        self.failed = true;
+        self.whole = None;
+        self.rest = Vec::new();
+        self.answers = HashMap::new();
+        false
+    }
+
+    /// Reads the next part. Returns whether more is left.
+    pub(crate) fn step(&mut self, path: &Path) -> bool {
+        let Some((mut file, meta)) = open_plain(path) else {
+            *self = Self::default();
+            return false;
+        };
+        let id = (meta.dev(), meta.ino());
+        if self.file != Some(id) || meta.len() < self.offset {
+            *self = Self {
+                file: Some(id),
+                ..Self::default()
+            };
+        }
+        if self.failed {
+            return false;
+        }
+        if meta.len() > TOTALS_LIMIT {
+            return self.fail();
+        }
+        let mut bytes = std::mem::take(&mut self.rest);
+        let read = file
+            .seek(SeekFrom::Start(self.offset))
+            .and_then(|_| file.take(TOTALS_STEP).read_to_end(&mut bytes));
+        let Ok(read) = read else {
+            return self.fail();
+        };
+        self.offset += read as u64;
+        let end = bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |at| at + 1);
+        for line in bytes[..end].split(|b| *b == b'\n') {
+            if line.len() > LINE_LIMIT || self.add(line).is_none() {
+                return self.fail();
+            }
+        }
+        bytes.drain(..end);
+        if bytes.len() > LINE_LIMIT {
+            return self.fail();
+        }
+        self.rest = bytes;
+        if self.offset < meta.len() {
+            return true;
+        }
+        self.whole = Some(self.sum);
+        false
+    }
+
+    /// Adds one line. `None` when it is an answer that cannot be read.
+    fn add(&mut self, line: &[u8]) -> Option<()> {
+        // Most lines are something else, and some are long.
+        if !String::from_utf8_lossy(line).contains("\"assistant\"") {
+            return Some(());
+        }
+        let line: Value = serde_json::from_slice(line).ok()?;
+        if !is_main_answer(&line) {
+            return Some(());
+        }
+        let message = line.get("message")?;
+        let Some(usage) = message.get("usage").filter(|usage| usage.is_object()) else {
+            return Some(());
+        };
+        let now = Totals {
+            input: usage_part(usage, "input_tokens")
+                .saturating_add(usage_part(usage, "cache_creation_input_tokens")),
+            output: usage_part(usage, "output_tokens"),
+        };
+        let id = message.get("id")?.as_str()?;
+        let before = self.answers.insert(id.to_owned(), now).unwrap_or_default();
+        self.sum.input = (self.sum.input - before.input).saturating_add(now.input);
+        self.sum.output = (self.sum.output - before.output).saturating_add(now.output);
+        Some(())
+    }
+}
+
+/// What the Inspector shows of a Claude tab. A part that is not known is not there.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Shown {
-    Percent { percent: u8, model: Option<String> },
-    Tokens { tokens: u64, model: Option<String> },
-    None,
+pub(crate) struct Shown {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub percent: Option<u8>,
+    /// The tokens in the context.
+    pub tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub totals: Option<Totals>,
 }
 
 /// What is shown. `session_id` is the conversation that Rusterm found for the
-/// tab, `running` whether Claude runs in it, `connected` whether the switch was
-/// on for the tab, `fallback` the tokens of the conversation file.
+/// tab, `running` whether Claude runs in it, `answer` and `totals` what the
+/// conversation file says. `None` without a number to show.
 pub(crate) fn shown(
     record: Option<&Record>,
     session_id: Option<&str>,
     running: bool,
-    connected: bool,
-    fallback: Option<u64>,
-) -> Shown {
+    answer: Option<&Answer>,
+    totals: Option<Totals>,
+) -> Option<Shown> {
     if !running {
-        return Shown::None;
+        return None;
     }
-    let record = record.filter(|r| connected && session_id == Some(r.session_id.as_str()));
-    let model = record.and_then(|r| r.model.clone());
-    if let Some(percent) = record.and_then(|r| r.used_percentage) {
-        return Shown::Percent {
-            percent: percent.round() as u8,
-            model,
-        };
-    }
-    match record.and_then(|r| r.tokens).or(fallback) {
-        Some(tokens) => Shown::Tokens { tokens, model },
-        None => Shown::None,
-    }
+    let record = record.filter(|r| session_id == Some(r.session_id.as_str()));
+    // Both from one source: a model without an effort gets none of the other.
+    let (model, effort) = match (record, answer) {
+        (Some(r), _) if r.model.is_some() => (r.model.clone(), r.effort.clone()),
+        (_, Some(a)) => (a.model.clone(), a.effort.clone()),
+        _ => (None, None),
+    };
+    let shown = Shown {
+        model,
+        effort,
+        percent: record
+            .and_then(|r| r.used_percentage)
+            .map(|percent| percent.round() as u8),
+        tokens: record
+            .and_then(|r| r.tokens)
+            .or(answer.map(|answer| answer.tokens)),
+        cost_usd: record.and_then(|r| r.cost_usd),
+        totals,
+    };
+    let known = shown.percent.is_some()
+        || shown.tokens.is_some()
+        || shown.cost_usd.is_some()
+        || shown.totals.is_some();
+    known.then_some(shown)
 }
 
 impl Shown {
     /// The tab list marks only a real percentage at or above the limit.
     pub(crate) fn nearly_full(&self) -> bool {
-        matches!(self, Shown::Percent { percent, .. } if *percent >= NEARLY_FULL)
+        self.percent.is_some_and(|percent| percent >= NEARLY_FULL)
+    }
+
+    /// `Opus 5.5 · medium effort`, or only the name.
+    pub(crate) fn model_words(&self) -> Option<String> {
+        let model = self.model.as_deref()?;
+        Some(match &self.effort {
+            Some(effort) => format!("{model} · {effort} effort"),
+            None => model.to_owned(),
+        })
+    }
+}
+
+/// `950`, `148k`, `1.2M`.
+pub(crate) fn count_words(count: u64) -> String {
+    match count {
+        0..=999 => count.to_string(),
+        1000..=999_499 => format!("{}k", (count + 500) / 1000),
+        _ => format!("{:.1}M", count as f64 / 1_000_000.),
     }
 }
 
@@ -366,8 +645,187 @@ impl Shown {
 pub(crate) fn tokens_words(tokens: u64) -> String {
     match tokens {
         1 => "1 token".to_owned(),
-        0..=999 => format!("{tokens} tokens"),
-        1000..=999_499 => format!("{}k tokens", (tokens + 500) / 1000),
-        _ => format!("{:.1}M tokens", tokens as f64 / 1_000_000.),
+        _ => format!("{} tokens", count_words(tokens)),
+    }
+}
+
+/// `About $4.80`: the cost is an estimate.
+pub(crate) fn cost_words(cost: f64) -> String {
+    if cost < 0.005 {
+        "Under $0.01".to_owned()
+    } else {
+        // Half a cent rounds up, also where the float is a little below it.
+        format!("About ${:.2}", (cost * 100. + 1e-6).round() / 100.)
+    }
+}
+
+/// The time between two looks at the files.
+pub(crate) const PERIOD: Duration = Duration::from_secs(2);
+
+/// A tab that runs Claude and is looked at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Want {
+    pub tab_id: String,
+    pub session_id: String,
+    /// The folder of the conversation files.
+    pub projects: PathBuf,
+    /// The Inspector shows it: only then its conversation file is read.
+    pub inspected: bool,
+}
+
+/// What was read for a tab.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Usage {
+    pub session_id: String,
+    pub record: Option<Record>,
+    pub answer: Option<Answer>,
+    pub totals: Option<Totals>,
+}
+
+/// By the id of the tab.
+pub(crate) type Found = BTreeMap<String, Usage>;
+
+enum Ask {
+    Want(Vec<Want>),
+    Forget(String),
+    Prune(HashSet<String>, Duration),
+}
+
+/// A conversation file as it was read last.
+#[derive(Default)]
+struct Talk {
+    version: Option<(PathBuf, u64, Option<SystemTime>)>,
+    answer: Option<Answer>,
+    totals: TotalsReader,
+    more: bool,
+}
+
+impl Talk {
+    /// Reads what changed, at most one step of the totals.
+    fn look(&mut self, path: Option<PathBuf>) {
+        let version = path.and_then(|path| {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            Some((path, meta.len(), meta.modified().ok()))
+        });
+        if version == self.version && !self.more {
+            return;
+        }
+        match &version {
+            Some((path, ..)) => {
+                if version != self.version {
+                    self.answer = last_answer(path);
+                }
+                self.more = self.totals.step(path);
+            }
+            None => *self = Self::default(),
+        }
+        self.version = version;
+    }
+}
+
+/// The thread that reads the records and the conversation files. It sleeps
+/// while no tab is asked for.
+pub(crate) struct Worker {
+    ask: mpsc::Sender<Ask>,
+}
+
+impl Worker {
+    /// `found` gets what is known of all tabs that are asked for, on the
+    /// thread, whenever that is something else than before.
+    pub(crate) fn start(
+        data_dir: Option<PathBuf>,
+        period: Duration,
+        found: impl Fn(Found) + Send + 'static,
+    ) -> Self {
+        let (ask, asked) = mpsc::channel();
+        // Without the thread nothing is shown.
+        let _ = thread::Builder::new()
+            .name("context usage".to_owned())
+            .spawn(move || work(data_dir.as_deref(), period, &asked, &found));
+        Self { ask }
+    }
+
+    /// Looks at these tabs from now on.
+    pub(crate) fn want(&self, tabs: Vec<Want>) {
+        let _ = self.ask.send(Ask::Want(tabs));
+    }
+
+    /// Claude ended in this tab: its record goes.
+    pub(crate) fn forget(&self, tab_id: String) {
+        let _ = self.ask.send(Ask::Forget(tab_id));
+    }
+
+    /// See [`prune_records`].
+    pub(crate) fn prune(&self, keep: HashSet<String>, age: Duration) {
+        let _ = self.ask.send(Ask::Prune(keep, age));
+    }
+}
+
+fn work(
+    data_dir: Option<&Path>,
+    period: Duration,
+    asked: &mpsc::Receiver<Ask>,
+    found: &impl Fn(Found),
+) {
+    let mut wants: Vec<Want> = Vec::new();
+    let mut places = Transcripts::default();
+    let mut talks: HashMap<(PathBuf, String), Talk> = HashMap::new();
+    let mut last = Found::new();
+    let mut due = Instant::now();
+    loop {
+        let ask = if wants.is_empty() {
+            asked.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            asked.recv_timeout(due.saturating_duration_since(Instant::now()))
+        };
+        match ask {
+            Ok(Ask::Want(tabs)) => {
+                wants = tabs;
+                talks.retain(|(projects, id), _| {
+                    wants
+                        .iter()
+                        .any(|w| w.session_id == *id && w.projects == *projects)
+                });
+            }
+            Ok(Ask::Forget(tab_id)) => {
+                if let Some(data) = data_dir {
+                    remove_record(data, &tab_id);
+                }
+            }
+            Ok(Ask::Prune(keep, age)) => {
+                if let Some(data) = data_dir {
+                    prune_records(data, &keep, age);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        places.start_pass();
+        let mut more = false;
+        let next: Found = wants
+            .iter()
+            .map(|want| {
+                let mut usage = Usage {
+                    session_id: want.session_id.clone(),
+                    record: data_dir.and_then(|data| read_record(data, &want.tab_id)),
+                    answer: None,
+                    totals: None,
+                };
+                if want.inspected {
+                    let key = (want.projects.clone(), want.session_id.clone());
+                    let talk = talks.entry(key).or_default();
+                    talk.look(places.place(&want.projects, &want.session_id));
+                    more |= talk.more;
+                    usage.answer = talk.answer.clone();
+                    usage.totals = talk.totals.totals();
+                }
+                (want.tab_id.clone(), usage)
+            })
+            .collect();
+        due = Instant::now() + if more { Duration::ZERO } else { period };
+        if next != last {
+            last.clone_from(&next);
+            found(next);
+        }
     }
 }

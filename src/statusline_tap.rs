@@ -122,7 +122,7 @@ pub fn run() -> i32 {
     match input_file(&input) {
         Some(file) => {
             let error = shell.stdin(Stdio::from(file)).exec();
-            eprintln!("rusterm statusline-tap: {error}");
+            eprintln!("{} statusline-tap: {error}", crate::names::CLI);
             127
         }
         None => {

@@ -50,7 +50,8 @@ fn records() -> PathBuf {
 }
 
 /// The conversation file of `session`: two answers, 148k tokens in the context
-/// at the end, 142k input and 38k output in all.
+/// at the end, 142k input and 38k output in all. Written after the start, as
+/// Claude does: a file written just before it counts as open somewhere else.
 fn conversation(session: &str) {
     let answer = |id: &str, write: u64, read: u64, output: u64| {
         json!({
@@ -94,7 +95,9 @@ fn claude(n: u8, session: &str) -> Window {
     let sessions = home.join(".claude/sessions");
     let script = format!(
         r#"mkdir -p {s}; printf '{{"sessionId":"{session}"}}' > {s}/$$.tmp; mv {s}/$$.tmp {s}/$$.json
-printf '\033]7501;state=working:app=claude-code\033\\'; read x"#,
+printf '\033]7501;state=working:app=claude-code\033\\'
+# The window types `claude --resume` into a restored tab: only `end` ends this.
+while read x; do [ "$x" = end ] && break; done"#,
         s = sessions.display()
     );
     let mut window = Window::keeping(
@@ -111,7 +114,8 @@ printf '\033]7501;state=working:app=claude-code\033\\'; read x"#,
 }
 
 fn ready(window: &mut Window) {
-    window.wait("the Claude tab", |w| w.has("inspector-pane"));
+    // The stand-in reported itself, so its shell is the one that runs now.
+    window.wait("the Claude tab", |w| w.has("inspector-status"));
 }
 
 const ROWS: [&str; 4] = [
@@ -123,9 +127,9 @@ const ROWS: [&str; 4] = [
 
 #[test]
 fn context_row_percentage() {
-    conversation("sess-1");
     let mut window = claude(1, "sess-1");
     ready(&mut window);
+    conversation("sess-1");
     record(1, "sess-1", Some(42.), Some(84_000), Some(4.8));
     window.wait("the rows", |w| {
         w.has("inspector-cost") && w.name("inspector-cost").contains("output")
@@ -178,9 +182,9 @@ fn nearly_full_marks_the_inspector_and_the_tab() {
 
 #[test]
 fn cost_and_token_rows_without_the_status_line() {
-    conversation("sess-3");
     let mut window = claude(3, "sess-3");
     ready(&mut window);
+    conversation("sess-3");
     window.wait("the rows", |w| w.has("inspector-tokens"));
     assert_eq!(window.name("inspector-model"), "Sonnet 5.5 · low effort");
     assert_eq!(window.name("inspector-context"), "Context 148k tokens");
@@ -251,7 +255,7 @@ fn the_end_of_claude_removes_the_rows_and_the_record() {
     ready(&mut window);
     record(8, "sess-8", Some(95.), Some(5), Some(9.));
     window.wait("the row", |w| w.has("inspector-context"));
-    window.type_text("x");
+    window.type_text("end");
     window.enter();
     window.wait("no row", |w| {
         ROWS.iter().all(|row| !w.has(row)) && !w.has("session-0-context")

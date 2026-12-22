@@ -104,7 +104,7 @@ Whether the fallback still shows when the switch is Off: **yes.** It changes not
 
 ## 4. What is kept
 
-Only the percentage, the token count, the model name, the effort, the cost and the time of the record, in the record file and in memory. Nothing of this goes into the saved tab state, into the logs or into a message to another program. The record file is removed when Claude ends in the tab, when the shell of the tab starts, and at the start of the app when no saved tab has its id. The record of a closed tab stays until then, so that a tab that is brought back still has it. What is read from the conversation file is kept in memory only: the model, the effort, the token counts, and the ids of the answers, to count each once.
+Only the percentage, the token count, the model name, the effort, the cost and the time of the record, in the record file and in memory. Nothing of this goes into the saved tab state, into the logs or into a message to another program. The record file is removed when Claude ends in the tab, when the shell of the tab starts, and at the start of the app when it is over 30 days old and no saved tab has its id. The record of a closed tab stays until then, so that a tab that is brought back still has it. The age is there because a second window with other tabs can use the same folder. What is read from the conversation file is kept in memory only: the model, the effort, the token counts, and the ids of the answers, to count each once.
 
 ## 5. Behaviour (from #209, made exact)
 

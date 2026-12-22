@@ -746,7 +746,12 @@ impl Sessions {
         self.set_plain_terminal(saved.plain_terminal);
     }
 
-    fn set_up_claude(&self, options: &mut crate::terminal::SpawnOptions) {
+    fn set_up_claude(
+        &self,
+        options: &mut crate::terminal::SpawnOptions,
+        tab_id: &str,
+        binding: &crate::profiles::Binding,
+    ) {
         // Without a data folder there is no installation to speak of.
         let Some(data) = crate::restart_window::data_dir() else {
             return;
@@ -757,6 +762,14 @@ impl Sessions {
         claude_tab::apply(options, plugin.as_deref(), on, |name| {
             std::env::var_os(name)
         });
+        // What an earlier shell of this tab left. Without the connection
+        // nothing would replace it.
+        crate::context_usage::remove_record(&data, tab_id);
+        let settings = std::env::current_exe().ok().and_then(|exe| {
+            let user = binding.directory().map(|dir| dir.join("settings.json"));
+            crate::context_usage::launch_settings(&exe, user.as_deref())
+        });
+        claude_tab::connect(options, settings, on);
     }
 
     fn open_in_daemon(
@@ -774,7 +787,7 @@ impl Sessions {
                 launch.options.cwd = folder.to_path_buf();
             }
             crate::ensure_rush_login_arg(&mut launch);
-            self.set_up_claude(&mut launch.options);
+            self.set_up_claude(&mut launch.options, tab_id, binding);
             tab_id::set_in(&mut launch.options.env, tab_id);
             let mut req = SpawnSessionRequest::from_options(
                 workspace.to_owned(),
@@ -829,7 +842,7 @@ impl Sessions {
         binding: &crate::profiles::Binding,
     ) -> Result<Tab, String> {
         let mut launch = (self.launch)()?;
-        self.set_up_claude(&mut launch.options);
+        self.set_up_claude(&mut launch.options, tab_id, binding);
         if let Some(folder) = folder {
             launch.options.cwd = folder.to_path_buf();
         }

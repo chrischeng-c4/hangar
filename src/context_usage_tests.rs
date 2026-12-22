@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::context_usage::*;
 
@@ -477,7 +478,10 @@ fn record_is_removed_and_old_ones_are_pruned() {
     write_record(&data, TAB, &record(None, None)).unwrap();
     write_record(&data, OTHER, &record(None, None)).unwrap();
     write(record_dir(&data).join("notes.txt"), "of somebody else");
-    prune_records(&data, &[OTHER.to_owned()].into());
+    // Another window with other tabs may still use a fresh one.
+    prune_records(&data, &Default::default(), Duration::from_secs(3600));
+    assert!(read_record(&data, TAB).is_some());
+    prune_records(&data, &[OTHER.to_owned()].into(), Duration::ZERO);
     assert_eq!(read_record(&data, TAB), None);
     assert!(read_record(&data, OTHER).is_some());
     assert!(record_dir(&data).join("notes.txt").is_file());
@@ -938,7 +942,6 @@ fn cost_words_are_an_estimate() {
 #[test]
 fn reading_runs_off_the_ui_thread_and_says_only_changes() {
     use std::sync::mpsc;
-    use std::time::Duration;
     let data = scratch("worker");
     let projects = data.join("projects");
     let talk = projects.join(format!("-work/{SESSION}.jsonl"));

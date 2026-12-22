@@ -22,6 +22,7 @@ pub mod cli;
 pub(crate) mod context_usage;
 #[cfg(test)]
 mod context_usage_tests;
+mod context_view;
 pub mod control;
 pub mod daemon;
 pub mod daemon_client;
@@ -1184,6 +1185,8 @@ pub struct Rusterm {
     inspector_page: process_page::InspectorPage,
     /// The changed files of the folders that the Inspector showed.
     changes: std::collections::HashMap<PathBuf, inspector::Changes>,
+    /// What Claude Code used, of the tabs that run it in the shown workspace.
+    context: context_usage::Found,
     shell_panel: start_claude::ShellPanel,
     /// The pull request answer of the tab that the Inspector shows.
     pull_line: Option<pull_line::Line>,
@@ -1278,6 +1281,7 @@ impl Rusterm {
             plain_terminal: false,
             inspector_page: Default::default(),
             changes: Default::default(),
+            context: Default::default(),
             shell_panel: Default::default(),
             pull_line: None,
             clock: Rc::new(Instant::now),
@@ -3515,6 +3519,7 @@ fn window(
         });
         start_claude_view::watch(cx, state, set_state, &sessions);
         process_page::watch(state, Rc::clone(&sessions));
+        context_view::watch(cx, state, set_state, &sessions);
         cx.receive(ticks, move |()| set_state.update(|_| {}));
         cx.receive(counts, move |(folder, changes)| {
             set_state.update(|h| match changes {

@@ -36,7 +36,7 @@ pub(crate) const WIDTH: f32 = 320.;
 /// The space inside the panel around its parts.
 const PADDING: f32 = 16.;
 /// The width of the parts.
-const CONTENT: f32 = WIDTH - 2. * PADDING;
+pub(crate) const CONTENT: f32 = WIDTH - 2. * PADDING;
 /// Between the icon, the title and the close button.
 const HEADER_GAP: f32 = 10.;
 /// The space between the terminal and the panel.
@@ -308,7 +308,7 @@ pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
 }
 
 /// A named box, so that a test and a screen reader can find a part.
-fn part(id: &str, name: &str, style: Style, children: impl IntoIterator<Item = V>) -> V {
+pub(crate) fn part(id: &str, name: &str, style: Style, children: impl IntoIterator<Item = V>) -> V {
     V::new(Node::new(Role::Group, name).id(id).styled(style)).children(children)
 }
 
@@ -316,7 +316,7 @@ fn heading(title: &str) -> V {
     medium(title, 11., ON_SURFACE_VARIANT)
 }
 
-fn section(title: &str, lines: impl IntoIterator<Item = V>) -> V {
+pub(crate) fn section(title: &str, lines: impl IntoIterator<Item = V>) -> V {
     group(
         "",
         Style::column().gap(6.),
@@ -494,7 +494,8 @@ fn status_line(app: &Rusterm, session: &Session) -> Option<V> {
 /// The most of a text that a screen reader gets; the panel shows less.
 pub(crate) const WHOLE: usize = 500;
 
-fn progress_bar(percent: u8) -> V {
+/// The bar of a percentage, as wide as there is room.
+pub(crate) fn bar(percent: u8, color: Color) -> V {
     let percent = percent.min(100);
     let fill = group(
         "",
@@ -502,10 +503,10 @@ fn progress_bar(percent: u8) -> V {
             .width(Length::Percent(f32::from(percent) / 100.))
             .height(Length::Px(6.))
             .radius(3.)
-            .background(RUNNING),
+            .background(color),
         [],
     );
-    let track = group(
+    group(
         "",
         Style::row()
             .grow(1.)
@@ -513,13 +514,17 @@ fn progress_bar(percent: u8) -> V {
             .radius(3.)
             .background(SURFACE_HIGH),
         [fill],
-    );
+    )
+}
+
+fn progress_bar(percent: u8) -> V {
+    let percent = percent.min(100);
     let words = format!("{percent}%");
     part(
         "osc7501-progress",
         &words,
         Style::row().gap(10.).align(Align::Center),
-        [track, text(&words, 11., ON_SURFACE_VARIANT)],
+        [bar(percent, RUNNING), text(&words, 11., ON_SURFACE_VARIANT)],
     )
 }
 
@@ -702,6 +707,7 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
     let below_status = parts.len();
     parts.extend(task(session));
     parts.extend(subtasks(session));
+    parts.extend(crate::context_view::parts(app, session));
     parts.extend(crate::start_claude_view::parts(app, session, state, ui));
     parts.extend(changes(app, session));
     parts.extend(resources(app, session));

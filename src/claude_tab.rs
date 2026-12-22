@@ -199,6 +199,19 @@ pub(crate) fn apply(
     }
 }
 
+/// The settings that Rush gives a Claude launch as `--settings`
+/// (`docs/context-usage.md`, 2.2).
+const SETTINGS: &str = var!("CLAUDE_SETTINGS");
+
+/// Connects the status line of Claude Code in a new tab, or keeps what this
+/// process inherited away from it.
+pub(crate) fn connect(options: &mut SpawnOptions, settings: Option<String>, on: bool) {
+    match settings.filter(|_| on) {
+        Some(settings) => options.env.push((SETTINGS.into(), settings.into())),
+        None => options.env_remove.push(SETTINGS.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
