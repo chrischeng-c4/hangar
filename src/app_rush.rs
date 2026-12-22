@@ -119,6 +119,10 @@ pub(crate) fn install_copy(
     }
     let bytes = fs::read(source)?;
     let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    // On a new Mac the state folder is not there yet. What is made here is private to this user.
+    if let Some(parent) = bin.parent().filter(|_| fs::symlink_metadata(bin).is_err()) {
+        DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    }
     own_folder(bin)?;
     let folder = bin.join(format!("{commit}-{}", &hash[..HASH_DIGITS]));
     let copy = folder.join("rush");
@@ -365,6 +369,17 @@ mod tests {
         fs::set_permissions(folder, fs::Permissions::from_mode(0o757)).unwrap();
         let error = install_copy(&source, &bin, COMMIT, None).unwrap_err();
         assert!(error.to_string().contains("others can write"), "{error}");
+    }
+
+    #[test]
+    fn the_folders_above_the_copies_are_made_on_a_new_mac() {
+        let scratch = Scratch::new("fresh");
+        let source = scratch.file("app/rush", b"the program");
+        // Nothing of the state folder is there yet, as on the first start of an app from a disk image.
+        let bin = scratch.0.join("Library/Application Support/rusterm/rush/bin");
+        let copy = install_copy(&source, &bin, COMMIT, None).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"the program");
+        assert_eq!(fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     #[test]

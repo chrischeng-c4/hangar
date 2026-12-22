@@ -145,6 +145,8 @@ fn the_licences_go_with_the_app() {
     let fonts = stand.rusterm_src.join("assets/fonts");
     fs::create_dir_all(&fonts).unwrap();
     fs::write(fonts.join("Mono-OFL.txt"), "Mono OFL text\n").unwrap();
+    // The font itself is not a licence, although its name has "ofl" in it.
+    fs::write(fonts.join("RobotoFlex-Regular.ttf"), "font bytes").unwrap();
     let (output, stage) = stand.stage(None, true);
     ok(&output);
     let licences = stage.join("Rusterm.app/Contents/Resources/Licenses");
@@ -160,6 +162,7 @@ fn the_licences_go_with_the_app() {
         fs::read_to_string(licences.join("Mono-OFL.txt")).unwrap(),
         "Mono OFL text\n"
     );
+    assert!(!licences.join("RobotoFlex-Regular.ttf").exists());
     let all = fs::read_to_string(licences.join("THIRD-PARTY.txt")).unwrap();
     for needle in [
         "fine 1.0.0",
@@ -311,4 +314,39 @@ fn the_notices_of_rush_are_taken_as_they_are_when_its_tag_has_them() {
         fs::read_to_string(licences.join("rush-THIRD_PARTY_NOTICES")).unwrap(),
         "Rush lists its crates\n"
     );
+}
+
+#[test]
+fn a_listed_crate_without_a_text_gets_the_standard_text_and_the_file_says_so() {
+    let stand = Stand::new("standard");
+    // `taffy` is in licenses/no-text-in-package.txt, and its package has no licence file.
+    let taffy = stand.crate_folder("taffy", &[("README.md", "no licence here\n")]);
+    stand.metadata(&stand.rusterm_src, &[("taffy", "0.7.7", "MIT", &taffy)]);
+    let (output, stage) = stand.stage(None, true);
+    ok(&output);
+    let all = fs::read_to_string(
+        stage.join("Rusterm.app/Contents/Resources/Licenses/THIRD-PARTY.txt"),
+    )
+    .unwrap();
+    for needle in [
+        "taffy 0.7.7",
+        "has no licence file",
+        "standard text of MIT",
+        "Copyright (c) the authors of taffy",
+    ] {
+        assert!(all.contains(needle), "THIRD-PARTY.txt lacks {needle}:\n{all}");
+    }
+}
+
+#[test]
+fn every_crate_in_the_list_of_the_missing_has_a_standard_text_to_use() {
+    // The list names crates of this repo's own lock file only.
+    let list = fs::read_to_string(bundle_support::repo_root().join("licenses/no-text-in-package.txt")).unwrap();
+    let lock = fs::read_to_string(bundle_support::repo_root().join("Cargo.lock")).unwrap();
+    for name in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        assert!(lock.contains(&format!("name = \"{name}\"")), "{name} is not in Cargo.lock any more");
+    }
+    for id in ["MIT", "Zlib", "Apache-2.0", "CC0-1.0"] {
+        assert!(bundle_support::repo_root().join(format!("licenses/spdx/{id}.txt")).is_file(), "{id}");
+    }
 }

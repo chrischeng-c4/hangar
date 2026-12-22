@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collects the licence texts that go with Rusterm.app (docs/bundled-rush.md).
 
-    licenses.py OUT RUSTERM_DIR RUSTERM_METADATA RUSH_DIR RUSH_METADATA
+    licenses.py OUT RUSTERM_DIR RUSTERM_METADATA RUSH_DIR RUSH_METADATA STANDARD_DIR
 
 OUT is the Licenses folder in the app. The two metadata files are the output of
 `cargo metadata` for Rusterm and for Rush. The script writes:
@@ -12,7 +12,10 @@ OUT is the Licenses folder in the app. The two metadata files are the output of
     rush-THIRD_PARTY_NOTICES        rush's own list, when its tag has one
 
 It stops with a message that names the crate when a crate has no licence text.
-It never leaves a crate out without a word.
+It never leaves a crate out without a word. Only a crate that is listed in
+STANDARD_DIR/no-text-in-package.txt may go without a text of its own: it gets the
+standard text of its SPDX licence (STANDARD_DIR/spdx/<id>.txt) with its authors, and
+THIRD-PARTY.txt says so.
 """
 import hashlib
 import json
@@ -21,6 +24,8 @@ import re
 import shutil
 import sys
 
+# Licence files of assets, like OFL.txt or Font-OFL.txt (not RobotoFlex-Regular.ttf).
+ASSET_NAMES = re.compile(r"licen[cs]e|(^|[-_.])ofl([-_.]|$)", re.I)
 NAMES = re.compile(r"^(licen[cs]e|copying|notice|unlicense)([-_. ].*)?$", re.I)
 
 
@@ -68,7 +73,7 @@ def texts_in(folder):
     if os.path.isdir(assets):
         for name in sorted(os.listdir(assets)):
             path = os.path.join(assets, name)
-            if os.path.isfile(path) and re.search(r"licen[cs]e|ofl", name, re.I):
+            if os.path.isfile(path) and ASSET_NAMES.search(name):
                 found.append(path)
     return found
 
@@ -97,15 +102,44 @@ def licence_files(package):
     return []
 
 
+PREFERENCE = ["MIT", "Zlib", "Apache-2.0", "CC0-1.0"]
+
+
+def standard_text(package, standard):
+    """The standard text of the licence of a crate that has none of its own, or None."""
+    listed = set()
+    with open(os.path.join(standard, "no-text-in-package.txt"), encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                listed.add(line)
+    if package["name"] not in listed:
+        return None
+    ids = [i for i in re.split(r"\s+OR\s+|/|\s+AND\s+|[()]", package.get("license") or "") if i.strip()]
+    ids = [i.strip() for i in ids]
+    for wanted in PREFERENCE:
+        path = os.path.join(standard, "spdx", wanted + ".txt")
+        if wanted in ids and os.path.isfile(path):
+            authors = [re.sub(r"\s*<[^>]*>", "", a) for a in package.get("authors") or []]
+            who = ", ".join(authors) or "the authors of %s" % package["name"]
+            with open(path, encoding="utf-8") as f:
+                body = f.read().replace("{copyright}", who)
+            note = ("(The package of this crate has no licence file. This is the standard text of %s, "
+                    "with the authors named in its Cargo.toml%s.)\n\n" % (
+                        wanted, ", repository " + package["repository"] if package.get("repository") else ""))
+            return note + body
+    return None
+
+
 def read(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read().strip("\n") + "\n"
 
 
 def main():
-    if len(sys.argv) != 6:
-        fail("usage: licenses.py OUT RUSTERM_DIR RUSTERM_METADATA RUSH_DIR RUSH_METADATA")
-    out, rusterm_dir, rusterm_meta, rush_dir, rush_meta = sys.argv[1:]
+    if len(sys.argv) != 7:
+        fail("usage: licenses.py OUT RUSTERM_DIR RUSTERM_METADATA RUSH_DIR RUSH_METADATA STANDARD_DIR")
+    out, rusterm_dir, rusterm_meta, rush_dir, rush_meta, standard = sys.argv[1:]
     os.makedirs(out, exist_ok=True)
 
     for name, folder in (("rusterm", rusterm_dir), ("rush", rush_dir)):
@@ -117,7 +151,7 @@ def main():
     fonts = os.path.join(rusterm_dir, "assets", "fonts")
     if os.path.isdir(fonts):
         for name in sorted(os.listdir(fonts)):
-            if re.search(r"licen[cs]e|ofl", name, re.I):
+            if ASSET_NAMES.search(name):
                 shutil.copyfile(os.path.join(fonts, name), os.path.join(out, name))
 
     # Rush lists its own crates (THIRD_PARTY_NOTICES at the root of its tag, checked by its CI). That
@@ -134,6 +168,13 @@ def main():
     for program, meta_path in programs:
         for package in linked(load(meta_path)):
             files = licence_files(package)
+            if not files and standard_text(package, standard):
+                body = standard_text(package, standard)
+                label = "%s %s" % (package["name"], package["version"])
+                names = groups.setdefault(body, [])
+                if label not in names:
+                    names.append(label)
+                continue
             if not files:
                 missing.append("%s %s (%s, linked into %s)" % (
                     package["name"], package["version"], package.get("license") or "no SPDX", program))
@@ -145,7 +186,7 @@ def main():
                 names.append(label)
     if missing:
         fail("no licence text for: " + "; ".join(missing) +
-             ". Add the text to the app by hand or drop the crate.")
+             ". Check its repository; if the text is there, list the crate in licenses/no-text-in-package.txt.")
 
     with open(os.path.join(out, "THIRD-PARTY.txt"), "w", encoding="utf-8") as f:
         f.write("Third-party software in this app.\n\n")

@@ -79,10 +79,11 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
   讀同一份位元組（見下面的「Agent 狀態」）。
 - shell 依序取用：
   1. `RUSTERM_SHELL`（路徑或 `PATH` 上的名稱）。指到不是可執行檔的東西就是錯誤，不會改用別的。
-  2. `~/.local/bin/rush`（rush 的安裝位置）。
-  3. `PATH` 上的 `rush`。
-  4. `$SHELL`，分頁裡會提示找不到 rush。
-  四者都沒有時，分頁顯示錯誤。
+  2. App 內附的 rush（`Contents/Helpers/rush`；實際執行的是它在 Application Support 的穩定副本，見 [docs/bundled-rush.md](docs/bundled-rush.md)）。
+  3. `~/.local/bin/rush`（rush 的安裝位置）。
+  4. `PATH` 上的 `rush`（不含分頁的 shim 資料夾）。
+  5. `$SHELL`，分頁裡會提示找不到 rush。
+  全部都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=rusterm`；
   `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.7.1`），
@@ -308,9 +309,9 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | 正式版 | `~/Applications/Rusterm.app` | `rusterm` | `com.faberline.rusterm` |
 | 測試版 | `~/Applications/Rusterm Preview.app` | `rusterm-preview` | `com.faberline.rusterm.preview` |
 
-- 執行 `./scripts/bundle-app.sh --app-only` 更新正式版，保留本機 Rush。需要測試版本時，執行 `./scripts/bundle-app.sh --preview`。重複建置同一版本會更新相同位置。
+- 執行 `./scripts/bundle-app.sh --app-only` 更新正式版；App 內附配對的 Rush，不改 `~/.local/bin/rush`。需要測試版本時，執行 `./scripts/bundle-app.sh --preview`。重複建置同一版本會更新相同位置。
 - 兩個版本各自使用 `~/Library/Application Support/` 下的 `rusterm/` 和 `rusterm-preview/`，以及各自的控制 socket、PTY 服務和 Rush 執行目錄。兩邊的 Default 都沿用本機的 `~/.claude/`。
-- 執行 `./scripts/package-dmg.sh` 封裝已安裝的正式版，或加上 `--preview` 封裝測試版。DMG 會放在 `target/release/`，只包含 App 和 Applications 捷徑。安裝到其他 Mac 時，需要另備 CLI。
+- 執行 `./scripts/package-dmg.sh` 封裝已安裝的正式版，或加上 `--preview` 封裝測試版。DMG 會放在 `target/release/`，只包含 App 和 Applications 捷徑；App 內有配對的 Rush 與授權文字，沒有的舊 App 不會被打包。`rusterm` 指令不在 DMG 裡（#213）。
 - 只想打包、不想安裝時，可用 `./scripts/bundle-app.sh --stage-dir <暫存目錄>`，再將 App 路徑傳給 `./scripts/package-dmg.sh`。測試版兩步都加上 `--preview`。備份建議保存為 ZIP，避免 macOS 把每份備份當成可啟動的 App。
 
 建立 DMG 和本機簽章（固定身分或 ad hoc）不需要加入 Apple Developer Program。透過網路下載時，macOS 可能阻擋未經公證的程式。若要對外發行並通過 Gatekeeper 的標準檢查，需用 Developer ID Application 憑證簽署並完成 Apple 公證。

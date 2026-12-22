@@ -17,19 +17,26 @@
 
 分頁、shim 與 `rush --daemon` 不直接指向 app 內的檔案，而是指向它的副本：
 
-    ~/Library/Application Support/<通道>/rush/bin/<rush commit>/rush
+    ~/Library/Application Support/<通道>/rush/bin/<rush commit>-<程式內容 sha256 前 12 碼>/rush
 
-第一次需要時從 `Contents/Helpers/rush` 複製（寫入暫存檔後改名），同一資料夾寫 `rush.sha`。原因：
+第一次需要時從 `Contents/Helpers/rush` 複製，同一資料夾寫 `rush.sha`。資料夾名含內容的雜湊，所以同一個 commit 但簽章不同的程式有各自的資料夾，**既有的副本永遠不會被取代**。每次開分頁前：
+
+- 寫入暫存名稱後改名（原子）；改名前先 `fsync`。
+- 核對副本內容的 sha256 與 app 內的程式相同，不符就拒絕（不覆寫），改用順序中的下一個。
+- `bin/`、副本資料夾必須是本人的普通資料夾、不是連結、其他帳號不能寫入；副本若是連結也拒絕。
+- commit 必須是 40 碼小寫十六進位（來自建置時的配對），否則拒絕。
+
+原因：
 
 - **更新 app 時仍有分頁在跑**：舊分頁的路徑不會消失、也不會換成別的檔案。覆蓋安裝或拖曳取代 app 都不影響它。
 - **直接從 DMG 或 macOS 的隨機唯讀位置（App Translocation）啟動**：app 的路徑不穩定，副本的路徑不變，退出 DMG 後分頁仍可用。
 - 只複製檔案內容，副本不帶 quarantine 屬性；這份檔案來自使用者已經開啟、簽章完整的 app。
 
-舊版本的副本不自動刪除（每份約 4–5 MB），因為舊分頁可能仍在使用。複製失敗時（例如磁碟已滿）寫一行訊息到 stderr，改用順序中的下一個。不在 app bundle 內執行（`cargo run`）時沒有內附的 rush，順序與以前相同。
+舊版本的副本不自動刪除，因為舊分頁可能仍在使用。每份約 4–5 MB（macOS 版 rush 0.7.1 為 4.3 MB），每次升版多一份；清理另開 issue（#212）。複製失敗時（例如磁碟已滿）寫一行訊息到 stderr，改用順序中的下一個。不在 app bundle 內執行（`cargo run`）時沒有內附的 rush，順序與以前相同。
 
 ### daemon 換版
 
-沿用現有的版本協調（[rush-upgrade.md](rush-upgrade.md)）：daemon 閒置時交接，失敗時退回。為此每個副本資料夾另放 `rush.previous`：上一個使用的副本；第一次則取 `~/.local/bin/rush` 或 `~/.local/bin/rush.previous` 中與新版不同的那一個。找不到相符的上一版時，面板顯示 Restart required，舊 daemon 照常工作，不會停止或失敗。
+沿用現有的版本協調（[rush-upgrade.md](rush-upgrade.md)）：daemon 閒置時交接，失敗時退回。為此每個副本資料夾另放 `rush.previous`（指向上一個使用的副本，`bin/current` 記錄目前的副本）；第一次則取 `~/.local/bin/rush` 或 `~/.local/bin/rush.previous` 中與新版不同的那一個。找不到相符的上一版時，面板顯示 Restart required，舊 daemon 照常工作，不會停止或失敗。
 
 ## 分頁裡輸入 `rush`
 
@@ -39,21 +46,32 @@ shim 資料夾加上 `rush` 連結，指向分頁使用的同一份程式。Rush
 
 ## `rusterm` 指令
 
-不在本次範圍。DMG 安裝後 `rusterm` 不在 app 外的 `PATH` 上，與現在相同；要不要提供安裝指令或分頁內的 shim 另開 issue 決定。
+不在本次範圍，另開 #213。DMG 安裝後 `rusterm` 不在 app 外的 `PATH` 上，與現在相同；分頁內也沒有。
 
 ## 授權文字
 
 `Contents/Resources/Licenses/`：
 
 - `rusterm-LICENSE`、`rush-LICENSE`（兩者皆 MIT）。
-- 內嵌字型的授權（JetBrains Mono、Roboto Flex 的 OFL；Surface 的 Noto CJK 與 Tuffy）。
-- `THIRD-PARTY.txt`：打包時依 `cargo metadata` 收集兩邊相依 crate 的 `LICENSE*`／`NOTICE*`／`COPYING*`；沒有檔案的 crate 列出名稱與 SPDX 標示。離線產生，不需要額外工具。
+- 內嵌字型的授權：`assets/fonts/` 的 OFL 文字，以及 Surface 的 Noto CJK 與 Tuffy（隨 crate 的 `assets/` 一起收集）。
+- `THIRD-PARTY.txt`：打包時依 `cargo metadata`（只含實際連結的一般相依）收集 Rusterm 相依 crate 的 `LICENSE*`／`COPYING*`／`NOTICE*`，相同文字合併。git checkout 內的 workspace crate 往上找到 repo 根目錄的授權檔。
+- `rush-THIRD_PARTY_NOTICES`：Rush tag 根目錄的清單，原樣放入（Rush 的 CI 保證每個連結的套件都有文字）。沒有這個檔案的 Rush（0.8.0 之前）改由同一個程式從它的 `cargo metadata` 產生。
+- **有 crate 找不到授權文字時，打包停止**，訊息列出 crate 名稱與版本；不會默默略過。
+
+已知缺口：Rust 標準函式庫靜態連結的 crate 與 Unicode 資料沒有逐項列出。Rush 在 0.8.0 補齊（rush #192）；Rusterm 的部分用同樣方式補齊，補齊前以本段說明。
 
 理由：散布二進位檔時，MIT、Apache、OFL 等都要求附上原文。
 
-## 二進位檔不含建置者的家目錄路徑
+## 二進位檔不含建置者的路徑
 
-建置 rusterm 與 rush 時以 `--remap-path-prefix` 改寫家目錄、`CARGO_HOME` 與原始碼資料夾（用 `CARGO_ENCODED_RUSTFLAGS`，路徑含空格也可），C 程式碼用 `-ffile-prefix-map`。簽章前腳本檢查兩個執行檔；仍含家目錄路徑就停止，包含 `--skip-build` 使用的既有檔案。
+- 建置 rusterm 與 rush 時以 `--remap-path-prefix` 改寫家目錄、`CARGO_HOME`、Rusterm 的 checkout 與 Rush 原始碼資料夾（透過 `CARGO_ENCODED_RUSTFLAGS`，路徑含空格也可；使用者的 `RUSTFLAGS` 保留），C 程式碼以 `-ffile-prefix-map`（路徑含空格時略過）。
+- Rush 必須從乾淨的 git checkout 建置（它的 `build.rs` 讀 `git rev-parse` 與 `git status`）；`rush.pair` 的流程本來就是這樣，驗證 `dirty=false`。
+- 簽章前檢查兩個執行檔：含有家目錄、`CARGO_HOME`、checkout 的實際路徑（`/tmp` 與 `/private/tmp` 兩種寫法都查）就停止，包含 `--skip-build` 使用的舊檔案。只查建置者的真實路徑，不查 `/Users` 這種字面字串（Rush 的原始碼裡就有）。
+- `package-dmg.sh` 做同樣的檢查，並要求 app 內有 `Contents/Helpers/rush` 與授權文字，所以沒有這次修正的舊 app 不能進 DMG。
+
+## 測試用的 Rush 版本
+
+在 Rush v0.8.0 打標籤之前，用 Rush v0.7.1 測試與開發。
 
 ## 使用者看得到的文字（待核准）
 

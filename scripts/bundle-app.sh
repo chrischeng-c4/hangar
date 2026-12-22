@@ -1049,7 +1049,7 @@ LICENCES_STAGE="$WORK_TMP/Licenses"
 licence_metadata "$RUSTERM_DIR" "$WORK_TMP/rusterm-metadata.json"
 licence_metadata "$RUSH_SRC" "$WORK_TMP/rush-metadata.json"
 python3 -I "$SCRIPT_DIR/licenses.py" "$LICENCES_STAGE" "$RUSTERM_DIR" "$WORK_TMP/rusterm-metadata.json" \
-    "$RUSH_SRC" "$WORK_TMP/rush-metadata.json" 9>&- || exit 1
+    "$RUSH_SRC" "$WORK_TMP/rush-metadata.json" "$SCRIPT_DIR/../licenses" 9>&- || exit 1
 
 ICNS_STAGE="$WORK_TMP/AppIcon.icns"
 generate_icns "$ICNS_STAGE"
