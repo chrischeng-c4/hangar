@@ -2036,12 +2036,13 @@ esac
         }
         cmd.args(args).output().unwrap()
     };
-    let line = r#"{"statusLine":{"type":"command","command":"'/a b' statusline-tap"}}"#;
+    let line = r#"{"statusLine":{"command":"'/a b' statusline-tap","padding":3,"type":"command"}}"#;
     let joined = format!("--settings={line}");
+    let file = home.path().join("line.json");
+    fs::write(&file, line).unwrap();
     for args in [
         &["--settings", line, "--resume", "abc"][..],
         &["--resume", "abc", "--settings", line],
-        &["--resume", &joined, "abc"],
     ] {
         let out = run(args);
         let text = String::from_utf8(out.stdout).unwrap();
@@ -2059,13 +2060,22 @@ esac
         );
         assert_eq!(got, want);
     }
-    let more = r#"{"statusLine":{"type":"command","command":"x"},"apiKeyHelper":"y"}"#;
+    let more = r#"{"apiKeyHelper":"y","statusLine":{"command":"x","type":"command"}}"#;
+    let twice = r#"{"statusLine":{"command":"x"},"statusLine":{"command":"y"}}"#;
+    let twice_inside = r#"{"statusLine":{"command":"x","command":"y"}}"#;
     for args in [
         &["--settings", more][..],
+        &["--settings", twice],
+        &["--settings", twice_inside],
         &["--settings", r#"{"env":{}}"#],
-        &["--settings", "/a/file.json"],
+        &["--settings", r#"{"statusLine":"x"}"#],
+        &["--settings", &line[..line.len() - 1]],
+        &["--settings", file.to_str().unwrap()],
+        &["--settings", ""],
         &["--settings"],
+        &[&joined],
         &["--settings", line, "--settings", line],
+        &["--settings", line, &joined],
         &["--settings", line, "--bare"],
     ] {
         let out = run(args);
