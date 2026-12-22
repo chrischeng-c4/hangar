@@ -70,7 +70,11 @@ fn a_rush_of_another_version_or_commit_stops_the_script_and_no_app_is_made() {
         let pair = stand.rusterm_src.join("rush.pair");
         fs::write(
             &pair,
-            format!("tag=v{}\ncommit={}\n", bundle_support::cargo_version(), stand.commit),
+            format!(
+                "tag=v{}\ncommit={}\n",
+                bundle_support::cargo_version(),
+                stand.commit
+            ),
         )
         .unwrap();
         let stage = stand.root.join("stage");
@@ -96,7 +100,10 @@ fn the_app_only_channels_leave_the_rush_of_the_user_alone() {
         let output = stand.command(&[channel, "--skip-build"]).output().unwrap();
         ok(&output);
     }
-    assert_eq!(fs::read_to_string(local.join("rush")).unwrap(), "users rush");
+    assert_eq!(
+        fs::read_to_string(local.join("rush")).unwrap(),
+        "users rush"
+    );
     assert!(helper(&stand.root.join("Applications/Rusterm.app")).is_file());
     assert!(helper(&stand.root.join("Applications/Rusterm Preview.app")).is_file());
 }
@@ -139,7 +146,10 @@ fn the_licences_go_with_the_app() {
     fs::create_dir_all(above.parent().unwrap().join(".git")).unwrap();
     stand.metadata(
         &stand.rusterm_src,
-        &[("fine", "1.0.0", "MIT", &fine), ("font", "2.0.0", "OFL-1.1", &font)],
+        &[
+            ("fine", "1.0.0", "MIT", &fine),
+            ("font", "2.0.0", "OFL-1.1", &font),
+        ],
     );
     stand.metadata(&stand.rush_src, &[("member", "0.1.0", "MIT", &above)]);
     let fonts = stand.rusterm_src.join("assets/fonts");
@@ -172,7 +182,10 @@ fn the_licences_go_with_the_app() {
         "member 0.1.0",
         "Shared licence",
     ] {
-        assert!(all.contains(needle), "THIRD-PARTY.txt lacks {needle}:\n{all}");
+        assert!(
+            all.contains(needle),
+            "THIRD-PARTY.txt lacks {needle}:\n{all}"
+        );
     }
 }
 
@@ -184,7 +197,11 @@ fn a_crate_without_a_licence_text_stops_the_build_and_names_the_crate() {
     let (output, stage) = stand.stage(None, true);
     assert!(!output.status.success(), "{}", text(&output));
     assert!(text(&output).contains("bare 3.1.4"), "{}", text(&output));
-    assert!(text(&output).contains("no licence text"), "{}", text(&output));
+    assert!(
+        text(&output).contains("no licence text"),
+        "{}",
+        text(&output)
+    );
     assert!(!stage.join("Rusterm.app").exists());
 }
 
@@ -195,10 +212,15 @@ fn a_program_with_the_home_folder_in_it_stops_the_script() {
         let home = stand.root.display().to_string();
         let made = stand.root.join("made");
         if which == "rusterm" {
-            stand.programs("0.7.1", &stand.commit.clone(), &format!("{home}/.cargo/registry/x.rs"));
+            stand.programs(
+                "0.7.1",
+                &stand.commit.clone(),
+                &format!("{home}/.cargo/registry/x.rs"),
+            );
         } else {
             let json = stand.rush_json("0.7.1", &stand.commit);
-            let rush = bundle_support::compile(&made, "rush", &json, &format!("{home}/src/main.rs"));
+            let rush =
+                bundle_support::compile(&made, "rush", &json, &format!("{home}/src/main.rs"));
             fs::copy(rush, stand.rush_target.join("release/rush")).unwrap();
         }
         let (output, stage) = stand.stage(None, true);
@@ -233,7 +255,10 @@ fn both_builds_remap_the_home_folder_and_keep_flags_of_the_user() {
             line.contains(&format!("--remap-path-prefix={home}=")),
             "no remap in {line}"
         );
-        assert!(line.contains("debuginfo=0"), "the flags of the user are gone: {line}");
+        assert!(
+            line.contains("debuginfo=0"),
+            "the flags of the user are gone: {line}"
+        );
         assert!(line.contains("-ffile-prefix-map="), "no C remap in {line}");
     }
 }
@@ -280,7 +305,11 @@ fn the_notices_of_rush_are_taken_as_they_are_when_its_tag_has_them() {
     // A crate of rush without a text would stop the build, but rush's own list is used instead.
     let bare = stand.crate_folder("bare", &[("README.md", "no licence here\n")]);
     stand.metadata(&stand.rush_src, &[("bare", "1.0.0", "MIT", &bare)]);
-    fs::write(stand.rush_src.join("THIRD_PARTY_NOTICES"), "Rush lists its crates\n").unwrap();
+    fs::write(
+        stand.rush_src.join("THIRD_PARTY_NOTICES"),
+        "Rush lists its crates\n",
+    )
+    .unwrap();
     // The checkout must stay clean, so the file is committed.
     let git = |args: &[&str]| {
         let status = Command::new("git")
@@ -324,29 +353,45 @@ fn a_listed_crate_without_a_text_gets_the_standard_text_and_the_file_says_so() {
     stand.metadata(&stand.rusterm_src, &[("taffy", "0.7.7", "MIT", &taffy)]);
     let (output, stage) = stand.stage(None, true);
     ok(&output);
-    let all = fs::read_to_string(
-        stage.join("Rusterm.app/Contents/Resources/Licenses/THIRD-PARTY.txt"),
-    )
-    .unwrap();
+    let all =
+        fs::read_to_string(stage.join("Rusterm.app/Contents/Resources/Licenses/THIRD-PARTY.txt"))
+            .unwrap();
     for needle in [
         "taffy 0.7.7",
         "has no licence file",
         "standard text of MIT",
         "Copyright (c) the authors of taffy",
     ] {
-        assert!(all.contains(needle), "THIRD-PARTY.txt lacks {needle}:\n{all}");
+        assert!(
+            all.contains(needle),
+            "THIRD-PARTY.txt lacks {needle}:\n{all}"
+        );
     }
 }
 
 #[test]
 fn every_crate_in_the_list_of_the_missing_has_a_standard_text_to_use() {
     // The list names crates of this repo's own lock file only.
-    let list = fs::read_to_string(bundle_support::repo_root().join("licenses/no-text-in-package.txt")).unwrap();
+    let list =
+        fs::read_to_string(bundle_support::repo_root().join("licenses/no-text-in-package.txt"))
+            .unwrap();
     let lock = fs::read_to_string(bundle_support::repo_root().join("Cargo.lock")).unwrap();
-    for name in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        assert!(lock.contains(&format!("name = \"{name}\"")), "{name} is not in Cargo.lock any more");
+    for name in list
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        assert!(
+            lock.contains(&format!("name = \"{name}\"")),
+            "{name} is not in Cargo.lock any more"
+        );
     }
     for id in ["MIT", "Zlib", "Apache-2.0", "CC0-1.0"] {
-        assert!(bundle_support::repo_root().join(format!("licenses/spdx/{id}.txt")).is_file(), "{id}");
+        assert!(
+            bundle_support::repo_root()
+                .join(format!("licenses/spdx/{id}.txt"))
+                .is_file(),
+            "{id}"
+        );
     }
 }

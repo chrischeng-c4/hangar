@@ -135,13 +135,19 @@ impl Stand {
             .unwrap();
             fs::write(rush_src.join("LICENSE"), "The rush licence text\n").unwrap();
             git(&rush_src, &["init", "-q"]);
-            git(&rush_src, &["config", "uploadpack.allowReachableSHA1InWant", "true"]);
+            git(
+                &rush_src,
+                &["config", "uploadpack.allowReachableSHA1InWant", "true"],
+            );
             git(&rush_src, &["add", "-A"]);
             git(&rush_src, &["commit", "-q", "-m", "rush"]);
             git(&rush_src, &["tag", &format!("v{}", cargo_version())]);
             fs::write(
                 rusterm_src.join("Cargo.toml"),
-                format!("[package]\nname = \"rusterm\"\nversion = \"{}\"\n", cargo_version()),
+                format!(
+                    "[package]\nname = \"rusterm\"\nversion = \"{}\"\n",
+                    cargo_version()
+                ),
             )
             .unwrap();
             fs::write(rusterm_src.join("LICENSE"), "The rusterm licence text\n").unwrap();
@@ -179,7 +185,10 @@ impl Stand {
         compile(
             &made,
             "rusterm",
-            &format!("{{\"expected_rush_sha\":\"{}\",\"expected_rush_tag\":null}}", self.commit),
+            &format!(
+                "{{\"expected_rush_sha\":\"{}\",\"expected_rush_tag\":null}}",
+                self.commit
+            ),
             note,
         );
     }
@@ -227,10 +236,10 @@ impl Stand {
             list.join(","),
             nodes.join(",")
         );
-        let file = self
-            .root
-            .join("stand")
-            .join(format!("{}.json", checkout.file_name().unwrap().to_str().unwrap()));
+        let file = self.root.join("stand").join(format!(
+            "{}.json",
+            checkout.file_name().unwrap().to_str().unwrap()
+        ));
         fs::write(file, json).unwrap();
     }
 
@@ -314,7 +323,12 @@ esac
 impl Drop for Stand {
     fn drop(&mut self) {
         // A stand inside the folder of a test is removed with that folder.
-        if self.root.starts_with(std::env::temp_dir()) && self.root.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rusterm-stand-")) {
+        if self.root.starts_with(std::env::temp_dir())
+            && self
+                .root
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("rusterm-stand-"))
+        {
             let _ = fs::remove_dir_all(&self.root);
         }
     }

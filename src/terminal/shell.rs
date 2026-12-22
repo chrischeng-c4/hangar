@@ -292,7 +292,10 @@ mod tests {
     fn a_rush_of_the_app_that_cannot_run_is_left_out() {
         let (home, installed) = with_program("app-gone-home", INSTALLED);
         let at = home.to_str().unwrap();
-        for app in [Path::new("/no/such/Rusterm.app/Contents/Helpers/rush"), Path::new("/etc")] {
+        for app in [
+            Path::new("/no/such/Rusterm.app/Contents/Helpers/rush"),
+            Path::new("/etc"),
+        ] {
             assert_eq!(
                 resolve_app(None, Some(app), at, "", "/bin/sh"),
                 shell(&installed, false)

@@ -37,7 +37,11 @@ fn hash_of(path: &Path) -> io::Result<String> {
         }
         digest.update(&buffer[..n]);
     }
-    Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn refuse(message: String) -> io::Error {
@@ -56,7 +60,10 @@ fn own_folder(path: &Path) -> io::Result<()> {
     }
     // SAFETY: geteuid has no preconditions.
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
-        return Err(refuse(format!("{} is not a folder of this user", path.display())));
+        return Err(refuse(format!(
+            "{} is not a folder of this user",
+            path.display()
+        )));
     }
     if meta.permissions().mode() & 0o022 != 0 {
         return Err(refuse(format!("others can write {}", path.display())));
@@ -111,17 +118,27 @@ pub(crate) fn install_copy(
     commit: &str,
     legacy: Option<&Path>,
 ) -> io::Result<PathBuf> {
-    if commit.len() != 40 || !commit.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if commit.len() != 40
+        || !commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the rush commit is not a full lower-case commit id",
         ));
     }
     let bytes = fs::read(source)?;
-    let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     // On a new Mac the state folder is not there yet. What is made here is private to this user.
     if let Some(parent) = bin.parent().filter(|_| fs::symlink_metadata(bin).is_err()) {
-        DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
     }
     own_folder(bin)?;
     let folder = bin.join(format!("{commit}-{}", &hash[..HASH_DIGITS]));
@@ -131,7 +148,10 @@ pub(crate) fn install_copy(
     if fs::symlink_metadata(&copy).is_ok() {
         // Never replaced: a tab can run it.
         if !is_plain_file(&copy) {
-            return Err(refuse(format!("{} is a link or not a file", copy.display())));
+            return Err(refuse(format!(
+                "{} is a link or not a file",
+                copy.display()
+            )));
         }
     } else {
         write_atomically(&copy, &bytes, 0o755)?;
@@ -144,7 +164,11 @@ pub(crate) fn install_copy(
         ));
     }
     if fresh || !is_plain_file(&folder.join("rush.sha")) {
-        write_atomically(&folder.join("rush.sha"), format!("{commit}\n").as_bytes(), 0o644)?;
+        write_atomically(
+            &folder.join("rush.sha"),
+            format!("{commit}\n").as_bytes(),
+            0o644,
+        )?;
     }
     let current = bin.join("current");
     let former = fs::read_link(&current)
@@ -193,7 +217,10 @@ pub(crate) fn current() -> Option<PathBuf> {
     match install_copy(&source, &dirs.root.join("bin"), commit, legacy.as_deref()) {
         Ok(copy) => Some(copy),
         Err(error) => {
-            eprintln!("{}: cannot use the rush of the app: {error}", crate::names::CLI);
+            eprintln!(
+                "{}: cannot use the rush of the app: {error}",
+                crate::names::CLI
+            );
             None
         }
     }
@@ -281,8 +308,14 @@ mod tests {
             .to_str()
             .unwrap()
             .starts_with(&format!("{COMMIT}-")));
-        assert_eq!(fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o755);
-        assert_eq!(fs::read_to_string(folder.join("rush.sha")).unwrap().trim(), COMMIT);
+        assert_eq!(
+            fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("rush.sha")).unwrap().trim(),
+            COMMIT
+        );
         // No temporary name is left behind.
         let names: Vec<_> = fs::read_dir(folder)
             .unwrap()
@@ -376,10 +409,15 @@ mod tests {
         let scratch = Scratch::new("fresh");
         let source = scratch.file("app/rush", b"the program");
         // Nothing of the state folder is there yet, as on the first start of an app from a disk image.
-        let bin = scratch.0.join("Library/Application Support/rusterm/rush/bin");
+        let bin = scratch
+            .0
+            .join("Library/Application Support/rusterm/rush/bin");
         let copy = install_copy(&source, &bin, COMMIT, None).unwrap();
         assert_eq!(fs::read(&copy).unwrap(), b"the program");
-        assert_eq!(fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]
@@ -387,8 +425,17 @@ mod tests {
         let scratch = Scratch::new("commit");
         let source = scratch.file("app/rush", b"the program");
         let bin = scratch.bin();
-        for commit in ["", "abc", "../../x", &COMMIT.to_uppercase(), &format!("{COMMIT}0")] {
-            assert!(install_copy(&source, &bin, commit, None).is_err(), "{commit}");
+        for commit in [
+            "",
+            "abc",
+            "../../x",
+            &COMMIT.to_uppercase(),
+            &format!("{COMMIT}0"),
+        ] {
+            assert!(
+                install_copy(&source, &bin, commit, None).is_err(),
+                "{commit}"
+            );
         }
         assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
     }
@@ -409,7 +456,10 @@ mod tests {
         let new = install_copy(&scratch.file("b/rush", b"new"), &bin, COMMIT, None).unwrap();
         let previous = new.with_extension("previous");
         assert_eq!(fs::read(&previous).unwrap(), b"old");
-        assert_eq!(fs::canonicalize(&previous).unwrap(), fs::canonicalize(&old).unwrap());
+        assert_eq!(
+            fs::canonicalize(&previous).unwrap(),
+            fs::canonicalize(&old).unwrap()
+        );
         assert_eq!(
             fs::canonicalize(bin.join("current")).unwrap(),
             fs::canonicalize(new.parent().unwrap()).unwrap()
@@ -434,13 +484,21 @@ mod tests {
             Some(&local),
         )
         .unwrap();
-        assert_eq!(fs::read(new.with_extension("previous")).unwrap(), b"the one before");
+        assert_eq!(
+            fs::read(new.with_extension("previous")).unwrap(),
+            b"the one before"
+        );
         // Another program: the installed one is the previous.
         let bin2 = scratch.0.join("state2-bin");
         fs::create_dir_all(&bin2).unwrap();
         fs::set_permissions(&bin2, fs::Permissions::from_mode(0o700)).unwrap();
-        let newer =
-            install_copy(&scratch.file("b/rush", b"newer"), &bin2, COMMIT, Some(&local)).unwrap();
+        let newer = install_copy(
+            &scratch.file("b/rush", b"newer"),
+            &bin2,
+            COMMIT,
+            Some(&local),
+        )
+        .unwrap();
         assert_eq!(
             fs::read(newer.with_extension("previous")).unwrap(),
             b"installed by the script"
@@ -451,7 +509,13 @@ mod tests {
     fn without_an_old_install_there_is_no_previous() {
         let scratch = Scratch::new("noprevious");
         let bin = scratch.bin();
-        let new = install_copy(&scratch.file("a/rush", b"new"), &bin, COMMIT, Some(&scratch.0.join("none"))).unwrap();
+        let new = install_copy(
+            &scratch.file("a/rush", b"new"),
+            &bin,
+            COMMIT,
+            Some(&scratch.0.join("none")),
+        )
+        .unwrap();
         assert!(!new.with_extension("previous").exists());
     }
 }
