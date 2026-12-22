@@ -42,6 +42,9 @@ pub fn default_control_socket_path() -> PathBuf {
 /// search of the same transport replaces it before it starts.
 pub type SearchDone = Box<dyn FnOnce(Option<Vec<SearchMatch>>) + Send>;
 
+/// Takes the text of [`SessionTransport::copy_between`].
+pub type CopyDone = Box<dyn FnOnce(String) + Send>;
+
 /// Abstract transport to a single running terminal session.
 ///
 /// Implementations must be `Send + Sync` and strictly free of GUI types so
@@ -87,6 +90,10 @@ pub trait SessionTransport: Send + Sync {
     /// Extracts text between two scrollback/screen positions (inclusive).
     fn text_between(&self, start: Position, end: Position) -> String;
 
+    /// [`Self::text_between`] for the thread that draws: `done` gets the text
+    /// before this returns, or later from another thread.
+    fn copy_between(&self, start: Position, end: Position, done: CopyDone);
+
     /// Returns `(exit_status, program_status)` for this session.
     fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>);
 
@@ -127,6 +134,14 @@ pub trait SessionTransport: Send + Sync {
 
     /// Returns the unwrapped logical line containing `line`, if available.
     fn logical_line(&self, line: usize) -> Option<LogicalLine>;
+
+    /// Says whether the window shows this session: only then is its screen
+    /// kept current where that costs something.
+    fn set_shown(&self, shown: bool);
+
+    /// False while the screen is one from before the session was hidden, and
+    /// changed since. A click must not act on it.
+    fn is_current(&self) -> bool;
 }
 
 /// In-process [`SessionTransport`] backed directly by a local [`Terminal`].
@@ -217,6 +232,10 @@ impl SessionTransport for InProcessTransport {
         self.terminal.text_between(start, end)
     }
 
+    fn copy_between(&self, start: Position, end: Position, done: CopyDone) {
+        done(self.terminal.text_between(start, end));
+    }
+
     fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
         (self.terminal.exit_status(), self.terminal.program_status())
     }
@@ -268,5 +287,11 @@ impl SessionTransport for InProcessTransport {
 
     fn logical_line(&self, line: usize) -> Option<LogicalLine> {
         self.terminal.logical_line(line)
+    }
+
+    fn set_shown(&self, _shown: bool) {}
+
+    fn is_current(&self) -> bool {
+        true
     }
 }

@@ -2,7 +2,7 @@
 //! of it, and the keyboard, pointer and clipboard that drive it.
 
 use crate::names::CLI;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -126,7 +126,8 @@ impl CommandActions {
                 let now = live.transport.snapshot();
                 let current = {
                     let shown = live.shown.borrow();
-                    shown.bang_blocks.get(index) == Some(expected.as_ref())
+                    live.transport.is_current()
+                        && shown.bang_blocks.get(index) == Some(expected.as_ref())
                         && links::still_shown(&now, &shown.snapshot, &expected)
                 };
                 if current {
@@ -208,6 +209,9 @@ struct Shown {
     /// Visible `! <cmd>` blocks in `snapshot`, cached across frames.
     bang_blocks: Vec<links::VisibleBangBlock>,
     bang_actions: Vec<OnceCell<CommandActions>>,
+    /// The pointer of a selection past the edge. The view scrolls later in a
+    /// tab of `rustermd`, and the selection then goes on to this place.
+    past_edge: Option<PointerInput>,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
 }
@@ -236,6 +240,7 @@ impl Shown {
             wheel: 0.,
             bang_actions: (0..bang_blocks.len()).map(|_| OnceCell::new()).collect(),
             bang_blocks,
+            past_edge: None,
             redraws: 0,
         }
     }
@@ -324,6 +329,9 @@ pub(crate) struct Live {
     open_failure: Arc<Mutex<OpenFailure>>,
     search_slot: Arc<Mutex<SearchSlot>>,
     waker: RefCell<Option<Waker>>,
+    /// Copies whose text has not arrived, and whether a paste waits for them.
+    copying: Arc<AtomicU32>,
+    paste_waits: Cell<bool>,
 }
 
 fn rgb(color: Color) -> (u8, u8, u8) {
@@ -483,6 +491,8 @@ impl Live {
             open_failure: Arc::default(),
             search_slot: Arc::default(),
             waker: RefCell::new(None),
+            copying: Arc::default(),
+            paste_waits: Cell::new(false),
         })
     }
 
@@ -543,6 +553,7 @@ impl Live {
     /// Says whether the window shows this session. A session that comes into
     /// view takes the output that arrived while it was hidden.
     pub fn set_visible(&self, visible: bool) {
+        self.transport.set_shown(visible);
         if !self.visible.swap(visible, Ordering::SeqCst) && visible {
             self.refresh();
         }
@@ -562,12 +573,6 @@ impl Live {
     /// Reads both exit status and OSC 7501 program status in one transport call.
     pub fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
         self.transport.program_status()
-    }
-
-    /// Updates cached folder and git branch (used when backed by `rustermd`).
-    pub fn update_location(&self, folder: PathBuf, branch: Option<String>) {
-        *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = folder;
-        *self.branch.lock().unwrap_or_else(PoisonError::into_inner) = branch;
     }
 
     #[cfg(test)]
@@ -740,6 +745,16 @@ impl Live {
         if !self.take_answer() && changed {
             self.shown.borrow_mut().redraw();
         }
+        let past_edge = self.shown.borrow_mut().past_edge.take();
+        if let Some(input) = past_edge.filter(|_| changed) {
+            self.extend_selection(input, false);
+        } else {
+            self.shown.borrow_mut().past_edge = past_edge;
+        }
+        if self.paste_waits.get() && self.copying.load(Ordering::SeqCst) == 0 {
+            self.paste_waits.set(false);
+            self.paste();
+        }
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, SearchSlot> {
@@ -755,6 +770,11 @@ impl Live {
         let mut shown = self.shown.borrow_mut();
         if Arc::ptr_eq(&snapshot, &shown.snapshot) {
             return false;
+        }
+        if snapshot.size != shown.snapshot.size {
+            // Its lines are wrapped at other places now.
+            shown.selection = None;
+            shown.gesture = None;
         }
         shown.snapshot = snapshot;
         if !shown.search_query.is_empty() {
@@ -1140,16 +1160,38 @@ impl Live {
             return;
         };
         let (start, end) = selection.ordered();
-        let text = self.transport.text_between(start, end);
-        if text.is_empty() {
-            return;
+        // Counted down when the text is there, or when nobody will bring it.
+        struct Copying(Arc<AtomicU32>, Option<Waker>);
+        impl Drop for Copying {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+                self.1.iter().for_each(|wake| wake());
+            }
         }
-        if let Err(error) = self.clipboard.set_text(&text) {
-            eprintln!("{CLI}: {error}");
-        }
+        self.copying.fetch_add(1, Ordering::SeqCst);
+        let copying = Copying(Arc::clone(&self.copying), self.waker.borrow().clone());
+        let clipboard = self.clipboard.clone();
+        self.transport.copy_between(
+            start,
+            end,
+            Box::new(move |text| {
+                let _copying = copying;
+                if text.is_empty() {
+                    return;
+                }
+                if let Err(error) = clipboard.set_text(&text) {
+                    eprintln!("{CLI}: {error}");
+                }
+            }),
+        );
     }
 
     pub fn paste(&self) {
+        if self.copying.load(Ordering::SeqCst) > 0 {
+            // The text of ⌘C is on its way, and ⌘V means that text.
+            self.paste_waits.set(true);
+            return;
+        }
         match self.clipboard.get_text() {
             // Refused before it is copied again: the terminal cannot take it.
             Ok(Some(text)) if text.len() > INPUT_LIMIT - PASTE_MARKS => {
@@ -1274,6 +1316,10 @@ impl Live {
         // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
         // even inside a TUI with mouse reporting enabled.
         if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
+            if !self.transport.is_current() {
+                self.focus();
+                return;
+            }
             let found =
                 links::detect_shown_at(self.transport.as_ref(), &screen, &self.folder(), pos);
             if let Some(target) = found {
@@ -1525,14 +1571,32 @@ impl Live {
         };
         if scroll_lines != 0 {
             self.transport.scroll(scroll_lines);
-            let snapshot = self.transport.snapshot();
-            let mut shown = self.shown.borrow_mut();
-            if !Arc::ptr_eq(&snapshot, &shown.snapshot) {
-                shown.snapshot = snapshot;
-                shown.redraw();
+            if self.take_snapshot() {
+                self.shown.borrow_mut().redraw();
             }
         }
+        // Set first: the size of the new screen can have ended the gesture.
+        let mut shown = self.shown.borrow_mut();
+        shown.gesture = Some(PointerGesture::Select {
+            mode,
+            anchor_span,
+            dragged: dragged || scroll_lines != 0,
+        });
+        shown.past_edge = (scroll_lines != 0).then_some(input);
+        drop(shown);
+        self.extend_selection(input, true);
+    }
 
+    /// Selects from the start of the drag to the pointer in the shown screen.
+    fn extend_selection(&self, input: PointerInput, moved: bool) {
+        let Some(PointerGesture::Select {
+            mode,
+            anchor_span,
+            dragged,
+        }) = self.shown.borrow().gesture
+        else {
+            return;
+        };
         let (snapshot, pos) = {
             let shown = self.shown.borrow();
             let (row, col) = cells::cell_at(
@@ -1553,7 +1617,7 @@ impl Live {
         };
         let next_selection = extend_span(anchor_span, head_span);
         let now_dragged =
-            dragged || mode != SelectionMode::Char || scroll_lines != 0 || pos != anchor_span.0;
+            dragged || (moved && (mode != SelectionMode::Char || pos != anchor_span.0));
         let mut shown = self.shown.borrow_mut();
         shown.gesture = Some(PointerGesture::Select {
             mode,
@@ -2959,6 +3023,9 @@ mod tests {
         fn text_between(&self, start: Position, end: Position) -> String {
             self.inner.text_between(start, end)
         }
+        fn copy_between(&self, start: Position, end: Position, done: crate::transport::CopyDone) {
+            self.inner.copy_between(start, end, done);
+        }
         fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
             self.inner.program_status()
         }
@@ -2994,6 +3061,12 @@ mod tests {
         }
         fn logical_line(&self, line: usize) -> Option<LogicalLine> {
             self.inner.logical_line(line)
+        }
+        fn set_shown(&self, shown: bool) {
+            self.inner.set_shown(shown);
+        }
+        fn is_current(&self) -> bool {
+            self.inner.is_current()
         }
     }
 

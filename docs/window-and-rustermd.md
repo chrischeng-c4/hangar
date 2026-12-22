@@ -56,11 +56,12 @@ A hidden tab gets no screens. When it is shown, the window draws its last known 
 |---|---|
 | Selection | Its positions count from the oldest line, not from the top of the view, so a late screen does not move it. A screen of another size drops the selection and the gesture. Today this happens in `fit`, before the new size is there. |
 | Drag over the edge | The view scrolls later. When the new screen arrives, the selection is extended to the last place of the pointer, without scrolling again. |
-| Copy | A selection inside the shown screen is copied from it at once. Text outside the view is asked for, and the clipboard is set when it arrives. |
+| Copy | The text is asked for in the background, and the clipboard is set when it arrives. A paste that comes in between waits for it. |
 | Word, line and link under the pointer | Read from the shown screen, which also holds the rows of a wrapped line outside the view. |
 | Mouse reports | Encoded with the mode and the cell of the screen that the user sees. |
 | Cursor, bracketed paste, key modes | From the newest screen in the window. A program that has just changed a mode gets a key in the old form until its screen arrives. This is so today between two wakes; a late `rustermd` makes the time longer. |
 | `! <cmd>` buttons | Run only what is still on the newest screen in the window. |
+| A tab that was hidden and printed since | Its old screen is shown until the current one arrives. Until then a press on a `! <cmd>` button and a `⌘+Click` do nothing, because the text may be gone. |
 | Search | The answer already comes from another thread. The jump to a match becomes a request with a later answer, and an answer for an older query is dropped. |
 
 ## Keys (second pull request)
@@ -75,8 +76,10 @@ Each tab has one queue for everything that changes it: keys, pastes, mouse repor
 
 - No answer yet: go on waiting on the same connection. It is not sent again.
 - The request could not be written completely: `rustermd` does not carry out a line without its end, so it is sent again on a new connection.
-- The connection ended after the request: it is not known whether it arrived. `rustermd` counts the writes of a tab (`user_input_seq`). The writer asks for the count on a new connection. Unchanged: it is sent again. Higher: it arrived.
-- When the count cannot be read, the write is not repeated and counts as failed. A key that is missing can be typed again; a command that ran twice cannot be taken back.
+- The connection ended after the request: it is not known whether it arrived. `rustermd` counts the writes of a tab (`user_input_seq`). The writer asks for the count on a new connection. Unchanged: it is sent again. Higher by exactly this write: it arrived. Anything else is not known, because another client, an older window or `rustermd` itself may have written too.
+- When it is not known whether it arrived, the write is not repeated and counts as failed. A key that is missing can be typed again; a command that ran twice cannot be taken back.
+
+**What the user sees while a write waits:** as today, the typed text does not appear, but the window goes on. When it has waited for more than a few seconds, Rusterm writes one line to its log. A hint in the window would need an approved design, so it is a separate issue and not part of 0.8.1.
 
 **Closing a tab** removes what is still in its queue, ends a write that waits, and then closes the tab in `rustermd`. **`rustermd` gone**: the queue fails, and further input is refused. A key does nothing then, and a control command answers `failed to write to terminal: …`, as today.
 
@@ -97,7 +100,8 @@ A command has up to three steps. The window thread finds the tab and checks the 
 |---|---|---|---|
 | `snapshot` | wake, showing a tab, scrolling, resizing, search, `! <cmd>` buttons | mirror | 1 |
 | `program_status` for exit, status, folder, branch, pid | wake, `tab list`, `tab status`, closing, parking, quit question, process list | mirror | 1 |
-| `text_between` | copy, double click, links | shown screen, otherwise asked for in the background | 1 |
+| `text_between` | copy | asked for in the background | 1 |
+| `text_between` | double click, links | the shown screen, which has the rest of a wrapped line | 1 |
 | `snapshot`, `program_status` when a tab is attached | start, new tab, reopen | the answer of the start or of the list has the state; the screen comes from the reader | 1 |
 | `search` | Find | in the background already | – |
 | `write_user`, `acknowledge_status` | keys, paste, mouse, buttons, resume | queue of the tab | 2 |

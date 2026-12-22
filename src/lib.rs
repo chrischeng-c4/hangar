@@ -98,6 +98,7 @@ mod tty;
 mod view;
 mod wake;
 pub mod window_args;
+mod window_transport;
 pub mod worktree_diff;
 
 use std::cell::{Cell, RefCell};
@@ -3612,7 +3613,7 @@ fn window(
                 }
                 return;
             }
-            woken_sessions.sync_remote_location(id);
+            woken_sessions.sync_claude(id);
             let path = live.folder();
             let branch = live.branch();
             // Most wakes are for output, and change nothing of the window.

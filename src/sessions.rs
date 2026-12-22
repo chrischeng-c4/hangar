@@ -19,13 +19,14 @@ use crate::claude_scan::{ScanLoop, ScanOutcome, Shells};
 use crate::claude_tab;
 use crate::control::ControlServer;
 use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
-use crate::daemon_client::{DaemonClient, DaemonSessionTransport, SubscriptionHandle};
+use crate::daemon_client::{DaemonClient, SubscriptionHandle};
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest};
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
 use crate::tab_id;
 use crate::transport::{self, SessionTransport};
+use crate::window_transport::{Readers, WindowTransport};
 use crate::{
     folder, git_head, look, shown_state, shown_summary, Launch, Program, Reading, Session, Status,
 };
@@ -134,6 +135,8 @@ impl Drop for Sessions {
 
 struct DaemonRuntime {
     client: Arc<DaemonClient>,
+    /// Keep what the window knows of the tabs current.
+    readers: Arc<Readers>,
     _subscription: SubscriptionHandle,
     daemon_pid: u32,
 }
@@ -200,26 +203,6 @@ pub(crate) struct Sessions {
     claude_scan: Option<ScanLoop>,
     /// The tabs of which nothing was known at their last sync.
     claude_unread: RefCell<HashSet<SessionId>>,
-    /// Set while the last question to `rustermd` failed because it is gone.
-    daemon_lost: Cell<bool>,
-}
-
-/// Whether an error means that `rustermd` is gone, and not one answer of it.
-fn daemon_gone(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{
-        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected, NotFound,
-        UnexpectedEof,
-    };
-    matches!(
-        error.kind(),
-        BrokenPipe
-            | ConnectionAborted
-            | ConnectionRefused
-            | ConnectionReset
-            | NotConnected
-            | NotFound
-            | UnexpectedEof
-    )
 }
 
 impl Sessions {
@@ -296,13 +279,22 @@ impl Sessions {
                 .ok()
                 .map(|h| h.daemon_pid)
                 .unwrap_or(0);
+            let read_woken = woken.clone();
+            let readers = Readers::start(&client, move |id| {
+                let _ = read_woken.send(id);
+            })
+            .ok()?;
+            let sub_readers = Arc::clone(&readers);
             let sub_woken = woken.clone();
             let sub_telemetry = telemetry.clone();
             let sub_notices = Arc::clone(&auto_nudge_notices);
             let sub = client
                 .subscribe(move |push| match push {
                     DaemonPush::Wake { session_id } => {
-                        let _ = sub_woken.send(session_id);
+                        // The window hears of it when the tab has been read.
+                        if !sub_readers.mark(session_id) {
+                            let _ = sub_woken.send(session_id);
+                        }
                     }
                     DaemonPush::Telemetry { snapshot } => {
                         let _ = sub_telemetry.send(*snapshot);
@@ -328,6 +320,7 @@ impl Sessions {
                 .ok()?;
             Some(DaemonRuntime {
                 client,
+                readers,
                 _subscription: sub,
                 daemon_pid,
             })
@@ -383,7 +376,6 @@ impl Sessions {
             auto_nudge_notices,
             claude_scan,
             claude_unread: RefCell::default(),
-            daemon_lost: Cell::new(false),
         }
     }
 
@@ -464,15 +456,20 @@ impl Sessions {
         let next = self.next.get().max(info.id + 1);
         self.next.set(next);
 
-        let transport: Arc<dyn SessionTransport> = Arc::new(DaemonSessionTransport::new(
-            Arc::clone(&daemon.client),
-            info.id,
+        let folder = Arc::new(Mutex::new(info.folder.clone()));
+        let branch = Arc::new(Mutex::new(info.branch.clone()));
+        let transport: Arc<dyn SessionTransport> = Arc::new(WindowTransport::attach(
+            &daemon.client,
+            &daemon.readers,
+            info,
+            Arc::clone(&folder),
+            Arc::clone(&branch),
         ));
         let live = Live::from_transport(
             info.id,
             Arc::new(AtomicBool::new(true)),
-            Arc::new(Mutex::new(info.folder.clone())),
-            Arc::new(Mutex::new(info.branch.clone())),
+            folder,
+            branch,
             transport,
             self.clipboard.clone(),
         );
@@ -518,20 +515,11 @@ impl Sessions {
         session
     }
 
-    /// Syncs remote folder/branch metadata for a daemon-backed session on wake.
-    pub fn sync_remote_location(&self, id: SessionId) {
-        let Some(daemon) = &self.daemon else {
+    /// Has the Claude session of a daemon-backed tab looked for on a wake. Its
+    /// folder, branch and state are current already.
+    pub fn sync_claude(&self, id: SessionId) {
+        if self.daemon.is_none() || self.live(id).is_none() {
             return;
-        };
-        let Some(live) = self.live(id) else {
-            return;
-        };
-        match daemon.client.program_status(id) {
-            Ok(reply) => {
-                self.daemon_lost.set(false);
-                live.update_location(reply.folder, reply.branch);
-            }
-            Err(error) => self.daemon_lost.set(daemon_gone(&error)),
         }
         // Output and status of the tab are the moments its Claude session changes.
         if let Some(scan) = &self.claude_scan {
@@ -963,7 +951,8 @@ impl Sessions {
     /// Whether the daemon could not be asked lately. While it is so, the
     /// window keeps the Claude ids of its tabs: the shells end with the daemon.
     pub fn daemon_unreachable(&self) -> bool {
-        self.daemon_lost.get()
+        let lost = |daemon: &DaemonRuntime| daemon.readers.lost();
+        self.daemon.as_ref().is_some_and(lost)
             || self
                 .claude_scan
                 .as_ref()
@@ -1580,7 +1569,7 @@ mod tests {
     ) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            sessions.sync_remote_location(id);
+            sessions.sync_claude(id);
             let got = sessions.live(id).and_then(|live| live.claude_session());
             if got == want {
                 return true;
@@ -1824,7 +1813,7 @@ mod tests {
                 // Several passes and wakes later, the id is still there.
                 let until = Instant::now() + Duration::from_millis(2500);
                 while Instant::now() < until {
-                    sessions.sync_remote_location(id);
+                    sessions.sync_claude(id);
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 assert!(

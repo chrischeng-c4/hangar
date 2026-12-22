@@ -33,9 +33,11 @@ use crate::terminal::{
     Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
     ProgramStatus, Prompt, SearchMatch, Size, Snapshot,
 };
-use crate::transport::{SearchDone, SessionTransport};
+use crate::transport::{CopyDone, SearchDone, SessionTransport};
 
 pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most connections that are kept while no request uses them.
+const IDLE_CONNECTIONS: usize = 4;
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
 
@@ -353,7 +355,9 @@ fn note_request(request: &DaemonRequest) {
 /// Thread-safe client connected to a `rustermd` PTY daemon over UDS.
 pub struct DaemonClient {
     socket_path: PathBuf,
-    conn: Mutex<RpcConn>,
+    /// Connections that no request uses now. Each request has one for itself,
+    /// so no thread waits for the answer to another.
+    idle: Mutex<Vec<RpcConn>>,
     /// It was said in the log that this `rustermd` misses a request.
     unsupported_noted: AtomicBool,
     search_failure_noted: AtomicBool,
@@ -367,7 +371,7 @@ impl DaemonClient {
         let conn = RpcConn::connect(&socket_path)?;
         let client = Self {
             socket_path,
-            conn: Mutex::new(conn),
+            idle: Mutex::new(vec![conn]),
             unsupported_noted: AtomicBool::new(false),
             search_failure_noted: AtomicBool::new(false),
         };
@@ -386,10 +390,10 @@ impl DaemonClient {
     /// an upgraded CLI can still manage the previous daemon.
     pub fn connect_any_version(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref().to_path_buf();
-        let conn = Mutex::new(RpcConn::connect(&socket_path)?);
+        let conn = RpcConn::connect(&socket_path)?;
         Ok(Self {
             socket_path,
-            conn,
+            idle: Mutex::new(vec![conn]),
             unsupported_noted: AtomicBool::new(false),
             search_failure_noted: AtomicBool::new(false),
         })
@@ -458,32 +462,49 @@ impl DaemonClient {
 
     fn request(&self, req: DaemonRequest) -> io::Result<DaemonResponse> {
         note_request(&req);
-        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        match conn.call(&req) {
-            Ok(resp) => Ok(resp),
-            Err(first_err) => {
-                // Retry once on transient broken-pipe / reconnect, except for what
-                // may have arrived the first time: Shutdown, a line for the shell
-                // and a pipeline action. A greeting is not repeated either:
-                // the window tries the whole connection again itself.
-                if matches!(
-                    req,
-                    DaemonRequest::Hello { .. }
-                        | DaemonRequest::Shutdown
-                        | DaemonRequest::TypeAtPrompt { .. }
-                        | DaemonRequest::Pipeline { .. }
-                ) {
-                    return Err(first_err);
-                }
-                if let Ok(mut fresh) = RpcConn::connect(&self.socket_path) {
-                    let result = fresh.call(&req);
-                    *conn = fresh;
-                    result
-                } else {
-                    Err(first_err)
-                }
-            }
+        let idle = self.idle().pop();
+        let first = match idle {
+            Some(conn) => self.call_on(conn, &req),
+            None => RpcConn::connect(&self.socket_path).and_then(|conn| self.call_on(conn, &req)),
+        };
+        let first_err = match first {
+            Ok(resp) => return Ok(resp),
+            Err(err) => err,
+        };
+        // The others are as old as the one that failed.
+        self.idle().clear();
+        // Retry once on transient broken-pipe / reconnect, except for what
+        // may have arrived the first time: Shutdown, a line for the shell
+        // and a pipeline action. A greeting is not repeated either:
+        // the window tries the whole connection again itself.
+        if matches!(
+            req,
+            DaemonRequest::Hello { .. }
+                | DaemonRequest::Shutdown
+                | DaemonRequest::TypeAtPrompt { .. }
+                | DaemonRequest::Pipeline { .. }
+        ) {
+            return Err(first_err);
         }
+        match RpcConn::connect(&self.socket_path) {
+            Ok(fresh) => self.call_on(fresh, &req),
+            Err(_) => Err(first_err),
+        }
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<RpcConn>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks on `conn` and keeps it for the next request. One that failed is
+    /// closed: a late answer on it could be taken for the next one.
+    fn call_on(&self, mut conn: RpcConn, req: &DaemonRequest) -> io::Result<DaemonResponse> {
+        let resp = conn.call(req)?;
+        let mut idle = self.idle();
+        if idle.len() < IDLE_CONNECTIONS {
+            idle.push(conn);
+        }
+        Ok(resp)
     }
 
     pub fn hello(&self, client_protocol: u32) -> io::Result<HelloInfo> {
@@ -951,13 +972,24 @@ fn expect_prompt(response: DaemonResponse) -> io::Result<Prompt> {
     }
 }
 
+/// A blank screen, for a tab that was never read. It has its cells: the window
+/// draws it like any other.
 fn empty_snapshot() -> Snapshot {
+    let size = Size {
+        columns: 80,
+        rows: 24,
+    };
+    let blank = Cell {
+        character: ' ',
+        extra: None,
+        foreground: Color::Default,
+        background: Color::Default,
+        flags: CellFlags::default(),
+    };
+    let count = usize::from(size.columns) * usize::from(size.rows);
     Snapshot {
-        size: Size {
-            columns: 80,
-            rows: 24,
-        },
-        cells: Vec::new().into(),
+        size,
+        cells: vec![blank; count].into(),
         cursor: None,
         cursor_cell: None,
         title: None,
@@ -1031,6 +1063,23 @@ impl DaemonSessionTransport {
         }
     }
 
+    /// A tab about which nothing is asked yet.
+    pub(crate) fn unread(client: Arc<DaemonClient>, id: SessionId, pid: Option<u32>) -> Self {
+        Self {
+            client,
+            id,
+            cached_snapshot: Mutex::new(Arc::new(empty_snapshot())),
+            cached_pid: Mutex::new(pid),
+            searches: Arc::default(),
+        }
+    }
+
+    /// The screen of the last [`SessionTransport::snapshot`].
+    pub(crate) fn last_screen(&self) -> Arc<Snapshot> {
+        let cached = self.cached_snapshot.lock();
+        Arc::clone(&cached.unwrap_or_else(PoisonError::into_inner))
+    }
+
     pub fn session_id(&self) -> SessionId {
         self.id
     }
@@ -1089,6 +1138,10 @@ impl SessionTransport for DaemonSessionTransport {
         self.client
             .text_between(self.id, start, end)
             .unwrap_or_default()
+    }
+
+    fn copy_between(&self, start: Position, end: Position, done: CopyDone) {
+        done(self.text_between(start, end));
     }
 
     fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
@@ -1160,46 +1213,90 @@ impl SessionTransport for DaemonSessionTransport {
     /// is already running needs no new request. `None` for a line that is
     /// not in view.
     fn logical_line(&self, line: usize) -> Option<LogicalLine> {
-        let snapshot = Arc::clone(
-            &self
-                .cached_snapshot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        let top = snapshot.history.checked_sub(snapshot.scroll_offset)?;
-        let row = u16::try_from(line.checked_sub(top)?).ok()?;
-        if row >= snapshot.size.rows || snapshot.size.columns == 0 {
-            return None;
-        }
-        let mut first = row;
-        while first > 0 && snapshot.row_wrapped(first - 1) {
-            first -= 1;
-        }
-        let mut last = row;
-        while last + 1 < snapshot.size.rows && snapshot.row_wrapped(last) {
-            last += 1;
-        }
-        let mut logical = LogicalLine {
-            start_line: top + usize::from(first),
-            end_line: top + usize::from(last),
-            text: String::new(),
-            cells: Vec::new(),
-        };
-        if first == 0 && top > 0 {
-            let before = self.text_above(&snapshot, top)?;
-            push_unseen(&mut logical, &before, top - 1);
-        }
-        for row in first..=last {
-            push_row(&mut logical, &snapshot, row, top + usize::from(row));
-        }
-        let below = top + usize::from(snapshot.size.rows);
-        let total = snapshot.history + usize::from(snapshot.size.rows);
-        if snapshot.row_wrapped(last) && below < total {
-            let after = self.text_below(&snapshot, below, total)?;
-            push_unseen(&mut logical, &after, below);
-        }
-        Some(logical)
+        let snapshot = self.last_screen();
+        line_with(
+            &snapshot,
+            line,
+            |top| self.text_above(&snapshot, top),
+            |below, total| self.text_below(&snapshot, below, total),
+        )
     }
+
+    fn set_shown(&self, _shown: bool) {}
+
+    fn is_current(&self) -> bool {
+        true
+    }
+}
+
+/// The line of a screen, as [`SessionTransport::logical_line`]. The rows of it
+/// that are outside the view come with the screen.
+pub(crate) fn line_in(snapshot: &Snapshot, line: usize) -> Option<LogicalLine> {
+    let columns = usize::from(snapshot.size.columns).max(1);
+    let text = |rows: &mut dyn Iterator<Item = &[Cell]>| {
+        let mut text = String::new();
+        for cell in rows.flatten().filter(|cell| cell.character != '\0') {
+            text.push(cell.character);
+            text.push_str(cell.extra.as_deref().unwrap_or_default());
+        }
+        text
+    };
+    let wraps = |row: &&[Cell]| {
+        row.last()
+            .is_some_and(|cell| cell.flags.contains(CellFlags::WRAPLINE))
+    };
+    line_with(
+        snapshot,
+        line,
+        |_| (!snapshot.above_cut).then(|| text(&mut snapshot.above.chunks(columns))),
+        |_, _| {
+            let rows = || snapshot.below.chunks(columns);
+            // The rest of the line, and not the row after it.
+            let count = rows().take_while(wraps).count() + 1;
+            Some(text(&mut rows().take(count)).trim_end().to_owned())
+        },
+    )
+}
+
+/// `above` gets the top line of the view, and `below` the first line under it
+/// and the number of all lines.
+fn line_with(
+    snapshot: &Snapshot,
+    line: usize,
+    above: impl Fn(usize) -> Option<String>,
+    below_view: impl Fn(usize, usize) -> Option<String>,
+) -> Option<LogicalLine> {
+    let top = snapshot.history.checked_sub(snapshot.scroll_offset)?;
+    let row = u16::try_from(line.checked_sub(top)?).ok()?;
+    if row >= snapshot.size.rows || snapshot.size.columns == 0 {
+        return None;
+    }
+    let mut first = row;
+    while first > 0 && snapshot.row_wrapped(first - 1) {
+        first -= 1;
+    }
+    let mut last = row;
+    while last + 1 < snapshot.size.rows && snapshot.row_wrapped(last) {
+        last += 1;
+    }
+    let mut logical = LogicalLine {
+        start_line: top + usize::from(first),
+        end_line: top + usize::from(last),
+        text: String::new(),
+        cells: Vec::new(),
+    };
+    if first == 0 && top > 0 {
+        push_unseen(&mut logical, &above(top)?, top - 1);
+    }
+    for row in first..=last {
+        push_row(&mut logical, snapshot, row, top + usize::from(row));
+    }
+    let below = top + usize::from(snapshot.size.rows);
+    let total = snapshot.history + usize::from(snapshot.size.rows);
+    if snapshot.row_wrapped(last) && below < total {
+        push_unseen(&mut logical, &below_view(below, total)?, below);
+    }
+    Some(logical)
 }
 
 /// The most rows of one wrapped line that are read outside the view.
