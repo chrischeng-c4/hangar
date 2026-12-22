@@ -112,10 +112,10 @@ The screens were ported from the Stitch project `projects/1243902359836146073`. 
   - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Auto-ask-main (ported from Stitch screen `8aa7466daae548b5a076f6df17113f1a`)
   - Exported previews: `design/auto-ask-main-window.html`, `design/auto-ask-main-window.png`
 - **App Settings Dialog — Global `Feature flags` List (`Off | On`, `⌘,`)**:
-  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-App-settings (ported from Stitch screen `050e7fceadef428a8b91bb43dd44de2a`)
+  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-App-settings-claude-skills (the first one, `Dialogs-App-settings`, ported from Stitch screen `050e7fceadef428a8b91bb43dd44de2a`, is on Archive since #203)
   - Exported previews: `design/app-settings-dialog.html`, `design/app-settings-dialog.png`
 - **Workspace Settings Dialog — Workspace `Feature flags` List (`Inherit | On | Off`)**:
-  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Workspace-settings (ported from Stitch screen `95f8731edfc7459c9c02e9f2eb6e8ddb`)
+  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Workspace-worktree-location (the first one, `Dialogs-Workspace-settings`, ported from Stitch screen `95f8731edfc7459c9c02e9f2eb6e8ddb`, is on Archive since 2026-12-22)
   - Exported previews: `design/workspace-settings-auto-nudge.html`, `design/workspace-settings-auto-nudge.png`
 - **Tab Settings Dialog — Session Title + Tab `Feature flags` List (`Inherit | On | Off`)**:
   - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Tab-settings (ported from Stitch screen `46a99edcc08c43b6a79539a6b09f7a21`)

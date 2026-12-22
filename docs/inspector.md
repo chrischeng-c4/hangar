@@ -63,7 +63,7 @@ A shell tab changes to the agent content when an agent starts in it (#63, criter
 | **waiting** | Agent blocked: `State::Blocked` in `src/terminal/status.rs:34` becomes `Status::Waiting`. Block kind `Permission`, `Question` or `Auth` (`BlockKind`, `src/terminal/status.rs:52`) | Amber status line: `Waiting for permission`, `Waiting for reply` (question) or `Waiting for sign-in`, with elapsed time | `Main-status-line`, `Main-inspector` | Today, with elapsed time. The label for `Auth` is `Waiting for sign-in` (section 9) |
 | **running** | `State::Working` becomes `Status::Running` | Status line "Running", with elapsed time | `Main-status-line` | Today, with elapsed time |
 | **done** | `State::Done` becomes `Status::Done` | Status line "Done", with elapsed time | `Main-status-line` | Today, with elapsed time |
-| **failed** | `State::Error` becomes `Status::Failed` | Red label with the task message | `Main-status-line`, `Main-agents-failed`, `Shell/Failed-agent` (title "Failed agent state") | Today. Inspector content of these two artboards not checked line by line |
+| **failed** | `State::Error` becomes `Status::Failed` | Red label with the task message | `Main-status-line`, `Main-agents-failed` (now on Archive), `Shell/Failed-agent` (title "Failed agent state") | Today. Inspector content of these two artboards not checked line by line |
 | **idle** | `State::Idle` becomes `Status::Idle` | Status line "Idle", no elapsed time | `Main-status-line` | Today for the state |
 | **no report** | The tab has no OSC 7501 report. Decided: no status line and no invented state. The panel shows the shell content, and a process that ended is shown by the terminal area as today | No status line | `Main-status-line` (state 8) | **Change**: today `shown_state` (`src/lib.rs:165`) gives `Status::Idle`, or `Status::Done` after a successful exit. The code must stop that |
 | **narrow window** | Decided: the terminal would get fewer than 60 columns at the current font size. The panel hides and the terminal keeps the width. No fixed window width is used. At 1280 px with the default font the panel is visible | Panel hidden. Context row with path, branch and the Inspector button, which is shown as not available | `Main-narrow` | Hiding **today** (`MIN_COLUMNS` = 60, `src/inspector.rs:45`). The button state: not checked |
@@ -485,7 +485,7 @@ Existing artboards used by this document:
 
 - Overview of the approved panel: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-inspector (port of Stitch screen `08027c0193664472bbdcceb4a710eb7c`)
 - Failed agent: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Failed-agent
-- Failed agent in the main window: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-agents-failed
+- Failed agent in the main window, on Archive since 2026-12-22 (#191): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-agents-failed
 - Shell fallback notice: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-fallback
 - Shell failed to start: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-failed
 - Shell exited: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-exited

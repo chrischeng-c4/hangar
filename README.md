@@ -87,7 +87,7 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
   全部都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=rusterm`；
-  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.7.1`），
+  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.8.0`），
   `LC_TERMINAL=rusterm` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
   每個分頁有 `RUSTERM_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
   重新連上 `rustermd`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
@@ -282,7 +282,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | **浮動 `▷`／`❐` 按鈕** | 只在 `! <cmd>` 指令建議右側顯示。滑鼠移到執行（`▷`）或複製（`❐`）按鈕時，整條指令連同續行會淡淡反白，移開就恢復。按住期間若指令或位置變動，放開時會取消點擊。操作後焦點留在終端機。已送出、執行中及排隊中的指令列不顯示按鈕。 |
 | **雙指捏合** | 動態調整終端機字體大小（`9.0`–`28.0` px） |
 
-設計稿在 Claude Design 畫布「Rusterm Design」：https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main （匯出檔為 `design/main-window.html`，截圖 `design/main-window.png`）。此畫面移植自 Stitch 專案「Hangar Design」（`projects/1243902359836146073`），該專案只作參考，不再更新。
+設計稿在 Claude Design 畫布「Rusterm Design」：https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-inspector （匯出檔為 `design/main-window.html`，截圖 `design/main-window.png`）。此畫面移植自 Stitch 專案「Hangar Design」（`projects/1243902359836146073`），該專案只作參考，不再更新。
 
 ## 字型
 
