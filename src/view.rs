@@ -1278,7 +1278,7 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     let unpinned_count = count.saturating_sub(pinned_count);
     let mut children = vec![pad(2.)];
     if pinned_count > 0 {
-        children.push(pinned_tab_strip(workspace, pinned_count, state, ui));
+        children.push(pinned_tab_strip(app, workspace, pinned_count, state, ui));
         if unpinned_count > 0 {
             children.push(pinned_divider());
         }
@@ -1317,7 +1317,13 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
 }
 
 /// Pinned tabs fixed to the left of `#tabs`, outside the horizontal scroll container.
-fn pinned_tab_strip(workspace: &Workspace, pinned_count: usize, state: Shared, ui: &Ui) -> V {
+fn pinned_tab_strip(
+    app: &Rusterm,
+    workspace: &Workspace,
+    pinned_count: usize,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let tabs = workspace
         .sessions
         .iter()
@@ -1325,7 +1331,7 @@ fn pinned_tab_strip(workspace: &Workspace, pinned_count: usize, state: Shared, u
         .take(pinned_count)
         .map(|(index, session)| {
             let selected = index == workspace.selected;
-            tab(index, session, selected, state, ui)
+            tab(app, index, session, selected, state, ui)
         });
     let node = Node::new(Role::TabList, "Pinned sessions")
         .id("pinned-tabs")
@@ -1365,7 +1371,7 @@ fn tab_strip(
         .skip(pinned_count)
         .map(|(index, session)| {
             let selected = index == workspace.selected;
-            tab(index, session, selected, state, ui)
+            tab(app, index, session, selected, state, ui)
         });
     let row = Style::row().height(Length::Px(TAB_HEIGHT)).gap(GAP);
     let (left, right) = app.strip_fade;
@@ -1752,7 +1758,14 @@ fn title_max(name: &str, max_cols: usize) -> String {
     name.to_owned()
 }
 
-fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
+fn tab(
+    app: &Rusterm,
+    index: usize,
+    session: &Session,
+    selected: bool,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
     let (agent_sym, agent_color) = agent_look(session.program);
     let display = session.display_name();
@@ -1796,6 +1809,7 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
         .children([pad(6.), medium("Failed", 11., ERROR), pad(6.)]);
         parts.push(badge);
     }
+    parts.extend(crate::context_view::chip(app, index, session));
     let mut style = Style::row()
         .height(Length::Px(TAB_HEIGHT))
         .radius(8.)
