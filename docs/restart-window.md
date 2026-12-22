@@ -225,3 +225,20 @@ The update check runs the installed program only after no staging file is left a
 A saved state can hold one Claude session id in two tabs (an older Hangar could save a wrong one). Only one of them resumes it. In this order: a tab whose shell still runs; a tab that was not still resuming; the first in the window (profile, workspace, tab). Names are not used: the window does not know the name of a conversation before it resumed, so a saved name cannot say which tab is right. The others start a plain shell and keep name and pin, without the id; the reason is logged. The same holds for a reopened closed tab whose conversation an open tab holds. A stop names the tabs that would not get theirs, and so does the upgrade screen.
 
 A resuming tab does not stop being one because the user works in its shell: see #125.
+
+## Resume a tab when it is first shown (#217, proposed, not built)
+
+Artboards, waiting for approval: [tab strip, tab list and sidebar](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-resume-tab-list), [the first look](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-resume-first-look), [tabs that start at once, and the CLI](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-resume-at-once-cli).
+
+- At the start, only the shown tab and the pinned tabs start. A tab that still runs in `rustermd` is attached as today. Every other Claude tab is **not started**: it keeps its name, folder, branch, pin and conversation id.
+- Such a tab has a moon icon and a dimmer name, is named `Not started` for screen readers and in `tab list`, and counts in no status of the sidebar.
+- Showing it starts it once. The terminal area says `Starting this tab…` until the shell has written its first screen. The context row does not change.
+- The resume checks (a conversation that may still run, one that another tab has) are made when the tab starts.
+- It has no session number yet (`#-` in `tab list`), so its name addresses it. Today a target by name matches only tabs that run; this has to change.
+- `tab focus` starts it, `tab close` does not, and `tab read` answers `tab '<name>' has not started`. `msg send @all` skips such tabs and says how many. No Auto-Ask.
+
+Open, for the owner:
+
+- **Text or a message for one such tab.** Proposal A: it starts the tab, and Rusterm holds the text until Claude reports that it is ready. It is never typed into the shell. After 60 s without that report it is dropped and recorded as failed. The command answers at once, because a control request has 15 s. Alternative B: a clear error and nothing starts. #217 writes as a known cost that such a tab gets no messages, which is B. A changes that.
+
+To settle before the code: what counts as "ready" for Claude, and whether many pinned tabs start in small groups (to measure with a stand-in for `claude`).
