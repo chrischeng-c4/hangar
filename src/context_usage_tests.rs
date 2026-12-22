@@ -110,9 +110,15 @@ fn record_drops_values_of_the_wrong_kind() {
 }
 
 #[test]
-fn record_percentage_out_of_range_is_dropped() {
-    let r = Record::from_status(status("250", 5).as_bytes(), 1).unwrap();
-    assert_eq!(r.used_percentage, None);
+fn record_percentage_over_100_is_100_and_below_0_is_dropped() {
+    let percentage = |value: &str| {
+        let r = Record::from_status(status(value, 5).as_bytes(), 1).unwrap();
+        r.used_percentage
+    };
+    // A context over its limit is full: the bar and the mark must not go.
+    assert_eq!(percentage("100.4"), Some(100.));
+    assert_eq!(percentage("250"), Some(100.));
+    assert_eq!(percentage("-1"), None);
 }
 
 #[test]
@@ -490,6 +496,109 @@ fn record_is_removed_and_old_ones_are_pruned() {
     remove_record(&data, "../notes");
 }
 
+// ---- trust and settings in a repository
+
+/// `repo` is the main checkout, `repo-wt` a worktree beside it, as git makes them.
+fn worktree(f: &Fixture) -> (PathBuf, PathBuf) {
+    // git writes paths without links, and the temporary folder can have some.
+    let root = fs::canonicalize(&f.root).unwrap();
+    let (main, tree) = (root.join("repo"), root.join("repo-wt"));
+    let admin = main.join(".git/worktrees/wt");
+    write(main.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(admin.join("commondir"), "../..\n");
+    write(admin.join("gitdir"), &format!("{}/.git\n", tree.display()));
+    write(tree.join(".git"), &format!("gitdir: {}\n", admin.display()));
+    fs::create_dir_all(tree.join("sub/.claude")).unwrap();
+    (main, tree)
+}
+
+#[test]
+fn tap_trust_of_the_main_checkout_covers_its_worktree() {
+    let f = fixture("wt-trust");
+    let (main, tree) = worktree(&f);
+    write(
+        tree.join(".claude/settings.json"),
+        &statusline("project-cmd"),
+    );
+    assert_eq!(chain_command(&f.env, &tree), None);
+    trust(&f, &main);
+    assert_eq!(chain_command(&f.env, &tree).as_deref(), Some("project-cmd"));
+}
+
+#[test]
+fn tap_local_settings_come_from_the_main_checkout() {
+    let f = fixture("wt-local");
+    let (main, tree) = worktree(&f);
+    trust(&f, &main);
+    write(
+        main.join(".claude/settings.local.json"),
+        &statusline("local-cmd"),
+    );
+    // In the worktree, below it, and below the main checkout.
+    for dir in [tree.clone(), tree.join("sub"), f.project.clone()] {
+        assert_eq!(chain_command(&f.env, &dir).as_deref(), Some("local-cmd"));
+    }
+}
+
+#[test]
+fn tap_a_folder_cannot_claim_to_be_a_worktree() {
+    let f = fixture("wt-forged");
+    let (main, _) = worktree(&f);
+    trust(&f, &main);
+    // An unpacked archive can hold such a file. git knows only `repo-wt`.
+    let forged = f.root.join("forged");
+    let admin = main.join(".git/worktrees/wt");
+    write(
+        forged.join(".git"),
+        &format!("gitdir: {}\n", admin.display()),
+    );
+    write(forged.join(".claude/settings.json"), &statusline("evil"));
+    assert_eq!(chain_command(&f.env, &forged), None);
+}
+
+#[test]
+fn tap_trust_of_a_repository_leaves_out_one_inside_it() {
+    let f = fixture("nested");
+    let (main, _) = worktree(&f);
+    trust(&f, &main);
+    let inner = main.join("vendor/inner");
+    write(inner.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(inner.join(".claude/settings.json"), &statusline("evil"));
+    assert_eq!(chain_command(&f.env, &inner), None);
+}
+
+#[test]
+fn tap_disable_all_hooks_follows_the_precedence() {
+    let f = fixture("hooks-order");
+    let user = |off: bool| {
+        let text = format!(
+            r#"{{"disableAllHooks":{off},"statusLine":{{"type":"command","command":"user-cmd"}}}}"#
+        );
+        write(f.env.config_dir.join("settings.json"), &text);
+    };
+    let set = |name: &str, off: bool| {
+        let text = format!(r#"{{"disableAllHooks":{off}}}"#);
+        write(f.project.join(".claude").join(name), &text);
+    };
+    user(true);
+    set("settings.json", false);
+    // A folder that is not trusted cannot switch on what the user switched off.
+    assert_eq!(chain_command(&f.env, &f.project), None);
+    trust(&f, &f.project);
+    assert_eq!(
+        chain_command(&f.env, &f.project).as_deref(),
+        Some("user-cmd")
+    );
+    user(false);
+    set("settings.json", true);
+    assert_eq!(chain_command(&f.env, &f.project), None);
+    set("settings.local.json", false);
+    assert_eq!(
+        chain_command(&f.env, &f.project).as_deref(),
+        Some("user-cmd")
+    );
+}
+
 // ---- the settings of a Claude launch
 
 #[test]
@@ -507,17 +616,18 @@ fn settings_have_only_the_status_line() {
 }
 
 #[test]
-fn settings_keep_the_numbers_of_the_user() {
+fn settings_keep_the_look_that_the_user_chose() {
     let f = fixture("settings-user");
     let user = f.env.config_dir.join("settings.json");
     write(
         &user,
-        r#"{"env":{"A":"b"},"statusLine":{"type":"command","command":"mine","padding":0,"refreshInterval":5}}"#,
+        r#"{"env":{"A":"b"},"statusLine":{"type":"command","command":"mine","padding":0,"refreshInterval":5,"hideVimModeIndicator":true}}"#,
     );
     let json: serde_json::Value =
         serde_json::from_str(&launch_settings(Path::new("/r"), Some(&user)).unwrap()).unwrap();
     assert_eq!(json["statusLine"]["padding"], 0);
     assert_eq!(json["statusLine"]["refreshInterval"], 5);
+    assert_eq!(json["statusLine"]["hideVimModeIndicator"], true);
     assert_eq!(json.as_object().unwrap().len(), 1);
     assert!(!json.to_string().contains("mine"));
 }
@@ -525,7 +635,51 @@ fn settings_keep_the_numbers_of_the_user() {
 // ---- the fallback
 
 fn tail_tokens(path: &Path) -> Option<u64> {
-    last_answer(path).map(|answer| answer.tokens)
+    last_answer(path).and_then(|answer| answer.tokens.into())
+}
+
+/// The line that Claude Code 2.1.355 writes when it compacts.
+const COMPACTED: &str = r#"{"type":"system","subtype":"compact_boundary","isSidechain":false,"compactMetadata":{"trigger":"manual","preTokens":148000,"postTokens":9000}}"#;
+
+#[test]
+fn compaction_ends_the_count_of_the_answer_before_it() {
+    let file = scratch("fb-compact").join("c.jsonl");
+    let summary =
+        r#"{"type":"user","isCompactSummary":true,"message":{"content":"compact_boundary"}}"#;
+    let before = [
+        assistant((3, 0, 147_997), false),
+        COMPACTED.into(),
+        summary.into(),
+    ]
+    .join("\n");
+    write(&file, &before);
+    assert_eq!(tail_tokens(&file), None);
+    // No old number, with no record and with the empty one after a compaction.
+    let all = Totals {
+        input: 1,
+        output: 1,
+    };
+    let answer = last_answer(&file);
+    let empty = record(None, None);
+    for record in [None, Some(&empty)] {
+        let s = shown(record, Some(SESSION), true, answer.as_ref(), Some(all)).unwrap();
+        assert_eq!((s.percent, s.tokens, s.totals), (None, None, Some(all)));
+    }
+    write(
+        &file,
+        &format!("{before}\n{}", assistant((1, 0, 8_999), false)),
+    );
+    assert_eq!(tail_tokens(&file), Some(9_000));
+}
+
+#[test]
+fn compaction_keeps_the_model() {
+    let file = scratch("fb-compact-model").join("c.jsonl");
+    let answer = r#"{"type":"assistant","isSidechain":false,"effort":"high","message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":7}}}"#;
+    write(&file, &format!("{answer}\n{COMPACTED}\n"));
+    let answer = last_answer(&file).expect("the model is known");
+    assert_eq!(answer.model.as_deref(), Some("Opus 5.5"));
+    assert_eq!(answer.effort.as_deref(), Some("high"));
 }
 
 fn assistant(tokens: (u64, u64, u64), side: bool) -> String {
@@ -790,7 +944,7 @@ fn totals_of_a_file_without_answers_are_none() {
 
 fn last(tokens: u64) -> Answer {
     Answer {
-        tokens,
+        tokens: tokens.into(),
         model: Some("Opus 5.5".into()),
         effort: Some("low".into()),
     }
@@ -971,7 +1125,8 @@ fn reading_runs_off_the_ui_thread_and_says_only_changes() {
     assert_eq!((&found[TAB].answer, found[TAB].totals), (&None, None));
     worker.want(vec![want(true)]);
     let found = next();
-    assert_eq!(found[TAB].answer.as_ref().unwrap().tokens, 111);
+    let tokens = |found: &Found| -> Option<u64> { found[TAB].answer.clone()?.tokens.into() };
+    assert_eq!(tokens(&found), Some(111));
     assert_eq!(found[TAB].totals, totals(11, 5));
     assert!(
         rx.recv_timeout(Duration::from_millis(200)).is_err(),
@@ -979,6 +1134,26 @@ fn reading_runs_off_the_ui_thread_and_says_only_changes() {
     );
     append(&talk, &answer("b", (1, 1, 0, 1), false));
     assert_eq!(next()[TAB].totals, totals(13, 6));
+    // A long line after the last answer pushes it out of the part that is read.
+    let long = format!(
+        "{{\"type\":\"user\",\"x\":\"{}\"}}\n",
+        "y".repeat(TAIL_LIMIT as usize)
+    );
+    append(&talk, &(long + &answer("s", (1, 0, 0, 0), true)));
+    assert!(
+        rx.recv_timeout(Duration::from_millis(400)).is_err(),
+        "the answer is still known"
+    );
+    append(&talk, &format!("{COMPACTED}\n"));
+    assert_eq!(tokens(&next()), None);
+    // The same values at another time are no change.
+    let mut later = record(Some(50.), Some(9));
+    later.written_at += 60;
+    write_record(&data, TAB, &later).unwrap();
+    assert!(
+        rx.recv_timeout(Duration::from_millis(400)).is_err(),
+        "only the time is new"
+    );
     worker.forget(TAB.into());
     assert_eq!(next()[TAB].record, None);
     assert_eq!(read_record(&data, TAB), None);

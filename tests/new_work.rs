@@ -455,6 +455,32 @@ fn the_brief_is_added_once_and_can_be_turned_off() {
     assert_eq!(off.args(), ["--name=ws:fix"]);
 }
 
+/// Rush passes the settings to a `claude` that it runs. It does not run this one.
+#[test]
+fn the_settings_of_the_tab_reach_claude() {
+    let world = World::new();
+    let settings = r#"{"statusLine":{"type":"command","command":"tap"}}"#;
+    world
+        .app
+        .set(|s| s.tab_env = vec![("RUSTERM_CLAUDE_SETTINGS".into(), settings.into())]);
+    let mut wanted = request("fix");
+    wanted.prompt = Some("a task".into());
+    world.run(&wanted).expect("started");
+    let args = world.args();
+    let at = args.iter().position(|a| a == "--settings");
+    let at = at.unwrap_or_else(|| panic!("no --settings: {args:?}"));
+    assert_eq!(args[at + 1], settings);
+    let end = args.iter().position(|a| a == "--").expect("a task");
+    assert!(at < end, "{args:?}");
+
+    let empty = World::new();
+    empty
+        .app
+        .set(|s| s.tab_env = vec![("RUSTERM_CLAUDE_SETTINGS".into(), "".into())]);
+    empty.run(&request("fix")).expect("started");
+    assert!(!empty.args().iter().any(|a| a == "--settings"));
+}
+
 #[test]
 fn a_tab_with_its_own_sign_in_starts_the_claude_it_names() {
     let world = World::new();
