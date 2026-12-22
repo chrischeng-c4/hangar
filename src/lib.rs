@@ -68,6 +68,8 @@ mod process_page;
 #[cfg(test)]
 mod process_page_tests;
 mod processes;
+#[cfg(test)]
+mod profile_keys_tests;
 pub mod pull_line;
 pub mod pull_request;
 #[cfg(test)]

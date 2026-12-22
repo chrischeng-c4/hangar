@@ -995,6 +995,11 @@ impl SysMetricsSampler {
             .clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_panel_open(&self) -> bool {
+        self.panel_open.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn set_panel_open(&self, open: bool) {
         let prev = self.panel_open.swap(open, Ordering::SeqCst);
         if open && !prev {
