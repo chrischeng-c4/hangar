@@ -47,6 +47,8 @@
 
 找不到相符的上一版時，面板顯示 Restart required，舊 daemon 照常工作，不會停止或失敗。
 
+已知限制（0.8.0）：每份副本只記一個上一版。daemon 執行 A 且一直忙碌，期間連續更新到 B 再到 C 時，C 的上一版是 B，與執行中的 A 不符，面板顯示 Restart required。A 照常工作，直到使用者重新啟動 daemon。
+
 ## 分頁裡輸入 `rush`
 
 shim 資料夾加上 `rush` 連結，指向分頁使用的同一份程式。Rush 啟動時固定把 `RUSH_SHIM_DIR` 放在 `PATH` 第一位（即使 login shell 之後又前置 `~/.local/bin`），所以分頁裡的 `rush` 就是分頁的 shell，Rush 不需要修改。開新分頁後 shim 指向最新的版本，與現在原地升版時一樣。
