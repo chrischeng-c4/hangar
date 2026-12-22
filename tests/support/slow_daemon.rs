@@ -19,6 +19,17 @@ struct Held {
     /// How long each kind of request waits, by its `op`.
     delays: HashMap<String, Duration>,
     asked: Vec<(String, Option<u64>)>,
+    /// The next request of this kind loses its connection.
+    cut: Option<(String, Cut)>,
+}
+
+/// When a connection ends.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Cut {
+    /// `rustermd` never sees the request.
+    Before,
+    /// `rustermd` carries it out, and nobody hears its answer.
+    After,
 }
 
 type Shared = Arc<(Mutex<Held>, Condvar)>;
@@ -76,6 +87,17 @@ impl SlowDaemon {
         self.held.1.notify_all();
     }
 
+    /// Ends the connection of the next request of this kind.
+    pub fn cut(&self, op: &str, when: Cut) {
+        self.held.0.lock().unwrap().cut = Some((op.to_owned(), when));
+    }
+
+    /// The kinds of all requests that arrived, in their order.
+    pub fn order(&self) -> Vec<String> {
+        let held = self.held.0.lock().unwrap();
+        held.asked.iter().map(|(op, _)| op.clone()).collect()
+    }
+
     /// How many requests of this kind arrived, for one tab or for all.
     pub fn asked(&self, op: &str, id: Option<u64>) -> usize {
         let held = self.held.0.lock().unwrap();
@@ -105,12 +127,23 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
         let request: serde_json::Value = serde_json::from_str(&line).expect("json");
         let op = request["op"].as_str().unwrap_or_default().to_owned();
         wait(held, &op, request["id"].as_u64());
+        let cut = {
+            let mut state = held.0.lock().unwrap();
+            let due = state.cut.as_ref().is_some_and(|(kind, _)| *kind == op);
+            due.then(|| state.cut.take())
+                .flatten()
+                .map(|(_, when)| when)
+        };
+        if cut == Some(Cut::Before) {
+            break;
+        }
         if to_server.write_all(line.as_bytes()).is_err() {
             break;
         }
         loop {
             line.clear();
             if !answers.read_line(&mut line).is_ok_and(|count| count > 0)
+                || cut.is_some()
                 || to_client.write_all(line.as_bytes()).is_err()
             {
                 let _ = to_client.shutdown(std::net::Shutdown::Both);
@@ -124,6 +157,7 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
         line.clear();
     }
     let _ = to_server.shutdown(std::net::Shutdown::Both);
+    let _ = to_client.shutdown(std::net::Shutdown::Both);
 }
 
 fn wait(held: &Shared, op: &str, id: Option<u64>) {
