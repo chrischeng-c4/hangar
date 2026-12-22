@@ -790,6 +790,68 @@ mod tests {
         assert!(!crate::resume_once::untouched(&tab, seq));
     }
 
+    /// The Claude id check of a restored tab: the count is compared when it is
+    /// the turn of the line, not when the window asks for it.
+    #[test]
+    fn a_line_for_an_untouched_tab_is_not_typed_after_a_key_that_came_first() {
+        let (server, client, _readers, tab) = attached("checked");
+        let seq = tab.user_input_seq();
+        let line = |text: &'static [u8]| {
+            let (told, typed) = std::sync::mpsc::channel();
+            let make: MakeSteps = Box::new(move |now| {
+                let same = now.typed == seq;
+                same.then(|| (Duration::ZERO, text.to_vec()))
+                    .into_iter()
+                    .collect()
+            });
+            tab.write_checked(9, make, Box::new(move |sent| told.send(sent).unwrap()))
+                .unwrap();
+            typed
+        };
+        // The window takes the line, and it waits behind a held copy.
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        tab.hold_input(Box::new(move |_| {
+            let _ = held.recv();
+        }));
+        let typed = line(b"resume-1\r");
+        client.write_user(tab.id, b"l").unwrap();
+        go.send(()).unwrap();
+        assert!(!typed.recv().unwrap(), "typed after the key");
+        assert!(!tab.tail_lines(5).concat().contains("resume"));
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_line_for_an_untouched_tab_is_typed_and_told() {
+        let (server, client, _readers, tab) = attached("untouched");
+        let (told, typed) = std::sync::mpsc::channel();
+        let make: MakeSteps =
+            Box::new(|now| vec![(Duration::ZERO, format!("seq-{}\r", now.typed).into())]);
+        tab.write_checked(9, make, Box::new(move |sent| told.send(sent).unwrap()))
+            .unwrap();
+        assert!(typed.recv().unwrap());
+        until("the line", || {
+            client
+                .tail_lines(tab.id, 5)
+                .unwrap()
+                .concat()
+                .contains("seq-0")
+        });
+        // A tab that closes first tells it too: the answer is dropped.
+        let (told, typed) = std::sync::mpsc::channel::<bool>();
+        tab.hold_input(Box::new(|stop| {
+            while !stop() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }));
+        let make: MakeSteps = Box::new(|_| vec![(Duration::ZERO, b"late".to_vec())]);
+        tab.write_checked(4, make, Box::new(move |sent| told.send(sent).unwrap()))
+            .unwrap();
+        tab.terminate();
+        assert!(typed.recv().is_err());
+        server.shutdown();
+    }
+
     /// No tab changes here, so no reader asks and finds out.
     #[test]
     fn the_end_of_rustermd_is_known_without_a_question() {

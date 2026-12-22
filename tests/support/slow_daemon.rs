@@ -20,7 +20,7 @@ struct Held {
     delays: HashMap<String, Duration>,
     asked: Vec<(String, Option<u64>)>,
     /// The next request of this kind loses its connection.
-    cut: Option<(String, Cut)>,
+    cut: Vec<(String, Cut)>,
     subscribers: Vec<UnixStream>,
 }
 
@@ -90,7 +90,7 @@ impl SlowDaemon {
 
     /// Ends the connection of the next request of this kind.
     pub fn cut(&self, op: &str, when: Cut) {
-        self.held.0.lock().unwrap().cut = Some((op.to_owned(), when));
+        self.held.0.lock().unwrap().cut.push((op.to_owned(), when));
     }
 
     /// As `rustermd` does to a subscriber that did not read for 2 s.
@@ -141,10 +141,8 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
         wait(held, &op, request["id"].as_u64());
         let cut = {
             let mut state = held.0.lock().unwrap();
-            let due = state.cut.as_ref().is_some_and(|(kind, _)| *kind == op);
-            due.then(|| state.cut.take())
-                .flatten()
-                .map(|(_, when)| when)
+            let due = state.cut.iter().position(|(kind, _)| *kind == op);
+            due.map(|at| state.cut.remove(at).1)
         };
         if cut == Some(Cut::Before) {
             break;

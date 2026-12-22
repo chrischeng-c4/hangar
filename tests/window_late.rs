@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::DaemonClient;
 use support::slow_app::{command, grid, wait, App, ECHO};
+use support::slow_daemon::Cut;
 use support::{sh, PATIENCE};
 use surface::Rect;
 use surface_app::{Event, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase};
@@ -76,6 +77,10 @@ fn a_paste_and_a_key_before_the_first_screen_know_its_modes() {
 }
 
 fn point(app: &mut App, phase: PointerPhase, position: (f32, f32)) {
+    clicks(app, phase, position, u32::from(phase == PointerPhase::Down));
+}
+
+fn clicks(app: &mut App, phase: PointerPhase, position: (f32, f32), count: u32) {
     app.harness
         .runtime_mut()
         .dispatch_pointer_input(PointerInput {
@@ -84,10 +89,19 @@ fn point(app: &mut App, phase: PointerPhase, position: (f32, f32)) {
             position,
             bounds: Rect::default(),
             modifiers: Modifiers::default(),
-            click_count: u32::from(phase == PointerPhase::Down) as _,
+            click_count: count as _,
         })
         .expect("the pointer is taken");
     app.harness.draw();
+}
+
+/// A place in the first cell of the first tab.
+fn origin(app: &App) -> (f32, f32) {
+    let dom = app.harness.runtime().dom();
+    let node = dom.by_id("terminal-grid-0").expect("a grid");
+    let layout = app.harness.runtime().computed().expect("a layout");
+    let bounds = layout.nodes[node.index()].bounds;
+    (bounds.x + 1., bounds.y + 1.)
 }
 
 /// Copies "ready" of the first tab, and its text is late.
@@ -98,11 +112,7 @@ fn copies_late(tag: &str) -> (App, Clipboard) {
     app.second_tab();
     command(&mut app.harness, "[", true);
     app.settle();
-    let dom = app.harness.runtime().dom();
-    let node = dom.by_id("terminal-grid-0").expect("a grid");
-    let layout = app.harness.runtime().computed().expect("a layout");
-    let bounds = layout.nodes[node.index()].bounds;
-    let (x, y) = (bounds.x + 1., bounds.y + 1.);
+    let (x, y) = origin(&app);
     point(&mut app, PointerPhase::Down, (x, y));
     point(&mut app, PointerPhase::Move, (x + 38., y));
     point(&mut app, PointerPhase::Up, (x + 38., y));
@@ -196,4 +206,47 @@ fn a_subscription_that_was_lost_comes_back() {
     wait(&mut app.harness, "what was typed", |h| {
         grid(h, 0).contains("got-typed")
     });
+}
+
+/// Both tries of one question fail, and no further change comes.
+#[test]
+fn a_change_is_not_lost_when_its_question_fails() {
+    let mut app = App::open("passing");
+    app.settle();
+    app.daemon.cut("snapshot", Cut::Before);
+    app.daemon.cut("snapshot", Cut::Before);
+    app.print(0, "kept");
+    wait(&mut app.harness, "the change", |h| {
+        grid(h, 0).contains("got-kept")
+    });
+}
+
+/// The screen of a drag over the edge comes after a double click on a word.
+#[test]
+fn a_drag_that_ended_does_not_change_the_next_selection() {
+    let clipboard = Clipboard::memory();
+    let mut app = App::with("edge", clipboard.clone(), |_| {});
+    for n in 0..60 {
+        app.print(0, &format!("line-{n}"));
+    }
+    wait(&mut app.harness, "the lines", |h| {
+        grid(h, 0).contains("got-line-59")
+    });
+    app.settle();
+    let (x, y) = origin(&app);
+    app.daemon.hold(&["snapshot"], LATE);
+    point(&mut app, PointerPhase::Down, (x, y + 160.));
+    point(&mut app, PointerPhase::Move, (x, y - 20.));
+    point(&mut app, PointerPhase::Up, (x, y - 20.));
+    clicks(&mut app, PointerPhase::Down, (x, y + 160.), 2);
+    app.daemon.release();
+    app.settle();
+    // Before the button is up: that asks where the pointer is now.
+    command(&mut app.harness, "c", false);
+    app.settle();
+    let copied = clipboard.get_text().expect("get").unwrap_or_default();
+    assert!(
+        copied.starts_with("got") && !copied.contains('\n'),
+        "{copied:?}"
+    );
 }
