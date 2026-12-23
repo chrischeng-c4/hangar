@@ -9,12 +9,14 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonPush, ProgramStatusReply, SessionInfo, DAEMON_PROTOCOL_VERSION};
 use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport, Subscription};
+use crate::deliver::{Answer, Message, Why};
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::tab_input::{self, Change};
@@ -732,12 +734,42 @@ impl Drop for WindowTransport {
 
 impl SessionTransport for WindowTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
-        self.take_input(bytes.len(), Change::Write(bytes.to_vec()))
+        let status = lock(&self.mirror.state).status.as_ref().map(|s| s.state);
+        let change = match status {
+            Some(crate::terminal::State::Blocked) => Change::Unmarked(bytes.to_vec()),
+            _ => Change::Write(bytes.to_vec()),
+        };
+        self.take_input(bytes.len(), change)
+    }
+
+    fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
+        self.take_input(bytes.len(), Change::Unmarked(bytes.to_vec()))
     }
 
     fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
         let bytes = size;
         self.take_input(size, Change::Checked { bytes, make, done })
+    }
+
+    fn deliver(&self, message: Message) -> Answer {
+        let (reply, answer) = sync_channel(1);
+        let size = message.text.len();
+        let why = |error: io::Error| match error.kind() {
+            io::ErrorKind::WouldBlock => Why::Full,
+            io::ErrorKind::BrokenPipe => Why::Ended,
+            _ => Why::NoAnswer,
+        };
+        let taken = self.take_input(size, Change::Message { message, reply });
+        let answer = taken.map_err(why).and_then(|()| {
+            // Dropped before its turn, with the tab or with rustermd.
+            answer
+                .recv()
+                .map_err(|_| self.takes_input().map_or_else(why, |()| Why::Ended))
+        });
+        answer.unwrap_or_else(|why| Answer::Not {
+            why,
+            stashed: false,
+        })
     }
 
     fn hold_input(&self, until: Hold) {
@@ -1135,6 +1167,97 @@ mod tests {
         assert!(!typed.recv().unwrap(), "typed after the key");
         assert!(!tab.tail_lines(5).concat().contains("resume"));
         server.shutdown();
+    }
+
+    fn message(text: String) -> Message {
+        Message {
+            text,
+            paste: false,
+            gone: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn a_message_that_is_not_taken_has_the_right_reason() {
+        let why = |answer| match answer {
+            Answer::Not { why, .. } => why,
+            Answer::Sent(_) => panic!("sent"),
+        };
+        let (server, _client, _readers, tab) = attached("full");
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        tab.hold_input(Box::new(move |_| {
+            let _ = held.recv();
+        }));
+        let limit = crate::terminal::INPUT_LIMIT;
+        tab.write_user(&vec![b'a'; limit]).unwrap();
+        assert_eq!(why(tab.deliver(message("hi".into()))), Why::Full);
+        assert!(Why::Full.passes());
+        drop(go);
+        server.shutdown();
+
+        let (server, _client, _readers, tab) = attached("lost");
+        server.shutdown();
+        assert_eq!(why(tab.deliver(message("hi".into()))), Why::NoAnswer);
+    }
+
+    /// It can send the same bytes as the key Up.
+    #[test]
+    fn the_wheel_does_not_make_a_half_written_line() {
+        let (server, _client, _readers, tab) = attached("wheel");
+        let half = || {
+            assert!(tab.input.flush(Instant::now() + Duration::from_secs(10)));
+            tab.input.half_written()
+        };
+        tab.write_wheel(b"\x1b[A").unwrap();
+        assert!(!half());
+        tab.write_user(b"\x1b[A").unwrap();
+        assert!(half());
+        tab.write_wheel(b"\x1b[B").unwrap();
+        assert!(half());
+        server.shutdown();
+    }
+
+    /// The window hears of a program a little later than rustermd.
+    #[test]
+    fn a_message_for_a_program_that_the_window_does_not_know_yet_is_handed_back() {
+        for reports in [true, false] {
+            let (server, client, _readers, tab) = attached(&format!("late-{reports}"));
+            let id = tab.id;
+            let tab: Arc<dyn SessionTransport> = Arc::new(tab);
+            let live = crate::live::Live::from_transport(
+                id,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::clone(&tab),
+                surface_platform::Clipboard::memory(),
+            );
+            let (go, held) = std::sync::mpsc::channel::<()>();
+            tab.hold_input(Box::new(move |_| {
+                let _ = held.recv();
+            }));
+            let (_, back) = live.send_message("hello", false).unwrap();
+            if reports {
+                let line = b"\x1b]7501;app=codex:state=idle\x07\r";
+                client.write_user(id, line).unwrap();
+                let end = Instant::now() + Duration::from_secs(20);
+                while client.program_status(id).unwrap().status.is_none() {
+                    assert!(Instant::now() < end, "no report");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(go);
+            let handed_back = back.recv_timeout(Duration::from_secs(20)).is_ok();
+            assert_eq!(handed_back, reports);
+            assert!(tab.flush(Instant::now() + Duration::from_secs(20)));
+            let count = client.program_status(id).unwrap().user_input_seq;
+            assert_eq!(
+                count,
+                if reports { 1 } else { 2 },
+                "the report, or the text"
+            );
+            server.shutdown();
+        }
     }
 
     /// The same with the check of the window itself.

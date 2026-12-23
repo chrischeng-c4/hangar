@@ -26,6 +26,7 @@ use crate::daemon::{
     DaemonLayout, DaemonPush, DaemonRequest, DaemonResponse, DaemonStatus, HelloInfo,
     ProgramStatusReply, SessionInfo, SpawnSessionRequest, DAEMON_PROTOCOL_VERSION,
 };
+use crate::deliver::{try_now, Answer, Direct, Message};
 use crate::live::SessionId;
 use crate::old_install::{background_job, is_service, MacProcesses, Process, Processes};
 use crate::rush_bridge::TelemetrySnapshot;
@@ -1385,6 +1386,14 @@ impl SessionTransport for DaemonSessionTransport {
         }
         done(typed && written.is_ok());
         written
+    }
+
+    fn deliver(&self, message: Message) -> Answer {
+        let mut tab = Direct {
+            to: self,
+            half_written: false,
+        };
+        try_now(&mut tab, &message)
     }
 
     fn hold_input(&self, until: Hold) {

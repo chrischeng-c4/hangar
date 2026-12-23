@@ -10,19 +10,11 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use rusterm::daemon_client::DaemonClient;
 use rusterm::redraws::{counts, Counts};
-use support::slow_app::{command, grid, wait, App};
+use support::slow_app::{command, empty_home, grid, wait, App};
 use support::{Scratch, PATIENCE};
 
-/// The app with an empty home folder, so that no test reads the Claude
-/// sessions of the user (#183). Each test opens its app first, so nothing
-/// reads the variable before it is set.
 fn open(tag: &str) -> App {
-    static HOME: std::sync::Once = std::sync::Once::new();
-    HOME.call_once(|| {
-        let home = std::env::temp_dir().join(format!("rusterm-redraws-{}", std::process::id()));
-        std::fs::create_dir_all(&home).expect("a home folder");
-        std::env::set_var("HOME", home);
-    });
+    empty_home();
     App::open(tag)
 }
 

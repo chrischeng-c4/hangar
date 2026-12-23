@@ -29,6 +29,7 @@ mod copies;
 pub mod daemon;
 pub mod daemon_client;
 mod daemon_upgrade;
+mod deliver;
 mod dialog;
 pub mod discover;
 mod folder;
@@ -36,6 +37,7 @@ mod git_head;
 mod hive;
 mod hive_view;
 mod input;
+mod input_box;
 mod inspector;
 #[cfg(test)]
 mod inspector_tests;
@@ -108,7 +110,8 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use surface_app::{CloseDecision, Key, Modifiers, Queue, Shortcut};
@@ -188,6 +191,7 @@ pub(crate) fn is_tab_owner(target: &Path, var: &str) -> bool {
 pub type SessionId = u64;
 use daemon::{DaemonLayout, DaemonStatus, DaemonTabLayout, DaemonWorkspaceLayout};
 use daemon_client::DaemonClient;
+use deliver::{deliver, Message};
 pub use look::{fonts, system_fallback_font_paths, FONT_FAMILY};
 use new_workspace::{Answer, Form};
 use rush_bridge::TelemetrySnapshot;
@@ -218,6 +222,7 @@ impl AutoNudgeSource {
 }
 use sys_metrics::SystemMetrics;
 use terminal::{default_shell, BlockKind, ExitStatus, ProgramStatus, SpawnOptions, State};
+use transport::SessionTransport;
 
 /// Minimum allowed terminal font size in logical pixels.
 pub const FONT_SIZE_MIN: f32 = 9.0;
@@ -5986,12 +5991,38 @@ fn handle_control_request(
         &envelope.request.method,
         &envelope.request.params,
     );
-    let response = match result {
+    let respond = |id, result| match result {
         Ok(value) => control::ControlResponse::ok(id, value),
         Err(err) => control::ControlResponse::err(id, err),
     };
-    let _ = envelope.reply.send(response);
+    let result = match result {
+        Ok(Reply::Later(work)) => {
+            let (reply, gone, asked) = (envelope.reply.clone(), envelope.gone, id.clone());
+            let started = std::thread::Builder::new()
+                .name("message".into())
+                .spawn(move || {
+                    let _ = reply.send(respond(asked, work(&gone)));
+                });
+            match started {
+                Ok(_) => return,
+                Err(error) => Err(format!("cannot start a thread: {error}")),
+            }
+        }
+        Ok(Reply::Now(value)) => Ok(value),
+        Err(error) => Err(error),
+    };
+    let _ = envelope.reply.send(respond(id, result));
 }
+
+/// The answer to a control request.
+enum Reply {
+    Now(serde_json::Value),
+    /// It waits for a terminal, so it is worked out on a thread of its own.
+    Later(Work),
+}
+
+/// The flag says that the caller went away.
+type Work = Box<dyn FnOnce(&Arc<AtomicBool>) -> Result<serde_json::Value, String> + Send>;
 
 /// The profile of the tab that `params` name by its stable id.
 fn named_profile(rusterm: &Rusterm, params: &serde_json::Value) -> Option<usize> {
@@ -6017,7 +6048,7 @@ fn scoped_control(
     sessions: &Rc<Sessions>,
     method: &str,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<Reply, String> {
     let (current, target) = shared.0.with(|h| {
         let current = h.profile_index;
         let Some(caller) = params.get("_caller") else {
@@ -6073,7 +6104,7 @@ fn dispatch_control(
     sessions: &Rc<Sessions>,
     method: &str,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<Reply, String> {
     let params = &resolve_tab_refs(shared, sessions, method, params)?;
     // A temporary TTY tab is private: apart from its status, no method that
     // names it may touch it.
@@ -6089,6 +6120,19 @@ fn dispatch_control(
             }
         }
     }
+    match method {
+        "tab.send" => rpc_tab_send(shared.0, sessions, params),
+        "msg.send" => rpc_msg_send(shared.0, sessions, params),
+        _ => answer_control(shared, sessions, method, params).map(Reply::Now),
+    }
+}
+
+fn answer_control(
+    shared: Shared,
+    sessions: &Rc<Sessions>,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
     match method {
         "profile.current" => Ok(shared.0.with(|h| describe_profile(h))),
         "profile.list" => Ok(shared.0.with(|h| {
@@ -6140,10 +6184,8 @@ fn dispatch_control(
         "tab.closed" => rpc_tab_closed(shared.0, sessions),
         "tab.status" => rpc_tab_status(shared.0, sessions, params),
         "tab.read" => rpc_tab_read(shared.0, sessions, params),
-        "tab.send" => rpc_tab_send(shared.0, sessions, params),
         "tab.wait" => rpc_tab_status(shared.0, sessions, params),
         "tab.auto_nudge" => rpc_tab_auto_nudge(shared, sessions, params),
-        "msg.send" => rpc_msg_send(shared.0, sessions, params),
         "msg.history" => shared.0.with(|h| rpc_msg_history(params, &h.profile.id)),
         other => Err(format!("unknown control method: {other}")),
     }
@@ -7621,7 +7663,7 @@ fn rpc_msg_send(
     state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<Reply, String> {
     let to = params
         .get("to")
         .and_then(serde_json::Value::as_str)
@@ -7631,7 +7673,8 @@ fn rpc_msg_send(
     let message = params
         .get("message")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "missing required parameter 'message'".to_owned())?;
+        .ok_or_else(|| "missing required parameter 'message'".to_owned())?
+        .to_owned();
     let from_session_id = params
         .get("from_session_id")
         .and_then(serde_json::Value::as_u64);
@@ -7684,43 +7727,158 @@ fn rpc_msg_send(
         None => format!("[Message from {from_label}] "),
     };
     let formatted = format!("{prefix}{message}");
-    let mut results = Vec::new();
-    for (target_id, ws_name) in targets {
-        let status = match sessions.live(target_id) {
-            Some(live) => match live.send_control_input(&formatted, true, false) {
-                Ok(_) => "delivered".to_owned(),
-                Err(_) => "failed".to_owned(),
-            },
-            None => "failed".to_owned(),
+    let profile_id = state.with(|rusterm| rusterm.profile.id.clone());
+    let record = move |to: &Target, answer: &serde_json::Value| MsgRecord {
+        profile_id: profile_id.clone(),
+        id: 0,
+        from_session_id,
+        from_label: from_label.clone(),
+        to_session_id: to.id,
+        workspace: to.workspace.clone(),
+        message: message.clone(),
+        status: answer["status"].as_str().unwrap_or("failed").to_owned(),
+    };
+    let targets: Vec<(Target, Result<Post, String>)> = targets
+        .into_iter()
+        .map(|(id, workspace)| {
+            let post = match sessions.live(id) {
+                Some(live) => Post::start(&live, &formatted, false),
+                None => Err("the tab has no terminal".to_owned()),
+            };
+            (Target { id, workspace }, post)
+        })
+        .collect();
+    let finish = move |answers: Vec<(Target, serde_json::Value)>| {
+        let all: Vec<_> = answers
+            .into_iter()
+            .map(|(to, mut answer)| {
+                answer["id"] = keep_message(record(&to, &answer)).into();
+                answer["session_id"] = to.id.into();
+                answer["workspace"] = to.workspace.into();
+                answer
+            })
+            .collect();
+        serde_json::json!({ "deliveries": all })
+    };
+    Ok(Reply::Later(Box::new(move |gone| {
+        let message = Message {
+            text: formatted,
+            paste: false,
+            gone: Arc::clone(gone),
         };
-        let record_id = if let Ok(mut hub) = msg_hub().lock() {
-            hub.next_id += 1;
-            let rid = hub.next_id;
-            if hub.history.len() >= 500 {
-                hub.history.pop_front();
-            }
-            hub.history.push_back(MsgRecord {
-                profile_id: state.with(|h| h.profile.id.clone()),
-                id: rid,
-                from_session_id,
-                from_label: from_label.clone(),
-                to_session_id: target_id,
-                workspace: ws_name.clone(),
-                message: message.to_owned(),
-                status: status.clone(),
-            });
-            rid
+        // All tabs at the same time: one can wait for its user.
+        let answers = std::thread::scope(|scope| {
+            let all: Vec<_> = targets
+                .into_iter()
+                .map(|(to, post)| {
+                    let message = &message;
+                    let post = post.map(|post| scope.spawn(move || post.finish(message)));
+                    (to, post)
+                })
+                .collect();
+            all.into_iter()
+                .map(|(to, post)| {
+                    let answer = post.and_then(|post| {
+                        let ended = |_| "the message could not be typed".to_owned();
+                        post.join().map_err(ended)
+                    });
+                    (to, delivery(answer))
+                })
+                .collect()
+        });
+        Ok(finish(answers))
+    })))
+}
+
+/// How long an answer waits to hear whether a program reports what it does.
+const HANDED_BACK: Duration = Duration::from_secs(1);
+
+/// A text with its Enter on the way into a tab.
+struct Post {
+    to: Arc<dyn SessionTransport>,
+    bytes: usize,
+    /// It is in the queue already, and comes back when the program has an
+    /// input box. `None`: the window knows that it has one.
+    handed_back: Option<mpsc::Receiver<()>>,
+}
+
+impl Post {
+    /// Called by the window, so that later keys stay behind the text.
+    fn start(live: &live::Live, text: &str, paste: bool) -> Result<Self, String> {
+        let (bytes, handed_back) = if live.reports() {
+            (text.len() + 1, None)
         } else {
-            0
+            let (bytes, handed_back) = live.send_message(text, paste)?;
+            (bytes, Some(handed_back))
         };
-        results.push(serde_json::json!({
-            "id": record_id,
-            "session_id": target_id,
-            "workspace": ws_name,
-            "status": status,
-        }));
+        Ok(Self {
+            to: Arc::clone(live.transport()),
+            bytes,
+            handed_back,
+        })
     }
-    Ok(serde_json::json!({ "deliveries": results }))
+
+    /// Waits until the message is sent or given up. `None` when it was only
+    /// typed, because the program reports nothing.
+    fn finish(self, message: &Message) -> Option<deliver::Answer> {
+        let Some(back) = self.handed_back else {
+            return Some(deliver(&*self.to, message));
+        };
+        match back.recv_timeout(HANDED_BACK) {
+            Ok(()) => Some(deliver(&*self.to, message)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let (to, message) = (self.to, message.clone());
+                let late = std::thread::Builder::new().name("late-message".into());
+                let _ = late.spawn(move || {
+                    if back.recv().is_err() {
+                        return;
+                    }
+                    if let Some(why) = deliver(&*to, &message).reason() {
+                        eprintln!("{CLI}: a message was not sent: {why}");
+                    }
+                });
+                None
+            }
+        }
+    }
+}
+
+/// A tab that a message goes to.
+struct Target {
+    id: SessionId,
+    workspace: String,
+}
+
+fn delivery(answer: Result<Option<deliver::Answer>, String>) -> serde_json::Value {
+    let failed = |why: String| serde_json::json!({ "status": "failed", "reason": why });
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(why) => return failed(why),
+    };
+    if let Some(why) = answer.and_then(deliver::Answer::reason) {
+        return failed(why);
+    }
+    let mut sent = serde_json::json!({ "status": "delivered" });
+    if let Some(draft) = answer.and_then(deliver::Answer::draft) {
+        sent["draft"] = draft.into();
+    }
+    sent
+}
+
+/// Puts a message into the history and returns its number there.
+fn keep_message(mut record: MsgRecord) -> u64 {
+    let Ok(mut hub) = msg_hub().lock() else {
+        return 0;
+    };
+    hub.next_id += 1;
+    record.id = hub.next_id;
+    if hub.history.len() >= 500 {
+        hub.history.pop_front();
+    }
+    let id = record.id;
+    hub.history.push_back(record);
+    id
 }
 
 fn rpc_msg_history(
@@ -7814,7 +7972,7 @@ fn rpc_tab_send(
     state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<Reply, String> {
     let (_, _, session_id) = state.with(|rusterm| resolve_target_session(rusterm, params))?;
     sessions.check_control_access(session_id)?;
     let text = params
@@ -7835,12 +7993,36 @@ fn rpc_tab_send(
         .live(session_id)
         .ok_or_else(|| format!("session {session_id} not found"))?;
 
-    let bytes = live.send_control_input(text, enter, paste)?;
-    Ok(serde_json::json!({
-        "sent": true,
-        "session_id": session_id,
-        "bytes": bytes,
-    }))
+    if !enter || text.is_empty() {
+        let bytes = live.send_control_input(text, enter, paste)?;
+        return Ok(Reply::Now(serde_json::json!({
+            "sent": true,
+            "session_id": session_id,
+            "bytes": bytes,
+        })));
+    }
+    let post = Post::start(&live, text, paste)?;
+    let text = text.to_owned();
+    Ok(Reply::Later(Box::new(move |gone| {
+        let bytes = post.bytes;
+        let answer = post.finish(&Message {
+            text,
+            paste,
+            gone: Arc::clone(gone),
+        });
+        if let Some(why) = answer.and_then(deliver::Answer::reason) {
+            return Err(format!("not sent: {why}"));
+        }
+        let mut sent = serde_json::json!({
+            "sent": true,
+            "session_id": session_id,
+            "bytes": bytes,
+        });
+        if let Some(draft) = answer.and_then(deliver::Answer::draft) {
+            sent["draft"] = draft.into();
+        }
+        Ok(sent)
+    })))
 }
 
 #[cfg(test)]
