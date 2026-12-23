@@ -6,7 +6,7 @@ mod support;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::FileTypeExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,12 @@ impl Late {
                 Self(fifo).answer("");
             }
         });
+        Self(path)
+    }
+
+    /// It was moved.
+    fn at(self, path: PathBuf) -> Self {
+        assert!(path.exists());
         Self(path)
     }
 
@@ -85,11 +91,21 @@ fn open_picker(app: &mut App) {
 }
 
 fn enter(app: &mut App) {
-    key(app, Key::Enter, Modifiers::default());
+    let press = KeyPress::new(Key::Enter, Modifiers::default());
+    let runtime = app.harness.runtime_mut();
+    if !runtime.key(&press).expect("key") {
+        runtime.dispatch(Event::Activate).expect("press");
+    }
+    app.harness.draw();
 }
 
 fn escape(app: &mut App) {
-    key(app, Key::Escape, Modifiers::default());
+    let press = KeyPress::new(Key::Escape, Modifiers::default());
+    let runtime = app.harness.runtime_mut();
+    if !runtime.key(&press).expect("key") {
+        runtime.dispatch(Event::Cancel).expect("cancel");
+    }
+    app.harness.draw();
 }
 
 fn write(app: &mut App, text: &str) {
@@ -172,13 +188,24 @@ fn letters_typed_at_once_go_into_the_field_and_stay_there() {
 #[test]
 fn the_field_goes_away_when_the_folder_is_no_repository() {
     let folder = Folder::new();
-    let group = folder.sub("group");
-    let mut app = app("group", &group);
-    let late = Late::new(Path::new(&group).join("api/.git/HEAD"));
+    let repo = folder.repo(0);
+    let mut app = app("group", &repo);
+    let late = Late::new(folder.0.join("repo/.git/worktrees/side/gitdir"));
     select(&mut app);
     open_picker(&mut app);
     assert!(has(&app, FIELD));
-    late.answer("ref: refs/heads/main\n");
+    // While the disk is read it becomes a folder with a repository in it. The
+    // picker opened after that look began, so there is another one.
+    let git = folder.0.join("repo/.git");
+    fs::create_dir_all(git.with_file_name("api/.git")).unwrap();
+    fs::write(
+        git.with_file_name("api/.git/HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    fs::rename(&git, git.with_file_name(".old")).unwrap();
+    late.at(git.with_file_name(".old/worktrees/side/gitdir"))
+        .answer("/nowhere/.git\n");
     row_comes(&mut app, "api");
     assert_eq!(rows(&app), ["Root (target)", "api"]);
     assert!(!has(&app, FIELD));
