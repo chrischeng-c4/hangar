@@ -36,6 +36,10 @@ pub(crate) struct Awaits {
     ready: bool,
     /// The user pressed "Resume": the line is on its way, or typed.
     pressed: bool,
+    /// The line of that press is typed.
+    typed: bool,
+    /// The tab had a report when it was pressed: an earlier Claude left it.
+    old_report: bool,
     /// A thread types the text that was the first one.
     typing: Option<History>,
 }
@@ -58,6 +62,8 @@ impl Awaits {
             timed: false,
             ready: false,
             pressed: false,
+            typed: false,
+            old_report: false,
             typing: None,
         }
     }
@@ -106,12 +112,23 @@ impl Rusterm {
 
     /// "Resume" was pressed for the tab.
     pub(crate) fn await_pressed(&mut self, tab_id: &str) {
+        let place = self.place_of(tab_id);
+        let old_report = place.is_some_and(|place| self.tab_at(place).reported);
         let awaits = self.awaited.entry(tab_id.to_owned());
         let awaits = awaits.or_insert_with(Awaits::new);
         if awaits.is_idle() {
             *awaits = Awaits::new();
         }
         awaits.pressed = true;
+        awaits.typed = false;
+        awaits.old_report = old_report;
+    }
+
+    /// The line of the press is typed.
+    pub(crate) fn press_typed(&mut self, tab_id: &str) {
+        if let Some(awaits) = self.awaited.get_mut(tab_id) {
+            awaits.typed = true;
+        }
     }
 
     /// The press has typed nothing.
@@ -205,7 +222,14 @@ impl Rusterm {
             return Now::WillNotCome("its shell has ended");
         }
         let reports = live.as_ref().is_some_and(|live| live.reports());
-        if tab.reported && tab.program == Program::Claude && reports {
+        // A report says nothing until the press is answered. An earlier one
+        // stays after it, so then the session file has to show the new Claude.
+        let unanswered = awaits.pressed && !awaits.typed;
+        let runs = live
+            .as_ref()
+            .is_some_and(|live| live.claude_session().is_some());
+        let not_yet = unanswered || (awaits.old_report && !runs);
+        if !not_yet && tab.reported && tab.program == Program::Claude && reports {
             return Now::Ready;
         }
         if awaits.ready {
@@ -222,7 +246,6 @@ impl Rusterm {
         }
         if Instant::now() >= awaits.until {
             // One that reports nothing is seen by its session file.
-            let runs = live.is_some_and(|live| live.claude_session().is_some());
             if runs && awaits.texts.is_empty() {
                 return Now::WillNotCome("Claude does not report");
             }
@@ -333,16 +356,24 @@ impl Rusterm {
     }
 
     /// For the log at the end of the window: a line for each text that goes
-    /// with it.
-    pub(crate) fn lost_texts(&self) -> Vec<String> {
+    /// with it. It takes them, so that each is said once.
+    pub(crate) fn lost_texts(&mut self) -> Vec<String> {
         let line =
             |tab: &str, what| format!("a text for the tab {tab} {what} sent: the window has ended");
         let mut lines = Vec::new();
-        for (tab, awaits) in &self.awaited {
-            lines.extend(awaits.typing.iter().map(|_| line(tab, "may not have been")));
-            lines.extend(awaits.texts.iter().map(|_| line(tab, "was not")));
+        for (tab, awaits) in &mut self.awaited {
+            lines.extend(awaits.typing.take().map(|_| line(tab, "may not have been")));
+            lines.extend(awaits.texts.drain(..).map(|_| line(tab, "was not")));
         }
         lines
+    }
+
+    /// Writes [`Self::lost_texts`] to the log. Every way a window ends comes
+    /// here.
+    pub(crate) fn log_lost_texts(&mut self) {
+        for line in self.lost_texts() {
+            eprintln!("{CLI}: {line}");
+        }
     }
 
     /// `why` it was not sent. The log does not get the text.
@@ -453,6 +484,17 @@ pub(crate) mod tests {
         });
         assert_eq!(state.0.with(|h| h.text_for(&id, &sessions)), TextFor::Waits);
         assert!(!state.0.with(|h| h.texts_are_due(&sessions)));
+    }
+
+    #[test]
+    fn a_typed_line_is_not_answered_by_the_report_of_an_earlier_claude() {
+        let (_window, state, sessions, id) = after_an_earlier_claude("typed");
+        state.1.update(|h| {
+            h.await_pressed(&id);
+            h.press_typed(&id);
+            h.move_texts(&sessions);
+        });
+        assert_eq!(state.0.with(|h| h.text_for(&id, &sessions)), TextFor::Waits);
     }
 
     #[test]

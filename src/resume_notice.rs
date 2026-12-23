@@ -484,8 +484,11 @@ impl Rusterm {
             notice.checking = false;
         }
         let pressed = matches!(told.kind, Kind::Resume | Kind::Listed);
-        if pressed && !matches!(told.outcome, Outcome::Ready(_) | Outcome::Typed(_)) {
-            self.press_failed(&told.tab_id);
+        match told.outcome {
+            Outcome::Typed(_) if pressed => self.press_typed(&told.tab_id),
+            Outcome::Ready(_) => {}
+            _ if pressed => self.press_failed(&told.tab_id),
+            _ => {}
         }
         let Some((desk, tab)) = self.tab(&told.tab_id) else {
             return;
@@ -499,13 +502,21 @@ impl Rusterm {
             live,
             outcome,
         } = told;
+        // A line that is not typed now never will be.
+        let dropped = pressed && matches!(outcome, Outcome::Ready(_));
         // The shell was started again since.
         if tab.live != live {
+            if dropped {
+                self.press_failed(&tab_id);
+            }
             return;
         }
         let known = self.notices.get(&tab_id).filter(|notice| notice.id == id);
         // The conversation was taken up since.
         if known.is_none() && matches!(kind, Kind::Check | Kind::Resume) {
+            if dropped {
+                self.press_failed(&tab_id);
+            }
             return;
         }
         let dismissed = kind != Kind::Listed && known.is_some_and(|notice| notice.dismissed);

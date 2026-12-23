@@ -3778,9 +3778,7 @@ fn view_of(
     cx.close_requested(move || {
         let decision = decide();
         if matches!(decision, CloseDecision::Allow) {
-            for line in state.with(Rusterm::lost_texts) {
-                eprintln!("{}: {line}", names::CLI);
-            }
+            set_state.update(Rusterm::log_lost_texts);
         }
         decision
     });
@@ -3837,6 +3835,13 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
     });
     // The tabs run on in rustermd, and get what was typed last.
     sessions.flush();
+    end_window(state, sessions);
+}
+
+/// Closes the window without a close request, so what that would log is logged
+/// here.
+pub(crate) fn end_window((_, set_state): Shared, sessions: &Sessions) {
+    set_state.update(Rusterm::log_lost_texts);
     sessions.close_window();
 }
 

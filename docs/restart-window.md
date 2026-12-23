@@ -265,9 +265,10 @@ Why 4: each resume loads its conversation and starts its helper programs, and st
 - When Claude has reported, the text goes the way of every message ([message-and-draft.md](message-and-draft.md)). What can pass by itself, such as a question that waits, is tried again until the 60 s are over.
 - A text that comes after the 60 s is refused at once (`Claude has not reported in this tab; look at it first`), as long as the resume is still pending. A Claude that reports nothing but is seen by its session file gets its texts as before.
 - When the conversation was not resumed, a text is refused while the notice stands. Once the user has dismissed the notice or typed in the tab, it is a plain shell and gets texts as one.
+- A tab in which "Resume" was pressed is not ready until the press is answered: the line is typed and Claude reports, or the guard refuses. A report that an earlier Claude left in the tab does not count. When there was one, the new Claude must also be seen by its session file. The 60 s still end this wait.
 - A held text is for Claude Code only. Right before it is typed, in the same turn of the queue, Rusterm looks whether Claude Code still runs. When it has ended, for example because the user did not trust the folder, the text fails.
 - Held keys (`--no-enter`, or Enter alone) wait until there is an input box and no question: they would answer it.
 - 50 texts can wait for one tab. The next one is refused.
 - The text is dropped at once when Claude will not come: the conversation is not resumed, the shell does not start or ends, or the tab is closed.
 - `msg history` has each held message from the start on, with the status `starting`, then `delivered` or `failed` with the reason. A held `tab send` is in it only when it failed, because nobody hears of that otherwise. A failure is in the log too, without the text.
-- Held texts are not saved. A window that closes drops them, with one line in the log for each, without the text.
+- Held texts are not saved. A window that ends, by a close, by either choice of the quit dialog or by a restart, drops them, with one line in the log for each, without the text.
