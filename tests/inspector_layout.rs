@@ -24,6 +24,10 @@ impl Window {
         fill(&mut session);
         let mut rusterm = Rusterm::new(vec![Workspace::new("home", vec![session])]);
         rusterm.inspector_open = true;
+        Self::showing(size, rusterm)
+    }
+
+    fn showing(size: (f32, f32), rusterm: Rusterm) -> Self {
         let mut fonts = TextSystem::default();
         for font in rusterm::fonts() {
             fonts.add_font(font);
@@ -252,4 +256,72 @@ fn a_terminal_beside_the_panel_has_60_columns_or_more() {
         }
     }
     assert_eq!(shown, [1280., 1140., 1116.]);
+}
+
+/// The header is as wide as the panel, so its button is at the right edge.
+fn assert_close_button_in_place(panel: Rect, close: Rect, what: &str) {
+    let edge = panel.x + panel.width - 16.;
+    assert!(
+        (close.x + close.width - edge).abs() < 0.5,
+        "{what}: {close:?} in {panel:?}"
+    );
+}
+
+#[test]
+fn a_name_of_any_letter_leaves_the_close_button_in_place() {
+    for letter in ('!'..='~').chain(['é', '—', '長']) {
+        let long = letter.to_string().repeat(100);
+        // The name of the session, and the name of the folder without one.
+        for name in [Some(long.clone()), None] {
+            let mut session = Session::new(&long, Some(&long), Program::Claude, Status::Waiting);
+            session.session_name = name;
+            let mut rusterm = Rusterm::new(vec![Workspace::new("home", vec![session])]);
+            rusterm.inspector_open = true;
+            let window = Window::showing((1280., 800.), rusterm);
+            assert_close_button_in_place(
+                window.bounds("inspector-pane"),
+                window.bounds("inspector-close-btn"),
+                &letter.to_string(),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_long_name_of_the_shell_leaves_the_close_button_in_place() {
+    let folder = std::env::temp_dir().join(format!("rusterm-shell-name-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let shell = folder.join("customer-checkout-platform-development-shell");
+    let _ = std::fs::remove_file(&shell);
+    std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
+    let launch = move || {
+        Ok(rusterm::Launch {
+            options: rusterm::terminal::SpawnOptions::new(&shell, "/").args(["-c", "read x"]),
+            fallback: true,
+        })
+    };
+    let app = rusterm::live_app(|| {}, launch, surface_platform::Clipboard::memory());
+    let mut fonts = TextSystem::default();
+    for font in rusterm::fonts() {
+        fonts.add_font(font);
+    }
+    let mut window = Window {
+        runtime: Runtime::new(app).expect("a window"),
+        fonts,
+        size: (1280., 800.),
+    };
+    window.draw();
+    window
+        .runtime
+        .activate("inspector-toggle-btn")
+        .expect("the button");
+    window.draw();
+    let (words, _, _) = window.texts("info-agent").remove(0);
+    assert!(words.starts_with("Shell · customer-"), "{words}");
+    assert_close_button_in_place(
+        window.bounds("inspector-pane"),
+        window.bounds("inspector-close-btn"),
+        &words,
+    );
+    let _ = std::fs::remove_dir_all(&folder);
 }
