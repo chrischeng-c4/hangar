@@ -1,6 +1,6 @@
 # Finished sessions: how Rusterm can tell, and what it offers
 
-Research and proposal, 2026-12-23. No code and no issue yet. Planned for after 0.8.1.
+Issue: #241. Research and proposal, 2026-12-23. No code yet. Planned for after 0.8.1.
 
 The owner asked whether Rusterm can detect that the work of a tab is done (issue closed, pull request merged), and then compact the conversation to save tokens, or close the tab.
 
