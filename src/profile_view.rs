@@ -3,6 +3,7 @@
 use super::*;
 use crate::auth::Job;
 use crate::hive_view::{button, short};
+use crate::inspector::{fitted, width_of};
 use crate::look::*;
 use crate::names::CLI;
 use crate::view::{group, inline, medium, mono, pad, spacer, text, V};
@@ -83,14 +84,18 @@ fn switch(state: Shared, ui: &Ui, index: usize) -> Action {
     })
 }
 
-/// The text of the switcher button. `hidden` counts the tabs of the other
-/// profiles that wait.
+/// The text of the switcher button, as wide as its room. `hidden` counts the
+/// tabs of the other profiles that wait; it is always complete.
 fn button_label(name: &str, hidden: usize) -> String {
-    if hidden > 0 {
-        format!("{} · others: {hidden} waiting", short(name, 8))
+    // The button without its icons and the space around them.
+    const ROOM: f32 = view::SIDEBAR_CONTENT - 64.;
+    let others = if hidden > 0 {
+        format!(" · others: {hidden} waiting")
     } else {
-        short(name, 25)
-    }
+        String::new()
+    };
+    let name = fitted(name, ROOM - width_of(&others, 13.), 13.);
+    format!("{name}{others}")
 }
 
 /// The Claude folder of a custom profile, short enough for one line.
@@ -1242,6 +1247,13 @@ mod tests {
     fn the_count_on_the_switcher_says_whose_it_is() {
         assert_eq!(super::button_label("Work", 0), "Work");
         assert_eq!(super::button_label("Work", 1), "Work · others: 1 waiting");
+        for hidden in [0, 1, 99] {
+            let label = super::button_label(&"W".repeat(40), hidden);
+            assert!(crate::inspector::width_of(&label, 13.) <= 176., "{label}");
+            assert!(label.starts_with('W') && label.contains('…'), "{label}");
+            let whole = hidden == 0 || label.ends_with(&format!("{hidden} waiting"));
+            assert!(whole, "{label}");
+        }
     }
 
     #[test]

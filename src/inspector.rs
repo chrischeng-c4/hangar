@@ -100,26 +100,35 @@ pub(crate) fn one_line(text: &str, columns: usize) -> String {
     line
 }
 
+/// The widths of the ASCII characters from the space on in the UI font, the
+/// wider one of its two weights, in hundredths of the font size, rounded up.
+#[rustfmt::skip]
+const ASCII: [u8; 95] = [
+    25, 32, 34, 77, 53, 92, 64, 16, 36, 36, 54, 52, 30, 35, 30, 19,
+    57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 31, 31, 52, 52, 52, 50,
+    105, 65, 63, 68, 68, 58, 56, 70, 73, 28, 55, 64, 55, 89, 72, 73,
+    61, 73, 63, 61, 59, 68, 64, 91, 61, 62, 60, 35, 29, 35, 58, 50,
+    50, 56, 59, 54, 59, 55, 32, 59, 57, 26, 26, 52, 26, 88, 57, 58,
+    59, 59, 35, 51, 33, 57, 48, 78, 50, 48, 50, 36, 30, 36, 53,
+];
+
 /// A little more than the width of `grapheme` in the UI font, in parts of
 /// the font size. Surface cannot measure or elide a text while a view is
 /// built.
 fn advance(grapheme: &str) -> f32 {
     match grapheme.chars().next().unwrap_or(' ') {
-        ' ' => 0.27,
-        'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.31,
-        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '/' | '"' => 0.42,
-        'm' | 'w' => 0.88,
-        'M' | 'W' => 1.0,
-        '@' => 1.1,
-        '%' => 1.0,
-        '0'..='9' => 0.6,
-        'A'..='Z' => 0.72,
-        'a'..='z' => 0.56,
-        c if c.is_ascii() => 0.66,
+        c @ ' '..='~' => f32::from(ASCII[c as usize - 0x20]) / 100.,
+        '·' => 0.31,
         c if u32::from(c) >= 0x1f000 => 1.35,
+        '—' => 1.02,
         _ if grapheme.width() > 1 => 1.02,
         _ => 0.92,
     }
+}
+
+/// A little more than the width of `text` at `size`, in pixels.
+pub(crate) fn width_of(text: &str, size: f32) -> f32 {
+    text.graphemes(true).map(advance).sum::<f32>() * size
 }
 
 /// `text` as one line that is at most `width` pixels wide at `size`.
@@ -363,7 +372,8 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     // Beside the icon and the close button, and the mark of a session name.
-    let room = CONTENT - 2. * 32. - 2. * HEADER_GAP - if named.is_some() { 22. } else { 0. };
+    let words_room = CONTENT - 2. * 32. - 2. * HEADER_GAP;
+    let room = words_room - if named.is_some() { 22. } else { 0. };
     let title = medium(&fitted(session.display_name(), room, 14.), 14., ON_SURFACE);
     let title = match named {
         Some(name) => inline(
@@ -384,7 +394,11 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
                 "info-agent",
                 session.program.label(),
                 Style::row(),
-                [text(&subtitle(session, tab), 11., ON_SURFACE_VARIANT)],
+                [text(
+                    &fitted(&subtitle(session, tab), words_room, 11.),
+                    11.,
+                    ON_SURFACE_VARIANT,
+                )],
             ),
         ],
     );
