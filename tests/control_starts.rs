@@ -610,10 +610,11 @@ fn a_reopen_that_gets_no_tab_puts_the_entry_back_in_its_place() {
     open_and_close(&mut app, "target", &b);
     let other = app.call("tab.open", json!({"cwd": c, "focus": false}));
     app.settle();
+    let d = folder.sub("d");
     for closes_the_workspace in [false, true] {
         if closes_the_workspace {
             // The newest one is of the workspace that is going to be closed.
-            open_and_close(&mut app, "target", &folder.sub("d"));
+            open_and_close(&mut app, "target", &d);
             app.settle();
         }
         let before = app.daemon.asked("spawn_session", None);
@@ -630,6 +631,8 @@ fn a_reopen_that_gets_no_tab_puts_the_entry_back_in_its_place() {
             app.daemon.release();
             let error = app.end(&asked).expect_err("no workspace");
             assert!(error.contains("closed"), "{error}");
+            let kept = closed_paths(&mut app);
+            assert!(kept.contains(&d), "{d}: {kept:?}");
         } else {
             let id = other["session_id"].clone();
             app.call("tab.close", json!({"session_id": id, "force": true}));
@@ -729,4 +732,48 @@ fn a_reopened_conversation_is_saved_while_its_shell_is_on_its_way() {
     app.serve(Duration::from_millis(500));
     assert_eq!(kept().matches(id).count(), 1, "{}", kept());
     assert!(kept().contains(talk), "{}", kept());
+}
+
+/// The reopened tab is saved in its place while its shell is on its way, and
+/// the tab that was shown stays the one that is.
+#[test]
+fn the_saved_file_keeps_the_shown_tab_while_an_earlier_one_is_reopened() {
+    empty_home();
+    let folder = Folder::new();
+    let file = folder.0.join("workspaces.json");
+    let back = "11111111-1111-4111-8111-111111111111";
+    let shown = "22222222-2222-4222-8222-222222222222";
+    let tab = |id: &str| json!({"folder": folder.0, "tab_id": id});
+    let saved = json!({
+        "version": 1, "selected": 0,
+        "workspaces": [{"name": "home", "folder": null, "selected": 1,
+            "tabs": [tab(back), tab(shown)]}],
+    });
+    fs::write(&file, saved.to_string()).unwrap();
+    let mut app = App::keeping("shown", Clipboard::memory(), Some(file.clone()), |_| {});
+    app.settle();
+    app.call("tab.close", json!({"session_id": back}));
+    let kept = || {
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        serde_json::from_str::<Value>(&text).unwrap_or_default()["workspaces"][0].clone()
+    };
+    let deadline = Instant::now() + PATIENCE;
+    while kept()["tabs"].as_array().is_none_or(|tabs| tabs.len() != 1) {
+        assert!(Instant::now() < deadline, "{}", kept());
+        app.serve(Duration::from_millis(20));
+    }
+    let before = app.daemon.asked("spawn_session", None);
+    app.daemon.hold(&["spawn_session"], HELD);
+    let asked = app.begin("tab.reopen", json!({}));
+    asked_for_a_shell(&mut app, before);
+    let deadline = Instant::now() + PATIENCE;
+    while kept()["tabs"].as_array().is_none_or(|tabs| tabs.len() != 2) {
+        assert!(Instant::now() < deadline, "{}", kept());
+        app.serve(Duration::from_millis(20));
+    }
+    let workspace = kept();
+    let selected = workspace["selected"].as_u64().expect("a number") as usize;
+    assert_eq!(workspace["tabs"][selected]["tab_id"], shown, "{workspace}");
+    app.daemon.release();
+    app.end(&asked).expect("opened");
 }
