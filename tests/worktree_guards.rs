@@ -1,0 +1,245 @@
+//! How a worktree is made when git is slow, is stopped, or is asked twice at
+//! once (#174, `docs/window-and-rustermd.md`).
+
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rusterm::discover::{ensure_worktree_within, WorktreeLayout};
+
+const PLENTY: Duration = Duration::from_secs(40);
+
+/// A repository with one file, and room for its worktrees.
+struct Repo {
+    root: PathBuf,
+    main: PathBuf,
+}
+
+impl Repo {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("rt-guards-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("repo")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let repo = Self {
+            main: root.join("repo"),
+            root,
+        };
+        repo.git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.main.join("file"), "whole\n").unwrap();
+        repo.git(&["add", "file"]);
+        repo.git(&["commit", "-q", "-m", "one"]);
+        repo
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(&self.main);
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+        git.args(args).env("GIT_CONFIG_GLOBAL", "/dev/null");
+        git
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = self.command(args).output().expect("git");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// The checkout of the file runs this first.
+    fn checkout_runs(&self, script: &str) {
+        fs::write(self.main.join(".git/info/attributes"), "file filter=slow\n").unwrap();
+        self.git(&["config", "filter.slow.smudge", &format!("{script}; cat")]);
+    }
+
+    fn checkout_is_fast(&self) {
+        self.checkout_runs("true");
+    }
+
+    /// git runs this when a checkout is complete.
+    fn hook(&self, script: &str) {
+        let hook = self.main.join(".git/hooks/post-checkout");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn ensure(&self, limit: Duration, name: &str) -> Result<PathBuf, String> {
+        ensure_worktree_within(limit, &self.main, name, None, None, WorktreeLayout::Grouped)
+    }
+
+    fn place(&self, name: &str) -> PathBuf {
+        self.root.join("repo-wt").join(name)
+    }
+
+    fn listed(&self, name: &str) -> bool {
+        let place = self.place(name);
+        let list = self.git(&["worktree", "list", "--porcelain"]);
+        list.contains(place.to_str().unwrap())
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn whole(folder: &Path) -> bool {
+    fs::read_to_string(folder.join("file")).is_ok_and(|text| text == "whole\n")
+}
+
+#[test]
+fn a_checkout_that_takes_too_long_is_stopped_and_leaves_only_the_branch() {
+    let repo = Repo::new();
+    repo.checkout_runs("sleep 30");
+    let start = Instant::now();
+    let error = repo
+        .ensure(Duration::from_secs(2), "late")
+        .expect_err("too long");
+    assert!(start.elapsed() < Duration::from_secs(15), "{error}");
+    assert!(error.contains("longer than 2 seconds"), "{error}");
+    assert!(error.contains("branch late"), "{error}");
+    assert!(!repo.place("late").exists());
+    assert!(!repo.listed("late"));
+    assert_eq!(
+        repo.git(&["branch", "--list", "--format=%(refname:short)", "late"]),
+        "late"
+    );
+    // The next call uses that branch.
+    repo.checkout_is_fast();
+    let made = repo.ensure(PLENTY, "late").expect("made");
+    assert_eq!(made, repo.place("late"));
+    assert!(whole(&made));
+}
+
+/// The worktree is complete by then, so it stays and the error names it.
+#[test]
+fn a_hook_that_takes_too_long_is_stopped_and_the_worktree_stays() {
+    let repo = Repo::new();
+    repo.hook("sleep 30");
+    let start = Instant::now();
+    let error = repo
+        .ensure(Duration::from_secs(2), "hooked")
+        .expect_err("too long");
+    assert!(start.elapsed() < Duration::from_secs(15), "{error}");
+    let place = repo.place("hooked");
+    assert!(error.contains(place.to_str().unwrap()), "{error}");
+    assert!(whole(&place));
+    assert!(repo.listed("hooked"));
+    assert_eq!(repo.ensure(PLENTY, "hooked"), Ok(place));
+}
+
+#[test]
+fn a_worktree_that_git_did_not_finish_is_refused_and_not_touched() {
+    let repo = Repo::new();
+    repo.checkout_runs("touch ../../started; sleep 30");
+    let place = repo.place("half");
+    let mut git = repo.command(&["worktree", "add", "-q", "-b", "half", "--"]);
+    let mut git = git
+        .arg(&place)
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("git");
+    let locked = repo.main.join(".git/worktrees/half/locked");
+    let deadline = Instant::now() + PLENTY;
+    while !(locked.exists() && repo.main.join(".git/worktrees/half/index.lock").exists()) {
+        assert!(Instant::now() < deadline, "git did not begin");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: the group of the git that this test started and did not reap.
+    unsafe { libc::kill(-(git.id() as libc::pid_t), libc::SIGKILL) };
+    let _ = git.wait();
+    repo.checkout_is_fast();
+    assert!(place.exists() && !whole(&place));
+
+    let error = repo.ensure(PLENTY, "half").expect_err("not complete");
+    assert!(error.contains(place.to_str().unwrap()), "{error}");
+    assert!(error.contains("not complete"), "{error}");
+    assert!(place.join(".git").exists(), "it was touched");
+}
+
+#[test]
+fn two_calls_for_one_worktree_both_get_it_when_it_is_complete() {
+    let repo = Repo::new();
+    repo.checkout_runs("sleep 1");
+    std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..2)
+            .map(|n| {
+                let repo = &repo;
+                scope.spawn(move || {
+                    // The second one comes in the middle of the first.
+                    std::thread::sleep(Duration::from_millis(400 * n));
+                    let made = repo.ensure(PLENTY, "same").expect("made");
+                    assert!(whole(&made), "call {n} got it half filled");
+                })
+            })
+            .collect();
+        for call in calls {
+            call.join().expect("a call");
+        }
+    });
+}
+
+/// It has the output of git open, and it must not have the lock.
+#[test]
+fn a_program_that_a_hook_leaves_behind_stops_nobody() {
+    let repo = Repo::new();
+    repo.hook("sleep 25 &");
+    let start = Instant::now();
+    assert!(whole(&repo.ensure(PLENTY, "one").expect("made")));
+    assert!(whole(&repo.ensure(PLENTY, "two").expect("made")));
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
+fn a_call_that_waits_too_long_for_another_one_says_so() {
+    let repo = Repo::new();
+    let common = fs::File::open(repo.main.join(".git")).unwrap();
+    // SAFETY: the file is open.
+    assert_eq!(unsafe { libc::flock(common.as_raw_fd(), libc::LOCK_EX) }, 0);
+    // From the main checkout and from a linked one, it is the same lock.
+    repo.git(&["worktree", "add", "-q", "-b", "linked", "../linked"]);
+    for from in [&repo.main, &repo.root.join("linked")] {
+        let limit = Duration::from_secs(1);
+        let error = ensure_worktree_within(limit, from, "x", None, None, WorktreeLayout::Grouped)
+            .expect_err("locked");
+        assert!(error.contains("another worktree"), "{error}");
+        assert!(!repo.place("x").exists());
+    }
+    drop(common);
+    assert!(whole(&repo.ensure(PLENTY, "x").expect("made")));
+}
+
+/// The variables of another repository do not reach git.
+#[test]
+fn git_has_no_terminal_and_asks_for_nothing() {
+    let repo = Repo::new();
+    let seen = repo.root.join("seen");
+    repo.hook(&format!(
+        "(echo \"$GIT_TERMINAL_PROMPT $GIT_ASKPASS\"; tty) > '{}' 2>&1 < /dev/tty || echo none >> '{0}'",
+        seen.display()
+    ));
+    repo.ensure(PLENTY, "quiet").expect("made");
+    let seen = fs::read_to_string(seen).unwrap();
+    assert!(
+        seen.contains("none") || seen.contains("not a tty"),
+        "{seen}"
+    );
+    repo.hook(&format!(
+        "echo \"$GIT_TERMINAL_PROMPT $GIT_ASKPASS\" > '{}'",
+        repo.root.join("asks").display()
+    ));
+    repo.ensure(PLENTY, "asks").expect("made");
+    let asks = fs::read_to_string(repo.root.join("asks")).unwrap();
+    assert_eq!(asks.trim(), "0 /usr/bin/false");
+}

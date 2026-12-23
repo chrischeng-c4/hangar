@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,9 @@ const GUARDED: [&str; 7] = [
     "music",
     "pictures",
 ];
+
+/// How long git may work for one command.
+pub(crate) const GIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// Structural discovery result for a workspace root directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +262,19 @@ pub fn ensure_sibling_worktree(
 }
 
 pub fn ensure_worktree(
+    repo_root: &Path,
+    name: &str,
+    branch: Option<&str>,
+    base: Option<&str>,
+    layout: WorktreeLayout,
+) -> Result<PathBuf, String> {
+    ensure_worktree_within(GIT_LIMIT, repo_root, name, branch, base, layout)
+}
+
+/// [`ensure_worktree`] with `limit` for all that git does and for the wait
+/// until it may begin.
+pub fn ensure_worktree_within(
+    _limit: Duration,
     repo_root: &Path,
     name: &str,
     branch: Option<&str>,
