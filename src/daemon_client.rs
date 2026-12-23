@@ -29,6 +29,7 @@ use crate::daemon::{
 use crate::live::SessionId;
 use crate::old_install::{background_job, is_service, MacProcesses, Process, Processes};
 use crate::rush_bridge::TelemetrySnapshot;
+use crate::tab_id;
 use crate::terminal::{
     Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
     ProgramStatus, Prompt, SearchMatch, Size, Snapshot,
@@ -669,24 +670,59 @@ impl DaemonClient {
         }
     }
 
+    /// [`Self::spawn_until`] with the time limit of other requests.
     pub fn spawn_session(&self, request: SpawnSessionRequest) -> io::Result<SessionInfo> {
-        match self.request(DaemonRequest::SpawnSession { request })? {
+        let end = Instant::now() + CLIENT_IO_TIMEOUT;
+        self.spawn_until(request, &mut || Instant::now() >= end)
+    }
+
+    /// Starts the shell of a tab, and waits for it until `stop` says so. A
+    /// request that may have arrived is not sent again: a second shell would
+    /// run without a tab. When its answer is lost, the shell is looked up by
+    /// the id of its tab.
+    pub fn spawn_until(
+        &self,
+        mut request: SpawnSessionRequest,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<SessionInfo> {
+        let env = &mut request.options.env;
+        let named = env.iter().rev().find(|(key, _)| key == tab_id::VARIABLE);
+        let tab = named.and_then(|(_, id)| tab_id::normalized(id));
+        let tab = tab.unwrap_or_else(|| {
+            let id = tab_id::new();
+            env.push((tab_id::VARIABLE.to_owned(), id.clone()));
+            id
+        });
+        let request = DaemonRequest::SpawnSession { request };
+        let mut ask = || match self.ask_patiently(&request, &mut |_| stop())? {
             DaemonResponse::SessionSpawned { session } => Ok(session),
-            DaemonResponse::Error { message } => Err(io::Error::other(message)),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected spawn response: {other:?}"),
             )),
+        };
+        let error = match ask() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => io::Error::new(
+                io::ErrorKind::TimedOut,
+                concat!(crate::names::daemon!(), " did not answer in time"),
+            ),
+            Err(error) if crate::window_transport::daemon_gone(&error) => error,
+            answer => return answer,
+        };
+        // The others are as old as the one that failed.
+        self.idle().clear();
+        // The connection has ended at the other side too, so a shell that
+        // rustermd was asked for is in the list by now.
+        let late = error.kind() == io::ErrorKind::TimedOut;
+        let Ok(status) = self.status() else {
+            return Err(error);
+        };
+        let of_tab = |s: &SessionInfo| s.tab_id.as_deref() == Some(&*tab) && s.exit.is_none();
+        match status.sessions.into_iter().rev().find(of_tab) {
+            Some(session) => Ok(session),
+            None if late => Err(error),
+            None => ask(),
         }
-    }
-
-    /// Starts a shell for a tab and waits until `stop` says so.
-    pub fn spawn_until(
-        &self,
-        request: SpawnSessionRequest,
-        _stop: &mut dyn FnMut() -> bool,
-    ) -> io::Result<SessionInfo> {
-        self.spawn_session(request)
     }
 
     pub fn write_user(&self, id: SessionId, bytes: &[u8]) -> io::Result<()> {
