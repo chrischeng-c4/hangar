@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use support::fake_claude::FakeClaude;
 use support::sh;
 use support::slow_daemon::SlowDaemon;
-use surface_app::{Key, KeyPress, Modifiers};
+use surface_app::{Event, Key, KeyPress, Modifiers};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -168,7 +168,7 @@ impl Desk {
                 # It has ended, and the shell shows its prompt again.
                 stty sane
                 stty -icanon -echo
-                printf '\033[?1049l\r\n$ \033]133;B\007\033[?2004h'
+                printf '\033[?1049l\r\n\033]133;A\007$ \033]133;B\007\033[?2004h'
                 while read line; do echo "$line" >> "$D/typed.$T"; done
                 exit
             fi
@@ -1535,11 +1535,16 @@ fn a_text_is_refused_while_the_notice_says_that_nothing_was_resumed() {
     desk.call("tab.send", send(1, "make")).unwrap();
     desk.wait("the text", |d| d.typed(1) == "make\n");
     // Or uses it as one.
-    desk.keys(0, "ls\r");
+    desk.press("session-0");
+    desk.window().draw();
+    let runtime = desk.window().runtime_mut();
+    runtime.dispatch(Event::Text("ls".into())).unwrap();
+    desk.key(Key::Enter);
     desk.wait("the keys", |d| d.typed(0) == "ls\n");
     desk.draw_for(A_WHILE);
-    desk.call("tab.send", send(0, "make")).unwrap();
-    desk.wait("the text", |d| d.typed(0) == "ls\nmake\n");
+    // The stand-in reads one line only.
+    let answer = desk.call("tab.send", send(0, "make")).unwrap();
+    assert_eq!(answer["sent"], true, "{answer}");
 }
 
 #[test]

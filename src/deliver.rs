@@ -335,7 +335,7 @@ fn attempt(
         return as_before(tab, message, &now);
     }
     if asks(&now) {
-        return Ok(Err(Why::Question));
+        return Ok(Err(question(tab, message)));
     }
     if !now.is_claude_code() {
         if tab.half_written() && !tab.at_prompt() {
@@ -556,6 +556,15 @@ fn letters(text: &str) -> (String, Vec<char>) {
     )
 }
 
+/// The last report says that the program waits for an answer. The answer can
+/// have ended it.
+fn question(tab: &mut dyn Tab, message: &Message) -> Why {
+    if message.whom != For::Anyone && tab.at_prompt() {
+        return Why::Ended;
+    }
+    Why::Question
+}
+
 /// Keys that waited for Claude Code. Where it asks something they would be an
 /// answer, so they need an input box.
 fn keys(
@@ -569,7 +578,7 @@ fn keys(
         return Ok(Err(Why::Ended));
     }
     if asks(&now) {
-        return Ok(Err(Why::Question));
+        return Ok(Err(question(tab, message)));
     }
     if !now.screen.bracketed_paste || input_box::read(&now.screen).is_none() {
         let ended = tab.at_prompt();
@@ -1266,10 +1275,12 @@ mod tests {
     #[test]
     fn a_text_for_claude_alone_never_goes_into_a_shell_or_another_agent() {
         let report = |app: &str| format!("\x1b]7501;app={app}:state=done\x07$ ");
+        let asked = "\x1b]7501;app=claude-code:state=blocked\x07$ ".to_owned();
         for (screen, prompt) in [
             ("$ ".to_owned(), true),
             ("$ ".to_owned(), false),
             (report("claude-code"), true),
+            (asked, true),
             (report("codex"), true),
             (report("codex"), false),
         ] {

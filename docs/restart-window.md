@@ -259,10 +259,15 @@ A tab that is closed or unpinned while it waits for its group is taken out. Pinn
 
 Why 4: each resume loads its conversation and starts its helper programs, and starting all of them at once is what #217 removes (108 `claude` processes within 5 minutes). Four at a time keeps that short on a Mac with many cores, and 12 pinned tabs still start within three groups.
 
-**Text or a message for a tab that is not started** (owner, 2026-12-23: start it, then send; second pull request). The tab starts in the background and the view does not move. Rusterm holds the text until Claude is ready, and never types it into the shell. 60 s after the start without that report, the text is dropped and recorded as failed. A text that comes later than that is typed as for any other tab, because a program that never reports is no reason to hold texts for ever. The same holds for a tab that was reopened and for a shell that an earlier window left before the resume line. The command answers at once, because a control request has 15 s.
+**Text or a message for a tab that is not started** (owner, 2026-12-23: start it, then send; second pull request). The tab starts in the background and the view does not move. Rusterm holds the text until Claude is ready, and never types it into the shell. 60 s after the start without that report, the text is dropped and recorded as failed. The same holds for a tab that was reopened, for a shell that an earlier window left before or after the resume line, and after "Resume" was pressed in the notice or in the Inspector. The command answers at once, because a control request has 15 s.
 
 - The same holds for a tab whose start is on its way, whoever asked for it: until Claude Code has reported, its terminal is a shell. Several texts keep their order.
 - When Claude has reported, the text goes the way of every message ([message-and-draft.md](message-and-draft.md)). What can pass by itself, such as a question that waits, is tried again until the 60 s are over.
+- A text that comes after the 60 s is refused at once (`Claude has not reported in this tab; look at it first`), as long as the resume is still pending. A Claude that reports nothing but is seen by its session file gets its texts as before.
+- When the conversation was not resumed, a text is refused while the notice stands. Once the user has dismissed the notice or typed in the tab, it is a plain shell and gets texts as one.
+- A held text is for Claude Code only. Right before it is typed, in the same turn of the queue, Rusterm looks whether Claude Code still runs. When it has ended, for example because the user did not trust the folder, the text fails.
+- Held keys (`--no-enter`, or Enter alone) wait until there is an input box and no question: they would answer it.
+- 50 texts can wait for one tab. The next one is refused.
 - The text is dropped at once when Claude will not come: the conversation is not resumed, the shell does not start or ends, or the tab is closed.
 - `msg history` has each held message from the start on, with the status `starting`, then `delivered` or `failed` with the reason. A held `tab send` is in it only when it failed, because nobody hears of that otherwise. A failure is in the log too, without the text.
-- Held texts are not saved. A window that closes drops them.
+- Held texts are not saved. A window that closes drops them, with one line in the log for each, without the text.
