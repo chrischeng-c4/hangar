@@ -129,12 +129,6 @@ impl Session {
         self.live.is_none() && self.exit.is_none() && self.has_conversation()
     }
 
-    /// A plain shell that nobody has asked for yet: a control command that
-    /// needs it can start it without showing it.
-    pub(crate) fn may_start_unseen(&self) -> bool {
-        self.live.is_none() && self.starting.is_none() && !self.has_conversation()
-    }
-
     /// Puts the status of the last run aside: nothing runs, so it must not
     /// count. The file keeps it.
     fn park(&mut self) {

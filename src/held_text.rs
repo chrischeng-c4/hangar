@@ -178,6 +178,7 @@ impl Rusterm {
         self.awaited
             .get(tab_id)
             .is_some_and(|awaits| awaits.waits())
+            || self.reopens_a_conversation(tab_id)
             || self
                 .place_of(tab_id)
                 .is_some_and(|place| self.tab_at(place).not_started())
@@ -213,7 +214,12 @@ impl Rusterm {
 
     fn look_for_claude(&self, tab_id: &str, awaits: &Awaits, sessions: &Sessions) -> Now {
         let Some(place) = self.place_of(tab_id) else {
-            return Now::WillNotCome("the tab was closed");
+            // It is not in a workspace until its new shell is there.
+            return match self.reopens_a_conversation(tab_id) {
+                true if Instant::now() < awaits.until => Now::Waits,
+                true => Now::Late,
+                false => Now::WillNotCome("the tab was closed"),
+            };
         };
         let tab = self.tab_at(place);
         let live = tab.live.and_then(|id| sessions.live(id));

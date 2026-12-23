@@ -19,11 +19,13 @@ use rusterm::Launch;
 use serde_json::{json, Value};
 use support::fake_claude::FakeClaude;
 use support::sh;
-use support::slow_daemon::SlowDaemon;
+use support::slow_daemon::{Cut, SlowDaemon};
 use surface_app::{Event, Key, KeyPress, Modifiers};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
+/// Set for a test that another one runs as a program, to read its log.
+const ALONE: &str = "RUSTERM_TEST_ALONE";
 const OTHER: &str = "cccccccccccccccccccccccccccccccc";
 /// A busy computer takes its time to start a few shells.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -35,7 +37,12 @@ fn home() -> &'static PathBuf {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
     HOME.get_or_init(|| {
         // It belongs to Cargo, so none is left in the temporary folder.
-        let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("start-on-show");
+        // A test that runs as a program of its own must not empty the others'.
+        let name = match std::env::var_os(ALONE) {
+            Some(_) => "start-on-show-alone",
+            None => "start-on-show",
+        };
+        let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".claude/sessions")).unwrap();
         let home = home.canonicalize().unwrap();
@@ -1631,4 +1638,202 @@ fn the_history_of_a_tab_has_a_message_that_waits() {
     // The history is that of the whole test program.
     let mut all = all["messages"].as_array().unwrap().iter();
     assert!(all.any(|m| m["message"] == "history-2"));
+}
+
+// ----- texts for a tab that a control command starts --------------------------------
+
+/// A text for a tab that is not started goes one way: held for a saved Claude
+/// tab, and typed into the new shell of a plain tab.
+#[test]
+fn a_claude_tab_holds_its_text_and_a_plain_tab_gets_it_in_its_shell() {
+    let mut state = one_workspace(4, 0);
+    let plain = &mut state["workspaces"][0]["tabs"][1];
+    plain.as_object_mut().unwrap().remove("claude_session_id");
+    let mut desk = held_desk(&state);
+    let held = json!({ "target": "tab-0", "text": "for claude" });
+    assert_eq!(desk.call("tab.send", held).unwrap()["starting"], true);
+    let typed = json!({ "target": tab_id(1), "text": "for the shell" });
+    let answer = desk.call("tab.send", typed).unwrap();
+    assert_eq!(answer["starting"], Value::Null, "{answer}");
+    desk.wait("the line", |d| d.typed(1) == "for the shell\n");
+    desk.let_go();
+    desk.wait("the text", |d| d.sent(0) == "for claude");
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    assert_eq!(desk.typed(1), "for the shell\n");
+    assert_eq!(desk.sent(0), "for claude");
+    assert_eq!(desk.sent(1), "");
+    // Neither failed. The history is the one of every test here.
+    let history = desk.history();
+    let of = |(text, ..): &(String, String, String)| text.starts_with("for ");
+    assert!(!history.iter().any(of), "{history:?}");
+}
+
+/// The answer to a held text does not wait for `rustermd`.
+#[test]
+fn a_held_text_is_answered_while_the_shell_is_not_there() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(600));
+    let send = json!({ "target": "tab-0", "text": "early" });
+    let answer = desk.call("tab.send", send).unwrap();
+    assert_eq!(answer["starting"], true, "{answer}");
+    assert_eq!(answer["session_id"], Value::Null);
+    assert_eq!(desk.started(), [3]);
+    desk.daemon.release();
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    desk.let_go();
+    desk.wait("the text", |d| d.sent(0) == "early");
+}
+
+#[test]
+fn a_text_for_a_tab_that_reuse_has_started_waits_for_claude() {
+    let (state, folders) = folders("reuse-text", 4);
+    let mut desk = held_desk(&state);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(600));
+    let open = json!({ "cwd": folders[0], "reuse_existing": true, "focus": false });
+    assert_eq!(desk.call("tab.open", open).unwrap()["reused"], true);
+    let send = json!({ "target": "tab-0", "text": "reused" });
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    desk.daemon.release();
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    desk.let_go();
+    desk.wait("the text", |d| d.sent(0) == "reused");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+type Answer = mpsc::Receiver<Result<Value, String>>;
+
+/// Closes the saved tab 0, and asks for it again while `rustermd` makes no
+/// shell. A message to it is held from then on; its answer comes with that of
+/// the reopen, which is still to come.
+fn reopening_with_a_message(desk: &mut Desk, text: &str) -> Answer {
+    desk.call("tab.close", json!({ "target": "tab-0" }))
+        .unwrap();
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(600));
+    let (send, reopened) = mpsc::channel();
+    let control = desk.control.clone();
+    std::thread::spawn(move || {
+        let answer = rusterm::control::send_request(&control, "tab.reopen", json!({}));
+        let _ = send.send(answer.map_err(|error| error.to_string()));
+    });
+    // Before the window has the reopen, there is no tab with this id.
+    let message = json!({ "to": tab_id(0), "message": text, "from_label": "me" });
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match desk.call("msg.send", message.clone()) {
+            Ok(answer) => {
+                assert_eq!(answer["deliveries"][0]["status"], "starting", "{answer}");
+                return reopened;
+            }
+            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+        }
+    }
+}
+
+fn answered(desk: &mut Desk, answer: &Answer) -> Result<Value, String> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        desk.window().take_wake(Duration::from_millis(5));
+        if let Ok(answer) = answer.try_recv() {
+            return answer;
+        }
+        assert!(Instant::now() < deadline, "no answer");
+    }
+}
+
+#[test]
+fn a_text_waits_while_reopen_waits_for_the_shell_of_the_tab() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let reopened = reopening_with_a_message(&mut desk, "first");
+    let send = json!({ "target": tab_id(0), "text": "second" });
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    desk.daemon.release();
+    answered(&mut desk, &reopened).unwrap();
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    desk.let_go();
+    desk.wait("both texts", |d| {
+        d.sent(0) == "[Message from me] first\nsecond"
+    });
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+#[test]
+fn a_text_is_dropped_when_the_reopen_that_it_waits_for_fails() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    // It is asked more than once before the window gives up.
+    for _ in 0..8 {
+        desk.daemon.cut("spawn_session", Cut::Before);
+    }
+    let reopened = reopening_with_a_message(&mut desk, "lost");
+    desk.daemon.release();
+    answered(&mut desk, &reopened).unwrap_err();
+    assert_eq!(desk.becomes("lost", "failed"), "the tab was closed");
+}
+
+#[test]
+fn the_quit_question_counts_a_tab_that_starts_and_a_shell_on_the_way() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(600));
+    let send = json!({ "target": "tab-0", "text": "waits" });
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    let control = desk.control.clone();
+    std::thread::spawn(move || {
+        let open = json!({ "cwd": home() });
+        let _ = rusterm::control::send_request(&control, "tab.open", open);
+    });
+    // One that runs, one that starts and one that is asked for.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let window = desk.window();
+        window.take_wake(Duration::from_millis(20));
+        assert!(!window.runtime_mut().request_close().expect("close"));
+        window.draw();
+        let said = desk.name("quit-dialog-summary");
+        let window = desk.window();
+        window.runtime_mut().dispatch(Event::Cancel).unwrap();
+        window.draw();
+        if said.contains("3 個執行中") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{said}");
+    }
+    desk.daemon.release();
+}
+
+/// Run by the test below, which reads its log.
+#[test]
+#[ignore = "run by the test of the log"]
+fn a_window_ends_during_a_reopen() {
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let _reopened = reopening_with_a_message(&mut desk, "secret");
+    let kept = tabs(&desk.quit());
+    let ids: Vec<_> = kept.iter().map(|tab| tab["tab_id"].clone()).collect();
+    assert!(ids.contains(&json!(tab_id(0))), "{ids:?}");
+    assert_eq!(desk.typed(0), "");
+    desk.daemon.release();
+}
+
+#[test]
+fn a_window_that_ends_during_a_reopen_logs_the_text_that_waited() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_window_ends_during_a_reopen"])
+        .args(["--ignored", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(!log.contains("secret"), "{log}");
+    let lost = format!(
+        "a text for the tab {} was not sent: the window has ended",
+        tab_id(0)
+    );
+    assert_eq!(log.matches(&lost).count(), 1, "{log}");
 }

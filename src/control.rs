@@ -16,7 +16,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -116,6 +116,10 @@ pub(crate) struct Call {
     /// The caller went away, or was told that it took too long.
     pub(crate) gone: Arc<AtomicBool>,
     begun: Arc<AtomicBool>,
+    /// The caller was told that it took too long, and did not leave by itself.
+    told: Arc<AtomicBool>,
+    /// What exists by now, for the error of a time-out.
+    note: Arc<Mutex<String>>,
 }
 
 impl Call {
@@ -128,6 +132,31 @@ impl Call {
 
     pub(crate) fn is_gone(&self) -> bool {
         self.gone.load(Ordering::SeqCst)
+    }
+
+    /// Whether the caller was told of the time-out. A command that has a third
+    /// step makes nothing more then. It does for a caller that left.
+    pub(crate) fn timed_out(&self) -> bool {
+        self.told.load(Ordering::SeqCst)
+    }
+
+    /// Says what the error of a time-out has to say from now on.
+    pub(crate) fn exists(&self, what: impl Into<String>) {
+        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = what.into();
+    }
+
+    /// The error of a time-out. The flag is set first, so whoever reads it
+    /// after this makes nothing that the text does not have.
+    fn time_out(&self, left: bool, nothing: &str) -> String {
+        let begun = self.give_up();
+        if !left {
+            self.told.store(true, Ordering::SeqCst);
+        }
+        let note = self.note.lock().unwrap_or_else(PoisonError::into_inner);
+        match note.is_empty() {
+            true => timed_out(begun, nothing),
+            false => format!("timed out waiting for {APP} UI; {note}"),
+        }
     }
 
     /// The caller does not wait any longer. Whether the command has begun: in
@@ -539,7 +568,7 @@ fn handle_client(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    break ControlResponse::err(id, timed_out(call.give_up(), nothing));
+                    break ControlResponse::err(id, call.time_out(left_us, nothing));
                 }
                 // The window dropped it. The caller may have closed only its
                 // writing side, so it can still read this.
