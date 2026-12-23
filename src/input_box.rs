@@ -1,7 +1,11 @@
 //! Reads the input box of Claude Code from the screen, which is the only sign
 //! of a draft. See `docs/message-and-draft.md`.
 
-use crate::terminal::Snapshot;
+use crate::terminal::{Cell, CellFlags, Snapshot};
+
+const EDGE: char = '─';
+/// The sign and the blank behind it.
+const INDENT: usize = 2;
 
 /// What stands in the box.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,8 +25,55 @@ pub(crate) struct InputBox {
 }
 
 /// `None` when there is no box that can be read with certainty.
-pub(crate) fn read(_screen: &Snapshot) -> Option<InputBox> {
-    None
+pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
+    let cursor = screen.cursor.as_ref()?;
+    let low = (0..screen.size.rows)
+        .rev()
+        .find(|row| screen.row(*row).iter().all(|cell| cell.character == EDGE))?;
+    let color = screen.row(low).first()?.foreground;
+    // It can carry a name, or how many rows are out of view.
+    let top = (0..low).rev().find(|row| {
+        let last = screen.row(*row).last();
+        last.is_some_and(|cell| cell.character == EDGE && cell.foreground == color)
+    })?;
+    if top + 1 == low || !(top + 1..low).contains(&cursor.row) {
+        return None;
+    }
+    let stashed = screen
+        .row_text(top.checked_sub(1)?)
+        .trim_end()
+        .ends_with("draft stashed");
+
+    let sign = screen.row(top + 1).first()?.character;
+    let cut = screen.row_text(top).contains('↑');
+    if !matches!(sign, '❯' | '!') && !(cut && sign == ' ') {
+        return None;
+    }
+    let lines: Vec<String> = (top + 1..low).map(|row| typed(screen.row(row))).collect();
+    let text = lines.join("\n").trim_end().to_owned();
+    let start = (cursor.row, usize::from(cursor.column)) == (top + 1, INDENT);
+    let content = match sign {
+        _ if !text.is_empty() || !start => Content::Draft(text),
+        '!' => Content::Shell,
+        '❯' => Content::Empty,
+        _ => return None,
+    };
+    Some(InputBox { content, stashed })
+}
+
+/// The text of a row of the box. What is dim is a hint and not typed.
+fn typed(row: &[Cell]) -> String {
+    let mut text = String::new();
+    for cell in row.iter().skip(INDENT) {
+        if cell.flags.contains(CellFlags::DIM) {
+            text.push(' ');
+        } else if cell.character != '\0' {
+            text.push(cell.character);
+            text.push_str(cell.extra.as_deref().unwrap_or_default());
+        }
+    }
+    text.truncate(text.trim_end().len());
+    text
 }
 
 #[cfg(test)]

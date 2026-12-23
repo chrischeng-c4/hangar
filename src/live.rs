@@ -25,6 +25,7 @@ use weave_desktop::{action, Action};
 use crate::cells::{self, SearchHighlight, Selection};
 use crate::claude_session::ClaudeSessionInfo;
 use crate::copies::Copies;
+use crate::deliver::{deliver, steps, Message};
 use crate::terminal::{
     DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
     SpawnOptions, Terminal, INPUT_LIMIT,
@@ -720,38 +721,49 @@ impl Live {
             }
             return Ok(usize::from(enter));
         }
-        let payload = move |text: &str, claude: bool, bracketed: bool| {
-            let long = text.contains('\n') || text.len() > 32;
-            if paste || (claude && bracketed && long) {
-                input::paste(text, true)
-            } else {
-                text.as_bytes().to_vec()
-            }
-        };
         // For the answer. What is typed goes by the program as it is then.
-        let bracketed = self.shown.borrow().snapshot.bracketed_paste;
-        let total = payload(text, self.is_claude_code(), bracketed).len() + usize::from(enter);
+        let shown = Now {
+            screen: Arc::clone(&self.shown.borrow().snapshot),
+            exit: None,
+            status: self.status(),
+            typed: 0,
+        };
+        let typed = steps(text, paste, enter, &shown);
+        let total = typed.iter().map(|(_, bytes)| bytes.len()).sum();
+        let message = Message {
+            text: text.to_owned(),
+            paste,
+            gone: Arc::default(),
+        };
         let text = text.to_owned();
+        let weak = Arc::downgrade(&self.transport);
         let make: MakeSteps = Box::new(move |now| {
-            let claude = now.is_claude_code();
-            let bytes = payload(&text, claude, now.screen.bracketed_paste);
-            let pause = match bytes.len() {
-                257.. => Duration::from_millis(80),
-                33.. => Duration::from_millis(50),
-                _ if claude || paste => Duration::from_millis(50),
-                _ => Duration::ZERO,
-            };
-            let mut steps = at_once(bytes);
-            if enter {
-                steps.push((pause, b"\r".to_vec()));
+            let reports = now.status.as_ref().is_some_and(|s| s.app.is_some());
+            if !(enter && reports) {
+                return steps(&text, paste, enter, now);
             }
-            steps
+            // The window did not know of the program yet. The rules hold all
+            // the same, but nobody waits for the answer any more.
+            let late = std::thread::Builder::new().name("late-message".into());
+            let _ = late.spawn(move || {
+                let Some(to) = weak.upgrade() else { return };
+                if let Some(why) = deliver(&*to, &message).reason() {
+                    eprintln!("{}: a message was not sent: {why}", crate::names::CLI);
+                }
+            });
+            Steps::new()
         });
         self.transport.acknowledge_status();
         self.transport
             .write_checked(total, make, Box::new(|_| {}))
             .map_err(|err| format!("failed to write to terminal: {err}"))?;
         Ok(total)
+    }
+
+    /// Whether the program says what it does. A message for it is
+    /// [delivered](deliver), and not only typed.
+    pub(crate) fn reports(&self) -> bool {
+        self.status().is_some_and(|status| status.app.is_some())
     }
 
     /// Returns up to the last `limit` lines of terminal output (scrollback + screen),
@@ -3194,6 +3206,9 @@ mod tests {
         }
         fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
             self.inner.send_control_input(text, submit)
+        }
+        fn deliver(&self, message: Message) -> crate::deliver::Answer {
+            self.inner.deliver(message)
         }
         fn resize(&self, c: u16, r: u16, w: u16, h: u16) -> std::io::Result<()> {
             self.inner.resize(c, r, w, h)

@@ -39,7 +39,7 @@ They are one item in the queue of the tab ([window-and-rustermd.md](window-and-r
 2. Paste the message, then look until the box shows it: as text, or as `[Pasted text #2 +4 lines]` for a long one. The box was empty and the user's keys wait, so an older paste cannot be taken for the message. Then ask for the count of the writes; when another client typed too, stop. Then Enter.
 3. Look until the message has left the box, and the draft is back. When the box is empty and the stash is still there, press `Ctrl+S` once and look again.
 
-Each look has a limit of 1.5 s, the one for the draft that comes back 1 s. In the measurement each step took less than 50 ms.
+Each look has a limit of 1.5 s, the one for the draft that comes back 1 s. In the measurement each step took less than 50 ms, and a whole message 0.12 to 0.16 s.
 
 **After a stop** Rusterm never deletes text and never presses `Ctrl+S` while the box may still receive the message: that could stash the message and lose the draft. The draft stays stashed, and the answer says so. The user gets it back with `Ctrl+S` in an empty box.
 
@@ -78,8 +78,11 @@ A tab whose program reports nothing gets its text as before, and the answer come
 - For Codex and Antigravity Rusterm knows only the keys that went through this window. After a restart of the window it does not know of an older half written line.
 - The permission question itself was not looked at for this change. It is recognised by the state that Claude Code reports, and by the missing box; the `/model` choice was looked at and has no box and no cursor.
 - A shell that does not mark its prompt (OSC 133) cannot be told from Claude Code that has ended with a result nobody has looked at. The message is not sent then, until the user has looked at the tab and the shell shows a new prompt.
+- When a message stays in the box unsent, the keys that the user typed meanwhile are put behind it. They are not dropped.
 - Two messages that wait for the same tab at the same time can arrive in either order.
 
 ## Tests
 
 `src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code.
+
+On 2026-12-23 the code was also tried once by hand on the real Claude Code 2.1.357, in a test process and with an API address where nothing listens, so nothing left the Mac. Three messages in a row (short, 7 lines, 350 letters) went out alone and the draft came back each time: at 100 columns, at 40 columns with a session name and three lines of draft, and in normal mode of vim, idle and while Claude worked. With a draft and a stash nothing was typed. This try is not a part of the test suite.

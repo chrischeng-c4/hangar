@@ -2,11 +2,27 @@
 //! The rules are in `docs/message-and-draft.md`.
 
 use std::io;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::transport::Now;
+use crate::input;
+use crate::input_box::{self, Content, InputBox};
+use crate::terminal::{Prompt, State};
+use crate::transport::{Now, SessionTransport, Steps};
+
+const CTRL_S: &[u8] = b"\x13";
+const ENTER: &[u8] = b"\r";
+/// How long a key may take until the screen shows what it did.
+const SHOWS: Duration = Duration::from_millis(1500);
+/// The same for the draft that comes back.
+const COMES_BACK: Duration = Duration::from_secs(1);
+const LOOK_AGAIN: Duration = Duration::from_millis(30);
+/// An Enter right behind a paste is taken as a part of it.
+const BEFORE_ENTER: Duration = Duration::from_millis(50);
+/// No try starts later. The sender has 15 s in all.
+const WAITS: Duration = Duration::from_secs(8);
+const NEXT_TRY: Duration = Duration::from_millis(250);
 
 /// The tab, for the one who types into it.
 pub(crate) trait Tab {
@@ -24,17 +40,17 @@ pub(crate) trait Tab {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Message {
-    pub(crate) text: String,
+pub struct Message {
+    pub text: String,
     /// The sender wants a bracketed paste in any program.
-    pub(crate) paste: bool,
+    pub paste: bool,
     /// The sender does not wait any more.
-    pub(crate) gone: Arc<AtomicBool>,
+    pub gone: Arc<AtomicBool>,
 }
 
 /// What became of a draft in the box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Draft {
+pub enum Draft {
     None,
     Restored,
     Stashed,
@@ -44,7 +60,7 @@ pub(crate) enum Draft {
 
 /// Why a message was not sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Why {
+pub enum Why {
     Question,
     TwoDrafts,
     ShellMode,
@@ -62,12 +78,37 @@ pub(crate) enum Why {
 impl Why {
     /// It can be over soon without the sender, so it is tried again.
     pub(crate) fn passes(self) -> bool {
-        false
+        matches!(
+            self,
+            Self::Question | Self::TwoDrafts | Self::ShellMode | Self::NoBox | Self::HalfWritten
+        )
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Question => "the program waits for an answer of the user",
+            Self::TwoDrafts => "the input box has a draft, and another one is stashed",
+            Self::ShellMode => "the input box is in shell mode",
+            Self::NoBox => "the input box cannot be read",
+            Self::HalfWritten => "a line may be half written in this program",
+            Self::NoStash => "Ctrl+S did not put the draft aside",
+            Self::NotShown => {
+                "the message did not appear in the input box, so Enter was not pressed"
+            }
+            Self::OtherInput => "something else typed into the tab, so Enter was not pressed",
+            Self::StillThere => "the message is still in the input box after Enter",
+            Self::Ended => "the program has ended, or the tab was closed",
+            Self::Gone => "the sender did not wait",
+            Self::NoAnswer => concat!(
+                crate::names::daemon!(),
+                " did not answer; it is not known what was typed"
+            ),
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Answer {
+pub enum Answer {
     Sent(Draft),
     /// `stashed`: the draft of the user was put aside, or may have been.
     Not {
@@ -76,16 +117,305 @@ pub(crate) enum Answer {
     },
 }
 
+impl Answer {
+    /// Why it was not sent, for the sender.
+    pub(crate) fn reason(self) -> Option<String> {
+        let Self::Not { why, stashed } = self else {
+            return None;
+        };
+        let stashed = match (stashed, why) {
+            (false, _) => "",
+            (true, Why::NoStash) => {
+                ". If the draft of the user is stashed, Ctrl+S in the empty box brings it back"
+            }
+            (true, _) => {
+                ". The draft of the user is stashed; Ctrl+S in the empty box brings it back"
+            }
+        };
+        Some(format!("{}{stashed}", why.text()))
+    }
+
+    /// What became of the draft of the user.
+    pub(crate) fn draft(self) -> Option<&'static str> {
+        match self {
+            Self::Sent(Draft::Restored) => Some("restored"),
+            Self::Sent(Draft::Stashed) => Some("stashed"),
+            Self::Sent(Draft::Unknown) => Some("unknown"),
+            Self::Sent(Draft::None) | Self::Not { .. } => None,
+        }
+    }
+}
+
 /// Whether a line is half written after `bytes` of the user.
-pub(crate) fn half_written_after(before: bool, _bytes: &[u8]) -> bool {
-    before
+pub(crate) fn half_written_after(before: bool, bytes: &[u8]) -> bool {
+    let report = [&b"\x1b[<"[..], b"\x1b[M", b"\x1b[I", b"\x1b[O"];
+    if bytes.is_empty() || report.iter().any(|start| bytes.starts_with(start)) {
+        return before;
+    }
+    // Escape and Enter make a new line in the text.
+    let enter = bytes.ends_with(ENTER) && !bytes.ends_with(b"\x1b\r");
+    !(enter || bytes == b"\x1b[13u")
+}
+
+/// The writes for a program without a box that can be read.
+pub(crate) fn steps(text: &str, paste: bool, enter: bool, now: &Now) -> Steps {
+    let claude = now.is_claude_code();
+    let long = text.contains('\n') || text.len() > 32;
+    let bytes = if paste || (claude && now.screen.bracketed_paste && long) {
+        input::paste(text, true)
+    } else {
+        text.as_bytes().to_vec()
+    };
+    let pause = match bytes.len() {
+        257.. => Duration::from_millis(80),
+        33.. => Duration::from_millis(50),
+        _ if claude || paste => Duration::from_millis(50),
+        _ => Duration::ZERO,
+    };
+    let mut steps = vec![(Duration::ZERO, bytes)];
+    if enter {
+        steps.push((pause, ENTER.to_vec()));
+    }
+    steps
+}
+
+/// Tries until the message is sent, or until it is clear that it will not be.
+/// It waits, so the thread that draws does not call it.
+pub(crate) fn deliver(to: &dyn SessionTransport, message: &Message) -> Answer {
+    let start = Instant::now();
+    loop {
+        let answer = to.deliver(message.clone());
+        match answer {
+            Answer::Not { why, .. } if why.passes() && start.elapsed() < WAITS => {
+                std::thread::sleep(NEXT_TRY);
+            }
+            Answer::Sent(_) => {
+                to.acknowledge_status();
+                return answer;
+            }
+            Answer::Not { .. } => return answer,
+        }
+    }
 }
 
 /// Tries once.
 pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
-    let _ = tab.write(message.text.as_bytes());
-    let _ = tab.write(b"\r");
-    Answer::Sent(Draft::None)
+    let mut stashed = false;
+    attempt(tab, message, &mut stashed).unwrap_or_else(|error| {
+        let why = match error.kind() {
+            io::ErrorKind::Interrupted => Why::Ended,
+            _ => Why::NoAnswer,
+        };
+        Answer::Not { why, stashed }
+    })
+}
+
+/// `stashed` says whether `Ctrl+S` was pressed for a draft.
+fn attempt(tab: &mut dyn Tab, message: &Message, stashed: &mut bool) -> io::Result<Answer> {
+    let not = |why, stashed| Ok(Answer::Not { why, stashed });
+    if message.gone.load(Ordering::Acquire) {
+        return not(Why::Gone, false);
+    }
+    let mut now = tab.look()?;
+    if now.exit.is_some() {
+        return not(Why::Ended, false);
+    }
+    let Some(status) = now.status.as_ref().filter(|status| status.app.is_some()) else {
+        return as_before(tab, message, &now);
+    };
+    if status.state == State::Blocked {
+        return not(Why::Question, false);
+    }
+    if !now.is_claude_code() {
+        return match tab.half_written() && !tab.at_prompt() {
+            true => not(Why::HalfWritten, false),
+            false => as_before(tab, message, &now),
+        };
+    }
+    if now.screen.scroll_offset > 0 {
+        tab.to_bottom();
+        now = tab.look()?;
+    }
+    let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
+        return match tab.at_prompt() {
+            true => as_before(tab, message, &now),
+            false => not(Why::NoBox, false),
+        };
+    };
+    let mut writes = now.typed;
+    match (&found.content, found.stashed) {
+        (Content::Shell, _) => return not(Why::ShellMode, false),
+        (Content::Draft(_), true) => return not(Why::TwoDrafts, false),
+        (Content::Empty, _) => {}
+        (Content::Draft(_), false) => {
+            *stashed = true;
+            tab.write(CTRL_S)?;
+            writes += 1;
+            let aside = |found: Option<&InputBox>| {
+                found.is_some_and(|b| b.stashed && b.content == Content::Empty)
+            };
+            let (seen, after) = until(tab, SHOWS, aside)?;
+            if !seen {
+                return not(Why::NoStash, true);
+            }
+            if after.typed != writes {
+                return not(Why::OtherInput, true);
+            }
+        }
+    }
+
+    // Always as a paste: typed letters are commands in vim mode.
+    tab.write(&input::paste(&message.text, true))?;
+    writes += 1;
+    let shown = |found: Option<&InputBox>| found.is_some_and(|b| shows(&b.content, &message.text));
+    let (seen, _) = until(tab, SHOWS, shown)?;
+    if !seen {
+        return not(Why::NotShown, *stashed);
+    }
+    tab.pause(BEFORE_ENTER)?;
+    let now = tab.look()?;
+    let there = input_box::read(&now.screen);
+    if now.typed != writes {
+        return not(Why::OtherInput, *stashed);
+    }
+    if !shown(there.as_ref()) {
+        return not(Why::NotShown, *stashed);
+    }
+    tab.write(ENTER)?;
+    let content = there.map(|b| b.content);
+    let left = |found: Option<&InputBox>| found.map(|b| &b.content) != content.as_ref();
+    if !until(tab, SHOWS, left)?.0 {
+        return not(Why::StillThere, *stashed);
+    }
+    // It is sent. What goes wrong from here on is about the draft only.
+    Ok(Answer::Sent(match *stashed {
+        true => give_back(tab).unwrap_or(Draft::Unknown),
+        false => Draft::None,
+    }))
+}
+
+/// Sees that the draft is back in the box, and helps once.
+fn give_back(tab: &mut dyn Tab) -> io::Result<Draft> {
+    let back = |found: Option<&InputBox>| {
+        found.is_some_and(|b| !b.stashed && matches!(b.content, Content::Draft(_)))
+    };
+    let (seen, now) = until(tab, COMES_BACK, back)?;
+    if seen {
+        return Ok(Draft::Restored);
+    }
+    match input_box::read(&now.screen) {
+        Some(b) if b.stashed && b.content == Content::Empty => {
+            tab.write(CTRL_S)?;
+            Ok(match until(tab, COMES_BACK, back)?.0 {
+                true => Draft::Restored,
+                false => Draft::Stashed,
+            })
+        }
+        Some(b) if b.stashed => Ok(Draft::Stashed),
+        _ => Ok(Draft::Unknown),
+    }
+}
+
+/// Looks until the box is as `wanted`, but not longer than `limit`. Also gives
+/// the last look.
+fn until(
+    tab: &mut dyn Tab,
+    limit: Duration,
+    wanted: impl Fn(Option<&InputBox>) -> bool,
+) -> io::Result<(bool, Now)> {
+    let end = tab.now() + limit;
+    loop {
+        let now = tab.look()?;
+        let seen = wanted(input_box::read(&now.screen).as_ref());
+        if seen || tab.now() >= end {
+            return Ok((seen, now));
+        }
+        tab.pause(LOOK_AGAIN)?;
+    }
+}
+
+/// Whether the box, which was empty, now holds `text`. Claude Code breaks the
+/// lines, shows a part of a tall text, and writes `[Pasted text #1]` for a
+/// long one. So the letters in view must be in the text, in this order.
+fn shows(content: &Content, text: &str) -> bool {
+    let Content::Draft(seen) = content else {
+        return false;
+    };
+    let mut letters = text.chars();
+    without_marks(seen)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .all(|c| letters.any(|letter| letter == c))
+}
+
+fn without_marks(seen: &str) -> String {
+    let (mut rest, mut text) = (seen, String::new());
+    while let Some((at, end)) = ["[Pasted text #", "[Image #"]
+        .iter()
+        .filter_map(|mark| rest.find(mark))
+        .min()
+        .and_then(|at| Some((at, at + rest[at..].find(']')? + 1)))
+    {
+        text.push_str(&rest[..at]);
+        rest = &rest[end..];
+    }
+    text + rest
+}
+
+fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Answer> {
+    for (pause, bytes) in steps(&message.text, message.paste, true, now) {
+        tab.pause(pause)?;
+        tab.write(&bytes)?;
+    }
+    if now.screen.scroll_offset > 0 {
+        tab.to_bottom();
+    }
+    Ok(Answer::Sent(Draft::None))
+}
+
+/// A tab that is reached without a queue. Each call waits.
+pub(crate) struct Direct<'a> {
+    pub(crate) to: &'a dyn SessionTransport,
+    pub(crate) half_written: bool,
+}
+
+impl Tab for Direct<'_> {
+    fn look(&mut self) -> io::Result<Now> {
+        self.to.sync_state()?;
+        let screen = self.to.snapshot();
+        let (exit, status) = self.to.program_status();
+        Ok(Now {
+            screen,
+            exit,
+            status,
+            typed: self.to.user_input_seq(),
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.to.write_user(bytes)
+    }
+
+    fn pause(&mut self, pause: Duration) -> io::Result<()> {
+        std::thread::sleep(pause);
+        Ok(())
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn half_written(&self) -> bool {
+        self.half_written
+    }
+
+    fn at_prompt(&mut self) -> bool {
+        self.to.prompt() == Prompt::Ready
+    }
+
+    fn to_bottom(&mut self) {
+        self.to.scroll_to_bottom();
+    }
 }
 
 #[cfg(test)]

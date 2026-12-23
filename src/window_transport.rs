@@ -9,12 +9,14 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonPush, ProgramStatusReply, SessionInfo, DAEMON_PROTOCOL_VERSION};
 use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport, Subscription};
+use crate::deliver::{Answer, Message, Why};
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::tab_input::{self, Change};
@@ -738,6 +740,19 @@ impl SessionTransport for WindowTransport {
     fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
         let bytes = size;
         self.take_input(size, Change::Checked { bytes, make, done })
+    }
+
+    fn deliver(&self, message: Message) -> Answer {
+        let (reply, answer) = sync_channel(1);
+        let size = message.text.len();
+        // Without an answer the message was dropped with the tab.
+        self.take_input(size, Change::Message { message, reply })
+            .ok()
+            .and_then(|()| answer.recv().ok())
+            .unwrap_or(Answer::Not {
+                why: Why::Ended,
+                stashed: false,
+            })
     }
 
     fn hold_input(&self, until: Hold) {
