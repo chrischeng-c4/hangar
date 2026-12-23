@@ -29,6 +29,7 @@ mod copies;
 pub mod daemon;
 pub mod daemon_client;
 mod daemon_upgrade;
+mod deliver;
 mod dialog;
 pub mod discover;
 mod folder;
@@ -36,6 +37,7 @@ mod git_head;
 mod hive;
 mod hive_view;
 mod input;
+mod input_box;
 mod inspector;
 #[cfg(test)]
 mod inspector_tests;

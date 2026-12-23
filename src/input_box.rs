@@ -1,0 +1,154 @@
+//! Reads the input box of Claude Code from the screen, which is the only sign
+//! of a draft. See `docs/message-and-draft.md`.
+
+use crate::terminal::Snapshot;
+
+/// What stands in the box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Content {
+    Empty,
+    /// The text that is in view, without the sign in front of it.
+    Draft(String),
+    /// Shell mode without a command. A text would run as one.
+    Shell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InputBox {
+    pub(crate) content: Content,
+    /// Another draft was put aside.
+    pub(crate) stashed: bool,
+}
+
+/// `None` when there is no box that can be read with certainty.
+pub(crate) fn read(_screen: &Snapshot) -> Option<InputBox> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deliver::fake_claude::FakeClaude;
+    use crate::terminal::snapshot_from_vt;
+
+    fn seen(claude: &FakeClaude) -> Option<InputBox> {
+        let (columns, rows) = (claude.columns as u16, claude.rows as u16);
+        read(&snapshot_from_vt(columns, rows, claude.screen().as_bytes()))
+    }
+
+    fn raw(screen: &str) -> Option<InputBox> {
+        read(&snapshot_from_vt(24, 8, screen.as_bytes()))
+    }
+
+    fn found(content: Content, stashed: bool) -> Option<InputBox> {
+        Some(InputBox { content, stashed })
+    }
+
+    fn draft(text: &str) -> Content {
+        Content::Draft(text.into())
+    }
+
+    #[test]
+    fn an_empty_box_is_empty_with_or_without_its_placeholder() {
+        let mut claude = FakeClaude::default();
+        assert_eq!(seen(&claude), found(Content::Empty, false));
+        claude.working = true;
+        assert_eq!(seen(&claude), found(Content::Empty, false));
+        claude.stash = Some(("old".into(), false));
+        assert_eq!(seen(&claude), found(Content::Empty, true));
+        let edge = "─".repeat(24);
+        let bare = format!("{edge}\r\n❯\r\n{edge}\r\n  status\x1b[2;3H");
+        assert_eq!(raw(&bare), found(Content::Empty, false));
+    }
+
+    #[test]
+    fn a_draft_is_read_in_every_form() {
+        for (text, want) in [
+            ("my draft", "my draft"),
+            ("one\ntwo", "one\ntwo"),
+            ("/co", "/co"),
+            ("Try \"fix lint errors\"", "Try \"fix lint errors\""),
+            ("   ", ""),
+            ("!ls", "ls"),
+            ("a\nb\nc\nd\ne\nf", "[Pasted text #1 +5 lines]"),
+        ] {
+            let mut claude = FakeClaude::with_draft(text);
+            assert_eq!(seen(&claude), found(draft(want), false), "{text:?}");
+            claude.stash = Some(("old".into(), false));
+            assert_eq!(seen(&claude), found(draft(want), true), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_draft_taller_than_the_box_is_a_draft() {
+        let mut claude = FakeClaude::default();
+        claude.text = (0..14).map(|n| format!("row {n}\n")).collect();
+        let Some(InputBox {
+            content: Content::Draft(text),
+            stashed: false,
+        }) = seen(&claude)
+        else {
+            panic!("{:?}", seen(&claude));
+        };
+        assert!(text.starts_with("row 5\nrow 6"), "{text}");
+    }
+
+    #[test]
+    fn shell_mode_without_a_command_is_not_empty() {
+        let mut claude = FakeClaude::default();
+        claude.shell = true;
+        assert_eq!(seen(&claude), found(Content::Shell, false));
+    }
+
+    #[test]
+    fn a_named_session_and_a_narrow_window_are_read() {
+        for columns in [24, 50, 100] {
+            let mut claude = FakeClaude::with_draft("abc");
+            claude.columns = columns;
+            claude.name = "rusterm:context-usage".into();
+            claude.stash = Some(("old".into(), false));
+            assert_eq!(seen(&claude), found(draft("abc"), true), "{columns}");
+        }
+    }
+
+    #[test]
+    fn lines_in_the_conversation_are_not_the_box() {
+        let mut claude = FakeClaude::default();
+        claude.sent = vec!["one".into(), "two".into()];
+        assert_eq!(seen(&claude), found(Content::Empty, false));
+    }
+
+    #[test]
+    fn without_a_whole_box_nothing_is_read() {
+        let mut claude = FakeClaude::with_draft("abc");
+        claude.question = true;
+        assert_eq!(seen(&claude), None, "a question");
+
+        let edge = "─".repeat(24);
+        let red = format!("\x1b[31m{edge}\x1b[m");
+        for (what, screen) in [
+            ("a shell", "$ ls\r\n$ ".to_owned()),
+            ("one edge", format!("❯ abc\r\n{edge}\x1b[1;6H")),
+            (
+                "another color",
+                format!("{red}\r\n❯ abc\r\n{edge}\x1b[2;6H"),
+            ),
+            ("no sign", format!("{edge}\r\n  abc\r\n{edge}\x1b[2;6H")),
+            ("nothing inside", format!("{edge}\r\n{edge}\x1b[1;1H")),
+            (
+                "the cursor is somewhere else",
+                format!("{edge}\r\n❯ abc\r\n{edge}\r\n$ \x1b[4;3H"),
+            ),
+            (
+                "no cursor",
+                format!("{edge}\r\n❯ abc\r\n{edge}\x1b[2;6H\x1b[?25l"),
+            ),
+            (
+                "a short edge",
+                format!("{edge}\r\n❯ abc\r\n{}\x1b[2;6H", "─".repeat(20)),
+            ),
+        ] {
+            assert_eq!(raw(&screen), None, "{what}");
+        }
+    }
+}

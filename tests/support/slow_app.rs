@@ -23,6 +23,19 @@ pub const PROMPT: Duration = Duration::from_millis(100);
 pub const ECHO: &str = "stty -echo; echo ready; while read x; do \
     case $x in /*) cd \"$x\"; echo \"at-$x\";; !*) echo \"$x\";; *) echo \"got-$x\";; esac; done";
 
+/// Gives this test binary an empty home folder, so that no test reads the
+/// Claude sessions of the user (#183). Each test calls it before it opens its
+/// app, so nothing reads the variable before it is set. The folder belongs to
+/// Cargo, so none is left in the temporary folder.
+pub fn empty_home() {
+    static HOME: std::sync::Once = std::sync::Once::new();
+    HOME.call_once(|| {
+        let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("empty-home");
+        std::fs::create_dir_all(&home).expect("a home folder");
+        std::env::set_var("HOME", home);
+    });
+}
+
 pub struct App {
     pub harness: Harness,
     pub daemon: SlowDaemon,

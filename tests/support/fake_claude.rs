@@ -1,0 +1,250 @@
+//! A stand-in for the input box of Claude Code 2.1.357, as it was looked at
+//! for `docs/message-and-draft.md`. It takes keys and draws the screen. The
+//! unit tests of `src/deliver.rs` use it too, so it needs only `std`.
+
+#![allow(dead_code)]
+
+const BOX_ROWS: usize = 10;
+
+#[derive(Clone, Debug)]
+pub struct FakeClaude {
+    pub columns: usize,
+    pub rows: usize,
+    /// The name of the session, in the upper edge of the box.
+    pub name: String,
+    pub app: &'static str,
+    /// What stands in the box, without the `!` of the shell mode.
+    pub text: String,
+    pub shell: bool,
+    /// The one draft that was put aside, and its mode.
+    pub stash: Option<(String, bool)>,
+    pub working: bool,
+    /// A question that waits. It takes the place of the box.
+    pub question: bool,
+    /// Typed letters are commands (vim mode).
+    pub normal_mode: bool,
+    /// What was submitted, in order.
+    pub sent: Vec<String>,
+    /// `Ctrl+S` means something else.
+    pub other_ctrl_s: bool,
+    /// A draft does not come back by itself.
+    pub keeps_stash: bool,
+    pub ignores_paste: bool,
+    pub ignores_enter: bool,
+    /// A question comes up when a text was pasted.
+    pub asks_after_paste: bool,
+    /// How often `Ctrl+S` was pressed.
+    pub stash_keys: usize,
+    pastes: Vec<(String, String)>,
+}
+
+impl Default for FakeClaude {
+    fn default() -> Self {
+        Self {
+            columns: 60,
+            rows: 24,
+            name: String::new(),
+            app: "claude-code",
+            text: String::new(),
+            shell: false,
+            stash: None,
+            working: false,
+            question: false,
+            normal_mode: false,
+            sent: Vec::new(),
+            other_ctrl_s: false,
+            keeps_stash: false,
+            ignores_paste: false,
+            ignores_enter: false,
+            asks_after_paste: false,
+            stash_keys: 0,
+            pastes: Vec::new(),
+        }
+    }
+}
+
+impl FakeClaude {
+    pub fn with_draft(draft: &str) -> Self {
+        let mut claude = Self::default();
+        claude.paste(draft);
+        claude
+    }
+
+    /// The draft with pasted texts in full.
+    pub fn draft(&self) -> String {
+        self.full(&self.text, self.shell)
+    }
+
+    fn full(&self, text: &str, shell: bool) -> String {
+        let mut full = text.to_owned();
+        for (sign, pasted) in &self.pastes {
+            full = full.replace(sign, pasted);
+        }
+        format!("{}{full}", if shell { "!" } else { "" })
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        let lines = text.lines().count();
+        let mut text = text;
+        if self.text.is_empty() && !self.shell && text.starts_with('!') {
+            self.shell = true;
+            text = &text[1..];
+        }
+        if lines < 5 && text.chars().count() < 800 {
+            self.text.push_str(text);
+            return;
+        }
+        let number = self.pastes.len() + 1;
+        let sign = match lines {
+            1 => format!("[Pasted text #{number}]"),
+            _ => format!("[Pasted text #{number} +{} lines]", lines - 1),
+        };
+        self.text.push_str(&sign);
+        self.pastes.push((sign, text.to_owned()));
+    }
+
+    pub fn key(&mut self, bytes: &[u8]) {
+        let mut left = String::from_utf8_lossy(bytes).into_owned();
+        while !left.is_empty() {
+            if let Some(rest) = left.strip_prefix("\x1b[200~") {
+                let (text, after) = rest.split_once("\x1b[201~").expect("a whole paste");
+                if !self.question && !self.ignores_paste {
+                    self.paste(text);
+                    self.question = self.asks_after_paste;
+                }
+                left = after.to_owned();
+                continue;
+            }
+            let key = left.remove(0);
+            self.press(key);
+        }
+    }
+
+    fn press(&mut self, key: char) {
+        match key {
+            _ if self.question => {
+                self.sent.push(format!("ANSWER {key:?}"));
+                self.question = false;
+            }
+            '\x13' => {
+                self.stash_keys += 1;
+                if self.other_ctrl_s {
+                } else if self.text.is_empty() && !self.shell {
+                    if let Some((text, shell)) = self.stash.take() {
+                        (self.text, self.shell) = (text, shell);
+                    }
+                } else {
+                    self.stash = Some((std::mem::take(&mut self.text), self.shell));
+                    self.shell = false;
+                }
+            }
+            '\r' if self.text.is_empty() || self.ignores_enter => {}
+            '\r' => {
+                self.sent.push(self.draft());
+                (self.text, self.shell) = (String::new(), false);
+                if !self.keeps_stash {
+                    if let Some((text, shell)) = self.stash.take() {
+                        (self.text, self.shell) = (text, shell);
+                    }
+                }
+            }
+            '\x7f' => {
+                self.text.pop();
+            }
+            _ if self.normal_mode => {}
+            '!' if self.text.is_empty() && !self.shell => self.shell = true,
+            key => self.text.push(key),
+        }
+    }
+
+    /// The whole screen as the program writes it.
+    pub fn screen(&self) -> String {
+        const GREY: &str = "\x1b[38;2;136;136;136m";
+        let state = match (self.question, self.working) {
+            (true, _) => "blocked",
+            (_, true) => "working",
+            _ => "idle",
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for sent in &self.sent {
+            lines.push(format!("❯ SENT<{}>", sent.replace('\n', "|")));
+            // A line in an answer is not the edge of the box.
+            lines.push(format!("  {}", "─".repeat(self.columns - 4)));
+        }
+        let mut cursor = None;
+        if self.question {
+            lines.push("─".repeat(self.columns));
+            lines.push(" Do you want to proceed?".into());
+            lines.push(" ❯ 1. Yes".into());
+            lines.push("   2. No".into());
+            lines.push(" Esc to cancel".into());
+        } else {
+            let mut hint = "● high · /effort".to_owned();
+            if self.stash.is_some() {
+                hint = "● h… · draft stashed".into();
+            }
+            let pad = self.columns.saturating_sub(hint.chars().count() + 1);
+            lines.push(format!(
+                "{}\x1b[38;2;168;168;168m{hint}\x1b[m",
+                " ".repeat(pad)
+            ));
+            let body = self.body();
+            let hidden = body.len().saturating_sub(BOX_ROWS);
+            let mut edge = match (hidden, self.name.as_str()) {
+                (0, "") => "─".repeat(self.columns),
+                (0, name) => format!(" {name} ─"),
+                (n, _) => format!("─── ↑ {n} more ─"),
+            };
+            let missing = self.columns.saturating_sub(edge.chars().count());
+            if hidden > 0 {
+                edge.push_str(&"─".repeat(missing));
+            } else {
+                edge.insert_str(0, &"─".repeat(missing));
+            }
+            lines.push(format!("{GREY}{edge}\x1b[m"));
+            for (n, line) in body.iter().enumerate().skip(hidden) {
+                let sign = match (n, self.shell) {
+                    (0, true) => "\x1b[38;2;253;93;177m!\x1b[m",
+                    (0, false) => "❯",
+                    _ => " ",
+                };
+                lines.push(format!("{sign} {line}"));
+            }
+            let end = body.last().map_or(0, |line| line.chars().count());
+            cursor = Some((lines.len(), end + 3));
+            if self.text.is_empty() {
+                let place = lines.last_mut().expect("the box");
+                place.push_str("\x1b[2mTry \"fix lint errors\"\x1b[m");
+            }
+            lines.push(format!("{GREY}{}\x1b[m", "─".repeat(self.columns)));
+            lines.push("  ⏵⏵ auto mode on".into());
+        }
+        let skip = lines.len().saturating_sub(self.rows);
+        let mut out = format!(
+            "\x1b[?1049h\x1b[?2004h\x1b]7501;app={}:state={state}\x07\x1b[?2026h\x1b[?25l\x1b[2J",
+            self.app
+        );
+        for (n, line) in lines.iter().skip(skip).enumerate() {
+            out.push_str(&format!("\x1b[{};1H{line}", n + 1));
+        }
+        if let Some((row, column)) = cursor {
+            out.push_str(&format!("\x1b[{};{column}H\x1b[?25h", row - skip));
+        }
+        out.push_str("\x1b[?2026l");
+        out
+    }
+
+    /// The rows of the draft, broken at the width of the box.
+    fn body(&self) -> Vec<String> {
+        let width = self.columns - 3;
+        let mut rows = Vec::new();
+        for line in self.text.split('\n') {
+            let letters: Vec<char> = line.chars().collect();
+            if letters.is_empty() {
+                rows.push(String::new());
+            }
+            rows.extend(letters.chunks(width).map(|row| row.iter().collect()));
+        }
+        rows
+    }
+}
