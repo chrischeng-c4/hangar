@@ -114,7 +114,7 @@ Two rare cases are left:
 
 ## Control commands (part 3)
 
-A command has up to three steps. The window thread finds the tab and checks the rights, a worker asks `rustermd` or runs git, and the window thread applies the result. Commands that need no worker (`tab list`, `tab status`, `workspace list` and the like) answer from the mirror at once, with no request.
+A command has up to three steps. The window thread finds the tab and checks the rights, a worker asks `rustermd` or runs git, and the window thread applies the result. Commands that need no worker (`tab list`, `tab status` and the like) answer from the mirror at once, with no request. `workspace list` and the other commands that answer with a workspace need a worker for one thing, the kind of its folder.
 
 - Answers and errors keep their text.
 - Commands of one connection stay in order, because its thread waits for each answer. Text for one tab is ordered by its queue.
@@ -130,7 +130,7 @@ There are two pull requests:
 
 These do not start a shell, so they need no state "starting". Nothing new is seen.
 
-**The switches of the telemetry panel** go to one background thread, which sends them in the order in which they were made. Of two values for the same switch that still wait, only the newer one is sent. A reset is always sent. A window that closes gives them the same last second as the layout.
+**The switches of the telemetry panel** go to one background thread, which sends them in the order in which they were made. Of two values for the same switch that still wait, only the newer one is sent. A reset is always sent. Until the answer is there, the panel shows what was pressed and not an older value that `rustermd` tells meanwhile, so the next press starts from the right one. One piece of news after the answer can still be from before it; the next one counts, also when rush has refused the switch. A window that closes gives them the same last second as the layout.
 
 **Removing a profile.** A worker asks `rustermd` whether an agent of the profile still works. Nothing is removed before the answer is there. Then the window looks again, because a tab can have been opened in the meantime: the same conditions hold as at the press. The profile is removed only when the question is still open for the same profile. Cancel and Esc take the removal back. While the answer is on its way, a second press does nothing.
 
@@ -164,6 +164,7 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 | `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4, first step |
 | `pipeline` (`CheckIdle`) | removing a profile | worker, then a second look in the window | 4, first step |
 | the kind of a folder, which only reads files | `workspace list` and other `workspace` commands | control worker | 4, first step |
+| the check of a folder and its worktree layout, which only read files | `workspace create`, and `workspace update` with a new folder | control worker | 3 B for `create`, then `update` |
 | the main checkout of a folder, which only reads files | workspace settings, each time they were drawn | a thread, once | 4, first step |
 | `shutdown` | Stop all | worker | 4 |
 | `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
