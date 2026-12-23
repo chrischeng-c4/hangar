@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use surface::CellGridFit;
@@ -226,7 +226,7 @@ pub(crate) struct Sessions {
     /// Pending inline Auto-Ask notices pushed by `rustermd` awaiting GUI pickup.
     auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>>,
     /// Finds the Claude session of the daemon-backed tabs.
-    claude_scan: Option<ScanLoop>,
+    claude_scan: Option<Arc<ScanLoop>>,
     /// The tabs of which nothing was known at their last sync.
     claude_unread: RefCell<HashSet<SessionId>>,
 }
@@ -303,6 +303,10 @@ impl Sessions {
         .ok();
         let auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
+        // Output and reports of a tab are when its Claude session changes, also
+        // when the window is not woken for them.
+        let looking = Arc::<OnceLock<Weak<ScanLoop>>>::default();
+        let looked = Arc::clone(&looking);
         let daemon = daemon_client.and_then(|client| {
             let daemon_pid = client
                 .hello(crate::daemon::DAEMON_PROTOCOL_VERSION)
@@ -310,7 +314,12 @@ impl Sessions {
                 .map(|h| h.daemon_pid)
                 .unwrap_or(0);
             let read_woken = woken.clone();
-            let readers = Readers::start(&client, move |id| {
+            let look = move || {
+                if let Some(scan) = looked.get().and_then(Weak::upgrade) {
+                    scan.request();
+                }
+            };
+            let readers = Readers::start(&client, look, move |id| {
                 let _ = read_woken.send(id);
             })
             .ok()?;
@@ -382,7 +391,11 @@ impl Sessions {
                 let _ = woken.send(id);
             })
             .ok()
+            .map(Arc::new)
         });
+        if let Some(scan) = &claude_scan {
+            let _ = looking.set(Arc::downgrade(scan));
+        }
         Self {
             background_request: Cell::new(false),
             tabs: RefCell::default(),
@@ -423,6 +436,13 @@ impl Sessions {
     }
 
     /// Takes any pending Auto-Ask notice pushed by `rustermd` for `id`.
+    /// The tabs whose report changed only in what the window does not show of a
+    /// hidden tab. It was not woken for them.
+    pub(crate) fn take_details(&self) -> Vec<SessionId> {
+        let daemon = self.daemon.as_ref();
+        daemon.map_or_else(Vec::new, |daemon| daemon.readers.take_details())
+    }
+
     pub fn take_auto_nudge_notice(&self, id: SessionId) -> Option<AutoNudgeNotice> {
         self.auto_nudge_notices.lock().ok()?.remove(&id)
     }

@@ -3571,7 +3571,7 @@ fn window(
             notify::NotificationTracker::default(),
         ));
         let notify_sink = Arc::clone(&notifier);
-        cx.receive(inbox, move |id| {
+        let heard = Rc::new(move |id| {
             // A closed or parked session may still have a wake on the way.
             let Some(live) = woken_sessions.live(id) else {
                 redraws::arrived("closed tab");
@@ -3675,6 +3675,16 @@ fn window(
             }
             stop_check::settle((state, set_state), &woken_sessions, id);
         });
+        let (details, hears) = (Rc::clone(&sessions), Rc::clone(&heard));
+        cx.receive(inbox, move |id| {
+            // Taken first: this tab can be one of them.
+            let others = details.take_details();
+            others
+                .into_iter()
+                .filter(|&other| other != id)
+                .for_each(&*hears);
+            hears(id);
+        });
         let (stopped_tx, stopped_rx) = cx.channel::<Result<(), String>>();
         stop_check::hear_stops(stopped_tx);
         let quitting = Rc::clone(&sessions);
@@ -3707,6 +3717,7 @@ fn window(
         cx.receive(sys_rx, move |snapshot| {
             redraws::arrived("system metrics");
             reap_sessions.reap_expired_parked(Instant::now());
+            reap_sessions.take_details().into_iter().for_each(&*heard);
             set_state.update(|rusterm| {
                 rusterm.sys_metrics = Some(snapshot);
                 hive_view::refresh_if_open(rusterm);
@@ -3937,7 +3948,9 @@ pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>)
     sessions.focus(shown);
 }
 
-pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
+pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
+    apply_details(state, sessions);
+    let set_state = state.1;
     set_state.update(|rusterm| {
         rusterm.quit_dialog = None;
         rusterm.quit_confirmed = true;
@@ -3945,6 +3958,13 @@ pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
     // The tabs run on in rustermd, and get what was typed last.
     sessions.flush();
     sessions.close_window();
+}
+
+/// Takes what no wake has brought yet, before the state is saved for good.
+pub(crate) fn apply_details(state: Shared, sessions: &Rc<Sessions>) {
+    for id in sessions.take_details() {
+        apply_claude(state, sessions, id);
+    }
 }
 
 /// Applies what is known of the Claude of one tab, as its wake does.

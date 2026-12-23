@@ -130,6 +130,19 @@ fn numbers() {
     println!("subscription again, 9 tabs: {seen:?}; {}", since(&before));
 }
 
+/// Lets the start pass, with the first look at the Claude of each tab, which
+/// wakes the window once some time after the tab is there.
+fn rest(app: &mut App) {
+    app.harness.settle(Duration::from_millis(1300), PATIENCE);
+}
+
+/// The frames since `before` that nothing but a tab can have asked for.
+fn frames_for_tabs(before: &Counts) -> u64 {
+    let now = counts();
+    let metrics = |counts: &Counts| counts.values.get("system metrics").copied().unwrap_or(0);
+    (now.frames - before.frames).saturating_sub(metrics(&now) - metrics(before))
+}
+
 /// The values of tabs that reached the window since `before`.
 fn tabs_heard(before: &Counts) -> u64 {
     let count = |counts: &Counts, source| counts.values.get(source).copied().unwrap_or(0);
@@ -169,7 +182,7 @@ fn hidden_that_works(tag: &str) -> App {
     app.harness.resize(1280., 800.);
     app.second_tab();
     report(&app, 0, "working", "first", 1);
-    app.settle();
+    rest(&mut app);
     // The values that wait now have been taken.
     watch(&mut app, AGE + Duration::from_millis(300));
     app
@@ -183,7 +196,7 @@ const SOON: Duration = Duration::from_millis(700);
 fn an_answer_that_equals_the_last_one_gives_no_frame() {
     let mut app = App::open("equal");
     app.second_tab();
-    app.settle();
+    rest(&mut app);
     let states = app.daemon.asked("program_status", None);
     let before = counts();
     // The window subscribes again, and reads every tab again.
@@ -198,7 +211,7 @@ fn an_answer_that_equals_the_last_one_gives_no_frame() {
 #[test]
 fn a_line_of_output_with_its_report_gives_one_frame() {
     let mut app = App::open("one");
-    app.settle();
+    rest(&mut app);
     for n in 1..=5 {
         let before = counts();
         report(&app, 0, "working", &format!("one-{n}"), n);
@@ -212,7 +225,7 @@ fn a_line_of_output_with_its_report_gives_one_frame() {
 #[test]
 fn each_output_of_the_shown_tab_is_drawn() {
     let mut app = App::open("drawn");
-    app.settle();
+    rest(&mut app);
     for n in 1..=5 {
         let before = counts();
         app.print(0, &format!("line-{n}"));
@@ -230,13 +243,15 @@ fn a_report_that_a_hidden_tab_does_not_show_waits_and_then_comes_with_the_others
         report(&app, 0, "working", &format!("title-{n}"), 10 * n);
         watch(&mut app, Duration::from_millis(150));
     }
-    assert_eq!(tabs_heard(&before), 0, "{}", since(&before));
+    // The values may come along with a frame of the system metrics.
+    assert_eq!(frames_for_tabs(&before), 0, "{}", since(&before));
     // Who asks gets the newest, whatever the window has heard.
     let tab = app.call("tab.status", serde_json::json!({"session_id": 0}));
     assert_eq!(tab["task_summary"], "title-5");
     // Not longer than the limit, and once for all of them.
     watch(&mut app, AGE);
-    assert_eq!(tabs_heard(&before), 1, "{}", since(&before));
+    assert!(tabs_heard(&before) >= 1, "{}", since(&before));
+    assert!(frames_for_tabs(&before) <= 1, "{}", since(&before));
 }
 
 #[test]
@@ -294,12 +309,13 @@ fn a_quit_saves_the_newest_report_of_a_hidden_tab() {
     assert!(saved.contains("\"last\""), "{saved}");
 }
 
-/// The wakes of a tab also ask for the look at its Claude session.
+/// The look at the Claude session of a tab hung on the wakes of the window.
 #[test]
-fn a_tab_that_wakes_nobody_is_still_looked_at_for_its_claude() {
+fn an_answer_that_wakes_nobody_still_asks_for_a_look_at_the_claude_sessions() {
     let mut app = hidden_that_works("look");
-    let looks = app.daemon.asked("status", None);
-    report(&app, 0, "working", "other", 5);
-    watch(&mut app, AGE - Duration::from_millis(500));
+    let (looks, before) = (app.daemon.asked("status", None), counts());
+    app.daemon.cut_subscriptions();
+    watch(&mut app, Duration::from_millis(1500));
+    assert_eq!(tabs_heard(&before), 0, "{}", since(&before));
     assert!(app.daemon.asked("status", None) > looks);
 }
