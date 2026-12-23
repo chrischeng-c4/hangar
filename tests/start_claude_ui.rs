@@ -98,6 +98,18 @@ impl Shell {
         self.window.wait(&wanted, |w| w.name(BUTTON) == wanted);
     }
 
+    /// Waits until the shell has read `text`, and no more. It reads a byte at a
+    /// time, so the window can show a change before the log has all of it.
+    #[track_caller]
+    fn has_read(&self, text: &str) {
+        let wanted = hex(text);
+        let deadline = Instant::now() + PATIENCE;
+        while self.read().len() < wanted.len() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(self.read(), wanted);
+    }
+
     /// What the shell read, when it has read a whole line.
     fn line(&self) -> String {
         let deadline = Instant::now() + PATIENCE;
@@ -141,7 +153,7 @@ fn typed_text_disables_the_button_and_says_why() {
     shell.ready();
     shell.window.type_text("ls");
     shell.disabled("something is typed at the prompt; press Enter or Ctrl+C");
-    assert_eq!(shell.read(), hex("ls"));
+    shell.has_read("ls");
 }
 
 #[test]
