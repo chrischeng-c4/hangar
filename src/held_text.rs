@@ -382,9 +382,129 @@ fn type_until(to: &dyn SessionTransport, message: &Message, until: Instant) -> d
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::resume_guard::tests::{rusterm, tab};
+    use crate::resume_guard::tests::{open, rusterm, tab};
+    use crate::{Shared, Status};
+    use weave_desktop::testing::Harness;
+
+    /// A text that is being typed into the first tab, and two that wait. The
+    /// one that is typed keeps the window from moving the others meanwhile.
+    pub(crate) fn hold_three(shown: &mut Rusterm) {
+        let id = shown.workspaces[0].sessions[0].tab_id.clone();
+        shown.await_claude(&id);
+        let awaits = shown.awaited.get_mut(&id).unwrap();
+        awaits.typing = Some(History::Has(1));
+        awaits.texts.extend([2, 3].map(held));
+    }
+
+    fn held(number: u64) -> Held {
+        Held {
+            text: "secret".into(),
+            enter: true,
+            paste: false,
+            history: History::Has(number),
+        }
+    }
+
+    /// A tab whose shell is at its prompt, with the report that an earlier
+    /// Claude left there.
+    fn after_an_earlier_claude(name: &str) -> (Harness, Shared, std::rc::Rc<Sessions>, String) {
+        let bin = std::env::temp_dir().join(format!("rusterm-old-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = "stty raw -echo\n\
+             printf '\\033]7501;state=done:app=claude-code\\033\\\\'\n\
+             printf '\\033]133;A\\007$ \\033]133;B\\007'\n\
+             exec cat > /dev/null\n";
+        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        let (mut window, state, sessions) = open(rusterm(vec![tab(None, None)]), Some(bin.clone()));
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        state.1.update(|h| h.start_tab(&id, None, &sessions));
+        let until = Instant::now() + Duration::from_secs(60);
+        while !state.0.with(|h| h.workspaces[0].sessions[0].reported) {
+            let live = state.0.with(|h| h.workspaces[0].sessions[0].live);
+            let seen = live.and_then(|id| sessions.live(id));
+            assert!(
+                Instant::now() < until,
+                "no report: {live:?} {:?}",
+                seen.map(|l| (l.program_status(), l.exit()))
+            );
+            if let Some(live) = state.0.with(|h| h.workspaces[0].sessions[0].live) {
+                crate::apply_claude(state, &sessions, live);
+            }
+            window.draw();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&bin);
+        let (id, program, status) = state.0.with(|h| {
+            let tab = &h.workspaces[0].sessions[0];
+            (tab.tab_id.clone(), tab.program, tab.status)
+        });
+        assert_eq!((program, status), (Program::Claude, Status::Done));
+        (window, state, sessions, id)
+    }
+
+    #[test]
+    fn a_pressed_tab_is_not_ready_by_the_report_of_an_earlier_claude() {
+        let (_window, state, sessions, id) = after_an_earlier_claude("pressed");
+        state.1.update(|h| {
+            h.await_pressed(&id);
+            h.move_texts(&sessions);
+        });
+        assert_eq!(state.0.with(|h| h.text_for(&id, &sessions)), TextFor::Waits);
+        assert!(!state.0.with(|h| h.texts_are_due(&sessions)));
+    }
+
+    #[test]
+    fn a_refused_press_types_nothing_that_waited() {
+        let (_window, state, sessions, id) = after_an_earlier_claude("refused");
+        // Only a text that was not sent gets into the history.
+        let waited = Held {
+            history: History::IfItFails(MsgRecord {
+                profile_id: String::new(),
+                id: 0,
+                from_session_id: None,
+                from_label: String::new(),
+                tab_id: id.clone(),
+                to_session_id: None,
+                workspace: String::new(),
+                message: id.clone(),
+                status: String::new(),
+                reason: None,
+            }),
+            ..held(0)
+        };
+        state.1.update(|h| {
+            h.await_pressed(&id);
+            h.awaited.get_mut(&id).unwrap().texts.push(waited);
+        });
+        state.1.update(|h| {
+            h.press_failed(&id);
+            h.move_texts(&sessions);
+        });
+        assert!(state.0.with(|h| !h.awaited.contains_key(&id)));
+        let hub = crate::msg_hub().lock().unwrap();
+        let why = hub.history.iter().find(|record| record.message == id);
+        let why = why.and_then(|record| record.reason.as_deref());
+        assert_eq!(why, Some("its conversation was not resumed"));
+    }
+
+    #[test]
+    fn the_time_limit_ends_a_press_that_is_never_answered() {
+        crate::start_on_show::set_text_wait(Duration::from_millis(300));
+        let (_window, state, sessions, id) = after_an_earlier_claude("never");
+        state.1.update(|h| {
+            h.await_pressed(&id);
+            h.awaited.get_mut(&id).unwrap().texts.push(held(1));
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        state.1.update(|h| h.move_texts(&sessions));
+        state.0.with(|h| {
+            let awaits = h.awaited.get(&id).expect("taken for ready");
+            assert!(awaits.texts.is_empty() && awaits.typing.is_none());
+            assert!(!h.text_must_wait(&id));
+        });
+    }
 
     #[test]
     fn a_window_that_ends_says_which_texts_were_lost_and_not_what_they_said() {
