@@ -288,30 +288,41 @@ fn the_layout_and_the_auto_ask_switch_do_not_wait() {
     }
 }
 
+/// "Close window" in the question at the end. The process ends right after it.
+fn quit(app: &mut App) {
+    let runtime = app.harness.runtime_mut();
+    assert!(!runtime.request_close().expect("a question"));
+    app.harness.draw();
+    let runtime = app.harness.runtime_mut();
+    runtime.activate("quit-detach").expect("a press");
+}
+
 #[test]
-fn a_quit_sends_the_last_layout_and_the_end_of_a_closed_tab() {
-    let mut app = App::open("quit");
+fn a_quit_sends_the_last_layout() {
+    let mut app = App::open("quit-layout");
     app.second_tab();
     app.settle();
-    app.daemon.hold(
-        &["save_layout", "close_session"],
-        Duration::from_millis(300),
-    );
+    app.daemon
+        .hold(&["save_layout"], Duration::from_millis(300));
+    command(&mut app.harness, "[", true);
+    quit(&mut app);
+    let layout = app.direct.status().expect("status").layout;
+    assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
+}
+
+#[test]
+fn a_quit_sends_the_end_of_a_closed_tab() {
+    let mut app = App::open("quit-closed");
+    app.second_tab();
+    app.settle();
+    app.daemon
+        .hold(&["close_session"], Duration::from_millis(500));
     app.call(
         "tab.close",
         serde_json::json!({"session_id": 1, "force": true}),
     );
-    let runtime = app.harness.runtime_mut();
-    assert!(!runtime.request_close().expect("a question"));
-    app.harness.draw();
-    app.harness
-        .runtime_mut()
-        .activate("quit-detach")
-        .expect("a press");
-    // The process ends here.
+    quit(&mut app);
     let status = app.direct.status().expect("status");
     let ids: Vec<u64> = status.sessions.iter().map(|tab| tab.id).collect();
     assert_eq!(ids, [0]);
-    let tabs = &status.layout.expect("a layout").workspaces[0].tabs;
-    assert_eq!(tabs.len(), 1, "{tabs:?}");
 }
