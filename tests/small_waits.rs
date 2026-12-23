@@ -16,7 +16,11 @@ use support::PATIENCE;
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
-const LATE: Duration = Duration::from_secs(2);
+/// Longer than any test waits: the tests let the requests go themselves.
+const HELD: Duration = Duration::from_secs(60);
+/// The window waits for no answer. The shortest limit of a request is 10 s, so
+/// a wait is longer than this, also on a busy computer.
+const AT_ONCE: Duration = Duration::from_secs(5);
 const SWITCHES: [&str; 4] = [
     "telemetry_set_open",
     "telemetry_set_gate",
@@ -36,7 +40,7 @@ fn press(app: &mut App, id: &str) {
     app.harness.draw();
     app.harness.draw();
     let took = start.elapsed();
-    assert!(took < LATE / 2, "{id} waited: {took:?}");
+    assert!(took < AT_ONCE, "{id} waited: {took:?}");
 }
 
 fn says(harness: &Harness, text: &str) -> bool {
@@ -79,7 +83,7 @@ fn telemetry(tag: &str) -> App {
 #[test]
 fn the_telemetry_switches_do_not_wait_and_stay_in_order() {
     let mut app = telemetry("switches");
-    app.daemon.hold(&SWITCHES, LATE);
+    app.daemon.hold(&SWITCHES, HELD);
     press(&mut app, "sys-capsule");
     assert!(has(&app.harness, "telemetry-panel"));
     // On its way, so the next ones wait behind it.
@@ -107,6 +111,56 @@ fn the_telemetry_switches_do_not_wait_and_stay_in_order() {
     assert_eq!(waited, None);
 }
 
+/// What `rustermd` says of the gate and of the trace of the first tab. `calls`
+/// is shown, so a test sees that it has arrived.
+fn hear(app: &mut App, calls: u64, limit: usize, trace: bool) {
+    let tab = json!({"id": "0", "debug_trace": trace});
+    let snapshot = json!({"total_calls": calls, "gate_limit": limit, "sessions": [tab]});
+    app.daemon
+        .push(&json!({"event": "telemetry", "snapshot": snapshot}));
+    let calls = calls.to_string();
+    wait(&mut app.harness, "the news", |h| says(h, &calls));
+}
+
+#[test]
+fn older_news_do_not_change_what_was_pressed() {
+    let mut app = telemetry("older-news");
+    press(&mut app, "sys-capsule");
+    hear(&mut app, 70_001, 4, false);
+    app.settle();
+    app.daemon.hold(&SWITCHES, HELD);
+    press(&mut app, "gate-inc");
+    press(&mut app, "telemetry-debug-toggle");
+    // On its way, and from before the presses.
+    hear(&mut app, 70_002, 4, false);
+    assert!(says(&app.harness, "/ 5 active"));
+    press(&mut app, "gate-inc");
+    assert!(says(&app.harness, "/ 6 active"));
+    // Off again.
+    press(&mut app, "telemetry-debug-toggle");
+    hear(&mut app, 70_003, 5, true);
+    assert!(says(&app.harness, "/ 6 active"));
+    app.daemon.release();
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.last("telemetry_set_debug").is_none()
+        || app
+            .daemon
+            .last("telemetry_set_gate")
+            .is_none_or(|gate| gate["limit"] != 6)
+        || app.daemon.last("telemetry_set_debug").unwrap()["enabled"] != false
+    {
+        assert!(Instant::now() < deadline, "{:?}", switches(&app));
+        app.serve(Duration::from_millis(20));
+    }
+    app.settle();
+    // Read before the switches, and later than their answers.
+    hear(&mut app, 70_004, 4, true);
+    assert!(says(&app.harness, "/ 6 active"));
+    // What rush says after that is true: it can have refused.
+    hear(&mut app, 70_005, 9, false);
+    assert!(says(&app.harness, "/ 9 active"));
+}
+
 #[test]
 fn a_quit_sends_the_last_switch() {
     let mut app = telemetry("quit-switch");
@@ -115,7 +169,8 @@ fn a_quit_sends_the_last_switch() {
     wait_for_switches(&mut app, 2);
     app.settle();
     let before = limit(&app).as_u64().unwrap();
-    let late = Duration::from_millis(300);
+    // The window that closes waits for at most 1 s.
+    let late = Duration::from_millis(100);
     app.daemon.hold(&["telemetry_set_gate"], late);
     press(&mut app, "gate-inc");
     let runtime = app.harness.runtime_mut();
@@ -199,7 +254,7 @@ fn removed(app: &mut App) {
 fn a_profile_is_removed_when_the_answer_is_there_and_not_before() {
     let folder = Folder::new("remove");
     let mut app = removing("remove", &folder);
-    app.daemon.hold(&["pipeline"], LATE);
+    app.daemon.hold(&["pipeline"], HELD);
     press(&mut app, "profile-confirm");
     asked(&mut app);
     assert_eq!(profiles(&mut app), ["Default", "Work"]);
@@ -207,6 +262,7 @@ fn a_profile_is_removed_when_the_answer_is_there_and_not_before() {
     press(&mut app, "profile-confirm");
     app.serve(Duration::from_millis(100));
     assert_eq!(profiles(&mut app), ["Default", "Work"]);
+    app.daemon.release();
     removed(&mut app);
     assert_eq!(app.ask("profile.current")["name"], "Default");
     assert_eq!(app.daemon.asked("pipeline", None), 1);
@@ -218,7 +274,7 @@ fn a_profile_is_removed_when_the_answer_is_there_and_not_before() {
 fn cancel_takes_the_removal_of_a_profile_back() {
     let folder = Folder::new("cancel");
     let mut app = removing("cancel", &folder);
-    app.daemon.hold(&["pipeline"], LATE);
+    app.daemon.hold(&["pipeline"], HELD);
     press(&mut app, "profile-confirm");
     asked(&mut app);
     press(&mut app, "profile-close");
@@ -236,7 +292,7 @@ fn cancel_takes_the_removal_of_a_profile_back() {
 fn a_profile_that_got_a_tab_meanwhile_is_not_removed() {
     let folder = Folder::new("used");
     let mut app = removing("used", &folder);
-    app.daemon.hold(&["pipeline"], LATE);
+    app.daemon.hold(&["pipeline"], HELD);
     press(&mut app, "profile-confirm");
     asked(&mut app);
     let params = json!({"name": "late", "folder": folder.0, "select": false});
@@ -266,8 +322,10 @@ fn without_an_answer_no_profile_is_removed() {
     removed(&mut app);
 }
 
+/// Not for `workspace.create` and a new folder in `workspace.update`: they still
+/// look at the folder in the window.
 #[test]
-fn the_window_reads_no_folder_for_a_workspace_command() {
+fn the_window_reads_no_folder_for_the_kind_of_a_workspace() {
     let folder = Folder::new("kind");
     let repo = folder.repo("one");
     let mut app = App::open("kind");
