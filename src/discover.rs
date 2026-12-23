@@ -308,9 +308,12 @@ pub fn ensure_worktree_within(
         validate_git_ref("base", b)?;
     }
     let (base_repo, wt_path) = worktree_target(repo_root, name, layout)?;
-    // One that is there does not wait for another one that is being made.
+    // One that is there does not wait for another one that is being made. A new
+    // one may be that other one: its hook runs when its files are there.
     if let Ok(Some(there)) = existing_worktree(&base_repo, &wt_path, branch) {
-        return Ok(there);
+        if !is_new(&there) {
+            return Ok(there);
+        }
     }
     let common = common_git_dir(&base_repo)
         .ok_or_else(|| format!("{} is not a git repository", base_repo.display()))?;
@@ -391,7 +394,7 @@ fn existing_worktree(
     }
     if is_unfinished(wt_path) {
         return Err(format!(
-            "the worktree {0} is not complete: git was stopped while it made it. Nothing was changed. `git worktree remove -f -f '{0}'` removes it.",
+            "the worktree {} is not complete: git is still working on it, or was stopped. Nothing was changed.",
             wt_path.display()
         ));
     }
@@ -401,6 +404,15 @@ fn existing_worktree(
 /// The git folder that all checkouts of the repository at `checkout` share.
 pub(crate) fn common_git_dir(checkout: &Path) -> Option<PathBuf> {
     resolve_repo_dirs(checkout).map(|(_, common)| common)
+}
+
+/// Whether git made the worktree so short ago that its hook can still run. git
+/// writes the file `.git` once. In doubt it is new.
+fn is_new(worktree: &Path) -> bool {
+    let made = fs::metadata(worktree.join(".git")).and_then(|file| file.modified());
+    made.ok()
+        .and_then(|made| made.elapsed().ok())
+        .is_none_or(|age| age < GIT_LIMIT * 2)
 }
 
 /// git writes this mark first and removes it when the files are there.

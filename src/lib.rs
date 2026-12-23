@@ -6001,7 +6001,7 @@ fn dispatch_control(
         "workspace.create" => rpc_workspace_create(shared, sessions, params),
         "tab.open" => rpc_tab_open(shared, sessions, params, call),
         "tab.close" => rpc_tab_close(shared, sessions, params, None),
-        "tab.reopen" => rpc_tab_reopen(shared, sessions, call),
+        "tab.reopen" => rpc_tab_reopen(shared, sessions),
         _ => answer_control(shared, sessions, method, params).map(Reply::Now),
     }
 }
@@ -6432,11 +6432,11 @@ fn rpc_workspace_create(
         let folder = expand_dir_path(&folder_raw, home.as_deref(), None)?;
         let layout = layout.unwrap_or_else(|| discover::default_layout(&folder));
         let name = name.unwrap_or_else(|| discover::default_name(Some(&folder)));
-        call.note(control_steps::STARTING.to_owned());
+        call.waits("no workspace opens, because its shell did not start in time".to_owned());
         let started = start.in_workspace(&name).run(Some(folder.clone()))?;
         let call = call.clone();
         Ok(Box::new(move |shared, sessions| {
-            control_steps::still_wanted(&call)?;
+            control_steps::last_step(&call)?;
             let session = sessions.finish_start(started)?;
             let mut workspace = Workspace::new(&name, vec![session]);
             workspace.worktree_layout = layout;
@@ -6895,13 +6895,14 @@ fn rpc_tab_open(
             Some(raw) => Some(expand_dir_path(raw, home.as_deref(), base_for_relative)?),
             None => base_for_relative.map(canonical_or_self),
         };
+        let mut made = None;
         if let Some(name) = worktree {
             let root = folder.as_deref().ok_or_else(|| {
                 "cannot create worktree without a workspace or cwd path".to_owned()
             })?;
             let (_, place) = discover::worktree_target(root, &name, layout)?;
             let what = branch.as_deref().unwrap_or(&name);
-            call.note(format!(
+            call.waits(format!(
                 "git still works on the worktree {} (branch {what}), and no tab opens after it; look at that folder before a second try",
                 place.display()
             ));
@@ -6912,6 +6913,7 @@ fn rpc_tab_open(
                 base.as_deref(),
                 layout,
             )?);
+            made.clone_from(&folder);
             control_steps::still_wanted(call)?;
         }
         let same = |path: &Path| folder.as_deref() == Some(&*canonical_or_self(path));
@@ -6921,10 +6923,11 @@ fn rpc_tab_open(
                 reuse_tab(shared, sessions, tab, folder, opening)
             }));
         }
-        call.note(match &folder {
-            Some(folder) => format!("{} (in {})", control_steps::STARTING, folder.display()),
-            None => control_steps::STARTING.to_owned(),
-        });
+        let mut late = "no tab opens, because its shell did not start in time".to_owned();
+        if let Some(made) = made {
+            late.push_str(&format!("; the worktree {} is there", made.display()));
+        }
+        call.waits(late);
         let started = start.run(folder.clone())?;
         Ok(Box::new(move |shared, sessions| {
             put_tab(shared, sessions, started, folder, opening)
@@ -6970,7 +6973,7 @@ fn put_tab(
     opening: Opening,
 ) -> Result<Reply, String> {
     let (state, set_state) = shared;
-    control_steps::still_wanted(&opening.call)?;
+    control_steps::last_step(&opening.call)?;
     let place = |h: &Rusterm| h.workspaces.iter().position(|w| w.id == opening.workspace);
     let ws_idx = state.with(place).ok_or_else(workspace_was_closed)?;
     if let Some(want) = folder.filter(|_| opening.reuse) {
@@ -7078,7 +7081,7 @@ fn reuse_tab(
     opening: Opening,
 ) -> Result<Reply, String> {
     let (state, set_state) = shared;
-    control_steps::still_wanted(&opening.call)?;
+    control_steps::last_step(&opening.call)?;
     let (ws_idx, tab_idx, tab) = state
         .with(|h| {
             let (w, t) = find_tab(h, &tab_id)?;
@@ -7343,24 +7346,32 @@ fn rpc_tab_close(
 
     let replacement = match next {
         _ if !is_last => None,
-        Some(started) => Some(sessions.finish_start(started)?),
+        // The tab closes also when no shell starts, as in a folder that is gone.
+        Some(started) => Some(sessions.finish_or_fail(started)),
         None => {
             let binding = state.with(|h| h.profile.binding());
-            let start = sessions.begin_start(&tab_id::new(), &ws_name, true, &binding)?;
-            // Its place, its name and its number can change on the way.
-            let params = serde_json::json!({ "session_id": tab_id, "force": force });
-            let name = tab.display_name().to_owned();
-            return Ok(Reply::Then(Box::new(move |call| {
-                call.note(format!(
-                    "the tab '{name}' closes when the new shell of its workspace runs"
+            let new = tab_id::new();
+            match sessions.begin_start(&new, &ws_name, true, &binding) {
+                Err(error) => {
+                    Some(sessions.failed_start(&new, ws_folder.as_deref(), &binding, error))
+                }
+                Ok(start) => {
+                    // Its place, its name and its number can change on the way.
+                    let params = serde_json::json!({ "session_id": tab_id, "force": force });
+                    let name = tab.display_name().to_owned();
+                    return Ok(Reply::Then(Box::new(move |call| {
+                        call.waits(format!(
+                    "the tab '{name}' stays open, because the new shell of its workspace did not start in time"
                 ));
-                let started = start.run(ws_folder)?;
-                let call = call.clone();
-                Ok(Box::new(move |shared, sessions| {
-                    control_steps::still_wanted(&call)?;
-                    rpc_tab_close(shared, sessions, &params, Some(started))
-                }))
-            })));
+                        let started = start.run_or_fail(ws_folder);
+                        let call = call.clone();
+                        Ok(Box::new(move |shared, sessions| {
+                            control_steps::last_step(&call)?;
+                            rpc_tab_close(shared, sessions, &params, Some(started))
+                        }))
+                    })));
+                }
+            }
         }
     };
 
@@ -7440,36 +7451,46 @@ fn rpc_tab_close(
     })))
 }
 
-fn rpc_tab_reopen(
-    shared: Shared,
-    sessions: &Rc<Sessions>,
-    call: &control::Call,
-) -> Result<Reply, String> {
+fn rpc_tab_reopen(shared: Shared, sessions: &Rc<Sessions>) -> Result<Reply, String> {
     let ui = Some(Rc::clone(sessions));
     let entry = take_closed_tab(shared, &ui)?;
     if revive_closed_tab(&ui, &entry) {
         return place_reopened(shared, &ui, entry, true, None).map(|tab| Reply::Now(tab.json()));
     }
-    let start = shell_for_closed_tab(shared.0, &entry).and_then(|(tab_id, ws, folder, binding)| {
-        Ok((sessions.begin_start(&tab_id, &ws, true, &binding)?, folder))
-    });
-    let (start, folder) = match start {
-        Ok(start) => start,
+    let (tab_id, ws, folder, binding) = match shell_for_closed_tab(shared.0, &entry) {
+        Ok(shell) => shell,
         Err(error) => {
             put_closed_tab_back(shared, sessions, entry);
             return Err(error);
         }
     };
-    call.note(control_steps::STARTING.to_owned());
+    let start = match sessions.begin_start(&tab_id, &ws, true, &binding) {
+        Ok(start) => start,
+        Err(error) => {
+            let fresh = sessions.failed_start(&tab_id, folder.as_deref(), &binding, error);
+            let tab = place_reopened(shared, &ui, entry, false, Some(fresh))?;
+            return Ok(Reply::Now(tab.json()));
+        }
+    };
+    let taken = TakenTab {
+        entry: Some(entry),
+        profile: shared.0.with(|h| h.profile.id.clone()),
+        steps: sessions.steps(),
+    };
     Ok(Reply::Then(Box::new(move |call| {
+        call.waits(
+            "the tab goes back to the list of closed tabs; look at `tab closed` first, because a second try can take the next older tab"
+                .to_owned(),
+        );
         let started = start.run(folder);
         let call = call.clone();
         Ok(Box::new(move |shared, sessions| {
-            let fresh = control_steps::still_wanted(&call)
-                .and(started)
-                .and_then(|started| sessions.finish_start(started));
-            match fresh {
-                Ok(fresh) => {
+            let entry = taken.into_entry()?;
+            match control_steps::last_step(&call).and(started) {
+                // Also when rustermd says why there is no shell: back in the
+                // list, the tab would hide the older ones.
+                Ok(started) => {
+                    let fresh = sessions.finish_or_fail(started);
                     let ui = Some(Rc::clone(sessions));
                     let tab = place_reopened(shared, &ui, entry, false, Some(fresh))?;
                     Ok(Reply::Now(tab.json()))
@@ -7481,6 +7502,37 @@ fn rpc_tab_reopen(
             }
         }))
     })))
+}
+
+/// A closed tab that waits for its shell. When the command ends on the way,
+/// for example without a thread, the tab goes back to the list.
+struct TakenTab {
+    entry: Option<ClosedTab>,
+    profile: String,
+    steps: Option<weave_desktop::Sender<control_steps::WindowStep>>,
+}
+
+impl TakenTab {
+    fn into_entry(mut self) -> Result<ClosedTab, String> {
+        self.entry.take().ok_or_else(|| "no closed tab".to_owned())
+    }
+}
+
+impl Drop for TakenTab {
+    fn drop(&mut self) {
+        let (Some(entry), Some(steps)) = (self.entry.take(), &self.steps) else {
+            return;
+        };
+        let profile = std::mem::take(&mut self.profile);
+        steps.send(Box::new(move |shared, sessions| {
+            let place = |h: &Rusterm| h.profiles.iter().position(|p| p.profile.id == profile);
+            if let Some(place) = shared.0.with(place) {
+                in_profile(shared, sessions, place, || {
+                    put_closed_tab_back(shared, sessions, entry);
+                });
+            }
+        }));
+    }
 }
 
 fn rpc_tab_closed(

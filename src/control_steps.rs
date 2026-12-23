@@ -75,9 +75,13 @@ pub(crate) fn go_on(sessions: &Rc<Sessions>, asker: Asker, result: Result<Reply,
 
 fn on_a_thread(asker: Asker, work: impl FnOnce(Asker) + Send + 'static) {
     let (reply, id, call) = (asker.reply.clone(), asker.id.clone(), asker.call.clone());
-    let started = std::thread::Builder::new()
-        .name("control".into())
-        .spawn(move || work(asker));
+    let started = if crate::control::is_thread_refused() {
+        drop(work);
+        Err(std::io::Error::other("a test refused it"))
+    } else {
+        let thread = std::thread::Builder::new().name("control".into());
+        thread.spawn(move || work(asker))
+    };
     if let Err(error) = started {
         // A text in the queue is not typed after this error.
         call.gone.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -89,15 +93,20 @@ fn on_a_thread(asker: Asker, work: impl FnOnce(Asker) + Send + 'static) {
 /// The caller heard of a time-out before the tab was there. It may have tried
 /// again, so nothing is opened for it.
 pub(crate) fn still_wanted(call: &Call) -> Result<(), String> {
-    match call.is_told() {
-        true => Err("the caller did not wait".to_owned()),
-        false => Ok(()),
-    }
+    wanted(!call.is_told())
 }
 
-/// The note while a shell starts.
-pub(crate) const STARTING: &str =
-    "the shell is starting; look at `tab list` first, a second try can make a second tab";
+/// As [`still_wanted`], at the begin of the last step.
+pub(crate) fn last_step(call: &Call) -> Result<(), String> {
+    wanted(call.apply())
+}
+
+fn wanted(is_it: bool) -> Result<(), String> {
+    match is_it {
+        true => Ok(()),
+        false => Err("the caller did not wait".to_owned()),
+    }
+}
 
 /// Starts the shell of the tab `tab_id`, which has none, and does `next`.
 pub(crate) fn start_tab(
@@ -123,11 +132,13 @@ pub(crate) fn start_tab(
         .ok_or_else(gone)??;
     let start = sessions.begin_start(&tab_id, &workspace, visible, &binding)?;
     Ok(Reply::Then(Box::new(move |call| {
-        call.note(STARTING.to_owned());
-        let started = start.run(path)?;
+        call.waits("the shell of the tab did not start in time, so nothing was done".to_owned());
+        let mut started = start.run(path)?;
         let call = call.clone();
         Ok(Box::new(move |shared, sessions| {
-            still_wanted(&call)?;
+            // Two starts for one tab can have been given one shell.
+            sessions.keep_attached(&mut started);
+            last_step(&call)?;
             put_shell(shared, sessions, &tab_id, started)?;
             next(shared, sessions)
         }))

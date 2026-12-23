@@ -55,6 +55,9 @@ pub(crate) fn git(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
+        // No translation, also of what git writes into its folder. `LC_ALL`
+        // would also take the character set from the hooks.
+        .env("LANGUAGE", "C")
         .env("GIT_ASKPASS", "/usr/bin/false")
         .env("SSH_ASKPASS", "/usr/bin/false")
         .env("SSH_ASKPASS_REQUIRE", "force");

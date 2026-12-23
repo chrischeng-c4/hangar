@@ -118,8 +118,17 @@ pub(crate) struct Call {
     begun: Arc<AtomicBool>,
     /// It was told of the time-out, so it can try again.
     told: Arc<AtomicBool>,
-    /// What the error of a time-out says of a command that has begun.
-    note: Arc<Mutex<String>>,
+    /// The last step has begun, and it is carried out also after a time-out.
+    applies: Arc<AtomicBool>,
+    notes: Arc<Mutex<Notes>>,
+}
+
+/// What the error of a time-out says of a command that has begun.
+#[derive(Debug, Default)]
+struct Notes {
+    /// As long as the last step has not begun: it will not be done then.
+    waits: String,
+    after: String,
 }
 
 impl Call {
@@ -140,16 +149,40 @@ impl Call {
         self.told.load(Ordering::SeqCst)
     }
 
-    /// Says what is there, or is on its way, for the error of a time-out.
+    fn notes(&self) -> std::sync::MutexGuard<'_, Notes> {
+        self.notes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Says what is there after the last step, for the error of a time-out.
     pub(crate) fn note(&self, what: String) {
-        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = what;
+        self.notes().after = what;
+    }
+
+    /// The command waits, and its last step asks [`Self::apply`]. `what` is
+    /// true when it is told of a time-out before that.
+    pub(crate) fn waits(&self, what: String) {
+        self.notes().waits = what;
+        self.applies.store(false, Ordering::SeqCst);
+    }
+
+    /// Called before the last step. `false`: the caller heard that it will not
+    /// be done, and may have tried again.
+    pub(crate) fn apply(&self) -> bool {
+        self.applies.store(true, Ordering::SeqCst);
+        !self.is_told()
     }
 
     fn time_out(&self, nothing: &str) -> String {
         self.told.store(true, Ordering::SeqCst);
         let begun = self.give_up();
-        let note = self.note.lock().unwrap_or_else(PoisonError::into_inner);
-        timed_out(begun, nothing, &note)
+        // In doubt it says that it may be done: each side writes its own flag
+        // before it reads the other.
+        let applies = self.applies.load(Ordering::SeqCst);
+        let notes = self.notes();
+        if begun && !applies && !notes.waits.is_empty() {
+            return format!("timed out waiting for {APP} UI; {}", notes.waits);
+        }
+        timed_out(begun, nothing, &notes.after)
     }
 
     /// The caller does not wait any longer. Whether the command has begun: in
@@ -169,6 +202,10 @@ thread_local! {
 #[doc(hidden)]
 pub fn refuse_the_next_thread() {
     NO_THREAD.set(true);
+}
+
+pub(crate) fn is_thread_refused() -> bool {
+    NO_THREAD.take()
 }
 
 /// Background Unix-domain-socket server that forwards RPCs to the UI loop.
@@ -849,6 +886,25 @@ mod tests {
         let nothing = "nothing was done";
         assert!(timed_out(true, nothing, "").contains("may still be carried out"));
         assert!(timed_out(false, nothing, "a note").ends_with(nothing));
+    }
+
+    /// Either the last step is not done, or the caller hears that it may be.
+    #[test]
+    fn a_time_out_says_whether_the_last_step_can_come() {
+        let call = Call::default();
+        assert!(call.begin());
+        call.waits("no tab opens".to_owned());
+        assert!(call.time_out("nothing").ends_with("; no tab opens"));
+        assert!(!call.apply());
+
+        let call = Call::default();
+        assert!(call.begin());
+        call.waits("no tab opens".to_owned());
+        assert!(call.apply());
+        call.note("the tab is open".to_owned());
+        let error = call.time_out("nothing");
+        assert!(error.ends_with("may still be carried out: the tab is open"));
+        assert!(!error.contains("no tab opens"));
     }
 
     /// It closes only its writing side, so it can still read the answer.

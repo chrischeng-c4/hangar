@@ -196,29 +196,50 @@ impl Start {
     }
 
     /// Waits for `rustermd` as long as the window runs, so the thread that
-    /// draws does not call it.
+    /// draws does not call it. An error is only that `rustermd` was lost: when
+    /// it says why there is no shell, that is in [`Started`].
     pub(crate) fn run(self, folder: Option<PathBuf>) -> Result<Started, String> {
-        let shell = match self.ask {
-            None => None,
-            Some((client, mut request)) => {
-                if let Some(folder) = &folder {
-                    request.options.cwd.clone_from(folder);
-                }
-                let info = client
-                    .spawn_until(request, &mut || false)
-                    .map_err(|error| error.to_string())?;
-                let info = Some(info);
-                Some(Shell { client, info })
-            }
-        };
-        Ok(Started {
+        let (started, lost) = self.attempt(folder);
+        match started.failed {
+            Some(error) if lost => Err(error),
+            _ => Ok(started),
+        }
+    }
+
+    /// For a tab that comes in any case: it says why it has no shell.
+    pub(crate) fn run_or_fail(self, folder: Option<PathBuf>) -> Started {
+        self.attempt(folder).0
+    }
+
+    fn attempt(self, folder: Option<PathBuf>) -> (Started, bool) {
+        let mut started = Started {
             tab_id: self.tab_id,
             binding: self.binding,
             workspace: self.workspace,
             visible: self.visible,
             folder,
-            shell,
-        })
+            shell: None,
+            failed: None,
+        };
+        let Some((client, mut request)) = self.ask else {
+            return (started, false);
+        };
+        if let Some(folder) = &started.folder {
+            request.options.cwd.clone_from(folder);
+        }
+        let mut lost = false;
+        match client.spawn_until(request, &mut || false) {
+            Ok(info) => {
+                let info = Some(info);
+                started.shell = Some(Shell { client, info });
+            }
+            Err(error) => {
+                // What rustermd answers comes as `Other`.
+                lost = error.kind() != std::io::ErrorKind::Other;
+                started.failed = Some(error.to_string());
+            }
+        }
+        (started, lost)
     }
 }
 
@@ -230,6 +251,8 @@ pub(crate) struct Started {
     visible: bool,
     folder: Option<PathBuf>,
     shell: Option<Shell>,
+    /// Why there is no shell.
+    failed: Option<String>,
 }
 
 struct Shell {
@@ -987,26 +1010,59 @@ impl Sessions {
 
     /// The tab for a shell that runs.
     pub(crate) fn finish_start(&self, mut started: Started) -> Result<Session, String> {
-        let folder = started.folder.as_deref();
-        let Some(shell) = &mut started.shell else {
-            let session = self.start_in(
-                &started.tab_id,
-                folder,
-                Some(&started.workspace),
-                started.visible,
-                &started.binding,
-            );
-            let id = session.live.ok_or("failed to assign session id")?;
-            if let Some(Tab::Failed(error)) = self.tab(id) {
-                self.close(id);
-                return Err(error.to_string());
-            }
-            return Ok(session);
-        };
-        let info = shell.info.take().ok_or("the shell has a tab already")?;
-        let mut session = self.attach_spawned(&started.tab_id, folder, Ok(info));
-        session.auth_source = started.binding.auth_source;
+        if let Some(error) = started.failed.take() {
+            return Err(error);
+        }
+        let session = self.finish_or_fail(started);
+        let id = session.live.ok_or("failed to assign session id")?;
+        if let Some(Tab::Failed(error)) = self.tab(id) {
+            self.close(id);
+            return Err(error.to_string());
+        }
         Ok(session)
+    }
+
+    /// The tab for a shell that runs, or one that says why there is none.
+    pub(crate) fn finish_or_fail(&self, mut started: Started) -> Session {
+        let folder = started.folder.as_deref();
+        let info = started.shell.as_mut().and_then(|shell| shell.info.take());
+        let spawned = match (started.failed.take(), info) {
+            (Some(error), _) => Err(error),
+            (None, Some(info)) => Ok(info),
+            (None, None) => {
+                return self.start_in(
+                    &started.tab_id,
+                    folder,
+                    Some(&started.workspace),
+                    started.visible,
+                    &started.binding,
+                );
+            }
+        };
+        let mut session = self.attach_spawned(&started.tab_id, folder, spawned);
+        session.auth_source = started.binding.auth_source;
+        session
+    }
+
+    /// A tab that could not even be asked for, with the reason.
+    pub(crate) fn failed_start(
+        &self,
+        tab_id: &str,
+        folder: Option<&Path>,
+        binding: &crate::profiles::Binding,
+        error: String,
+    ) -> Session {
+        let mut session = self.attach_spawned(tab_id, folder, Err(error));
+        session.auth_source = binding.auth_source;
+        session
+    }
+
+    /// A shell that a tab of this window has is not closed with `started`.
+    pub(crate) fn keep_attached(&self, started: &mut Started) {
+        if let Some(shell) = &mut started.shell {
+            let tabs = self.tabs.borrow();
+            shell.info.take_if(|info| tabs.contains_key(&info.id));
+        }
     }
 
     /// Starts a shell in `rustermd` and waits for it. The three steps are also
@@ -1066,6 +1122,10 @@ impl Sessions {
         let Some(daemon) = &self.daemon else {
             return;
         };
+        // Two starts for one tab can have been given one shell.
+        if self.tabs.borrow().contains_key(&id) {
+            return;
+        }
         let client = Arc::clone(&daemon.client);
         std::thread::spawn(move || {
             if client
