@@ -177,6 +177,8 @@ fn a_worktree_that_git_did_not_finish_is_refused_and_not_touched() {
     let error = repo.ensure(PLENTY, "half").expect_err("not complete");
     assert!(error.contains(place.to_str().unwrap()), "{error}");
     assert!(error.contains("not complete"), "{error}");
+    assert!(error.contains("Look into the folder"), "{error}");
+    assert!(!error.contains("-f"), "{error}");
     assert!(place.join(".git").exists(), "it was touched");
 }
 

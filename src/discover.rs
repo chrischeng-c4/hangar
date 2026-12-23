@@ -381,7 +381,7 @@ fn existing_worktree(
     }
     if is_unfinished(wt_path) {
         return Err(format!(
-            "the worktree {0} is not complete: git was stopped while it made it. Nothing was changed. `git worktree remove -f -f '{0}'` removes it.",
+            "the worktree {} is not complete: it is locked and has no index, so git may not have finished it. Nothing was changed. Look into the folder before you remove it: what somebody put there goes with it.",
             wt_path.display()
         ));
     }
