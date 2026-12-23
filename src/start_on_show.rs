@@ -460,6 +460,14 @@ impl Rusterm {
             .collect()
     }
 
+    /// How many tabs have asked for a shell that has not come yet.
+    pub(crate) fn asked_shells(&self) -> usize {
+        let all = self.profiles.iter().flat_map(|p| &p.workspaces);
+        all.flat_map(|w| &w.sessions)
+            .filter(|tab| tab.live.is_none() && tab.starting.is_some())
+            .count()
+    }
+
     /// Whether this shell belongs to a start that is on its way.
     pub(crate) fn is_starting(&self, id: SessionId) -> bool {
         self.starting_shells().contains(&id)
