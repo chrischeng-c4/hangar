@@ -962,6 +962,16 @@ mod tests {
         assert_eq!(tab.claude.sent, [text]);
     }
 
+    /// Claude Code composes them. File names of macOS come in parts.
+    #[test]
+    fn a_letter_that_comes_in_parts_is_recognised() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.composes = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("cafe\u{301}"), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["caf\u{e9}"]);
+    }
+
     #[test]
     fn when_ctrl_s_means_something_else_nothing_more_is_typed() {
         let mut claude = FakeClaude::with_draft("my draft");

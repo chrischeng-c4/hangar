@@ -43,6 +43,8 @@ pub struct FakeClaude {
     pub opens_page: bool,
     /// A suggestion is open, and an Enter takes it.
     pub enter_completes: bool,
+    /// An e and its accent become one letter.
+    pub composes: bool,
     /// The terminal shows only the first part of a joined emoji.
     pub drops_joined: bool,
     /// The menu for a `/command` or an `@path` was closed with Escape.
@@ -75,6 +77,7 @@ impl Default for FakeClaude {
             asks_after_paste: false,
             opens_page: false,
             enter_completes: false,
+            composes: false,
             drops_joined: false,
             menu_closed: false,
             stash_keys: 0,
@@ -114,7 +117,11 @@ impl FakeClaude {
     }
 
     pub fn paste(&mut self, text: &str) {
-        let text = &text.replace('\r', "\n");
+        let mut text = text.replace('\r', "\n");
+        if self.composes {
+            text = text.replace("e\u{301}", "\u{e9}");
+        }
+        let text = &text;
         let lines = text.lines().count();
         let mut text = text.as_str();
         if self.text.is_empty() && !self.shell && text.starts_with('!') {
