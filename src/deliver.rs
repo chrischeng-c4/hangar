@@ -495,14 +495,18 @@ fn is_mark_of(seen: &str, new_lines: usize, text: &str) -> bool {
 }
 
 /// `text` without blanks, without what has no width, and without emoji: the
-/// screen does not keep all parts of a joined one.
+/// screen does not keep all parts of a joined one. Letters are composed, as
+/// Claude Code does it.
 fn letters(text: &str) -> String {
     let left_out = |c| {
         matches!(c,
             '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
             | '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}')
     };
-    text.chars()
+    objc2_foundation::NSString::from_str(text)
+        .precomposedStringWithCanonicalMapping()
+        .to_string()
+        .chars()
         .filter(|c| !c.is_whitespace() && !c.is_control() && !left_out(*c))
         .collect()
 }
