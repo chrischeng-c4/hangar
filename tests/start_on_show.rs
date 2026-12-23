@@ -1516,6 +1516,9 @@ fn a_text_is_refused_while_the_notice_says_that_nothing_was_resumed() {
     // Or uses it as one.
     desk.keys(0, "ls\r");
     desk.wait("the keys", |d| d.typed(0) == "ls\n");
+    desk.draw_for(A_WHILE);
+    desk.call("tab.send", send(0, "make")).unwrap();
+    desk.wait("the text", |d| d.typed(0) == "ls\nmake\n");
 }
 
 #[test]

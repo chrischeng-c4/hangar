@@ -420,6 +420,9 @@ impl Rusterm {
         if let Some(notice) = self.notices.get_mut(tab_id) {
             notice.checking = true;
         }
+        if kind == Kind::Resume {
+            self.await_pressed(tab_id);
+        }
         self.ask(kind, tab_id, &id, sessions);
         true
     }
@@ -433,7 +436,10 @@ impl Rusterm {
     /// "Resume" of the Inspector.
     pub(crate) fn resume_listed(&mut self, tab_id: &str, id: &str, sessions: &Sessions) {
         match crate::start_claude::resume_now(self, tab_id, id) {
-            Some(click) => self.run(Kind::Listed, click, sessions),
+            Some(click) => {
+                self.await_pressed(tab_id);
+                self.run(Kind::Listed, click, sessions);
+            }
             // Another tab has opened it since the list was made.
             None => {
                 let live = self.tab(tab_id).and_then(|(_, tab)| tab.live);
@@ -476,6 +482,10 @@ impl Rusterm {
         // Also for a tab that was closed: it can come back.
         if let Some(notice) = self.notices.get_mut(&told.tab_id) {
             notice.checking = false;
+        }
+        let pressed = matches!(told.kind, Kind::Resume | Kind::Listed);
+        if pressed && !matches!(told.outcome, Outcome::Ready(_) | Outcome::Typed(_)) {
+            self.press_failed(&told.tab_id);
         }
         let Some((desk, tab)) = self.tab(&told.tab_id) else {
             return;

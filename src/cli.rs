@@ -2742,7 +2742,6 @@ fn format_tab_sort<W: Write>(result: &Value, out: &mut W) {
     }
 }
 
-/// The answer to `msg send @all` when it left tabs out.
 const MESSAGE_WAITS: &str = "The message is delivered when Claude is ready.";
 
 /// The message waits for the Claude of a tab that starts.
@@ -2755,6 +2754,7 @@ fn format_started<W: Write>(then: &str, tab: &Value, out: &mut W) {
     let _ = writeln!(out, "Started tab '{name}'. {then}");
 }
 
+/// The answer to `msg send @all` when it left tabs out.
 fn format_msg_all<W: Write>(result: &Value, out: &mut W) {
     let all = result["deliveries"]
         .as_array()

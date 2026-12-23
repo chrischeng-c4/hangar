@@ -208,21 +208,29 @@ impl Rusterm {
     /// resume line. The line counts as input, so nothing was typed then.
     fn resume_left_shells(&mut self, sessions: &Sessions) {
         let mut left = Vec::new();
+        let mut asked = Vec::new();
         for (p, desk) in self.profiles.iter().enumerate() {
             for (w, ws) in desk.workspaces.iter().enumerate() {
                 for (t, tab) in ws.sessions.iter().enumerate() {
                     let live = tab.live.and_then(|id| sessions.live(id));
-                    let untouched = live.is_some_and(|live| {
-                        live.exit().is_none()
-                            && live.claude_session().is_none()
-                            && live.transport().user_input_seq() == 0
-                    });
+                    let live = live
+                        .filter(|live| live.exit().is_none() && live.claude_session().is_none());
                     let waits = tab.resume_pending && tab.claude_session_id.is_some();
-                    if waits && !tab.reported && untouched && tab.has_conversation() {
+                    let Some(live) = live.filter(|_| waits && !tab.reported) else {
+                        continue;
+                    };
+                    if !tab.has_conversation() {
+                    } else if live.transport().user_input_seq() == 0 {
                         left.push(((p, w, t), tab.tab_id.clone()));
+                    } else {
+                        // The line is typed, and its Claude may be on the way.
+                        asked.push(tab.tab_id.clone());
                     }
                 }
             }
+        }
+        for tab_id in asked {
+            self.await_claude(&tab_id);
         }
         for (place, tab_id) in left {
             self.await_claude(&tab_id);

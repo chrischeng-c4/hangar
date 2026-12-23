@@ -195,7 +195,7 @@ pub type SessionId = u64;
 use daemon::{DaemonLayout, DaemonStatus, DaemonTabLayout, DaemonWorkspaceLayout};
 use daemon_client::DaemonClient;
 use deliver::{deliver, Message};
-use held_text::{Held, History};
+use held_text::{Held, History, TextFor};
 pub use look::{fonts, system_fallback_font_paths, FONT_FAMILY};
 use new_workspace::{Answer, Form};
 use rush_bridge::TelemetrySnapshot;
@@ -3735,7 +3735,7 @@ fn view_of(
         changed
     });
     let close_ui = ui.clone();
-    cx.close_requested(move || {
+    let decide = move || {
         // Closing now could end the process before the stop is sent.
         if state.with(|h| h.restart_ask.as_ref().is_some_and(|ask| ask.stopping)) {
             return CloseDecision::Cancel;
@@ -3773,6 +3773,15 @@ fn view_of(
             });
         });
         CloseDecision::Cancel
+    };
+    cx.close_requested(move || {
+        let decision = decide();
+        if matches!(decision, CloseDecision::Allow) {
+            for line in state.with(Rusterm::lost_texts) {
+                eprintln!("{}: {line}", names::CLI);
+            }
+        }
+        decision
     });
     let shortcut_ui = ui.clone();
     let shortcut_focus = Rc::clone(&focus_queue);
@@ -6109,7 +6118,7 @@ fn answer_control(
         "tab.status" => rpc_tab_status(shared.0, sessions, params),
         "tab.wait" => rpc_tab_status(shared.0, sessions, params),
         "tab.auto_nudge" => rpc_tab_auto_nudge(shared, sessions, params),
-        "msg.history" => shared.0.with(|h| rpc_msg_history(params, &h.profile.id)),
+        "msg.history" => shared.0.with(|h| rpc_msg_history(params, h)),
         other => Err(format!("unknown control method: {other}")),
     }
 }
@@ -7807,17 +7816,19 @@ fn rpc_msg_send(
         status: answer["status"].as_str().unwrap_or("failed").to_owned(),
         reason: answer["reason"].as_str().map(str::to_owned),
     };
+    let fate = |to: Target| (state.with(|h| h.text_for(&to.tab_id, sessions)), to);
     let (waiting, targets): (Vec<_>, Vec<_>) = targets
         .into_iter()
-        .partition(|to| state.with(|h| h.text_must_wait(&to.tab_id)));
-    if let [Target { id: None, name, .. }] = &targets[..] {
+        .map(fate)
+        .partition(|(fate, _)| *fate == TextFor::Waits);
+    if let [(TextFor::Goes, Target { id: None, name, .. })] = &targets[..] {
         return Err(has_not_started(name));
     }
     if !waiting.is_empty() && !call.begin() {
         return Err("the sender did not wait; nothing was typed".to_owned());
     }
     let mut held_for = Vec::new();
-    for to in waiting {
+    for (_, to) in waiting {
         let mut answer = serde_json::json!({ "status": "starting" });
         let id = keep_message(record(&to, &answer));
         let held = Held {
@@ -7836,10 +7847,12 @@ fn rpc_msg_send(
     }
     let targets: Vec<(Target, Result<Post, String>)> = targets
         .into_iter()
-        .map(|to| {
-            let post = match to.id.and_then(|id| sessions.live(id)) {
-                Some(live) => Post::start(&live, &formatted, true, false, call),
-                None => Err("the tab has no terminal".to_owned()),
+        .map(|(fate, to)| {
+            let live = to.id.and_then(|id| sessions.live(id));
+            let post = match (fate, live) {
+                (TextFor::Refused(why), _) => Err(why.to_owned()),
+                (_, Some(live)) => Post::start(&live, &formatted, true, false, call),
+                (_, None) => Err("the tab has no terminal".to_owned()),
             };
             (to, post)
         })
@@ -7867,6 +7880,7 @@ fn rpc_msg_send(
             text: formatted,
             paste: false,
             call,
+            whom: deliver::For::Anyone,
         };
         // All tabs at the same time: one can wait for its user.
         let answers = std::thread::scope(|scope| {
@@ -7982,7 +7996,6 @@ fn delivery(answer: Result<Option<deliver::Answer>, String>) -> serde_json::Valu
     sent
 }
 
-/// Puts a message into the history and returns its number there.
 /// What became of a message that was held. `why`: it was not delivered.
 fn settle_message(id: u64, to: Option<SessionId>, why: Option<&str>) {
     let Ok(mut hub) = msg_hub().lock() else {
@@ -7995,6 +8008,7 @@ fn settle_message(id: u64, to: Option<SessionId>, why: Option<&str>) {
     }
 }
 
+/// Puts a message into the history and returns its number there.
 fn keep_message(mut record: MsgRecord) -> u64 {
     let Ok(mut hub) = msg_hub().lock() else {
         return 0;
@@ -8011,11 +8025,18 @@ fn keep_message(mut record: MsgRecord) -> u64 {
 
 fn rpc_msg_history(
     params: &serde_json::Value,
-    profile_id: &str,
+    rusterm: &Rusterm,
 ) -> Result<serde_json::Value, String> {
+    let profile_id = &rusterm.profile.id;
     let ws_filter = params.get("workspace").and_then(serde_json::Value::as_str);
     let sid_filter = params.get("session_id").and_then(serde_json::Value::as_u64);
+    let numbered = || {
+        let mut tabs = rusterm.workspaces.iter().flat_map(|ws| &ws.sessions);
+        let tab = tabs.find(|tab| sid_filter.is_some() && tab.live == sid_filter)?;
+        Some(tab.tab_id.as_str())
+    };
     let tab_filter = params.get(NAMED_TAB).and_then(serde_json::Value::as_str);
+    let tab_filter = tab_filter.or_else(numbered);
     let limit = params
         .get("limit")
         .and_then(serde_json::Value::as_u64)
@@ -8026,7 +8047,7 @@ fn rpc_msg_history(
         hub.history
             .iter()
             .rev()
-            .filter(|r| r.profile_id == profile_id)
+            .filter(|r| r.profile_id == *profile_id)
             .filter(|r| ws_filter.is_none_or(|w| r.workspace == w))
             .filter(|r| {
                 sid_filter.is_none_or(|id| {
@@ -8125,7 +8146,11 @@ fn rpc_tab_send(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    if state.with(|h| h.text_must_wait(&to.tab_id)) {
+    let fate = state.with(|h| h.text_for(&to.tab_id, sessions));
+    if let TextFor::Refused(why) = fate {
+        return Err(format!("not sent: {why}"));
+    }
+    if fate == TextFor::Waits {
         let record = MsgRecord {
             profile_id: state.with(|h| h.profile.id.clone()),
             id: 0,
@@ -8166,7 +8191,12 @@ fn rpc_tab_send(
     let call = call.clone();
     Ok(Reply::Later(Box::new(move |_| {
         let bytes = post.bytes;
-        let answer = post.finish(&Message { text, paste, call })?;
+        let answer = post.finish(&Message {
+            text,
+            paste,
+            call,
+            whom: deliver::For::Anyone,
+        })?;
         if let Some(why) = answer.and_then(deliver::Answer::reason) {
             return Err(format!("not sent: {why}"));
         }

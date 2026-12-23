@@ -49,6 +49,19 @@ pub struct Message {
     pub paste: bool,
     /// It has begun with the first key that is typed for it.
     pub(crate) call: Call,
+    pub(crate) whom: For,
+}
+
+/// Which program a message may reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum For {
+    /// Also a shell.
+    #[default]
+    Anyone,
+    /// Nothing is typed unless Claude Code runs in the tab.
+    Claude,
+    /// The same, and the text is typed as keys, with Enter or without.
+    ClaudeKeys { enter: bool },
 }
 
 /// What became of a draft in the box.
@@ -291,6 +304,9 @@ fn attempt(
 ) -> io::Result<Result<Draft, Why>> {
     if message.call.is_gone() {
         return Ok(Err(Why::Gone));
+    }
+    if let For::ClaudeKeys { enter } = message.whom {
+        return keys(tab, message, enter, course);
     }
     let mut now = tab.look()?;
     let text = message.text.replace(['\x1b', '\x03'], "");
@@ -540,7 +556,46 @@ fn letters(text: &str) -> (String, Vec<char>) {
     )
 }
 
+/// Keys that waited for Claude Code. Where it asks something they would be an
+/// answer, so they need an input box.
+fn keys(
+    tab: &mut dyn Tab,
+    message: &Message,
+    enter: bool,
+    course: &mut Course,
+) -> io::Result<Result<Draft, Why>> {
+    let now = tab.look()?;
+    if now.exit.is_some() || !now.is_claude_code() {
+        return Ok(Err(Why::Ended));
+    }
+    if asks(&now) {
+        return Ok(Err(Why::Question));
+    }
+    if !now.screen.bracketed_paste || input_box::read(&now.screen).is_none() {
+        let ended = tab.at_prompt();
+        return Ok(Err(if ended { Why::Ended } else { Why::NoBox }));
+    }
+    if !message.call.begin() {
+        return Ok(Err(Why::Gone));
+    }
+    let writes = match (message.text.is_empty(), enter) {
+        (true, true) => vec![(Duration::ZERO, ENTER.to_vec())],
+        (true, false) => Steps::new(),
+        _ => steps(&message.text, message.paste, enter, &now),
+    };
+    course.typed = true;
+    for (pause, bytes) in writes {
+        tab.pause(pause)?;
+        tab.write(&bytes)?;
+    }
+    Ok(Ok(Draft::None))
+}
+
+/// For a program that is not Claude Code, such as a shell.
 fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Result<Draft, Why>> {
+    if message.whom != For::Anyone {
+        return Ok(Err(Why::Ended));
+    }
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
@@ -668,8 +723,19 @@ mod tests {
             text: text.into(),
             paste: false,
             call: Call::default(),
+            whom: For::Anyone,
         }
     }
+
+    fn held(tab: &mut Model, text: &str, whom: For) -> Answer {
+        let message = Message {
+            whom,
+            ..message(text)
+        };
+        try_now(tab, &message)
+    }
+
+    const KEYS: For = For::ClaudeKeys { enter: true };
 
     fn not(why: Why) -> Answer {
         Answer::Not {
@@ -1195,6 +1261,51 @@ mod tests {
             assert_eq!(tab.send("ls"), Answer::Sent(Draft::None));
             assert_eq!(tab.writes, [&b"ls"[..], b"\r"]);
         }
+    }
+
+    #[test]
+    fn a_text_for_claude_alone_never_goes_into_a_shell_or_another_agent() {
+        let report = |app: &str| format!("\x1b]7501;app={app}:state=done\x07$ ");
+        for (screen, prompt) in [
+            ("$ ".to_owned(), true),
+            ("$ ".to_owned(), false),
+            (report("claude-code"), true),
+            (report("codex"), true),
+            (report("codex"), false),
+        ] {
+            for whom in [For::Claude, KEYS] {
+                let mut tab = Model::new(FakeClaude::default());
+                (tab.screen, tab.prompt) = (Some(screen.clone()), prompt);
+                let answer = held(&mut tab, "ls", whom);
+                assert_eq!(answer, not(Why::Ended), "{screen:?} {prompt} {whom:?}");
+                assert!(tab.writes.is_empty() && !Why::Ended.passes());
+            }
+        }
+        let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+        let answer = held(&mut tab, "hi", For::Claude);
+        assert_eq!(answer, Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["hi"]);
+    }
+
+    #[test]
+    fn keys_that_waited_need_an_input_box() {
+        let mut asks = FakeClaude::default();
+        asks.question = true;
+        let mut page = FakeClaude::default();
+        page.page = true;
+        for (claude, why) in [(asks, Why::Question), (page, Why::NoBox)] {
+            for text in ["", "1", "\x1b"] {
+                let mut tab = Model::new(claude.clone());
+                assert_eq!(held(&mut tab, text, KEYS), not(why));
+                assert!(tab.writes.is_empty() && why.passes());
+            }
+        }
+        let mut tab = Model::new(FakeClaude::default());
+        let without = For::ClaudeKeys { enter: false };
+        assert_eq!(held(&mut tab, "ab", without), Answer::Sent(Draft::None));
+        assert_eq!(held(&mut tab, "", KEYS), Answer::Sent(Draft::None));
+        assert_eq!(tab.writes, [&b"ab"[..], b"\r"]);
+        assert_eq!(tab.claude.sent, ["ab"]);
     }
 
     /// A pasted `/help` opens a page in the place of the box.

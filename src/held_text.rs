@@ -6,13 +6,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::deliver::{self, Message};
+use crate::deliver::{self, For, Message};
 use crate::names::CLI;
 use crate::sessions::{Sessions, Tab};
 use crate::start_on_show::{text_wait, Told};
-use crate::{control, delivery, keep_message, settle_message, MsgRecord, Post};
+use crate::transport::SessionTransport;
+use crate::{control, delivery, keep_message, settle_message, MsgRecord};
 use crate::{Program, Rusterm};
 
+/// For each tab. Each of them can take some seconds.
+const MOST: usize = 50;
+const TOO_MANY: &str = "50 texts wait for this tab already; look at it first";
+const NOT_REPORTED: &str = "Claude has not reported in this tab; look at it first";
+const NOT_RESUMED: &str = "its conversation was not resumed";
+const REFUSED: &str = "its conversation was not resumed, and the notice in the tab says why; \
+    look at it first";
 const NEXT_TRY: Duration = Duration::from_millis(250);
 
 /// The tabs whose Claude was asked for and has not reported, by tab id. A tab
@@ -26,13 +34,40 @@ pub(crate) struct Awaits {
     timed: bool,
     /// Claude has reported.
     ready: bool,
+    /// The user pressed "Resume": the line is on its way, or typed.
+    pressed: bool,
     /// A thread types the text that was the first one.
     typing: Option<History>,
 }
 
+/// What is to be done with a text for a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextFor {
+    /// It is typed now.
+    Goes,
+    Waits,
+    /// Claude Code was asked for and is not there, so a shell would get it.
+    Refused(&'static str),
+}
+
 impl Awaits {
+    fn new() -> Self {
+        Self {
+            until: Instant::now() + text_wait(),
+            texts: Vec::new(),
+            timed: false,
+            ready: false,
+            pressed: false,
+            typing: None,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.typing.is_none() && self.texts.is_empty()
+    }
+
     fn waits(&self) -> bool {
-        self.typing.is_some() || !self.texts.is_empty() || Instant::now() < self.until
+        !self.is_idle() || Instant::now() < self.until
     }
 }
 
@@ -54,30 +89,74 @@ enum Now {
     Waits,
     Ready,
     WillNotCome(&'static str),
+    /// The time is over. It can still come.
+    Late,
 }
 
 impl Rusterm {
     /// The conversation of the tab is to be resumed in it.
     pub(crate) fn await_claude(&mut self, tab_id: &str) {
-        let until = Instant::now() + text_wait();
-        let new = || Awaits {
-            until,
-            texts: Vec::new(),
-            timed: false,
-            ready: false,
-            typing: None,
-        };
         let awaits = self.awaited.entry(tab_id.to_owned());
-        let awaits = awaits.or_insert_with(new);
+        let awaits = awaits.or_insert_with(Awaits::new);
         // One of an earlier start.
         if !awaits.waits() {
-            *awaits = new();
+            *awaits = Awaits::new();
+        }
+    }
+
+    /// "Resume" was pressed for the tab.
+    pub(crate) fn await_pressed(&mut self, tab_id: &str) {
+        let awaits = self.awaited.entry(tab_id.to_owned());
+        let awaits = awaits.or_insert_with(Awaits::new);
+        if awaits.is_idle() {
+            *awaits = Awaits::new();
+        }
+        awaits.pressed = true;
+    }
+
+    /// The press has typed nothing.
+    pub(crate) fn press_failed(&mut self, tab_id: &str) {
+        if let Some(awaits) = self.awaited.get_mut(tab_id) {
+            awaits.pressed = false;
+        }
+    }
+
+    /// What is to be done with a text for the tab. It is never typed into a
+    /// shell in which Claude Code was to run and has not reported.
+    pub(crate) fn text_for(&self, tab_id: &str, sessions: &Sessions) -> TextFor {
+        let awaits = self.awaited.get(tab_id);
+        if self.text_must_wait(tab_id) {
+            return match awaits {
+                Some(awaits) if awaits.texts.len() >= MOST => TextFor::Refused(TOO_MANY),
+                _ => TextFor::Waits,
+            };
+        }
+        let Some(tab) = self.place_of(tab_id).map(|place| self.tab_at(place)) else {
+            return TextFor::Goes;
+        };
+        let Some(live) = tab.live.and_then(|id| sessions.live(id)) else {
+            return TextFor::Goes;
+        };
+        // One that reports nothing is seen by its session file.
+        if live.exit().is_some() || live.reports() || live.claude_session().is_some() {
+            return TextFor::Goes;
+        }
+        let notice = self.notice(tab_id);
+        let asked = tab.resume_pending && tab.claude_session_id.is_some();
+        if awaits.is_some() || (asked && notice.is_none()) {
+            return TextFor::Refused(NOT_REPORTED);
+        }
+        // Nothing was typed for it. Once the user has dismissed the notice or
+        // typed something, it is a plain shell.
+        let used = !asked && live.transport().user_input_seq() > 0;
+        match notice {
+            Some(notice) if !notice.dismissed && !used => TextFor::Refused(REFUSED),
+            _ => TextFor::Goes,
         }
     }
 
     /// Whether a text for the tab must wait: its terminal is a shell, or there
-    /// is none, but Claude Code is to come. A program that has not reported in
-    /// its time may never do so, and gets its texts as before.
+    /// is none, but Claude Code is to come.
     pub(crate) fn text_must_wait(&self, tab_id: &str) -> bool {
         self.awaited
             .get(tab_id)
@@ -132,17 +211,22 @@ impl Rusterm {
         if awaits.ready {
             return Now::WillNotCome("Claude has ended");
         }
-        if tab.starting.is_none() {
+        if tab.starting.is_none() && !awaits.pressed {
             let failed = |id| matches!(sessions.tab(id), Some(Tab::Failed(_)) | None);
             if tab.live.is_none_or(failed) {
                 return Now::WillNotCome("its shell did not start");
             }
             if !tab.has_conversation() || self.notice(tab_id).is_some() {
-                return Now::WillNotCome("its conversation was not resumed");
+                return Now::WillNotCome(NOT_RESUMED);
             }
         }
         if Instant::now() >= awaits.until {
-            return Now::WillNotCome("Claude was not ready in time");
+            // One that reports nothing is seen by its session file.
+            let runs = live.is_some_and(|live| live.claude_session().is_some());
+            if runs && awaits.texts.is_empty() {
+                return Now::WillNotCome("Claude does not report");
+            }
+            return Now::Late;
         }
         Now::Waits
     }
@@ -151,7 +235,11 @@ impl Rusterm {
     pub(crate) fn texts_are_due(&self, sessions: &Sessions) -> bool {
         self.awaited.iter().any(|(tab, awaits)| {
             awaits.typing.is_none()
-                && !matches!(self.look_for_claude(tab, awaits, sessions), Now::Waits)
+                && match self.look_for_claude(tab, awaits, sessions) {
+                    Now::Waits => false,
+                    Now::Late => !awaits.texts.is_empty(),
+                    Now::Ready | Now::WillNotCome(_) => true,
+                }
         })
     }
 
@@ -169,6 +257,21 @@ impl Rusterm {
                     let dropped = self.awaited.remove(&tab_id);
                     for held in dropped.into_iter().flat_map(|awaits| awaits.texts) {
                         self.text_is_done(&tab_id, held.history, Some(why));
+                    }
+                }
+                // The entry stays, so that later texts are refused.
+                Now::Late => {
+                    let awaits = self.awaited.get_mut(&tab_id);
+                    for held in awaits
+                        .map(|a| std::mem::take(&mut a.texts))
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.text_is_done(
+                            &tab_id,
+                            held.history,
+                            Some("Claude was not ready in time"),
+                        );
                     }
                 }
                 Now::Ready => self.type_next(&tab_id, sessions),
@@ -190,24 +293,32 @@ impl Rusterm {
         };
         let held = awaits.texts.remove(0);
         let until = awaits.until;
+        let whom = match held.enter && !held.text.is_empty() {
+            true => For::Claude,
+            false => For::ClaudeKeys { enter: held.enter },
+        };
         let message = Message {
             text: held.text,
             paste: held.paste,
             call: control::Call::default(),
+            whom,
         };
-        let post = Post::start(&live, &message.text, held.enter, held.paste, &message.call);
-        let told = post.and_then(|post| {
-            let tab_id = tab_id.to_owned();
-            let typist = std::thread::Builder::new().name("held-text".into());
-            let typed = typist.spawn(move || {
-                let answer = type_until(post, &message, until);
-                tx.send(Told::TextIsDone { tab_id, answer });
+        let to = Arc::clone(live.transport());
+        let tab = tab_id.to_owned();
+        let typist = std::thread::Builder::new().name("held-text".into());
+        let typed = typist.spawn(move || {
+            let answer = type_until(&*to, &message, until);
+            tx.send(Told::TextIsDone {
+                tab_id: tab,
+                answer: delivery(Ok(Some(answer))),
             });
-            typed.map_err(|error| format!("cannot start a thread: {error}"))
         });
-        match told {
+        match typed {
             Ok(_) => awaits.typing = Some(held.history),
-            Err(why) => self.text_is_done(tab_id, held.history, Some(&why)),
+            Err(error) => {
+                let why = format!("cannot start a thread: {error}");
+                self.text_is_done(tab_id, held.history, Some(&why));
+            }
         }
     }
 
@@ -219,6 +330,19 @@ impl Rusterm {
             let why = answer["reason"].as_str().unwrap_or("no reason is known");
             self.text_is_done(tab_id, history, (!sent).then_some(why));
         }
+    }
+
+    /// For the log at the end of the window: a line for each text that goes
+    /// with it.
+    pub(crate) fn lost_texts(&self) -> Vec<String> {
+        let line =
+            |tab: &str, what| format!("a text for the tab {tab} {what} sent: the window has ended");
+        let mut lines = Vec::new();
+        for (tab, awaits) in &self.awaited {
+            lines.extend(awaits.typing.iter().map(|_| line(tab, "may not have been")));
+            lines.extend(awaits.texts.iter().map(|_| line(tab, "was not")));
+        }
+        lines
     }
 
     /// `why` it was not sent. The log does not get the text.
@@ -245,14 +369,40 @@ impl Rusterm {
 
 /// What can pass by itself is tried again until the time is over, and once at
 /// least.
-fn type_until(post: Post, message: &Message, until: Instant) -> serde_json::Value {
-    let to = Arc::clone(&post.to);
-    let mut answer = post.finish(message);
-    while matches!(answer, Ok(Some(deliver::Answer::Not { why, .. })) if why.passes())
-        && Instant::now() < until
-    {
-        std::thread::sleep(NEXT_TRY);
-        answer = Ok(Some(deliver::deliver(&*to, message)));
+fn type_until(to: &dyn SessionTransport, message: &Message, until: Instant) -> deliver::Answer {
+    loop {
+        let answer = deliver::deliver(to, message);
+        match answer {
+            deliver::Answer::Not { why, .. } if why.passes() && Instant::now() < until => {
+                std::thread::sleep(NEXT_TRY);
+            }
+            _ => return answer,
+        }
     }
-    delivery(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resume_guard::tests::{rusterm, tab};
+
+    #[test]
+    fn a_window_that_ends_says_which_texts_were_lost_and_not_what_they_said() {
+        let mut shown = rusterm(vec![tab(Some("x"), None)]);
+        let id = shown.workspaces[0].sessions[0].tab_id.clone();
+        assert_eq!(shown.lost_texts(), [""; 0]);
+        shown.await_claude(&id);
+        assert_eq!(shown.lost_texts(), [""; 0]);
+        let awaits = shown.awaited.get_mut(&id).unwrap();
+        awaits.typing = Some(History::Has(1));
+        awaits.texts.extend([2, 3].map(|number| Held {
+            text: "secret".into(),
+            enter: true,
+            paste: false,
+            history: History::Has(number),
+        }));
+        let waited = format!("a text for the tab {id} was not sent: the window has ended");
+        let typed = format!("a text for the tab {id} may not have been sent: the window has ended");
+        assert_eq!(shown.lost_texts(), [typed, waited.clone(), waited]);
+    }
 }
