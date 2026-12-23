@@ -17,6 +17,14 @@ fn request() -> SpawnSessionRequest {
     SpawnSessionRequest::from_options("w".into(), options, false)
 }
 
+/// The shell of another tab each time.
+fn of_a_new_tab() -> SpawnSessionRequest {
+    let mut request = request();
+    let env = &mut request.options.env;
+    env.retain(|(key, _)| key != "RUSTERM_TAB_ID");
+    request
+}
+
 fn clients(daemon: &SlowDaemon) -> (DaemonClient, DaemonClient) {
     let connect = |path| DaemonClient::connect(path).expect("connect");
     (connect(&daemon.socket), connect(&daemon.direct))
@@ -58,8 +66,7 @@ fn who_gives_up_does_not_ask_again() {
     let daemon = SlowDaemon::start("spawn-end");
     let (window, _) = clients(&daemon);
     daemon.hold(&["spawn_session"], Duration::from_secs(60));
-    let start = Instant::now();
-    let stop = &mut || start.elapsed() > Duration::from_millis(300);
+    let stop = &mut || daemon.asked("spawn_session", None) == 1;
     let error = window.spawn_until(request(), stop).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(daemon.asked("spawn_session", None), 1);
@@ -73,4 +80,59 @@ fn an_error_of_rustermd_is_not_asked_for_again() {
     request.binding.profile_id = "../x".into();
     assert!(window.spawn_session(request).is_err());
     assert_eq!(daemon.asked("spawn_session", None), 1);
+}
+
+#[test]
+fn a_connection_that_ended_meanwhile_is_replaced() {
+    let daemon = SlowDaemon::start("spawn-idle");
+    let (window, direct) = clients(&daemon);
+    // Also when the tab has a shell already: nothing was sent, so nothing has
+    // to be looked up.
+    for n in 1..=2 {
+        daemon.end_connections();
+        window.spawn_session(request()).expect("the shell");
+        assert_eq!(direct.status().unwrap().sessions.len(), n);
+    }
+}
+
+#[test]
+fn an_answer_counts_also_when_its_connection_ends() {
+    let daemon = SlowDaemon::start("spawn-behind");
+    let (window, direct) = clients(&daemon);
+    for n in 1..=20 {
+        daemon.cut("spawn_session", Cut::Behind);
+        let shell = window.spawn_session(of_a_new_tab());
+        assert!(shell.is_ok(), "{n}: {shell:?}");
+        assert_eq!(direct.status().unwrap().sessions.len(), n);
+    }
+}
+
+#[test]
+fn who_gives_up_does_not_wait_long_for_the_list() {
+    let daemon = SlowDaemon::start("spawn-hang");
+    let (window, _) = clients(&daemon);
+    daemon.hold(&["spawn_session", "status"], Duration::from_secs(60));
+    let start = Instant::now();
+    let error = window.spawn_until(request(), &mut || true).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(daemon.asked("status", None), 1);
+}
+
+#[test]
+fn a_connection_that_is_lost_twice_says_so() {
+    let daemon = SlowDaemon::start("spawn-twice");
+    let (window, direct) = clients(&daemon);
+    daemon.cut("spawn_session", Cut::Before);
+    daemon.cut("spawn_session", Cut::After);
+    // The second request arrived: its shell is found, too.
+    let info = window.spawn_session(request()).expect("the shell");
+    assert_eq!(direct.status().unwrap().sessions[0].id, info.id);
+    for _ in 0..2 {
+        daemon.cut("spawn_session", Cut::Before);
+    }
+    let error = window.spawn_session(of_a_new_tab()).unwrap_err().to_string();
+    assert!(error.contains("rustermd"), "{error}");
+    assert_eq!(direct.status().unwrap().sessions.len(), 1);
 }
