@@ -112,7 +112,7 @@ A command has up to three steps. The window thread finds the tab and checks the 
 - Answers and errors keep their text.
 - Commands of one connection stay in order, because its thread waits for each answer. Text for one tab is ordered by its queue.
 - The third step looks the workspace and the tab up again by their ids, as they may have moved or closed in the meantime.
-- **A caller that gave up**, after 15 s or because it ended: a command that has not begun is not carried out, and text that still waits in the queue is not typed. What has begun is finished. The error after 15 s says which of the two it is: "nothing was done" or "it may still be carried out". A caller has to keep its connection open until the answer.
+- **A caller that gave up**, after 15 s or because it ended: a command that has not begun is not carried out, and text that still waits in the queue is not typed. What has begun is finished. The error after 15 s says which of the two it is: "nothing was done" (for a text "nothing was typed") or "it may still be carried out". A caller has to keep its connection open until the answer.
 
 There are two pull requests:
 

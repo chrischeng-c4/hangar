@@ -1173,7 +1173,7 @@ mod tests {
         Message {
             text,
             paste: false,
-            gone: Arc::default(),
+            call: Default::default(),
         }
     }
 

@@ -5950,7 +5950,7 @@ fn handle_control_request(
     let call = &envelope.call;
     // A text begins when it is typed, which can be later.
     let goes_on = match &*envelope.request.method {
-        "tab.send" | "msg.send" => !call.gone.load(std::sync::atomic::Ordering::SeqCst),
+        "tab.send" | "msg.send" => !call.is_gone(),
         _ => call.begin(),
     };
     if !goes_on {
@@ -6010,7 +6010,8 @@ fn handle_control_request(
     };
     let result = match result {
         Ok(Reply::Later(work)) => {
-            let (reply, gone, asked) = (envelope.reply.clone(), call.gone, id.clone());
+            let (reply, asked) = (envelope.reply.clone(), id.clone());
+            let gone = Arc::clone(&call.gone);
             let started = std::thread::Builder::new()
                 .name("control".into())
                 .spawn(move || {
@@ -6018,7 +6019,11 @@ fn handle_control_request(
                 });
             match started {
                 Ok(_) => return,
-                Err(error) => Err(format!("cannot start a thread: {error}")),
+                Err(error) => {
+                    // A text in the queue is not typed after this error.
+                    call.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(format!("cannot start a thread: {error}"))
+                }
             }
         }
         Ok(Reply::Now(value)) => Ok(value),
@@ -7782,11 +7787,12 @@ fn rpc_msg_send(
             .collect();
         serde_json::json!({ "deliveries": all })
     };
-    Ok(Reply::Later(Box::new(move |gone| {
+    let call = call.clone();
+    Ok(Reply::Later(Box::new(move |_| {
         let message = Message {
             text: formatted,
             paste: false,
-            gone: Arc::clone(gone),
+            call,
         };
         // All tabs at the same time: one can wait for its user.
         let answers = std::thread::scope(|scope| {
@@ -7816,7 +7822,6 @@ fn rpc_msg_send(
 struct Post {
     to: Arc<dyn SessionTransport>,
     bytes: usize,
-    call: control::Call,
     /// It is in the queue already. A text with Enter comes back when the
     /// program has an input box. `None`: the window knows that it has one.
     fate: Option<mpsc::Receiver<live::Fate>>,
@@ -7840,7 +7845,6 @@ impl Post {
         Ok(Self {
             to: Arc::clone(live.transport()),
             bytes,
-            call: call.clone(),
             fate,
         })
     }
@@ -7857,6 +7861,9 @@ impl Post {
                     Ok(live::Fate::Done(true)) => return Ok(None),
                     // Dropped, with the tab or with rustermd.
                     Ok(live::Fate::Done(false)) | Err(_) => {
+                        if !begun && message.call.is_gone() {
+                            return Err("the sender did not wait; nothing was typed".to_owned());
+                        }
                         let what = match begun {
                             true => "a part of the text may have arrived",
                             false => "nothing was typed",
@@ -7873,7 +7880,6 @@ impl Post {
                 }
             }
         }
-        self.call.begin();
         Ok(Some(deliver(&*self.to, message)))
     }
 }
@@ -8033,13 +8039,10 @@ fn rpc_tab_send(
 
     let post = Post::start(&live, text, enter, paste, call)?;
     let text = text.to_owned();
-    Ok(Reply::Later(Box::new(move |gone| {
+    let call = call.clone();
+    Ok(Reply::Later(Box::new(move |_| {
         let bytes = post.bytes;
-        let answer = post.finish(&Message {
-            text,
-            paste,
-            gone: Arc::clone(gone),
-        })?;
+        let answer = post.finish(&Message { text, paste, call })?;
         if let Some(why) = answer.and_then(deliver::Answer::reason) {
             return Err(format!("not sent: {why}"));
         }

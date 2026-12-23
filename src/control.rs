@@ -111,7 +111,7 @@ pub struct ControlEnvelope {
 }
 
 /// What the caller and the one who carries out its command know of each other.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Call {
     /// The caller went away, or was told that it took too long.
     pub(crate) gone: Arc<AtomicBool>,
@@ -123,7 +123,11 @@ impl Call {
     /// caller has given up, so nothing may be done.
     pub(crate) fn begin(&self) -> bool {
         self.begun.store(true, Ordering::SeqCst);
-        !self.gone.load(Ordering::SeqCst)
+        !self.is_gone()
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
     }
 
     /// The caller does not wait any longer. Whether the command has begun: in
@@ -480,6 +484,11 @@ fn handle_client(
         let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
         let tty_client = (request.method == "tty.run").then(|| Arc::new(AtomicBool::new(false)));
         let call = Call::default();
+        // To find the tab of a text can have started its shell.
+        let nothing = match &*request.method {
+            "tab.send" | "msg.send" => "nothing was typed",
+            _ => "nothing was done",
+        };
         dispatch(ControlEnvelope {
             request,
             reply: reply_tx,
@@ -518,6 +527,7 @@ fn handle_client(
         }
 
         let end = Instant::now() + REQUEST_TIMEOUT;
+        let mut left_us = false;
         let response = loop {
             let left = end.saturating_duration_since(Instant::now());
             match reply_rx.recv_timeout(left.min(LOOK_FOR_CALLER)) {
@@ -525,10 +535,19 @@ fn handle_client(
                 Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {
                     if peer_closed(&stream) {
                         call.give_up();
+                        left_us = true;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    break ControlResponse::err(id, timed_out(call.give_up()));
+                    break ControlResponse::err(id, timed_out(call.give_up(), nothing));
+                }
+                // The window dropped it. The caller may have closed only its
+                // writing side, so it can still read this.
+                Err(mpsc::RecvTimeoutError::Disconnected) if left_us && !call.give_up() => {
+                    break ControlResponse::err(
+                        id,
+                        format!("the caller closed its connection; {nothing}"),
+                    );
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     break ControlResponse::err(
@@ -545,20 +564,12 @@ fn handle_client(
     }
 }
 
-fn timed_out(begun: bool) -> &'static str {
-    if begun {
-        concat!(
-            "timed out waiting for ",
-            crate::names::app!(),
-            " UI; the command may still be carried out"
-        )
-    } else {
-        concat!(
-            "timed out waiting for ",
-            crate::names::app!(),
-            " UI; nothing was done"
-        )
-    }
+fn timed_out(begun: bool, nothing: &str) -> String {
+    let what = match begun {
+        true => "the command may still be carried out",
+        false => nothing,
+    };
+    format!("timed out waiting for {APP} UI; {what}")
 }
 
 fn peer_closed(stream: &UnixStream) -> bool {
@@ -801,8 +812,9 @@ mod tests {
         let call = Call::default();
         assert!(call.begin());
         assert!(call.give_up());
-        assert!(timed_out(true).contains("may still be carried out"));
-        assert!(timed_out(false).contains("nothing was done"));
+        let nothing = "nothing was done";
+        assert!(timed_out(true, nothing).contains("may still be carried out"));
+        assert!(timed_out(false, nothing).contains(nothing));
     }
 
     /// It closes only its writing side, so it can still read the answer.
@@ -816,6 +828,7 @@ mod tests {
                     thread::sleep(Duration::from_millis(5));
                 }
                 // As the window does it: no answer.
+                drop(env);
             });
         })
         .expect("server starts");
