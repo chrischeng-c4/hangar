@@ -102,7 +102,7 @@ fn dependency_versions_match_the_resolved_packages() {
 #[test]
 fn weave_and_surface_are_at_least_the_versions_of_rusterm_0_8_1() {
     let info: Value = serde_json::from_str(&run(&["version", "--json"])).unwrap();
-    for (key, at_least) in [("weave", (0, 19, 0)), ("surface", (0, 19, 0))] {
+    for (key, at_least) in [("weave", (0, 20, 0)), ("surface", (0, 20, 0))] {
         let version = info[key]["version"].as_str().unwrap();
         let mut parts = version.split('.').map(|part| part.parse::<u64>().unwrap());
         let mut next = || parts.next().unwrap();
