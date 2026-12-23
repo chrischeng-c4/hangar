@@ -17,7 +17,7 @@ When Rusterm starts a live window, `src/control.rs` (`ControlServer`) binds a ne
   - Removed cleanly on `Drop` only if `(st_dev, st_ino)` matches the socket bound by that process.
 - **Framing & limits**:
   - Newline-delimited JSON: one request per line, one response per line.
-  - Requests are limited to 1 MiB and 32 concurrent client threads. Ordinary requests time out after 15 seconds; the error says whether nothing was done or whether the command may still be carried out. Keep the connection open until the answer: what a caller has given up is not begun any more. `tty.run` keeps its connection open for the lifetime of the interactive command.
+  - Requests are limited to 1 MiB and 32 concurrent client threads. Ordinary requests time out after 15 seconds; the error says whether nothing was done or whether the command may still be carried out. The `rusterm` command and the MCP tools wait 2 seconds longer, so that this error reaches them. Keep the connection open until the answer: what a caller has given up is not begun any more. `tty.run` keeps its connection open for the lifetime of the interactive command.
 - **Auto-injected session environment (`src/sessions.rs`)**:
   Every tab spawned by Rusterm automatically receives:
   - `RUSTERM_PROFILE_ID` identifies the owner. `RUSTERM_AUTH_SOURCE` is `native`, `oauth` or `api_key`. Neither variable contains credentials.
