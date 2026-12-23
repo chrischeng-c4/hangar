@@ -177,6 +177,9 @@ fn a_worktree_that_git_did_not_finish_is_refused_and_not_touched() {
     let error = repo.ensure(PLENTY, "half").expect_err("not complete");
     assert!(error.contains(place.to_str().unwrap()), "{error}");
     assert!(error.contains("not complete"), "{error}");
+    // Agents read it, and git may still be at work there.
+    assert!(error.contains("still working"), "{error}");
+    assert!(!error.contains("remove"), "{error}");
     assert!(place.join(".git").exists(), "it was touched");
 }
 
@@ -200,6 +203,43 @@ fn two_calls_for_one_worktree_both_get_it_when_it_is_complete() {
             call.join().expect("a call");
         }
     });
+}
+
+/// The files are there before the hook runs, and an agent must not start in a
+/// folder that the hook still sets up.
+#[test]
+fn a_new_worktree_is_not_taken_while_its_hook_runs() {
+    let repo = Repo::new();
+    let (begun, done) = (repo.root.join("begun"), repo.root.join("done"));
+    let (first, last) = (begun.display(), done.display());
+    repo.hook(&format!("touch '{first}'; sleep 2; touch '{last}'"));
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| repo.ensure(PLENTY, "same"));
+        let deadline = Instant::now() + PLENTY;
+        while !begun.exists() {
+            assert!(Instant::now() < deadline, "no hook");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(repo.ensure(PLENTY, "same"), Ok(repo.place("same")));
+        assert!(done.exists(), "taken before the hook was done");
+        one.join().expect("a call").expect("made");
+    });
+}
+
+/// git may translate the mark of an unfinished worktree. The character set of
+/// the user stays, for the hooks.
+#[test]
+fn git_speaks_english_and_hooks_keep_their_character_set() {
+    let repo = Repo::new();
+    let said = repo.root.join("said");
+    repo.hook(&format!(
+        "echo \"$LANGUAGE/$LC_ALL\" > '{}'",
+        said.display()
+    ));
+    repo.ensure(PLENTY, "words").expect("made");
+    let mine = std::env::var("LC_ALL").unwrap_or_default();
+    let said = fs::read_to_string(said).unwrap();
+    assert_eq!(said.trim(), format!("C/{mine}"));
 }
 
 /// It has the output of git open, and it must not have the lock.

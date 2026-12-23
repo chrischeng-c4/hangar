@@ -160,6 +160,17 @@ impl Call {
     }
 }
 
+thread_local! {
+    static NO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For tests: the next command that needs a thread gets none, as on a computer
+/// that has too many. It counts for the windows of this thread.
+#[doc(hidden)]
+pub fn refuse_the_next_thread() {
+    NO_THREAD.set(true);
+}
+
 /// Background Unix-domain-socket server that forwards RPCs to the UI loop.
 pub struct ControlServer {
     path: PathBuf,

@@ -300,7 +300,8 @@ fn after_a_time_out_no_shell_is_left_without_a_tab() {
     let made = app.begin("tab.open", json!({"cwd": repo, "worktree": "side"}));
     asked_for_a_shell(&mut app, before);
     let plain = app.end(&plain).expect_err("a time-out");
-    assert!(plain.contains("second tab"), "{plain}");
+    assert!(plain.contains("no tab opens"), "{plain}");
+    assert!(!plain.contains("may still be"), "{plain}");
     let made = app.end(&made).expect_err("a time-out");
     let place = folder.0.join("repo-wt/side");
     assert!(made.contains("git still works"), "{made}");
@@ -312,6 +313,156 @@ fn after_a_time_out_no_shell_is_left_without_a_tab() {
     shells_become(&mut app, 1);
     // For the worktree none was asked for.
     assert_eq!(app.daemon.asked("spawn_session", None), before + 1);
+}
+
+/// The tab would close without a shell in its place, so it stays.
+#[test]
+fn after_a_time_out_the_last_tab_of_a_workspace_stays_open() {
+    let mut app = App::open("close-late");
+    app.settle();
+    app.daemon.hold(&["spawn_session"], HELD);
+    let asked = app.begin("tab.close", json!({"session_id": 0, "force": true}));
+    let error = app.end(&asked).expect_err("a time-out");
+    assert!(error.contains("stays open"), "{error}");
+    assert!(!error.contains("may still be"), "{error}");
+    app.daemon.release();
+    app.serve(Duration::from_secs(1));
+    assert_eq!(tabs(&mut app), [("home".to_owned(), 0)]);
+    shells_become(&mut app, 1);
+    assert!(prompt_of(&mut app, 0));
+}
+
+fn prompt_of(app: &mut App, id: u64) -> bool {
+    app.call("tab.send", json!({"session_id": id, "text": "alive"}));
+    let deadline = Instant::now() + PATIENCE;
+    while !tail(app, id).contains("got-alive") {
+        if Instant::now() > deadline {
+            return false;
+        }
+        app.serve(Duration::from_millis(10));
+    }
+    true
+}
+
+/// The paths of the closed tabs, the last one first.
+fn closed_paths(app: &mut App) -> Vec<Value> {
+    let closed = app.ask("tab.closed");
+    let all = closed["closed"].as_array().expect("a list").iter();
+    all.map(|tab| tab["path"].clone()).collect()
+}
+
+/// Opens a tab in each folder and closes it.
+fn close_tabs_in(app: &mut App, folders: &[&String]) {
+    for folder in folders {
+        let tab = app.call("tab.open", json!({"cwd": folder, "focus": false}));
+        let named = json!({"session_id": tab["session_id"], "force": true});
+        app.call("tab.close", named);
+    }
+    app.settle();
+}
+
+#[test]
+fn after_a_time_out_a_closed_tab_is_in_the_list_again() {
+    let folder = Folder::new();
+    let mut app = App::open("reopen-late");
+    let only = folder.sub("only");
+    close_tabs_in(&mut app, &[&only]);
+    app.daemon.hold(&["spawn_session"], HELD);
+    let asked = app.begin("tab.reopen", json!({}));
+    let error = app.end(&asked).expect_err("a time-out");
+    assert!(error.contains("tab closed"), "{error}");
+    assert!(!error.contains("may still be"), "{error}");
+    app.daemon.release();
+    app.serve(Duration::from_secs(1));
+    assert_eq!(closed_paths(&mut app), [json!(only)]);
+    assert_eq!(tabs(&mut app).len(), 1);
+    shells_become(&mut app, 1);
+}
+
+/// A worktree that was removed is an everyday case.
+#[test]
+fn the_last_tab_closes_also_when_the_folder_of_its_workspace_is_gone() {
+    let folder = Folder::new();
+    let mut app = App::open("gone-close");
+    for (name, force) in [("soft", false), ("hard", true)] {
+        let gone = folder.sub(name);
+        workspace(&mut app, name, &gone);
+        let tab = app.call("tab.list", json!({"workspace": name}))["tabs"][0].clone();
+        fs::remove_dir_all(&gone).unwrap();
+        let named = json!({"session_id": tab["session_id"], "force": force});
+        let closed = app.call("tab.close", named);
+        assert_eq!(closed["closed"], true, "{closed}");
+        assert_eq!(closed_paths(&mut app)[0], tab["path"]);
+        let list = app.call("tab.list", json!({"workspace": name}));
+        let all = list["tabs"].as_array().unwrap();
+        assert_eq!(all.len(), 1, "{list}");
+        assert_ne!(all[0]["tab_id"], tab["tab_id"]);
+    }
+}
+
+#[test]
+fn a_closed_tab_whose_folder_is_gone_does_not_hide_the_older_ones() {
+    let folder = Folder::new();
+    let mut app = App::open("gone-reopen");
+    let (older, gone) = (folder.sub("older"), folder.sub("gone"));
+    close_tabs_in(&mut app, &[&older, &gone]);
+    fs::remove_dir_all(&gone).unwrap();
+    for path in [&gone, &older] {
+        let reopened = app.call("tab.reopen", json!({}));
+        let list = app.ask("tab.list");
+        let mut all = list["tabs"].as_array().unwrap().iter();
+        let tab = all.find(|tab| tab["session_id"] == reopened["session_id"]);
+        assert_eq!(tab.expect("the tab")["path"], json!(path));
+    }
+    assert!(closed_paths(&mut app).is_empty());
+}
+
+#[test]
+fn without_a_thread_a_closed_tab_is_in_the_list_again() {
+    let folder = Folder::new();
+    let mut app = App::open("no-thread");
+    let only = folder.sub("only");
+    close_tabs_in(&mut app, &[&only]);
+    rusterm::control::refuse_the_next_thread();
+    let asked = app.begin("tab.reopen", json!({}));
+    let error = app.end(&asked).expect_err("no thread");
+    assert!(error.contains("cannot start a thread"), "{error}");
+    app.serve(Duration::from_millis(100));
+    assert_eq!(closed_paths(&mut app), [json!(only)]);
+    app.call("tab.reopen", json!({}));
+}
+
+/// The answer to the command was lost, and rustermd names the shell that the
+/// window has started for the same tab meanwhile.
+#[test]
+fn a_shell_that_the_tab_has_is_not_closed_as_a_second_one() {
+    let folder = Folder::new();
+    let mut app = with_a_kept_tab("one-shell", &folder);
+    app.daemon.release();
+    app.daemon.hold(&["status"], HELD);
+    app.daemon.cut("spawn_session", Cut::After);
+    let before = app.daemon.asked("spawn_session", None);
+    let status = app.daemon.asked("status", None);
+    let asked = app.begin("tab.read", json!({"session_id": KEPT}));
+    asked_for_a_shell(&mut app, before);
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("status", None) == status {
+        assert!(Instant::now() < deadline, "the answer was not lost");
+        app.serve(Duration::from_millis(5));
+    }
+    let runtime = app.harness.runtime_mut();
+    runtime.activate("session-1").expect("a press");
+    app.harness.draw();
+    let mut number = None;
+    while number.is_none() {
+        assert!(Instant::now() < deadline, "no shell for the tab");
+        app.serve(Duration::from_millis(5));
+        number = app.ask("tab.list")["tabs"][1]["session_id"].as_u64();
+    }
+    app.daemon.release();
+    let _ = app.end(&asked);
+    app.serve(Duration::from_millis(300));
+    assert!(prompt_of(&mut app, number.unwrap()));
 }
 
 /// A script that sends and leaves.
