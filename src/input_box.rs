@@ -26,6 +26,8 @@ pub(crate) struct InputBox {
     pub(crate) shell: bool,
     /// The box shows only the end of a tall text.
     pub(crate) cut: bool,
+    /// A menu stands where a stash is said, so `stashed` is not known.
+    pub(crate) menu: bool,
 }
 
 /// `None` when there is no box that can be read with certainty.
@@ -71,6 +73,7 @@ pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
         stashed,
         shell: sign == '!',
         cut,
+        menu: false,
     })
 }
 
@@ -111,6 +114,7 @@ mod tests {
             content,
             stashed,
             cut: false,
+            menu: false,
         })
     }
 
@@ -151,7 +155,7 @@ mod tests {
         for (text, want) in [
             ("my draft", "my draft"),
             ("one\ntwo", "one\ntwo"),
-            ("/co", "/co"),
+            ("see /tmp/x now", "see /tmp/x now"),
             ("Try \"fix lint errors\"", "Try \"fix lint errors\""),
             ("   ", ""),
             ("!ls", "ls"),
@@ -177,11 +181,38 @@ mod tests {
             stashed: false,
             shell: false,
             cut: true,
+            menu: false,
         }) = seen(&claude)
         else {
             panic!("{:?}", seen(&claude));
         };
         assert!(text.starts_with("row 5\nrow 6"), "{text}");
+    }
+
+    #[test]
+    fn a_menu_hides_whether_a_draft_is_stashed() {
+        for text in ["/co", "see @src/del", "please /co"] {
+            for (columns, inline) in [(60, false), (24, false), (60, true), (24, true)] {
+                let mut claude = FakeClaude::with_draft(text);
+                (claude.columns, claude.inline) = (columns, inline);
+                claude.stash = Some(("old".into(), false));
+                let found = seen(&claude).expect("a box");
+                assert!(found.menu && !found.stashed, "{text} {columns} {inline}");
+                claude.menu_closed = true;
+                let found = seen(&claude).expect("a box");
+                assert!(!found.menu && found.stashed, "{text} {columns} {inline}");
+            }
+        }
+    }
+
+    /// The last row of a menu can be the rest of a description.
+    #[test]
+    fn a_menu_whose_last_row_is_broken_is_one() {
+        let edge = "─".repeat(24);
+        let menu = "  ❯ /copy    Copy the\r\n             last one";
+        let screen = format!("\x1b[?1049h{menu}\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  on\x1b[4;6H");
+        let found = read(&snapshot_from_vt(24, 8, screen.as_bytes())).expect("a box");
+        assert!(found.menu, "{found:?}");
     }
 
     #[test]

@@ -10,6 +10,7 @@ Issue [#238](https://github.com/chrischeng-c4/rusterm/issues/238). `msg send` an
 | Claude Code, a draft and nothing stashed | `Ctrl+S`, the message, Enter. Claude Code brings the draft back by itself |
 | Claude Code, a draft and a stash | Does not type: there is one place for a stash, and the older one would be lost |
 | Claude Code, a question that waits (permission, choice, trust of a folder), a menu, `Ctrl+R` | Does not type |
+| Claude Code, a draft with an open menu | Does not type: the menu hides whether another draft is stashed |
 | Claude Code, shell mode with nothing after the `!` | Does not type: the message would run as a command |
 | Another program that reports its state (Codex, Antigravity) | Types as before when it does not wait for an answer, and the last key that went through this window was Enter or there was none. Otherwise it does not type |
 | A program that reports nothing, such as a shell | Types as before. A half written command line is not protected |
@@ -26,8 +27,9 @@ The screen is the only sign. `src/input_box.rs` reads the cells with their colou
 
 - **The box.** Its lower edge is the lowest row that is `─` over the full width. Its upper edge is the next row above that ends with `─` in the same colour; it can carry the name of the session (`──── name ─`) or `↑ 14 more` for a tall draft. The first row between them starts with `❯`, or with `!` in shell mode. Only a draft that is taller than the box has neither. The place of the cursor is in the box, also when it is hidden. When any of this is missing, there is no box.
 - **Empty.** Everything after the sign is blank or dim, and the cursor is right behind the sign. The placeholder (`Try "…"`) is dim, a draft is not.
-- **Draft.** Everything else in a box: text, several lines, `[Pasted text #1 +11 lines]`, a shell command, an open `/` menu, or only blanks.
+- **Draft.** Everything else in a box: text, several lines, `[Pasted text #1 +11 lines]`, a shell command, or only blanks.
 - **Stash.** A row ends with `draft stashed`: the one above the box in `fullscreen`, one of those below it in the default mode. Claude Code keeps these words whole, down to 24 columns. When the row for them is out of view, the box counts as not readable.
+- **Menu.** The list for a `/command` or an `@path` takes the place of the row for the stash. So with a menu open nobody can see whether another draft is stashed, and a draft with one is left alone until it is closed.
 - **Question.** Claude Code reports that it waits (OSC 7501, `blocked`). The screen alone does not tell it: with a draft, a permission question is shown together with the box.
 
 The box looks the same while Claude works. With vim mode in normal mode it looks as without vim mode, and typed letters would be commands there. A bracketed paste is inserted as text in both modes, and a pasted `/help` or `!ls` still works as a command. So a message to Claude Code is always pasted.
@@ -37,7 +39,7 @@ The box looks the same while Claude works. With vim mode in normal mode it looks
 They are one item in the queue of the tab ([window-and-rustermd.md](window-and-rustermd.md)). Keys that the user types meanwhile stay behind it, in their order.
 
 1. Look twice, 150 ms apart, until nothing was typed and the box did not change in between. A key that was typed right before is not on the screen yet: Claude Code needed 3 to 11 ms for it. With a draft: `Ctrl+S`, then look until the box is empty and the stash is there. If it is not, `Ctrl+S` may be bound to something else, and nothing more is typed.
-2. Paste the message, then look until the box holds **exactly** the message: its whole text apart from blanks, or one `[Pasted text #2 +4 lines]` with its number of lines and nothing else. The sign must be `!` only when the message starts with it. So a letter or a paste of the user that came in unseen stops it here. Of a message that is taller than the box only the end is in view, and only that is compared. Then wait 200 ms and look once more: when the box is not the same, when another client typed, or when a question came up, stop. Then Enter. The wait is longer than the 150 ms of step 1. So when a paste of the user with the same number of lines was mistaken for the message, the message itself is in view by then.
+2. Paste the message, then look until the box holds **exactly** the message: its whole text apart from blanks and emoji (the screen does not always have all parts of one), or one `[Pasted text #2 +4 lines]` with its number of lines and nothing else. The sign must be `!` only when the message starts with it. So a letter or a paste of the user that came in unseen stops it here. Of a message that is taller than the box only the end is in view, and only that is compared. Then wait 200 ms and look once more: when the box is not the same, when another client typed, or when a question came up, stop. Then Enter. The wait is longer than the 150 ms of step 1. So when a paste of the user with the same number of lines was mistaken for the message, the message itself is in view by then.
 3. The message is sent when the box is empty, when something covers it, or when it holds the draft again and the stash is gone. Any other change, such as a new line, is not "sent". When the box is empty and the stash is still there, press `Ctrl+S` once and look again.
 
 A message that ends with `\` gets a blank behind it. Without it the Enter would only make a new line. A message with nothing that can be pasted, such as a lone Escape, is refused before the first key.
@@ -65,6 +67,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | The input box has a draft, and another one is stashed | yes |
 | The input box is in shell mode | yes |
 | The input box cannot be read | yes |
+| A menu is open at the input box, so a stashed draft would not be seen | yes |
 | The input box changes all the time | yes |
 | A line may be half written in this program | yes |
 | Too much input waits for this tab | yes |

@@ -43,6 +43,10 @@ pub struct FakeClaude {
     pub opens_page: bool,
     /// A suggestion is open, and an Enter takes it.
     pub enter_completes: bool,
+    /// The terminal shows only the first part of a joined emoji.
+    pub drops_joined: bool,
+    /// The menu for a `/command` or an `@path` was closed with Escape.
+    pub menu_closed: bool,
     /// How often `Ctrl+S` was pressed.
     pub stash_keys: usize,
     pastes: Vec<(String, String)>,
@@ -71,6 +75,8 @@ impl Default for FakeClaude {
             asks_after_paste: false,
             opens_page: false,
             enter_completes: false,
+            drops_joined: false,
+            menu_closed: false,
             stash_keys: 0,
             pastes: Vec::new(),
         }
@@ -82,6 +88,12 @@ impl FakeClaude {
         let mut claude = Self::default();
         claude.paste(draft);
         claude
+    }
+
+    /// It takes the place of the row that says "draft stashed".
+    pub fn menu(&self) -> bool {
+        let last = self.text.rsplit(char::is_whitespace).next();
+        !self.menu_closed && last.is_some_and(|word| word.starts_with(['/', '@']))
     }
 
     fn has_text(&self) -> bool {
@@ -217,8 +229,16 @@ impl FakeClaude {
             }
             let pad = self.columns.saturating_sub(hint.chars().count() + 1);
             let hint = format!("{}\x1b[38;2;168;168;168m{hint}\x1b[m", " ".repeat(pad));
-            if !self.inline {
-                lines.push(hint.clone());
+            let menu = [
+                "    /color       Set the prompt bar color",
+                "  ❯ /copy        Copy the last response",
+                "    /compact     Free up context",
+            ];
+            let menu = menu.map(|row| row.chars().take(self.columns).collect::<String>());
+            match (self.inline, self.menu()) {
+                (false, true) => lines.extend(menu.clone()),
+                (false, false) => lines.push(hint.clone()),
+                (true, _) => {}
             }
             let body = self.body();
             let hidden = body.len().saturating_sub(BOX_ROWS);
@@ -249,9 +269,13 @@ impl FakeClaude {
                 place.push_str("\x1b[2mTry \"fix lint errors\"\x1b[m");
             }
             lines.push(format!("{GREY}{}\x1b[m", "─".repeat(self.columns)));
-            lines.push("  ⏵⏵ auto mode on".into());
-            if self.inline {
-                lines.push(hint);
+            if self.inline && self.menu() {
+                lines.extend(menu);
+            } else {
+                lines.push("  ⏵⏵ auto mode on".into());
+                if self.inline {
+                    lines.push(hint);
+                }
             }
         }
         let skip = lines.len().saturating_sub(self.rows);
@@ -277,7 +301,12 @@ impl FakeClaude {
     fn body(&self) -> Vec<String> {
         let width = self.columns - 3;
         let mut rows = Vec::new();
-        for line in self.text.split('\n') {
+        let mut text = self.text.clone();
+        while let (true, Some(at)) = (self.drops_joined, text.find('\u{200d}')) {
+            text.remove(at);
+            text.remove(at);
+        }
+        for line in text.split('\n') {
             let letters: Vec<char> = line.chars().collect();
             if letters.is_empty() {
                 rows.push(String::new());

@@ -70,6 +70,8 @@ pub enum Why {
     ShellMode,
     NoBox,
     HalfWritten,
+    /// Nobody can see whether another draft is stashed.
+    Menu,
     /// The box was not the same for a short time.
     Typing,
     Full,
@@ -108,6 +110,7 @@ impl Why {
             Self::ShellMode => "the input box is in shell mode",
             Self::NoBox => "the input box cannot be read",
             Self::HalfWritten => "a line may be half written in this program",
+            Self::Menu => "a menu is open at the input box, so a stashed draft would not be seen",
             Self::Typing => "the input box changes all the time",
             Self::Full => "too much input waits for this tab",
             Self::NoText => "the message has no text that can be pasted; send keys with --no-enter",
@@ -804,7 +807,7 @@ mod tests {
             "my draft",
             "one\ntwo\n",
             "!ls -la",
-            "/co",
+            "look at /tmp/x now",
             "a\nb\nc\nd\ne\nf",
             "a draft\n1\n2\n3",
         ] {
@@ -896,6 +899,52 @@ mod tests {
         tab.screen = Some("\x1b]7501;app=claude-code:state=idle\x07 1. Yes".into());
         assert_eq!(tab.send("hi"), not(Why::NoBox));
         assert!(tab.writes.is_empty() && Why::NoBox.passes());
+    }
+
+    /// It covers the row that says "draft stashed".
+    #[test]
+    fn a_draft_with_an_open_menu_is_left_alone() {
+        for inline in [false, true] {
+            let mut claude = FakeClaude::with_draft("/co");
+            claude.inline = inline;
+            claude.stash = Some(("older".into(), false));
+            let mut tab = Model::new(claude);
+            assert_eq!(tab.send("hi"), not(Why::Menu));
+            assert!(tab.writes.is_empty() && Why::Menu.passes());
+            // Closed, and nothing is stashed.
+            tab.claude.menu_closed = true;
+            tab.claude.stash = None;
+            tab.user("");
+            assert_eq!(tab.send("hi"), Answer::Sent(Draft::Restored));
+            assert_eq!(tab.claude.draft(), "/co");
+        }
+    }
+
+    #[test]
+    fn a_message_that_opens_a_menu_is_sent() {
+        for text in ["/help", "look at @src/del"] {
+            for inline in [false, true] {
+                for draft in ["", "my draft"] {
+                    let mut claude = FakeClaude::with_draft(draft);
+                    claude.inline = inline;
+                    let mut tab = Model::new(claude);
+                    assert!(matches!(tab.send(text), Answer::Sent(_)), "{text}, {draft}");
+                    assert_eq!(tab.claude.sent, [text]);
+                    assert_eq!(tab.claude.draft(), draft);
+                }
+            }
+        }
+    }
+
+    /// The screen keeps only a part of it.
+    #[test]
+    fn an_emoji_of_several_parts_is_recognised() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.drops_joined = true;
+        let mut tab = Model::new(claude);
+        let text = "ok 👩\u{200d}💻 ⚠\u{fe0f} 🇹🇼 end";
+        assert_eq!(tab.send(text), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, [text]);
     }
 
     #[test]
