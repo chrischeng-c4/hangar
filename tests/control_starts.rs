@@ -374,7 +374,7 @@ fn a_shell_that_does_not_start_is_an_error_and_no_tab() {
     let asked = app.begin("tab.reopen", json!({}));
     app.end(&asked).expect_err("no shell");
     let places = |closed: &Value| {
-        let all = closed["closed_tabs"].as_array().expect("a list").iter();
+        let all = closed["closed"].as_array().expect("a list").iter();
         all.map(|tab| tab["path"].clone()).collect::<Vec<_>>()
     };
     let now = app.ask("tab.closed");
@@ -403,18 +403,18 @@ fn a_shell_that_does_not_start_is_an_error_and_no_tab() {
 fn a_caller_of_another_profile_does_not_change_the_one_that_is_shown() {
     let folder = Folder::new();
     let file = folder.0.join("workspaces.json");
-    let tab = |id: &str| json!([{"folder": folder.0, "tab_id": id}]);
-    let space = |name: &str, id: &str| json!([{"name": name, "folder": null, "selected": 0, "tabs": tab(id)}]);
-    let profile =
-        |id: &str, name: &str| json!({"id": id, "name": name, "source": "native", "features": {}});
+    let space = |name: &str, id: &str, source: &str| {
+        let tab = json!({"folder": folder.0, "tab_id": id, "auth_source": source});
+        json!([{"name": name, "folder": folder.0, "selected": 0, "tabs": [tab]}])
+    };
+    let work = "cccccccccccccccccccccccccccccccc";
     let saved = json!({
-        "version": 2, "selected": 0,
-        "profile": profile("default", "Default"),
-        "workspaces": space("mine", "22222222-2222-4222-8222-222222222222"),
+        "version": 2, "selected": 0, "profile_index": 0,
+        "workspaces": space("mine", "22222222-2222-4222-8222-222222222222", "native"),
         "inactive": [{
-            "profile": profile("33333333-3333-4333-8333-333333333333", "Work"),
+            "profile": {"id": work, "name": "Work", "source": "oauth", "configured": true},
             "selected": 0,
-            "workspaces": space("theirs", "11111111-1111-4111-8111-111111111111"),
+            "workspaces": space("theirs", "11111111-1111-4111-8111-111111111111", "oauth"),
         }],
     });
     fs::write(&file, saved.to_string()).unwrap();
@@ -422,7 +422,7 @@ fn a_caller_of_another_profile_does_not_change_the_one_that_is_shown() {
     app.call("profile.select", json!({"profile": "Work"}));
     let caller = json!({
         "session_id": app.ask("tab.list")["tabs"][0]["session_id"],
-        "profile_id": "33333333-3333-4333-8333-333333333333",
+        "profile_id": work,
     });
     app.call("profile.select", json!({"profile": "Default"}));
     app.settle();
@@ -474,7 +474,13 @@ fn a_dialog_that_opened_meanwhile_stays_and_the_tab_opens_behind_it() {
     let asked = app.begin("tab.open", json!({}));
     asked_for_a_shell(&mut app, before);
     command(&mut app.harness, "p", false);
-    let open = |app: &App| app.harness.runtime().dom().by_id("picker-input").is_some();
+    let open = |app: &App| {
+        app.harness
+            .runtime()
+            .dom()
+            .by_id("go-to-tab-dialog")
+            .is_some()
+    };
     assert!(open(&app), "no dialog");
     app.daemon.release();
     let opened = app.end(&asked).expect("opened");
@@ -482,6 +488,6 @@ fn a_dialog_that_opened_meanwhile_stays_and_the_tab_opens_behind_it() {
     let list = app.ask("tab.list");
     let shown: Vec<_> = list["tabs"].as_array().unwrap().iter().collect();
     assert_eq!(shown.len(), 2);
-    assert_eq!(shown[0]["selected"], true, "{list}");
+    assert_eq!(shown[0]["active"], true, "{list}");
     assert_eq!(opened["session_id"], 1);
 }
