@@ -2,7 +2,6 @@
 //! fields in the colors of rusterm.
 
 use crate::names::{APP, CLI, DAEMON};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -24,8 +23,9 @@ use crate::look::{
 };
 use crate::new_workspace::{Form, FOLDER_FIELD};
 use crate::store::FeatureFlag;
+use crate::tab_picker::{Icon, Kind, QuickTabPicker};
 use crate::view::{gap, group, inline, medium, mono, pad, spacer, symbol, text, V};
-use crate::{QuickTabPicker, Rusterm, SessionId, Shared, Ui, Workspace};
+use crate::{Rusterm, Shared, Ui, Workspace};
 
 const ROW_HEIGHT: f32 = 36.;
 /// The rows in sight; the list scrolls to the others.
@@ -386,15 +386,6 @@ pub(crate) fn close_workspace_confirm(
     )
 }
 
-struct QuickTabRow {
-    label: String,
-    icon: MaterialSymbol,
-    branch: Option<String>,
-    open: bool,
-    path: PathBuf,
-    existing_session_id: Option<SessionId>,
-}
-
 /// The `⌘⌥T` Quick Tab Picker dialog.
 pub(crate) fn quick_tab_picker(
     picker: &QuickTabPicker,
@@ -405,72 +396,18 @@ pub(crate) fn quick_tab_picker(
     let theme = theme();
     let close = || {
         let ui = ui.clone();
-        action(move || crate::close_quick_tab_picker(state, &ui))
+        action(move || crate::tab_picker::close(state, &ui))
     };
 
-    let mut items = Vec::new();
-    let supporting = match picker.discovery.kind.as_str() {
-        "group" => {
-            items.push(QuickTabRow {
-                label: format!("Root ({})", picker.workspace_name),
-                icon: MaterialSymbol::FolderOpen,
-                branch: None,
-                open: !picker.root_open_session_ids.is_empty(),
-                path: picker.discovery.root.clone(),
-                existing_session_id: picker.root_open_session_ids.first().copied(),
-            });
-            for repo in &picker.discovery.repos {
-                items.push(QuickTabRow {
-                    label: repo.name.clone(),
-                    icon: MaterialSymbol::Folder,
-                    branch: repo.branch.clone(),
-                    open: !repo.open_session_ids.is_empty(),
-                    path: repo.path.clone(),
-                    existing_session_id: repo.open_session_ids.first().copied(),
-                });
-            }
-            "Select a repository to open or focus a tab."
-        }
-        "repo" => {
-            for wt in &picker.discovery.worktrees {
-                let label = if wt.is_main {
-                    format!("Main checkout ({})", wt.name)
-                } else {
-                    wt.name.clone()
-                };
-                items.push(QuickTabRow {
-                    label,
-                    icon: if wt.is_main {
-                        MaterialSymbol::Folder
-                    } else {
-                        MaterialSymbol::CallSplit
-                    },
-                    branch: wt.branch.clone(),
-                    open: !wt.open_session_ids.is_empty(),
-                    path: wt.path.clone(),
-                    existing_session_id: wt.open_session_ids.first().copied(),
-                });
-            }
-            "Select a worktree or create a new sibling worktree."
-        }
-        _ => {
-            let folder_label = ui
-                .as_ref()
-                .map(|sessions| sessions.shown_folder(&picker.discovery.root))
-                .unwrap_or_else(|| picker.discovery.root.display().to_string());
-            items.push(QuickTabRow {
-                label: folder_label,
-                icon: MaterialSymbol::Folder,
-                branch: None,
-                open: !picker.root_open_session_ids.is_empty(),
-                path: picker.discovery.root.clone(),
-                existing_session_id: None,
-            });
-            "Open a new tab in this workspace folder."
-        }
+    let supporting = match picker.kind {
+        Kind::Group => "Select a repository to open or focus a tab.",
+        Kind::Repo | Kind::Unknown => "Select a worktree or create a new sibling worktree.",
+        Kind::Folder => "Open a new tab in this workspace folder.",
     };
+    // While the kind is not known, it may be a repository.
+    let has_field = matches!(picker.kind, Kind::Repo | Kind::Unknown);
 
-    let visible_rows = items.len().clamp(1, 7);
+    let visible_rows = picker.rows.len().clamp(1, 7);
     let list_height = visible_rows as f32 * ROW_HEIGHT;
     let list_style = Style::column()
         .height(Length::Px(list_height))
@@ -478,15 +415,25 @@ pub(crate) fn quick_tab_picker(
         .clip(true)
         .background(SURFACE_HIGH);
 
-    let row_views = items.into_iter().enumerate().map(|(index, item)| {
+    let row_views = picker.rows.iter().map(|item| {
+        let index = item.number;
+        let icon = match item.icon {
+            Icon::Root => MaterialSymbol::FolderOpen,
+            Icon::Folder => MaterialSymbol::Folder,
+            Icon::Worktree => MaterialSymbol::CallSplit,
+        };
+        let label = match (picker.kind, ui) {
+            (Kind::Folder, Some(sessions)) => sessions.shown_folder(&item.path),
+            _ => item.label.clone(),
+        };
         let mut children = vec![
             pad(4.),
             symbol(
                 &format!("quick-tab-row-{index}-symbol"),
-                item.icon,
+                icon,
                 ON_SURFACE_VARIANT,
             ),
-            mono(&item.label, 13., ON_SURFACE),
+            mono(&label, 13., ON_SURFACE),
             spacer(),
         ];
         if let Some(branch) = &item.branch {
@@ -505,16 +452,16 @@ pub(crate) fn quick_tab_picker(
             .state_layer(ON_SURFACE);
 
         let ui = ui.clone();
-        let path = item.path;
-        let existing = item.existing_session_id;
-        let row = Node::new(Role::Button, &item.label)
+        let path = item.path.clone();
+        let existing = item.existing;
+        let row = Node::new(Role::Button, &label)
             .id(format!("quick-tab-row-{index}"))
             .styled(style);
         View::new(row)
             .children(children)
             .cursor(CursorStyle::Pointer)
             .on_press(action(move || {
-                crate::pick_quick_tab_target(state, &ui, path.clone(), existing)
+                crate::tab_picker::pick(state, &ui, path.clone(), existing)
             }))
     });
 
@@ -529,7 +476,7 @@ pub(crate) fn quick_tab_picker(
 
     let mut extra = vec![list_node];
 
-    if picker.discovery.kind == "repo" {
+    if has_field {
         let mut wt_opts = OutlinedTextFieldOptions::new(
             "quick-tab-worktree-input",
             "New worktree",
@@ -551,7 +498,9 @@ pub(crate) fn quick_tab_picker(
             },
             move || {
                 let ui = submit_ui.clone();
-                Some(action(move || crate::create_quick_tab_worktree(state, &ui)))
+                Some(action(move || {
+                    crate::tab_picker::create_worktree(state, &ui)
+                }))
             },
         )?;
 
@@ -564,7 +513,7 @@ pub(crate) fn quick_tab_picker(
             options.icon = Some(ButtonIcon::Leading(MaterialSymbol::Add.icon()));
             theme.button_with_options(
                 options,
-                action(move || crate::create_quick_tab_worktree(state, &ui)),
+                action(move || crate::tab_picker::create_worktree(state, &ui)),
             )?
         };
 
@@ -584,35 +533,31 @@ pub(crate) fn quick_tab_picker(
             [field_wrap, create_btn],
         );
         extra.push(wt_row);
-        if !picker.new_worktree_name.trim().is_empty() {
+        let name = picker.new_worktree_name.trim();
+        if let Some(main) = picker.main.as_ref().filter(|_| !name.is_empty()) {
             let layout = state.0.with(|h| {
-                h.workspaces
-                    .get(picker.workspace_index)
-                    .map(|w| w.worktree_layout)
-                    .unwrap_or_default()
+                let ws = h.workspaces.iter().find(|ws| ws.id == picker.workspace);
+                ws.map(|ws| ws.worktree_layout).unwrap_or_default()
             });
-            if let Ok((_, path)) = crate::discover::worktree_target(
-                &picker.discovery.root,
-                picker.new_worktree_name.trim(),
-                layout,
-            ) {
+            if let Ok(path) = crate::discover::worktree_place(main, name, layout) {
                 extra.push(mono(&path.to_string_lossy(), 11., ON_SURFACE_VARIANT));
             }
         }
     }
 
     let heading = format!("Open tab — {}", picker.workspace_name);
-    let initial_focus = if picker.discovery.kind == "repo" {
-        Some("quick-tab-worktree-input")
-    } else {
-        Some("quick-tab-row-0")
+    let first = picker.rows.first();
+    let first = first.map(|row| format!("quick-tab-row-{}", row.number));
+    let initial_focus = match has_field {
+        true => Some("quick-tab-worktree-input"),
+        false => first.as_deref(),
     };
 
-    let (confirm, cancel) = if picker.discovery.kind == "folder" {
+    let only = picker.rows.first().filter(|_| picker.kind == Kind::Folder);
+    let (confirm, cancel) = if let Some(only) = only {
         let ui = ui.clone();
-        let root = picker.discovery.root.clone();
-        let open_root =
-            action(move || crate::pick_quick_tab_target(state, &ui, root.clone(), None));
+        let root = only.path.clone();
+        let open_root = action(move || crate::tab_picker::pick(state, &ui, root.clone(), None));
         (("Open tab", open_root), Some(("Cancel", close())))
     } else {
         (("Close", close()), None)

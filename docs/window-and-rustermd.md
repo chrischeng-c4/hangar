@@ -134,6 +134,8 @@ There are two pull requests:
 2. **Worker:** the folders, git, the look for a tab that can be used again, and the start of the shell. It waits for `rustermd` as long as the window runs.
 3. **Window:** the profile and the workspace by their ids, then the tab (`attach_spawned`). A line of `--cmd` goes into the queue of the tab, and the answer comes when it is written.
 
+A tab with a Claude conversation and no shell is never given a plain shell, or its conversation would be lost. It starts only in the way that resumes it (#217).
+
 A workspace has an id for this. It is a number that is used once in a run. It is not saved, is another one after a restart, and never goes out over the control socket. The profile that is shown does not change between the steps.
 
 | In the meantime | What happens |
@@ -154,7 +156,7 @@ The error after 15 s names what exists by then, the worktree and its branch or t
 
 ### The tab picker
 
-It opens at once, with its text field and what the window knows: the last result for this workspace, or the folders of its open tabs. A worker looks at the disk when a workspace is shown for the first time and each time the picker opens. New entries come at the end, so no entry moves and the focus stays; what was typed stays too. While the kind of the folder is not known, the text field is there; when the folder is no repository, it goes away. The path under the field comes from the result and not from the disk.
+It opens at once, with its text field and what the window knows: the last result for this workspace, or the folders of its open tabs. A worker looks at the disk when a workspace is shown for the first time and each time the picker opens. An entry that is still there keeps its place, new ones come at the end, and one whose folder is gone leaves the list. The focus stays on its entry, and what was typed stays too. While the kind of the folder is not known, the text field is there; when the folder is no repository, it goes away. The path under the field comes from the result and not from the disk.
 
 While a worktree is made, a second Enter does nothing. Escape closes the picker, git goes on, and no tab opens after that.
 

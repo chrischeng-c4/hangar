@@ -255,6 +255,7 @@ impl Drop for Shell {
 pub(crate) struct Sessions {
     /// Where a thread leaves work for the thread of the window.
     steps: RefCell<Option<Sender<WindowStep>>>,
+    pub(crate) folders: RefCell<crate::tab_picker::Folders>,
     pub(crate) background_request: Cell<bool>,
     tabs: RefCell<BTreeMap<SessionId, Tab>>,
     pub(crate) tty_jobs: RefCell<BTreeMap<SessionId, crate::tty::Job>>,
@@ -479,6 +480,7 @@ impl Sessions {
         }
         Self {
             steps: RefCell::default(),
+            folders: RefCell::default(),
             background_request: Cell::new(false),
             tabs: RefCell::default(),
             parked: RefCell::default(),

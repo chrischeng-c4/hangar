@@ -34,8 +34,8 @@ use crate::terminal::ExitStatus;
 use crate::{
     close_search, close_tab, close_tab_list, close_tab_menu, close_workspace_menu,
     close_workspace_sort_menu, dismiss_auto_nudge_notice, move_selected_workspace, move_tab_at,
-    move_workspace_at, open_app_settings, open_quick_tab_picker, open_tab, open_tab_menu,
-    open_workspace_menu, open_workspace_settings, open_workspace_settings_for, reopen_closed_tab,
+    move_workspace_at, open_app_settings, open_tab, open_tab_menu, open_workspace_menu,
+    open_workspace_settings, open_workspace_settings_for, reopen_closed_tab,
     request_close_workspace, request_close_workspace_at, select, set_current_tab_sort,
     set_workspace_sort_action, start_again, step_search, telemetry_view, toggle_pin_tab,
     toggle_pin_workspace, toggle_workspace_sort_menu, update_search_query, Program, Rusterm,
@@ -1319,7 +1319,7 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
             QUICK_TAB_SIZE,
             MaterialSymbol::ArrowDropDown,
         )
-        .on_press(open_quick_tab_picker(state, ui)),
+        .on_press(crate::tab_picker::open(state, ui)),
     );
     group(
         "",

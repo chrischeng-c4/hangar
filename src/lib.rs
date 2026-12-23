@@ -98,6 +98,7 @@ mod strip;
 pub mod sys_metrics;
 mod tab_id;
 mod tab_input;
+mod tab_picker;
 mod telemetry_view;
 pub mod terminal;
 pub mod transport;
@@ -1086,17 +1087,6 @@ pub(crate) struct WorkspaceContextMenu {
     pub position: (f32, f32),
 }
 
-/// State of the `⌘⌥T` Quick Tab Picker dialog while it is open.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct QuickTabPicker {
-    pub workspace_index: usize,
-    pub workspace_name: String,
-    pub discovery: discover::Discovery,
-    pub root_open_session_ids: Vec<SessionId>,
-    pub new_worktree_name: String,
-    pub error: Option<String>,
-}
-
 /// Snapshot of a recently closed tab kept for `⌘⇧T` / `tab.reopen`.
 ///
 /// While within `undo_grace`, the backing PTY stays parked inside [`Sessions`]
@@ -1129,7 +1119,7 @@ pub struct Rusterm {
     /// The "New workspace" / "Workspace settings" dialog, while it is open.
     form: Option<Form>,
     /// The `⌘⌥T` Quick Tab Picker dialog, while it is open.
-    pub(crate) quick_tab_picker: Option<QuickTabPicker>,
+    pub(crate) quick_tab_picker: Option<tab_picker::QuickTabPicker>,
     /// Workspace index waiting for close confirmation (has active sessions).
     pub(crate) close_confirm: Option<usize>,
     /// Whether the App Settings dialog (`⌘,`) is open.
@@ -2301,6 +2291,7 @@ impl Rusterm {
     /// Starts the shell of the shown tab, if it has none. Every way to show a
     /// tab comes through here.
     fn start_shown(&mut self, sessions: &Sessions) {
+        tab_picker::look_once(self, sessions);
         let mut binding = self.profile.binding();
         let Some(workspace) = self.current_mut() else {
             return;
@@ -3755,6 +3746,7 @@ fn window(
             handle_control_request((state, set_state), &ctl_sessions, envelope);
         });
         sessions.take_steps(steps_tx);
+        state.with(|rusterm| tab_picker::look_once(rusterm, &sessions));
         let step_sessions = Rc::clone(&sessions);
         cx.receive(steps_rx, move |step| {
             redraws::arrived("step of a command");
@@ -4458,177 +4450,6 @@ fn open_tab_as((state, set_state): Shared, ui: &Ui, source: Option<AuthSource>) 
         let session = new_session(&ui, folder, ws_name.as_deref(), binding);
         show(set_state, &ui, |rusterm| rusterm.open_session(session));
     })
-}
-
-/// Opens the `⌘⌥T` Quick Tab Picker for the currently selected workspace.
-pub(crate) fn open_quick_tab_picker((state, set_state): Shared, ui: &Ui) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let info = state.with(|rusterm| {
-            let ws = rusterm.current()?;
-            let root = ws
-                .folder
-                .clone()
-                .or_else(|| ui.as_ref().and_then(|s| s.home()).map(Path::to_path_buf))
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-            let open_paths: Vec<(SessionId, PathBuf)> = ws
-                .sessions
-                .iter()
-                .filter_map(|s| {
-                    let id = s.live?;
-                    let path = ui
-                        .as_ref()
-                        .and_then(|sessions| sessions.live(id).map(|live| live.folder()))
-                        .or_else(|| s.path.clone())?;
-                    Some((id, canonical_or_self(&path)))
-                })
-                .collect();
-            Some((rusterm.selected, ws.name.clone(), root, open_paths))
-        });
-        let Some((workspace_index, workspace_name, root, open_paths)) = info else {
-            return;
-        };
-        let mut discovery = discover::discover_workspace(&root);
-        enrich_discovery(&mut discovery, &open_paths);
-        let root_canon = canonical_or_self(&discovery.root);
-        let root_open_session_ids = open_paths
-            .iter()
-            .filter_map(|(id, path)| (*path == root_canon).then_some(*id))
-            .collect();
-        set_state.update(|rusterm| {
-            rusterm.tab_list = false;
-            rusterm.quick_tab_picker = Some(QuickTabPicker {
-                workspace_index,
-                workspace_name,
-                discovery,
-                root_open_session_ids,
-                new_worktree_name: String::new(),
-                error: None,
-            });
-        });
-    })
-}
-
-/// Closes the Quick Tab Picker and returns focus to the active terminal.
-pub(crate) fn close_quick_tab_picker((_, set_state): Shared, ui: &Ui) {
-    let mut shown = None;
-    set_state.update(|rusterm| {
-        rusterm.quick_tab_picker = None;
-        shown = rusterm.shown_live();
-    });
-    if let Some(sessions) = ui {
-        sessions.focus(shown);
-    }
-}
-
-/// Picks an entry in the Quick Tab Picker: focuses an existing session if
-/// `existing_session_id` is still present in that workspace, otherwise opens
-/// a new tab in `target`.
-pub(crate) fn pick_quick_tab_target(
-    (state, set_state): Shared,
-    ui: &Ui,
-    target: PathBuf,
-    existing_session_id: Option<SessionId>,
-) {
-    let context = state.with(|rusterm| {
-        let picker = rusterm.quick_tab_picker.as_ref()?;
-        let ws_idx = if picker.workspace_index < rusterm.workspaces.len() {
-            picker.workspace_index
-        } else {
-            rusterm.selected
-        };
-        let ws = rusterm.workspaces.get(ws_idx)?;
-        let existing_tab = existing_session_id
-            .and_then(|sid| ws.sessions.iter().position(|s| s.live == Some(sid)));
-        Some((ws_idx, ws.name.clone(), existing_tab))
-    });
-    let Some((ws_idx, ws_name, existing_tab)) = context else {
-        close_quick_tab_picker((state, set_state), ui);
-        return;
-    };
-    if let Some(tab_idx) = existing_tab {
-        show(set_state, ui, |rusterm| {
-            rusterm.quick_tab_picker = None;
-            rusterm.select_workspace(ws_idx);
-            rusterm.select_session(tab_idx);
-        });
-    } else {
-        let session = new_session(
-            ui,
-            Some(target),
-            Some(&ws_name),
-            state.with(|h| h.profile.binding()),
-        );
-        show(set_state, ui, |rusterm| {
-            rusterm.quick_tab_picker = None;
-            rusterm.select_workspace(ws_idx);
-            rusterm.open_session(session);
-        });
-    }
-}
-
-/// Creates a sibling git worktree from the Quick Tab Picker's "New worktree"
-/// input and opens a new tab in it.
-pub(crate) fn create_quick_tab_worktree((state, set_state): Shared, ui: &Ui) {
-    let info = state.with(|rusterm| {
-        let picker = rusterm.quick_tab_picker.as_ref()?;
-        let ws_idx = if picker.workspace_index < rusterm.workspaces.len() {
-            picker.workspace_index
-        } else {
-            rusterm.selected
-        };
-        let ws_name = rusterm
-            .workspaces
-            .get(ws_idx)
-            .map(|w| w.name.clone())
-            .unwrap_or_else(|| picker.workspace_name.clone());
-        Some((
-            ws_idx,
-            ws_name,
-            picker.discovery.root.clone(),
-            picker.new_worktree_name.clone(),
-        ))
-    });
-    let Some((ws_idx, ws_name, root, raw_name)) = info else {
-        return;
-    };
-    let name = raw_name.trim().to_owned();
-    if name.is_empty() {
-        set_state.update(|rusterm| {
-            if let Some(picker) = &mut rusterm.quick_tab_picker {
-                picker.error = Some("Worktree name must not be empty".to_owned());
-            }
-        });
-        return;
-    }
-    match discover::ensure_worktree(
-        &root,
-        &name,
-        None,
-        None,
-        state.with(|h| h.workspaces[ws_idx].worktree_layout),
-    ) {
-        Ok(wt_path) => {
-            let session = new_session(
-                ui,
-                Some(wt_path),
-                Some(&ws_name),
-                state.with(|h| h.profile.binding()),
-            );
-            show(set_state, ui, |rusterm| {
-                rusterm.quick_tab_picker = None;
-                rusterm.select_workspace(ws_idx);
-                rusterm.open_session(session);
-            });
-        }
-        Err(err) => {
-            set_state.update(|rusterm| {
-                if let Some(picker) = &mut rusterm.quick_tab_picker {
-                    picker.error = Some(err);
-                }
-            });
-        }
-    }
 }
 
 /// Captures the latest live folder, branch, status, and Claude Code session
@@ -5897,8 +5718,8 @@ fn shortcuts(
         Shortcut::new(key("t"), command, open_tab(shared, ui)),
         Shortcut::new(key("t"), command_shift, reopen_closed_tab(shared, ui)),
         Shortcut::new(key("T"), command_shift, reopen_closed_tab(shared, ui)),
-        Shortcut::new(key("t"), command_alt, open_quick_tab_picker(shared, ui)),
-        Shortcut::new(key("T"), command_alt, open_quick_tab_picker(shared, ui)),
+        Shortcut::new(key("t"), command_alt, tab_picker::open(shared, ui)),
+        Shortcut::new(key("T"), command_alt, tab_picker::open(shared, ui)),
         Shortcut::new(key("w"), command, close_tab(shared, ui, None)),
         Shortcut::new(key("f"), command, open_search(shared, ui, focus)),
         Shortcut::new(key("g"), command, step_search(shared, ui, true)),
@@ -7018,7 +6839,7 @@ fn rpc_workspace_discover(
             .map(|(id, path)| (id, canonical_or_self(&path)))
             .collect();
         let mut discovery = discover::discover_workspace(&root);
-        enrich_discovery(&mut discovery, &open_paths);
+        enrich_discovery(&mut discovery, &open_paths, canonical_or_self);
         Ok(serde_json::json!({
             "workspace": ws_name,
             "index": ws_index,
@@ -7030,9 +6851,16 @@ fn rpc_workspace_discover(
     })))
 }
 
-fn enrich_discovery(discovery: &mut discover::Discovery, open_paths: &[(SessionId, PathBuf)]) {
+/// Says which tabs are in which folder. `real` gives the path of a folder as
+/// it is in `open_paths`.
+fn enrich_discovery(
+    discovery: &mut discover::Discovery,
+    open_paths: &[(SessionId, PathBuf)],
+    real: fn(&Path) -> PathBuf,
+) {
     for wt in &mut discovery.worktrees {
-        let wt_canon = canonical_or_self(&wt.path);
+        let wt_canon = real(&wt.path);
+        wt.open_session_ids.clear();
         for (id, sess_path) in open_paths {
             if *sess_path == wt_canon || sess_path.starts_with(&wt_canon) {
                 wt.open_session_ids.push(*id);
@@ -7040,7 +6868,8 @@ fn enrich_discovery(discovery: &mut discover::Discovery, open_paths: &[(SessionI
         }
     }
     for repo in &mut discovery.repos {
-        let repo_canon = canonical_or_self(&repo.path);
+        let repo_canon = real(&repo.path);
+        repo.open_session_ids.clear();
         for (id, sess_path) in open_paths {
             if *sess_path == repo_canon || sess_path.starts_with(&repo_canon) {
                 repo.open_session_ids.push(*id);

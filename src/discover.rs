@@ -236,6 +236,18 @@ pub fn worktree_target(
 ) -> Result<(PathBuf, PathBuf), String> {
     validate_worktree_name(name)?;
     let base_repo = main_checkout(repo_root)?;
+    let place = worktree_place(&base_repo, name, layout)?;
+    Ok((base_repo, place))
+}
+
+/// Where a worktree of the main checkout `base_repo` goes. It does not read
+/// the disk.
+pub(crate) fn worktree_place(
+    base_repo: &Path,
+    name: &str,
+    layout: WorktreeLayout,
+) -> Result<PathBuf, String> {
+    validate_worktree_name(name)?;
     let parent = base_repo
         .parent()
         .ok_or_else(|| format!("repository {} has no parent directory", base_repo.display()))?;
@@ -249,7 +261,7 @@ pub fn worktree_target(
         WorktreeLayout::Grouped => parent.join(format!("{repo_name}-wt")),
         WorktreeLayout::Alongside => parent.to_owned(),
     };
-    Ok((base_repo, root.join(name)))
+    Ok(root.join(name))
 }
 
 pub fn ensure_sibling_worktree(
