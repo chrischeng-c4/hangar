@@ -8,8 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +16,7 @@ use serde_json::{json, Map, Value};
 
 use crate::cli::{send_request, AGENT_BRIEF};
 use crate::discover::{self, WorktreeLayout};
+use crate::git_run::{self, Limit};
 use crate::names::{var, CLI};
 use crate::start_claude;
 
@@ -320,82 +320,8 @@ fn repository(cwd: &Path, workspace: &Workspace, name: &str) -> Result<PathBuf, 
 }
 
 /// Runs git in `dir` and returns what it printed. Nothing is ever asked for.
-fn git(env: &Env, dir: &Path, args: &[&OsStr], limit: Option<Duration>) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "/usr/bin/false")
-        .env("SSH_ASKPASS", "/usr/bin/false")
-        .env("SSH_ASKPASS_REQUIRE", "force");
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
-        command.env_remove(name);
-    }
-    command.envs(env.git_env.iter().map(|(k, v)| (k, v)));
-    // SAFETY: `setsid` is async-signal-safe. Without a terminal of its own, ssh
-    // cannot ask on that of the caller, and the group can be ended as one.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
-        let (send, receive) = mpsc::channel();
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            let _ = send.send(bytes);
-        });
-        receive
-    }
-    let out = drain(child.stdout.take().expect("piped"));
-    let err = drain(child.stderr.take().expect("piped"));
-    let deadline = limit.map(|limit| Instant::now() + limit);
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
-        }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            // SAFETY: the group that `setsid` made for this child, which is
-            // not yet reaped.
-            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-            let _ = child.wait();
-            return Err(format!(
-                "it took longer than {} seconds",
-                limit.unwrap_or_default().as_secs()
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    // A program that git left behind can hold a pipe open.
-    let read = |pipe: mpsc::Receiver<Vec<u8>>| {
-        let bytes = pipe
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_default();
-        String::from_utf8_lossy(&bytes).trim().to_owned()
-    };
-    let (out, err) = (read(out), read(err));
-    if status.success() {
-        Ok(out)
-    } else if err.is_empty() {
-        Err(format!("git ended with {status}"))
-    } else {
-        Err(err)
-    }
+fn git(env: &Env, dir: &Path, args: &[&OsStr], limit: Option<Limit>) -> Result<String, String> {
+    git_run::git(&env.git_env, dir, args, limit)
 }
 
 fn words<'a>(words: &[&'a str]) -> Vec<&'a OsStr> {
@@ -440,7 +366,7 @@ fn base(env: &Env, repo: &Path, asked: Option<&str>) -> Result<(String, String),
         "origin",
         "+refs/heads/main:refs/remotes/origin/main",
     ]);
-    git(env, repo, &fetch, Some(env.fetch_limit))
+    git(env, repo, &fetch, Some(Limit::of(env.fetch_limit)))
         .map_err(|why| format!("git fetch of main from origin failed: {why}"))?;
     let commit = commit_of(env, repo, "refs/remotes/origin/main")?;
     Ok(("origin/main".into(), commit))
@@ -465,6 +391,8 @@ fn add_worktree(
     branch: &str,
     commit: &str,
 ) -> Result<(), String> {
+    let common = discover::common_git_dir(repo).ok_or("the repository has no git folder")?;
+    let _making = git_run::one_worktree_at_a_time(&common, Limit::of(env.fetch_limit))?;
     let parent = target.parent().ok_or("the worktree has no parent folder")?;
     let made_parent = !parent.exists();
     fs::create_dir_all(parent).map_err(|e| format!("cannot make {}: {e}", parent.display()))?;

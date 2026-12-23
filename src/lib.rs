@@ -34,6 +34,7 @@ mod dialog;
 pub mod discover;
 mod folder;
 mod git_head;
+mod git_run;
 mod hive;
 mod hive_view;
 mod input;

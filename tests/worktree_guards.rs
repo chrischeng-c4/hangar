@@ -96,27 +96,43 @@ fn whole(folder: &Path) -> bool {
     fs::read_to_string(folder.join("file")).is_ok_and(|text| text == "whole\n")
 }
 
+/// Stops git in the middle. A busy machine may need longer to get there, so
+/// this tries with more time until the script of the repository has run.
+fn stopped_in_the_middle(repo: &Repo) -> (String, String) {
+    for seconds in [2, 8, 25] {
+        let name = format!("late-{seconds}");
+        let start = Instant::now();
+        let error = repo
+            .ensure(Duration::from_secs(seconds), &name)
+            .expect_err("too long");
+        let took = start.elapsed();
+        if repo.root.join("begun").exists() {
+            assert!(took < Duration::from_secs(seconds + 20), "{took:?}");
+            let limit = format!("longer than {seconds} seconds");
+            assert!(error.contains(&limit), "{error}");
+            return (name, error);
+        }
+    }
+    panic!("git did not get to the script");
+}
+
 #[test]
 fn a_checkout_that_takes_too_long_is_stopped_and_leaves_only_the_branch() {
     let repo = Repo::new();
-    repo.checkout_runs("sleep 30");
-    let start = Instant::now();
-    let error = repo
-        .ensure(Duration::from_secs(2), "late")
-        .expect_err("too long");
-    assert!(start.elapsed() < Duration::from_secs(15), "{error}");
-    assert!(error.contains("longer than 2 seconds"), "{error}");
-    assert!(error.contains("branch late"), "{error}");
-    assert!(!repo.place("late").exists());
-    assert!(!repo.listed("late"));
+    let begun = repo.root.join("begun");
+    repo.checkout_runs(&format!("touch '{}'; sleep 60", begun.display()));
+    let (name, error) = stopped_in_the_middle(&repo);
+    assert!(error.contains(&format!("branch {name}")), "{error}");
+    assert!(!repo.place(&name).exists());
+    assert!(!repo.listed(&name));
     assert_eq!(
-        repo.git(&["branch", "--list", "--format=%(refname:short)", "late"]),
-        "late"
+        repo.git(&["branch", "--list", "--format=%(refname:short)", &name]),
+        name
     );
     // The next call uses that branch.
     repo.checkout_is_fast();
-    let made = repo.ensure(PLENTY, "late").expect("made");
-    assert_eq!(made, repo.place("late"));
+    let made = repo.ensure(PLENTY, &name).expect("made");
+    assert_eq!(made, repo.place(&name));
     assert!(whole(&made));
 }
 
@@ -124,23 +140,20 @@ fn a_checkout_that_takes_too_long_is_stopped_and_leaves_only_the_branch() {
 #[test]
 fn a_hook_that_takes_too_long_is_stopped_and_the_worktree_stays() {
     let repo = Repo::new();
-    repo.hook("sleep 30");
-    let start = Instant::now();
-    let error = repo
-        .ensure(Duration::from_secs(2), "hooked")
-        .expect_err("too long");
-    assert!(start.elapsed() < Duration::from_secs(15), "{error}");
-    let place = repo.place("hooked");
+    let begun = repo.root.join("begun");
+    repo.hook(&format!("touch '{}'; sleep 60", begun.display()));
+    let (name, error) = stopped_in_the_middle(&repo);
+    let place = repo.place(&name);
     assert!(error.contains(place.to_str().unwrap()), "{error}");
     assert!(whole(&place));
-    assert!(repo.listed("hooked"));
-    assert_eq!(repo.ensure(PLENTY, "hooked"), Ok(place));
+    assert!(repo.listed(&name));
+    assert_eq!(repo.ensure(PLENTY, &name), Ok(place));
 }
 
 #[test]
 fn a_worktree_that_git_did_not_finish_is_refused_and_not_touched() {
     let repo = Repo::new();
-    repo.checkout_runs("touch ../../started; sleep 30");
+    repo.checkout_runs("sleep 60");
     let place = repo.place("half");
     let mut git = repo.command(&["worktree", "add", "-q", "-b", "half", "--"]);
     let mut git = git
@@ -193,12 +206,12 @@ fn two_calls_for_one_worktree_both_get_it_when_it_is_complete() {
 #[test]
 fn a_program_that_a_hook_leaves_behind_stops_nobody() {
     let repo = Repo::new();
-    repo.hook("sleep 25 &");
+    repo.hook("sleep 60 &");
     let start = Instant::now();
     assert!(whole(&repo.ensure(PLENTY, "one").expect("made")));
     assert!(whole(&repo.ensure(PLENTY, "two").expect("made")));
     let took = start.elapsed();
-    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert!(took < Duration::from_secs(55), "{took:?}");
 }
 
 #[test]

@@ -5,12 +5,12 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::git_head;
+use crate::git_run::{self, Limit};
 
 /// Maximum bytes read from `.git`, `commondir`, or `gitdir` metadata files.
 const READ_LIMIT: u64 = 4096;
@@ -274,13 +274,14 @@ pub fn ensure_worktree(
 /// [`ensure_worktree`] with `limit` for all that git does and for the wait
 /// until it may begin.
 pub fn ensure_worktree_within(
-    _limit: Duration,
+    limit: Duration,
     repo_root: &Path,
     name: &str,
     branch: Option<&str>,
     base: Option<&str>,
     layout: WorktreeLayout,
 ) -> Result<PathBuf, String> {
+    let limit = Limit::of(limit);
     if let Some(br) = branch {
         validate_git_ref("branch", br)?;
     }
@@ -288,29 +289,18 @@ pub fn ensure_worktree_within(
         validate_git_ref("base", b)?;
     }
     let (base_repo, wt_path) = worktree_target(repo_root, name, layout)?;
-    let wt_parent = wt_path.parent().expect("a worktree has a parent");
-    if wt_parent.is_symlink() || wt_path.is_symlink() {
-        return Err("Refusing to follow a symlink at the worktree destination".into());
+    // One that is there does not wait for another one that is being made.
+    if let Ok(Some(there)) = existing_worktree(&base_repo, &wt_path, branch) {
+        return Ok(there);
     }
-    if wt_path.try_exists().map_err(|e| e.to_string())? {
-        let valid = discover_workspace(&base_repo)
-            .worktrees
-            .into_iter()
-            .any(|w| {
-                !w.is_main
-                    && w.path == wt_path
-                    && branch.is_none_or(|b| w.branch.as_deref() == Some(b))
-            });
-        if valid
-            && resolve_repo_dirs(&wt_path).is_some_and(|(_, common)| {
-                Some(common) == resolve_repo_dirs(&base_repo).map(|(_, c)| c)
-            })
-        {
-            return Ok(wt_path);
-        }
-        return Err(format!("target path {} already exists and is not a git worktree of this repository with the requested branch",wt_path.display()));
+    let common = common_git_dir(&base_repo)
+        .ok_or_else(|| format!("{} is not a git repository", base_repo.display()))?;
+    let _making = git_run::one_worktree_at_a_time(&common, limit)?;
+    if let Some(there) = existing_worktree(&base_repo, &wt_path, branch)? {
+        return Ok(there);
     }
 
+    let wt_parent = wt_path.parent().expect("a worktree has a parent");
     fs::create_dir_all(wt_parent).map_err(|err| {
         format!(
             "failed to create worktree directory {}: {err}",
@@ -319,43 +309,34 @@ pub fn ensure_worktree_within(
     })?;
 
     let target_branch = branch.unwrap_or(name);
-    let local_branch_exists = Command::new("git")
-        .arg("-C")
-        .arg(&base_repo)
-        .args([
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{target_branch}"),
-        ])
-        .status()
-        .map_err(|err| format!("failed to run git show-ref: {err}"))?
-        .success();
+    let git = |args: &[&OsStr], limit| git_run::git(&[], &base_repo, args, Some(limit));
+    let full = format!("refs/heads/{target_branch}");
+    let show = ["show-ref", "--verify", "--quiet", &full].map(OsStr::new);
+    let had_branch = git(&show, limit).is_ok();
 
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&base_repo).args(["worktree", "add"]);
-    if local_branch_exists {
-        cmd.arg("--").arg(&wt_path).arg(target_branch);
+    let mut args = ["worktree", "add"].map(OsStr::new).to_vec();
+    if had_branch {
+        args.extend([
+            OsStr::new("--"),
+            wt_path.as_os_str(),
+            OsStr::new(target_branch),
+        ]);
     } else {
-        cmd.arg("-b").arg(target_branch).arg("--").arg(&wt_path);
-        if let Some(base_ref) = base {
-            cmd.arg(base_ref);
+        args.extend(["-b", target_branch, "--"].map(OsStr::new));
+        args.push(wt_path.as_os_str());
+        args.extend(base.map(OsStr::new));
+    }
+    git(&args, limit).map_err(|why| {
+        let mut error = format!("git worktree add failed: {why}");
+        if wt_path.exists() {
+            error.push_str(&format!("\nLeft in place: {}.", wt_path.display()));
         }
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed to run git worktree add: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            stdout.trim()
-        };
-        return Err(format!("git worktree add failed: {detail}"));
-    }
+        // The limit is over, and this takes no time.
+        if !had_branch && git(&show, Limit::of(Duration::from_secs(5))).is_ok() {
+            error.push_str(&format!("\nLeft in place: branch {target_branch}."));
+        }
+        error
+    })?;
 
     fs::canonicalize(&wt_path).map_err(|err| {
         format!(
@@ -363,6 +344,52 @@ pub fn ensure_worktree_within(
             wt_path.display()
         )
     })
+}
+
+/// The worktree at `wt_path`, `None` when nothing is there, and an error when
+/// it cannot be used.
+fn existing_worktree(
+    base_repo: &Path,
+    wt_path: &Path,
+    branch: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let wt_parent = wt_path.parent().expect("a worktree has a parent");
+    if wt_parent.is_symlink() || wt_path.is_symlink() {
+        return Err("Refusing to follow a symlink at the worktree destination".into());
+    }
+    if !wt_path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let valid = discover_workspace(base_repo)
+        .worktrees
+        .into_iter()
+        .any(|w| {
+            !w.is_main && w.path == wt_path && branch.is_none_or(|b| w.branch.as_deref() == Some(b))
+        });
+    let common = common_git_dir(wt_path);
+    if !valid || common.is_none() || common != common_git_dir(base_repo) {
+        return Err(format!("target path {} already exists and is not a git worktree of this repository with the requested branch",wt_path.display()));
+    }
+    if is_unfinished(wt_path) {
+        return Err(format!(
+            "the worktree {0} is not complete: git was stopped while it made it. Nothing was changed. `git worktree remove -f -f '{0}'` removes it.",
+            wt_path.display()
+        ));
+    }
+    Ok(Some(wt_path.to_path_buf()))
+}
+
+/// The git folder that all checkouts of the repository at `checkout` share.
+pub(crate) fn common_git_dir(checkout: &Path) -> Option<PathBuf> {
+    resolve_repo_dirs(checkout).map(|(_, common)| common)
+}
+
+/// git writes this mark first and removes it when the files are there.
+fn is_unfinished(worktree: &Path) -> bool {
+    let own = read_small(&worktree.join(".git"))
+        .and_then(|text| Some(worktree.join(text.lines().next()?.strip_prefix("gitdir:")?.trim())));
+    own.and_then(|own| read_small(&own.join("locked")))
+        .is_some_and(|why| why.trim() == "initializing")
 }
 
 pub(crate) fn validate_worktree_name(name: &str) -> Result<(), String> {
@@ -643,7 +670,7 @@ mod tests {
     }
 
     fn run_git(dir: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = std::process::Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .arg("-C")
             .arg(dir)
