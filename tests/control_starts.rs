@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rusterm::daemon_client::requests_of_this_thread;
 use serde_json::{json, Value};
-use support::slow_app::{command, prompt, App, Asked};
+use support::slow_app::{command, empty_home, prompt, App, Asked};
 use support::slow_daemon::Cut;
 use support::PATIENCE;
 use surface_platform::Clipboard;
@@ -126,6 +126,7 @@ fn workspace(app: &mut App, name: &str, folder: &str) {
 /// Each command that starts a shell, one after the other.
 #[test]
 fn a_shell_that_starts_late_does_not_stop_the_window() {
+    empty_home();
     let folder = Folder::new();
     let mut app = App::open("late-shell");
     app.second_tab();
@@ -178,6 +179,7 @@ fn tail(app: &App, id: u64) -> String {
 /// The last tab of a workspace gets a new shell in its place.
 #[test]
 fn closing_the_last_tab_does_not_wait_for_the_new_shell() {
+    empty_home();
     let mut app = App::open("last-tab");
     app.settle();
     app.daemon.hold(&["spawn_session"], LATE);
@@ -192,6 +194,7 @@ fn closing_the_last_tab_does_not_wait_for_the_new_shell() {
 /// A tab that was kept from the last run has no shell until it is shown.
 #[test]
 fn a_command_for_a_tab_without_a_shell_does_not_wait() {
+    empty_home();
     let folder = Folder::new();
     let file = folder.0.join("workspaces.json");
     let id = "11111111-1111-4111-8111-111111111111";
@@ -231,6 +234,7 @@ fn a_command_for_a_tab_without_a_shell_does_not_wait() {
 
 #[test]
 fn the_tab_goes_to_its_workspace_wherever_that_is_by_then() {
+    empty_home();
     let folder = Folder::new();
     let mut app = App::open("moved");
     workspace(&mut app, "target", &folder.sub("target"));
@@ -263,6 +267,7 @@ fn the_tab_goes_to_its_workspace_wherever_that_is_by_then() {
 
 #[test]
 fn a_workspace_that_was_closed_meanwhile_gets_no_tab_and_leaves_no_shell() {
+    empty_home();
     let folder = Folder::new();
     let mut app = App::open("closed");
     workspace(&mut app, "target", &folder.sub("target"));
@@ -286,6 +291,7 @@ fn a_workspace_that_was_closed_meanwhile_gets_no_tab_and_leaves_no_shell() {
 
 #[test]
 fn two_calls_that_want_the_same_tab_get_the_same_one() {
+    empty_home();
     let folder = Folder::new();
     let cwd = folder.sub("same");
     let mut app = App::open("reuse");
@@ -306,6 +312,7 @@ fn two_calls_that_want_the_same_tab_get_the_same_one() {
 /// Without a worktree nothing is left, with one it stays and is named.
 #[test]
 fn after_a_time_out_no_shell_is_left_without_a_tab() {
+    empty_home();
     let folder = Folder::new();
     let repo = folder.repo(20);
     let mut app = App::open("time-out");
@@ -333,6 +340,7 @@ fn after_a_time_out_no_shell_is_left_without_a_tab() {
 /// A script that sends and leaves.
 #[test]
 fn a_caller_that_closed_its_connection_still_gets_its_tab() {
+    empty_home();
     let mut app = App::open("left");
     app.settle();
     let before = app.daemon.asked("spawn_session", None);
@@ -353,6 +361,7 @@ fn a_caller_that_closed_its_connection_still_gets_its_tab() {
 
 #[test]
 fn a_shell_that_does_not_start_is_an_error_and_no_tab() {
+    empty_home();
     let folder = Folder::new();
     let mut app = App::open("no-start");
     let (first, last) = (folder.sub("first"), folder.sub("last"));
@@ -401,20 +410,24 @@ fn a_shell_that_does_not_start_is_an_error_and_no_tab() {
 /// before the shell runs.
 #[test]
 fn a_caller_of_another_profile_does_not_change_the_one_that_is_shown() {
+    empty_home();
     let folder = Folder::new();
     let file = folder.0.join("workspaces.json");
-    let tab = |id: &str| json!([{"folder": folder.0, "tab_id": id}]);
-    let space = |name: &str, id: &str| json!([{"name": name, "folder": null, "selected": 0, "tabs": tab(id)}]);
-    let profile =
-        |id: &str, name: &str| json!({"id": id, "name": name, "source": "native", "features": {}});
+    // Only the Default profile signs in natively, and its tabs with it.
+    let space = |name: &str, id: &str, source: &str| {
+        let tab = json!({"folder": folder.0, "tab_id": id, "auth_source": source});
+        json!([{"name": name, "folder": null, "selected": 0, "tabs": [tab]}])
+    };
+    let profile = |id: &str, name: &str, source: &str| json!({"id": id, "name": name, "source": source, "features": {}});
+    let work = "33333333333333333333333333333333";
     let saved = json!({
         "version": 2, "selected": 0,
-        "profile": profile("default", "Default"),
-        "workspaces": space("mine", "22222222-2222-4222-8222-222222222222"),
+        "profile": profile("default", "Default", "native"),
+        "workspaces": space("mine", "22222222-2222-4222-8222-222222222222", "native"),
         "inactive": [{
-            "profile": profile("33333333-3333-4333-8333-333333333333", "Work"),
+            "profile": profile(work, "Work", "oauth"),
             "selected": 0,
-            "workspaces": space("theirs", "11111111-1111-4111-8111-111111111111"),
+            "workspaces": space("theirs", "11111111-1111-4111-8111-111111111111", "oauth"),
         }],
     });
     fs::write(&file, saved.to_string()).unwrap();
@@ -422,7 +435,7 @@ fn a_caller_of_another_profile_does_not_change_the_one_that_is_shown() {
     app.call("profile.select", json!({"profile": "Work"}));
     let caller = json!({
         "session_id": app.ask("tab.list")["tabs"][0]["session_id"],
-        "profile_id": "33333333-3333-4333-8333-333333333333",
+        "profile_id": work,
     });
     app.call("profile.select", json!({"profile": "Default"}));
     app.settle();
@@ -443,6 +456,7 @@ fn a_caller_of_another_profile_does_not_change_the_one_that_is_shown() {
 /// Two worktrees with one name: one is made, and both calls get a tab in it.
 #[test]
 fn a_slow_git_does_not_stop_the_window() {
+    empty_home();
     let folder = Folder::new();
     let repo = folder.repo(2);
     let mut app = App::open("slow-git");
@@ -467,6 +481,7 @@ fn a_slow_git_does_not_stop_the_window() {
 /// The user sees a dialog, and the new tab does not take its place.
 #[test]
 fn a_dialog_that_opened_meanwhile_stays_and_the_tab_opens_behind_it() {
+    empty_home();
     let mut app = App::open("dialog");
     app.settle();
     let before = app.daemon.asked("spawn_session", None);
@@ -474,7 +489,13 @@ fn a_dialog_that_opened_meanwhile_stays_and_the_tab_opens_behind_it() {
     let asked = app.begin("tab.open", json!({}));
     asked_for_a_shell(&mut app, before);
     command(&mut app.harness, "p", false);
-    let open = |app: &App| app.harness.runtime().dom().by_id("picker-input").is_some();
+    let open = |app: &App| {
+        app.harness
+            .runtime()
+            .dom()
+            .by_id("go-to-tab-input")
+            .is_some()
+    };
     assert!(open(&app), "no dialog");
     app.daemon.release();
     let opened = app.end(&asked).expect("opened");
