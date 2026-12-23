@@ -10,8 +10,21 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use rusterm::daemon_client::DaemonClient;
 use rusterm::redraws::{counts, Counts};
-use support::slow_app::{command, grid, App};
-use support::PATIENCE;
+use support::slow_app::{command, grid, wait, App};
+use support::{Scratch, PATIENCE};
+
+/// The app with an empty home folder, so that no test reads the Claude
+/// sessions of the user (#183). Each test opens its app first, so nothing
+/// reads the variable before it is set.
+fn open(tag: &str) -> App {
+    static HOME: std::sync::Once = std::sync::Once::new();
+    HOME.call_once(|| {
+        let home = std::env::temp_dir().join(format!("rusterm-redraws-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("a home folder");
+        std::env::set_var("HOME", home);
+    });
+    App::open(tag)
+}
 
 /// What the window did in some time.
 #[derive(Debug, Default)]
@@ -104,7 +117,7 @@ fn progress(n: usize) -> String {
 #[test]
 #[ignore = "prints numbers, checks nothing"]
 fn numbers() {
-    let mut app = App::open("numbers");
+    let mut app = open("numbers");
     app.settle();
     let before = counts();
     let seen = watch(&mut app, Duration::from_secs(4));
@@ -178,7 +191,7 @@ fn report(app: &App, id: u64, state: &str, title: &str, progress: u8) {
 
 /// Two tabs. The first is hidden, and has reported that it works.
 fn hidden_that_works(tag: &str) -> App {
-    let mut app = App::open(tag);
+    let mut app = open(tag);
     app.harness.resize(1280., 800.);
     app.second_tab();
     report(&app, 0, "working", "first", 1);
@@ -194,7 +207,7 @@ const SOON: Duration = Duration::from_millis(700);
 
 #[test]
 fn an_answer_that_equals_the_last_one_gives_no_frame() {
-    let mut app = App::open("equal");
+    let mut app = open("equal");
     app.second_tab();
     rest(&mut app);
     let states = app.daemon.asked("program_status", None);
@@ -210,7 +223,7 @@ fn an_answer_that_equals_the_last_one_gives_no_frame() {
 /// another one within 100 ms later. The window has read both by then.
 #[test]
 fn a_line_of_output_with_its_report_gives_one_frame() {
-    let mut app = App::open("one");
+    let mut app = open("one");
     rest(&mut app);
     for n in 1..=5 {
         let before = counts();
@@ -218,19 +231,28 @@ fn a_line_of_output_with_its_report_gives_one_frame() {
         watch(&mut app, Duration::from_millis(40));
         report(&app, 0, "working", &format!("two-{n}"), n);
         watch(&mut app, Duration::from_millis(400));
-        assert_eq!(tabs_heard(&before), 2, "{n}: {}", since(&before));
+        // One is right too: both lines can come with one answer.
+        let heard = tabs_heard(&before);
+        assert!((1..=2).contains(&heard), "{n}: {}", since(&before));
+        app.print(0, &format!("end-{n}"));
+        wait(&mut app.harness, "the last line", |h| {
+            grid(h, 0).contains(&format!("got-end-{n}"))
+        });
+        app.settle();
     }
 }
 
 #[test]
 fn each_output_of_the_shown_tab_is_drawn() {
-    let mut app = App::open("drawn");
+    let mut app = open("drawn");
     rest(&mut app);
     for n in 1..=5 {
         let before = counts();
         app.print(0, &format!("line-{n}"));
-        watch(&mut app, Duration::from_millis(200));
-        assert!(grid(&app.harness, 0).contains(&format!("got-line-{n}")));
+        wait(&mut app.harness, "the line", |h| {
+            grid(h, 0).contains(&format!("got-line-{n}"))
+        });
+        app.settle();
         assert_eq!(tabs_heard(&before), 1, "{n}: {}", since(&before));
     }
 }
@@ -248,10 +270,12 @@ fn a_report_that_a_hidden_tab_does_not_show_waits_and_then_comes_with_the_others
     // Who asks gets the newest, whatever the window has heard.
     let tab = app.call("tab.status", serde_json::json!({"session_id": 0}));
     assert_eq!(tab["task_summary"], "title-5");
+    // The question had a frame of its own.
+    let asked = counts();
     // Not longer than the limit, and once for all of them.
     watch(&mut app, AGE);
     assert!(tabs_heard(&before) >= 1, "{}", since(&before));
-    assert!(frames_for_tabs(&before) <= 1, "{}", since(&before));
+    assert!(frames_for_tabs(&asked) <= 1, "{}", since(&asked));
 }
 
 #[test]
@@ -315,7 +339,80 @@ fn an_answer_that_wakes_nobody_still_asks_for_a_look_at_the_claude_sessions() {
     let mut app = hidden_that_works("look");
     let (looks, before) = (app.daemon.asked("status", None), counts());
     app.daemon.cut_subscriptions();
-    watch(&mut app, Duration::from_millis(1500));
+    // A look that comes less than 5 s after the last one is made then.
+    watch(&mut app, AGE + Duration::from_secs(1));
     assert_eq!(tabs_heard(&before), 0, "{}", since(&before));
     assert!(app.daemon.asked("status", None) > looks);
+}
+
+#[test]
+fn output_of_a_hidden_tab_gives_no_frame() {
+    let mut app = hidden_that_works("output");
+    let before = counts();
+    for n in 1..=5 {
+        app.print(0, &format!("line-{n}"));
+        watch(&mut app, Duration::from_millis(100));
+    }
+    watch(&mut app, Duration::from_millis(500));
+    assert_eq!(tabs_heard(&before), 0, "{}", since(&before));
+    assert_eq!(frames_for_tabs(&before), 0, "{}", since(&before));
+}
+
+/// Goes from one repository to another and out of it, and then says nothing.
+fn the_branch_follows(tag: &str, hidden: bool) {
+    let scratch = Scratch::new(tag);
+    let repo = |name: &str| {
+        let folder = scratch.folder(name);
+        std::fs::create_dir(folder.join(".git")).expect("a repository");
+        let head = format!("ref: refs/heads/branch-{name}\n");
+        std::fs::write(folder.join(".git/HEAD"), head).expect("a branch");
+        folder
+    };
+    let stops = [
+        (repo("one"), Some("branch-one")),
+        (repo("two"), Some("branch-two")),
+        (scratch.folder("plain"), None),
+    ];
+    let mut app = open(tag);
+    app.harness.resize(1280., 800.);
+    if hidden {
+        app.second_tab();
+    }
+    rest(&mut app);
+    for (folder, branch) in &stops {
+        let line = format!("{}\r", folder.display());
+        app.direct.write_user(0, line.as_bytes()).expect("write");
+        watch(&mut app, Duration::from_millis(800));
+        let tab = app.call("tab.status", serde_json::json!({"session_id": 0}));
+        assert_eq!(tab["path"], folder.to_str().unwrap());
+        assert_eq!(tab["branch"].as_str(), *branch, "{folder:?}");
+        if hidden {
+            command(&mut app.harness, "[", true);
+            watch(&mut app, Duration::from_millis(300));
+        }
+        let nodes = app.harness.runtime().snapshot().dom.nodes;
+        // The screen shows the path, which has no `branch-`.
+        let view = format!("{nodes:?}");
+        for name in ["branch-one", "branch-two"] {
+            assert_eq!(
+                view.contains(name),
+                *branch == Some(name),
+                "{name} at {folder:?}"
+            );
+        }
+        if hidden {
+            command(&mut app.harness, "]", true);
+            app.settle();
+        }
+    }
+}
+
+#[test]
+fn a_shown_tab_that_goes_to_another_repository_shows_its_branch() {
+    the_branch_follows("branch-shown", false);
+}
+
+#[test]
+fn a_hidden_tab_that_goes_to_another_repository_has_its_branch() {
+    the_branch_follows("branch-hidden", true);
 }

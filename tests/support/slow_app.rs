@@ -18,9 +18,10 @@ use super::{sh, PATIENCE};
 /// What the issue allows for an answer of the window.
 pub const PROMPT: Duration = Duration::from_millis(100);
 
-/// Prints a line for each line it gets, and a command as it is.
+/// Prints a line for each line it gets, and a command as it is. A path is
+/// where it goes.
 pub const ECHO: &str = "stty -echo; echo ready; while read x; do \
-    case $x in !*) echo \"$x\";; *) echo \"got-$x\";; esac; done";
+    case $x in /*) cd \"$x\"; echo \"at-$x\";; !*) echo \"$x\";; *) echo \"got-$x\";; esac; done";
 
 pub struct App {
     pub harness: Harness,

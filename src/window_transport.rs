@@ -894,6 +894,99 @@ mod tests {
         (server, client, readers, tab)
     }
 
+    /// As [`attached`], with the tabs that the window was woken for.
+    fn told(name: &str) -> (Arc<DaemonClient>, Arc<Readers>, WindowTransport, Told) {
+        let (server, client, quiet, tab) = attached(name);
+        drop((quiet, tab));
+        let looks = Arc::new(AtomicU64::new(0));
+        let (tell, wakes) = std::sync::mpsc::channel();
+        let looked = Arc::clone(&looks);
+        let look = move || {
+            looked.fetch_add(1, Ordering::AcqRel);
+        };
+        let wake = move |id| {
+            let _ = tell.send(id);
+        };
+        let readers = Readers::start(&client, look, wake).unwrap();
+        let info = client.status().unwrap().sessions.remove(0);
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let told = Told {
+            wakes,
+            looks,
+            server,
+        };
+        assert!(told.wakes_in(500) > 0, "the first answer");
+        (client, readers, tab, told)
+    }
+
+    struct Told {
+        wakes: std::sync::mpsc::Receiver<SessionId>,
+        looks: Arc<AtomicU64>,
+        server: DaemonServer,
+    }
+
+    impl Told {
+        /// The wakes until none has come for `quiet` ms.
+        fn wakes_in(&self, quiet: u64) -> usize {
+            let quiet = Duration::from_millis(quiet);
+            std::iter::from_fn(|| self.wakes.recv_timeout(quiet).ok()).count()
+        }
+    }
+
+    fn reports(client: &DaemonClient, id: SessionId, state: &str) {
+        let line = format!("\x1b]7501;state={state}:app={state}\x07\r");
+        client.write_user(id, line.as_bytes()).unwrap();
+        until("the report", || {
+            let status = client.program_status(id).unwrap().status;
+            status.is_some_and(|status| status.app.as_deref() == Some(state))
+        });
+    }
+
+    #[test]
+    fn an_equal_answer_wakes_nobody_and_is_still_a_look_at_the_tab() {
+        let (_client, readers, tab, told) = told("look");
+        let looks = told.looks.load(Ordering::Acquire);
+        readers.mark(tab.id);
+        assert_eq!(told.wakes_in(500), 0);
+        assert!(told.looks.load(Ordering::Acquire) > looks);
+        told.server.shutdown();
+    }
+
+    /// No reader hears of the report by itself here.
+    #[test]
+    fn what_the_resume_guard_reads_first_still_wakes_the_window() {
+        let (client, _readers, tab, told) = told("guard");
+        reports(&client, tab.id, "blocked");
+        assert_eq!(told.wakes_in(300), 0);
+        tab.sync_state().unwrap();
+        assert!(told.wakes_in(500) > 0);
+        tab.sync_state().unwrap();
+        assert_eq!(told.wakes_in(500), 0, "nothing changed");
+        told.server.shutdown();
+    }
+
+    #[test]
+    fn every_tab_is_told_when_rustermd_answers_again() {
+        let (client, readers, tab, told) = told("again");
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/cat", "/"),
+            false,
+        );
+        let info = client.spawn_session(request).unwrap();
+        let other =
+            WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        assert!(told.wakes_in(500) > 0);
+        readers.shared.lost.store(true, Ordering::Release);
+        readers.shared.mark_all();
+        let end = Duration::from_millis(500);
+        let mut heard: Vec<_> = std::iter::from_fn(|| told.wakes.recv_timeout(end).ok()).collect();
+        heard.sort_unstable();
+        heard.dedup();
+        assert_eq!(heard, [tab.id, other.id]);
+        told.server.shutdown();
+    }
+
     /// Nothing else wakes the window here, as the system metrics do in the app.
     #[test]
     fn details_of_a_hidden_tab_wake_once_and_not_later_than_their_limit() {

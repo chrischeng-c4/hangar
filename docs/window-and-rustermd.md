@@ -155,10 +155,11 @@ A value that reaches the window costs a rebuild of the view and a frame, also wh
 | The state of a hidden tab | The same. But when only the title, the message, the progress or the number of subtasks of the report is another one, it waits, see below |
 | The screen of the shown tab | When it differs from the last one |
 | The first current screen of a tab that was just shown | Always: until then the wheel and the pointer do nothing |
-| `rustermd` is gone, or is there again | Always |
+| `rustermd` is gone, or is there again | Always; when it is there again, with the next answer for each tab |
+| A state that was read for the resume guard | As one that a reader found |
 | An answer of a search, a jump, Clear or a copy | Always; it has its own wake |
 
-**Reports of a hidden tab.** Only the Inspector shows the title, the message, the progress and the subtasks of a report, and it shows the tab in view. Go to tab, the tab list, the sidebar, tooltips, notices and Auto-Ask do not use them. So for a hidden tab they do not wake the window by themselves. The window takes them
+**Reports of a hidden tab.** Only the Inspector shows the title, the message, the progress and the subtasks of a report, and it shows the tab in view. Go to tab, the tab list, the sidebar, tooltips and Auto-Ask do not use them. A notice has the summary in its text, but it is made only when the state changes, and that wakes the window at once. So for a hidden tab they do not wake the window by themselves. The window takes them
 
 - with the next value of any tab or of the system metrics,
 - at once when the tab is shown,
