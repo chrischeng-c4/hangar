@@ -3758,7 +3758,8 @@ fn view_of(
         {
             return CloseDecision::Cancel;
         }
-        let live_sessions = sessions.live_session_count();
+        // A shell that is asked for runs on in rustermd, too.
+        let live_sessions = sessions.live_session_count() + state.with(Rusterm::asked_shells);
         if live_sessions == 0 {
             sessions.flush();
             return CloseDecision::Allow;

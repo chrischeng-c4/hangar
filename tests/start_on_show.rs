@@ -155,7 +155,11 @@ impl Desk {
             # A line editor reads each key.
             stty -icanon -echo
             printf 'hello\r\n$ \033]133;B\007\033[?2004h'
-            read line; echo "$line" >> "$D/typed.$T"
+            read line
+            # The line can come before the prompt. A shell says when it runs one;
+            # else the prompt looks empty, and a text is typed there.
+            printf '\033]133;C\007'
+            echo "$line" >> "$D/typed.$T"
             while [ -e "$D/hold" ]; do sleep 0.2; done
             printf '\033]7501;state=idle:app=claude-code\033\\'
             while read line; do echo "$line" >> "$D/typed.$T"; done"#,
@@ -1000,6 +1004,23 @@ fn a_tab_that_is_starting_counts_when_its_workspace_is_closed() {
     assert!(desk.has("close-workspace-dialog"));
     desk.press("close-workspace-dialog-cancel");
     desk.daemon.release();
+}
+
+/// The window does not know its shell yet, but `rustermd` starts it.
+#[test]
+fn a_window_whose_first_tab_is_starting_is_not_closed_without_the_question() {
+    let mut desk = Desk::new(&one_workspace(2, 0));
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.start_window();
+    desk.draw_for(Duration::from_millis(200));
+    let closes = desk.window().runtime_mut().request_close().unwrap();
+    assert!(!closes);
+    desk.window().draw();
+    assert!(desk.has("quit-dialog"));
+    desk.press("quit-cancel");
+    desk.daemon.release();
+    desk.wait("the resume", |d| d.typed(1) == Desk::resumed(1));
 }
 
 #[test]
