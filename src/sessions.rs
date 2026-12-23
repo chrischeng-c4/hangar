@@ -176,6 +176,8 @@ pub(crate) enum Tab {
 pub(crate) struct Sessions {
     pub(crate) background_request: Cell<bool>,
     tabs: RefCell<BTreeMap<SessionId, Tab>>,
+    /// Gone with the window: a start that is on its way gives up then.
+    window: Arc<()>,
     pub(crate) tty_jobs: RefCell<BTreeMap<SessionId, crate::tty::Job>>,
     /// The numbers of the tabs that rustermd does not know, from the top down.
     next_own: Cell<SessionId>,
@@ -399,6 +401,7 @@ impl Sessions {
         }
         Self {
             background_request: Cell::new(false),
+            window: Arc::new(()),
             tabs: RefCell::default(),
             parked: RefCell::default(),
             closing: RefCell::default(),
@@ -887,6 +890,52 @@ impl Sessions {
         self.attach_spawned(tab_id, folder, spawned)
     }
 
+    /// Starts a shell in `rustermd` on a thread of its own, which waits for as
+    /// long as the window is there. `false` without a `rustermd`.
+    pub(crate) fn start_off_thread(
+        &self,
+        tab_id: &str,
+        folder: Option<&Path>,
+        workspace: &str,
+        binding: &crate::profiles::Binding,
+        tell: impl FnOnce(Result<SessionInfo, String>) + Send + 'static,
+    ) -> bool {
+        let Some(daemon) = &self.daemon else {
+            return false;
+        };
+        let request = match self.prepare_spawn(tab_id, folder, workspace, binding) {
+            Ok(request) => request,
+            Err(error) => {
+                tell(Err(error));
+                return true;
+            }
+        };
+        let (client, window) = (Arc::clone(&daemon.client), Arc::downgrade(&self.window));
+        let worker = std::thread::Builder::new().name("tab-start".into());
+        let started = worker.spawn(move || {
+            let shell = client.spawn_until(request, &mut || window.strong_count() == 0);
+            tell(shell.map_err(|error| error.to_string()));
+        });
+        started.expect("a thread for the start of a tab");
+        true
+    }
+
+    /// Closes a shell that arrived for no tab, unless somebody typed into it.
+    pub(crate) fn close_unused(&self, id: SessionId) {
+        let Some(daemon) = &self.daemon else {
+            return;
+        };
+        let client = Arc::clone(&daemon.client);
+        std::thread::spawn(move || {
+            if client
+                .program_status(id)
+                .is_ok_and(|now| now.user_input_seq == 0)
+            {
+                let _ = client.close_session(id);
+            }
+        });
+    }
+
     /// What `rustermd` is asked for the shell of a tab.
     fn prepare_spawn(
         &self,
@@ -913,7 +962,7 @@ impl Sessions {
 
     /// The tab for the answer to [`Self::prepare_spawn`]. An error is shown in
     /// the tab.
-    fn attach_spawned(
+    pub(crate) fn attach_spawned(
         &self,
         tab_id: &str,
         folder: Option<&Path>,

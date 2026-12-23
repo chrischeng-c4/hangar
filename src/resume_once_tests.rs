@@ -67,7 +67,16 @@ fn open(shown: Rusterm) -> (Harness, Shared, Rc<Sessions>) {
                 let (telemetry, _) = cx.channel();
                 let (sys, _) = cx.channel();
                 let sessions = Rc::new(Sessions::new(
-                    || Err("no shell".to_owned()),
+                    || {
+                        // It knows no `claude`.
+                        let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                            .env("PATH", "/usr/bin:/bin");
+                        options.inherit_env = false;
+                        Ok(crate::Launch {
+                            options,
+                            fallback: false,
+                        })
+                    },
                     Clipboard::memory(),
                     woken,
                     answered,
@@ -89,7 +98,7 @@ fn open(shown: Rusterm) -> (Harness, Shared, Rc<Sessions>) {
 fn launched(tabs: Vec<Session>) -> Rusterm {
     let (_harness, _, sessions) = open(rusterm(Vec::new()));
     let mut shown = rusterm(tabs);
-    shown.resume_saved_claude_tabs(&sessions);
+    shown.resume_every_tab(&sessions);
     shown
 }
 

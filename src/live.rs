@@ -807,6 +807,13 @@ impl Live {
         }
     }
 
+    /// Whether the program has put anything on the screen.
+    pub(crate) fn has_written(&self) -> bool {
+        let screen = self.transport.snapshot();
+        screen.cursor_cell.is_some_and(|cell| cell != (0, 0))
+            || screen.cells.iter().any(|cell| cell.character != ' ')
+    }
+
     pub fn grid_id(&self) -> &str {
         &self.ids.grid
     }

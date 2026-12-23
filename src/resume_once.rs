@@ -5,6 +5,7 @@
 use crate::names::CLI;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use crate::claude_session::{is_valid_session_id, ClaudeSessionInfo};
 use crate::profiles::{Binding, DEFAULT};
@@ -35,6 +36,8 @@ pub(crate) enum Look {
     First {
         tab: Box<Session>,
         held: HashSet<String>,
+        /// For the move: when the recorded holders ended.
+        gone: Option<SystemTime>,
     },
 }
 
@@ -60,17 +63,21 @@ pub(crate) enum Found {
 
 /// Asks the guards, and waits once when something was written lately.
 pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
-    let mut guards: HashMap<String, Guard> = HashMap::new();
+    let mut guards: HashMap<(String, Option<SystemTime>), Guard> = HashMap::new();
     let mut ready: Vec<(Pending, Found)> = Vec::new();
     let mut again = Vec::new();
     for mut wait in pending {
         let found = match &mut wait.look {
             Look::Again { .. } => None,
-            Look::First { tab, held } => {
+            Look::First { tab, held, gone } => {
                 let profile = &wait.binding.profile_id;
-                let guard = guards
-                    .entry(profile.clone())
-                    .or_insert_with(|| Guard::of(&wait.places, profile));
+                let guard = guards.entry((profile.clone(), *gone)).or_insert_with(|| {
+                    let guard = Guard::of(&wait.places, profile);
+                    match *gone {
+                        Some(at) => guard.holders_gone(at),
+                        None => guard,
+                    }
+                });
                 match decide(tab, guard, |end| held.contains(end)) {
                     Ok((saved, free)) if !bring(guard, &wait.places, &wait.binding, &free) => {
                         Some(Found::Kept(saved, State::Unknown))
@@ -189,13 +196,16 @@ fn ids(tab: &Session) -> (Option<String>, Option<String>) {
     )
 }
 
-/// Makes `tab` a plain shell that waits for the conversation `id`, which was
-/// not resumed. A tab with two ids keeps both as they are.
-pub(crate) fn keep(tab: &mut Session, id: &str) {
+fn say_kept(tab: &Session, id: &str) {
     eprintln!(
         "{CLI}: the tab {} does not resume {id}: it may still run",
         tab.session_name.as_deref().unwrap_or(&tab.tab_id),
     );
+}
+
+/// Makes `tab` a plain shell that waits for the conversation `id`, which was
+/// not resumed. A tab with two ids keeps both as they are.
+pub(crate) fn keep(tab: &mut Session, id: &str) {
     match ids(tab) {
         // As a resume that was asked and not done: a plain shell clears
         // nothing then.
@@ -376,6 +386,12 @@ impl Rusterm {
             let Some(live) = sessions.live(wait.live) else {
                 continue;
             };
+            // A tab that does not resume is a plain shell, and shown at once.
+            match (&found, &mut tab.starting) {
+                (Found::Sent { typed: true, .. }, Some(start)) => start.checked = true,
+                (Found::Free { .. }, _) => {}
+                _ => tab.starting = None,
+            }
             // It is typed, and was seen in the tab before this came.
             let seen = matches!(&found, Found::Sent { typed: true, end, .. }
                 if tab.claude_session_id.as_ref() == Some(end));
@@ -385,6 +401,7 @@ impl Rusterm {
                 Look::First { .. } => None,
             };
             if tab.claude_session_id != wait.seen && !seen {
+                tab.starting = None;
                 if let Some(saved) = again {
                     tab.waiting_claude_session_id = Some(saved.clone());
                 }
@@ -426,12 +443,14 @@ impl Rusterm {
                         told.1 = true;
                         continue;
                     }
+                    tab.starting = None;
                     if new == Some(true) {
                         self.typed.release(&end);
                     }
                     if again.is_some() {
                         tab.claude_session_id = Some(saved.clone());
                     }
+                    say_kept(tab, &saved);
                     keep(tab, &saved);
                     // The user has just resumed it here by hand.
                     let running = live.claude_session();
@@ -468,6 +487,7 @@ impl Rusterm {
                     if again.is_some() {
                         tab.claude_session_id = Some(saved.clone());
                     }
+                    say_kept(tab, &saved);
                     keep(tab, &saved);
                     if !running {
                         self.note(&wait.tab_id, &saved, State::Free, &wait.binding);
@@ -477,6 +497,7 @@ impl Rusterm {
                     if again.is_some() {
                         tab.claude_session_id = Some(saved.clone());
                     }
+                    say_kept(tab, &saved);
                     keep(tab, &saved);
                     self.note(&wait.tab_id, &saved, state, &wait.binding);
                 }

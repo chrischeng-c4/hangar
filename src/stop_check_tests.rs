@@ -588,7 +588,7 @@ fn a_tab_whose_resume_could_not_start_keeps_its_conversation() {
     let mut stored = tab(9, Some("a"));
     stored.live = None;
     let mut shown = rusterm(vec![stored]);
-    shown.resume_saved_claude_tabs(&sessions);
+    shown.resume_every_tab(&sessions);
     let tab = &shown.workspaces[0].sessions[0];
     assert!(tab.resume_pending);
     assert_eq!(tab.claude_session_id.as_deref(), Some("a"));

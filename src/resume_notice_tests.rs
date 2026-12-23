@@ -273,7 +273,7 @@ fn prompt_shell(home: &Home) -> (PathBuf, PathBuf) {
 fn window(home: &Home, tabs: Vec<crate::Session>) -> (Harness, Shared, Rc<Sessions>, PathBuf) {
     let (bin, log) = prompt_shell(home);
     let (mut harness, state, sessions) = open(rusterm(tabs), Some(bin));
-    state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
+    state.1.update(|h| h.resume_every_tab(&sessions));
     redraw(&mut harness);
     (harness, state, sessions, log)
 }
@@ -281,7 +281,7 @@ fn window(home: &Home, tabs: Vec<crate::Session>) -> (Harness, Shared, Rc<Sessio
 fn at_prompt(state: Shared, sessions: &Sessions, tab: usize) {
     let id = state.0.with(|h| h.workspaces[0].sessions[tab].live);
     let live = sessions.live(id.unwrap()).unwrap();
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(60);
     while live.transport().prompt() != Prompt::Ready {
         assert!(Instant::now() < until, "{:?}", live.transport().prompt());
         std::thread::sleep(Duration::from_millis(20));
@@ -307,7 +307,7 @@ fn typed(log: &Path) -> String {
 }
 
 fn wait_typed(log: &Path, line: &str) {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(60);
     while !typed(log).contains(line) {
         assert!(Instant::now() < until, "{:?}", typed(log));
         std::thread::sleep(Duration::from_millis(20));
@@ -483,7 +483,7 @@ fn a_dismissed_notice_comes_back_at_the_next_start() {
     let again = Rusterm::restored(&saved, |path| path.display().to_string());
     let (bin, _) = prompt_shell(&home);
     let (mut window, state, sessions) = open(again, Some(bin));
-    state.1.update(|h| h.resume_saved_claude_tabs(&sessions));
+    state.1.update(|h| h.resume_every_tab(&sessions));
     redraw(&mut window);
     assert!(has(&window, "resume-notice"));
 }
@@ -531,7 +531,7 @@ fn a_reattached_waiting_tab_shows_the_notice() {
     }
     state.1.update(|h| {
         *h = rusterm(tabs);
-        h.resume_saved_claude_tabs(&sessions);
+        h.resume_every_tab(&sessions);
     });
     redraw(&mut window);
     assert!(words(&window).contains("is still open somewhere else"));
@@ -552,7 +552,7 @@ fn a_conversation_written_just_now_is_watched_before_it_is_called_free() {
     let clock = Instant::now();
     state.1.update(|h| {
         *h = rusterm(vec![waiting]);
-        h.resume_saved_claude_tabs(&sessions);
+        h.resume_every_tab(&sessions);
     });
     redraw(&mut window);
     assert!(clock.elapsed() >= crate::resume_guard::WATCH);

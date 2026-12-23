@@ -232,7 +232,7 @@ Design approved by the owner on 2026-12-23, with the artboards [tab strip, tab l
 
 - At the start, only the shown tab and the pinned tabs start. A tab that still runs in `rustermd` is attached as before. Every other Claude tab is **not started**: it keeps its name, folder, pin and conversation id. A plain shell tab starts when it is shown, as before, and looks as before.
 - Such a tab has a moon icon and a dimmer name, is named `Not started` for screen readers and in `tab list`, and counts in no status of the sidebar. ⌘J does not stop at it.
-- Showing it starts it once. The terminal area says `Starting this tab…` until the shell has written something, and keys typed then go nowhere. The context row does not change.
+- Showing it starts it once. The terminal area says `Starting this tab…` until the resume line is in the shell and the shell has written something, and keys typed then go nowhere: a key before the line would stop the resume. When the conversation is not resumed, the shell is shown at once, with the notice. A plain shell shows the first line only while it is asked for. The context row does not change.
 - The resume checks (a conversation that may still run, one that another tab has) are made when the tab starts, and not at the start of the window. When two saved tabs have the same conversation, the window still decides at its start which one keeps it.
 - It has no session number (`#-` in `tab list`), so its name or its tab id addresses it. `tab focus` starts it. `tab close`, `tab pin` and `tab move` do not. `tab read` answers `tab '<name>' has not started`. `msg send @all` skips such tabs and says how many. No Auto-Ask.
 - A tab that is not started cannot take messages of other Claude sessions: no `claude` runs in it, so they do not find it. Only what comes through Rusterm (`tab send`, `msg send` and the MCP tools) reaches it.
@@ -251,6 +251,8 @@ Design approved by the owner on 2026-12-23, with the artboards [tab strip, tab l
 - it was closed or unpinned.
 
 A tab that is closed or unpinned while it waits for its group is taken out. Pinning a tab that is not started does not start it. A pinned tab that is shown starts at once.
+
+**A shell that cannot start** leaves the conversation id and the name in the tab. `Try again` starts it as the first look does. Such a tab counts its session number from the top down, as a temporary TTY tab does: `rustermd` gives the next number to the next shell.
 
 Why 4: each resume loads its conversation and starts its helper programs, and starting all of them at once is what #217 removes (108 `claude` processes within 5 minutes). Four at a time keeps that short on a Mac with many cores, and 12 pinned tabs still start within three groups.
 
