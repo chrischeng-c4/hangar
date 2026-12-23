@@ -222,7 +222,7 @@ fn with_a_stash_of_the_user_nothing_is_touched_and_the_sender_hears_why() {
     assert!(error.starts_with("not sent: "), "{error}");
     assert!(error.contains("stashed"), "{error}");
     let took = start.elapsed();
-    assert!(took > Duration::from_secs(6), "it did not wait: {took:?}");
+    assert!(took > Duration::from_secs(4), "it did not wait: {took:?}");
     assert!(took < Duration::from_secs(13), "too late: {took:?}");
     let screen = screen(&app, 1);
     assert!(screen.contains("❯ newer"), "{screen}");

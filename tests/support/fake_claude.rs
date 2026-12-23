@@ -49,6 +49,9 @@ pub struct FakeClaude {
     pub drops_joined: bool,
     /// The menu for a `/command` or an `@path` was closed with Escape.
     pub menu_closed: bool,
+    /// The rest of a command that the default mode offers behind the text. The
+    /// cursor stands on its first letter.
+    pub offers: Option<&'static str>,
     /// The row of a status line that the user has set up, below the box.
     pub status_line: Option<&'static str>,
     /// How often `Ctrl+S` was pressed.
@@ -82,6 +85,7 @@ impl Default for FakeClaude {
             composes: false,
             drops_joined: false,
             menu_closed: false,
+            offers: None,
             status_line: None,
             stash_keys: 0,
             pastes: Vec::new(),
@@ -274,7 +278,11 @@ impl FakeClaude {
             }
             let end = body.last().map_or(0, |line| line.chars().count());
             cursor = Some((lines.len(), end + 3));
-            if self.text.is_empty() {
+            if let (true, Some(rest)) = (self.inline, self.offers) {
+                let line = lines.last_mut().expect("the box");
+                let (first, rest) = rest.split_at(1);
+                line.push_str(&format!("\x1b[7m{first}\x1b[27m\x1b[2m{rest}\x1b[m"));
+            } else if self.text.is_empty() {
                 let place = lines.last_mut().expect("the box");
                 place.push_str("\x1b[2mTry \"fix lint errors\"\x1b[m");
             }

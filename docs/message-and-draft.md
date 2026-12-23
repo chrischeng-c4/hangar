@@ -26,7 +26,7 @@ These rules hold for `msg send`, for `tab send` with a text and Enter, and for t
 The screen is the only sign. `src/input_box.rs` reads the cells with their colours and attributes, not only the text. What it relies on was looked at in Claude Code 2.1.357 on 2026-12-23, at 100, 50, 30 and 24 columns, in both modes of its setting `tui`: `fullscreen`, and the default mode, which draws into the normal screen and hides the cursor.
 
 - **The box.** Its lower edge is the lowest row that is `─` over the full width. Its upper edge is the next row above that ends with `─` in the same colour; it can carry the name of the session (`──── name ─`) or `↑ 14 more` for a tall draft. The first row between them starts with `❯`, or with `!` in shell mode. Only a draft that is taller than the box has neither. The place of the cursor is in the box, also when it is hidden. When any of this is missing, there is no box.
-- **Empty.** Everything after the sign is blank or dim, and the cursor is right behind the sign. The placeholder (`Try "…"`) is dim, a draft is not.
+- **Empty.** Everything after the sign is blank or dim, and the cursor is right behind the sign. The placeholder (`Try "…"`) is dim, a draft is not. The default mode offers the rest of a command behind the text (`please /copy +5`): dim, with the cursor on its first letter. That letter is not text either.
 - **Draft.** Everything else in a box: text, several lines, `[Pasted text #1 +11 lines]`, a shell command, or only blanks.
 - **Stash.** A row ends with `draft stashed`: the one above the box in `fullscreen`, one of those below it in the default mode. Claude Code keeps these words whole, down to 24 columns. When the row for them is out of view, the box counts as not readable.
 - **Menu.** The list for a `/command` or an `@path` takes the place of the row for the stash. So with a menu open nobody can see whether another draft is stashed, and a draft with one is left alone until it is closed. In the default mode the menu takes the place of all rows below the box. So a status line of the user that is indented like a menu is told from one by the row for the permission mode below it.
@@ -93,6 +93,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 - A shell that does not mark its prompt (OSC 133) cannot be told from Claude Code that has ended with a result nobody has looked at. The message is not sent then, until the user has looked at the tab and the shell shows a new prompt.
 - When a message stays in the box unsent, the keys that the user typed meanwhile are put behind it. They are not dropped.
 - When `rustermd` answers late, or other input waits before the message, a try can take longer than the 15 s of the sender. The sender hears of a time-out then, although the message may still be sent.
+- In the default mode a message that ends in a command with only its last letter missing (`please /compac`) is not sent: the letter that is offered looks like a typed one. The sender is told.
 - Two messages that wait for the same tab at the same time can arrive in either order.
 
 ## Tests

@@ -252,6 +252,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_the_program_offers_behind_the_text_is_not_typed() {
+        for (text, offers) in [("please /co", "py +5"), ("", "Try it")] {
+            let mut claude = FakeClaude::with_draft(text);
+            (claude.inline, claude.offers) = (true, Some(offers));
+            let content = match text {
+                "" => Content::Empty,
+                _ => Content::Draft(text.into()),
+            };
+            assert_eq!(seen(&claude).expect("a box").content, content);
+        }
+    }
+
     /// With `padding` it starts where the rows of a menu start.
     #[test]
     fn a_status_line_is_not_a_menu() {
