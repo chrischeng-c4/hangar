@@ -2230,24 +2230,28 @@ impl Rusterm {
             task_summary: session.task_summary.clone(),
             features: session.features,
         };
-        let workspace = |workspace: &Workspace| SavedWorkspace {
-            worktree_layout: workspace.worktree_layout,
-            name: workspace.name.clone(),
-            folder: workspace.folder.clone(),
-            selected: workspace.persistent_selection(),
-            pinned: workspace.pinned,
-            tab_sort: workspace.tab_sort,
-            features: workspace.features,
-            tabs: {
-                let mut tabs: Vec<_> = workspace.persistent_tabs().map(tab).collect();
-                let back = reopening
-                    .iter()
-                    .filter(|back| back.workspace == workspace.key.number());
-                for back in back {
-                    tabs.insert(back.at.min(tabs.len()), tab(&back.session));
-                }
-                tabs
-            },
+        let workspace = |workspace: &Workspace| {
+            let mut tabs: Vec<_> = workspace.persistent_tabs().map(tab).collect();
+            let mut selected = workspace.persistent_selection();
+            let back = reopening
+                .iter()
+                .filter(|back| back.workspace == workspace.key.number());
+            for back in back {
+                let at = back.at.min(tabs.len());
+                // The tab that is shown stays the one that is.
+                selected += usize::from(!tabs.is_empty() && at <= selected);
+                tabs.insert(at, tab(&back.session));
+            }
+            SavedWorkspace {
+                worktree_layout: workspace.worktree_layout,
+                name: workspace.name.clone(),
+                folder: workspace.folder.clone(),
+                selected,
+                pinned: workspace.pinned,
+                tab_sort: workspace.tab_sort,
+                features: workspace.features,
+                tabs,
+            }
         };
         SavedDesk {
             profile: desk.profile.clone(),
