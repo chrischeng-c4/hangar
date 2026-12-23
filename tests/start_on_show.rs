@@ -149,9 +149,13 @@ impl Desk {
         desk
     }
 
-    fn start_window(&mut self) {
-        let script = format!(
-            r#"D='{}'; T="$RUSTERM_TAB_ID"; echo up >> "$D/up.$T"; echo hello
+    /// What runs in each tab.
+    fn script(&self) -> String {
+        format!(
+            r#"D='{}'; T="$RUSTERM_TAB_ID"; echo up >> "$D/up.$T"
+            # A line editor reads each key.
+            stty -icanon -echo
+            printf 'hello\r\n$ \033]133;B\007\033[?2004h'
             read line; echo "$line" >> "$D/typed.$T"
             while [ -e "$D/hold" ]; do sleep 0.2; done
             if [ -e "$D/app" ]; then
@@ -162,7 +166,11 @@ impl Desk {
             while read line; do echo "$line" >> "$D/typed.$T"; done"#,
             self.dir.display(),
             std::env::current_exe().unwrap().display()
-        );
+        )
+    }
+
+    fn start_window(&mut self) {
+        let script = self.script();
         let (file, socket) = (self.file.clone(), self.daemon.socket.clone());
         let control = self.control.clone();
         let mut window = Harness::open(1280., 800., move |wake| {
@@ -258,6 +266,18 @@ impl Desk {
             .iter()
             .flat_map(|(tab, ups)| ups.lines().map(move |_| number(tab)));
         each.collect()
+    }
+
+    /// Without a window.
+    fn wait_for_shells(&self, tabs: impl Into<Vec<usize>>) {
+        let tabs = tabs.into();
+        let deadline = Instant::now() + PATIENCE;
+        while self.started() != tabs {
+            assert!(Instant::now() < deadline, "{:?}", self.started());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The prompt follows the note.
+        std::thread::sleep(Duration::from_millis(500));
     }
 
     fn typed(&self, n: usize) -> String {
@@ -388,6 +408,36 @@ impl Desk {
         let all = direct.status().unwrap().sessions;
         all.iter().filter(|s| s.exit.is_none()).count()
     }
+}
+
+/// Two profiles; the second one is not in view.
+fn two_profiles(first: Vec<Value>, selected: usize, second: Vec<Value>) -> Value {
+    let work = |mut tab: Value| {
+        tab["auth_source"] = json!("oauth");
+        tab
+    };
+    let second = second.into_iter().map(work).collect();
+    let mut state = saved(vec![workspace("one", first.len() - 1, first)]);
+    state["version"] = json!(2);
+    state["profile_index"] = json!(0);
+    state["inactive"] = json!([{
+        "profile": { "id": OTHER, "name": "Work", "source": "oauth", "configured": true },
+        "selected": 0,
+        "workspaces": [workspace("two", selected, second)],
+    }]);
+    state
+}
+
+/// As [`one_workspace`], and each tab has a folder of its own.
+fn folders(name: &str, count: usize) -> (Value, Vec<PathBuf>) {
+    let folder = |n| home().join(format!("{name}-{n}"));
+    let folders: Vec<_> = (0..count).map(folder).collect();
+    let mut state = one_workspace(count, 0);
+    for (n, folder) in folders.iter().enumerate() {
+        std::fs::create_dir_all(folder).unwrap();
+        state["workspaces"][0]["tabs"][n]["folder"] = json!(folder);
+    }
+    (state, folders)
 }
 
 /// A group of pinned tabs holds the next one for as long as it takes.
@@ -856,6 +906,225 @@ fn the_command_line_names_a_tab_that_has_not_started() {
         "Focused tab 'tab-2'"
     );
     desk.only([2, 4]);
+}
+
+// ----- opening a folder that has a tab ------------------------------------------------
+
+#[test]
+fn a_folder_opened_with_reuse_resumes_its_tab() {
+    let (state, folders) = folders("reuse", 4);
+    let mut desk = Desk::open(&state);
+    desk.only([3]);
+    for (n, focus) in [(0, false), (1, true)] {
+        let open = json!({ "cwd": folders[n], "reuse_existing": true, "focus": focus });
+        let answer = desk.call("tab.open", open).unwrap();
+        assert_eq!(answer["reused"], true, "{answer}");
+        assert_eq!(answer["tab_id"], json!(tab_id(n)));
+        assert_eq!(answer["session_id"], Value::Null);
+        desk.wait("the resume", |d| d.typed(n) == Desk::resumed(n));
+    }
+    desk.only([0, 1, 3]);
+    let kept = tabs(&desk.quit());
+    for n in [0, 1] {
+        assert_eq!(kept[n]["claude_session_id"], json!(conversation(n)));
+        assert_eq!(kept[n]["session_name"], json!(format!("tab-{n}")));
+    }
+}
+
+#[test]
+fn a_tab_that_is_starting_is_not_started_again_by_reuse() {
+    let (state, folders) = folders("again", 3);
+    let mut desk = Desk::open(&state);
+    desk.only([2]);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.press("session-0");
+    let open = json!({ "cwd": folders[0], "reuse_existing": true });
+    let answer = desk.call("tab.open", open).unwrap();
+    assert_eq!(answer["tab_id"], json!(tab_id(0)));
+    desk.daemon.release();
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    desk.only([0, 2]);
+    assert_eq!(desk.daemon.asked("spawn_session", None), 2);
+}
+
+#[test]
+fn a_command_does_not_go_into_a_tab_that_resumes_its_conversation() {
+    let (state, folders) = folders("command", 3);
+    let mut desk = Desk::open(&state);
+    desk.only([2]);
+    let open = json!({ "cwd": folders[0], "reuse_existing": true, "cmd": "make" });
+    let error = desk.call("tab.open", open.clone()).unwrap_err();
+    assert!(error.contains("tab 'tab-0' has not started"), "{error}");
+    desk.only([2]);
+    // Nor in front of the resume line.
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.press("session-0");
+    let error = desk.call("tab.open", open).unwrap_err();
+    assert!(error.contains("tab 'tab-0' has not started"), "{error}");
+    desk.daemon.release();
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+}
+
+#[test]
+fn reuse_takes_a_tab_that_runs_before_one_that_has_not_started() {
+    let mut desk = Desk::open(&one_workspace(3, 0));
+    desk.only([2]);
+    let open = json!({ "cwd": home(), "reuse_existing": true });
+    let answer = desk.call("tab.open", open).unwrap();
+    assert_eq!(answer["tab_id"], json!(tab_id(2)));
+    assert!(answer["session_id"].is_u64());
+    desk.only([2]);
+}
+
+#[test]
+fn the_folders_of_tabs_that_have_not_started_are_open() {
+    let group = home().join("group");
+    for repo in ["api", "web"] {
+        std::fs::create_dir_all(group.join(repo).join(".git")).unwrap();
+    }
+    let mut state = one_workspace(2, 0);
+    state["workspaces"][0]["folder"] = json!(group);
+    state["workspaces"][0]["tabs"][0]["folder"] = json!(group.join("api"));
+    let mut desk = Desk::open(&state);
+    desk.only([1]);
+    let found = desk.call("workspace.discover", json!({})).unwrap();
+    let repos = found["repos"].as_array().unwrap();
+    assert_eq!(repos[0]["name"], "api");
+    assert_eq!(repos[0]["open_session_ids"], json!([]));
+    assert_eq!(repos[0]["not_started_tab_ids"], json!([tab_id(0)]));
+    assert_eq!(repos[1]["not_started_tab_ids"], json!([]));
+    // The picker shows the tab, and opens no second one.
+    desk.press("quick-open-tab");
+    desk.press("quick-tab-row-1");
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    desk.only([0, 1]);
+    assert_eq!(tabs(&desk.quit()).len(), 2);
+}
+
+// ----- closing, and a window that ends early -------------------------------------------
+
+#[test]
+fn a_workspace_with_tabs_that_have_not_started_is_not_closed_without_a_question() {
+    let state = saved(vec![
+        workspace("one", 1, vec![claude(0), claude(1)]),
+        workspace("two", 0, vec![claude(2)]),
+    ]);
+    let mut desk = Desk::open(&state);
+    desk.wait("the resume", |d| d.typed(1) == Desk::resumed(1));
+    desk.draw_for(A_WHILE);
+    desk.press("close-workspace");
+    assert!(desk.has("close-workspace-dialog"));
+    let texts = desk.texts();
+    // Nothing is active, so nothing is said to stop.
+    assert!(texts.contains("Close workspace \"one\"?"), "{texts}");
+    desk.press("close-workspace-dialog-cancel");
+    assert_eq!(tabs(&desk.quit()).len(), 2);
+}
+
+#[test]
+fn a_tab_that_is_starting_counts_when_its_workspace_is_closed() {
+    let state = saved(vec![
+        workspace("one", 1, vec![claude(0), claude(1)]),
+        workspace("two", 0, vec![claude(2)]),
+    ]);
+    let mut desk = Desk::open(&state);
+    desk.wait("the resume", |d| d.typed(1) == Desk::resumed(1));
+    desk.draw_for(A_WHILE);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.press("session-0");
+    desk.press("close-workspace");
+    assert!(desk.has("close-workspace-dialog"));
+    desk.press("close-workspace-dialog-cancel");
+    desk.daemon.release();
+}
+
+#[test]
+fn a_tab_that_waits_for_a_conversation_waits_as_long_as_another_tab_has_it() {
+    let mut waits = claude(1);
+    waits.as_object_mut().unwrap().remove("claude_session_id");
+    waits["waiting_claude_session_id"] = json!(conversation(0));
+    let mut desk = Desk::open(&saved(vec![workspace("home", 0, vec![claude(0), waits])]));
+    let still_waits = |state: &Value| {
+        let tab = &tabs(state)[1];
+        assert_eq!(tab["waiting_claude_session_id"], json!(conversation(0)));
+        assert_eq!(tab["session_name"], "tab-1");
+    };
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    // Shown while the other one runs.
+    desk.press("session-1");
+    desk.wait("the notice", |d| d.has("resume-notice"));
+    assert_eq!(desk.typed(1), "");
+    still_waits(&desk.quit());
+    // And the next window.
+    desk.start_window();
+    desk.draw_for(A_WHILE);
+    still_waits(&desk.quit());
+    desk.start_window();
+    desk.call("tab.close", json!({ "session_id": tab_id(0) }))
+        .unwrap();
+    desk.draw_for(A_WHILE);
+    let state = desk.quit();
+    let left = &tabs(&state)[0];
+    assert_eq!(left["waiting_claude_session_id"], json!(conversation(0)));
+}
+
+/// A shell of the tab `n` that an earlier window has left.
+fn left_shell(desk: &Desk, n: usize) -> u64 {
+    let options = sh(&desk.script()).env("RUSTERM_TAB_ID", tab_id(n));
+    let request = rusterm::daemon::SpawnSessionRequest::from_options("home".into(), options, false);
+    let direct = DaemonClient::connect(&desk.daemon.direct).unwrap();
+    direct.spawn_session(request).unwrap().id
+}
+
+#[test]
+fn a_shell_that_an_earlier_window_left_before_the_resume_line_gets_it() {
+    let mut state = one_workspace(5, 0);
+    for n in 0..4 {
+        state["workspaces"][0]["tabs"][n]["resume_pending"] = json!(true);
+    }
+    let mut desk = Desk::new(&state).hold();
+    left_shell(&desk, 0);
+    // The user has used this one since.
+    let used = left_shell(&desk, 1);
+    let direct = DaemonClient::connect(&desk.daemon.direct).unwrap();
+    direct.write_user(used, b"ls\r").unwrap();
+    // `tab send` left a text in this one. It does not count as input.
+    let sent = left_shell(&desk, 2);
+    desk.wait_for_shells([0, 1, 2]);
+    direct.send_control_input(sent, "make", false).unwrap();
+    desk.start_window();
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    desk.only([0, 1, 2, 4]);
+    assert_eq!(desk.typed(1), "ls\n");
+    assert_eq!(desk.typed(2), "");
+    // Its Claude has not reported yet: another window does not type it again.
+    desk.quit();
+    desk.start_window();
+    desk.draw_for(A_WHILE * 3);
+    desk.let_go();
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+#[test]
+fn a_command_for_a_profile_that_is_not_in_view_starts_none_of_its_tabs() {
+    let second = vec![claude(1), claude(2), claude(3), claude(4)];
+    let mut desk = Desk::open(&two_profiles(vec![claude(0)], 3, second));
+    desk.only([0]);
+    let pin = json!({ "session_id": tab_id(1), "pinned": true });
+    desk.call("tab.pin", pin).unwrap();
+    let step = json!({ "session_id": tab_id(2), "delta": 1 });
+    desk.call("tab.move", step).unwrap();
+    let close = json!({ "session_id": tab_id(3) });
+    desk.call("tab.close", close).unwrap();
+    desk.only([0]);
+    // Named itself, it starts.
+    let focus = json!({ "session_id": tab_id(4) });
+    desk.call("tab.focus", focus).unwrap();
+    desk.only([0, 4]);
 }
 
 // ----- a text for a tab that has not started ------------------------------------------

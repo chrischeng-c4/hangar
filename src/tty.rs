@@ -278,7 +278,18 @@ mod tests {
                 Some(client),
             )
         });
-        let origin = daemon.state().status().sessions[0].id;
+        // The shell starts on a thread of its own (#217).
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let origin = loop {
+            let layout = daemon.state().status().layout;
+            let tab = layout.and_then(|l| l.workspaces.first()?.tabs.first()?.live);
+            if let Some(id) = tab {
+                break id;
+            }
+            assert!(Instant::now() < deadline, "the first shell did not start");
+            app.draw();
+            app.take_wake(Duration::from_millis(10));
+        };
         let waiter = std::thread::spawn(move || {
             crate::cli::send_request(
                 &control,

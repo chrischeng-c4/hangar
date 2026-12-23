@@ -581,6 +581,20 @@ fn of_two_ids_the_newer_is_resumed_and_the_other_waits() {
 }
 
 #[test]
+fn of_two_ids_none_is_lost_when_the_newer_one_is_watched_first() {
+    let home = Home::new();
+    let old = home.said("old");
+    age(&old, 900);
+    age(&home.said("new"), 1);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
+    let mut shown = rusterm(vec![tab(Some("old"), Some("new"))]);
+    super::test::WAITS.with(|waits| waits.set(0));
+    shown.resume_every_tab(&sessions);
+    assert_eq!(super::test::WAITS.with(std::cell::Cell::get), 1);
+    assert_eq!(ids(first(&shown)), both(Some("new"), Some("old")));
+}
+
+#[test]
 fn of_two_ids_none_is_lost_when_the_newer_is_held() {
     let home = Home::new();
     let old = home.said("old");
@@ -825,10 +839,11 @@ fn a_copied_tab_has_no_waiting_id() {
 fn one_conversation_one_tab_with_a_waiting_one() {
     let home = Home::new();
     home.said("x");
-    // The tab that shows it comes before the one that waits for it.
+    // The tab that shows it comes before the one that waits for it, which
+    // goes on waiting: the other one can close (#217).
     let shown = launched(vec![tab(None, Some("x")), tab(Some("x"), None)]);
     let tabs = &shown.workspaces[0].sessions;
-    assert_eq!(ids(&tabs[0]), both(None, None));
+    assert_eq!(ids(&tabs[0]), both(None, Some("x")));
     assert_eq!(ids(&tabs[1]), both(Some("x"), None));
     assert!(shown.holds("x"));
     assert!(rusterm(vec![tab(None, Some("x"))]).holds("x"));
@@ -846,13 +861,16 @@ fn the_tab_that_leaves_forgets_both() {
 }
 
 #[test]
-fn a_tab_that_shows_it_takes_it_from_the_one_that_waits() {
+fn a_tab_that_waits_goes_on_when_another_one_shows_it() {
     let mut shown = rusterm(vec![tab(Some("x"), None), tab(None, Some("x"))]);
     shown.workspaces[0].sessions[0].live = Some(1);
-    assert!(shown.holds_elsewhere(1, "x"));
-    shown.claim_claude(1, "x", &|_| crate::stop_check::Seen::Runs(None));
-    assert_eq!(ids(&shown.workspaces[0].sessions[1]), both(None, None));
-    assert!(!shown.holds_elsewhere(1, "x"));
+    // With a shell or without one. The guard asks before each resume (#217).
+    for live in [None, Some(2)] {
+        shown.workspaces[0].sessions[1].live = live;
+        assert!(!shown.holds_elsewhere(1, "x"));
+        shown.claim_claude(1, "x", &|_| crate::stop_check::Seen::Runs(None));
+        assert_eq!(ids(&shown.workspaces[0].sessions[1]), both(None, Some("x")));
+    }
 }
 
 #[test]
@@ -1385,24 +1403,34 @@ fn the_report_of_the_move_counts_what_was_resumed_and_what_was_not() {
     let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
     let mut unknown = tab(Some("y"), None);
     unknown.session_name = Some("api-gateway".into());
-    let mut shown = rusterm(vec![tab(Some("x"), None), unknown, tab(None, None)]);
+    let mut failed = tab(Some("w"), None);
+    failed.path = Some("/tmp/rusterm-no-such-folder".into());
+    let mut shown = rusterm(vec![tab(Some("x"), None), unknown, tab(None, None), failed]);
     shown.holders_gone = Some(std::time::SystemTime::now() - Duration::from_secs(2));
-    shown.resume_every_tab(&sessions);
+    // The window makes its report while the first tabs start.
+    let report = crate::move_in::Report {
+        sign_in_again: true,
+        ..Default::default()
+    };
+    shown.start_every_tab(&sessions);
+    shown.arrive(&report, true, &sessions);
+    let at_first = shown.arrived.clone().unwrap();
+    assert_eq!((at_first.tabs, at_first.resumed), (4, 0));
+    let pending = std::mem::take(&mut shown.pending_resume);
+    shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
     let _ = started(&log, 1);
     let held = shown.workspaces[0].sessions[2].tab_id.clone();
     shown.workspaces[0].sessions[2].waiting_claude_session_id = Some("z".into());
     let state = crate::resume_notice::State::Elsewhere;
     let notice = crate::resume_notice::Notice::new("z", state, &Default::default(), None);
     shown.notices.insert(held, notice);
-    let report = crate::move_in::Report {
-        sign_in_again: true,
-        ..Default::default()
-    };
-    shown.arrive(&report, true);
+    // It follows what the tabs do.
+    shown.arrived = shown.newer_report(&sessions);
+    assert_eq!(shown.newer_report(&sessions), None);
     assert_eq!(
         shown.arrived,
         Some(crate::move_view::Arrived {
-            tabs: 3,
+            tabs: 4,
             resumed: 1,
             held: 1,
             unknown: vec!["api-gateway".into()],

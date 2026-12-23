@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use weave_desktop::Sender;
@@ -87,6 +88,8 @@ pub(crate) struct Start {
     number: u64,
     /// See [`Rusterm::holders_gone`].
     gone: Option<SystemTime>,
+    /// An earlier window has started the shell.
+    left: bool,
 }
 
 #[derive(Default)]
@@ -98,6 +101,8 @@ pub(crate) struct Starts {
     waiting: VecDeque<String>,
     group: Vec<String>,
     group_number: u64,
+    /// The group had its time while the window was about to end.
+    late: bool,
     gone: Option<SystemTime>,
 }
 
@@ -116,6 +121,12 @@ impl Session {
             && self.starting.is_none()
             && self.exit.is_none()
             && self.has_conversation()
+    }
+
+    /// A saved Claude tab without a shell, also when that is on its way: with
+    /// the tab its conversation would be lost.
+    pub(crate) fn is_still_to_resume(&self) -> bool {
+        self.live.is_none() && self.exit.is_none() && self.has_conversation()
     }
 
     /// A plain shell that nobody has asked for yet: a control command that
@@ -166,6 +177,7 @@ impl Rusterm {
             self.tab_mut(place).waiting_claude_session_id = None;
         }
         self.say_why_attached_tabs_wait(sessions);
+        self.resume_left_shells(sessions);
         let mut without_shell = Vec::new();
         for desk in &mut self.profiles {
             for tab in desk.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
@@ -190,6 +202,43 @@ impl Rusterm {
             .map(|tab| tab.tab_id.clone())
             .collect();
         self.starts.gone = self.holders_gone;
+    }
+
+    /// An earlier window can have ended between the shell of a tab and its
+    /// resume line. The line counts as input, so nothing was typed then.
+    fn resume_left_shells(&mut self, sessions: &Sessions) {
+        let mut left = Vec::new();
+        for (p, desk) in self.profiles.iter().enumerate() {
+            for (w, ws) in desk.workspaces.iter().enumerate() {
+                for (t, tab) in ws.sessions.iter().enumerate() {
+                    let live = tab.live.and_then(|id| sessions.live(id));
+                    let untouched = live.is_some_and(|live| {
+                        live.exit().is_none()
+                            && live.claude_session().is_none()
+                            && live.transport().user_input_seq() == 0
+                    });
+                    let waits = tab.resume_pending && tab.claude_session_id.is_some();
+                    if waits && !tab.reported && untouched && tab.has_conversation() {
+                        left.push(((p, w, t), tab.tab_id.clone()));
+                    }
+                }
+            }
+        }
+        for (place, tab_id) in left {
+            let number = self.starts.last + 1;
+            self.starts.last = number;
+            self.tab_mut(place).starting = Some(Starting {
+                number,
+                checked: false,
+            });
+            let start = Start {
+                tab_id,
+                number,
+                gone: None,
+                left: true,
+            };
+            self.check_and_resume(place, &start, sessions);
+        }
     }
 
     /// The notices of the attached tabs that wait for a conversation.
@@ -299,6 +348,7 @@ impl Rusterm {
             tab_id: tab_id.to_owned(),
             number,
             gone,
+            left: false,
         };
         if let Some(tx) = self.starts.tx.clone() {
             let of = start.clone();
@@ -346,7 +396,10 @@ impl Rusterm {
             }
             Told::GroupIsLate(number) => {
                 if number == self.starts.group_number {
-                    self.start_next_group(sessions);
+                    self.starts.late = true;
+                    if self.next_group_is_due(sessions) {
+                        self.start_next_group(sessions);
+                    }
                 }
             }
             Told::TextsAreLate => self.move_texts(sessions),
@@ -356,16 +409,25 @@ impl Rusterm {
 
     fn has_shell(&mut self, place: Place, started: Session, start: &Start, sessions: &Sessions) {
         let shown = self.is_shown(place);
-        let mut binding = self.profiles[place.0].profile.binding();
         let tab = self.tab_mut(place);
         apply_started_session(tab, started);
+        if let Some(live) = tab.live.and_then(|id| sessions.live(id)) {
+            live.set_visible(shown);
+        }
+        self.check_and_resume(place, start, sessions);
+    }
+
+    /// Asks whether the conversation of the tab is free, and types the resume
+    /// line into its shell then.
+    fn check_and_resume(&mut self, place: Place, start: &Start, sessions: &Sessions) {
+        let mut binding = self.profiles[place.0].profile.binding();
+        let tab = self.tab_mut(place);
         binding.auth_source = tab.auth_source;
         let live = tab.live.and_then(|id| Some((id, sessions.live(id)?)));
         let Some((id, live)) = live else {
             tab.starting = None;
             return;
         };
-        live.set_visible(shown);
         if !tab.has_conversation() {
             tab.starting = None;
             return;
@@ -392,6 +454,7 @@ impl Rusterm {
                 tab,
                 held,
                 gone: start.gone,
+                left: start.left.then(|| Arc::clone(live.transport())),
             },
         }]);
     }
@@ -439,12 +502,14 @@ impl Rusterm {
 
     /// Whether the next pinned tabs can start now.
     pub(crate) fn next_group_is_due(&self, sessions: &Sessions) -> bool {
-        !self.starts.waiting.is_empty()
-            && !self
-                .starts
-                .group
-                .iter()
-                .any(|tab| self.is_on_its_way(tab, sessions))
+        !self.quit_confirmed
+            && !self.starts.waiting.is_empty()
+            && (self.starts.late
+                || !self
+                    .starts
+                    .group
+                    .iter()
+                    .any(|tab| self.is_on_its_way(tab, sessions)))
     }
 
     /// Whether the tab holds the next group: it is pinned, and its Claude has
@@ -467,6 +532,7 @@ impl Rusterm {
     pub(crate) fn start_next_group(&mut self, sessions: &Sessions) {
         let gone = self.starts.gone;
         self.starts.group.clear();
+        self.starts.late = false;
         self.starts.group_number += 1;
         while self.starts.group.len() < GROUP {
             let Some(tab_id) = self.starts.waiting.pop_front() else {
@@ -521,5 +587,37 @@ impl Rusterm {
         let pending = std::mem::take(&mut self.pending_resume);
         self.resume_confirmed(resume_once::look(pending), sessions);
         self.settle_starts(sessions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resume_guard::tests::{open, rusterm, tab};
+
+    #[test]
+    fn a_group_that_was_late_while_the_window_ended_goes_on_when_it_stays() {
+        let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
+        let mut on_its_way = tab(Some("x"), None);
+        on_its_way.pinned = true;
+        on_its_way.starting = Some(Starting {
+            number: 1,
+            checked: false,
+        });
+        let mut shown = rusterm(vec![on_its_way, tab(Some("y"), None)]);
+        let tabs = &shown.workspaces[0].sessions;
+        let (first, next) = (tabs[0].tab_id.clone(), tabs[1].tab_id.clone());
+        shown.starts.group = vec![first];
+        shown.starts.waiting = VecDeque::from([next]);
+        let number = shown.starts.group_number;
+        shown.quit_confirmed = true;
+        shown.heard_of_start(Told::GroupIsLate(number), &sessions);
+        assert_eq!(shown.starts.waiting.len(), 1);
+        assert!(!shown.next_group_is_due(&sessions));
+        // The stop has failed, and the window stays.
+        shown.quit_confirmed = false;
+        assert!(shown.next_group_is_due(&sessions));
+        shown.start_next_group(&sessions);
+        assert_eq!(shown.starts.waiting.len(), 0);
     }
 }

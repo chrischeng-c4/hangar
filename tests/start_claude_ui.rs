@@ -314,6 +314,12 @@ exec cat >>'{log}'"#,
     thread::sleep(Duration::from_millis(600));
     window.draw();
     assert!(!window.has("inspector-resume-0"), "{}", window.texts());
+    // Its shell runs once it was shown (#217).
+    window.press("session-1");
+    window.wait("its terminal", |w| w.has("terminal-grid-1"));
+    window.press("session-0");
+    window.draw();
+    assert!(!window.has("inspector-resume-0"), "{}", window.texts());
     std::fs::write(&flag, "").unwrap();
     window.wait("the session again", |w| w.has("inspector-resume-0"));
 }
