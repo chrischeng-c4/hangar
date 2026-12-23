@@ -1093,6 +1093,47 @@ fn nothing_is_typed_into_a_tab_that_the_user_used_or_closed_while_it_waited() {
     assert_eq!(notice.state, crate::resume_notice::State::Free);
 }
 
+/// Its Claude was seen in the tab before the answer came (#217).
+#[test]
+fn a_conversation_that_runs_in_its_own_tab_by_now_stays_in_it() {
+    use crate::resume_once::Found;
+    let home = Home::new();
+    let (bin, _log) = fake_claude(&home);
+    home.said("x");
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let x = || "x".to_owned();
+    let found = [
+        Found::Free {
+            saved: x(),
+            end: x(),
+            waiting: None,
+        },
+        Found::Sent {
+            saved: x(),
+            end: x(),
+            waiting: None,
+            typed: false,
+        },
+        Found::Kept(x(), crate::resume_notice::State::Elsewhere),
+    ];
+    for (n, found) in found.into_iter().enumerate() {
+        let mut shown = rusterm(vec![tab(Some("x"), None)]);
+        shown.start_every_tab(&sessions);
+        let wait = shown.pending_resume.pop().unwrap();
+        let live = sessions.live(first(&shown).live.unwrap()).unwrap();
+        *live.claude_slot().lock().unwrap() = Some(ClaudeSessionInfo {
+            id: x(),
+            name: None,
+            resumed: None,
+        });
+        shown.resume_confirmed(vec![(wait, found)], &sessions);
+        assert_eq!(ids(first(&shown)), both(Some("x"), None), "{n}");
+        assert!(shown.notice(&first(&shown).tab_id).is_none(), "{n}");
+        assert!(first(&shown).starting.is_none(), "{n}");
+        assert_eq!(live.transport().user_input_seq(), 0, "{n}");
+    }
+}
+
 #[test]
 fn a_start_types_no_conversation_that_another_tab_resumes_just_now() {
     let home = Home::new();
