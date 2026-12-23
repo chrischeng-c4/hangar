@@ -99,6 +99,8 @@ This queue also corrects three faults that `main` has today:
 
 **The start of a shell** is asked for once too, or a second shell would run without a tab. When the connection ends before the answer, the shell is looked up in the list of `rustermd` by the id of its tab, and only when it is not there the request is sent once more. When there is no answer in time, it is not sent again: the caller hears of an error, or goes on waiting when it is not the thread of the window. The list is asked once and may take 2 s. In `src/sessions.rs` the start has three steps: `prepare_spawn` and `attach_spawned` belong to the thread of the window, and the request between them to any thread.
 
+A tab that has no shell yet and is shown, or starts with the window, takes these steps on three threads (#217): the window prepares the request, a thread `tab-start` waits for `rustermd`, and the window attaches the answer to the tab with this tab id. It gives up only when the window ends. See [restart-window.md](restart-window.md).
+
 Two rare cases are left:
 
 - After the time limit of 10 s the list is asked once. A shell that `rustermd` starts later than that runs without a tab until the next window attaches it. When the tab was closed and opened again, or started again, meanwhile, there are two shells with one tab id, and the next window can take the late, unused one. So a caller that waits on a thread of its own does not give up while the window runs.

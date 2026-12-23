@@ -349,10 +349,12 @@ pub(crate) fn close_workspace_confirm(
     let theme = theme();
     let active = workspace.active_count();
     let noun = if active == 1 { "session" } else { "sessions" };
-    let message = format!(
-        "Close workspace \"{}\" and stop {active} active {noun}?",
-        workspace.name
-    );
+    let name = &workspace.name;
+    let message = match active {
+        // Only tabs that have not started, and nothing stops.
+        0 => format!("Close workspace \"{name}\"?"),
+        _ => format!("Close workspace \"{name}\" and stop {active} active {noun}?"),
+    };
     let cancel = || {
         let ui = ui.clone();
         action(move || crate::cancel_close_workspace(state, &ui))
@@ -393,6 +395,18 @@ struct QuickTabRow {
     open: bool,
     path: PathBuf,
     existing_session_id: Option<SessionId>,
+    /// A saved Claude tab there that starts when it is shown.
+    not_started: Option<String>,
+}
+
+impl QuickTabRow {
+    /// The tab that the row shows, if it has one.
+    fn with_tabs(mut self, live: &[SessionId], not_started: &[String]) -> Self {
+        self.open = !live.is_empty() || !not_started.is_empty();
+        self.existing_session_id = live.first().copied();
+        self.not_started = not_started.first().cloned();
+        self
+    }
 }
 
 /// The `⌘⌥T` Quick Tab Picker dialog.
@@ -411,23 +425,31 @@ pub(crate) fn quick_tab_picker(
     let mut items = Vec::new();
     let supporting = match picker.discovery.kind.as_str() {
         "group" => {
-            items.push(QuickTabRow {
-                label: format!("Root ({})", picker.workspace_name),
-                icon: MaterialSymbol::FolderOpen,
-                branch: None,
-                open: !picker.root_open_session_ids.is_empty(),
-                path: picker.discovery.root.clone(),
-                existing_session_id: picker.root_open_session_ids.first().copied(),
-            });
+            items.push(
+                QuickTabRow {
+                    label: format!("Root ({})", picker.workspace_name),
+                    icon: MaterialSymbol::FolderOpen,
+                    branch: None,
+                    open: false,
+                    path: picker.discovery.root.clone(),
+                    existing_session_id: None,
+                    not_started: None,
+                }
+                .with_tabs(&picker.root_open_session_ids, &picker.root_not_started),
+            );
             for repo in &picker.discovery.repos {
-                items.push(QuickTabRow {
-                    label: repo.name.clone(),
-                    icon: MaterialSymbol::Folder,
-                    branch: repo.branch.clone(),
-                    open: !repo.open_session_ids.is_empty(),
-                    path: repo.path.clone(),
-                    existing_session_id: repo.open_session_ids.first().copied(),
-                });
+                items.push(
+                    QuickTabRow {
+                        label: repo.name.clone(),
+                        icon: MaterialSymbol::Folder,
+                        branch: repo.branch.clone(),
+                        open: false,
+                        path: repo.path.clone(),
+                        existing_session_id: None,
+                        not_started: None,
+                    }
+                    .with_tabs(&repo.open_session_ids, &repo.not_started_tab_ids),
+                );
             }
             "Select a repository to open or focus a tab."
         }
@@ -438,18 +460,22 @@ pub(crate) fn quick_tab_picker(
                 } else {
                     wt.name.clone()
                 };
-                items.push(QuickTabRow {
-                    label,
-                    icon: if wt.is_main {
-                        MaterialSymbol::Folder
-                    } else {
-                        MaterialSymbol::CallSplit
-                    },
-                    branch: wt.branch.clone(),
-                    open: !wt.open_session_ids.is_empty(),
-                    path: wt.path.clone(),
-                    existing_session_id: wt.open_session_ids.first().copied(),
-                });
+                items.push(
+                    QuickTabRow {
+                        label,
+                        icon: if wt.is_main {
+                            MaterialSymbol::Folder
+                        } else {
+                            MaterialSymbol::CallSplit
+                        },
+                        branch: wt.branch.clone(),
+                        open: false,
+                        path: wt.path.clone(),
+                        existing_session_id: None,
+                        not_started: None,
+                    }
+                    .with_tabs(&wt.open_session_ids, &wt.not_started_tab_ids),
+                );
             }
             "Select a worktree or create a new sibling worktree."
         }
@@ -462,9 +488,11 @@ pub(crate) fn quick_tab_picker(
                 label: folder_label,
                 icon: MaterialSymbol::Folder,
                 branch: None,
-                open: !picker.root_open_session_ids.is_empty(),
+                open: !picker.root_open_session_ids.is_empty()
+                    || !picker.root_not_started.is_empty(),
                 path: picker.discovery.root.clone(),
                 existing_session_id: None,
+                not_started: None,
             });
             "Open a new tab in this workspace folder."
         }
@@ -506,7 +534,7 @@ pub(crate) fn quick_tab_picker(
 
         let ui = ui.clone();
         let path = item.path;
-        let existing = item.existing_session_id;
+        let existing = (item.existing_session_id, item.not_started);
         let row = Node::new(Role::Button, &item.label)
             .id(format!("quick-tab-row-{index}"))
             .styled(style);
@@ -514,7 +542,7 @@ pub(crate) fn quick_tab_picker(
             .children(children)
             .cursor(CursorStyle::Pointer)
             .on_press(action(move || {
-                crate::pick_quick_tab_target(state, &ui, path.clone(), existing)
+                crate::pick_quick_tab_target(state, &ui, path.clone(), &existing)
             }))
     });
 
@@ -612,7 +640,7 @@ pub(crate) fn quick_tab_picker(
         let ui = ui.clone();
         let root = picker.discovery.root.clone();
         let open_root =
-            action(move || crate::pick_quick_tab_target(state, &ui, root.clone(), None));
+            action(move || crate::pick_quick_tab_target(state, &ui, root.clone(), &(None, None)));
         (("Open tab", open_root), Some(("Cancel", close())))
     } else {
         (("Close", close()), None)

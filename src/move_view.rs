@@ -22,6 +22,7 @@ use crate::move_in::{
 use crate::names::{Names, CLI, OLD};
 use crate::old_install::runs_in_old_tab;
 use crate::old_rush::{Import, OldRush};
+use crate::sessions::Sessions;
 use crate::view::{group, inline, medium, pad, spacer, text, type_style, V};
 
 /// How often a screen that waits for something outside looks again.
@@ -412,11 +413,11 @@ pub(crate) fn take_ended() -> Option<std::time::SystemTime> {
 }
 
 /// Gives the window its report, once its tabs are open.
-pub(crate) fn arrive(rusterm: &mut crate::Rusterm) {
+pub(crate) fn arrive(rusterm: &mut crate::Rusterm, sessions: &Sessions) {
     ARRIVAL.with_borrow(|mover| {
         if let Some(mover) = mover {
             let (report, statistics_lost) = mover.report();
-            rusterm.arrive(&report, statistics_lost);
+            rusterm.arrive(&report, statistics_lost, sessions);
         }
     });
 }
@@ -431,15 +432,34 @@ pub(crate) fn report_was_seen() {
 }
 
 impl crate::Rusterm {
-    /// What became of the tabs of the move, once they were opened.
-    pub(crate) fn arrive(&mut self, report: &Report, statistics_lost: bool) {
-        use crate::resume_guard::Why;
+    /// What became of the tabs of the move so far.
+    pub(crate) fn arrive(&mut self, report: &Report, statistics_lost: bool, sessions: &Sessions) {
         let mut arrived = Arrived {
             sign_in_again: report.sign_in_again,
             statistics_lost,
             unmerged: report.unmerged.clone(),
             ..Arrived::default()
         };
+        self.count_arrived(&mut arrived, sessions);
+        self.arrived = Some(arrived);
+    }
+
+    /// The report, when the tabs have done something since: they start while
+    /// it is shown.
+    pub(crate) fn newer_report(&self, sessions: &Sessions) -> Option<Arrived> {
+        let old = self.arrived.as_ref()?;
+        let mut now = Arrived {
+            sign_in_again: old.sign_in_again,
+            statistics_lost: old.statistics_lost,
+            unmerged: old.unmerged.clone(),
+            ..Arrived::default()
+        };
+        self.count_arrived(&mut now, sessions);
+        (now != *old).then_some(now)
+    }
+
+    fn count_arrived(&self, arrived: &mut Arrived, sessions: &Sessions) {
+        use crate::resume_guard::Why;
         for tab in self
             .profiles
             .iter()
@@ -451,12 +471,14 @@ impl crate::Rusterm {
                 Some((_, Why::Held)) => arrived.held += 1,
                 Some((_, Why::Unknown)) => arrived.unknown.push(tab.display_name().to_owned()),
                 None => {
+                    let checked = tab.starting.is_none_or(|start| start.checked);
+                    // A shell that failed has a number too.
+                    let runs = tab.live.is_some_and(|id| sessions.live(id).is_some());
                     arrived.resumed +=
-                        usize::from(tab.live.is_some() && tab.claude_session_id.is_some());
+                        usize::from(runs && checked && tab.claude_session_id.is_some());
                 }
             }
         }
-        self.arrived = Some(arrived);
     }
 }
 

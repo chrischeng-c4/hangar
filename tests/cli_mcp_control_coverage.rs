@@ -355,7 +355,27 @@ fn cli_parses_all_subcommands_flags_equals_forms_and_errors() {
     assert!(parse_err(&["tab", "focus"], None).contains("missing required"));
     assert!(parse_err(&["tab", "focus", "--bad"], None).contains("unknown flag"));
     assert!(parse_err(&["tab", "focus", "1", "2"], None).contains("unexpected argument"));
-    assert!(parse_err(&["tab", "focus", "abc"], None).contains("invalid session id"));
+    assert!(parse_err(&["tab", "focus", "7.5"], None).contains("invalid session id"));
+    assert!(parse_err(&["tab", "focus", " "], None).contains("invalid session id"));
+    // A tab that has not started has no number, so a name names it (#217).
+    for verb in ["focus", "close", "pin", "unpin", "status", "read"] {
+        let Command::Rpc(call) = parse_ok(&["tab", verb, "docs-site"], Some("home")) else {
+            panic!("{verb}");
+        };
+        assert_eq!(call.params["target"], "docs-site", "{verb}");
+        assert_eq!(call.params["caller_workspace"], "home", "{verb}");
+        assert!(call.params.get("session_id").is_none(), "{verb}");
+    }
+    for args in [
+        &["tab", "move", "docs-site", "--left"][..],
+        &["tab", "send", "docs-site", "hello"],
+    ] {
+        let Command::Rpc(call) = parse_ok(args, None) else {
+            panic!("{args:?}");
+        };
+        assert_eq!(call.params["target"], "docs-site");
+        assert!(call.params.get("caller_workspace").is_none());
+    }
 
     // tab close
     assert!(matches!(
