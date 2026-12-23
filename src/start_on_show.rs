@@ -541,3 +541,35 @@ impl Rusterm {
         self.settle_starts(sessions);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resume_guard::tests::{open, rusterm, tab};
+
+    #[test]
+    fn a_group_that_was_late_while_the_window_ended_goes_on_when_it_stays() {
+        let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
+        let mut on_its_way = tab(Some("x"), None);
+        on_its_way.pinned = true;
+        on_its_way.starting = Some(Starting {
+            number: 1,
+            checked: false,
+        });
+        let mut shown = rusterm(vec![on_its_way, tab(Some("y"), None)]);
+        let tabs = &shown.workspaces[0].sessions;
+        let (first, next) = (tabs[0].tab_id.clone(), tabs[1].tab_id.clone());
+        shown.starts.group = vec![first];
+        shown.starts.waiting = VecDeque::from([next]);
+        let number = shown.starts.group_number;
+        shown.quit_confirmed = true;
+        shown.heard_of_start(Told::GroupIsLate(number), &sessions);
+        assert_eq!(shown.starts.waiting.len(), 1);
+        assert!(!shown.next_group_is_due(&sessions));
+        // The stop has failed, and the window stays.
+        shown.quit_confirmed = false;
+        assert!(shown.next_group_is_due(&sessions));
+        shown.start_next_group(&sessions);
+        assert_eq!(shown.starts.waiting.len(), 0);
+    }
+}

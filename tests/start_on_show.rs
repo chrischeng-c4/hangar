@@ -151,7 +151,8 @@ impl Desk {
     /// What runs in each tab.
     fn script(&self) -> String {
         format!(
-            r#"D='{}'; T="$RUSTERM_TAB_ID"; echo up >> "$D/up.$T"; echo hello
+            r#"D='{}'; T="$RUSTERM_TAB_ID"; echo up >> "$D/up.$T"
+            printf 'hello\r\n$ \033]133;B\007\033[?2004h'
             read line; echo "$line" >> "$D/typed.$T"
             while [ -e "$D/hold" ]; do sleep 0.2; done
             printf '\033]7501;state=idle:app=claude-code\033\\'
@@ -220,6 +221,18 @@ impl Desk {
             .iter()
             .flat_map(|(tab, ups)| ups.lines().map(move |_| number(tab)));
         each.collect()
+    }
+
+    /// Without a window.
+    fn wait_for_shells(&self, tabs: impl Into<Vec<usize>>) {
+        let tabs = tabs.into();
+        let deadline = Instant::now() + PATIENCE;
+        while self.started() != tabs {
+            assert!(Instant::now() < deadline, "{:?}", self.started());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The prompt follows the note.
+        std::thread::sleep(Duration::from_millis(500));
     }
 
     fn typed(&self, n: usize) -> String {
@@ -969,6 +982,54 @@ fn a_workspace_with_tabs_that_have_not_started_is_not_closed_without_a_question(
     assert_eq!(tabs(&desk.quit()).len(), 2);
 }
 
+#[test]
+fn a_tab_that_is_starting_counts_when_its_workspace_is_closed() {
+    let state = saved(vec![
+        workspace("one", 1, vec![claude(0), claude(1)]),
+        workspace("two", 0, vec![claude(2)]),
+    ]);
+    let mut desk = Desk::open(&state);
+    desk.wait("the resume", |d| d.typed(1) == Desk::resumed(1));
+    desk.draw_for(A_WHILE);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.press("session-0");
+    desk.press("close-workspace");
+    assert!(desk.has("close-workspace-dialog"));
+    desk.press("close-workspace-dialog-cancel");
+    desk.daemon.release();
+}
+
+#[test]
+fn a_tab_that_waits_for_a_conversation_waits_as_long_as_another_tab_has_it() {
+    let mut waits = claude(1);
+    waits.as_object_mut().unwrap().remove("claude_session_id");
+    waits["waiting_claude_session_id"] = json!(conversation(0));
+    let mut desk = Desk::open(&saved(vec![workspace("home", 0, vec![claude(0), waits])]));
+    let still_waits = |state: &Value| {
+        let tab = &tabs(state)[1];
+        assert_eq!(tab["waiting_claude_session_id"], json!(conversation(0)));
+        assert_eq!(tab["session_name"], "tab-1");
+    };
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    // Shown while the other one runs.
+    desk.press("session-1");
+    desk.wait("the notice", |d| d.has("resume-notice"));
+    assert_eq!(desk.typed(1), "");
+    still_waits(&desk.quit());
+    // And the next window.
+    desk.start_window();
+    desk.draw_for(A_WHILE);
+    still_waits(&desk.quit());
+    desk.start_window();
+    desk.call("tab.close", json!({ "session_id": tab_id(0) }))
+        .unwrap();
+    desk.draw_for(A_WHILE);
+    let state = desk.quit();
+    let left = &tabs(&state)[0];
+    assert_eq!(left["waiting_claude_session_id"], json!(conversation(0)));
+}
+
 /// A shell of the tab `n` that an earlier window has left.
 fn left_shell(desk: &Desk, n: usize) -> u64 {
     let options = sh(&desk.script()).env("RUSTERM_TAB_ID", tab_id(n));
@@ -979,8 +1040,8 @@ fn left_shell(desk: &Desk, n: usize) -> u64 {
 
 #[test]
 fn a_shell_that_an_earlier_window_left_before_the_resume_line_gets_it() {
-    let mut state = one_workspace(4, 0);
-    for n in 0..3 {
+    let mut state = one_workspace(5, 0);
+    for n in 0..4 {
         state["workspaces"][0]["tabs"][n]["resume_pending"] = json!(true);
     }
     let mut desk = Desk::new(&state).hold();
@@ -989,10 +1050,15 @@ fn a_shell_that_an_earlier_window_left_before_the_resume_line_gets_it() {
     let used = left_shell(&desk, 1);
     let direct = DaemonClient::connect(&desk.daemon.direct).unwrap();
     direct.write_user(used, b"ls\r").unwrap();
+    // `tab send` left a text in this one. It does not count as input.
+    let sent = left_shell(&desk, 2);
+    desk.wait_for_shells([0, 1, 2]);
+    direct.send_control_input(sent, "make", false).unwrap();
     desk.start_window();
     desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
-    desk.only([0, 1, 3]);
+    desk.only([0, 1, 2, 4]);
     assert_eq!(desk.typed(1), "ls\n");
+    assert_eq!(desk.typed(2), "");
     // Its Claude has not reported yet: another window does not type it again.
     desk.quit();
     desk.start_window();
