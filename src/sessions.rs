@@ -2,7 +2,7 @@
 
 use crate::names::{CLI, DAEMON};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +27,7 @@ use crate::discover;
 use crate::later::{OnWindow, Waiting};
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest};
+use crate::quick_tabs::Look;
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
 use crate::tab_id;
@@ -233,6 +234,8 @@ pub(crate) struct Sessions {
     claude_scan: Option<Arc<ScanLoop>>,
     /// The tabs of which nothing was known at their last sync.
     claude_unread: RefCell<HashSet<SessionId>>,
+    /// What was last read of each workspace, for the tab picker.
+    pub(crate) looked: RefCell<HashMap<u64, Look>>,
     /// How a thread gets something done in the window.
     way_back: RefCell<Option<Sender<OnWindow>>>,
     /// What goes on when a tab has its shell, in the order it began to wait.
@@ -473,6 +476,7 @@ impl Sessions {
             auto_nudge_notices,
             claude_scan,
             claude_unread: RefCell::default(),
+            looked: RefCell::default(),
             way_back: RefCell::default(),
             waiting: RefCell::default(),
         }

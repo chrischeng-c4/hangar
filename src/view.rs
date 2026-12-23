@@ -335,7 +335,7 @@ fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         return crate::dialog::workspace_dialog(form, app.window, state, ui);
     }
     if let Some(picker) = app.quick_tab_picker.as_ref() {
-        return crate::dialog::quick_tab_picker(picker, app.window, state, ui);
+        return crate::dialog::quick_tab_picker(picker, app, state, ui);
     }
     if let Some(index) = app.close_confirm {
         let workspace = app.workspaces.get(index)?;

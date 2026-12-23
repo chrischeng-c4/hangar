@@ -41,6 +41,10 @@ mod input;
 mod input_box;
 mod later;
 use later::Reply;
+use quick_tabs::{
+    close_quick_tab_picker, create_quick_tab_worktree, open_quick_tab_picker,
+    pick_quick_tab_target, QuickTabPicker,
+};
 mod inspector;
 #[cfg(test)]
 mod inspector_tests;
@@ -66,6 +70,7 @@ pub mod peer;
 mod picker;
 mod profile_view;
 pub mod profiles;
+pub(crate) mod quick_tabs;
 pub mod redraws;
 mod restart;
 mod restart_claude;
@@ -1107,19 +1112,6 @@ pub(crate) struct TabContextMenu {
 pub(crate) struct WorkspaceContextMenu {
     pub index: usize,
     pub position: (f32, f32),
-}
-
-/// State of the `⌘⌥T` Quick Tab Picker dialog while it is open.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct QuickTabPicker {
-    pub workspace_index: usize,
-    pub workspace_name: String,
-    pub discovery: discover::Discovery,
-    pub root_open_session_ids: Vec<SessionId>,
-    /// The saved Claude tabs there that have not started, by tab id.
-    pub root_not_started: Vec<String>,
-    pub new_worktree_name: String,
-    pub error: Option<String>,
 }
 
 /// Snapshot of a recently closed tab kept for `⌘⇧T` / `tab.reopen`.
@@ -3297,6 +3289,17 @@ fn window(
         });
         let (back, came_back) = cx.channel::<later::OnWindow>();
         sessions.set_way_back(back);
+        // Each workspace is read once when it is first shown, so that the tab
+        // picker has something at once.
+        let looking_sessions = Rc::clone(&sessions);
+        let asked_looks = RefCell::new(std::collections::HashSet::new());
+        effect(move || {
+            let shown = state.with(|h| h.current().map(|w| w.key.number()));
+            if shown.is_some_and(|key| asked_looks.borrow_mut().insert(key)) {
+                let ui = Some(Rc::clone(&looking_sessions));
+                quick_tabs::read_workspace((state, set_state), &ui);
+            }
+        });
         let back_sessions = Rc::clone(&sessions);
         cx.receive(came_back, move |then| {
             redraws::arrived("control command");
@@ -4347,170 +4350,6 @@ fn open_tab_as((state, set_state): Shared, ui: &Ui, source: Option<AuthSource>) 
         let session = new_session(&ui, folder, ws_name.as_deref(), binding);
         show(set_state, &ui, |rusterm| rusterm.open_session(session));
     })
-}
-
-/// Opens the `⌘⌥T` Quick Tab Picker for the currently selected workspace.
-pub(crate) fn open_quick_tab_picker((state, set_state): Shared, ui: &Ui) -> Action {
-    let ui = ui.clone();
-    action(move || {
-        let info = state.with(|rusterm| {
-            let ws = rusterm.current()?;
-            let root = ws
-                .folder
-                .clone()
-                .or_else(|| ui.as_ref().and_then(|s| s.home()).map(Path::to_path_buf))
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-            let open_paths: Vec<_> = open_paths(ws, ui.as_deref())
-                .into_iter()
-                .map(|(id, path)| (id, canonical_or_self(&path)))
-                .collect();
-            Some((rusterm.selected, ws.name.clone(), root, open_paths))
-        });
-        let Some((workspace_index, workspace_name, root, open_paths)) = info else {
-            return;
-        };
-        let mut discovery = discover::discover_workspace(&root);
-        enrich_discovery(&mut discovery, &open_paths);
-        let root_canon = canonical_or_self(&discovery.root);
-        let (root_open_session_ids, root_not_started) =
-            tabs_in(&open_paths, |path| *path == root_canon);
-        set_state.update(|rusterm| {
-            rusterm.tab_list = false;
-            rusterm.quick_tab_picker = Some(QuickTabPicker {
-                workspace_index,
-                workspace_name,
-                discovery,
-                root_open_session_ids,
-                root_not_started,
-                new_worktree_name: String::new(),
-                error: None,
-            });
-        });
-    })
-}
-
-/// Closes the Quick Tab Picker and returns focus to the active terminal.
-pub(crate) fn close_quick_tab_picker((_, set_state): Shared, ui: &Ui) {
-    let mut shown = None;
-    set_state.update(|rusterm| {
-        rusterm.quick_tab_picker = None;
-        shown = rusterm.shown_live();
-    });
-    if let Some(sessions) = ui {
-        sessions.focus(shown);
-    }
-}
-
-/// Picks an entry in the Quick Tab Picker: focuses the `existing` tab, by its
-/// number or its tab id, if it is still present in that workspace, otherwise
-/// opens a new tab in `target`.
-pub(crate) fn pick_quick_tab_target(
-    (state, set_state): Shared,
-    ui: &Ui,
-    target: PathBuf,
-    (number, tab_id): &(Option<SessionId>, Option<String>),
-) {
-    let context = state.with(|rusterm| {
-        let picker = rusterm.quick_tab_picker.as_ref()?;
-        let ws_idx = if picker.workspace_index < rusterm.workspaces.len() {
-            picker.workspace_index
-        } else {
-            rusterm.selected
-        };
-        let ws = rusterm.workspaces.get(ws_idx)?;
-        let existing_tab = ws.sessions.iter().position(|s| match number {
-            Some(_) => s.live == *number,
-            None => Some(&s.tab_id) == tab_id.as_ref(),
-        });
-        Some((ws_idx, ws.name.clone(), existing_tab))
-    });
-    let Some((ws_idx, ws_name, existing_tab)) = context else {
-        close_quick_tab_picker((state, set_state), ui);
-        return;
-    };
-    if let Some(tab_idx) = existing_tab {
-        show(set_state, ui, |rusterm| {
-            rusterm.quick_tab_picker = None;
-            rusterm.select_workspace(ws_idx);
-            rusterm.select_session(tab_idx);
-        });
-    } else {
-        let session = new_session(
-            ui,
-            Some(target),
-            Some(&ws_name),
-            state.with(|h| h.profile.binding()),
-        );
-        show(set_state, ui, |rusterm| {
-            rusterm.quick_tab_picker = None;
-            rusterm.select_workspace(ws_idx);
-            rusterm.open_session(session);
-        });
-    }
-}
-
-/// Creates a sibling git worktree from the Quick Tab Picker's "New worktree"
-/// input and opens a new tab in it.
-pub(crate) fn create_quick_tab_worktree((state, set_state): Shared, ui: &Ui) {
-    let info = state.with(|rusterm| {
-        let picker = rusterm.quick_tab_picker.as_ref()?;
-        let ws_idx = if picker.workspace_index < rusterm.workspaces.len() {
-            picker.workspace_index
-        } else {
-            rusterm.selected
-        };
-        let ws_name = rusterm
-            .workspaces
-            .get(ws_idx)
-            .map(|w| w.name.clone())
-            .unwrap_or_else(|| picker.workspace_name.clone());
-        Some((
-            ws_idx,
-            ws_name,
-            picker.discovery.root.clone(),
-            picker.new_worktree_name.clone(),
-        ))
-    });
-    let Some((ws_idx, ws_name, root, raw_name)) = info else {
-        return;
-    };
-    let name = raw_name.trim().to_owned();
-    if name.is_empty() {
-        set_state.update(|rusterm| {
-            if let Some(picker) = &mut rusterm.quick_tab_picker {
-                picker.error = Some("Worktree name must not be empty".to_owned());
-            }
-        });
-        return;
-    }
-    match discover::ensure_worktree(
-        &root,
-        &name,
-        None,
-        None,
-        state.with(|h| h.workspaces[ws_idx].worktree_layout),
-    ) {
-        Ok(wt_path) => {
-            let session = new_session(
-                ui,
-                Some(wt_path),
-                Some(&ws_name),
-                state.with(|h| h.profile.binding()),
-            );
-            show(set_state, ui, |rusterm| {
-                rusterm.quick_tab_picker = None;
-                rusterm.select_workspace(ws_idx);
-                rusterm.open_session(session);
-            });
-        }
-        Err(err) => {
-            set_state.update(|rusterm| {
-                if let Some(picker) = &mut rusterm.quick_tab_picker {
-                    picker.error = Some(err);
-                }
-            });
-        }
-    }
 }
 
 /// Captures the latest live folder, branch, status, and Claude Code session

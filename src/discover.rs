@@ -243,20 +243,22 @@ pub fn worktree_target(
 ) -> Result<(PathBuf, PathBuf), String> {
     validate_worktree_name(name)?;
     let base_repo = main_checkout(repo_root)?;
-    let parent = base_repo
-        .parent()
-        .ok_or_else(|| format!("repository {} has no parent directory", base_repo.display()))?;
-    let repo_name = base_repo
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid repository directory name: {}", base_repo.display()))?;
+    let place = worktree_place(&base_repo, name, layout)
+        .ok_or_else(|| format!("invalid repository directory: {}", base_repo.display()))?;
+    Ok((base_repo, place))
+}
 
+/// Where the worktree `name` of the main checkout `main` goes. It does not look
+/// at the disk, so the thread of the window can ask.
+pub(crate) fn worktree_place(main: &Path, name: &str, layout: WorktreeLayout) -> Option<PathBuf> {
+    validate_worktree_name(name).ok()?;
+    let parent = main.parent()?;
+    let repo_name = main.file_name()?.to_str().filter(|s| !s.is_empty())?;
     let root = match layout {
         WorktreeLayout::Grouped => parent.join(format!("{repo_name}-wt")),
         WorktreeLayout::Alongside => parent.to_owned(),
     };
-    Ok((base_repo, root.join(name)))
+    Some(root.join(name))
 }
 
 pub fn ensure_sibling_worktree(
