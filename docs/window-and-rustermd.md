@@ -160,6 +160,70 @@ It opens at once, with its text field and what the window knows: the last result
 
 While a worktree is made, a second Enter does nothing. Escape closes the picker, git goes on, and no tab opens after that.
 
+## New tabs by mouse and key (part 4, B2: a plan, no code yet)
+
+This is what is left of #174 after B1. It builds on the state "starting" of [#217](restart-window.md#resume-a-tab-when-it-is-first-shown-217), so it comes after #254. Whether 0.8.1 waits for it is open.
+
+### What still stops the window
+
+These are the limits in the code, for a `rustermd` or a disk that does not answer, and not measured times. With a `rustermd` that answers at once none of them is noticed.
+
+| What the user does | Request | Stops the window for at most | Without B2 the user notices |
+|---|---|---|---|
+| New tab (⌘T, `+`, with another sign-in), a tab picked in the tab picker | `spawn_session` | about 12 s: 10 s for the shell, 2 s for the list | Nothing moves in any tab; then the tab is there, or says why its shell did not start |
+| Closing the last tab of a workspace with ⌘W | `spawn_session` | about 12 s | The same; the old tab stays in view meanwhile |
+| New workspace, "Create" | `spawn_session` | about 12 s | The dialog hangs |
+| ⌘⇧T when the shell of the tab has ended | `spawn_session` | about 12 s | As a new tab. A tab closed less than 60 s ago has its shell still and does not wait |
+| Start again, Try again | `spawn_session` | about 12 s | As a new tab. After #254, Try again in a saved Claude tab does not wait |
+| The end of a private sign-in tab that was the last one of its workspace | `spawn_session` | about 12 s | Rare |
+| Telemetry panel: open and close (also with Esc), gate, debug, reset | `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | about 20 s for each press: 10 s, and once more on a new connection | The panel opens or closes late |
+| Removing a profile | `pipeline` (`CheckIdle`) | 10 s; it is not sent again | The dialog hangs |
+| `workspace list` and the other `workspace` commands that answer with a workspace | none; `workspace_kind` reads the folder | no limit, as long as the disk needs | The window hangs when a folder is on a disk that does not answer, such as a network drive |
+| Workspace settings, while they are open | none; `worktree_preview` reads the folder each time the dialog is drawn | no limit | The same |
+
+**Stop all does not belong here any more.** With `rustermd` it runs on a thread, and the dialog says that it can take up to 30 seconds. Only a window with shells of its own waits for them.
+
+**The worst case for the keys** is not the wait. macOS keeps the keys that are typed meanwhile, and the window takes them after the new tab has the focus (from the code, not tried in the app). B2 must not be worse than that: when the tab appears at once, the keys have to be kept until its shell runs.
+
+### Two steps
+
+**B2a: the small ones.** Nothing new is seen.
+
+- Telemetry: one background thread that sends in order. For open, gate and debug of one tab only the newest value counts; a reset is never left out and never moves before or behind another change.
+- Removing a profile: a worker asks, and the window removes the profile in a third step. It looks at the profile again then: a tab can have been opened. A second press does nothing meanwhile.
+- `kind` in the answers of the `workspace` commands is read by the worker of B1. The path in the workspace settings comes from the last look at the folder, as in the tab picker, and is missing until there is one.
+
+**B2b: the tabs.** The tab is there at once with `starting`, and `Sessions::start_off_thread` asks for its shell.
+
+| Topic | Plan |
+|---|---|
+| What is shown | `Starting this tab…`, as #217 shows for a plain shell while it is asked for |
+| Keys | A new tab, a plain shell and a tab that is started again keep them. A tab that resumes a conversation drops them, as approved for #217: a key before the resume line would stop the resume |
+| How they are kept | In order with pastes, for each tab, and at most as much as the queue of a tab takes. They are made into bytes when the shell runs and not before: whether a paste needs brackets is known only then |
+| Input method | The field that takes the keys must be the same one before and after the shell is there. Today its name has the session number, which a tab that starts does not have. Otherwise Chinese text that is being composed would be lost. This is the part with the most risk |
+| Several ⌘T at once | One tab for each press, in that order. The keys belong to the tab that is in view when they are typed |
+| ⌘W while it starts | The tab closes, its keys are dropped, and `close_unused` closes the shell when it arrives |
+| The shell does not start | The tab says why, as today. The keys are dropped and are not typed after Try again |
+| Closing the last tab | The new tab is there at once, starting |
+| New workspace | The dialog closes at once, and the workspace has a tab that starts |
+| ⌘⇧T | With a conversation as #217 does it, without one as a new tab |
+| Commands | `tab list` says `starting`. `tab send` and `tab read` wait for the shell that is on its way and do not start a second one |
+| Quit while it starts | The shell runs in `rustermd` with the id of its tab, and the next window attaches it. The keys are lost |
+
+**Tests**, with a `rustermd` that takes 2 s: each row of the first table answers in less than 100 ms, and the window thread made no request. Keys, a paste and Enter right after ⌘T arrive once and in order, and in no other tab. Text is composed while the shell arrives. ⌘W, ⌘⇧T and Start again while it starts leave one shell for each tab. A held telemetry switch: the newest value arrives, and the reset is in its place.
+
+### Size
+
+| Step | Files | Size | Design step |
+|---|---|---|---|
+| B2a | `sessions.rs`, `lib.rs`, `profile_view.rs`, `dialog.rs` | Small. One pull request, independent of #254 | No |
+| B2b | `start_on_show.rs`, `sessions.rs`, `lib.rs`, `view.rs`, `tab_input.rs` | Middle, smaller than #254 or B1, because the state and the start on a thread are there. The field for the keys is the unknown part, so it is tried first | To decide, see below |
+
+### To decide by the user
+
+1. **Does 0.8.1 wait for B2?** Proposal: no, unless the trial shows a hang at ⌘T. B1 and #254 remove the starts that came many at a time, from agents and at the start of the app. What is left is one wait for one press, and only when `rustermd` is late. B2a can go into 0.8.1 by itself.
+2. **`Starting this tab…` for a new tab.** When the shell comes at once, the text would only flash. Proposal: an empty terminal for the first moments and the text after that. This is a change to the approved design, so it needs an artboard.
+
 ## Every call from the window thread to rustermd or git
 
 | Call | Where it comes from | New way | Part |
@@ -184,7 +248,7 @@ While a worktree is made, a second Enter does nothing. Escape closes the picker,
 | `save_layout`, `set_auto_nudge` | every change of tab, every change of the status of an agent | a background thread for each, only the newest value | 1 |
 | `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4 |
 | `pipeline` (`CheckIdle`) | removing a profile | worker | 4 |
-| `shutdown` | Stop all | worker | 4 |
+| `shutdown` | Stop all | in the background already; a window without `rustermd` ends its own shells itself | – |
 | `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
 | `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
 
