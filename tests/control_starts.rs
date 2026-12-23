@@ -6,15 +6,12 @@ mod support;
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rusterm::daemon_client::requests_of_this_thread;
 use serde_json::{json, Value};
+use support::folder::Folder;
 use support::slow_app::{command, prompt, App, Asked};
 use support::slow_daemon::Cut;
 use support::PATIENCE;
@@ -23,51 +20,6 @@ use surface_platform::Clipboard;
 const LATE: Duration = Duration::from_secs(2);
 /// Longer than any test waits.
 const HELD: Duration = Duration::from_secs(60);
-
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rt-starts-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(fs::canonicalize(path).unwrap())
-    }
-
-    fn sub(&self, name: &str) -> String {
-        let path = self.0.join(name);
-        fs::create_dir_all(&path).unwrap();
-        path.to_str().unwrap().to_owned()
-    }
-
-    /// A repository whose `git worktree add` needs `seconds` at its end.
-    fn repo(&self, seconds: u32) -> String {
-        let repo = self.sub("repo");
-        let git = |args: &[&str]| {
-            let mut git = Command::new("git");
-            git.arg("-C").arg(&repo).args(args);
-            git.env("GIT_CONFIG_GLOBAL", "/dev/null");
-            assert!(git.status().expect("git").success(), "{args:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "t"]);
-        git(&["config", "user.email", "t@example.invalid"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
-        let hook = self.0.join("repo/.git/hooks/post-checkout");
-        fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        fs::write(&hook, format!("#!/bin/sh\nsleep {seconds}\n")).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-        repo
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The window has taken a command, and answers while the command waits.
 fn window_goes_on(app: &mut App) {
