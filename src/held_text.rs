@@ -30,6 +30,12 @@ pub(crate) struct Awaits {
     typing: Option<History>,
 }
 
+impl Awaits {
+    fn waits(&self) -> bool {
+        self.typing.is_some() || !self.texts.is_empty() || Instant::now() < self.until
+    }
+}
+
 pub(crate) struct Held {
     pub(crate) text: String,
     pub(crate) enter: bool,
@@ -51,7 +57,7 @@ enum Now {
 }
 
 impl Rusterm {
-    /// The tab starts, and has a conversation.
+    /// The conversation of the tab is to be resumed in it.
     pub(crate) fn await_claude(&mut self, tab_id: &str) {
         let until = Instant::now() + text_wait();
         let new = || Awaits {
@@ -61,13 +67,21 @@ impl Rusterm {
             ready: false,
             typing: None,
         };
-        self.awaited.entry(tab_id.to_owned()).or_insert_with(new);
+        let awaits = self.awaited.entry(tab_id.to_owned());
+        let awaits = awaits.or_insert_with(new);
+        // One of an earlier start.
+        if !awaits.waits() {
+            *awaits = new();
+        }
     }
 
     /// Whether a text for the tab must wait: its terminal is a shell, or there
-    /// is none, but Claude Code is to come.
+    /// is none, but Claude Code is to come. A program that has not reported in
+    /// its time may never do so, and gets its texts as before.
     pub(crate) fn text_must_wait(&self, tab_id: &str) -> bool {
-        self.awaited.contains_key(tab_id)
+        self.awaited
+            .get(tab_id)
+            .is_some_and(|awaits| awaits.waits())
             || self
                 .place_of(tab_id)
                 .is_some_and(|place| self.tab_at(place).not_started())
@@ -123,7 +137,7 @@ impl Rusterm {
             if tab.live.is_none_or(failed) {
                 return Now::WillNotCome("its shell did not start");
             }
-            if tab.claude_session_id.is_none() || self.notice(tab_id).is_some() {
+            if !tab.has_conversation() || self.notice(tab_id).is_some() {
                 return Now::WillNotCome("its conversation was not resumed");
             }
         }

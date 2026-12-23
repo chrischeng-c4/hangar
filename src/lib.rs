@@ -4779,6 +4779,7 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
     };
 
     let session_id = restored_session.live;
+    let awaited = checking.then(|| restored_session.tab_id.clone());
     let tab_index = entry.tab_index;
     let mut final_ws_idx = ws_idx;
     let mut final_ws_name = ws_name.clone();
@@ -4796,6 +4797,9 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
             ws.last_active_seq = seq;
             ws.apply_tab_sort();
             final_tab_idx = ws.selected;
+        }
+        if let Some(tab_id) = &awaited {
+            rusterm.await_claude(tab_id);
         }
         rusterm.apply_workspace_sort();
         final_ws_idx = rusterm.selected;
@@ -6122,11 +6126,15 @@ fn find_tab(rusterm: &Rusterm, id: &str) -> Option<(usize, usize)> {
         })
 }
 
+/// The id of the tab that a question for the history names: a message can be
+/// older than the number of its tab.
+const NAMED_TAB: &str = "_tab_id";
+
 /// The one place that reads a tab `<id>`: it puts the number of the tab where
 /// `params` name it by its stable id, so that the methods know numbers only.
 /// A restored tab with no shell has no number. A Claude tab that has not
-/// started has nothing to read and takes no text, so it stays as it is; for a
-/// plain shell, those methods start it.
+/// started has nothing to read, so it stays as it is, and starts for a text
+/// later; for a plain shell, those methods start it.
 fn resolve_tab_refs(
     (state, set_state): Shared,
     sessions: &Rc<Sessions>,
@@ -6161,6 +6169,9 @@ fn resolve_tab_refs(
                 Some((ws_idx, tab_idx, live))
             })
             .ok_or_else(|| format!("no tab with id {id}"))?;
+        if method == "msg.history" {
+            object.insert(NAMED_TAB.to_owned(), id.clone().into());
+        }
         let number = match live {
             Some(number) => number,
             // These name a tab without its shell, too.
@@ -7694,6 +7705,7 @@ struct MsgRecord {
     id: u64,
     from_session_id: Option<SessionId>,
     from_label: String,
+    tab_id: String,
     /// `None`: the tab had no number yet.
     to_session_id: Option<SessionId>,
     workspace: String,
@@ -7788,6 +7800,7 @@ fn rpc_msg_send(
         id: 0,
         from_session_id,
         from_label: from_label.clone(),
+        tab_id: to.tab_id.clone(),
         to_session_id: to.id,
         workspace: to.workspace.clone(),
         message: message.clone(),
@@ -8002,6 +8015,7 @@ fn rpc_msg_history(
 ) -> Result<serde_json::Value, String> {
     let ws_filter = params.get("workspace").and_then(serde_json::Value::as_str);
     let sid_filter = params.get("session_id").and_then(serde_json::Value::as_u64);
+    let tab_filter = params.get(NAMED_TAB).and_then(serde_json::Value::as_str);
     let limit = params
         .get("limit")
         .and_then(serde_json::Value::as_u64)
@@ -8015,8 +8029,11 @@ fn rpc_msg_history(
             .filter(|r| r.profile_id == profile_id)
             .filter(|r| ws_filter.is_none_or(|w| r.workspace == w))
             .filter(|r| {
-                sid_filter
-                    .is_none_or(|id| r.to_session_id == Some(id) || r.from_session_id == Some(id))
+                sid_filter.is_none_or(|id| {
+                    r.to_session_id == Some(id)
+                        || r.from_session_id == Some(id)
+                        || tab_filter == Some(r.tab_id.as_str())
+                })
             })
             .take(limit)
             .map(|r| {
@@ -8114,6 +8131,7 @@ fn rpc_tab_send(
             id: 0,
             from_session_id: None,
             from_label: crate::names::CLI.to_owned(),
+            tab_id: to.tab_id.clone(),
             to_session_id: to.id,
             workspace: to.workspace,
             message: text.to_owned(),

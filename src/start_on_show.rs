@@ -225,6 +225,7 @@ impl Rusterm {
             }
         }
         for (place, tab_id) in left {
+            self.await_claude(&tab_id);
             let number = self.starts.last + 1;
             self.starts.last = number;
             self.tab_mut(place).starting = Some(Starting {
