@@ -566,7 +566,10 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, tell: &Tell) {
             return;
         }
         if turned && !gone {
-            work.tabs.values_mut().for_each(|tab| tab.told = false);
+            // Also a tab that nobody marks: its answer may have come before.
+            for tab in work.tabs.values_mut() {
+                (tab.told, tab.state_due, tab.screen_due) = (false, true, true);
+            }
         }
         let mut waits = false;
         // Not there: the tab was closed in the meantime.
