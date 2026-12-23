@@ -66,10 +66,10 @@ Check each delivery. `failed` means that the message was not submitted, and `rea
 
 - A question that waits, a draft with another one stashed, shell mode, a half written line: the user is busy in that tab. Wait some minutes and try again, or tell your user. Do not answer the question and do not clear the box.
 - The input box cannot be read: look at the tab with `tab read`. Do not get around it with `--no-enter`; that would write into the draft.
-- The message did not appear, or is still in the box: it may stand there unsent. Do not send it again; tell your user.
-- `draft` is `stashed`, or the reason says so: tell the user that `Ctrl+S` in the empty box brings the draft back.
+- The box does not hold exactly the message, or still has it after Enter: it may stand there unsent. Do not send it again; tell your user.
+- `draft` is `stashed`, or the reason says so: tell the user that `Ctrl+S` brings the draft back once the box is empty.
 
-For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` types at once and omits the final Enter. Even pasted input can have side effects.
+For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` types at once and omits the final Enter. Keys go the same way: `rusterm tab send 12 $'\e' --no-enter` presses Escape, which interrupts Claude Code. Even pasted input can have side effects.
 
 Recheck status at reasonable intervals with a deadline. Confirm the actual result before reporting success. In this version `tab wait` returns a snapshot and `--when-idle` does not queue messages.
 

@@ -19,8 +19,14 @@ pub struct FakeClaude {
     /// The one draft that was put aside, and its mode.
     pub stash: Option<(String, bool)>,
     pub working: bool,
-    /// A question that waits. It takes the place of the box.
+    /// A question that waits. It takes the place of an empty box, and stands
+    /// above one with a draft. Then the keys go into the draft.
     pub question: bool,
+    /// A page such as `/help` covers everything.
+    pub page: bool,
+    /// The default mode of the program: no screen of its own, the cursor is
+    /// hidden, and the hints are below the box.
+    pub inline: bool,
     /// Typed letters are commands (vim mode).
     pub normal_mode: bool,
     /// What was submitted, in order.
@@ -33,8 +39,10 @@ pub struct FakeClaude {
     pub ignores_enter: bool,
     /// A question comes up when a text was pasted.
     pub asks_after_paste: bool,
-    /// A question comes up when a text was submitted.
-    pub asks_after_enter: bool,
+    /// A page comes up when a text was submitted.
+    pub opens_page: bool,
+    /// A suggestion is open, and an Enter takes it.
+    pub enter_completes: bool,
     /// How often `Ctrl+S` was pressed.
     pub stash_keys: usize,
     pastes: Vec<(String, String)>,
@@ -52,6 +60,8 @@ impl Default for FakeClaude {
             stash: None,
             working: false,
             question: false,
+            page: false,
+            inline: false,
             normal_mode: false,
             sent: Vec::new(),
             other_ctrl_s: false,
@@ -59,7 +69,8 @@ impl Default for FakeClaude {
             ignores_paste: false,
             ignores_enter: false,
             asks_after_paste: false,
-            asks_after_enter: false,
+            opens_page: false,
+            enter_completes: false,
             stash_keys: 0,
             pastes: Vec::new(),
         }
@@ -71,6 +82,10 @@ impl FakeClaude {
         let mut claude = Self::default();
         claude.paste(draft);
         claude
+    }
+
+    fn has_text(&self) -> bool {
+        self.shell || !self.text.is_empty()
     }
 
     /// The draft with pasted texts in full.
@@ -112,7 +127,7 @@ impl FakeClaude {
         while !left.is_empty() {
             if let Some(rest) = left.strip_prefix("\x1b[200~") {
                 let (text, after) = rest.split_once("\x1b[201~").expect("a whole paste");
-                if !self.question && !self.ignores_paste {
+                if (!self.question || self.has_text()) && !self.ignores_paste {
                     self.paste(text);
                     self.question = self.asks_after_paste;
                 }
@@ -126,7 +141,7 @@ impl FakeClaude {
 
     fn press(&mut self, key: char) {
         match key {
-            _ if self.question => {
+            _ if self.question && !self.has_text() => {
                 self.sent.push(format!("ANSWER {key:?}"));
                 self.question = false;
             }
@@ -143,9 +158,15 @@ impl FakeClaude {
                 }
             }
             '\r' if self.text.is_empty() || self.ignores_enter => {}
+            '\r' if self.enter_completes => self.text.push_str(".md"),
+            // A backslash makes it a new line.
+            '\r' if self.text.ends_with('\\') => {
+                self.text.pop();
+                self.text.push('\n');
+            }
             '\r' => {
                 self.sent.push(self.draft());
-                self.question = self.asks_after_enter;
+                self.page = self.opens_page;
                 (self.text, self.shell) = (String::new(), false);
                 if !self.keeps_stash {
                     if let Some((text, shell)) = self.stash.take() {
@@ -177,22 +198,26 @@ impl FakeClaude {
             lines.push(format!("  {}", "─".repeat(self.columns - 4)));
         }
         let mut cursor = None;
+        if self.page {
+            lines.push("  For more help: esc to close".into());
+        }
         if self.question {
             lines.push("─".repeat(self.columns));
             lines.push(" Do you want to proceed?".into());
             lines.push(" ❯ 1. Yes".into());
             lines.push("   2. No".into());
             lines.push(" Esc to cancel".into());
-        } else {
+        }
+        if !self.page && (!self.question || self.has_text()) {
             let mut hint = "● high · /effort".to_owned();
             if self.stash.is_some() {
                 hint = "● h… · draft stashed".into();
             }
             let pad = self.columns.saturating_sub(hint.chars().count() + 1);
-            lines.push(format!(
-                "{}\x1b[38;2;168;168;168m{hint}\x1b[m",
-                " ".repeat(pad)
-            ));
+            let hint = format!("{}\x1b[38;2;168;168;168m{hint}\x1b[m", " ".repeat(pad));
+            if !self.inline {
+                lines.push(hint.clone());
+            }
             let body = self.body();
             let hidden = body.len().saturating_sub(BOX_ROWS);
             let mut edge = match (hidden, self.name.as_str()) {
@@ -223,17 +248,24 @@ impl FakeClaude {
             }
             lines.push(format!("{GREY}{}\x1b[m", "─".repeat(self.columns)));
             lines.push("  ⏵⏵ auto mode on".into());
+            if self.inline {
+                lines.push(hint);
+            }
         }
         let skip = lines.len().saturating_sub(self.rows);
         let mut out = format!(
-            "\x1b[?1049h\x1b[?2004h\x1b]7501;app={}:state={state}\x07\x1b[?2026h\x1b[?25l\x1b[2J",
+            "\x1b[?{}\x1b[?2004h\x1b]7501;app={}:state={state}\x07\x1b[?2026h\x1b[?25l\x1b[2J",
+            if self.inline { "1049l" } else { "1049h" },
             self.app
         );
         for (n, line) in lines.iter().skip(skip).enumerate() {
             out.push_str(&format!("\x1b[{};1H{line}", n + 1));
         }
         if let Some((row, column)) = cursor {
-            out.push_str(&format!("\x1b[{};{column}H\x1b[?25h", row - skip));
+            out.push_str(&format!("\x1b[{};{column}H", row - skip));
+            if !self.inline {
+                out.push_str("\x1b[?25h");
+            }
         }
         out.push_str("\x1b[?2026l");
         out

@@ -1152,6 +1152,85 @@ mod tests {
         server.shutdown();
     }
 
+    fn message(text: String) -> Message {
+        Message {
+            text,
+            paste: false,
+            gone: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn a_message_that_is_not_taken_has_the_right_reason() {
+        let why = |answer| match answer {
+            Answer::Not { why, .. } => why,
+            Answer::Sent(_) => panic!("sent"),
+        };
+        let (server, _client, _readers, tab) = attached("full");
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        tab.hold_input(Box::new(move |_| {
+            let _ = held.recv();
+        }));
+        let limit = crate::terminal::INPUT_LIMIT;
+        tab.write_user(&vec![b'a'; limit]).unwrap();
+        assert_eq!(why(tab.deliver(message("hi".into()))), Why::Full);
+        assert!(Why::Full.passes());
+        drop(go);
+        server.shutdown();
+
+        let (server, _client, readers, tab) = attached("lost");
+        server.shutdown();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !readers.lost() {
+            assert!(Instant::now() < end, "it is still there");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(why(tab.deliver(message("hi".into()))), Why::NoAnswer);
+    }
+
+    /// The window hears of a program a little later than rustermd.
+    #[test]
+    fn a_message_for_a_program_that_the_window_does_not_know_yet_is_handed_back() {
+        for reports in [true, false] {
+            let (server, client, _readers, tab) = attached(&format!("late-{reports}"));
+            let id = tab.id;
+            let tab: Arc<dyn SessionTransport> = Arc::new(tab);
+            let live = crate::live::Live::from_transport(
+                id,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::clone(&tab),
+                surface_platform::Clipboard::memory(),
+            );
+            let (go, held) = std::sync::mpsc::channel::<()>();
+            tab.hold_input(Box::new(move |_| {
+                let _ = held.recv();
+            }));
+            let (_, back) = live.send_message("hello", false).unwrap();
+            if reports {
+                let line = b"\x1b]7501;app=codex:state=idle\x07\r";
+                client.write_user(id, line).unwrap();
+                let end = Instant::now() + Duration::from_secs(20);
+                while client.program_status(id).unwrap().status.is_none() {
+                    assert!(Instant::now() < end, "no report");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(go);
+            let handed_back = back.recv_timeout(Duration::from_secs(20)).is_ok();
+            assert_eq!(handed_back, reports);
+            assert!(tab.flush(Instant::now() + Duration::from_secs(20)));
+            let count = client.program_status(id).unwrap().user_input_seq;
+            assert_eq!(
+                count,
+                if reports { 1 } else { 2 },
+                "the report, or the text"
+            );
+            server.shutdown();
+        }
+    }
+
     /// The same with the check of the window itself.
     #[test]
     fn type_untouched_types_only_when_the_user_has_typed_nothing() {

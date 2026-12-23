@@ -760,6 +760,15 @@ impl Live {
         Ok(total)
     }
 
+    pub(crate) fn send_message(
+        &self,
+        text: &str,
+        paste: bool,
+    ) -> Result<(usize, std::sync::mpsc::Receiver<()>), String> {
+        let bytes = self.send_control_input(text, true, paste)?;
+        Ok((bytes, std::sync::mpsc::channel().1))
+    }
+
     /// Whether the program says what it does. A message for it is
     /// [delivered](deliver), and not only typed.
     pub(crate) fn reports(&self) -> bool {

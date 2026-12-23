@@ -24,13 +24,15 @@ fn stand_in() {
     let Ok(setup) = std::env::var("FAKE") else {
         return;
     };
-    let mut claude = FakeClaude::default();
+    let (mut claude, mut lag) = (FakeClaude::default(), 0);
     for part in setup.split(';').filter(|part| !part.is_empty()) {
         match part.split_once('=') {
             Some(("draft", text)) => claude.paste(text),
             Some(("stash", text)) => claude.stash = Some((text.into(), false)),
             _ if part == "question" => claude.question = true,
+            Some(("lag", text)) => lag = text.parse().expect("ms"),
             _ if part == "working" => claude.working = true,
+            _ if part == "inline" => claude.inline = true,
             _ => panic!("{part}"),
         }
     }
@@ -56,7 +58,10 @@ fn stand_in() {
             let _ = out.flush();
         }
         match keys.recv_timeout(Duration::from_millis(100)) {
-            Ok(bytes) => claude.key(&bytes),
+            Ok(bytes) => {
+                claude.key(&bytes);
+                std::thread::sleep(Duration::from_millis(lag));
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
@@ -144,7 +149,10 @@ fn send(app: &mut App, id: u64, text: &str) -> Result<Value, String> {
 
 #[test]
 fn a_draft_stays_and_the_message_is_sent_alone_also_while_claude_works() {
-    let mut app = open("draft", &["draft=my draft", "draft=my draft;working", ""]);
+    let mut app = open(
+        "draft",
+        &["draft=my draft", "draft=my draft;working;inline", ""],
+    );
     for (id, draft) in [
         (1, json!("restored")),
         (2, json!("restored")),
@@ -191,6 +199,21 @@ fn keys_of_the_user_stay_behind_the_message() {
     assert!(screen(&app, 1).contains("SENT<the message>"));
 }
 
+/// Claude Code has not drawn them yet when the message gets its turn.
+#[test]
+fn letters_typed_right_before_the_message_are_a_draft() {
+    let mut app = open("letters", &["lag=100"]);
+    show(&mut app, 1);
+    // So the message is in the queue when the letters are written.
+    app.daemon.hold(&["write_user"], Duration::from_millis(300));
+    key(&mut app, "ok");
+    let sent = send(&mut app, 1, "a\nb\nc\nd\ne\nf").expect("sent");
+    assert_eq!(sent["draft"], "restored", "{sent}");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("SENT<a|b|c|d|e|f>"), "{screen}");
+    assert!(screen.contains("❯ ok"), "{screen}");
+}
+
 #[test]
 fn with_a_stash_of_the_user_nothing_is_touched_and_the_sender_hears_why() {
     let mut app = open("stash", &["draft=newer;stash=older"]);
@@ -211,7 +234,7 @@ fn with_a_stash_of_the_user_nothing_is_touched_and_the_sender_hears_why() {
 /// commands go on.
 #[test]
 fn a_message_waits_for_a_question_and_blocks_nobody() {
-    let mut app = open("question", &["draft=my draft;question"]);
+    let mut app = open("question", &["question"]);
     show(&mut app, 1);
     let asked = ask(
         &app,
@@ -223,18 +246,15 @@ fn a_message_waits_for_a_question_and_blocks_nobody() {
         app.harness.take_wake(Duration::from_millis(5));
     }
     assert!(asked.try_recv().is_err(), "it waits");
-    let start = Instant::now();
     app.ask("tab.list");
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(asked.try_recv().is_err(), "the list came first");
     assert!(!screen(&app, 1).contains("ANSWER"), "{}", screen(&app, 1));
 
     key(&mut app, "1");
-    let sent = answer(&mut app, &asked).expect("sent");
-    assert_eq!(sent["draft"], "restored", "{sent}");
+    answer(&mut app, &asked).expect("sent");
     let screen = screen(&app, 1);
     assert!(screen.contains("SENT<ANSWER '1'>"), "{screen}");
     assert!(screen.contains("SENT<the message>"), "{screen}");
-    assert!(screen.contains("❯ my draft"), "{screen}");
 }
 
 #[test]

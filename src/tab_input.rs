@@ -34,6 +34,9 @@ pub(crate) enum Change {
     /// Bytes of the user. Each stays a write of its own: a program tells a
     /// paste from an Enter by that.
     Write(Vec<u8>),
+    /// The same, while the program waits for an answer. Such keys do not make
+    /// a half written line.
+    Answer(Vec<u8>),
     Control {
         text: String,
         submit: bool,
@@ -75,7 +78,7 @@ pub(crate) struct PromptLine {
 impl Change {
     fn bytes(&self) -> usize {
         match self {
-            Self::Write(bytes) => bytes.len(),
+            Self::Write(bytes) | Self::Answer(bytes) => bytes.len(),
             Self::Control { text, .. } => text.len(),
             Self::Checked { bytes, .. } => *bytes,
             Self::Message { message, .. } => message.text.len(),
@@ -88,6 +91,7 @@ impl Change {
         matches!(
             self,
             Self::Write(_)
+                | Self::Answer(_)
                 | Self::Control { .. }
                 | Self::AtPrompt(_)
                 | Self::Checked { .. }
@@ -101,14 +105,18 @@ impl Change {
     fn moves(&self) -> bool {
         !matches!(
             self,
-            Self::Write(_) | Self::Control { .. } | Self::Acknowledge | Self::Hold(_)
+            Self::Write(_)
+                | Self::Answer(_)
+                | Self::Control { .. }
+                | Self::Acknowledge
+                | Self::Hold(_)
         )
     }
 
     /// How many writes of the user `rustermd` counts for it.
     fn writes(&self) -> u64 {
         match self {
-            Self::Write(bytes) => u64::from(!bytes.is_empty()),
+            Self::Write(bytes) | Self::Answer(bytes) => u64::from(!bytes.is_empty()),
             // Not known yet, and the tab may not count as untouched.
             Self::Checked { .. } | Self::Message { .. } => 1,
             _ => 0,
@@ -407,7 +415,7 @@ impl Shared {
     fn carry_out(&self, change: Change, course: &mut Course) -> (io::Result<()>, bool) {
         let id = self.id;
         let sent = match change {
-            Change::Write(bytes) => self.write(&bytes, course),
+            Change::Write(bytes) | Change::Answer(bytes) => self.write(&bytes, course),
             Change::Checked { make, done, .. } => {
                 let typed = self.write_checked(make, course);
                 done(matches!(typed, Ok(true)));
@@ -752,6 +760,24 @@ mod tests {
         drop(go);
         queue.flush(end());
         assert_eq!(*lock(&told.0), [5]);
+    }
+
+    /// Behind it another agent still takes a message.
+    #[test]
+    fn a_key_that_answers_a_question_does_not_make_a_half_written_line() {
+        let (server, _client, _told, queue, go) = held("half");
+        drop(go);
+        for (change, half) in [
+            (Change::Answer(b"y".to_vec()), false),
+            (Change::Write(b"y".to_vec()), true),
+            (Change::Answer(b"n".to_vec()), true),
+            (Change::Write(b"\r".to_vec()), false),
+        ] {
+            queue.put(change).unwrap();
+            assert!(queue.flush(end()));
+            assert_eq!(queue.0.half_written.load(Ordering::Acquire), half);
+        }
+        server.shutdown();
     }
 
     #[test]

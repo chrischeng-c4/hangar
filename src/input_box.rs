@@ -22,6 +22,10 @@ pub(crate) struct InputBox {
     pub(crate) content: Content,
     /// Another draft was put aside.
     pub(crate) stashed: bool,
+    /// The sign in front of the text is that of the shell mode.
+    pub(crate) shell: bool,
+    /// The box shows only the end of a tall text.
+    pub(crate) cut: bool,
 }
 
 /// `None` when there is no box that can be read with certainty.
@@ -58,7 +62,12 @@ pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
         '❯' => Content::Empty,
         _ => return None,
     };
-    Some(InputBox { content, stashed })
+    Some(InputBox {
+        content,
+        stashed,
+        shell: sign == '!',
+        cut,
+    })
 }
 
 /// The text of a row of the box. What is dim is a hint and not typed.
@@ -93,7 +102,12 @@ mod tests {
     }
 
     fn found(content: Content, stashed: bool) -> Option<InputBox> {
-        Some(InputBox { content, stashed })
+        Some(InputBox {
+            shell: content == Content::Shell,
+            content,
+            stashed,
+            cut: false,
+        })
     }
 
     fn draft(text: &str) -> Content {
@@ -108,12 +122,24 @@ mod tests {
         assert_eq!(seen(&claude), found(Content::Empty, false));
         claude.stash = Some(("old".into(), false));
         assert_eq!(seen(&claude), found(Content::Empty, true));
+        claude.inline = true;
+        assert_eq!(seen(&claude), found(Content::Empty, true));
         let edge = "─".repeat(24);
         let bare = format!("{edge}\r\n❯\r\n{edge}\r\n  status\x1b[3;3H");
         assert_eq!(raw(&bare), found(Content::Empty, false));
-        // Without the row above it nobody knows of a stash.
+        // Without the row above it nobody knows of a stash, nor without one
+        // below it.
+        let low = format!("\x1b[5;1Hhint\r\n{edge}\r\n❯\r\n{edge}\x1b[7;3H");
+        assert_eq!(read(&snapshot_from_vt(24, 8, low.as_bytes())), None);
         let top = format!("{edge}\r\n❯\r\n{edge}\r\n  status\x1b[2;3H");
-        assert_eq!(read(&snapshot_from_vt(24, 8, top.as_bytes())), None);
+        assert_eq!(
+            read(&snapshot_from_vt(
+                24,
+                8,
+                format!("\x1b[?1049h{top}").as_bytes()
+            )),
+            None
+        );
     }
 
     #[test]
@@ -127,10 +153,14 @@ mod tests {
             ("!ls", "ls"),
             ("a\nb\nc\nd\ne\nf", "[Pasted text #1 +5 lines]"),
         ] {
-            let mut claude = FakeClaude::with_draft(text);
-            assert_eq!(seen(&claude), found(draft(want), false), "{text:?}");
-            claude.stash = Some(("old".into(), false));
-            assert_eq!(seen(&claude), found(draft(want), true), "{text:?}");
+            for (inline, stashed) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut claude = FakeClaude::with_draft(text);
+                claude.inline = inline;
+                claude.stash = stashed.then(|| ("old".into(), false));
+                let mut want = found(draft(want), stashed).unwrap();
+                want.shell = text.starts_with('!');
+                assert_eq!(seen(&claude), Some(want), "{text:?} {inline}");
+            }
         }
     }
 
@@ -141,6 +171,8 @@ mod tests {
         let Some(InputBox {
             content: Content::Draft(text),
             stashed: false,
+            shell: false,
+            cut: true,
         }) = seen(&claude)
         else {
             panic!("{:?}", seen(&claude));
@@ -157,8 +189,9 @@ mod tests {
 
     #[test]
     fn a_named_session_and_a_narrow_window_are_read() {
-        for columns in [24, 50, 100] {
+        for (columns, inline) in [(24, false), (50, false), (100, false), (24, true)] {
             let mut claude = FakeClaude::with_draft("abc");
+            claude.inline = inline;
             claude.columns = columns;
             claude.name = "rusterm:context-usage".into();
             claude.stash = Some(("old".into(), false));
@@ -175,7 +208,7 @@ mod tests {
 
     #[test]
     fn without_a_whole_box_nothing_is_read() {
-        let mut claude = FakeClaude::with_draft("abc");
+        let mut claude = FakeClaude::default();
         claude.question = true;
         assert_eq!(seen(&claude), None, "a question");
 
@@ -193,10 +226,6 @@ mod tests {
             (
                 "the cursor is somewhere else",
                 format!("{edge}\r\n❯ abc\r\n{edge}\r\n$ \x1b[5;3H"),
-            ),
-            (
-                "no cursor",
-                format!("{edge}\r\n❯ abc\r\n{edge}\x1b[3;6H\x1b[?25l"),
             ),
             (
                 "a short edge",
