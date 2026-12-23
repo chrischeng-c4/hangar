@@ -10,7 +10,7 @@ use rusterm::daemon_client::requests_of_this_thread;
 use support::slow_app::{command, grid, prompt, wait, App};
 use support::slow_daemon::Cut;
 use support::PATIENCE;
-use surface_app::{Event, Key, KeyPress, Modifiers};
+use surface_app::{Event, Key, KeyPress, Modifiers, ScrollInput};
 
 const LATE: Duration = Duration::from_secs(2);
 /// Every request that changes a tab.
@@ -259,4 +259,119 @@ fn find_and_clear_do_not_wait_and_end_right() {
         app.harness.take_wake(Duration::from_millis(20));
         app.harness.draw();
     }
+}
+
+/// Waits until the stand-in has a further request of this kind.
+fn asked_again(app: &App, op: &str, id: u64, before: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked(op, Some(id)) == before {
+        assert!(Instant::now() < deadline, "no {op}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_tab_that_is_closed_and_reopened_does_not_get_what_waited() {
+    let mut app = App::open("parked");
+    app.second_tab();
+    app.settle();
+    app.daemon.hold(&["write_user"], Duration::from_secs(20));
+    text(&mut app, "a");
+    asked_again(&app, "write_user", 1, 0);
+    text(&mut app, "b");
+    enter(&mut app);
+    command(&mut app.harness, "w", false);
+    command(&mut app.harness, "t", true);
+    app.daemon.release();
+    text(&mut app, "end");
+    enter(&mut app);
+    // The first key was on its way already.
+    assert_eq!(printed(&app, 1, "got-aend"), ["got-aend"]);
+}
+
+/// The worker has asked how the tab is, and would type at the answer.
+#[test]
+fn a_tab_that_is_closed_does_not_get_a_send_that_is_being_prepared() {
+    let mut app = App::open("parked-send");
+    app.second_tab();
+    app.settle();
+    let before = app.daemon.asked("snapshot", Some(1));
+    app.daemon.hold(&["snapshot"], Duration::from_secs(20));
+    app.call(
+        "tab.send",
+        serde_json::json!({"session_id": 1, "text": "late", "enter": true}),
+    );
+    asked_again(&app, "snapshot", 1, before);
+    command(&mut app.harness, "w", false);
+    command(&mut app.harness, "t", true);
+    app.daemon.release();
+    app.settle();
+    text(&mut app, "end");
+    enter(&mut app);
+    assert_eq!(printed(&app, 1, "got-end"), ["got-end"]);
+}
+
+/// The connection breaks after a write, and another client typed too.
+#[test]
+fn after_a_write_that_nobody_knows_of_the_rest_is_not_typed() {
+    let mut app = App::open("unknown");
+    app.settle();
+    let count = |app: &App| {
+        let state = app.direct.program_status(0).expect("status");
+        state.user_input_seq
+    };
+    let (asked, typed) = (app.daemon.asked("write_user", Some(0)), count(&app));
+    app.daemon.hold(&["write_user"], Duration::from_secs(20));
+    app.daemon.cut("write_user", Cut::After);
+    text(&mut app, "rm");
+    asked_again(&app, "write_user", 0, asked);
+    text(&mut app, "-rest");
+    enter(&mut app);
+    app.direct.write_user(0, b"o").expect("write");
+    app.daemon.release();
+    // A dot is dropped too, or it is the first that arrives.
+    let deadline = Instant::now() + PATIENCE;
+    while count(&app) < typed + 3 {
+        assert!(Instant::now() < deadline, "nothing arrives");
+        app.harness.take_wake(Duration::from_millis(100));
+        text(&mut app, ".");
+        app.settle();
+    }
+    enter(&mut app);
+    let lines = printed(&app, 0, "got-orm.");
+    assert_eq!(lines, ["got-orm."]);
+}
+
+/// The key comes before the screen that is scrolled.
+#[test]
+fn a_key_right_after_the_wheel_returns_to_the_bottom() {
+    let mut app = App::open("wheel-key");
+    for n in 0..60 {
+        app.print(0, &format!("line-{n}"));
+    }
+    wait(&mut app.harness, "the lines", |h| {
+        grid(h, 0).contains("got-line-59")
+    });
+    app.settle();
+    app.daemon.hold(&["snapshot"], LATE);
+    let dom = app.harness.runtime().dom();
+    let node = dom.by_id("terminal-grid-0").expect("a grid");
+    let layout = app.harness.runtime().computed().expect("a layout");
+    let bounds = layout.nodes[node.index()].bounds;
+    app.harness
+        .runtime_mut()
+        .dispatch_scroll_input(ScrollInput {
+            position: (bounds.x + 40., bounds.y + 40.),
+            delta: (0., -200.),
+            modifiers: Modifiers::default(),
+        })
+        .expect("the wheel is taken");
+    text(&mut app, "k");
+    enter(&mut app);
+    printed(&app, 0, "got-k");
+    assert!(app.daemon.asked("scroll", Some(0)) > 0, "not scrolled");
+    app.daemon.release();
+    app.settle();
+    let screen = app.direct.snapshot(0).expect("snapshot");
+    assert_eq!(screen.scroll_offset, 0);
 }

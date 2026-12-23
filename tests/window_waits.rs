@@ -23,12 +23,19 @@ const READS: [&str; 5] = [
     "status",
 ];
 
+/// What the window tells `rustermd` about its tabs.
+const TOLD: [&str; 2] = ["save_layout", "set_auto_nudge"];
+
 /// The requests of `body` that read a tab and were made on this thread.
 fn reads_here(body: impl FnOnce()) -> Vec<String> {
+    made_here(&READS, body)
+}
+
+fn made_here(ops: &[&str], body: impl FnOnce()) -> Vec<String> {
     let before = requests_of_this_thread().len();
     body();
     let mut made = requests_of_this_thread().split_off(before);
-    made.retain(|op| READS.contains(&op.as_str()));
+    made.retain(|op| ops.contains(&op.as_str()));
     made
 }
 
@@ -229,4 +236,82 @@ fn requests_of_two_threads_do_not_wait_for_each_other() {
     assert!(start.elapsed() < LATE / 2, "{:?}", start.elapsed());
     daemon.release();
     assert!(waiting.join().unwrap());
+}
+
+#[test]
+fn the_layout_and_the_auto_ask_switch_do_not_wait() {
+    let mut app = App::open("layout");
+    app.second_tab();
+    app.settle();
+    let asked = |app: &App| TOLD.map(|op| app.daemon.asked(op, None));
+    let before = asked(&app);
+    app.daemon.hold(&TOLD, LATE);
+    let made = made_here(&TOLD, || {
+        let mut other = true;
+        prompt("change of tab", || {
+            command(&mut app.harness, if other { "[" } else { "]" }, true);
+            other = !other;
+        });
+        let mut on = false;
+        prompt("the switch", || {
+            app.call("config.auto_nudge", serde_json::json!({ "enabled": on }));
+            on = !on;
+        });
+    });
+    assert_eq!(made, [""; 0], "asked on the thread of the window");
+    app.daemon.release();
+    // The third change ended at the first tab.
+    let direct = &app.direct;
+    let selected = || {
+        let layout = direct.status().expect("status").layout;
+        layout.expect("a layout").workspaces[0].selected
+    };
+    wait(&mut app.harness, "the last layout", |_| selected() == 0);
+    app.settle();
+    assert_eq!(
+        app.direct
+            .status()
+            .expect("status")
+            .layout
+            .expect("a layout")
+            .workspaces[0]
+            .selected,
+        0,
+        "an older layout came later"
+    );
+    let after = asked(&app);
+    for (op, (after, before)) in TOLD.iter().zip(after.into_iter().zip(before)) {
+        assert!(
+            (1..=3).contains(&(after - before)),
+            "{op}: {before} {after}"
+        );
+    }
+}
+
+#[test]
+fn a_quit_sends_the_last_layout_and_the_end_of_a_closed_tab() {
+    let mut app = App::open("quit");
+    app.second_tab();
+    app.settle();
+    app.daemon.hold(
+        &["save_layout", "close_session"],
+        Duration::from_millis(300),
+    );
+    app.call(
+        "tab.close",
+        serde_json::json!({"session_id": 1, "force": true}),
+    );
+    let runtime = app.harness.runtime_mut();
+    assert!(!runtime.request_close().expect("a question"));
+    app.harness.draw();
+    app.harness
+        .runtime_mut()
+        .activate("quit-detach")
+        .expect("a press");
+    // The process ends here.
+    let status = app.direct.status().expect("status");
+    let ids: Vec<u64> = status.sessions.iter().map(|tab| tab.id).collect();
+    assert_eq!(ids, [0]);
+    let tabs = &status.layout.expect("a layout").workspaces[0].tabs;
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
 }

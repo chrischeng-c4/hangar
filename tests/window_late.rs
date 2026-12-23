@@ -12,7 +12,9 @@ use support::slow_app::{command, grid, wait, App, ECHO};
 use support::slow_daemon::Cut;
 use support::{sh, PATIENCE};
 use surface::Rect;
-use surface_app::{Event, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase};
+use surface_app::{
+    Event, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase, ScrollInput,
+};
 use surface_platform::Clipboard;
 
 const LATE: Duration = Duration::from_secs(2);
@@ -249,4 +251,167 @@ fn a_drag_that_ended_does_not_change_the_next_selection() {
         copied.starts_with("got") && !copied.contains('\n'),
         "{copied:?}"
     );
+}
+
+#[test]
+fn a_paste_after_a_copy_that_failed_types_nothing() {
+    let (mut app, _) = copies_late("copy-failed");
+    command(&mut app.harness, "v", false);
+    enter(&mut app);
+    // Both tries of the question.
+    app.daemon.cut("text_between", Cut::Before);
+    app.daemon.cut("text_between", Cut::Before);
+    app.daemon.release();
+    app.settle();
+    app.print(0, "end");
+    let lines = app.direct.tail_lines(0, 200).expect("tail");
+    assert!(!lines.iter().any(|l| l.contains("OLD")), "{lines:?}");
+}
+
+#[test]
+fn a_copy_button_wins_over_an_older_copy_that_is_late() {
+    let clipboard = Clipboard::memory();
+    let mut app = App::with("copy-button", clipboard.clone(), |_| {});
+    app.direct.write_user(0, b"! echo run-me\r").expect("write");
+    let button = "bang-copy-0-0";
+    wait(&mut app.harness, "the button", |h| {
+        h.runtime().dom().by_id(button).is_some()
+    });
+    app.settle();
+    let (x, y) = origin(&app);
+    point(&mut app, PointerPhase::Down, (x, y));
+    point(&mut app, PointerPhase::Move, (x + 38., y));
+    point(&mut app, PointerPhase::Up, (x + 38., y));
+    app.daemon.hold(&["text_between"], LATE);
+    command(&mut app.harness, "c", false);
+    app.harness.runtime_mut().activate(button).expect("a press");
+    app.daemon.release();
+    app.settle();
+    let copied = clipboard.get_text().expect("get").unwrap_or_default();
+    assert!(copied.contains("run-me"), "{copied:?}");
+}
+
+/// The lines of the selection are at other places after both.
+#[test]
+fn a_new_size_and_a_clear_drop_the_selection_at_once() {
+    for (tag, clear) in [("select-size", false), ("select-clear", true)] {
+        let clipboard = Clipboard::memory();
+        let mut app = App::with(tag, clipboard.clone(), |_| {});
+        app.settle();
+        let (x, y) = origin(&app);
+        point(&mut app, PointerPhase::Down, (x, y));
+        point(&mut app, PointerPhase::Move, (x + 38., y));
+        point(&mut app, PointerPhase::Up, (x + 38., y));
+        app.daemon.hold(&["snapshot", "clear_scrollback"], LATE);
+        if clear {
+            command(&mut app.harness, "k", false);
+        } else {
+            app.harness.resize(700., 500.);
+            app.harness.draw();
+        }
+        command(&mut app.harness, "c", false);
+        app.daemon.release();
+        app.settle();
+        assert_eq!(clipboard.get_text(), Ok(None), "{tag}");
+    }
+}
+
+/// A program wanted the mouse, and ended while its tab was hidden.
+#[test]
+fn the_wheel_and_the_pointer_type_nothing_on_an_old_screen() {
+    let mut app = App::open("old-mouse");
+    let mouse = |app: &App, on: &str| {
+        let line = format!("\x1b[?1003{on}\x1b[?1006{on}\r");
+        app.direct.write_user(0, line.as_bytes()).expect("write");
+    };
+    mouse(&app, "h");
+    app.print(0, "on");
+    wait(&mut app.harness, "the mouse", |h| {
+        grid(h, 0).contains("got-on")
+    });
+    app.second_tab();
+    mouse(&app, "l");
+    app.print(0, "off");
+    app.settle();
+    let before = app.daemon.asked("write_user", Some(0));
+    app.daemon.hold(&["snapshot"], LATE);
+    command(&mut app.harness, "[", true);
+    assert!(!grid(&app.harness, 0).contains("got-off"), "not old");
+    let (x, y) = origin(&app);
+    for step in 1..4_u8 {
+        let position = (x + 40. * f32::from(step), y + 40.);
+        point(&mut app, PointerPhase::Move, position);
+        app.harness
+            .runtime_mut()
+            .dispatch_scroll_input(ScrollInput {
+                position,
+                delta: (0., -40.),
+                modifiers: Modifiers::default(),
+            })
+            .expect("the wheel is taken");
+    }
+    app.daemon.release();
+    wait(&mut app.harness, "the current screen", |h| {
+        grid(h, 0).contains("got-off")
+    });
+    app.settle();
+    assert_eq!(app.daemon.asked("write_user", Some(0)), before);
+    let screen = app.direct.snapshot(0).expect("snapshot");
+    assert_eq!(screen.scroll_offset, 0, "the lines added up");
+}
+
+/// The command leaves the screen while the button of the mouse is down.
+#[test]
+fn a_command_that_went_away_during_the_click_is_not_typed() {
+    let mut app = App::open("click-gone");
+    app.direct.write_user(0, b"! echo typed\r").expect("write");
+    wait(&mut app.harness, "the command", |h| {
+        h.runtime().dom().by_id("bang-run-0-0").is_some()
+    });
+    app.settle();
+    let (x, y) = origin(&app);
+    let click = |app: &mut App, phase| {
+        let input = PointerInput {
+            phase,
+            button: Some(PointerButton::Primary),
+            position: (x + 32., y + 16.),
+            bounds: Rect::default(),
+            modifiers: Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+            click_count: u32::from(phase == PointerPhase::Down) as _,
+        };
+        let runtime = app.harness.runtime_mut();
+        runtime.dispatch_pointer_input(input).expect("taken");
+        app.harness.draw();
+    };
+    click(&mut app, PointerPhase::Down);
+    for n in 0..60 {
+        app.print(0, &format!("line-{n}"));
+    }
+    wait(&mut app.harness, "the lines", |h| {
+        grid(h, 0).contains("got-line-59")
+    });
+    app.settle();
+    let before = app.daemon.asked("write_user", Some(0));
+    click(&mut app, PointerPhase::Up);
+    app.settle();
+    assert_eq!(app.daemon.asked("write_user", Some(0)), before);
+}
+
+/// The questions before a paste or a send change nothing.
+#[test]
+fn a_question_before_a_send_is_asked_again_when_its_connection_breaks() {
+    for op in ["snapshot", "program_status"] {
+        let mut app = App::open(&format!("again-{op}"));
+        app.second_tab();
+        app.settle();
+        app.daemon.cut(op, Cut::Before);
+        app.call(
+            "tab.send",
+            serde_json::json!({"session_id": 0, "text": "hello", "enter": true}),
+        );
+        until(&app.direct, 0, "got-hello");
+    }
 }

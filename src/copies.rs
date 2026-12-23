@@ -61,6 +61,11 @@ impl Copies {
         }
     }
 
+    /// A copy whose text is here.
+    pub(crate) fn put(&self, clipboard: &Clipboard, text: &str) -> Result<(), String> {
+        clipboard.set_text(text).map_err(|error| error.to_string())
+    }
+
     /// The last copy, while its text is late.
     pub(crate) fn late(&self) -> Option<Arc<Copied>> {
         let last = lock(&self.0).last.clone()?;
@@ -134,6 +139,16 @@ mod tests {
         assert!(copies.late().is_none());
         old.finish(&clipboard, "old".into());
         assert_eq!(clipboard.get_text(), Ok(Some("new".into())));
+    }
+
+    #[test]
+    fn a_copy_that_is_late_does_not_win_over_a_button() {
+        let (copies, clipboard) = (Copies::default(), Clipboard::memory());
+        let late = copies.start();
+        copies.put(&clipboard, "button").unwrap();
+        assert!(copies.late().is_none());
+        late.finish(&clipboard, "late".into());
+        assert_eq!(clipboard.get_text(), Ok(Some("button".into())));
     }
 
     #[test]

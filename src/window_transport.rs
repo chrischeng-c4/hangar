@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::daemon::{DaemonPush, ProgramStatusReply, SessionInfo, DAEMON_PROTOCOL_VERSION};
 use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport, Subscription};
 use crate::live::SessionId;
+use crate::names::CLI;
 use crate::tab_input::{self, Change};
 use crate::terminal::{
     ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot,
@@ -249,6 +250,13 @@ impl tab_input::Heard for Input {
         if look {
             self.readers.mark(self.id);
         }
+    }
+
+    fn lost(&self, bytes: usize, why: &str) {
+        eprintln!(
+            "{CLI}: input of the tab {} was not typed, about {bytes} bytes: {why}",
+            self.id
+        );
     }
 }
 
@@ -819,6 +827,39 @@ mod tests {
         assert!(!typed.recv().unwrap(), "typed after the key");
         assert!(!tab.tail_lines(5).concat().contains("resume"));
         server.shutdown();
+    }
+
+    /// The same with the check of the window itself.
+    #[test]
+    fn type_untouched_types_only_when_the_user_has_typed_nothing() {
+        for touched in [true, false] {
+            let (server, client, _readers, tab) = attached(&format!("untouched-{touched}"));
+            let (id, seq) = (tab.id, tab.user_input_seq());
+            let tab: Arc<dyn SessionTransport> = Arc::new(tab);
+            let live = crate::live::Live::from_transport(
+                id,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::clone(&tab),
+                surface_platform::Clipboard::memory(),
+            );
+            let (go, held) = std::sync::mpsc::channel::<()>();
+            tab.hold_input(Box::new(move |_| {
+                let _ = held.recv();
+            }));
+            let (told, typed) = std::sync::mpsc::channel();
+            let done = Box::new(move |sent| told.send(sent).unwrap());
+            live.type_untouched("resume-1\r".into(), seq, done);
+            if touched {
+                client.write_user(id, b"l").unwrap();
+            }
+            go.send(()).unwrap();
+            assert_eq!(typed.recv().unwrap(), !touched);
+            let count = client.program_status(id).unwrap().user_input_seq;
+            assert_eq!(count, 1, "the key or the line, not both");
+            server.shutdown();
+        }
     }
 
     #[test]

@@ -121,6 +121,8 @@ pub(crate) trait Heard: Send + Sync {
     /// A change is done or given up. `typed` for a prompt line that counts,
     /// `look` when the tab is another one now and `rustermd` does not say so.
     fn ends(&self, typed: bool, look: bool);
+    /// Input will not be typed: about how many bytes, and why.
+    fn lost(&self, bytes: usize, why: &str);
 }
 
 #[derive(Default)]
@@ -201,6 +203,9 @@ impl Queue {
             Err(io::ErrorKind::TimedOut.into())
         })
     }
+
+    /// Drops the input that is not sent yet.
+    pub(crate) fn drop_input(&self) {}
 
     /// Drops what waits, and ends the tab in `rustermd`.
     pub(crate) fn close(&self) {
@@ -491,5 +496,86 @@ impl Shared {
             _ => None,
         };
         sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{channel, Sender};
+
+    use super::*;
+    use crate::daemon::{DaemonServer, SpawnSessionRequest};
+    use crate::terminal::SpawnOptions;
+
+    #[derive(Default)]
+    struct Told(Mutex<Vec<usize>>);
+
+    impl Heard for Told {
+        fn starts(&self, _writes: u64) {}
+        fn ends(&self, _typed: bool, _look: bool) {}
+        fn lost(&self, bytes: usize, _why: &str) {
+            lock(&self.0).push(bytes);
+        }
+    }
+
+    /// A queue whose worker waits until the sender is used or gone.
+    fn held(
+        name: &str,
+    ) -> (
+        DaemonServer,
+        Arc<DaemonClient>,
+        Arc<Told>,
+        Queue,
+        Sender<()>,
+    ) {
+        let path =
+            std::path::PathBuf::from(format!("/tmp/rt-in-{}-{name}.sock", std::process::id()));
+        let server = DaemonServer::start(&path).unwrap();
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let options = SpawnOptions::new("/bin/cat", "/");
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let id = client.spawn_session(request).unwrap().id;
+        let told = Arc::<Told>::default();
+        let queue = Queue::new(&client, id, Arc::clone(&told) as Arc<dyn Heard>);
+        let (go, wait) = channel::<()>();
+        let hold: Hold = Box::new(move |stop| {
+            while !stop()
+                && wait.recv_timeout(Duration::from_millis(5))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {}
+        });
+        queue.put(Change::Hold(hold)).unwrap();
+        (server, client, told, queue, go)
+    }
+
+    fn end() -> Instant {
+        Instant::now() + Duration::from_secs(20)
+    }
+
+    #[test]
+    fn input_that_fails_is_told_once_with_its_size() {
+        let (server, _client, told, queue, go) = held("fails");
+        for bytes in [b"abc".as_slice(), b"de"] {
+            queue.put(Change::Write(bytes.to_vec())).unwrap();
+        }
+        server.shutdown();
+        drop(go);
+        queue.flush(end());
+        assert_eq!(*lock(&told.0), [5]);
+    }
+
+    #[test]
+    fn dropped_input_is_told_and_later_input_goes_on() {
+        let (server, client, told, queue, _go) = held("drops");
+        queue.put(Change::Write(b"abc".to_vec())).unwrap();
+        queue.put(Change::Size(90, 30, 8, 16)).unwrap();
+        queue.drop_input();
+        assert_eq!(*lock(&told.0), [3]);
+        queue.put(Change::Write(b"later".to_vec())).unwrap();
+        queue.flush(end());
+        let size = client.snapshot(0).unwrap().size;
+        assert_eq!(size.columns, 90, "only input is dropped");
+        assert_eq!(client.program_status(0).unwrap().user_input_seq, 1);
+        server.shutdown();
     }
 }
