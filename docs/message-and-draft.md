@@ -59,7 +59,7 @@ The sender gets one of two answers when it is over:
 
 A sender that goes away before the first key of its message was typed takes the message with it. Once Rusterm has begun, it finishes the item.
 
-A tab whose program reports nothing gets its text as before, and the answer comes when Rusterm has looked at the tab, or after 1 s. The program can turn out to be one that reports, because the window hears of it a little later. Then the rules above hold, and the answer waits for them. Only when that takes longer than the second, the answer was "sent" already and a stop is written to the log.
+A tab whose program reports nothing gets its text as before, and the answer comes when it is written. The program can turn out to be one that reports, because the window hears of it a little later. Then the rules above hold, and the answer waits for them.
 
 | Reason | Tried again for 5 s |
 |---|---|

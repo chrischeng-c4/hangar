@@ -19,6 +19,8 @@ struct Held {
     /// How long each kind of request waits, by its `op`.
     delays: HashMap<String, Duration>,
     asked: Vec<(String, Option<u64>)>,
+    /// The newest request of each kind that was passed on.
+    passed: HashMap<String, serde_json::Value>,
     /// The next request of this kind loses its connection.
     cut: Vec<(String, Cut)>,
     subscribers: Vec<UnixStream>,
@@ -106,6 +108,11 @@ impl SlowDaemon {
         held.asked.iter().map(|(op, _)| op.clone()).collect()
     }
 
+    /// The newest request of this kind that `rustermd` got.
+    pub fn last(&self, op: &str) -> Option<serde_json::Value> {
+        self.held.0.lock().unwrap().passed.get(op).cloned()
+    }
+
     /// How many requests of this kind arrived, for one tab or for all.
     pub fn asked(&self, op: &str, id: Option<u64>) -> usize {
         let held = self.held.0.lock().unwrap();
@@ -150,6 +157,7 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
         if to_server.write_all(line.as_bytes()).is_err() {
             break;
         }
+        held.0.lock().unwrap().passed.insert(op.clone(), request);
         loop {
             line.clear();
             if !answers.read_line(&mut line).is_ok_and(|count| count > 0)

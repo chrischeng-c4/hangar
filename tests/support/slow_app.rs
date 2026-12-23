@@ -113,21 +113,41 @@ impl App {
     }
 
     pub fn call(&mut self, method: &'static str, params: serde_json::Value) -> serde_json::Value {
+        let asked = self.begin(method, params);
+        self.end(&asked).expect("an answer")
+    }
+
+    /// Asks on a thread of its own. The window is not served.
+    pub fn begin(&self, method: &'static str, params: serde_json::Value) -> Asked {
         let (send, answer) = mpsc::channel();
         let control = self.control.clone();
         std::thread::spawn(move || {
             let _ = send.send(rusterm::control::send_request(&control, method, params));
         });
+        answer
+    }
+
+    /// Serves the window until the answer is there.
+    pub fn end(&mut self, asked: &Asked) -> Result<serde_json::Value, String> {
         let deadline = Instant::now() + PATIENCE;
         loop {
             self.harness.take_wake(Duration::from_millis(5));
-            if let Ok(answer) = answer.try_recv() {
-                return answer.expect("an answer");
+            if let Ok(answer) = asked.try_recv() {
+                return answer;
             }
-            assert!(Instant::now() < deadline, "no answer to {method}");
+            assert!(Instant::now() < deadline, "no answer");
+        }
+    }
+
+    pub fn serve(&mut self, span: Duration) {
+        let end = Instant::now() + span;
+        while Instant::now() < end {
+            self.harness.take_wake(Duration::from_millis(5));
         }
     }
 }
+
+pub type Asked = mpsc::Receiver<Result<serde_json::Value, String>>;
 
 pub fn grid(harness: &Harness, id: u64) -> String {
     let dom = harness.runtime().dom();
