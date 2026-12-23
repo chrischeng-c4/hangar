@@ -26,6 +26,8 @@ use serde_json::{json, Value};
 /// Timeout for ordinary client reads/writes and waiting on UI dispatch.
 /// A tty.run reply can take as long as the user's interaction.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a client waits: longer than the window, whose error says more.
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(17);
 /// How often a request looks whether its caller still waits.
 const LOOK_FOR_CALLER: Duration = Duration::from_millis(250);
 
@@ -632,7 +634,7 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
         )
     })?;
     if method != "tty.run" {
-        let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(ANSWER_TIMEOUT));
     }
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
 

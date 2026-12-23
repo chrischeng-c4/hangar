@@ -5947,6 +5947,15 @@ fn handle_control_request(
         tty::handle(shared, sessions, envelope);
         return;
     }
+    let call = &envelope.call;
+    // A text begins when it is typed, which can be later.
+    let goes_on = match &*envelope.request.method {
+        "tab.send" | "msg.send" => !call.gone.load(std::sync::atomic::Ordering::SeqCst),
+        _ => call.begin(),
+    };
+    if !goes_on {
+        return;
+    }
     if envelope.request.method == "app.restart" {
         let id = envelope.request.id.clone();
         let ending = restart_window::ending(shared, sessions);
@@ -5988,11 +5997,6 @@ fn handle_control_request(
         return;
     }
     let (id, call) = (envelope.request.id.clone(), envelope.call);
-    // A text begins when it is typed, which can be later.
-    let types = matches!(&*envelope.request.method, "tab.send" | "msg.send");
-    if !types && !call.begin() {
-        return;
-    }
     let result = scoped_control(
         shared,
         sessions,
