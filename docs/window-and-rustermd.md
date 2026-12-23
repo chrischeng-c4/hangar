@@ -255,10 +255,11 @@ Since Surface v0.19.0 a redraw does not wait until a late GPU has finished its f
 
 What can still wait on the window's thread:
 
-- New characters are sent to the GPU one by one (chrischeng-c4/surface#586).
-- `Surface::configure`, after the surface of the window was lost or is outdated.
+- `Surface::configure`, at a new window size and after the surface of the window was lost or is outdated. Since Surface v0.20.0 a lost or outdated surface is configured in the redraw that finds it, at most once in each redraw. No redraw configures while a frame is still in flight.
 - Submit, present and making a resource, inside the driver.
 - The end of the window: the GPU is dropped before the window, and wgpu 24 waits up to 6.3 s for the last frame. When that is not done by then, wgpu panics.
+
+Since Surface v0.20.0 the new glyphs of a frame, such as Chinese input, reach the GPU through one staging buffer that Surface keeps. Before, each new glyph made a new GPU buffer (chrischeng-c4/surface#586). A frame with more new glyphs than the buffer holds still makes a larger one, and a glyph atlas that grows makes some too. No time was measured.
 
 ## Shutdown of the window
 
