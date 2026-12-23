@@ -1,0 +1,76 @@
+//! One request for a shell starts one shell, also when `rustermd` is late or
+//! its answer is lost (#217): a second one would run without a tab.
+
+mod support;
+
+use std::time::{Duration, Instant};
+
+use rusterm::daemon::SpawnSessionRequest;
+use rusterm::daemon_client::DaemonClient;
+use support::sh;
+use support::slow_daemon::{Cut, SlowDaemon};
+
+const TAB: &str = "7f3b8c62-1d1e-4d0e-9c55-0a4b6f0e2d11";
+
+fn request() -> SpawnSessionRequest {
+    let options = sh("echo ready; read x").env("RUSTERM_TAB_ID", TAB);
+    SpawnSessionRequest::from_options("w".into(), options, false)
+}
+
+fn clients(daemon: &SlowDaemon) -> (DaemonClient, DaemonClient) {
+    let connect = |path| DaemonClient::connect(path).expect("connect");
+    (connect(&daemon.socket), connect(&daemon.direct))
+}
+
+#[test]
+fn a_lost_answer_finds_the_shell_that_was_started() {
+    let daemon = SlowDaemon::start("spawn-lost");
+    let (window, direct) = clients(&daemon);
+    daemon.cut("spawn_session", Cut::After);
+    let info = window.spawn_session(request()).expect("the shell");
+    let all = direct.status().unwrap().sessions;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!((all[0].id, info.tab_id.as_deref()), (info.id, Some(TAB)));
+    assert_eq!(daemon.asked("spawn_session", None), 1);
+}
+
+#[test]
+fn a_request_that_never_arrived_is_sent_again() {
+    let daemon = SlowDaemon::start("spawn-again");
+    let (window, direct) = clients(&daemon);
+    daemon.cut("spawn_session", Cut::Before);
+    window.spawn_session(request()).expect("the shell");
+    assert_eq!(direct.status().unwrap().sessions.len(), 1);
+}
+
+#[test]
+fn a_late_answer_is_waited_for_and_not_asked_for_again() {
+    let daemon = SlowDaemon::start("spawn-late");
+    let (window, direct) = clients(&daemon);
+    daemon.hold(&["spawn_session"], Duration::from_millis(700));
+    let info = window.spawn_until(request(), &mut || false).expect("shell");
+    assert_eq!(direct.status().unwrap().sessions[0].id, info.id);
+    assert_eq!(daemon.asked("spawn_session", None), 1);
+}
+
+#[test]
+fn who_gives_up_does_not_ask_again() {
+    let daemon = SlowDaemon::start("spawn-end");
+    let (window, _) = clients(&daemon);
+    daemon.hold(&["spawn_session"], Duration::from_secs(60));
+    let start = Instant::now();
+    let stop = &mut || start.elapsed() > Duration::from_millis(300);
+    let error = window.spawn_until(request(), stop).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(daemon.asked("spawn_session", None), 1);
+}
+
+#[test]
+fn an_error_of_rustermd_is_not_asked_for_again() {
+    let daemon = SlowDaemon::start("spawn-no");
+    let (window, _) = clients(&daemon);
+    let mut request = request();
+    request.binding.profile_id = "../x".into();
+    assert!(window.spawn_session(request).is_err());
+    assert_eq!(daemon.asked("spawn_session", None), 1);
+}

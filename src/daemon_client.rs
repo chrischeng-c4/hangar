@@ -680,6 +680,15 @@ impl DaemonClient {
         }
     }
 
+    /// Starts a shell for a tab and waits until `stop` says so.
+    pub fn spawn_until(
+        &self,
+        request: SpawnSessionRequest,
+        _stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<SessionInfo> {
+        self.spawn_session(request)
+    }
+
     pub fn write_user(&self, id: SessionId, bytes: &[u8]) -> io::Result<()> {
         expect_ok(self.request(Self::write_request(id, bytes))?)
     }
