@@ -34,6 +34,19 @@ pub fn set_group_wait(wait: Duration) {
     WAITS.with(|waits| waits.set(wait));
 }
 
+/// After this long without a report of Claude, a text for it is dropped.
+const TEXT_WAITS: Duration = Duration::from_secs(60);
+
+thread_local! {
+    static TEXTS: Cell<Duration> = const { Cell::new(TEXT_WAITS) };
+}
+
+/// For tests: how long a text waits, in the windows of this thread.
+#[doc(hidden)]
+pub fn set_text_wait(wait: Duration) {
+    TEXTS.with(|texts| texts.set(wait));
+}
+
 /// What a thread of a start tells the window.
 pub(crate) enum Told {
     /// The shell of a tab, or why there is none.

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use rusterm::Launch;
 use serde_json::{json, Value};
+use support::fake_claude::FakeClaude;
 use support::sh;
 use support::slow_daemon::SlowDaemon;
 use surface_app::{Key, KeyPress, Modifiers};
@@ -153,9 +154,14 @@ impl Desk {
             r#"D='{}'; T="$RUSTERM_TAB_ID"; echo up >> "$D/up.$T"; echo hello
             read line; echo "$line" >> "$D/typed.$T"
             while [ -e "$D/hold" ]; do sleep 0.2; done
+            if [ -e "$D/app" ]; then
+                stty raw -echo
+                SENT="$D/sent.$T" exec '{}' --exact stand_in --ignored --nocapture
+            fi
             printf '\033]7501;state=idle:app=claude-code\033\\'
             while read line; do echo "$line" >> "$D/typed.$T"; done"#,
-            self.dir.display()
+            self.dir.display(),
+            std::env::current_exe().unwrap().display()
         );
         let (file, socket) = (self.file.clone(), self.daemon.socket.clone());
         let control = self.control.clone();
@@ -181,6 +187,43 @@ impl Desk {
 
     fn window(&mut self) -> &mut Harness {
         self.window.as_mut().unwrap()
+    }
+
+    /// The stand-ins have an input box, as Claude Code has.
+    fn with_input_box(self) -> Self {
+        std::fs::write(self.dir.join("app"), "").unwrap();
+        self
+    }
+
+    /// What was submitted in the input box of the tab `n`.
+    fn sent(&self, n: usize) -> String {
+        std::fs::read_to_string(self.dir.join(format!("sent.{}", tab_id(n)))).unwrap_or_default()
+    }
+
+    /// The history of messages, the newest first: the text, what became of it
+    /// and why.
+    fn history(&mut self) -> Vec<(String, String, String)> {
+        let all = self.call("msg.history", json!({ "workspace": "home" }));
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let all = all.unwrap()["messages"].as_array().unwrap().clone();
+        all.iter()
+            .map(|m| (text(&m["message"]), text(&m["status"]), text(&m["reason"])))
+            .collect()
+    }
+
+    /// Waits until the message has this status, and returns the reason.
+    #[track_caller]
+    fn becomes(&mut self, message: &str, status: &str) -> String {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let history = self.history();
+            let of = history.iter().find(|(text, ..)| text == message);
+            if let Some((_, _, why)) = of.filter(|(_, now, _)| now == status) {
+                return why.clone();
+            }
+            assert!(Instant::now() < deadline, "{message}: {history:?}");
+            self.draw_for(Duration::from_millis(50));
+        }
     }
 
     /// The programs that are started from now on do not get ready.
@@ -736,10 +779,6 @@ fn the_control_commands_know_a_tab_that_has_not_started() {
     };
     for name in ["tab-0".to_owned(), tab_id(0)] {
         refused(&mut desk, "tab.read", json!({ "target": name }));
-        let send = json!({ "target": name, "text": "hi" });
-        refused(&mut desk, "tab.send", send);
-        let message = json!({ "to": name, "message": "hi" });
-        refused(&mut desk, "msg.send", message);
     }
     let all = json!({ "to": "@all", "message": "to all" });
     let answer = desk.call("msg.send", all).unwrap();
@@ -817,4 +856,169 @@ fn the_command_line_names_a_tab_that_has_not_started() {
         "Focused tab 'tab-2'"
     );
     desk.only([2, 4]);
+}
+
+// ----- a text for a tab that has not started ------------------------------------------
+
+/// Runs in a tab in place of Claude Code, and notes what is submitted.
+#[test]
+#[ignore = "the stand-in for Claude Code"]
+fn stand_in() {
+    use std::io::{Read, Write};
+    let Ok(file) = std::env::var("SENT") else {
+        return;
+    };
+    let mut claude = FakeClaude::default();
+    let (send, keys) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = [0; 65536];
+        while let Ok(n @ 1..) = std::io::stdin().read(&mut bytes) {
+            let _ = send.send(bytes[..n].to_vec());
+        }
+    });
+    loop {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(claude.screen().as_bytes());
+        let _ = out.flush();
+        match keys.recv_timeout(Duration::from_millis(200)) {
+            Ok(bytes) => {
+                claude.key(&bytes);
+                std::fs::write(&file, claude.sent.join("\n")).unwrap();
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Tab 3 is shown and resumed; the programs that start next do not get ready.
+fn held_desk(state: &Value) -> Desk {
+    let mut desk = Desk::new(state).with_input_box();
+    desk.start_window();
+    desk.only([3]);
+    desk.wait("the resume", |d| d.typed(3) == Desk::resumed(3));
+    desk.hold()
+}
+
+#[test]
+fn a_text_starts_the_tab_and_is_sent_when_claude_is_ready() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    for (target, text) in [("tab-0".to_owned(), "first"), (tab_id(0), "second")] {
+        let send = json!({ "target": target, "text": text });
+        let answer = desk.call("tab.send", send).unwrap();
+        assert_eq!(answer["starting"], true, "{answer}");
+        assert_eq!(answer["sent"], false);
+        assert_eq!(answer["name"], "tab-0");
+        assert_eq!(answer["tab_id"], json!(tab_id(0)));
+    }
+    desk.only([0, 3]);
+    // The view stays, and the shell gets the resume line alone.
+    let list = desk.call("tab.list", json!({})).unwrap();
+    assert_eq!(list["tabs"][3]["active"], true);
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    desk.let_go();
+    desk.wait("both texts", |d| d.sent(0) == "first\nsecond");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    // A text that arrived is in no history, as for any other tab.
+    assert_eq!(desk.history(), []);
+}
+
+#[test]
+fn a_message_is_in_the_history_from_the_start_on() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let message = json!({ "to": "tab-0", "message": "history-1", "from_label": "me" });
+    let answer = desk.call("msg.send", message).unwrap();
+    let to = &answer["deliveries"][0];
+    assert_eq!(to["status"], "starting", "{answer}");
+    assert_eq!(to["name"], "tab-0");
+    assert_eq!(to["tab_id"], json!(tab_id(0)));
+    assert!(to["id"].is_u64());
+    desk.becomes("history-1", "starting");
+    desk.let_go();
+    desk.becomes("history-1", "delivered");
+    assert_eq!(desk.sent(0), "[Message from me] history-1");
+    let history = desk.history();
+    let of = history.iter().filter(|(text, ..)| text == "history-1");
+    assert_eq!(of.count(), 1);
+}
+
+#[test]
+fn a_text_is_dropped_when_claude_does_not_get_ready_in_time() {
+    rusterm::start_on_show::set_text_wait(Duration::from_secs(4));
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let message = json!({ "to": "tab-0", "message": "late-1" });
+    desk.call("msg.send", message).unwrap();
+    let send = json!({ "target": "tab-0", "text": "late-2" });
+    desk.call("tab.send", send).unwrap();
+    for text in ["late-1", "late-2"] {
+        let why = desk.becomes(text, "failed");
+        assert_eq!(why, "Claude was not ready in time");
+    }
+    desk.let_go();
+    desk.draw_for(A_WHILE * 2);
+    assert_eq!(desk.sent(0), "");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+#[test]
+fn a_text_is_dropped_when_claude_does_not_come() {
+    let mut state = one_workspace(4, 0);
+    let tabs = &mut state["workspaces"][0]["tabs"];
+    tabs[0]["claude_session_id"] = json!(conversation(3000));
+    tabs[1]["folder"] = json!("/tmp/rt-show-no-such-folder");
+    let mut desk = held_desk(&state);
+    let _holder = Holder::of(3000);
+    let send = |desk: &mut Desk, n: usize| {
+        let message = json!({ "to": format!("tab-{n}"), "message": format!("gone-{n}") });
+        desk.call("msg.send", message).unwrap();
+    };
+    send(&mut desk, 0);
+    let why = desk.becomes("gone-0", "failed");
+    assert_eq!(why, "its conversation was not resumed");
+    // Its plain shell got nothing.
+    assert_eq!(desk.typed(0), "");
+    send(&mut desk, 1);
+    let why = desk.becomes("gone-1", "failed");
+    assert_eq!(why, "its shell did not start");
+    send(&mut desk, 2);
+    desk.call("tab.close", json!({ "target": "tab-2" }))
+        .unwrap();
+    let why = desk.becomes("gone-2", "failed");
+    assert_eq!(why, "the tab was closed");
+}
+
+#[test]
+fn a_text_for_a_tab_that_is_starting_waits_too() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    desk.press("session-0");
+    desk.wait("the resume line", |d| d.typed(0) == Desk::resumed(0));
+    desk.draw_for(A_WHILE);
+    let send = json!({ "target": "tab-0", "text": "patient" });
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    desk.let_go();
+    desk.wait("the text", |d| d.sent(0) == "patient");
+}
+
+#[test]
+fn a_message_to_all_starts_no_tab() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let all = json!({ "to": "@all", "message": "to all" });
+    let answer = desk.call("msg.send", all).unwrap();
+    assert_eq!(answer["not_started"], 3);
+    assert_eq!(answer["deliveries"][0]["status"], "delivered", "{answer}");
+    desk.only([3]);
+}
+
+#[test]
+fn the_command_line_says_that_the_tab_was_started() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let (said, _) = cli(&mut desk, &["tab", "send", "tab-0", "hello"]);
+    let text = "Started tab 'tab-0'. The text is sent when Claude is ready.";
+    assert_eq!(said, text);
+    let (said, _) = cli(&mut desk, &["msg", "send", "tab-1", "hello"]);
+    let text = "Started tab 'tab-1'. The message is delivered when Claude is ready.";
+    assert_eq!(said, text);
+    desk.only([0, 1, 3]);
 }
