@@ -188,17 +188,23 @@ The same line each time still gives a frame: the text moves up by a line, and th
 
 Plain output already cost one frame for the shown tab and nearly none for a hidden one: a terminal announces output once until its screen is read, and nobody reads the screen of a hidden tab. `rustermd` also announces a report only when it differs from the last one. What was left were reports: in the shown tab the report and the output of one line were announced apart, and in a hidden tab the progress, the title, the message and the number of subtasks change nothing that the window shows.
 
-**Counting.** `src/redraws.rs` counts the frames and the values by their source, in a build with debug assertions. `RUSTERM_COUNT_REDRAWS=1` has such a build print the counts every 10 s. They hold no text of a terminal. Frames are counted where Surface starts to lay one out. In the real window that can be more than the frames on the screen: since v0.19.0 Surface also lays out when it then has no frame to draw on, and for a click, the wheel or a key while it holds a redraw. So compare the values by source between two versions of Surface, not the frames. The test harness draws once for each wake; the real window draws once for all wakes in one frame time. So the numbers of a test are the most that the real window draws for these wakes. They do not show how long a frame waits for the display.
+**Counting.** `src/redraws.rs` counts the frames and the values by their source, in a build with debug assertions. `RUSTERM_COUNT_REDRAWS=1` has such a build print the counts every 10 s. They hold no text of a terminal. Frames are counted where Surface starts to lay one out. In the real window that can be more than the frames on the screen: since v0.19.0 Surface also lays out when it then has no frame to draw on, and for a click, the wheel or a key that Surface handles itself, such as an arrow in a menu, while it holds a redraw. So compare the values by source between two versions of Surface, not the frames. The test harness draws once for each wake; the real window draws once for all wakes in one frame time. So the numbers of a test are the most that the real window draws for these wakes. They do not show how long a frame waits for the display.
 
 ## When Surface holds a redraw (#233)
 
-Since Surface v0.19.0 the window's thread does not wait for a late GPU, and on macOS at most 2 ms in each redraw for a display that has no room for a frame. The redraw is held until a frame can be shown, and then draws the newest state.
+Since Surface v0.19.0 a redraw does not wait until a late GPU has finished its frames, and on macOS it waits at most 2 ms for a display that has no room for a frame. The redraw is held until a frame can be shown, and then draws the newest state.
 
 - Everything that reaches the window by a wake waits with it: 100 ms at most while the display is late. After that, and while the GPU is late, the wakes run without a frame, about 60 times in a second at most.
 - This is true for control commands, the end of a program, answers of `rustermd` and the steps of a quit or a restart. Their own limits are 5 s and more, so none of them is urgent. Before v0.19.0 the same wait had no limit and also stopped the keys.
-- Input is not held. For a click, the wheel and keys Surface first lays out the newest state; typed text and input methods need no layout.
+- Input is not held. For a click, the wheel and the keys that Surface handles itself, such as an arrow in a menu, it first lays out the newest state. Keys that the terminal takes, shortcuts, typed text and input methods need no layout.
 - The hooks `animation_frame`, `cell_grid_fit_changed` and `node_geometry_changed` can run without a frame on the screen. The size of the terminal and the place of the tab strip come from the last two. Both take the newest value and count nothing.
-- What can still wait: new characters are sent to the GPU one by one (chrischeng-c4/surface#586).
+
+What can still wait on the window's thread:
+
+- New characters are sent to the GPU one by one (chrischeng-c4/surface#586).
+- `Surface::configure`, after the surface of the window was lost or is outdated.
+- Submit, present and making a resource, inside the driver.
+- The end of the window: the GPU is dropped before the window, and wgpu 24 waits up to 6.3 s for the last frame. When that is not done by then, wgpu panics.
 
 ## Shutdown of the window
 

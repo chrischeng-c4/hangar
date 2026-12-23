@@ -20,8 +20,9 @@ const PRINT_EVERY: Duration = Duration::from_secs(10);
 pub struct Counts {
     /// Layouts of the window, for whatever reason. Not each one is seen: Surface
     /// lays out too when it then has no frame to draw on, and for a click, the
-    /// wheel or a key while it holds a redraw. Compare `values` between two
-    /// versions of Surface, not this.
+    /// wheel or a key that it handles itself, such as an arrow in a menu, while
+    /// it holds a redraw. Compare `values` between two versions of Surface, not
+    /// this.
     pub frames: u64,
     /// The values that arrived, by what sent them. Several can share a frame.
     pub values: BTreeMap<&'static str, u64>,
