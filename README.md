@@ -135,7 +135,7 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Profile 內的 workspace 排序模式與篩選文字）、它們的分頁（順序、目前所在資料夾、釘選狀態、最後狀態 `last_status` 與任務摘要 `task_summary`，以及進行中的 Claude Code `claude_session_id`），以及選取的 workspace 與分頁，關掉 rusterm 再開仍在。輸出、捲動紀錄與視窗大小不保存。
 
 - **一般分頁**：在原本的資料夾開一個新的 shell，到第一次顯示時才啟動；在那之前分頁會先顯示上次儲存的資料夾名稱與狀態（待重啟後的即時回報更新）。資料夾不見了的分頁會顯示「shell 沒有啟動」的畫面，可以重試。
-- **Claude Code 分頁背景自動恢復**：rusterm 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，所有含有有效 `claude_session_id` 的分頁（包含背景分頁）都會在背景啟動 shell 並直接送出 `claude --resume <id>` 自動續接對話；背景分頁維持靜默不觸發非必要重繪，並先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
+- **Claude Code 分頁背景自動恢復**：rusterm 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，只有正在顯示的分頁和釘選的分頁會啟動 shell 並送出 `claude --resume <id>`；釘選分頁每次啟動 4 個。仍在 `rustermd` 執行的分頁照常接回。其他 Claude 分頁顯示月亮圖示（Not started），保留名稱、資料夾、釘選和對話 id，第一次顯示時才啟動並續接（見 [docs/restart-window.md](docs/restart-window.md)）。啟動後先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
   - 存的是分頁終端正在顯示的對話。對話移到背景（`←`）時，依前景 transcript 結尾的 `continued-in` 紀錄存背景 session 的 id（之後又在前景對話就存前景的；紀錄與 `parkedJobId` 不一致或讀不出時不改）；`claude attach` 或 `claude --resume` 接上執行中的背景 session 時，從啟動參數辨認。只掛在分頁程序樹底下的背景 job、`claude -p` 與 SDK 的執行不算該分頁的對話。無法判斷時保留原本的 id。舊版 Hangar 的 `hangard` 沒有分頁 id 或版面資訊時，不以資料夾猜分頁。同一個 id 寫入 `workspaces.json` 時只留在顯示它的分頁。
   - 這些欄位是 Claude Code 未公開的格式（以 2.1.353 查證）。欄位不見時，存分頁自己的 session id。
 

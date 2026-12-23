@@ -2,10 +2,9 @@
 //! The rules are in `docs/message-and-draft.md`.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::control::Call;
 use crate::input;
 use crate::input_box::{self, Content, InputBox};
 use crate::terminal::{Prompt, State};
@@ -48,8 +47,21 @@ pub struct Message {
     pub text: String,
     /// The sender wants a bracketed paste in any program.
     pub paste: bool,
-    /// The sender does not wait any more.
-    pub gone: Arc<AtomicBool>,
+    /// It has begun with the first key that is typed for it.
+    pub(crate) call: Call,
+    pub(crate) whom: For,
+}
+
+/// Which program a message may reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum For {
+    /// Also a shell.
+    #[default]
+    Anyone,
+    /// Nothing is typed unless Claude Code runs in the tab.
+    Claude,
+    /// The same, and the text is typed as keys, with Enter or without.
+    ClaudeKeys { enter: bool },
 }
 
 /// What became of a draft in the box.
@@ -290,8 +302,11 @@ fn attempt(
     message: &Message,
     course: &mut Course,
 ) -> io::Result<Result<Draft, Why>> {
-    if message.gone.load(Ordering::Acquire) {
+    if message.call.is_gone() {
         return Ok(Err(Why::Gone));
+    }
+    if let For::ClaudeKeys { enter } = message.whom {
+        return keys(tab, message, enter, course);
     }
     let mut now = tab.look()?;
     let text = message.text.replace(['\x1b', '\x03'], "");
@@ -317,20 +332,20 @@ fn attempt(
         .as_ref()
         .is_none_or(|status| status.app.is_none())
     {
-        return as_before(tab, message, &now).map(Ok);
+        return as_before(tab, message, &now);
     }
     if asks(&now) {
-        return Ok(Err(Why::Question));
+        return Ok(Err(question(tab, message)));
     }
     if !now.is_claude_code() {
         if tab.half_written() && !tab.at_prompt() {
             return Ok(Err(Why::HalfWritten));
         }
-        return as_before(tab, message, &now).map(Ok);
+        return as_before(tab, message, &now);
     }
     let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
         if tab.at_prompt() {
-            return as_before(tab, message, &now).map(Ok);
+            return as_before(tab, message, &now);
         }
         return Ok(Err(Why::NoBox));
     };
@@ -341,6 +356,9 @@ fn attempt(
         (Content::Empty, _) => {}
         (Content::Draft(_), false) if found.menu => return Ok(Err(Why::Menu)),
         (Content::Draft(_), false) => {
+            if !message.call.begin() {
+                return Ok(Err(Why::Gone));
+            }
             course.stashed = true;
             tab.write(CTRL_S)?;
             writes += 1;
@@ -357,6 +375,9 @@ fn attempt(
         }
     }
 
+    if !course.stashed && !message.call.begin() {
+        return Ok(Err(Why::Gone));
+    }
     // Always as a paste: typed letters are commands in vim mode.
     course.typed = true;
     // An Enter right behind a backslash only makes a new line.
@@ -535,7 +556,58 @@ fn letters(text: &str) -> (String, Vec<char>) {
     )
 }
 
-fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Draft> {
+/// The last report says that the program waits for an answer. The answer can
+/// have ended it.
+fn question(tab: &mut dyn Tab, message: &Message) -> Why {
+    if message.whom != For::Anyone && tab.at_prompt() {
+        return Why::Ended;
+    }
+    Why::Question
+}
+
+/// Keys that waited for Claude Code. Where it asks something they would be an
+/// answer, so they need an input box.
+fn keys(
+    tab: &mut dyn Tab,
+    message: &Message,
+    enter: bool,
+    course: &mut Course,
+) -> io::Result<Result<Draft, Why>> {
+    let now = tab.look()?;
+    if now.exit.is_some() || !now.is_claude_code() {
+        return Ok(Err(Why::Ended));
+    }
+    if asks(&now) {
+        return Ok(Err(question(tab, message)));
+    }
+    if !now.screen.bracketed_paste || input_box::read(&now.screen).is_none() {
+        let ended = tab.at_prompt();
+        return Ok(Err(if ended { Why::Ended } else { Why::NoBox }));
+    }
+    if !message.call.begin() {
+        return Ok(Err(Why::Gone));
+    }
+    let writes = match (message.text.is_empty(), enter) {
+        (true, true) => vec![(Duration::ZERO, ENTER.to_vec())],
+        (true, false) => Steps::new(),
+        _ => steps(&message.text, message.paste, enter, &now),
+    };
+    course.typed = true;
+    for (pause, bytes) in writes {
+        tab.pause(pause)?;
+        tab.write(&bytes)?;
+    }
+    Ok(Ok(Draft::None))
+}
+
+/// For a program that is not Claude Code, such as a shell.
+fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Result<Draft, Why>> {
+    if message.whom != For::Anyone {
+        return Ok(Err(Why::Ended));
+    }
+    if !message.call.begin() {
+        return Ok(Err(Why::Gone));
+    }
     for (pause, bytes) in steps(&message.text, message.paste, true, now) {
         tab.pause(pause)?;
         tab.write(&bytes)?;
@@ -543,7 +615,7 @@ fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Draf
     if now.screen.scroll_offset > 0 {
         tab.to_bottom();
     }
-    Ok(Draft::None)
+    Ok(Ok(Draft::None))
 }
 
 /// A tab that is reached without a queue. Each call waits.
@@ -600,6 +672,8 @@ mod tests {
     use super::fake_claude::FakeClaude;
     use super::*;
     use crate::terminal::{program_status_from_vt, snapshot_from_vt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     /// A tab with the stand-in. Time passes only in the pauses.
     struct Model {
@@ -618,6 +692,8 @@ mod tests {
         /// How long the program needs to draw, and what it drew when.
         lag: Duration,
         drawn: Vec<(Instant, FakeClaude)>,
+        /// The sender goes away in the first pause.
+        leaves: Option<Arc<AtomicBool>>,
     }
 
     impl Model {
@@ -635,6 +711,7 @@ mod tests {
                 screen: None,
                 broken_after: None,
                 prompt: false,
+                leaves: None,
             }
         }
 
@@ -654,9 +731,20 @@ mod tests {
         Message {
             text: text.into(),
             paste: false,
-            gone: Arc::default(),
+            call: Call::default(),
+            whom: For::Anyone,
         }
     }
+
+    fn held(tab: &mut Model, text: &str, whom: For) -> Answer {
+        let message = Message {
+            whom,
+            ..message(text)
+        };
+        try_now(tab, &message)
+    }
+
+    const KEYS: For = For::ClaudeKeys { enter: true };
 
     fn not(why: Why) -> Answer {
         Answer::Not {
@@ -700,6 +788,9 @@ mod tests {
         }
 
         fn pause(&mut self, pause: Duration) -> io::Result<()> {
+            if let Some(gone) = self.leaves.take() {
+                gone.store(true, Ordering::SeqCst);
+            }
             self.time += pause;
             Ok(())
         }
@@ -1108,10 +1199,21 @@ mod tests {
     #[test]
     fn a_sender_that_is_gone_takes_its_message_with_it() {
         let mut tab = Model::new(FakeClaude::with_draft("my draft"));
-        let mut message = message("hi");
-        message.gone = Arc::new(AtomicBool::new(true));
+        let message = message("hi");
+        message.call.gone.store(true, Ordering::SeqCst);
         assert_eq!(try_now(&mut tab, &message), not(Why::Gone));
         assert!(tab.writes.is_empty());
+    }
+
+    #[test]
+    fn a_sender_that_leaves_before_the_first_key_takes_its_message_with_it() {
+        for draft in ["", "my draft"] {
+            let mut tab = Model::new(FakeClaude::with_draft(draft));
+            let message = message("hi");
+            tab.leaves = Some(Arc::clone(&message.call.gone));
+            assert_eq!(try_now(&mut tab, &message), not(Why::Gone));
+            assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+        }
     }
 
     #[test]
@@ -1170,6 +1272,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_text_for_claude_alone_never_goes_into_a_shell_or_another_agent() {
+        let report = |app: &str| format!("\x1b]7501;app={app}:state=done\x07$ ");
+        let asked = "\x1b]7501;app=claude-code:state=blocked\x07$ ".to_owned();
+        for (screen, prompt) in [
+            ("$ ".to_owned(), true),
+            ("$ ".to_owned(), false),
+            (report("claude-code"), true),
+            (asked, true),
+            (report("codex"), true),
+            (report("codex"), false),
+        ] {
+            for whom in [For::Claude, KEYS] {
+                let mut tab = Model::new(FakeClaude::default());
+                (tab.screen, tab.prompt) = (Some(screen.clone()), prompt);
+                let answer = held(&mut tab, "ls", whom);
+                assert_eq!(answer, not(Why::Ended), "{screen:?} {prompt} {whom:?}");
+                assert!(tab.writes.is_empty() && !Why::Ended.passes());
+            }
+        }
+        let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+        let answer = held(&mut tab, "hi", For::Claude);
+        assert_eq!(answer, Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["hi"]);
+    }
+
+    #[test]
+    fn keys_that_waited_need_an_input_box() {
+        let mut asks = FakeClaude::default();
+        asks.question = true;
+        let mut page = FakeClaude::default();
+        page.page = true;
+        for (claude, why) in [(asks, Why::Question), (page, Why::NoBox)] {
+            for text in ["", "1", "\x1b"] {
+                let mut tab = Model::new(claude.clone());
+                assert_eq!(held(&mut tab, text, KEYS), not(why));
+                assert!(tab.writes.is_empty() && why.passes());
+            }
+        }
+        let mut tab = Model::new(FakeClaude::default());
+        let without = For::ClaudeKeys { enter: false };
+        assert_eq!(held(&mut tab, "ab", without), Answer::Sent(Draft::None));
+        assert_eq!(held(&mut tab, "", KEYS), Answer::Sent(Draft::None));
+        assert_eq!(tab.writes, [&b"ab"[..], b"\r"]);
+        assert_eq!(tab.claude.sent, ["ab"]);
+    }
+
     /// A pasted `/help` opens a page in the place of the box.
     #[test]
     fn a_box_that_is_gone_after_the_enter_is_said() {
@@ -1205,7 +1354,7 @@ mod tests {
         // The most that each look may take, and not only here.
         let looks = QUIET + SHOWS * 4 + BEFORE_ENTER + COMES_BACK * 2;
         assert!(tab.time - start <= looks);
-        let all = crate::HANDED_BACK + WAITS + NEXT_TRY + looks;
+        let all = WAITS + NEXT_TRY + looks;
         assert!(all < Duration::from_secs(15), "{all:?}");
     }
 

@@ -19,9 +19,14 @@ struct Held {
     /// How long each kind of request waits, by its `op`.
     delays: HashMap<String, Duration>,
     asked: Vec<(String, Option<u64>)>,
+    /// The newest request of each kind that was passed on.
+    passed: HashMap<String, serde_json::Value>,
     /// The next request of this kind loses its connection.
     cut: Vec<(String, Cut)>,
     subscribers: Vec<UnixStream>,
+    clients: Vec<UnixStream>,
+    /// How many connections are open.
+    open: usize,
 }
 
 /// When a connection ends.
@@ -31,6 +36,8 @@ pub enum Cut {
     Before,
     /// `rustermd` carries it out, and nobody hears its answer.
     After,
+    /// Right after the answer.
+    Behind,
 }
 
 type Shared = Arc<(Mutex<Held>, Condvar)>;
@@ -63,7 +70,11 @@ impl SlowDaemon {
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let (shared, upstream) = (Arc::clone(&shared), upstream.clone());
-                std::thread::spawn(move || relay(client, &upstream, &shared));
+                shared.0.lock().unwrap().open += 1;
+                std::thread::spawn(move || {
+                    relay(client, &upstream, &shared);
+                    shared.0.lock().unwrap().open -= 1;
+                });
             }
         });
         Self {
@@ -100,10 +111,27 @@ impl SlowDaemon {
         }
     }
 
+    /// Ends every connection, as a `rustermd` that has gone. A new one works.
+    pub fn end_connections(&self) {
+        let clients = std::mem::take(&mut self.held.0.lock().unwrap().clients);
+        for stream in clients {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        // An end that is still open here is not gone for the client.
+        while self.held.0.lock().unwrap().open > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The kinds of all requests that arrived, in their order.
     pub fn order(&self) -> Vec<String> {
         let held = self.held.0.lock().unwrap();
         held.asked.iter().map(|(op, _)| op.clone()).collect()
+    }
+
+    /// The newest request of this kind that `rustermd` got.
+    pub fn last(&self, op: &str) -> Option<serde_json::Value> {
+        self.held.0.lock().unwrap().passed.get(op).cloned()
     }
 
     /// How many requests of this kind arrived, for one tab or for all.
@@ -128,6 +156,8 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
         return;
     };
     let mut requests = BufReader::new(client.try_clone().expect("clone"));
+    let known = client.try_clone().expect("clone");
+    held.0.lock().unwrap().clients.push(known);
     let mut answers = BufReader::new(server.try_clone().expect("clone"));
     let (mut to_client, mut to_server) = (client, server);
     let mut line = String::new();
@@ -150,11 +180,13 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
         if to_server.write_all(line.as_bytes()).is_err() {
             break;
         }
+        held.0.lock().unwrap().passed.insert(op.clone(), request);
         loop {
             line.clear();
             if !answers.read_line(&mut line).is_ok_and(|count| count > 0)
-                || cut.is_some()
+                || cut == Some(Cut::After)
                 || to_client.write_all(line.as_bytes()).is_err()
+                || cut == Some(Cut::Behind)
             {
                 let _ = to_client.shutdown(std::net::Shutdown::Both);
                 return;

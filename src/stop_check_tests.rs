@@ -99,6 +99,40 @@ fn a_tab_of_another_profile_without_a_shell_loses_the_id_too() {
     );
 }
 
+/// The other tab can end first: then this one still resumes it.
+#[test]
+fn a_tab_that_has_not_started_waits_for_the_conversation_that_moved() {
+    let mut cold = tab(9, Some("x"));
+    cold.live = None;
+    let mut two = cold.clone();
+    two.waiting_claude_session_id = Some("w".to_owned());
+    let mut rusterm = rusterm(vec![tab(1, Some("x")), cold, two]);
+    assert!(rusterm.holds_elsewhere(1, "x"));
+    // Each look of the running tab comes here.
+    for _ in 0..2 {
+        rusterm.claim_claude(1, "x", &|_| Seen::Runs(None));
+        assert!(!rusterm.holds_elsewhere(1, "x"));
+        let tabs = &rusterm.workspaces[0].sessions;
+        assert_eq!(tabs[1].claude_session_id, None);
+        assert_eq!(tabs[1].waiting_claude_session_id.as_deref(), Some("x"));
+        assert_eq!(tabs[1].session_name.as_deref(), Some("name-x"));
+        assert!(tabs[1].not_started());
+        assert_eq!(tabs[2].claude_session_id.as_deref(), Some("w"));
+        assert_eq!(tabs[2].waiting_claude_session_id.as_deref(), Some("x"));
+    }
+}
+
+#[test]
+fn a_profile_with_a_tab_that_has_not_started_is_in_use() {
+    let mut cold = tab(1, Some("x"));
+    cold.live = None;
+    let mut ended = tab(2, None);
+    ended.exit = Some(crate::terminal::ExitStatus::Code(0));
+    assert!(rusterm(vec![ended.clone(), cold]).has_tabs_in_use());
+    assert!(!rusterm(vec![ended]).has_tabs_in_use());
+    assert!(rusterm(vec![tab(3, None)]).has_tabs_in_use());
+}
+
 #[test]
 fn only_claude_tabs_without_a_certain_id_are_named() {
     let mut claude_without = tab(2, None);
@@ -464,6 +498,86 @@ fn the_would_end_question_uses_the_chinese_lines() {
     assert_eq!(ask_of(state).map(|ask| ask.seq), Some(7), "it was pressed");
 }
 
+/// Each way the window ends says in the log which held texts went with it.
+mod ended {
+    use super::*;
+    use crate::held_text::tests::hold_three;
+    use std::process::Command;
+
+    const PATH: &str = "RUSTERM_TEST_END";
+
+    /// Ends a window by the way that [`PATH`] names. It runs as a program of
+    /// its own, so that the test below can read its log.
+    #[test]
+    #[ignore = "run by the test of the log"]
+    fn a_window_ends() {
+        let Ok(path) = std::env::var(PATH) else {
+            return;
+        };
+        let (mut harness, state, sessions) =
+            open(asked(Stop::Quit, Check::Checking, Some(Check::Clean)));
+        state.1.update(|h| {
+            // The question of a stop would hold the close request.
+            if path.ends_with("close") {
+                h.restart_ask = None;
+            }
+            hold_three(h);
+        });
+        match path.as_str() {
+            "close" => assert!(harness.runtime_mut().request_close().unwrap()),
+            "keep-running" => crate::quit_detach(state, &sessions),
+            "stop-own-shells" => checked(state, &sessions, 7, done(&[])),
+            "rustermd-stopped" => stopped(state, &sessions, Ok(())),
+            "restart" => crate::restart_window::finish(
+                crate::restart_window::Done::went_well(),
+                state,
+                &sessions,
+            ),
+            "keep-running-and-close" => {
+                crate::quit_detach(state, &sessions);
+                assert!(harness.runtime_mut().request_close().unwrap());
+            }
+            other => panic!("{other}"),
+        }
+        // A close request that is allowed takes the queued one with it.
+        if !path.ends_with("close") {
+            assert!(harness.runtime_mut().take_close(), "the window stays");
+        }
+    }
+
+    #[test]
+    fn each_way_the_window_ends_logs_each_lost_text_once() {
+        let mut wrong = Vec::new();
+        for path in [
+            "close",
+            "keep-running",
+            "stop-own-shells",
+            "rustermd-stopped",
+            "restart",
+            "keep-running-and-close",
+        ] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "stop_check::tests::ended::a_window_ends"])
+                .args(["--ignored", "--nocapture"])
+                .env(PATH, path)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{path}: {log}");
+            assert!(!log.contains("secret"), "{path}: {log}");
+            let lines = log
+                .lines()
+                .filter(|line| line.contains("a text for the tab"));
+            let count = |words: &str| lines.clone().filter(|l| l.contains(words)).count();
+            let found = (lines.clone().count(), count("may not have been sent"));
+            if found != (3, 1) {
+                wrong.push((path, found));
+            }
+        }
+        assert!(wrong.is_empty(), "lines, and of them typed: {wrong:?}");
+    }
+}
+
 mod flush {
     use super::*;
     use crate::restart_window::{keep, Keep};
@@ -588,7 +702,7 @@ fn a_tab_whose_resume_could_not_start_keeps_its_conversation() {
     let mut stored = tab(9, Some("a"));
     stored.live = None;
     let mut shown = rusterm(vec![stored]);
-    shown.resume_saved_claude_tabs(&sessions);
+    shown.resume_every_tab(&sessions);
     let tab = &shown.workspaces[0].sessions[0];
     assert!(tab.resume_pending);
     assert_eq!(tab.claude_session_id.as_deref(), Some("a"));

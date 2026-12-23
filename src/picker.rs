@@ -13,7 +13,8 @@ use crate::look::{
     SECONDARY_CONTAINER, SURFACE_HIGH,
 };
 use crate::view::{
-    gap, group, icon, inline, medium, mono, pad, spacer, state_of, symbol, tab_of, text, V,
+    gap, group, icon, inline, medium, mono, name_ink, pad, spacer, spoken, state_of, symbol,
+    tab_of, text, V,
 };
 use crate::{Rusterm, Session, Shared, Ui, Workspace};
 
@@ -350,7 +351,7 @@ fn row_view(index: usize, m: &Match<'_>, selected: bool, state: Shared, ui: &Ui)
     let ink = if selected {
         ON_SECONDARY_CONTAINER
     } else {
-        ON_SURFACE
+        name_ink(m.session, ON_SURFACE)
     };
     let sub_ink = if selected {
         ON_SECONDARY_CONTAINER
@@ -425,7 +426,7 @@ fn row_view(index: usize, m: &Match<'_>, selected: bool, state: Shared, ui: &Ui)
     let ws_idx = m.workspace_index;
     let sess_idx = m.session_index;
     let click_ui = ui.clone();
-    let node = Node::new(Role::Button, name)
+    let node = Node::new(Role::Button, spoken(m.session, name.to_owned()))
         .id(format!("go-to-tab-row-{index}"))
         .tab_index(-1)
         .styled(style);

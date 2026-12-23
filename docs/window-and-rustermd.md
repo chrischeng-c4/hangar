@@ -92,10 +92,19 @@ This queue also corrects three faults that `main` has today:
 - The request could not be written completely: `rustermd` does not carry out a line without its end, so it is sent again on a new connection.
 - The connection ended after the request: it is not known whether it arrived. `rustermd` counts the writes of a tab (`user_input_seq`). The writer asks for the count on a new connection. Unchanged: it is sent again. Higher by exactly this write: it arrived. Anything else is not known, because another client, an older window or `rustermd` itself may have written too.
 - When it is not known whether it arrived, the write is not repeated and counts as failed. A key that is missing can be typed again; a command that ran twice cannot be taken back.
-- After a write that failed, the input that waits behind it is dropped, whatever the reason was. Otherwise a command that lost a part would run with the Enter behind it. Sizes, scrolling and Clear stay.
+- After a write that failed, the input that waits behind it is dropped, whatever the reason was. Otherwise a command that lost a part would run with the Enter behind it. Sizes, scrolling and Clear stay. The same holds when the connection ends during a scroll, a size or a Clear.
 - The questions for the screen and the status before a paste change nothing, so they are asked once more on a new connection.
 
 **Input that is lost is written to the log**, one line for each loss, with the tab and about how many bytes, and never with the text: it can be a password. The same is said once when a tab starts to refuse input.
+
+**The start of a shell** is asked for once too, or a second shell would run without a tab. When the connection ends before the answer, the shell is looked up in the list of `rustermd` by the id of its tab, and only when it is not there the request is sent once more. When there is no answer in time, it is not sent again: the caller hears of an error, or goes on waiting when it is not the thread of the window. The list is asked once and may take 2 s. In `src/sessions.rs` the start has three steps: `prepare_spawn` and `attach_spawned` belong to the thread of the window, and the request between them to any thread.
+
+A tab that has no shell yet and is shown, or starts with the window, takes these steps on three threads (#217): the window prepares the request, a thread `tab-start` waits for `rustermd`, and the window attaches the answer to the tab with this tab id. It gives up only when the window ends. See [restart-window.md](restart-window.md).
+
+Two rare cases are left:
+
+- After the time limit of 10 s the list is asked once. A shell that `rustermd` starts later than that runs without a tab until the next window attaches it. When the tab was closed and opened again, or started again, meanwhile, there are two shells with one tab id, and the next window can take the late, unused one. So a caller that waits on a thread of its own does not give up while the window runs.
+- A tab that was closed and opened again keeps its id. When there is no answer in time or the answer is lost, and the new shell was not started, the lookup can find the old one that is still ending.
 
 **What the user sees while a write waits:** as today, the typed text does not appear, but the window goes on. When it has waited for more than a few seconds, Rusterm writes one line to its log. A hint in the window would need an approved design, so it is a separate issue and not part of 0.8.1.
 
@@ -105,14 +114,53 @@ This queue also corrects three faults that `main` has today:
 
 **The resume guard** compares the count of user input from before its check with the count when it is the turn of its line. The writer asks for the count, and types the line at once when it did not change. So each tab is asked on its own, right before its own line, however many tabs are resumed; keys that the window took earlier are sent first and stop the guard; and keys of another client stop it too. Without an answer nothing is typed. The window marks the tab as resuming only when it hears that the line was typed.
 
-## Control commands (part 3, second pull request)
+## Control commands (part 3)
 
 A command has up to three steps. The window thread finds the tab and checks the rights, a worker asks `rustermd` or runs git, and the window thread applies the result. Commands that need no worker (`tab list`, `tab status`, `workspace list` and the like) answer from the mirror at once, with no request.
 
 - Answers and errors keep their text.
 - Commands of one connection stay in order, because its thread waits for each answer. Text for one tab is ordered by its queue.
 - The third step looks the workspace and the tab up again by their ids, as they may have moved or closed in the meantime.
-- **A caller that gave up** after 15 s: input that is still in the queue is taken out and never typed. Input that was already sent cannot be taken back, and the error then says that it may still arrive.
+- **A caller that gave up**, after 15 s or because it ended: a command that has not begun is not carried out, and text that still waits in the queue is not typed. What has begun is finished. The error after 15 s says which of the two it is: "nothing was done" (for a text "nothing was typed") or "it may still be carried out". A caller has to keep its connection open until the answer.
+
+There are two pull requests:
+
+- **A: commands that need no third step.** `tab read`, `ws discover` and `tab send`. `tab send` answers when the text is written, also without Enter; before, it answered when the text was in the queue. When the text is lost on the way, the answer is the error `failed to write to terminal: ...`, and it says whether a part may have arrived.
+- **B: commands that start a shell or make a worktree**, and the tab picker. They need the third step. Details follow.
+
+### Commands that start a shell or make a worktree
+
+`tab open`, `ws create`, `tab reopen`, the new shell after `tab close` closed the last tab of a workspace, and a command for a plain shell tab that has no shell.
+
+1. **Window:** the checks, the profile, the workspace, and what `rustermd` is asked for (`prepare_spawn`).
+2. **Worker:** the folders, git, the look for a tab that can be used again, and the start of the shell. It waits for `rustermd` as long as the window runs.
+3. **Window:** the profile and the workspace by their ids, then the tab (`attach_spawned`). A line of `--cmd` goes into the queue of the tab, and the answer comes when it is written.
+
+Two of them start their shell as a [saved tab that is shown](#every-call-from-the-window-thread-to-rustermd-or-git) does, so the tab is there at once in the state "starting": the new shell after `tab close`, and a plain shell tab that a command names. The command is answered when the tab has its shell. `tab open --reuse` on a saved Claude tab that has not started starts it in the same way, so it resumes its conversation and never gets a plain shell; its answer does not wait for the shell. A window without `rustermd` starts each shell in step 3.
+
+A workspace has an id for this. It is a number that is used once in a run. It is not saved, is another one after a restart, and never goes out over the control socket. The profile that is shown does not change between the steps.
+
+| In the meantime | What happens |
+|---|---|
+| The workspace was moved or renamed | The tab goes to that workspace |
+| The workspace or the profile was closed | The new shell is closed, and the answer is an error |
+| The caller was told of the time-out | A shell that was not asked for is not started. One that has no tab yet is closed; nobody can have used it. A tab that is there stays |
+| The caller closed its connection | Everything is finished and the tab stays, so a script that sends and leaves gets its tab |
+| Another call with `--reuse` opened the tab | The new shell is closed, and that tab is the answer |
+| The shell does not start | The answer is an error and there is no new tab. A tab that `tab reopen` took is back in its place in the list of closed tabs |
+| A dialog or a private sign-in opened | The tab opens without focus |
+
+The error after 15 s names what exists by then, the worktree and its branch or the tab, and says that a second try can make a second tab. Rusterm removes no worktree and no branch.
+
+**git** runs with the guards of [`wt new`](new-work.md#branch-and-base) and has 60 s for all its calls in one command. The caller hears after 15 s that git still works. At the limit the process group gets SIGTERM and 3 s later SIGKILL. After SIGTERM git removes a worktree that it has not finished; only the branch stays, and the next call uses it. After SIGKILL a folder that is not complete can stay. A later call refuses it and names the folder, see [new-work.md](new-work.md#a-worktree-that-is-not-complete) for how it is known. Rusterm deletes only what git made in this call, and leaves that to git.
+
+**One worktree at a time** is made in each repository, or a second call would find the folder of the first one half filled and start a shell in it. The lock is a `flock` on the common git folder, so it writes no file and holds between processes, also for `wt new`. The wait for it counts into the 60 s, and its error says that another worktree of this repository is being made. The descriptor is close-on-exec: a program that a hook leaves behind must not keep the lock. git that somebody runs by hand does not take it.
+
+### The tab picker
+
+It opens at once, with its text field and what the window knows: the last result for this workspace, or the folders of its open tabs. A new worktree is made by a worker, and its shell is then started by a second one; the picker stays open until that shell runs, so that what is typed does not go into another tab. Choosing a row starts its shell as ⌘T does, which is part 4. A worker looks at the disk when a workspace is shown for the first time, when it is shown with another folder, and each time the picker opens. New entries come at the end, and those that are gone leave. The entry that has the keyboard keeps it, also when one above it leaves; when that entry itself is gone, the keyboard goes back to the text field, or to the first entry, so no other worktree is taken for it. What was typed stays too. While the kind of the folder is not known, the text field is there; when the folder is no repository, it goes away. The path under the field comes from the result and not from the disk.
+
+While a worktree is made, a second Enter does nothing. Escape closes the picker, git goes on, and no tab opens after that.
 
 ## Every call from the window thread to rustermd or git
 
@@ -128,11 +176,13 @@ A command has up to three steps. The window thread finds the tab and checks the 
 | `resize`, `scroll`, `scroll_to_bottom`, `scroll_to_match`, `clear_scrollback` | layout, wheel, Find, Clear | queue of the tab | 2 |
 | `user_input_seq` | resume guard | mirror and queue | 2 |
 | `close_session` | closing a tab, end of the undo time | queue of the tab, as its last item | 2 |
-| `write_user` | `tab send`, `msg send`, `tab open --cmd` | queue, the answer is sent when it is written | 3 |
-| `tail_lines` | `tab read` | control worker | 3 |
-| `ensure_worktree`, `discover_workspace` | `tab open --worktree`, `ws discover`, tab picker | worker | 3 |
-| `spawn_session` | `tab open`, `ws create`, `tab reopen`, a command for a tab without a shell | control worker, then attached | 3 |
-| `spawn_session` | new tab, new workspace, reopening, starting again, a saved tab that is shown | worker; the tab appears when its shell runs | 4 |
+| `write_user` | `tab send`, `msg send` | queue, the answer is sent when it is written | 3 A |
+| `write_user` | `tab open --cmd` | the same | 3 B |
+| `tail_lines` | `tab read` | control worker | 3 A |
+| `discover_workspace`, which only reads files | `ws discover` | control worker | 3 A |
+| `ensure_worktree`, which runs git, and `discover_workspace` | `tab open --worktree`, tab picker | worker | 3 B |
+| `spawn_session` | `tab open`, `ws create`, `tab reopen`, a command for a tab without a shell | control worker, then attached | 3 B |
+| `spawn_session` | new tab, new workspace, reopening, starting again, a saved tab that is shown | worker; the tab appears at once in a state "starting" and keeps what is typed until its shell runs. Otherwise the keys right after ⌘T would go into the old tab | 4 |
 | `save_layout`, `set_auto_nudge` | every change of tab, every change of the status of an agent | a background thread for each, only the newest value | 1 |
 | `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4 |
 | `pipeline` (`CheckIdle`) | removing a profile | worker | 4 |
@@ -143,6 +193,8 @@ A command has up to three steps. The window thread finds the tab and checks the 
 ## The layout and the Auto-Ask switches
 
 `rustermd` keeps the layout of the tabs for the next window. The window sends all of it with each change of tab and each change of the status of an agent, so with many agents this is the most frequent request. Each of the two has a place for one value that waits. A newer value takes the place of the one before, and the next is sent only after the answer for the last one, however long that takes. So an older value never replaces a newer one.
+
+The switches also name the tabs that were closed with ⌘W and whose shell still runs, as off: nobody sees such a tab, so nothing may be typed into it. Without that, "off" for a tab that is closed right after it could be skipped, because the newest value no longer had the tab. A tab that is opened again gets its own switch back.
 
 `rustermd` has the layout only in memory. A stop of `rustermd` therefore waits for no layout: the tabs come back from `workspaces.json`, which has a writer of its own.
 
@@ -227,6 +279,8 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - Output and a new size together: the last screen has the new size and the last output.
 - The resume guard does not type when a key came first, from this window or from another client.
 - A paste, a send and a button on a screen that is late or was never read; a copy in one tab and a paste in another; a subscription that broke (`tests/window_late.rs`).
+- Control commands with late answers: `tab read`, `ws discover` and `tab send` do not stop the window, a text is "sent" only when it is written, and what a caller gave up is not carried out later (`tests/control_waits.rs`).
+- Commands that start a shell, with a `rustermd` and a git that take 2 s: the window goes on, and each row of the table above (`tests/control_starts.rs`). The tab picker: `tests/quick_tabs.rs`. A hook that sleeps, one that leaves a program behind, and two worktrees with one name at once (`tests/worktree_guards.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
 - The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).
