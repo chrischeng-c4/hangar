@@ -455,11 +455,26 @@ impl Rusterm {
                 }
                 continue;
             }
-            // Its own Claude is no other holder.
+            // It runs in the tab by now, for example because the user has
+            // resumed it by hand: nothing is typed, and it stays.
             let running = live.claude_session();
-            if matches!(&found, Found::Kept(saved, _)
-                if running.is_some_and(|info| took_up(&info, saved, saved)))
-            {
+            let runs = |saved: &str, end: &str| {
+                let running = running.as_ref();
+                running.is_some_and(|info| took_up(info, saved, end))
+            };
+            let runs = match &found {
+                Found::Free { saved, end, .. }
+                | Found::Sent {
+                    saved,
+                    end,
+                    typed: false,
+                    ..
+                } => runs(saved, end),
+                Found::Kept(saved, _) => runs(saved, saved),
+                _ => false,
+            };
+            if runs {
+                tab.starting = None;
                 continue;
             }
             let used = live.transport().user_input_seq() != wait.input_seq
@@ -504,11 +519,6 @@ impl Rusterm {
                     }
                     say_kept(tab, &saved);
                     keep(tab, &saved);
-                    // The user has just resumed it here by hand.
-                    let running = live.claude_session();
-                    if running.is_some_and(|info| took_up(&info, &saved, &end)) {
-                        continue;
-                    }
                     // The user was in the tab first, or another tab was.
                     let state = if new.is_none() {
                         State::Elsewhere
@@ -536,9 +546,7 @@ impl Rusterm {
                     }
                     say_kept(tab, &saved);
                     keep(tab, &saved);
-                    if !running {
-                        self.note(&wait.tab_id, &saved, State::Free, &wait.binding);
-                    }
+                    self.note(&wait.tab_id, &saved, State::Free, &wait.binding);
                 }
                 Found::Kept(saved, state) => {
                     say_kept(tab, &saved);

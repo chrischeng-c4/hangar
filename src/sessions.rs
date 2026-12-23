@@ -1088,7 +1088,8 @@ impl Sessions {
     }
 
     /// Starts a shell in `rustermd` on a thread of its own, which waits for as
-    /// long as the window is there. `false` without a `rustermd`.
+    /// long as the window is there. `false` without a `rustermd`. An error when
+    /// there is nothing to ask for: no thread tells of it.
     pub(crate) fn start_off_thread(
         &self,
         tab_id: &str,
@@ -1096,17 +1097,11 @@ impl Sessions {
         workspace: &str,
         binding: &crate::profiles::Binding,
         tell: impl FnOnce(Result<SessionInfo, String>) + Send + 'static,
-    ) -> bool {
+    ) -> Result<bool, String> {
         let Some(daemon) = &self.daemon else {
-            return false;
+            return Ok(false);
         };
-        let request = match self.prepare_spawn(tab_id, folder, workspace, binding) {
-            Ok(request) => request,
-            Err(error) => {
-                tell(Err(error));
-                return true;
-            }
-        };
+        let request = self.prepare_spawn(tab_id, folder, workspace, binding)?;
         let (client, window) = (Arc::clone(&daemon.client), Arc::downgrade(&self.window));
         let worker = std::thread::Builder::new().name("tab-start".into());
         let started = worker.spawn(move || {
@@ -1114,7 +1109,7 @@ impl Sessions {
             tell(shell.map_err(|error| error.to_string()));
         });
         started.expect("a thread for the start of a tab");
-        true
+        Ok(true)
     }
 
     /// Closes a shell that arrived for no tab, unless somebody typed into it.

@@ -43,7 +43,10 @@ fn each_profile_resumes_its_own_claude_session() {
     std::fs::write(&file, saved(&folder, "resume", true, false).to_string()).unwrap();
     let (default, work) = conversations("resume");
     let server = DaemonServer::start(&socket).unwrap();
-    let mut window = open(&file, &socket, &agent("resume"));
+    // Claude writes its file once it was asked for. A file from before says that
+    // the conversation runs in the tab already, and then no line is typed (#217).
+    let script = format!("read line; echo \"got:$line\"\n{}", agent("resume"));
+    let mut window = open(&file, &socket, &script);
     let line = format!("got:claude --resume {default}");
     wait(&mut window, "the Default resume", |w| {
         texts(w).contains(&line)
