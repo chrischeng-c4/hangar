@@ -87,8 +87,9 @@ impl FakeClaude {
     }
 
     pub fn paste(&mut self, text: &str) {
+        let text = &text.replace('\r', "\n");
         let lines = text.lines().count();
-        let mut text = text;
+        let mut text = text.as_str();
         if self.text.is_empty() && !self.shell && text.starts_with('!') {
             self.shell = true;
             text = &text[1..];

@@ -102,7 +102,7 @@ fn turn_ends(draft: &str) -> String {
     let edge = "─".repeat(80);
     format!(
         "printf '\\033]7501;state=working:app=claude-code\\007'; sleep 0.25; \
-         printf '{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+         printf '  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
          printf '\\033]7501;state=done:app=claude-code\\007';"
     )
 }

@@ -123,6 +123,14 @@ fn answer(app: &mut App, from: &mpsc::Receiver<Result<Value, String>>) -> Result
     }
 }
 
+/// The user goes to the tab.
+fn show(app: &mut App, id: u64) {
+    support::slow_app::command(&mut app.harness, "]", true);
+    support::slow_app::wait(&mut app.harness, "the tab", |h| {
+        !support::slow_app::grid(h, id).trim().is_empty()
+    });
+}
+
 /// The user types in the tab that is shown.
 fn key(app: &mut App, text: &str) {
     let runtime = app.harness.runtime_mut();
@@ -159,7 +167,7 @@ fn a_draft_stays_and_the_message_is_sent_alone_also_while_claude_works() {
 fn keys_of_the_user_stay_behind_the_message() {
     let mut app = open("keys", &["draft=my draft"]);
     app.daemon.hold(&["snapshot"], Duration::from_millis(200));
-    support::slow_app::command(&mut app.harness, "2", false);
+    show(&mut app, 1);
     let asked = ask(
         &app,
         "tab.send",
@@ -204,7 +212,7 @@ fn with_a_stash_of_the_user_nothing_is_touched_and_the_sender_hears_why() {
 #[test]
 fn a_message_waits_for_a_question_and_blocks_nobody() {
     let mut app = open("question", &["draft=my draft;question"]);
-    support::slow_app::command(&mut app.harness, "2", false);
+    show(&mut app, 1);
     let asked = ask(
         &app,
         "tab.send",
@@ -279,7 +287,7 @@ fn without_enter_the_text_goes_into_the_box() {
 #[test]
 fn a_sender_that_goes_away_takes_its_message_with_it() {
     let mut app = open("gone", &["question"]);
-    support::slow_app::command(&mut app.harness, "2", false);
+    show(&mut app, 1);
     let mut stream = UnixStream::connect(&app.control).expect("connect");
     let request = json!({
         "id": 1, "method": "tab.send",
