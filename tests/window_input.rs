@@ -48,6 +48,21 @@ fn changes_here(body: impl FnOnce()) -> Vec<String> {
     made
 }
 
+fn wheel(app: &mut App, pixels: f32) {
+    let dom = app.harness.runtime().dom();
+    let node = dom.by_id("terminal-grid-0").expect("a grid");
+    let layout = app.harness.runtime().computed().expect("a layout");
+    let bounds = layout.nodes[node.index()].bounds;
+    app.harness
+        .runtime_mut()
+        .dispatch_scroll_input(ScrollInput {
+            position: (bounds.x + 40., bounds.y + 40.),
+            delta: (0., pixels),
+            modifiers: Modifiers::default(),
+        })
+        .expect("the wheel is taken");
+}
+
 /// Waits until the tab has printed `want`, and returns all it printed.
 fn printed(app: &App, id: u64, want: &str) -> Vec<String> {
     let deadline = Instant::now() + PATIENCE;
@@ -297,10 +312,11 @@ fn a_tab_that_is_closed_does_not_get_a_send_that_is_being_prepared() {
     app.settle();
     let before = app.daemon.asked("snapshot", Some(1));
     app.daemon.hold(&["snapshot"], Duration::from_secs(20));
-    app.call(
+    let sent = app.begin(
         "tab.send",
         serde_json::json!({"session_id": 1, "text": "late", "enter": true}),
     );
+    app.serve(Duration::from_millis(100));
     asked_again(&app, "snapshot", 1, before);
     command(&mut app.harness, "w", false);
     command(&mut app.harness, "t", true);
@@ -309,6 +325,42 @@ fn a_tab_that_is_closed_does_not_get_a_send_that_is_being_prepared() {
     text(&mut app, "end");
     enter(&mut app);
     assert_eq!(printed(&app, 1, "got-end"), ["got-end"]);
+    let error = app.end(&sent).expect_err("not typed");
+    assert!(error.contains("failed to write to terminal"), "{error}");
+    assert!(error.contains("nothing was typed"), "{error}");
+}
+
+/// Only what is typed goes with the scroll, not the size and Clear.
+#[test]
+fn a_scroll_that_loses_its_connection_keeps_the_size_and_clear() {
+    let mut app = App::open("scroll-cut");
+    for n in 0..60 {
+        app.print(0, &format!("line-{n}"));
+    }
+    wait(&mut app.harness, "the lines", |h| {
+        grid(h, 0).contains("got-line-59")
+    });
+    app.settle();
+    let before = app.daemon.asked("scroll", Some(0));
+    let columns = app.direct.snapshot(0).expect("snapshot").size.columns;
+    app.daemon.hold(&["scroll"], Duration::from_secs(20));
+    app.daemon.cut("scroll", Cut::Before);
+    wheel(&mut app, -200.);
+    asked_again(&app, "scroll", 0, before);
+    app.harness.resize(700., 560.);
+    app.harness.draw();
+    command(&mut app.harness, "k", false);
+    app.daemon.release();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let now = app.direct.snapshot(0).expect("snapshot");
+        if now.size.columns < columns && now.history == 0 {
+            return;
+        }
+        let (size, history) = (now.size.columns, now.history);
+        assert!(Instant::now() < deadline, "{columns} {size} {history}");
+        app.harness.take_wake(Duration::from_millis(20));
+    }
 }
 
 /// The connection breaks after a write, and another client typed too.
@@ -354,18 +406,7 @@ fn a_key_right_after_the_wheel_returns_to_the_bottom() {
     });
     app.settle();
     app.daemon.hold(&["snapshot"], LATE);
-    let dom = app.harness.runtime().dom();
-    let node = dom.by_id("terminal-grid-0").expect("a grid");
-    let layout = app.harness.runtime().computed().expect("a layout");
-    let bounds = layout.nodes[node.index()].bounds;
-    app.harness
-        .runtime_mut()
-        .dispatch_scroll_input(ScrollInput {
-            position: (bounds.x + 40., bounds.y + 40.),
-            delta: (0., -200.),
-            modifiers: Modifiers::default(),
-        })
-        .expect("the wheel is taken");
+    wheel(&mut app, -200.);
     text(&mut app, "k");
     enter(&mut app);
     printed(&app, 0, "got-k");

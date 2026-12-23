@@ -26,6 +26,8 @@ use serde_json::{json, Value};
 /// Timeout for ordinary client reads/writes and waiting on UI dispatch.
 /// A tty.run reply can take as long as the user's interaction.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a client waits: longer than the window, whose error says more.
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(17);
 /// How often a request looks whether its caller still waits.
 const LOOK_FOR_CALLER: Duration = Duration::from_millis(250);
 
@@ -105,8 +107,35 @@ pub struct ControlEnvelope {
     // Identity is local to the connection. A client cannot cancel another
     // request by reusing its JSON id.
     pub(crate) tty_client: Option<Arc<AtomicBool>>,
+    pub(crate) call: Call,
+}
+
+/// What the caller and the one who carries out its command know of each other.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Call {
     /// The caller went away, or was told that it took too long.
     pub(crate) gone: Arc<AtomicBool>,
+    begun: Arc<AtomicBool>,
+}
+
+impl Call {
+    /// Called before the first thing that cannot be taken back. `false`: the
+    /// caller has given up, so nothing may be done.
+    pub(crate) fn begin(&self) -> bool {
+        self.begun.store(true, Ordering::SeqCst);
+        !self.is_gone()
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
+    }
+
+    /// The caller does not wait any longer. Whether the command has begun: in
+    /// doubt it says so, because each side writes its own flag first.
+    fn give_up(&self) -> bool {
+        self.gone.store(true, Ordering::SeqCst);
+        self.begun.load(Ordering::SeqCst)
+    }
 }
 
 /// Background Unix-domain-socket server that forwards RPCs to the UI loop.
@@ -454,12 +483,17 @@ fn handle_client(
         let id = request.id.clone();
         let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
         let tty_client = (request.method == "tty.run").then(|| Arc::new(AtomicBool::new(false)));
-        let gone = Arc::new(AtomicBool::new(false));
+        let call = Call::default();
+        // To find the tab of a text can have started its shell.
+        let nothing = match &*request.method {
+            "tab.send" | "msg.send" => "nothing was typed",
+            _ => "nothing was done",
+        };
         dispatch(ControlEnvelope {
             request,
             reply: reply_tx,
             tty_client: tty_client.clone(),
-            gone: Arc::clone(&gone),
+            call: call.clone(),
         });
 
         if let Some(client) = tty_client {
@@ -485,7 +519,7 @@ fn handle_client(
                         },
                         reply,
                         tty_client: Some(client),
-                        gone: Arc::default(),
+                        call: Call::default(),
                     });
                     return;
                 }
@@ -493,20 +527,26 @@ fn handle_client(
         }
 
         let end = Instant::now() + REQUEST_TIMEOUT;
+        let mut left_us = false;
         let response = loop {
             let left = end.saturating_duration_since(Instant::now());
             match reply_rx.recv_timeout(left.min(LOOK_FOR_CALLER)) {
                 Ok(resp) => break resp,
                 Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {
                     if peer_closed(&stream) {
-                        gone.store(true, Ordering::Release);
+                        call.give_up();
+                        left_us = true;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    gone.store(true, Ordering::Release);
+                    break ControlResponse::err(id, timed_out(call.give_up(), nothing));
+                }
+                // The window dropped it. The caller may have closed only its
+                // writing side, so it can still read this.
+                Err(mpsc::RecvTimeoutError::Disconnected) if left_us && !call.give_up() => {
                     break ControlResponse::err(
                         id,
-                        concat!("timed out waiting for ", crate::names::app!(), " UI"),
+                        format!("the caller closed its connection; {nothing}"),
                     );
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -522,6 +562,14 @@ fn handle_client(
             break;
         }
     }
+}
+
+fn timed_out(begun: bool, nothing: &str) -> String {
+    let what = match begun {
+        true => "the command may still be carried out",
+        false => nothing,
+    };
+    format!("timed out waiting for {APP} UI; {what}")
 }
 
 fn peer_closed(stream: &UnixStream) -> bool {
@@ -597,7 +645,7 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
         )
     })?;
     if method != "tty.run" {
-        let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(ANSWER_TIMEOUT));
     }
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
 
@@ -752,6 +800,46 @@ mod tests {
         })
         .expect("stale socket should be replaced");
         assert_eq!(send_request(&stale, "ok", json!({})).unwrap(), json!(true));
+        drop(server);
+    }
+
+    /// The caller hears "nothing was done" only when that is so.
+    #[test]
+    fn a_command_begins_or_is_given_up() {
+        let call = Call::default();
+        assert!(!call.give_up());
+        assert!(!call.begin(), "given up before it began");
+        let call = Call::default();
+        assert!(call.begin());
+        assert!(call.give_up());
+        let nothing = "nothing was done";
+        assert!(timed_out(true, nothing).contains("may still be carried out"));
+        assert!(timed_out(false, nothing).contains(nothing));
+    }
+
+    /// It closes only its writing side, so it can still read the answer.
+    #[test]
+    fn a_half_closed_caller_hears_that_nothing_was_done() {
+        let sock = temp_sock("half");
+        let server = ControlServer::start(sock.clone(), |env| {
+            thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(10);
+                while !env.call.gone.load(Ordering::SeqCst) && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                // As the window does it: no answer.
+                drop(env);
+            });
+        })
+        .expect("server starts");
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        writeln!(stream, "{}", json!({"id": 1, "method": "tab.open"})).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let answer: ControlResponse = serde_json::from_str(&line).unwrap();
+        let error = answer.error.expect("an error");
+        assert_eq!(error, "the caller closed its connection; nothing was done");
         drop(server);
     }
 }

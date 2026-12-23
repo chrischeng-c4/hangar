@@ -6,7 +6,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use weave_desktop::{action, Action};
 
 use crate::cells::{self, SearchHighlight, Selection};
 use crate::claude_session::ClaudeSessionInfo;
+use crate::control::Call;
 use crate::copies::Copies;
 use crate::deliver::steps;
 use crate::terminal::{
@@ -391,6 +392,16 @@ fn paste_steps(text: &str, now: &Now) -> Steps {
     at_once(input::paste_for_app(text, bracketed, now.is_claude_code()))
 }
 
+/// What becomes of a text on its way into a tab, in this order.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// The program has an input box, so nothing was typed.
+    HandedBack,
+    Typing,
+    /// Whether all of it was written. Also after [`Fate::HandedBack`].
+    Done(bool),
+}
+
 impl Live {
     /// Starts the program of `session`. `wake` runs on the I/O thread of the
     /// terminal, or a little later on a thread of its own, and gets
@@ -704,47 +715,30 @@ impl Live {
             .map_err(|err| format!("failed to write to terminal: {err}"))
     }
 
-    /// Sends text (and optional Enter) from the Control Plane (`tab.send`).
+    /// Sends text (and optional Enter) from the Control Plane (`tab.send`), and
+    /// says how many bytes and where to hear what becomes of it.
     ///
     /// For non-empty messages with `enter = true` sent to TUI agents (such as
     /// Claude Code) or long/pasted bursts, the trailing `\r` is written as a
     /// separate PTY write after a brief delay so TUI input parsers (e.g. Ink)
     /// do not swallow Enter as part of the paste burst.
-    pub fn send_control_input(
+    ///
+    /// A text with Enter is only for a program that reports nothing as far as
+    /// the window knows. When it turns out to be another one, nothing is typed
+    /// and the text is handed back: the message must be
+    /// [delivered](crate::deliver::deliver).
+    pub(crate) fn send_control_input(
         &self,
         text: &str,
         enter: bool,
         paste: bool,
-    ) -> Result<usize, String> {
-        self.type_text(text, enter, paste, None)
-    }
-
-    /// A text with its Enter, for a program that reports nothing as far as the
-    /// window knows. When it turns out to be another one, nothing is typed and
-    /// the receiver hears of it: the message must be [delivered](crate::deliver::deliver).
-    pub(crate) fn send_message(
-        &self,
-        text: &str,
-        paste: bool,
-    ) -> Result<(usize, Receiver<()>), String> {
-        let (back, handed_back) = channel();
-        let bytes = self.type_text(text, true, paste, Some(back))?;
-        Ok((bytes, handed_back))
-    }
-
-    fn type_text(
-        &self,
-        text: &str,
-        enter: bool,
-        paste: bool,
-        back: Option<Sender<()>>,
-    ) -> Result<usize, String> {
-        if text.is_empty() {
-            if enter {
-                self.write_bytes(b"\r")?;
-            }
-            return Ok(usize::from(enter));
-        }
+        call: &Call,
+    ) -> Result<(usize, Receiver<Fate>), String> {
+        let typed = move |text: &str, now: &Now| match (text.is_empty(), enter) {
+            (true, true) => at_once(b"\r".to_vec()),
+            (true, false) => Steps::new(),
+            _ => steps(text, paste, enter, now),
+        };
         // For the answer. What is typed goes by the program as it is then.
         let shown = Now {
             screen: Arc::clone(&self.shown.borrow().snapshot),
@@ -752,36 +746,41 @@ impl Live {
             status: self.status(),
             typed: 0,
         };
-        let typed = steps(text, paste, enter, &shown);
-        let total = typed.iter().map(|(_, bytes)| bytes.len()).sum();
-        let text = text.to_owned();
+        let total = typed(text, &shown).iter().map(|(_, b)| b.len()).sum();
+        let (tell, fate) = channel();
+        if total == 0 {
+            let _ = tell.send(Fate::Done(true));
+            return Ok((0, fate));
+        }
+        let (text, call, told) = (text.to_owned(), call.clone(), tell.clone());
         let make: MakeSteps = Box::new(move |now| {
             let reports = now.status.as_ref().is_some_and(|s| s.app.is_some());
-            match back {
-                Some(back) if reports => {
-                    let _ = back.send(());
-                    Steps::new()
-                }
-                _ => steps(&text, paste, enter, now),
-            }
+            let fate = match () {
+                () if enter && !text.is_empty() && reports => Fate::HandedBack,
+                () if call.begin() => Fate::Typing,
+                () => return Steps::new(),
+            };
+            let steps = match fate {
+                Fate::Typing => typed(&text, now),
+                _ => Steps::new(),
+            };
+            let _ = told.send(fate);
+            steps
+        });
+        let done = Box::new(move |written| {
+            let _ = tell.send(Fate::Done(written));
         });
         self.transport.acknowledge_status();
         self.transport
-            .write_checked(total, make, Box::new(|_| {}))
+            .write_checked(total, make, done)
             .map_err(|err| format!("failed to write to terminal: {err}"))?;
-        Ok(total)
+        Ok((total, fate))
     }
 
     /// Whether the program says what it does. A message for it is
     /// [delivered](crate::deliver::deliver), and not only typed.
     pub(crate) fn reports(&self) -> bool {
         self.status().is_some_and(|status| status.app.is_some())
-    }
-
-    /// Returns up to the last `limit` lines of terminal output (scrollback + screen),
-    /// with trailing blank lines trimmed.
-    pub fn tail_lines(&self, limit: usize) -> Vec<String> {
-        self.transport.tail_lines(limit)
     }
 
     /// The columns and rows of the terminal.
@@ -3801,7 +3800,8 @@ mod tests {
         live.wheel(40.0);
 
         // `send_control_input` with empty text + enter=true writes `\r`.
-        live.send_control_input("", true, false).unwrap();
+        live.send_control_input("", true, false, &Call::default())
+            .unwrap();
 
         // Search edge cases: 0 matches, `step_search` when current is None (forward & backward),
         // `clear_scrollback` while search is active, and `clear_search` when already empty.

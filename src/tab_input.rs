@@ -396,7 +396,7 @@ impl Shared {
                     // What was typed for a rustermd that is gone is not kept
                     // for another one.
                     Err(error) if crate::window_transport::daemon_gone(error) => {
-                        self.drop_where(&mut waiting, |_| true)
+                        self.drop_where(&mut waiting, Change::is_input)
                     }
                     // Without this part the rest is another command, and its
                     // Enter would run it. After a drop, what waits now is new.
@@ -519,6 +519,8 @@ impl Shared {
     /// of the writes is asked last, so little can come in between.
     fn write_checked(&self, make: MakeSteps, course: &mut Course) -> io::Result<bool> {
         let now = self.look(course)?;
+        // Closed meanwhile: `make` does not hear of a text that is not typed.
+        self.pause(Duration::ZERO, course)?;
         let steps = make(&now);
         if steps.is_empty() {
             return Ok(false);

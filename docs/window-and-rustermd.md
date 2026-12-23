@@ -92,7 +92,7 @@ This queue also corrects three faults that `main` has today:
 - The request could not be written completely: `rustermd` does not carry out a line without its end, so it is sent again on a new connection.
 - The connection ended after the request: it is not known whether it arrived. `rustermd` counts the writes of a tab (`user_input_seq`). The writer asks for the count on a new connection. Unchanged: it is sent again. Higher by exactly this write: it arrived. Anything else is not known, because another client, an older window or `rustermd` itself may have written too.
 - When it is not known whether it arrived, the write is not repeated and counts as failed. A key that is missing can be typed again; a command that ran twice cannot be taken back.
-- After a write that failed, the input that waits behind it is dropped, whatever the reason was. Otherwise a command that lost a part would run with the Enter behind it. Sizes, scrolling and Clear stay.
+- After a write that failed, the input that waits behind it is dropped, whatever the reason was. Otherwise a command that lost a part would run with the Enter behind it. Sizes, scrolling and Clear stay. The same holds when the connection ends during a scroll, a size or a Clear.
 - The questions for the screen and the status before a paste change nothing, so they are asked once more on a new connection.
 
 **Input that is lost is written to the log**, one line for each loss, with the tab and about how many bytes, and never with the text: it can be a password. The same is said once when a tab starts to refuse input.
@@ -112,14 +112,19 @@ Two rare cases are left:
 
 **The resume guard** compares the count of user input from before its check with the count when it is the turn of its line. The writer asks for the count, and types the line at once when it did not change. So each tab is asked on its own, right before its own line, however many tabs are resumed; keys that the window took earlier are sent first and stop the guard; and keys of another client stop it too. Without an answer nothing is typed. The window marks the tab as resuming only when it hears that the line was typed.
 
-## Control commands (part 3, second pull request)
+## Control commands (part 3)
 
 A command has up to three steps. The window thread finds the tab and checks the rights, a worker asks `rustermd` or runs git, and the window thread applies the result. Commands that need no worker (`tab list`, `tab status`, `workspace list` and the like) answer from the mirror at once, with no request.
 
 - Answers and errors keep their text.
 - Commands of one connection stay in order, because its thread waits for each answer. Text for one tab is ordered by its queue.
 - The third step looks the workspace and the tab up again by their ids, as they may have moved or closed in the meantime.
-- **A caller that gave up** after 15 s: input that is still in the queue is taken out and never typed. Input that was already sent cannot be taken back, and the error then says that it may still arrive.
+- **A caller that gave up**, after 15 s or because it ended: a command that has not begun is not carried out, and text that still waits in the queue is not typed. What has begun is finished. The error after 15 s says which of the two it is: "nothing was done" (for a text "nothing was typed") or "it may still be carried out". A caller has to keep its connection open until the answer.
+
+There are two pull requests:
+
+- **A: commands that need no third step.** `tab read`, `ws discover` and `tab send`. `tab send` answers when the text is written, also without Enter; before, it answered when the text was in the queue. When the text is lost on the way, the answer is the error `failed to write to terminal: ...`, and it says whether a part may have arrived.
+- **B: commands that start a shell or make a worktree**, and the tab picker. They need the third step.
 
 ## Every call from the window thread to rustermd or git
 
@@ -135,10 +140,12 @@ A command has up to three steps. The window thread finds the tab and checks the 
 | `resize`, `scroll`, `scroll_to_bottom`, `scroll_to_match`, `clear_scrollback` | layout, wheel, Find, Clear | queue of the tab | 2 |
 | `user_input_seq` | resume guard | mirror and queue | 2 |
 | `close_session` | closing a tab, end of the undo time | queue of the tab, as its last item | 2 |
-| `write_user` | `tab send`, `msg send`, `tab open --cmd` | queue, the answer is sent when it is written | 3 |
-| `tail_lines` | `tab read` | control worker | 3 |
-| `ensure_worktree`, `discover_workspace` | `tab open --worktree`, `ws discover`, tab picker | worker | 3 |
-| `spawn_session` | `tab open`, `ws create`, `tab reopen`, a command for a tab without a shell | control worker, then attached | 3 |
+| `write_user` | `tab send`, `msg send` | queue, the answer is sent when it is written | 3 A |
+| `write_user` | `tab open --cmd` | the same | 3 B |
+| `tail_lines` | `tab read` | control worker | 3 A |
+| `discover_workspace`, which only reads files | `ws discover` | control worker | 3 A |
+| `ensure_worktree`, which runs git, and `discover_workspace` | `tab open --worktree`, tab picker | worker | 3 B |
+| `spawn_session` | `tab open`, `ws create`, `tab reopen`, a command for a tab without a shell | control worker, then attached | 3 B |
 | `spawn_session` | new tab, new workspace, reopening, starting again, a saved tab that is shown | worker; the tab appears when its shell runs | 4 |
 | `save_layout`, `set_auto_nudge` | every change of tab, every change of the status of an agent | a background thread for each, only the newest value | 1 |
 | `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4 |
@@ -150,6 +157,8 @@ A command has up to three steps. The window thread finds the tab and checks the 
 ## The layout and the Auto-Ask switches
 
 `rustermd` keeps the layout of the tabs for the next window. The window sends all of it with each change of tab and each change of the status of an agent, so with many agents this is the most frequent request. Each of the two has a place for one value that waits. A newer value takes the place of the one before, and the next is sent only after the answer for the last one, however long that takes. So an older value never replaces a newer one.
+
+The switches also name the tabs that were closed with ⌘W and whose shell still runs, as off: nobody sees such a tab, so nothing may be typed into it. Without that, "off" for a tab that is closed right after it could be skipped, because the newest value no longer had the tab. A tab that is opened again gets its own switch back.
 
 `rustermd` has the layout only in memory. A stop of `rustermd` therefore waits for no layout: the tabs come back from `workspaces.json`, which has a writer of its own.
 
@@ -218,5 +227,6 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - Output and a new size together: the last screen has the new size and the last output.
 - The resume guard does not type when a key came first, from this window or from another client.
 - A paste, a send and a button on a screen that is late or was never read; a copy in one tab and a paste in another; a subscription that broke (`tests/window_late.rs`).
+- Control commands with late answers: `tab read`, `ws discover` and `tab send` do not stop the window, a text is "sent" only when it is written, and what a caller gave up is not carried out later (`tests/control_waits.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).
