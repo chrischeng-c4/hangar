@@ -256,3 +256,48 @@ fn git_has_no_terminal_and_asks_for_nothing() {
     let asks = fs::read_to_string(repo.root.join("asks")).unwrap();
     assert_eq!(asks.trim(), "0 /usr/bin/false");
 }
+
+/// git writes this file for the worktree `name`.
+fn own(repo: &Repo, name: &str, file: &str) -> PathBuf {
+    repo.main.join(".git/worktrees").join(name).join(file)
+}
+
+/// git translates the reason that it writes while it makes a worktree. It
+/// writes the index when the files are there.
+#[test]
+fn a_half_made_worktree_is_refused_in_any_language() {
+    for (name, mark) in [("english", "initializing"), ("chinese", "正在初始化")] {
+        let repo = Repo::new();
+        repo.ensure(PLENTY, name).expect("made");
+        fs::remove_file(own(&repo, name, "index")).unwrap();
+        fs::write(own(&repo, name, "locked"), format!("{mark}\n")).unwrap();
+        let error = repo.ensure(PLENTY, name).expect_err("half made");
+        assert!(error.contains("not complete"), "{error}");
+        assert!(repo.listed(name), "nothing was changed");
+    }
+}
+
+#[test]
+fn a_worktree_that_somebody_locked_is_used() {
+    let repo = Repo::new();
+    let made = repo.ensure(PLENTY, "kept").expect("made");
+    let place = made.to_str().unwrap();
+    let reasons = [
+        None,
+        Some("on a disk"),
+        Some("initializing"),
+        Some("正在初始化"),
+    ];
+    for reason in reasons {
+        match reason {
+            Some(reason) => repo.git(&["worktree", "lock", "--reason", reason, place]),
+            None => repo.git(&["worktree", "lock", place]),
+        };
+        assert_eq!(
+            repo.ensure(PLENTY, "kept").expect("used"),
+            made,
+            "{reason:?}"
+        );
+        repo.git(&["worktree", "unlock", place]);
+    }
+}

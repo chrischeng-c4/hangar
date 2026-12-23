@@ -270,3 +270,134 @@ fn what_git_refuses_is_said_in_the_picker_and_it_can_be_asked_again() {
     serve_until(&mut app, "closed picker", |app| name(app, DIALOG).is_none());
     assert_eq!(count(&mut app), before + 1);
 }
+
+/// The node of the row with this name.
+fn row(app: &App, label: &str) -> Option<String> {
+    (0..10)
+        .map(|n| format!("quick-tab-row-{n}"))
+        .find(|id| name(app, id).is_some_and(|name| name == label))
+}
+
+/// Moves the focus as the Tab key of the host does, until the row with this name has it.
+fn choose(app: &mut App, label: &str) {
+    let id = row(app, label).expect("the row");
+    for _ in 0..20 {
+        if focused(app) == Some(id.as_str()) {
+            return;
+        }
+        let runtime = app.harness.runtime_mut();
+        let next = Event::FocusNext { reverse: false };
+        runtime.dispatch(next).expect("focus");
+        app.harness.draw();
+    }
+    panic!("no focus on {label}: {:?}", focused(app));
+}
+
+#[test]
+fn a_worktree_that_is_gone_leaves_and_the_chosen_row_stays_chosen() {
+    empty_home();
+    let folder = Folder::new();
+    let repo = folder.repo(0);
+    let main = folder.0.join("repo");
+    for name in ["first", "second", "third"] {
+        let place = folder.0.join(name);
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", name, place.to_str().unwrap()],
+        );
+    }
+    let mut app = App::open("picker-gone");
+    workspace(&mut app, &repo, true);
+    for (gone, chosen) in [("first", "third"), ("second", "second")] {
+        let place = folder.0.join(gone);
+        git(
+            &main,
+            &["worktree", "remove", "--force", place.to_str().unwrap()],
+        );
+        // What was read before still has it.
+        open_picker(&mut app);
+        assert!(row(&app, gone).is_some(), "{gone} at once");
+        choose(&mut app, chosen);
+        serve_until(&mut app, "the row to leave", |app| row(app, gone).is_none());
+        match gone == chosen {
+            // Nothing else is taken for it.
+            true => assert_eq!(focused(&app), Some(FIELD)),
+            false => assert_eq!(focused(&app), row(&app, chosen).as_deref()),
+        }
+        press(&mut app, Key::Escape);
+        app.settle();
+    }
+}
+
+#[test]
+fn open_tab_of_a_plain_folder_opens_the_folder_of_the_workspace() {
+    empty_home();
+    let folder = Folder::new();
+    let [plain, other] = ["plain", "other"].map(|name| {
+        let path = folder.0.join(name);
+        fs::create_dir_all(&path).unwrap();
+        path.to_str().unwrap().to_owned()
+    });
+    let mut app = App::open("picker-plain");
+    workspace(&mut app, &plain, false);
+    let params = json!({"workspace": "there", "cwd": other, "focus": false});
+    let added = app.call("tab.open", params)["session_id"].clone();
+    // It is the first tab, and so the first row.
+    app.call("tab.pin", json!({"session_id": added}));
+    app.settle();
+    app.harness
+        .runtime_mut()
+        .activate("workspace-1")
+        .expect("shown");
+    app.harness.draw();
+    open_picker(&mut app);
+    assert_eq!(name(&app, "quick-tab-row-0").as_deref(), Some("other"));
+    serve_until(&mut app, "answer", |app| value(app, FIELD).is_none());
+    let before = count(&mut app);
+    app.harness
+        .runtime_mut()
+        .activate("quick-tab-picker-dialog-confirm")
+        .expect("open");
+    app.harness.draw();
+    serve_until(&mut app, "closed picker", |app| name(app, DIALOG).is_none());
+    app.settle();
+    let list = app.ask("tab.list");
+    let tabs = list["tabs"].as_array().expect("tabs");
+    assert_eq!(tabs.len(), before + 1, "{list}");
+    let new = tabs
+        .iter()
+        .find(|tab| tab["active"] == true)
+        .expect("shown");
+    assert_eq!(new["path"], json!(plain), "{list}");
+}
+
+#[test]
+fn escape_while_the_shell_is_starting_leaves_no_tab_and_no_shell() {
+    empty_home();
+    let folder = Folder::new();
+    let repo = folder.repo(0);
+    let mut app = App::open("picker-late");
+    workspace(&mut app, &repo, true);
+    let before = count(&mut app);
+    let asked = app.daemon.asked("spawn_session", None);
+    app.daemon.hold(&["spawn_session"], Duration::from_secs(60));
+    open_picker(&mut app);
+    type_text(&mut app, "side");
+    press(&mut app, Key::Enter);
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("spawn_session", None) == asked {
+        assert!(Instant::now() < deadline, "no shell was asked for");
+        app.serve(Duration::from_millis(10));
+    }
+    press(&mut app, Key::Escape);
+    assert!(name(&app, DIALOG).is_none());
+    app.daemon.release();
+    let running = |app: &App| {
+        let status = app.direct.status().expect("status");
+        status.sessions.iter().filter(|s| s.exit.is_none()).count()
+    };
+    serve_until(&mut app, "the shell to end", |app| running(app) == before);
+    app.serve(Duration::from_millis(500));
+    assert_eq!(count(&mut app), before);
+    assert_eq!(running(&app), before);
+}

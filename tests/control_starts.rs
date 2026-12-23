@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use support::slow_app::{command, empty_home, prompt, App, Asked};
 use support::slow_daemon::Cut;
 use support::PATIENCE;
+use surface_app::Event;
 use surface_platform::Clipboard;
 
 const LATE: Duration = Duration::from_secs(2);
@@ -514,4 +515,217 @@ fn a_dialog_that_opened_meanwhile_stays_and_the_tab_opens_behind_it() {
     assert_eq!(shown.len(), 2);
     assert_eq!(shown[0]["active"], true, "{list}");
     assert_eq!(opened["session_id"], 1);
+}
+
+/// A window with a plain tab that has no shell, and the id of that tab.
+fn with_a_tab_without_a_shell(tag: &str, folder: &Folder) -> (App, &'static str) {
+    let file = folder.0.join("workspaces.json");
+    let id = "11111111-1111-4111-8111-111111111111";
+    let tab = |id: &str| json!({"folder": folder.0, "tab_id": id});
+    let saved = json!({
+        "version": 1, "selected": 0,
+        "workspaces": [{"name": "home", "folder": null, "selected": 0,
+            "tabs": [tab("22222222-2222-4222-8222-222222222222"), tab(id)]}],
+    });
+    fs::write(&file, saved.to_string()).unwrap();
+    let mut app = App::keeping(tag, Clipboard::memory(), Some(file), |_| {});
+    app.settle();
+    (app, id)
+}
+
+#[test]
+fn a_time_out_before_the_shell_is_there_says_that_nothing_was_typed() {
+    empty_home();
+    let folder = Folder::new();
+    let (mut app, id) = with_a_tab_without_a_shell("late-shell", &folder);
+    app.daemon.hold(&["spawn_session"], HELD);
+    let asked = app.begin("tab.send", json!({"session_id": id, "text": "never"}));
+    let error = app.end(&asked).expect_err("a time-out");
+    assert!(error.contains("nothing was typed"), "{error}");
+    app.daemon.release();
+    shells_become(&mut app, 2);
+    app.serve(Duration::from_secs(2));
+    assert!(!tail(&app, 1).contains("never"), "{}", tail(&app, 1));
+}
+
+/// The shell takes a part of the 15 s, and the write the rest.
+#[test]
+fn a_time_out_after_the_shell_came_does_not_say_that_nothing_was_done() {
+    empty_home();
+    let folder = Folder::new();
+    let (mut app, id) = with_a_tab_without_a_shell("late-write", &folder);
+    app.daemon.hold(&["spawn_session"], Duration::from_secs(9));
+    app.daemon.hold(&["write_user"], Duration::from_secs(9));
+    let asked = app.begin("tab.send", json!({"session_id": id, "text": "once"}));
+    let error = app.end(&asked).expect_err("a time-out");
+    assert!(!error.contains("nothing"), "{error}");
+    assert!(error.contains("may still be carried out"), "{error}");
+    let deadline = Instant::now() + PATIENCE;
+    while !tail(&app, 1).contains("got-once") {
+        assert!(Instant::now() < deadline, "{}", tail(&app, 1));
+        app.serve(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_tab_that_is_there_at_the_time_out_stays() {
+    empty_home();
+    let mut app = App::open("there");
+    app.settle();
+    app.daemon.hold(&["write_user"], HELD);
+    let asked = app.begin("tab.open", json!({"cmd": "typed"}));
+    let error = app.end(&asked).expect_err("a time-out");
+    assert!(error.contains("the tab is open as session 1"), "{error}");
+    app.daemon.release();
+    app.serve(Duration::from_secs(1));
+    assert_eq!(tabs(&mut app).len(), 2);
+    assert!(tail(&app, 1).contains("got-typed"), "{}", tail(&app, 1));
+}
+
+/// The folders of the closed tabs, the newest first.
+fn closed_paths(app: &mut App) -> Vec<String> {
+    let closed = app.ask("tab.closed");
+    let all = closed["closed"].as_array().expect("a list").iter();
+    all.map(|tab| tab["path"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+/// Opens a tab in `cwd` in the workspace and closes it for good.
+fn open_and_close(app: &mut App, workspace: &str, cwd: &str) {
+    let params = json!({"workspace": workspace, "cwd": cwd, "focus": false});
+    let id = app.call("tab.open", params)["session_id"].clone();
+    app.call("tab.close", json!({"session_id": id, "force": true}));
+}
+
+/// Another tab is closed while the shell is on its way, so the entry does not
+/// only go to the end of the list.
+#[test]
+fn a_reopen_that_gets_no_tab_puts_the_entry_back_in_its_place() {
+    empty_home();
+    let folder = Folder::new();
+    let [a, b, c] = ["a", "b", "c"].map(|name| folder.sub(name));
+    let mut app = App::open("back");
+    workspace(&mut app, "target", &folder.sub("target"));
+    open_and_close(&mut app, "home", &a);
+    open_and_close(&mut app, "target", &b);
+    let other = app.call("tab.open", json!({"cwd": c, "focus": false}));
+    app.settle();
+    for closes_the_workspace in [false, true] {
+        if closes_the_workspace {
+            // The newest one is of the workspace that is going to be closed.
+            open_and_close(&mut app, "target", &folder.sub("d"));
+            app.settle();
+        }
+        let before = app.daemon.asked("spawn_session", None);
+        app.daemon.hold(&["spawn_session"], HELD);
+        let asked = app.begin("tab.reopen", json!({}));
+        asked_for_a_shell(&mut app, before);
+        if closes_the_workspace {
+            app.call("workspace.select", json!({"workspace": "target"}));
+            app.harness
+                .runtime_mut()
+                .activate("close-workspace")
+                .expect("close");
+            app.harness.draw();
+            app.daemon.release();
+            let error = app.end(&asked).expect_err("no workspace");
+            assert!(error.contains("closed"), "{error}");
+        } else {
+            let id = other["session_id"].clone();
+            app.call("tab.close", json!({"session_id": id, "force": true}));
+            let error = app.end(&asked).expect_err("a time-out");
+            assert!(error.contains("list of closed tabs"), "{error}");
+            app.daemon.release();
+            app.serve(Duration::from_secs(1));
+            assert_eq!(closed_paths(&mut app), [c.clone(), b.clone(), a.clone()]);
+        }
+    }
+    let now = closed_paths(&mut app);
+    let at = |path: &String| now.iter().position(|p| p == path).expect("listed");
+    assert!(at(&c) < at(&b) && at(&b) < at(&a), "{now:?}");
+}
+
+/// One tab runs, and the shell of one more is on its way.
+fn the_quit_question_counts_two(app: &mut App, what: &str) {
+    let may_close = app.harness.runtime_mut().request_close().expect("close");
+    app.harness.draw();
+    assert!(!may_close, "{what}");
+    let dom = app.harness.runtime().dom();
+    let summary = dom.by_id("quit-dialog-summary").expect("the question");
+    let said = dom.get(summary).unwrap().name().to_owned();
+    assert!(said.contains("2 個執行中"), "{what}: {said}");
+    let runtime = app.harness.runtime_mut();
+    runtime.dispatch(Event::Cancel).expect("cancel");
+    app.harness.draw();
+}
+
+#[test]
+fn the_quit_question_counts_the_shells_that_commands_wait_for() {
+    empty_home();
+    let folder = Folder::new();
+    let other = folder.sub("other");
+    let mut app = App::open("quit");
+    open_and_close(&mut app, "home", &other);
+    app.settle();
+    for (method, params) in [
+        ("tab.open", json!({"focus": false})),
+        (
+            "workspace.create",
+            json!({"folder": other, "select": false}),
+        ),
+        ("tab.reopen", json!({})),
+    ] {
+        let before = app.daemon.asked("spawn_session", None);
+        app.daemon.hold(&["spawn_session"], HELD);
+        let asked = app.begin(method, params);
+        asked_for_a_shell(&mut app, before);
+        the_quit_question_counts_two(&mut app, method);
+        app.daemon.release();
+        let opened = app.end(&asked).expect("opened");
+        let id = opened["session_id"].clone();
+        app.call("tab.close", json!({"session_id": id, "force": true}));
+        app.settle();
+    }
+}
+
+/// The window can end while the shell is on its way. The next one needs the
+/// saved file to know the tab and its conversation.
+#[test]
+fn a_reopened_conversation_is_saved_while_its_shell_is_on_its_way() {
+    empty_home();
+    let folder = Folder::new();
+    let file = folder.0.join("workspaces.json");
+    let id = "11111111-1111-4111-8111-111111111111";
+    let talk = "99999999-9999-4999-8999-999999999999";
+    let saved = json!({
+        "version": 1, "selected": 0,
+        "workspaces": [{"name": "home", "folder": null, "selected": 0, "tabs": [
+            {"folder": folder.0, "tab_id": "22222222-2222-4222-8222-222222222222"},
+            {"folder": folder.0, "tab_id": id, "claude_session_id": talk},
+        ]}],
+    });
+    fs::write(&file, saved.to_string()).unwrap();
+    let mut app = App::keeping("talk", Clipboard::memory(), Some(file.clone()), |_| {});
+    app.settle();
+    app.call("tab.close", json!({"session_id": id}));
+    let kept = || fs::read_to_string(&file).unwrap_or_default();
+    let deadline = Instant::now() + PATIENCE;
+    while kept().contains(talk) {
+        assert!(Instant::now() < deadline, "{}", kept());
+        app.serve(Duration::from_millis(20));
+    }
+    let before = app.daemon.asked("spawn_session", None);
+    app.daemon.hold(&["spawn_session"], HELD);
+    let asked = app.begin("tab.reopen", json!({}));
+    asked_for_a_shell(&mut app, before);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(kept().contains(talk) && kept().contains(id)) {
+        assert!(Instant::now() < deadline, "not saved: {}", kept());
+        app.serve(Duration::from_millis(20));
+    }
+    app.daemon.release();
+    app.end(&asked).expect("opened");
+    app.serve(Duration::from_millis(500));
+    assert_eq!(kept().matches(id).count(), 1, "{}", kept());
+    assert!(kept().contains(talk), "{}", kept());
 }
