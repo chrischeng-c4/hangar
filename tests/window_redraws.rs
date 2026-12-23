@@ -7,9 +7,11 @@ mod support;
 
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use rusterm::daemon_client::DaemonClient;
 use rusterm::redraws::{counts, Counts};
-use support::slow_app::{command, App};
+use support::slow_app::{command, grid, App};
+use support::PATIENCE;
 
 /// What the window did in some time.
 #[derive(Debug, Default)]
@@ -126,4 +128,178 @@ fn numbers() {
     app.daemon.cut_subscriptions();
     let seen = watch(&mut app, Duration::from_secs(2));
     println!("subscription again, 9 tabs: {seen:?}; {}", since(&before));
+}
+
+/// The values of tabs that reached the window since `before`.
+fn tabs_heard(before: &Counts) -> u64 {
+    let count = |counts: &Counts, source| counts.values.get(source).copied().unwrap_or(0);
+    let now = counts();
+    ["shown tab", "hidden tab"]
+        .iter()
+        .map(|source| count(&now, source) - count(before, source))
+        .sum()
+}
+
+fn b64(text: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(text)
+}
+
+/// Has a tab report, past the window. The state is `working` or `blocked`.
+fn report(app: &App, id: u64, state: &str, title: &str, progress: u8) {
+    let line = format!(
+        "!\x1b]7501;state={state}:app=claude-code:title={}:progress={progress}\x07\r",
+        b64(title)
+    );
+    app.direct.write_user(id, line.as_bytes()).expect("write");
+    let end = Instant::now() + PATIENCE;
+    let known = || {
+        let tabs = app.direct.status().expect("status").sessions;
+        let tab = tabs.into_iter().find(|tab| tab.id == id).expect("the tab");
+        tab.status.and_then(|status| status.title)
+    };
+    while known().as_deref() != Some(title) {
+        assert!(Instant::now() < end, "no report {title}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Two tabs. The first is hidden, and has reported that it works.
+fn hidden_that_works(tag: &str) -> App {
+    let mut app = App::open(tag);
+    app.harness.resize(1280., 800.);
+    app.second_tab();
+    report(&app, 0, "working", "first", 1);
+    app.settle();
+    // The values that wait now have been taken.
+    watch(&mut app, AGE + Duration::from_millis(300));
+    app
+}
+
+/// The most that a value waits which the window does not show.
+const AGE: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_millis(700);
+
+#[test]
+fn an_answer_that_equals_the_last_one_gives_no_frame() {
+    let mut app = App::open("equal");
+    app.second_tab();
+    app.settle();
+    let states = app.daemon.asked("program_status", None);
+    let before = counts();
+    // The window subscribes again, and reads every tab again.
+    app.daemon.cut_subscriptions();
+    watch(&mut app, Duration::from_millis(1500));
+    assert!(app.daemon.asked("program_status", None) >= states + 2);
+    assert_eq!(tabs_heard(&before), 0, "{}", since(&before));
+}
+
+/// `rustermd` tells of the output at once, and of a report that follows
+/// another one within 100 ms later. The window has read both by then.
+#[test]
+fn a_line_of_output_with_its_report_gives_one_frame() {
+    let mut app = App::open("one");
+    app.settle();
+    for n in 1..=5 {
+        let before = counts();
+        report(&app, 0, "working", &format!("one-{n}"), n);
+        watch(&mut app, Duration::from_millis(40));
+        report(&app, 0, "working", &format!("two-{n}"), n);
+        watch(&mut app, Duration::from_millis(400));
+        assert_eq!(tabs_heard(&before), 2, "{n}: {}", since(&before));
+    }
+}
+
+#[test]
+fn each_output_of_the_shown_tab_is_drawn() {
+    let mut app = App::open("drawn");
+    app.settle();
+    for n in 1..=5 {
+        let before = counts();
+        app.print(0, &format!("line-{n}"));
+        watch(&mut app, Duration::from_millis(200));
+        assert!(grid(&app.harness, 0).contains(&format!("got-line-{n}")));
+        assert_eq!(tabs_heard(&before), 1, "{n}: {}", since(&before));
+    }
+}
+
+#[test]
+fn a_report_that_a_hidden_tab_does_not_show_waits_and_then_comes_with_the_others() {
+    let mut app = hidden_that_works("waits");
+    let before = counts();
+    for n in 1..=5 {
+        report(&app, 0, "working", &format!("title-{n}"), 10 * n);
+        watch(&mut app, Duration::from_millis(150));
+    }
+    assert_eq!(tabs_heard(&before), 0, "{}", since(&before));
+    // Who asks gets the newest, whatever the window has heard.
+    let tab = app.call("tab.status", serde_json::json!({"session_id": 0}));
+    assert_eq!(tab["task_summary"], "title-5");
+    // Not longer than the limit, and once for all of them.
+    watch(&mut app, AGE);
+    assert_eq!(tabs_heard(&before), 1, "{}", since(&before));
+}
+
+#[test]
+fn a_new_state_of_a_hidden_tab_is_shown_at_once_also_with_a_new_title() {
+    let mut app = hidden_that_works("state");
+    report(&app, 0, "working", "waits", 20);
+    let before = counts();
+    report(&app, 0, "blocked", "asks", 30);
+    let start = Instant::now();
+    let (end, old) = (start + SOON, app.harness.frame().clone());
+    while tabs_heard(&before) == 0 || *app.harness.frame() == old {
+        assert!(Instant::now() < end, "not at once: {}", since(&before));
+        app.harness.take_wake(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_tab_that_is_shown_again_has_its_newest_report_at_once() {
+    let mut app = hidden_that_works("again");
+    let runtime = app.harness.runtime_mut();
+    runtime.activate("inspector-toggle-btn").expect("a press");
+    app.harness.draw();
+    report(&app, 0, "working", "newest", 77);
+    watch(&mut app, Duration::from_millis(200));
+    command(&mut app.harness, "[", true);
+    let end = Instant::now() + SOON;
+    let shown = |app: &App| {
+        let nodes = app.harness.runtime().snapshot().dom.nodes;
+        nodes
+            .iter()
+            .any(|node| format!("{node:?}").contains("newest"))
+    };
+    while !shown(&app) {
+        assert!(
+            Instant::now() < end,
+            "the report before the newest is shown"
+        );
+        app.harness.take_wake(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_quit_saves_the_newest_report_of_a_hidden_tab() {
+    let mut app = hidden_that_works("quit");
+    report(&app, 0, "working", "last", 90);
+    // The reader has it, and the window has not heard of it.
+    std::thread::sleep(Duration::from_millis(200));
+    let runtime = app.harness.runtime_mut();
+    assert!(!runtime.request_close().expect("a question"));
+    app.harness.draw();
+    let runtime = app.harness.runtime_mut();
+    runtime.activate("quit-detach").expect("a press");
+    let layout = app.direct.status().expect("status").layout;
+    let saved = format!("{:?}", layout.expect("a layout").snapshot);
+    assert!(saved.contains("\"last\""), "{saved}");
+}
+
+/// The wakes of a tab also ask for the look at its Claude session.
+#[test]
+fn a_tab_that_wakes_nobody_is_still_looked_at_for_its_claude() {
+    let mut app = hidden_that_works("look");
+    let looks = app.daemon.asked("status", None);
+    report(&app, 0, "working", "other", 5);
+    watch(&mut app, AGE - Duration::from_millis(500));
+    assert!(app.daemon.asked("status", None) > looks);
 }
