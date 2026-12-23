@@ -139,7 +139,7 @@ fn the_control_method_app_restart_answers_the_caller() {
         },
         reply: tx,
         tty_client: None,
-        gone: std::sync::Arc::default(),
+        call: control::Call::default(),
     };
     handle_control_request(state_of(&kept), &sessions_of(&kept), envelope);
     let response = rx.try_recv().expect("no answer");

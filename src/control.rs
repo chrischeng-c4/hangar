@@ -105,8 +105,31 @@ pub struct ControlEnvelope {
     // Identity is local to the connection. A client cannot cancel another
     // request by reusing its JSON id.
     pub(crate) tty_client: Option<Arc<AtomicBool>>,
+    pub(crate) call: Call,
+}
+
+/// What the caller and the one who carries out its command know of each other.
+#[derive(Clone, Default)]
+pub(crate) struct Call {
     /// The caller went away, or was told that it took too long.
     pub(crate) gone: Arc<AtomicBool>,
+    begun: Arc<AtomicBool>,
+}
+
+impl Call {
+    /// Called before the first thing that cannot be taken back. `false`: the
+    /// caller has given up, so nothing may be done.
+    pub(crate) fn begin(&self) -> bool {
+        self.begun.store(true, Ordering::SeqCst);
+        !self.gone.load(Ordering::SeqCst)
+    }
+
+    /// The caller does not wait any longer. Whether the command has begun: in
+    /// doubt it says so, because each side writes its own flag first.
+    fn give_up(&self) -> bool {
+        self.gone.store(true, Ordering::SeqCst);
+        self.begun.load(Ordering::SeqCst)
+    }
 }
 
 /// Background Unix-domain-socket server that forwards RPCs to the UI loop.
@@ -454,12 +477,12 @@ fn handle_client(
         let id = request.id.clone();
         let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
         let tty_client = (request.method == "tty.run").then(|| Arc::new(AtomicBool::new(false)));
-        let gone = Arc::new(AtomicBool::new(false));
+        let call = Call::default();
         dispatch(ControlEnvelope {
             request,
             reply: reply_tx,
             tty_client: tty_client.clone(),
-            gone: Arc::clone(&gone),
+            call: call.clone(),
         });
 
         if let Some(client) = tty_client {
@@ -485,7 +508,7 @@ fn handle_client(
                         },
                         reply,
                         tty_client: Some(client),
-                        gone: Arc::default(),
+                        call: Call::default(),
                     });
                     return;
                 }
@@ -499,15 +522,11 @@ fn handle_client(
                 Ok(resp) => break resp,
                 Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {
                     if peer_closed(&stream) {
-                        gone.store(true, Ordering::Release);
+                        call.give_up();
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    gone.store(true, Ordering::Release);
-                    break ControlResponse::err(
-                        id,
-                        concat!("timed out waiting for ", crate::names::app!(), " UI"),
-                    );
+                    break ControlResponse::err(id, timed_out(call.give_up()));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     break ControlResponse::err(
@@ -521,6 +540,22 @@ fn handle_client(
         if write_response(&stream, &response).is_err() {
             break;
         }
+    }
+}
+
+fn timed_out(begun: bool) -> &'static str {
+    if begun {
+        concat!(
+            "timed out waiting for ",
+            crate::names::app!(),
+            " UI; the command may still be carried out"
+        )
+    } else {
+        concat!(
+            "timed out waiting for ",
+            crate::names::app!(),
+            " UI; nothing was done"
+        )
     }
 }
 
@@ -753,5 +788,18 @@ mod tests {
         .expect("stale socket should be replaced");
         assert_eq!(send_request(&stale, "ok", json!({})).unwrap(), json!(true));
         drop(server);
+    }
+
+    /// The caller hears "nothing was done" only when that is so.
+    #[test]
+    fn a_command_begins_or_is_given_up() {
+        let call = Call::default();
+        assert!(!call.give_up());
+        assert!(!call.begin(), "given up before it began");
+        let call = Call::default();
+        assert!(call.begin());
+        assert!(call.give_up());
+        assert!(timed_out(true).contains("may still be carried out"));
+        assert!(timed_out(false).contains("nothing was done"));
     }
 }

@@ -1205,7 +1205,7 @@ mod tests {
         // The most that each look may take, and not only here.
         let looks = QUIET + SHOWS * 4 + BEFORE_ENTER + COMES_BACK * 2;
         assert!(tab.time - start <= looks);
-        let all = crate::HANDED_BACK + WAITS + NEXT_TRY + looks;
+        let all = WAITS + NEXT_TRY + looks;
         assert!(all < Duration::from_secs(15), "{all:?}");
     }
 

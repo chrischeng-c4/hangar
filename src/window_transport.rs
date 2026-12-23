@@ -1236,7 +1236,10 @@ mod tests {
             tab.hold_input(Box::new(move |_| {
                 let _ = held.recv();
             }));
-            let (_, back) = live.send_message("hello", false).unwrap();
+            let call = crate::control::Call::default();
+            let (_, fate) = live
+                .send_control_input("hello", true, false, &call)
+                .unwrap();
             if reports {
                 let line = b"\x1b]7501;app=codex:state=idle\x07\r";
                 client.write_user(id, line).unwrap();
@@ -1247,8 +1250,8 @@ mod tests {
                 }
             }
             drop(go);
-            let handed_back = back.recv_timeout(Duration::from_secs(20)).is_ok();
-            assert_eq!(handed_back, reports);
+            let fate = fate.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(fate == crate::live::Fate::HandedBack, reports);
             assert!(tab.flush(Instant::now() + Duration::from_secs(20)));
             let count = client.program_status(id).unwrap().user_input_seq;
             assert_eq!(
