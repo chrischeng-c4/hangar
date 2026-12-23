@@ -76,9 +76,15 @@ fn open_picker(app: &mut App) {
     app.harness.draw();
 }
 
+/// A key press, as the host routes it.
 fn press(app: &mut App, key: Key) {
+    let cancels = key == Key::Escape;
     let press = KeyPress::new(key, Modifiers::default());
-    let _ = app.harness.runtime_mut().key(&press).expect("key");
+    let runtime = app.harness.runtime_mut();
+    if !runtime.key(&press).expect("key") && !runtime.shortcut(&press).expect("shortcut") && cancels
+    {
+        runtime.dispatch(Event::Cancel).expect("cancel");
+    }
     app.harness.draw();
 }
 
