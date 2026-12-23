@@ -242,7 +242,24 @@ The same line each time still gives a frame: the text moves up by a line, and th
 
 Plain output already cost one frame for the shown tab and nearly none for a hidden one: a terminal announces output once until its screen is read, and nobody reads the screen of a hidden tab. `rustermd` also announces a report only when it differs from the last one. What was left were reports: in the shown tab the report and the output of one line were announced apart, and in a hidden tab the progress, the title, the message and the number of subtasks change nothing that the window shows.
 
-**Counting.** `src/redraws.rs` counts the frames and the values by their source, in a build with debug assertions. `RUSTERM_COUNT_REDRAWS=1` has such a build print the counts every 10 s. They hold no text of a terminal. Frames are counted where Surface starts to lay one out, so the count is right for the real window too. The test harness draws once for each wake; the real window draws once for all wakes in one frame time. So the numbers of a test are the most that the real window draws for these wakes. They do not show how long a frame waits for the display.
+**Counting.** `src/redraws.rs` counts the frames and the values by their source, in a build with debug assertions. `RUSTERM_COUNT_REDRAWS=1` has such a build print the counts every 10 s. They hold no text of a terminal. Frames are counted where Surface starts to lay one out. In the real window that can be more than the frames on the screen: since v0.19.0 Surface also lays out when it then has no frame to draw on, and for a click, the wheel or a key that Surface handles itself, such as an arrow in a menu, while it holds a redraw. So compare the values by source between two versions of Surface, not the frames. The test harness draws once for each wake; the real window draws once for all wakes in one frame time. So the numbers of a test are the most that the real window draws for these wakes. They do not show how long a frame waits for the display.
+
+## When Surface holds a redraw (#233)
+
+Since Surface v0.19.0 a redraw does not wait until a late GPU has finished its frames, and on macOS it waits at most 2 ms for a display that has no room for a frame. The redraw is held until a frame can be shown, and then draws the newest state.
+
+- Everything that reaches the window by a wake waits with it: 100 ms at most while the display is late. After that, and while the GPU is late, the wakes run without a frame, about 60 times in a second at most.
+- This is true for control commands, the end of a program, answers of `rustermd` and the steps of a quit or a restart. Their own limits are 5 s and more, so none of them is urgent. Before v0.19.0 the same wait had no limit and also stopped the keys.
+- Input is not held. For a click, the wheel and the keys that Surface handles itself, such as an arrow in a menu, it first lays out the newest state. Keys that the terminal takes, shortcuts, typed text and input methods need no layout.
+- The hooks `animation_frame`, `cell_grid_fit_changed` and `node_geometry_changed` can run without a frame on the screen. The size of the terminal and the place of the tab strip come from the last two. Both take the newest value and count nothing.
+
+What can still wait on the window's thread:
+
+- `Surface::configure`, at a new window size and after the surface of the window was lost or is outdated. Since Surface v0.20.0 a lost or outdated surface is configured in the redraw that finds it, at most once in each redraw. No redraw configures while a frame is still in flight.
+- Submit, present and making a resource, inside the driver.
+- The end of the window: the GPU is dropped before the window, and wgpu 24 waits up to 6.3 s for the last frame. When that is not done by then, wgpu panics.
+
+Since Surface v0.20.0 the new glyphs of a frame, such as Chinese input, reach the GPU through one staging buffer that Surface keeps. Before, each new glyph made a new GPU buffer (chrischeng-c4/surface#586). A frame with more new glyphs than the buffer holds still makes a larger one, and a glyph atlas that grows makes some too. Drawn without a window, a frame with 400 new Chinese characters took 18.4 ms, before 21.3 ms (release build, median).
 
 ## Shutdown of the window
 
@@ -266,4 +283,5 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - Control commands with late answers: `tab read`, `ws discover` and `tab send` do not stop the window, a text is "sent" only when it is written, and what a caller gave up is not carried out later (`tests/control_waits.rs`).
 - Commands that start a shell, with a `rustermd` and a git that take 2 s: the window goes on, and each row of the table above (`tests/control_starts.rs`). The tab picker: `tests/quick_tabs.rs`. A hook that sleeps, one that leaves a program behind, and two worktrees with one name at once (`tests/worktree_guards.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
+- The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).
