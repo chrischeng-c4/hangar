@@ -420,7 +420,7 @@ pub(crate) fn quick_tab_picker(
         .clip(true)
         .background(SURFACE_HIGH);
 
-    let row_views = items.into_iter().enumerate().map(|(index, (item, open))| {
+    let row_views = items.into_iter().map(|(item, open)| {
         let icon = match item.kind {
             quick_tabs::Kind::Root if picker.kind.as_deref() == Some("group") => {
                 MaterialSymbol::FolderOpen
@@ -431,7 +431,7 @@ pub(crate) fn quick_tab_picker(
         let mut children = vec![
             pad(4.),
             symbol(
-                &format!("quick-tab-row-{index}-symbol"),
+                &format!("{}-symbol", quick_tabs::row_id(item)),
                 icon,
                 ON_SURFACE_VARIANT,
             ),
@@ -457,7 +457,7 @@ pub(crate) fn quick_tab_picker(
         let path = item.path.clone();
         let existing = (open.number, open.not_started);
         let row = Node::new(Role::Button, &item.label)
-            .id(format!("quick-tab-row-{index}"))
+            .id(quick_tabs::row_id(item))
             .styled(style);
         View::new(row)
             .children(children)
@@ -546,19 +546,17 @@ pub(crate) fn quick_tab_picker(
     }
 
     let heading = format!("Open tab — {}", picker.workspace_name);
+    let first_row = picker.rows.first().map(quick_tabs::row_id);
     let initial_focus = if picker.has_field() {
         Some("quick-tab-worktree-input")
     } else {
-        Some("quick-tab-row-0")
+        first_row.as_deref()
     };
 
-    let folder = picker
-        .rows
-        .first()
-        .filter(|_| picker.kind.as_deref() == Some("folder"));
-    let (confirm, cancel) = if let Some(folder) = folder {
+    let (confirm, cancel) = if picker.kind.as_deref() == Some("folder") {
         let ui = ui.clone();
-        let root = folder.path.clone();
+        // The folder of the workspace, whatever row comes first.
+        let root = picker.root.clone();
         let open_root =
             action(move || crate::pick_quick_tab_target(state, &ui, root.clone(), &(None, None)));
         (("Open tab", open_root), Some(("Cancel", close())))

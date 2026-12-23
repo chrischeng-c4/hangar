@@ -2,7 +2,7 @@
 //! thread reads the disk, runs git and asks `rustermd`. The rules are in
 //! `docs/window-and-rustermd.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,12 +22,19 @@ pub(crate) struct Look {
     discovery: discover::Discovery,
     /// Where the folders of its tabs really are.
     resolved: HashMap<PathBuf, PathBuf>,
+    /// The folders of its tabs that are not there.
+    missing: HashSet<PathBuf>,
 }
 
 fn look(root: &Path, folders: Vec<PathBuf>) -> Look {
     Look {
         asked: root.to_path_buf(),
         discovery: discover::discover_workspace(root),
+        missing: folders
+            .iter()
+            .filter(|folder| !folder.is_dir())
+            .cloned()
+            .collect(),
         resolved: folders
             .into_iter()
             .map(|folder| {
@@ -51,6 +58,9 @@ pub(crate) enum Kind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
+    /// Names the row for as long as the picker is open, so that the keyboard
+    /// stays on it when another one leaves.
+    pub number: usize,
     pub path: PathBuf,
     pub label: String,
     pub kind: Kind,
@@ -65,11 +75,13 @@ pub(crate) struct QuickTabPicker {
     workspace: u64,
     /// Another one for each time the picker is opened.
     serial: u64,
-    root: PathBuf,
+    pub root: PathBuf,
     /// `None` until the disk was read once.
     pub kind: Option<String>,
-    /// New entries come at the end, so that none moves.
+    /// New entries come at the end, and those that are gone leave.
     pub rows: Vec<Target>,
+    /// The number of the next row.
+    next: usize,
     resolved: HashMap<PathBuf, PathBuf>,
     pub new_worktree_name: String,
     pub error: Option<String>,
@@ -140,28 +152,51 @@ impl QuickTabPicker {
         open
     }
 
-    /// Takes what was read. A row that is there stays at its place.
+    fn add(&mut self, mut row: Target) {
+        row.number = self.next;
+        self.next += 1;
+        self.rows.push(row);
+    }
+
+    /// Takes what was read. A row that is still there keeps its place among
+    /// the others, and one that is gone leaves.
     fn take(&mut self, look: &Look, ui: &Ui) {
         self.resolved.extend(look.resolved.clone());
         let discovery = &look.discovery;
         self.root.clone_from(&discovery.root);
-        for target in targets(discovery, &self.workspace_name, ui) {
+        let found = targets(discovery, &self.workspace_name, ui);
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.retain(|row| {
+            let listed = found.iter().any(|t| t.path == self.real(&row.path));
+            // The folder of an open tab need not be in the list.
+            listed || (row.kind == Kind::Tab && !look.missing.contains(&row.path))
+        });
+        self.rows = rows;
+        for mut target in found {
             let same = self
                 .rows
                 .iter()
                 .position(|row| self.real(&row.path) == target.path);
             match same {
-                Some(at) => self.rows[at] = target,
-                None => self.rows.push(target),
+                Some(at) => {
+                    target.number = self.rows[at].number;
+                    self.rows[at] = target;
+                }
+                None => self.add(target),
             }
         }
         self.kind = Some(discovery.kind.clone());
     }
 }
 
+pub(crate) fn row_id(row: &Target) -> String {
+    format!("quick-tab-row-{}", row.number)
+}
+
 /// The rows of what was read, in their usual order.
 fn targets(discovery: &discover::Discovery, workspace: &str, ui: &Ui) -> Vec<Target> {
     let target = |path: &Path, label: String, kind, branch: &Option<String>| Target {
+        number: 0,
         path: path.to_path_buf(),
         label,
         kind,
@@ -245,12 +280,13 @@ pub(crate) fn read_workspace(shared: Shared, ui: &Ui) {
                     }
                 });
                 // The field had the keyboard, and it is gone.
-                let gone = state.with(|h| {
+                let (gone, first) = state.with(|h| {
                     let picker = h.quick_tab_picker.as_ref();
-                    picker.is_some_and(|picker| !picker.has_field())
+                    let gone = picker.is_some_and(|picker| !picker.has_field());
+                    (gone, picker.and_then(|p| p.rows.first()).map(row_id))
                 });
-                if had_field && gone {
-                    sessions.focus_node("quick-tab-row-0");
+                if let Some(first) = first.filter(|_| had_field && gone) {
+                    sessions.focus_node(&first);
                 }
             }
             sessions.looked.borrow_mut().insert(key, look);
@@ -278,6 +314,7 @@ pub(crate) fn open_quick_tab_picker((state, set_state): Shared, ui: &Ui) -> Acti
             root: root.clone(),
             kind: None,
             rows: Vec::new(),
+            next: 0,
             resolved: HashMap::new(),
             new_worktree_name: String::new(),
             error: None,
@@ -303,7 +340,8 @@ pub(crate) fn open_quick_tab_picker((state, set_state): Shared, ui: &Ui) -> Acti
                             continue;
                         }
                         let label = path.file_name().unwrap_or(path.as_os_str());
-                        picker.rows.push(Target {
+                        picker.add(Target {
+                            number: 0,
                             label: label.to_string_lossy().into_owned(),
                             kind: Kind::Tab,
                             branch: tab.branch.clone(),
@@ -482,11 +520,13 @@ fn open_in((state, set_state): Shared, ui: &Ui, serial: u64, path: PathBuf) {
         Err(error) => return say((state, set_state), error),
     };
     let folder = path.clone();
+    let counted = sessions.shell_on_the_way();
     off_window(
         (state, set_state),
         sessions,
         move || asker.ask(Some(&folder), None),
         move |shared, sessions: &std::rc::Rc<Sessions>, shell| {
+            drop(counted);
             let ui = Some(sessions.clone());
             let Some(ws_idx) = shared.0.with(|h| still_open(h, serial)) else {
                 if let Ok(info) = shell {

@@ -1138,6 +1138,8 @@ pub(crate) struct QuitDialog {
 }
 
 pub struct Rusterm {
+    /// The closed tabs that are on their way back.
+    reopening: Vec<Reopened>,
     hive: Option<hive_view::Panel>,
     hive_link: Option<hive_view::Link>,
     panel: profile_view::Panel,
@@ -1307,6 +1309,7 @@ impl Rusterm {
             arrived: None,
             holders_gone: None,
             quit_confirmed: false,
+            reopening: Vec::new(),
             daemon_connected: false,
             daemon_pid: None,
             window: WINDOW,
@@ -2186,14 +2189,14 @@ impl Rusterm {
         let font_size =
             ((self.font_size - FONT_SIZE_DEFAULT).abs() > f32::EPSILON).then_some(self.font_size);
         Saved {
-            active: Self::save_desk(self),
+            active: Self::save_desk(self, &self.reopening),
             profile_index: self.profile_index,
             inactive: self
                 .profiles
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| *i != self.profile_index)
-                .map(|(_, p)| Self::save_desk(p))
+                .map(|(_, p)| Self::save_desk(p, &self.reopening))
                 .collect(),
             features: self.features,
             font_size,
@@ -2201,7 +2204,7 @@ impl Rusterm {
             plain_terminal: self.plain_terminal,
         }
     }
-    fn save_desk(desk: &ProfileState) -> SavedDesk {
+    fn save_desk(desk: &ProfileState, reopening: &[Reopened]) -> SavedDesk {
         let tab = |session: &Session| SavedTab {
             auth_source: session.auth_source,
             tab_id: Some(session.tab_id.clone()),
@@ -2231,7 +2234,16 @@ impl Rusterm {
             pinned: workspace.pinned,
             tab_sort: workspace.tab_sort,
             features: workspace.features,
-            tabs: workspace.persistent_tabs().map(tab).collect(),
+            tabs: {
+                let mut tabs: Vec<_> = workspace.persistent_tabs().map(tab).collect();
+                let back = reopening
+                    .iter()
+                    .filter(|back| back.workspace == workspace.key.number());
+                for back in back {
+                    tabs.insert(back.at.min(tabs.len()), tab(&back.session));
+                }
+                tabs
+            },
         };
         SavedDesk {
             profile: desk.profile.clone(),
@@ -3788,7 +3800,9 @@ fn view_of(
             return CloseDecision::Cancel;
         }
         // A shell that is asked for runs on in rustermd, too.
-        let live_sessions = sessions.live_session_count() + state.with(Rusterm::asked_shells);
+        let live_sessions = sessions.live_session_count()
+            + sessions.shells_on_the_way()
+            + state.with(Rusterm::asked_shells);
         if live_sessions == 0 {
             sessions.flush();
             return CloseDecision::Allow;
@@ -4530,6 +4544,16 @@ fn reopen_closed_tab_now(shared: Shared, ui: &Ui) -> Result<ReopenedTab, String>
     Ok(restore_closed_tab(shared, ui, closed, started, true))
 }
 
+/// A closed tab whose new shell is on its way. It is in no workspace yet, and
+/// the saved file has it, so a window that ends meanwhile does not lose it.
+#[derive(Clone, Debug)]
+struct Reopened {
+    /// The key of the workspace that it goes to.
+    workspace: u64,
+    at: usize,
+    session: Session,
+}
+
 /// A closed tab that is on its way back.
 pub(crate) struct Reopening {
     entry: ClosedTab,
@@ -4592,6 +4616,27 @@ pub(crate) fn take_closed_tab((state, set_state): Shared, ui: &Ui) -> Result<Reo
         workspace,
         revived,
     })
+}
+
+impl Rusterm {
+    pub(crate) fn begin_reopening(&mut self, closed: &Reopening) {
+        let Some(workspace) = self.workspaces.get(closed.workspace) else {
+            return;
+        };
+        let mut session = closed.entry.session.clone();
+        session.live = None;
+        // No Claude is in the new shell yet.
+        session.resume_pending = session.claude_session_id.is_some();
+        self.reopening.push(Reopened {
+            workspace: workspace.key.number(),
+            at: closed.entry.tab_index,
+            session,
+        });
+    }
+
+    pub(crate) fn end_reopening(&mut self, tab_id: &str) {
+        self.reopening.retain(|tab| tab.session.tab_id != tab_id);
+    }
 }
 
 /// Puts a tab that could not be opened back in its place.
@@ -5928,7 +5973,11 @@ fn dispatch_control(
     let params = &match resolve_tab_refs(shared, sessions, method, params)? {
         Resolved::Now(params) => params,
         Resolved::WithShell(tab_id) => {
-            call.exists("the shell of the tab is still starting; nothing was done with it yet");
+            let nothing = match method {
+                "tab.send" | "msg.send" => "nothing was typed",
+                _ => "nothing was done with it yet",
+            };
+            call.exists(format!("the shell of the tab is still starting; {nothing}"));
             return Ok(after_its_shell(tab_id, method, params));
         }
     };
@@ -6122,6 +6171,9 @@ fn after_its_shell(tab_id: String, method: &str, params: &serde_json::Value) -> 
     Reply::WithShell(
         of,
         Box::new(move |shared, sessions, call| {
+            // The command begins here, and the note of the wait is over. It is
+            // taken away first: a time-out that still had it has set its flag.
+            call.exists("");
             if call.timed_out() {
                 return Err("the caller did not wait; nothing was done".to_owned());
             }

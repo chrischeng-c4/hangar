@@ -393,12 +393,16 @@ pub(crate) fn common_git_dir(checkout: &Path) -> Option<PathBuf> {
     resolve_repo_dirs(checkout).map(|(_, common)| common)
 }
 
-/// git writes this mark first and removes it when the files are there.
+/// git locks a worktree with a reason while it makes it, and writes its index
+/// when the files are there. The words of the reason are translated, so they
+/// are not looked at. A lock of a user is on a worktree that has its index.
 fn is_unfinished(worktree: &Path) -> bool {
     let own = read_small(&worktree.join(".git"))
         .and_then(|text| Some(worktree.join(text.lines().next()?.strip_prefix("gitdir:")?.trim())));
-    own.and_then(|own| read_small(&own.join("locked")))
-        .is_some_and(|why| why.trim() == "initializing")
+    own.is_some_and(|own| {
+        !own.join("index").exists()
+            && read_small(&own.join("locked")).is_some_and(|why| !why.trim().is_empty())
+    })
 }
 
 pub(crate) fn validate_worktree_name(name: &str) -> Result<(), String> {

@@ -236,6 +236,8 @@ pub(crate) struct Sessions {
     claude_unread: RefCell<HashSet<SessionId>>,
     /// What was last read of each workspace, for the tab picker.
     pub(crate) looked: RefCell<HashMap<u64, Look>>,
+    /// Each command and dialog that waits for a new shell holds a clone.
+    on_the_way: Arc<()>,
     /// How a thread gets something done in the window.
     way_back: RefCell<Option<Sender<OnWindow>>>,
     /// What goes on when a tab has its shell, in the order it began to wait.
@@ -477,6 +479,7 @@ impl Sessions {
             claude_scan,
             claude_unread: RefCell::default(),
             looked: RefCell::default(),
+            on_the_way: Arc::default(),
             way_back: RefCell::default(),
             waiting: RefCell::default(),
         }
@@ -978,6 +981,16 @@ impl Sessions {
             window: Arc::downgrade(&self.window),
             request: self.prepare_spawn(tab_id, folder, workspace, binding)?,
         }))
+    }
+
+    /// Counts a shell that is asked for and has no tab yet, until it is
+    /// dropped. The quit question counts it.
+    pub(crate) fn shell_on_the_way(&self) -> Arc<()> {
+        Arc::clone(&self.on_the_way)
+    }
+
+    pub(crate) fn shells_on_the_way(&self) -> usize {
+        Arc::strong_count(&self.on_the_way) - 1
     }
 
     pub(crate) fn has_daemon(&self) -> bool {

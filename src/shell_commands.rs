@@ -142,11 +142,15 @@ pub(crate) fn tab_open(
         false => Vec::new(),
     };
     let asker = sessions.asker(&open.tab_id, &ws_name, &open.binding)?;
+    let counted = sessions.shell_on_the_way();
     call.exists(NO_TAB_YET);
     Ok(Reply::Then(Box::new(move |call| {
         let mut open = open;
         let found = look_and_start(&mut open, tabs, asker, call);
-        Box::new(move |shared, sessions, call| add_tab(shared, sessions, open, found, call))
+        Box::new(move |shared, sessions, call| {
+            drop(counted);
+            add_tab(shared, sessions, open, found, call)
+        })
     })))
 }
 
@@ -259,12 +263,16 @@ fn add_tab_here(
         let mut open = open;
         let asker = sessions.asker(&open.tab_id, &ws_name, &open.binding)?;
         (open.cwd, open.worktree) = (None, None);
+        let counted = sessions.shell_on_the_way();
         return Ok(Reply::Then(Box::new(move |call| {
             let shell = asker
                 .filter(|_| !call.timed_out())
                 .map(|asker| asker.ask(cwd.as_deref(), None));
             let found = Ok(Found { cwd, shell });
-            Box::new(move |shared, sessions, call| add_tab(shared, sessions, open, found, call))
+            Box::new(move |shared, sessions, call| {
+                drop(counted);
+                add_tab(shared, sessions, open, found, call)
+            })
         })));
     }
     // A dialog that is open keeps the keyboard and what is shown behind it.
@@ -557,6 +565,7 @@ pub(crate) fn workspace_create(
     };
     let home = sessions.home().map(Path::to_path_buf);
     let asker = sessions.asker(&create.tab_id, "", &create.binding)?;
+    let counted = sessions.shell_on_the_way();
     call.exists(
         "no workspace was made yet, and a shell that is still on its way is closed. Check `ws \
          list` before you try again: a second try can make a second workspace",
@@ -577,7 +586,10 @@ pub(crate) fn workspace_create(
                 shell,
             }
         });
-        Box::new(move |shared, sessions, call| add_workspace(shared, sessions, create, made, call))
+        Box::new(move |shared, sessions, call| {
+            drop(counted);
+            add_workspace(shared, sessions, create, made, call)
+        })
     })))
 }
 
@@ -698,6 +710,10 @@ pub(crate) fn tab_reopen(
             return Err(error);
         }
     };
+    let counted = sessions.shell_on_the_way();
+    if asker.is_some() {
+        shared.1.update(|h| h.begin_reopening(&closed));
+    }
     call.exists(
         "the closed tab is not open yet, and a shell that is still on its way is closed; the tab \
          stays in the list of closed tabs",
@@ -707,6 +723,10 @@ pub(crate) fn tab_reopen(
             .filter(|_| !call.timed_out())
             .map(|asker| asker.ask(folder.as_deref(), None));
         Box::new(move |shared, sessions, call| {
+            drop(counted);
+            // It leaves the saved file in the same step in which the tab, or
+            // the entry, takes its place.
+            shared.1.update(|h| h.end_reopening(&id));
             let index = shared
                 .0
                 .with(|h| h.profiles.iter().position(|p| p.profile.id == profile));
