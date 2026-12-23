@@ -618,6 +618,8 @@ mod tests {
         /// How long the program needs to draw, and what it drew when.
         lag: Duration,
         drawn: Vec<(Instant, FakeClaude)>,
+        /// The sender goes away in the first pause.
+        leaves: Option<Arc<AtomicBool>>,
     }
 
     impl Model {
@@ -635,6 +637,7 @@ mod tests {
                 screen: None,
                 broken_after: None,
                 prompt: false,
+                leaves: None,
             }
         }
 
@@ -700,6 +703,9 @@ mod tests {
         }
 
         fn pause(&mut self, pause: Duration) -> io::Result<()> {
+            if let Some(gone) = self.leaves.take() {
+                gone.store(true, Ordering::SeqCst);
+            }
             self.time += pause;
             Ok(())
         }
@@ -1112,6 +1118,17 @@ mod tests {
         message.gone = Arc::new(AtomicBool::new(true));
         assert_eq!(try_now(&mut tab, &message), not(Why::Gone));
         assert!(tab.writes.is_empty());
+    }
+
+    #[test]
+    fn a_sender_that_leaves_before_the_first_key_takes_its_message_with_it() {
+        for draft in ["", "my draft"] {
+            let mut tab = Model::new(FakeClaude::with_draft(draft));
+            let message = message("hi");
+            tab.leaves = Some(Arc::clone(&message.gone));
+            assert_eq!(try_now(&mut tab, &message), not(Why::Gone));
+            assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+        }
     }
 
     #[test]

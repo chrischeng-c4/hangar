@@ -804,4 +804,29 @@ mod tests {
         assert!(timed_out(true).contains("may still be carried out"));
         assert!(timed_out(false).contains("nothing was done"));
     }
+
+    /// It closes only its writing side, so it can still read the answer.
+    #[test]
+    fn a_half_closed_caller_hears_that_nothing_was_done() {
+        let sock = temp_sock("half");
+        let server = ControlServer::start(sock.clone(), |env| {
+            thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(10);
+                while !env.call.gone.load(Ordering::SeqCst) && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                // As the window does it: no answer.
+            });
+        })
+        .expect("server starts");
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        writeln!(stream, "{}", json!({"id": 1, "method": "tab.open"})).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let answer: ControlResponse = serde_json::from_str(&line).unwrap();
+        let error = answer.error.expect("an error");
+        assert_eq!(error, "the caller closed its connection; nothing was done");
+        drop(server);
+    }
 }

@@ -61,6 +61,15 @@ fn reading_a_tab_does_not_stop_the_window() {
     assert!(!made.contains(&"tail_lines".to_owned()), "{made:?}");
 }
 
+/// Serves the window until one more text is on its way to the first tab.
+fn serve_until_written(app: &mut App, before: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("write_user", Some(0)) == before {
+        assert!(Instant::now() < deadline, "nothing was written");
+        app.serve(Duration::from_millis(5));
+    }
+}
+
 /// A repository with one file that nobody can read until `write` is called.
 struct LateRepo {
     root: PathBuf,
@@ -154,8 +163,7 @@ fn a_text_whose_sender_has_gone_is_not_typed_later() {
     app.daemon.hold(&["write_user"], Duration::from_secs(20));
     let send = |text: &str| json!({"session_id": 0, "text": text, "enter": false});
     let first = only_ask(&app, "tab.send", send("one"));
-    app.serve(Duration::from_millis(200));
-    assert_eq!(app.daemon.asked("write_user", Some(0)), before + 1);
+    serve_until_written(&mut app, before);
     let second = only_ask(&app, "tab.send", send("two"));
     app.serve(Duration::from_millis(200));
     drop((first, second));
@@ -204,9 +212,11 @@ fn a_time_out_says_whether_the_command_can_still_be_carried_out() {
     app.settle();
     app.daemon.hold(&["write_user"], Duration::from_secs(60));
     let text = json!({"session_id": 0, "text": "one", "enter": false});
-    let sent = app.begin("tab.send", text);
-    app.serve(Duration::from_millis(500));
+    let before = app.daemon.asked("write_user", Some(0));
+    let sent = app.begin("tab.send", text.clone());
+    serve_until_written(&mut app, before);
     // The window is not served any more.
+    let late = app.begin("tab.send", text);
     // As the `rusterm` command and the MCP tools ask.
     let (send, rename) = std::sync::mpsc::channel();
     let control = app.control.clone();
@@ -221,6 +231,8 @@ fn a_time_out_says_whether_the_command_can_still_be_carried_out() {
     for (asked, want) in [
         (sent, "may still be carried out"),
         (rename, "nothing was done"),
+        // To find its tab can have started a shell.
+        (late, "nothing was typed"),
     ] {
         let answer = asked.recv_timeout(PATIENCE).expect("an answer");
         let error = answer.expect_err("a time-out");
