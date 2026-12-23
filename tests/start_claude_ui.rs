@@ -182,6 +182,42 @@ fn an_empty_name_types_plain_claude() {
     assert_eq!(shell.line(), hex("claude\r"));
 }
 
+/// The window of these tests has a font of its own, so the text is measured
+/// with that of the app.
+#[test]
+fn a_long_command_is_cut_inside_the_card_with_an_ellipsis() {
+    use surface::TextMeasurer as _;
+    let mut fonts = surface_wgpu::TextSystem::default();
+    for font in rusterm::fonts() {
+        fonts.add_font(font);
+    }
+    let mut shell = open("long", true);
+    shell.ready();
+    let long = "customer-checkout-platform-".repeat(3);
+    for name in [
+        "refactor the billing service tests",
+        "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+        &long,
+        "長長長長長長長長長長長長長長長長長長長長",
+    ] {
+        shell.window.press(FIELD);
+        select_all(&mut shell.window);
+        shell.window.type_text(name);
+        shell.window.draw();
+        assert!(shell.command().starts_with("claude --name="));
+        let dom = shell.window.runtime().dom();
+        let preview = dom.by_id(PREVIEW).unwrap();
+        let line = dom.children(preview).next().unwrap();
+        let line = dom.get(line).unwrap();
+        let shown = line.text_value().unwrap();
+        let (width, _) = fonts.measure_text(shown, &line.style().text_style(), None);
+        assert!(shown.ends_with('…'), "{name}: {shown}");
+        // The panel less its padding and that of the card.
+        assert!(width <= 260., "{shown}: {width}");
+        assert!(width >= 230., "{shown} is cut too early: {width}");
+    }
+}
+
 #[test]
 fn a_paste_into_the_name_field_does_not_reach_the_shell() {
     let mut shell = open("paste", true);

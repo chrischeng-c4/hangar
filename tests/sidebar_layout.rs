@@ -1,5 +1,7 @@
 //! The width of the sidebar's contents, measured with the fonts of the app.
 
+use std::sync::Once;
+
 use rusterm::{Program, Rusterm, Session, Status, Workspace};
 use surface::{NodeId, Rect, TextMeasurer as _};
 use surface_app::Runtime;
@@ -36,6 +38,9 @@ impl Window {
     /// The workspace is the first of two, so that the width of another row is
     /// seen too.
     fn open(first: Workspace, fill: impl FnOnce(&mut Rusterm)) -> Self {
+        // With the button of the pipelines, which is off in the app.
+        static HIVE: Once = Once::new();
+        HIVE.call_once(|| std::env::set_var("RUSTERM_HIVE", "1"));
         let mut rusterm = Rusterm::new(vec![first, Workspace::new("b", vec![])]);
         fill(&mut rusterm);
         let mut fonts = TextSystem::default();
@@ -96,7 +101,7 @@ impl Window {
     /// Everything in the sidebar is inside its 240px, and every text has the
     /// width that it needs.
     fn check(&mut self, what: &str) {
-        for id in ["workspace-list", "app-settings-button"] {
+        for id in ["workspace-list", "hive-button", "app-settings-button"] {
             let at = self.bounds(id);
             assert!(
                 (at.x - LEFT).abs() < 0.5 && (at.width - CONTENT).abs() < 0.5,
@@ -135,7 +140,11 @@ impl Window {
 
 #[test]
 fn the_contents_are_as_wide_as_the_sidebar_for_every_name_and_state() {
-    let wide = ["W", "m", "@", "長", "😀"].map(|letter| letter.repeat(40));
+    // A pair can be wider than a run of each of its characters.
+    let wide = [
+        "W", "m", "@", "長", "😀", "a/", "a\"", "a'", "é", "Ж", "Ш", "д",
+    ]
+    .map(|letters| letters.repeat(40));
     let names = ["a", "checkout-platform", "customer-checkout-platform", LONG];
     for name in names.into_iter().chain(wide.iter().map(String::as_str)) {
         for (kinds, count) in [
@@ -191,6 +200,8 @@ fn a_name_is_cut_only_when_it_has_no_room() {
     for (name, kinds, whole) in [
         ("checkout-platform", &KINDS[2..3], true),
         ("customer-checkout-platform", &KINDS[2..3], true),
+        ("Документация проекта", &KINDS[2..3], true),
+        ("Résumé façade première", &KINDS[2..3], true),
         (LONG, &KINDS[2..3], false),
         ("customer-checkout-platform", &KINDS[..], false),
     ] {
@@ -201,6 +212,14 @@ fn a_name_is_cut_only_when_it_has_no_room() {
         // A screen reader gets all of it.
         let row = window.node("workspace-0");
         assert_eq!(window.runtime.dom().get(row).unwrap().name(), name);
+    }
+}
+
+#[test]
+fn a_name_with_slashes_is_not_clipped() {
+    for name in ["acme/web/checkout/api/v2/tes", "acme/web/checkout/api"] {
+        let mut window = Window::open(workspace(name, &KINDS[2..3], 1), |_| {});
+        window.check(name);
     }
 }
 
@@ -247,7 +266,7 @@ fn a_long_profile_name_and_a_long_filter_do_not_widen_the_contents() {
         let label = window.texts("profile-menu-button").remove(0).0;
         assert!(label.ends_with('…'), "{letter}: {label}");
 
-        let window = Window::open(workspace("a", &KINDS, 1), |rusterm| {
+        let mut window = Window::open(workspace("a", &KINDS, 1), |rusterm| {
             rusterm.filter = long.clone();
         });
         for id in ["workspace-list", "app-settings-button"] {
@@ -259,6 +278,9 @@ fn a_long_profile_name_and_a_long_filter_do_not_widen_the_contents() {
             window.bounds("workspace-sort"),
         );
         assert!(field.x + field.width <= sort.x, "{letter}: {field:?}");
+        let texts = window.texts("workspace-list");
+        assert_eq!(texts[0].0, "No workspace matches.");
+        assert!(texts[0].2 <= CONTENT, "{texts:?}");
         // The button for a new workspace is at its right.
         assert!(
             sort.x + sort.width <= LEFT + CONTENT - 32.,

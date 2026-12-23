@@ -269,11 +269,14 @@ fn assert_close_button_in_place(panel: Rect, close: Rect, what: &str) {
 
 #[test]
 fn a_name_of_any_letter_leaves_the_close_button_in_place() {
-    for letter in ('!'..='~').chain(['é', '—', '長']) {
-        let long = letter.to_string().repeat(100);
+    let one = ('!'..='~').chain(['é', 'Ш', '—', '長']);
+    let pairs = ["a/", "a\"", "a'", "f\\", "k/"].map(str::to_owned);
+    for letter in one.map(String::from).chain(pairs) {
+        let long = letter.repeat(100);
         // The name of the session, and the name of the folder without one.
         for name in [Some(long.clone()), None] {
             let mut session = Session::new(&long, Some(&long), Program::Claude, Status::Waiting);
+            // The folder of a path is its last part.
             session.session_name = name;
             let mut rusterm = Rusterm::new(vec![Workspace::new("home", vec![session])]);
             rusterm.inspector_open = true;
@@ -281,7 +284,7 @@ fn a_name_of_any_letter_leaves_the_close_button_in_place() {
             assert_close_button_in_place(
                 window.bounds("inspector-pane"),
                 window.bounds("inspector-close-btn"),
-                &letter.to_string(),
+                &letter,
             );
         }
     }
