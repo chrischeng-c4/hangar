@@ -1196,6 +1196,23 @@ mod tests {
         assert_eq!(why(tab.deliver(message("hi".into()))), Why::NoAnswer);
     }
 
+    /// It can send the same bytes as the key Up.
+    #[test]
+    fn the_wheel_does_not_make_a_half_written_line() {
+        let (server, _client, _readers, tab) = attached("wheel");
+        let half = || {
+            assert!(tab.input.flush(Instant::now() + Duration::from_secs(10)));
+            tab.input.half_written()
+        };
+        tab.write_wheel(b"\x1b[A").unwrap();
+        assert!(!half());
+        tab.write_user(b"\x1b[A").unwrap();
+        assert!(half());
+        tab.write_wheel(b"\x1b[B").unwrap();
+        assert!(half());
+        server.shutdown();
+    }
+
     /// The window hears of a program a little later than rustermd.
     #[test]
     fn a_message_for_a_program_that_the_window_does_not_know_yet_is_handed_back() {

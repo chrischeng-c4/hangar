@@ -101,6 +101,12 @@ pub trait SessionTransport: Send + Sync {
     /// non-empty writes.
     fn write_user(&self, bytes: &[u8]) -> io::Result<()>;
 
+    /// Sends the wheel of the mouse as arrow keys. In contrast to the keys it
+    /// does not make a half written line.
+    fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_user(bytes)
+    }
+
     /// Sends programmatic input (e.g. from the Control Plane or auto-nudge).
     ///
     /// Checks live bracketed-paste mode, encodes `text` with

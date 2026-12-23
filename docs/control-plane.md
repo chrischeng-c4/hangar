@@ -141,7 +141,7 @@ If a selector matches more than one tab, Rusterm returns an `ambiguous_target` e
 
 | Method | Parameters | Result | Notes |
 |---|---|---|---|
-| `msg.send` | `to` (selector or `@all`), `message` (string), optional `from_session_id`, `from_label`, `caller_workspace` | `{ "deliveries": [...] }`, one for each tab: `id`, `session_id`, `workspace`, `status` (`delivered` or `failed`), `reason` when it failed, `draft` (`restored`, `stashed` or `unknown`) when a draft was put aside | Prepends a sender label and submits it. A draft in the input box is put aside and comes back; when that is not safe, the message is tried again for 8 s and then `failed` ([message-and-draft.md](message-and-draft.md)). `deliver_when` and CLI `--when-idle` do not wait for an idle agent. Messages are recorded in a 500-item history. |
+| `msg.send` | `to` (selector or `@all`), `message` (string), optional `from_session_id`, `from_label`, `caller_workspace` | `{ "deliveries": [...] }`, one for each tab: `id`, `session_id`, `workspace`, `status` (`delivered` or `failed`), `reason` when it failed, `draft` (`restored`, `stashed` or `unknown`) when a draft was put aside | Prepends a sender label and submits it. A draft in the input box is put aside and comes back; when that is not safe, the message is tried again for 5 s and then `failed` ([message-and-draft.md](message-and-draft.md)). `deliver_when` and CLI `--when-idle` do not wait for an idle agent. Messages are recorded in a 500-item history. |
 | `msg.history` | `workspace` (optional), `session_id` (optional), `limit` (integer, default `50`) | `{ "messages": [...] }` | Returns recent cross-session message records (`delivered` or `failed`). |
 
 ### Sibling Worktree Creation (`ensure_worktree`)

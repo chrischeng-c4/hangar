@@ -774,6 +774,39 @@ mod tests {
         }
     }
 
+    /// The menu that is still open hides the stash.
+    #[test]
+    fn a_suggestion_with_an_open_menu_is_not_taken_for_sent() {
+        for inline in [false, true] {
+            let mut claude = FakeClaude::with_draft("my draft");
+            (claude.enter_completes, claude.inline) = (true, inline);
+            let mut tab = Model::new(claude);
+            let answer = tab.send("look at @src/del");
+            assert_eq!(answer, not_and_stashed(Why::StillThere));
+            assert!(tab.claude.sent.is_empty());
+        }
+    }
+
+    /// Symbols are not compared in their order, but none may be added.
+    #[test]
+    fn a_symbol_of_the_user_is_not_sent_with_the_message() {
+        let long = "👍\nb\nc\nd\ne\nf";
+        for (typed, text) in [
+            ("👍", "ok"),
+            ("✔ ", "ok"),
+            ("👍", "ok 👍"),
+            ("👍", long),
+            ("👍", "a\nb\nc\nd\ne\nf"),
+        ] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.lag = Duration::from_millis(400);
+            tab.user(typed);
+            let answer = tab.send(text);
+            assert_eq!(answer, not(Why::NotShown), "{typed:?} {text:?}");
+            assert!(tab.claude.sent.is_empty());
+        }
+    }
+
     #[test]
     fn a_message_with_the_words_of_the_draft_is_sent() {
         let mut tab = Model::new(FakeClaude::with_draft("go on"));
@@ -1135,6 +1168,23 @@ mod tests {
         assert!(tab.time - start < Duration::from_secs(6));
     }
 
+    /// The sender has 15 s. After that it hears nothing of the message.
+    #[test]
+    fn a_try_that_starts_last_ends_before_the_sender_gives_up() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.keeps_stash = true;
+        let mut tab = Model::new(claude);
+        tab.lag = Duration::from_millis(1400);
+        let start = tab.time;
+        let answer = tab.send("hi");
+        assert!(matches!(answer, Answer::Sent(_)), "{answer:?}");
+        // The most that each look may take, and not only here.
+        let looks = QUIET + SHOWS * 4 + BEFORE_ENTER + COMES_BACK * 2;
+        assert!(tab.time - start <= looks);
+        let all = crate::HANDED_BACK + WAITS + NEXT_TRY + looks;
+        assert!(all < Duration::from_secs(15), "{all:?}");
+    }
+
     #[test]
     fn keys_that_end_with_enter_are_not_half_written() {
         let after = |keys: &[&[u8]]| {
@@ -1149,14 +1199,30 @@ mod tests {
         assert!(after(&[b"\x1b[200~a\r\x1b[201~"]));
         assert!(!after(&[b"a", b"\x03"]), "Ctrl+C clears the line");
         assert!(!after(&[b"a", b"\x1b[99;5u"]));
-        // Mouse and focus reports, Escape, arrows, page keys, Ctrl+L.
+        // They bring back what was typed before.
+        for key in [
+            &b"\x1b[A"[..],
+            b"\x1bOA",
+            b"\x1b[B",
+            b"\x1bOB",
+            b"\x10",
+            b"\x0e",
+            b"\x1b[112;5u",
+            b"\x1b[110;5u",
+        ] {
+            assert!(after(&[key]), "{key:?}");
+            assert!(!after(&[key, b"\r"]));
+        }
+        let why = not(Why::HalfWritten).reason().unwrap();
+        assert!(why.contains("Enter or Ctrl+C"), "{why}");
+        // Mouse and focus reports, Escape, page keys, Ctrl+L.
         for report in [
             &b"\x1b[<0;3;4M"[..],
             b"\x1b[M #$",
             b"\x1b[I",
             b"\x1b[O",
             b"\x1b",
-            b"\x1bOA",
+            b"\x1b[C",
             b"\x1b[5~",
             b"\x0c",
         ] {

@@ -244,6 +244,24 @@ mod tests {
         }
     }
 
+    /// With `padding` it starts where the rows of a menu start.
+    #[test]
+    fn a_status_line_is_not_a_menu() {
+        for text in ["my draft", "please /co"] {
+            for inline in [false, true] {
+                let mut claude = FakeClaude::with_draft(text);
+                claude.inline = inline;
+                claude.status_line = Some("    my status");
+                claude.menu_closed = true;
+                let found = seen(&claude).expect("a box");
+                assert!(!found.menu, "{text} {inline}");
+                claude.menu_closed = false;
+                let found = seen(&claude).expect("a box");
+                assert_eq!(found.menu, text != "my draft", "{text} {inline}");
+            }
+        }
+    }
+
     /// The last row of a menu can be the rest of a description.
     #[test]
     fn a_menu_whose_last_row_is_broken_is_one() {

@@ -29,7 +29,7 @@ The screen is the only sign. `src/input_box.rs` reads the cells with their colou
 - **Empty.** Everything after the sign is blank or dim, and the cursor is right behind the sign. The placeholder (`Try "…"`) is dim, a draft is not.
 - **Draft.** Everything else in a box: text, several lines, `[Pasted text #1 +11 lines]`, a shell command, or only blanks.
 - **Stash.** A row ends with `draft stashed`: the one above the box in `fullscreen`, one of those below it in the default mode. Claude Code keeps these words whole, down to 24 columns. When the row for them is out of view, the box counts as not readable.
-- **Menu.** The list for a `/command` or an `@path` takes the place of the row for the stash. So with a menu open nobody can see whether another draft is stashed, and a draft with one is left alone until it is closed.
+- **Menu.** The list for a `/command` or an `@path` takes the place of the row for the stash. So with a menu open nobody can see whether another draft is stashed, and a draft with one is left alone until it is closed. In the default mode the menu takes the place of all rows below the box. So a status line of the user that is indented like a menu is told from one by the row for the permission mode below it.
 - **Question.** Claude Code reports that it waits (OSC 7501, `blocked`). The screen alone does not tell it: with a draft, a permission question is shown together with the box.
 
 The box looks the same while Claude works. With vim mode in normal mode it looks as without vim mode, and typed letters would be commands there. A bracketed paste is inserted as text in both modes, and a pasted `/help` or `!ls` still works as a command. So a message to Claude Code is always pasted.
@@ -39,8 +39,8 @@ The box looks the same while Claude works. With vim mode in normal mode it looks
 They are one item in the queue of the tab ([window-and-rustermd.md](window-and-rustermd.md)). Keys that the user types meanwhile stay behind it, in their order.
 
 1. Look twice, 150 ms apart, until nothing was typed and the box did not change in between. A key that was typed right before is not on the screen yet: Claude Code needed 3 to 11 ms for it. With a draft: `Ctrl+S`, then look until the box is empty and the stash is there. If it is not, `Ctrl+S` may be bound to something else, and nothing more is typed.
-2. Paste the message, then look until the box holds **exactly** the message: its whole text apart from blanks and emoji (the screen does not always have all parts of one), or one `[Pasted text #2 +4 lines]` with its number of lines and nothing else. The sign must be `!` only when the message starts with it. So a letter or a paste of the user that came in unseen stops it here. Of a message that is taller than the box only the end is in view, and only that is compared. Then wait 200 ms and look once more: when the box is not the same, when another client typed, or when a question came up, stop. Then Enter. The wait is longer than the 150 ms of step 1. So when a paste of the user with the same number of lines was mistaken for the message, the message itself is in view by then.
-3. The message is sent when the box is empty, when something covers it, or when it holds the draft again and the stash is gone. Any other change, such as a new line, is not "sent". When the box is empty and the stash is still there, press `Ctrl+S` once and look again.
+2. Paste the message, then look until the box holds **exactly** the message: its whole text apart from blanks and symbols such as emoji, or one `[Pasted text #2 +4 lines]` with its number of lines and nothing else. The screen does not always have all parts of an emoji, so symbols may be missing in the box, but it has none that the message does not have as often. The sign must be `!` only when the message starts with it. So a letter or a paste of the user that came in unseen stops it here. Of a message that is taller than the box only the end is in view, and only that is compared. Then wait 200 ms and look once more: when the box is not the same, when another client typed, or when a question came up, stop. Then Enter. The wait is longer than the 150 ms of step 1. So when a paste of the user with the same number of lines was mistaken for the message, the message itself is in view by then.
+3. The message is sent when the box is empty, when something covers it, or when it holds the draft again and the stash is gone. With a menu open the stash cannot be seen, and then the box must hold the same draft as before. Any other change, such as a new line, is not "sent". When the box is empty and the stash is still there, press `Ctrl+S` once and look again.
 
 A message that ends with `\` gets a blank behind it. Without it the Enter would only make a new line. A message with nothing that can be pasted, such as a lone Escape, is refused before the first key.
 
@@ -50,7 +50,7 @@ Each look has a limit of 1.5 s, the one for the draft that comes back 1 s. A who
 
 ## Waiting, and the answer
 
-When a rule says "does not type" and the state can change by itself, the item leaves the queue, so the user can finish the draft or answer the question. Rusterm looks again every 250 ms for 8 s. The wait is on a thread of its own: neither the window nor other commands wait for it. It is so short because a command has 15 s in all. `--when-idle` still changes nothing (#34).
+When a rule says "does not type" and the state can change by itself, the item leaves the queue, so the user can finish the draft or answer the question. Rusterm looks again every 250 ms for 5 s. The wait is on a thread of its own: neither the window nor other commands wait for it. It is so short because a command has 15 s in all, and the last try has to end in this time. `--when-idle` still changes nothing (#34).
 
 The sender gets one of two answers when it is over:
 
@@ -61,7 +61,7 @@ A sender that goes away before the first key of its message was typed takes the 
 
 A tab whose program reports nothing gets its text as before, and the answer comes when Rusterm has looked at the tab, or after 1 s. The program can turn out to be one that reports, because the window hears of it a little later. Then the rules above hold, and the answer waits for them. Only when that takes longer than the second, the answer was "sent" already and a stop is written to the log.
 
-| Reason | Tried again for 8 s |
+| Reason | Tried again for 5 s |
 |---|---|
 | The program waits for an answer of the user | yes |
 | The input box has a draft, and another one is stashed | yes |
@@ -69,7 +69,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | The input box cannot be read | yes |
 | A menu is open at the input box, so a stashed draft would not be seen | yes |
 | The input box changes all the time | yes |
-| A line may be half written in this program | yes |
+| A line may be half written in this program; Enter or Ctrl+C there ends it | yes |
 | Too much input waits for this tab | yes |
 | The message has no text that can be pasted; keys go with `--no-enter` | no |
 | `Ctrl+S` did not put the draft aside | no |
@@ -81,7 +81,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | `rustermd` did not answer; the message was not typed | no |
 | The connection was lost while the message was typed; it may have been sent | no |
 
-**A half written line** in Codex or Antigravity: letters and pastes make one, Enter and Ctrl+C end it. Escape, arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
+**A half written line** in Codex or Antigravity: letters and pastes make one, Enter and Ctrl+C end it. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
 
 ## Limits
 
@@ -92,6 +92,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 - Auto-Ask types its text and its Enter through `rustermd`, some milliseconds apart. A key of the user in between is sent with it, as before.
 - A shell that does not mark its prompt (OSC 133) cannot be told from Claude Code that has ended with a result nobody has looked at. The message is not sent then, until the user has looked at the tab and the shell shows a new prompt.
 - When a message stays in the box unsent, the keys that the user typed meanwhile are put behind it. They are not dropped.
+- When `rustermd` answers late, or other input waits before the message, a try can take longer than the 15 s of the sender. The sender hears of a time-out then, although the message may still be sent.
 - Two messages that wait for the same tab at the same time can arrive in either order.
 
 ## Tests

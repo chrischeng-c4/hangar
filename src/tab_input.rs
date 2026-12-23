@@ -301,6 +301,13 @@ impl Queue {
     }
 }
 
+#[cfg(test)]
+impl Queue {
+    pub(crate) fn half_written(&self) -> bool {
+        self.0.half_written.load(Ordering::Acquire)
+    }
+}
+
 impl Drop for Queue {
     /// The worker sends the rest and ends.
     fn drop(&mut self) {

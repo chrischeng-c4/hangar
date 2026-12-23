@@ -49,6 +49,8 @@ pub struct FakeClaude {
     pub drops_joined: bool,
     /// The menu for a `/command` or an `@path` was closed with Escape.
     pub menu_closed: bool,
+    /// The row of a status line that the user has set up, below the box.
+    pub status_line: Option<&'static str>,
     /// How often `Ctrl+S` was pressed.
     pub stash_keys: usize,
     pastes: Vec<(String, String)>,
@@ -80,6 +82,7 @@ impl Default for FakeClaude {
             composes: false,
             drops_joined: false,
             menu_closed: false,
+            status_line: None,
             stash_keys: 0,
             pastes: Vec::new(),
         }
@@ -279,6 +282,7 @@ impl FakeClaude {
             if self.inline && self.menu() {
                 lines.extend(menu);
             } else {
+                lines.extend(self.status_line.map(Into::into));
                 lines.push("  ⏵⏵ auto mode on".into());
                 if self.inline {
                     lines.push(hint);
