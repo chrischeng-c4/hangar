@@ -214,7 +214,9 @@ fn a_long_command_is_cut_inside_the_card_with_an_ellipsis() {
         assert!(shown.ends_with('…'), "{name}: {shown}");
         // The panel less its padding and that of the card.
         assert!(width <= 260., "{shown}: {width}");
-        assert!(width >= 230., "{shown} is cut too early: {width}");
+        // A Chinese character takes two columns and is narrower than them.
+        let least = if name.is_ascii() { 230. } else { 200. };
+        assert!(width >= least, "{shown} is cut too early: {width}");
     }
 }
 

@@ -102,9 +102,11 @@ pub(crate) fn one_line(text: &str, columns: usize) -> String {
 
 /// The widths of the ASCII characters from the space on in the UI font, the
 /// wider one of its two weights, in hundredths of the font size, rounded up.
+/// Each is the width alone or in a run, whichever is more: the font pulls two
+/// slashes together, but not a slash and a letter.
 #[rustfmt::skip]
 const ASCII: [u8; 95] = [
-    25, 32, 34, 77, 53, 92, 64, 16, 36, 36, 54, 52, 30, 35, 30, 19,
+    25, 32, 39, 77, 53, 92, 64, 21, 36, 36, 54, 52, 30, 35, 30, 29,
     57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 31, 31, 52, 52, 52, 50,
     105, 65, 63, 68, 68, 58, 56, 70, 73, 28, 55, 64, 55, 89, 72, 73,
     61, 73, 63, 61, 59, 68, 64, 91, 61, 62, 60, 35, 29, 35, 58, 50,
@@ -121,8 +123,28 @@ fn advance(grapheme: &str) -> f32 {
         '·' => 0.31,
         c if u32::from(c) >= 0x1f000 => 1.35,
         '—' => 1.02,
+        c if grapheme.width() == 1 && letter(c) => letter_advance(c),
         _ if grapheme.width() > 1 => 1.02,
         _ => 0.92,
+    }
+}
+
+/// Whether `c` is a letter of accented Latin, Greek, Cyrillic or Vietnamese.
+fn letter(c: char) -> bool {
+    c.is_alphabetic()
+        && matches!(c, '\u{c0}'..='\u{1c3}' | '\u{370}'..='\u{45f}' | '\u{1ea0}'..='\u{1eff}')
+}
+
+fn letter_advance(c: char) -> f32 {
+    match c {
+        'Љ' | 'Њ' | 'Щ' | 'Ю' | 'Ш' | 'Æ' | 'Œ' | 'œ' => 1.02,
+        'æ' | 'ш' | 'щ' | 'ю' | 'љ' | 'њ' | 'ω' | 'ώ' | 'ŵ' | 'ŉ' | 'Ж' | 'М' | 'Ф' | 'Ы' | 'Ћ'
+        | 'Ђ' | 'Μ' | 'Φ' | 'Ψ' | 'Ώ' | 'Ή' | 'Ό' | 'Ύ' | 'ϓ' | 'ϔ' | 'Ϻ' | 'Ŵ' | 'Ĳ' => {
+            0.92
+        }
+        'м' | 'ф' | 'ы' | 'ж' | 'φ' | 'ψ' => 0.76,
+        c if c.is_lowercase() => 0.65,
+        _ => 0.76,
     }
 }
 
@@ -385,23 +407,23 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         ),
         None => part("inspector-title", session.name(), Style::row(), [title]),
     };
-    let words = group(
-        "",
-        Style::column().grow(1.).clip(true),
-        [
-            title,
-            part(
-                "info-agent",
-                session.program.label(),
-                Style::row(),
-                [text(
-                    &fitted(&subtitle(session, tab), words_room, 11.),
-                    11.,
-                    ON_SURFACE_VARIANT,
-                )],
-            ),
-        ],
-    );
+    // The words give way, never the close button.
+    let words = Node::new(Role::Group, "")
+        .shrink_to_fit_width()
+        .styled(Style::column().grow(1.).clip(true));
+    let words = View::new(words).children([
+        title,
+        part(
+            "info-agent",
+            session.program.label(),
+            Style::row(),
+            [text(
+                &fitted(&subtitle(session, tab), words_room, 11.),
+                11.,
+                ON_SURFACE_VARIANT,
+            )],
+        ),
+    ]);
     let close = icon_button(
         "inspector-close-btn",
         "Close Inspector",
