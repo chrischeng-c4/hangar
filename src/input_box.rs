@@ -59,7 +59,9 @@ pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
     if !matches!(sign, '❯' | '!') && !(cut && sign == ' ') {
         return None;
     }
-    let lines: Vec<String> = (top + 1..low).map(|row| typed(screen.row(row))).collect();
+    let lines: Vec<String> = (top + 1..low)
+        .map(|row| typed(screen.row(row), (row == line).then_some(column.into())))
+        .collect();
     let text = lines.join("\n").trim_end().to_owned();
     let start = (line, usize::from(column)) == (top + 1, INDENT);
     let content = match sign {
@@ -124,11 +126,17 @@ fn has_menu(screen: &Snapshot, top: u16, low: u16, cursor: (u16, u16)) -> bool {
     chosen || end.is_some_and(|end| end + 3 < cells.len())
 }
 
-/// The text of a row of the box. What is dim is a hint and not typed.
-fn typed(row: &[Cell]) -> String {
+/// The text of a row of the box. What is dim is a hint and not typed. The
+/// cursor can stand on the first letter of one.
+fn typed(row: &[Cell], cursor: Option<usize>) -> String {
+    let dim = |at: usize| {
+        row.get(at)
+            .is_some_and(|c| c.flags.contains(CellFlags::DIM) && c.character != ' ')
+    };
     let mut text = String::new();
-    for cell in row.iter().skip(INDENT) {
-        if cell.flags.contains(CellFlags::DIM) {
+    for (at, cell) in row.iter().enumerate().skip(INDENT) {
+        let offered = cursor == Some(at) && cell.flags.contains(CellFlags::INVERSE) && dim(at + 1);
+        if cell.flags.contains(CellFlags::DIM) || offered {
             text.push(' ');
         } else if cell.character != '\0' {
             text.push(cell.character);
