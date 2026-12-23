@@ -40,6 +40,8 @@ The folder and the branch must not exist. The command looks first, then claims t
 
 The place is the worktree layout of the workspace, as for `tab open`.
 
+One worktree at a time is made in each repository, also together with `tab open --worktree` ([window-and-rustermd.md](window-and-rustermd.md#commands-that-start-a-shell-or-make-a-worktree)).
+
 ## Where the work happens
 
 git runs in the command process, not in the app: a fetch can take long and the app answers the control socket on the thread that draws. The app only lists workspaces and tabs, opens the tab and reports it.
