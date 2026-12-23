@@ -4100,6 +4100,7 @@ pub(crate) fn open_workspace_settings_for(
     let ui = ui.clone();
     action(move || {
         let mut initial = None;
+        let mut own_folder = None;
         set_state.update(|rusterm| {
             let index = target_index.unwrap_or(rusterm.selected);
             let Some(workspace) = rusterm.workspaces.get(index) else {
@@ -4122,6 +4123,7 @@ pub(crate) fn open_workspace_settings_for(
             };
             let name = workspace.name.clone();
             let layout = workspace.worktree_layout;
+            own_folder.clone_from(&workspace.folder);
             let return_focus_to = rusterm
                 .filter_focused
                 .get()
@@ -4135,6 +4137,9 @@ pub(crate) fn open_workspace_settings_for(
         });
         if let (Some(sessions), Some(text)) = (&ui, initial) {
             sessions.list(text);
+            if let Some(folder) = own_folder {
+                sessions.find_checkout(folder);
+            }
         }
     })
 }
@@ -4323,6 +4328,22 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
                     }
                 }),
             }
+        }
+        Answer::Checkout { folder, main } => set_state.update(|rusterm| {
+            let Some(form) = &mut rusterm.form else {
+                return;
+            };
+            let editing = form.editing.and_then(|index| {
+                let profile = &rusterm.profiles[rusterm.profile_index];
+                profile.workspaces.get(index)
+            });
+            if editing.is_some_and(|ws| ws.folder.as_ref() == Some(&folder)) {
+                form.checkout = Some(main);
+            }
+        }),
+        Answer::ProfileIdle(number, idle) => {
+            let ui = Some(Rc::clone(sessions));
+            profile_view::idle_answered((state, set_state), &ui, number, idle);
         }
         Answer::Picked(path) => {
             if state.with(|rusterm| rusterm.form.is_some()) {
@@ -6146,6 +6167,10 @@ fn dispatch_control(
         "msg.send" => rpc_msg_send(shared.0, sessions, params, call),
         "tab.read" => rpc_tab_read(shared.0, sessions, params),
         "workspace.discover" => rpc_workspace_discover(shared.0, sessions, params),
+        "workspace.list" | "workspace.create" | "workspace.update" | "workspace.select"
+        | "workspace.pin" | "workspace.move" | "workspace.sort" => {
+            answer_control(shared, sessions, method, params).map(with_kinds)
+        }
         _ => answer_control(shared, sessions, method, params).map(Reply::Now),
     }
 }
@@ -6320,12 +6345,25 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The answer of a command with one workspace or a list of them, with the kind
+/// of each folder. The disk is read on a thread: it can be late.
+fn with_kinds(mut answer: serde_json::Value) -> Reply {
+    Reply::Later(Box::new(move |_| {
+        let all = match answer.get_mut("workspaces") {
+            Some(serde_json::Value::Array(all)) => all,
+            _ => std::slice::from_mut(&mut answer),
+        };
+        for ws in all {
+            let folder = ws["folder"].as_str().map(Path::new);
+            ws["kind"] = folder.map_or("folder", discover::workspace_kind).into();
+        }
+        Ok(answer)
+    }))
+}
+
+/// Without the kind of the folder, see [`with_kinds`].
 fn workspace_info_json(rusterm: &Rusterm, index: usize) -> Option<serde_json::Value> {
     let ws = rusterm.workspaces.get(index)?;
-    let kind = ws
-        .folder
-        .as_deref()
-        .map_or("folder", discover::workspace_kind);
     Some(serde_json::json!({
         "index": index,
         "name": ws.name,
@@ -6341,7 +6379,6 @@ fn workspace_info_json(rusterm: &Rusterm, index: usize) -> Option<serde_json::Va
         "waiting": ws.count(Status::Waiting),
         "running": ws.count(Status::Running),
         "done": ws.count(Status::Done),
-        "kind": kind,
     }))
 }
 

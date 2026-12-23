@@ -66,13 +66,13 @@ pub(crate) fn theme() -> &'static Theme {
     desktop_theme().theme()
 }
 
-/// Where a new worktree of the repository in `folder` goes, from the folder
-/// that holds the main checkout. `None` where there is no repository.
+/// Where a new worktree of the main checkout `repo` goes, from the folder that
+/// holds it. It is drawn, so it does not read the disk.
 pub(crate) fn worktree_preview(
-    folder: &std::path::Path,
+    repo: &std::path::Path,
     layout: crate::discover::WorktreeLayout,
 ) -> Option<String> {
-    let (repo, path) = crate::discover::worktree_target(folder, "name", layout).ok()?;
+    let path = crate::discover::worktree_place(repo, "name", layout).ok()?;
     let above = repo.parent()?.parent()?;
     let shown = path.strip_prefix(above).ok()?.parent()?;
     Some(format!("{}/<name>", shown.display()))
@@ -245,11 +245,8 @@ pub(crate) fn workspace_dialog(
         ],
     ));
     if let Some(ws_idx) = form.editing {
-        let preview = state.0.with(|rusterm| {
-            let folder = rusterm.workspaces.get(ws_idx)?.folder.as_deref()?;
-            worktree_preview(folder, form.layout())
-        });
-        if let Some(preview) = preview {
+        let checkout = form.checkout.as_deref();
+        if let Some(preview) = checkout.and_then(|repo| worktree_preview(repo, form.layout())) {
             extra.push(mono(
                 &format!("New worktree: {preview}"),
                 11.,

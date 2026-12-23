@@ -149,6 +149,55 @@ fn tell(client: &DaemonClient, value: &DaemonRequest) {
     }
 }
 
+/// The switches of the telemetry panel, for a thread that sends them in the
+/// order in which they were made.
+struct Switches {
+    waiting: Arc<Mutex<Vec<DaemonRequest>>>,
+    worker: Newest<()>,
+}
+
+impl Switches {
+    fn new(client: Arc<DaemonClient>) -> Self {
+        let waiting: Arc<Mutex<Vec<DaemonRequest>>> = Arc::default();
+        let all = Arc::clone(&waiting);
+        let worker = Newest::new(move |()| loop {
+            let mut waiting = lock(&all);
+            if waiting.is_empty() {
+                return;
+            }
+            let next = waiting.remove(0);
+            drop(waiting);
+            tell(&client, &next);
+        });
+        Self { waiting, worker }
+    }
+
+    fn ask(&self, switch: DaemonRequest) {
+        let mut waiting = lock(&self.waiting);
+        waiting.retain(|old| !replaces(&switch, old));
+        waiting.push(switch);
+        drop(waiting);
+        self.worker.ask(());
+    }
+}
+
+fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether `new` is another value for the switch of `old`.
+fn replaces(new: &DaemonRequest, old: &DaemonRequest) -> bool {
+    use DaemonRequest::{TelemetrySetDebug, TelemetrySetGate, TelemetrySetOpen};
+    match (new, old) {
+        (TelemetrySetOpen { .. }, TelemetrySetOpen { .. })
+        | (TelemetrySetGate { .. }, TelemetrySetGate { .. }) => true,
+        (TelemetrySetDebug { session_id: a, .. }, TelemetrySetDebug { session_id: b, .. }) => {
+            a == b
+        }
+        _ => false,
+    }
+}
+
 struct DaemonRuntime {
     client: Arc<DaemonClient>,
     /// Keep what the window knows of the tabs current.
@@ -159,6 +208,7 @@ struct DaemonRuntime {
     /// thread that draws does not wait for it.
     layouts: Newest<DaemonLayout>,
     nudges: Newest<(bool, Vec<(SessionId, bool)>)>,
+    switches: Switches,
 }
 
 /// What is behind a tab.
@@ -201,6 +251,7 @@ pub(crate) struct Sessions {
     /// Create.
     lists: Newest<ListQuery>,
     checks: Newest,
+    checkouts: Newest<PathBuf>,
     answered: Sender<Answer>,
     pick_folder_fn: FolderPicker,
     /// Guards against opening two native Finder choosers on double-click.
@@ -297,6 +348,14 @@ impl Sessions {
                 answered.send(Answer::Checked { text, folder });
             })
         };
+        let checkouts = {
+            let answered = answered.clone();
+            Newest::new(move |folder: PathBuf| {
+                if let Ok(main) = discover::main_checkout(&folder) {
+                    answered.send(Answer::Checkout { folder, main });
+                }
+            })
+        };
         let sys_metrics = SysMetricsSampler::start(move |snap| {
             sys_metrics_tx.send(snap);
         })
@@ -358,6 +417,7 @@ impl Sessions {
             .ok()?;
             let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
             Some(DaemonRuntime {
+                switches: Switches::new(Arc::clone(&client)),
                 client,
                 readers,
                 _subscription: sub,
@@ -412,6 +472,7 @@ impl Sessions {
             woken,
             lists,
             checks,
+            checkouts,
             answered,
             pick_folder_fn: default_folder_picker(),
             picking: Arc::new(AtomicBool::new(false)),
@@ -469,21 +530,36 @@ impl Sessions {
         self.daemon.as_ref().map(|d| d.daemon_pid)
     }
 
-    pub fn check_profile_idle(&self, id: &str) -> Result<(), String> {
-        if let Some(d) = &self.daemon {
-            d.client
+    /// Asks whether no agent of the profile works. The answer comes as
+    /// [`Answer::ProfileIdle`] with this number.
+    pub(crate) fn check_profile_idle(&self, id: &str, number: u64) {
+        let answered = self.answered.clone();
+        let Some(daemon) = &self.daemon else {
+            answered.send(Answer::ProfileIdle(number, Ok(())));
+            return;
+        };
+        let (client, id) = (Arc::clone(&daemon.client), id.to_owned());
+        let failed = self.answered.clone();
+        let asks = std::thread::Builder::new()
+            .name("profile".into())
+            .spawn(move || {
                 // The window may have been started from a tab of another
                 // instance. Never use that inherited identity here.
-                .pipeline_for(
-                    crate::hive::Request::CheckIdle {
-                        profile_id: id.to_owned(),
-                    },
-                    Some(Default::default()),
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
+                let ask = crate::hive::Request::CheckIdle { profile_id: id };
+                let idle = client.pipeline_for(ask, Some(Default::default()), None);
+                let idle = idle.map(|_| ()).map_err(|error| error.to_string());
+                answered.send(Answer::ProfileIdle(number, idle));
+            });
+        if let Err(error) = asks {
+            let error = format!("cannot start a thread: {error}");
+            failed.send(Answer::ProfileIdle(number, Err(error)));
         }
-        Ok(())
+    }
+
+    /// Asks a thread for the main checkout of the folder of a workspace, for
+    /// its settings. The answer comes as [`Answer::Checkout`].
+    pub(crate) fn find_checkout(&self, folder: PathBuf) {
+        self.checkouts.ask(folder);
     }
     pub fn daemon_status(&self) -> Option<DaemonStatus> {
         self.daemon.as_ref()?.client.status().ok()
@@ -660,6 +736,7 @@ impl Sessions {
         }
         daemon.layouts.flush(end);
         daemon.nudges.flush(end);
+        daemon.switches.worker.flush(end);
     }
 
     /// Ends a tab without waiting. `rustermd` hears of it later, and a window
@@ -1091,7 +1168,9 @@ impl Sessions {
 
     pub fn set_telemetry_open(&self, open: bool) {
         if let Some(daemon) = &self.daemon {
-            let _ = daemon.client.set_telemetry_open(open);
+            daemon
+                .switches
+                .ask(DaemonRequest::TelemetrySetOpen { open });
         } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.set_panel_open(open);
         }
@@ -1148,7 +1227,9 @@ impl Sessions {
 
     pub fn set_gate(&self, limit: usize) {
         if let Some(daemon) = &self.daemon {
-            let _ = daemon.client.set_gate(limit);
+            daemon
+                .switches
+                .ask(DaemonRequest::TelemetrySetGate { limit });
         } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.set_gate(limit);
         }
@@ -1156,7 +1237,10 @@ impl Sessions {
 
     pub fn set_debug(&self, session_id: &str, enabled: bool) {
         if let Some(daemon) = &self.daemon {
-            let _ = daemon.client.set_debug(session_id, enabled);
+            daemon.switches.ask(DaemonRequest::TelemetrySetDebug {
+                session_id: session_id.to_owned(),
+                enabled,
+            });
         } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.set_debug(session_id, enabled);
         }
@@ -1164,7 +1248,7 @@ impl Sessions {
 
     pub fn reset_stats(&self) {
         if let Some(daemon) = &self.daemon {
-            let _ = daemon.client.reset_stats();
+            daemon.switches.ask(DaemonRequest::TelemetryReset);
         } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.reset_stats();
         }

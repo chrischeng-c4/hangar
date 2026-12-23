@@ -7,6 +7,7 @@ use crate::inspector::{fitted, width_of};
 use crate::look::*;
 use crate::names::CLI;
 use crate::view::{group, inline, medium, mono, pad, spacer, text, V};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, ModalDismissal, Roving, View};
@@ -43,12 +44,16 @@ pub(crate) struct Panel {
     busy: Option<(String, AuthSource)>,
     pub tx: Option<Sender<Reply>>,
     pub login: Option<SessionId>,
+    /// The profile whose removal waits for `rustermd`, and the number of the
+    /// question. It is gone when the user leaves the page.
+    removing: Option<(String, u64)>,
 }
 pub(crate) struct Reply(String, AuthSource, bool, Result<&'static str, String>);
 
 fn go(h: &mut Rusterm, page: Page) {
     let p = &mut h.panel;
     p.page = page;
+    p.removing = None;
     p.note.clear();
     p.error = false;
     match page {
@@ -978,8 +983,34 @@ fn settings(h: &Rusterm, s: Shared, ui: &Ui) -> Vec<V> {
     rows
 }
 fn remove_profile(state: Shared, ui: &Ui) -> Action {
+    remove_when_idle(state, ui, false)
+}
+
+/// The answer to the question whether the profile may be removed.
+pub(crate) fn idle_answered(state: Shared, ui: &Ui, number: u64, idle: Result<(), String>) {
+    let asked = state.0.with(|h| {
+        let of = h.panel.removing.as_ref();
+        of.is_some_and(|(id, n)| *n == number && *id == h.profile.id)
+    });
+    // The user has left the question, or removes another profile.
+    if !asked {
+        return;
+    }
+    state.1.update(|h| h.panel.removing = None);
+    match idle {
+        Ok(()) => remove_when_idle(state, ui, true)(),
+        Err(error) => state.1.update(|h| fail(h, error)),
+    }
+}
+
+/// `idle`: `rustermd` says that no agent of the profile works. Otherwise it is
+/// asked. The tabs are looked at both times.
+fn remove_when_idle(state: Shared, ui: &Ui, idle: bool) -> Action {
     let ui = ui.clone();
     action(move || {
+        if state.0.with(|h| h.panel.removing.is_some()) {
+            return;
+        }
         let busy = state.0.with(|h| {
             h.profile.native()
                 || h.panel.busy.is_some()
@@ -1001,12 +1032,14 @@ fn remove_profile(state: Shared, ui: &Ui) -> Action {
             });
             return;
         }
-        if let Some(s) = &ui {
+        if let Some(s) = ui.as_ref().filter(|_| !idle) {
+            static NUMBER: AtomicU64 = AtomicU64::new(0);
+            let number = NUMBER.fetch_add(1, Ordering::Relaxed);
             let id = state.0.with(|h| h.profile.id.clone());
-            if let Err(e) = s.check_profile_idle(&id) {
-                state.1.update(|h| fail(h, e));
-                return;
-            }
+            state
+                .1
+                .update(|h| h.panel.removing = Some((id.clone(), number)));
+            return s.check_profile_idle(&id, number);
         }
         show(state.1, &ui, |h| {
             let index = h.profile_index;
@@ -1281,15 +1314,16 @@ mod tests {
         let repo = root.join("checkout-platform/main");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let main = crate::discover::main_checkout(&repo).unwrap();
         assert_eq!(
-            crate::dialog::worktree_preview(&repo, Grouped).as_deref(),
+            crate::dialog::worktree_preview(&main, Grouped).as_deref(),
             Some("checkout-platform/main-wt/<name>")
         );
         assert_eq!(
-            crate::dialog::worktree_preview(&repo, Alongside).as_deref(),
+            crate::dialog::worktree_preview(&main, Alongside).as_deref(),
             Some("checkout-platform/<name>")
         );
-        assert_eq!(crate::dialog::worktree_preview(&root, Grouped), None);
+        assert!(crate::discover::main_checkout(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
