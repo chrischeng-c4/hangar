@@ -152,6 +152,8 @@ impl Desk {
     fn script(&self) -> String {
         format!(
             r#"D='{}'; T="$RUSTERM_TAB_ID"; echo up >> "$D/up.$T"
+            # A line editor reads each key.
+            stty -icanon -echo
             printf 'hello\r\n$ \033]133;B\007\033[?2004h'
             read line; echo "$line" >> "$D/typed.$T"
             while [ -e "$D/hold" ]; do sleep 0.2; done

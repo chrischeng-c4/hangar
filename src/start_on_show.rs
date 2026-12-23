@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use weave_desktop::Sender;
@@ -63,6 +64,8 @@ pub(crate) struct Start {
     number: u64,
     /// See [`Rusterm::holders_gone`].
     gone: Option<SystemTime>,
+    /// An earlier window has started the shell.
+    left: bool,
 }
 
 #[derive(Default)]
@@ -74,6 +77,8 @@ pub(crate) struct Starts {
     waiting: VecDeque<String>,
     group: Vec<String>,
     group_number: u64,
+    /// The group had its time while the window was about to end.
+    late: bool,
     gone: Option<SystemTime>,
 }
 
@@ -92,6 +97,12 @@ impl Session {
             && self.starting.is_none()
             && self.exit.is_none()
             && self.has_conversation()
+    }
+
+    /// A saved Claude tab without a shell, also when that is on its way: with
+    /// the tab its conversation would be lost.
+    pub(crate) fn is_still_to_resume(&self) -> bool {
+        self.live.is_none() && self.exit.is_none() && self.has_conversation()
     }
 
     /// A plain shell that nobody has asked for yet: a control command that
@@ -200,6 +211,7 @@ impl Rusterm {
                 tab_id,
                 number,
                 gone: None,
+                left: true,
             };
             self.check_and_resume(place, &start, sessions);
         }
@@ -309,6 +321,7 @@ impl Rusterm {
             tab_id: tab_id.to_owned(),
             number,
             gone,
+            left: false,
         };
         if let Some(tx) = self.starts.tx.clone() {
             let of = start.clone();
@@ -355,8 +368,11 @@ impl Rusterm {
                 }
             }
             Told::GroupIsLate(number) => {
-                if number == self.starts.group_number && !self.quit_confirmed {
-                    self.start_next_group(sessions);
+                if number == self.starts.group_number {
+                    self.starts.late = true;
+                    if self.next_group_is_due(sessions) {
+                        self.start_next_group(sessions);
+                    }
                 }
             }
         }
@@ -409,6 +425,7 @@ impl Rusterm {
                 tab,
                 held,
                 gone: start.gone,
+                left: start.left.then(|| Arc::clone(live.transport())),
             },
         }]);
     }
@@ -458,11 +475,12 @@ impl Rusterm {
     pub(crate) fn next_group_is_due(&self, sessions: &Sessions) -> bool {
         !self.quit_confirmed
             && !self.starts.waiting.is_empty()
-            && !self
-                .starts
-                .group
-                .iter()
-                .any(|tab| self.is_on_its_way(tab, sessions))
+            && (self.starts.late
+                || !self
+                    .starts
+                    .group
+                    .iter()
+                    .any(|tab| self.is_on_its_way(tab, sessions)))
     }
 
     /// Whether the tab holds the next group: it is pinned, and its Claude has
@@ -485,6 +503,7 @@ impl Rusterm {
     pub(crate) fn start_next_group(&mut self, sessions: &Sessions) {
         let gone = self.starts.gone;
         self.starts.group.clear();
+        self.starts.late = false;
         self.starts.group_number += 1;
         while self.starts.group.len() < GROUP {
             let Some(tab_id) = self.starts.waiting.pop_front() else {

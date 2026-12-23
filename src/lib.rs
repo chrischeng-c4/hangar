@@ -3239,7 +3239,7 @@ fn window(
         rusterm.sort_out_saved_tabs(&sessions);
         rusterm.start_shown(&sessions);
         rusterm.start_next_group(&sessions);
-        move_view::arrive(&mut rusterm);
+        move_view::arrive(&mut rusterm, &sessions);
         let first = rusterm.shown_live();
         if sessions.is_daemon_connected() {
             sessions.save_first_layout(rusterm.daemon_layout());
@@ -3270,8 +3270,9 @@ fn window(
                 set_state.update(|h| h.start_next_group(&group_sessions));
             }
         });
+        let report_sessions = Rc::clone(&sessions);
         effect(move || {
-            if let Some(report) = state.with(Rusterm::newer_report) {
+            if let Some(report) = state.with(|h| h.newer_report(&report_sessions)) {
                 set_state.update(|h| h.arrived = Some(report));
             }
         });
@@ -4752,6 +4753,7 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
                             tab: Box::new(s.clone()),
                             held,
                             gone: None,
+                            left: None,
                         },
                     });
                 }
@@ -5411,7 +5413,7 @@ pub(crate) fn move_selected_workspace((_, set_state): Shared, ui: &Ui, delta: is
 
 /// Requests closing the selected workspace. Pinned workspaces are protected.
 /// Opens a confirmation dialog when any session is `Running` or `Waiting`, or
-/// is a saved Claude tab that has not started;
+/// is a saved Claude tab that has not resumed yet;
 /// closes immediately otherwise.
 pub(crate) fn request_close_workspace(shared: Shared, ui: &Ui) -> Action {
     request_close_workspace_at(shared, ui, None)
@@ -5433,7 +5435,7 @@ pub(crate) fn request_close_workspace_at(
                 return None;
             }
             // These would lose their conversation without a question.
-            let cold = workspace.sessions.iter().any(Session::not_started);
+            let cold = workspace.sessions.iter().any(Session::is_still_to_resume);
             Some((index, workspace.active_count() > 0 || cold))
         });
         set_state.update(|rusterm| {

@@ -839,10 +839,11 @@ fn a_copied_tab_has_no_waiting_id() {
 fn one_conversation_one_tab_with_a_waiting_one() {
     let home = Home::new();
     home.said("x");
-    // The tab that shows it comes before the one that waits for it.
+    // The tab that shows it comes before the one that waits for it, which
+    // goes on waiting: the other one can close (#217).
     let shown = launched(vec![tab(None, Some("x")), tab(Some("x"), None)]);
     let tabs = &shown.workspaces[0].sessions;
-    assert_eq!(ids(&tabs[0]), both(None, None));
+    assert_eq!(ids(&tabs[0]), both(None, Some("x")));
     assert_eq!(ids(&tabs[1]), both(Some("x"), None));
     assert!(shown.holds("x"));
     assert!(rusterm(vec![tab(None, Some("x"))]).holds("x"));
