@@ -3326,6 +3326,7 @@ fn window(
             socket: client.socket_path().to_owned(),
             tx: hive_tx,
             clipboard: clipboard.clone(),
+            copies: Default::default(),
         });
         let (control_tx, control_rx) = cx.channel::<control::ControlEnvelope>();
         let control_server = control_socket.and_then(|socket_path| {
@@ -3391,7 +3392,10 @@ fn window(
         rusterm.notice_tx = Some(notice_tx);
         let (sign_in_tx, signed_in) = cx.channel();
         rusterm.sign_in_tx = Some(sign_in_tx);
-        rusterm.hive_link = hive_link;
+        rusterm.hive_link = hive_link.map(|link| hive_view::Link {
+            copies: sessions.copies().clone(),
+            ..link
+        });
         sessions.set_font_size(rusterm.font_size);
         rusterm.holders_gone = move_view::take_ended();
         // Before the first tab of this window starts.
@@ -3857,6 +3861,7 @@ fn view_of(
         }
         let live_sessions = sessions.live_session_count();
         if live_sessions == 0 {
+            sessions.flush();
             return CloseDecision::Allow;
         }
         let daemon_connected = sessions.is_daemon_connected();
@@ -3923,7 +3928,7 @@ pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
         rusterm.quit_confirmed = true;
     });
     // The tabs run on in rustermd, and get what was typed last.
-    sessions.flush_input(Duration::from_secs(1));
+    sessions.flush();
     sessions.close_window();
 }
 

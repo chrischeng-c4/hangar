@@ -37,11 +37,14 @@ pub(crate) struct Copied {
 enum Text {
     #[default]
     Late,
-    /// `None` when there was nothing to copy, or nobody brought it.
-    There(Option<String>),
+    There(String),
+    /// There was nothing to copy, and the clipboard stays as it is.
+    Nothing,
+    /// It could not be read. The clipboard has an older text.
+    Failed,
 }
 
-/// A copy whose text is on its way. Dropped without one, it brings none.
+/// A copy whose text is on its way. Dropped without one, it has failed.
 pub(crate) struct Copying {
     number: u64,
     copies: Copies,
@@ -61,9 +64,12 @@ impl Copies {
         }
     }
 
-    /// A copy whose text is here.
+    /// A copy whose text is here. One that is late does not replace it.
     pub(crate) fn put(&self, clipboard: &Clipboard, text: &str) -> Result<(), String> {
-        clipboard.set_text(text).map_err(|error| error.to_string())
+        let copying = self.start();
+        let written = copying.write(clipboard, text);
+        copying.copied.set(Text::There(text.to_owned()));
+        written
     }
 
     /// The last copy, while its text is late.
@@ -75,36 +81,46 @@ impl Copies {
 }
 
 impl Copying {
-    /// Puts the text into the clipboard, unless a newer copy is there.
-    pub(crate) fn finish(self, clipboard: &Clipboard, text: String) {
+    fn write(&self, clipboard: &Clipboard, text: &str) -> Result<(), String> {
+        let mut state = lock(&self.copies.0);
+        if self.number < state.written {
+            return Ok(());
+        }
+        state.written = self.number;
+        clipboard.set_text(text).map_err(|error| error.to_string())
+    }
+
+    /// Puts the text into the clipboard, unless a newer copy is there. `None`
+    /// when it could not be read.
+    pub(crate) fn finish(self, clipboard: &Clipboard, text: Option<String>) {
+        let Some(text) = text else {
+            eprintln!("{CLI}: the selected text could not be copied");
+            return;
+        };
         if text.is_empty() {
+            self.copied.set(Text::Nothing);
             return;
         }
-        {
-            let mut state = lock(&self.copies.0);
-            if self.number > state.written {
-                state.written = self.number;
-                if let Err(error) = clipboard.set_text(&text) {
-                    eprintln!("{CLI}: {error}");
-                }
-            }
+        // The clipboard first: a paste asks for a late copy before it reads.
+        if let Err(error) = self.write(clipboard, &text) {
+            eprintln!("{CLI}: {error}");
         }
-        self.copied.set(Some(text));
+        self.copied.set(Text::There(text));
     }
 }
 
 impl Drop for Copying {
     fn drop(&mut self) {
-        self.copied.set(None);
+        self.copied.set(Text::Failed);
     }
 }
 
 impl Copied {
     /// The first answer stays.
-    fn set(&self, text: Option<String>) {
+    fn set(&self, text: Text) {
         let mut now = lock(&self.text);
         if matches!(*now, Text::Late) {
-            *now = Text::There(text);
+            *now = text;
         }
         drop(now);
         self.changed.notify_all();
@@ -119,10 +135,13 @@ impl Copied {
         }
     }
 
-    pub(crate) fn text(&self) -> Option<String> {
+    /// What a paste types that waited for it. `clipboard` is the text that was
+    /// there at the paste.
+    pub(crate) fn or(&self, clipboard: String) -> Option<String> {
         match &*lock(&self.text) {
-            Text::Late => None,
-            Text::There(text) => text.clone(),
+            Text::There(text) => Some(text.clone()),
+            Text::Nothing => Some(clipboard),
+            Text::Late | Text::Failed => None,
         }
     }
 }
@@ -135,9 +154,9 @@ mod tests {
     fn an_older_copy_that_comes_later_does_not_win() {
         let (copies, clipboard) = (Copies::default(), Clipboard::memory());
         let (old, new) = (copies.start(), copies.start());
-        new.finish(&clipboard, "new".into());
+        new.finish(&clipboard, Some("new".into()));
         assert!(copies.late().is_none());
-        old.finish(&clipboard, "old".into());
+        old.finish(&clipboard, Some("old".into()));
         assert_eq!(clipboard.get_text(), Ok(Some("new".into())));
     }
 
@@ -147,18 +166,20 @@ mod tests {
         let late = copies.start();
         copies.put(&clipboard, "button").unwrap();
         assert!(copies.late().is_none());
-        late.finish(&clipboard, "late".into());
+        late.finish(&clipboard, Some("late".into()));
         assert_eq!(clipboard.get_text(), Ok(Some("button".into())));
     }
 
     #[test]
     fn a_copy_that_brings_nothing_ends_the_wait() {
-        let copies = Copies::default();
-        let copying = copies.start();
-        let late = copies.late().expect("late");
-        drop(copying);
-        late.wait(&|| false);
-        assert_eq!(late.text(), None);
-        assert!(copies.late().is_none());
+        let (copies, clipboard) = (Copies::default(), Clipboard::memory());
+        for (text, pasted) in [(None, None), (Some(String::new()), Some("old".into()))] {
+            let copying = copies.start();
+            let late = copies.late().expect("late");
+            copying.finish(&clipboard, text);
+            late.wait(&|| false);
+            assert_eq!(late.or("old".into()), pasted);
+            assert!(copies.late().is_none());
+        }
     }
 }

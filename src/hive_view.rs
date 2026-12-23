@@ -9,6 +9,7 @@ use surface_platform::Clipboard;
 use unicode_width::UnicodeWidthChar;
 use weave_desktop::{action, Action, Sender};
 
+use crate::copies::Copies;
 use crate::hive::{
     config::{Access, Config, Provider},
     run::{Run, State, Summary},
@@ -22,6 +23,8 @@ pub(crate) struct Link {
     pub socket: PathBuf,
     pub tx: Sender<Reply>,
     pub clipboard: Clipboard,
+    /// The copies of the window.
+    pub copies: Copies,
 }
 
 #[derive(Default)]
@@ -245,9 +248,9 @@ fn copy(state: Shared, value: String) -> Action {
     action(move || {
         state.1.update(|app| {
             if let (Some(p), Some(link)) = (&mut app.hive, &app.hive_link) {
-                match link.clipboard.set_text(&value) {
+                match link.copies.put(&link.clipboard, &value) {
                     Ok(_) => p.note = "Copied to clipboard".into(),
-                    Err(e) => p.error = e.to_string(),
+                    Err(e) => p.error = e,
                 }
             }
         })

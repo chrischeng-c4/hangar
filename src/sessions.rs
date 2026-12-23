@@ -1,6 +1,6 @@
 //! The sessions of the window that run a program, by ID.
 
-use crate::names::CLI;
+use crate::names::{CLI, DAEMON};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,9 @@ use crate::claude_scan::{ScanLoop, ScanOutcome, Shells};
 use crate::claude_tab;
 use crate::control::ControlServer;
 use crate::copies::Copies;
-use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
+use crate::daemon::{
+    DaemonLayout, DaemonPush, DaemonRequest, DaemonStatus, SessionInfo, SpawnSessionRequest,
+};
 use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::live::{Live, SessionId};
@@ -35,6 +37,8 @@ use crate::{
 
 /// Default grace period during which a closed tab's PTY stays alive for instant revival.
 pub const DEFAULT_UNDO_GRACE: Duration = Duration::from_secs(60);
+/// How long a window that closes waits for a late `rustermd`.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// Maximum number of recently closed tabs kept in the reopen stack.
 pub const MAX_CLOSED_TABS: usize = 20;
@@ -113,6 +117,7 @@ fn parse_picked_path(raw: &str) -> Option<PathBuf> {
 /// detaches cleanly without sending SIGHUP.
 impl Drop for Sessions {
     fn drop(&mut self) {
+        self.flush();
         let live = if self.daemon.is_some() {
             // Only ordinary tabs can detach. A pending TTY belongs to this
             // window and its waiting control connection.
@@ -135,12 +140,25 @@ impl Drop for Sessions {
     }
 }
 
+/// A `rustermd` that is gone needs neither the layout nor the switches.
+fn tell(client: &DaemonClient, value: &DaemonRequest) {
+    if let Err(error) = client.tell(value) {
+        if !crate::window_transport::daemon_gone(&error) {
+            eprintln!("{CLI}: the state of the tabs is not in {DAEMON}: {error}");
+        }
+    }
+}
+
 struct DaemonRuntime {
     client: Arc<DaemonClient>,
     /// Keep what the window knows of the tabs current.
     readers: Arc<Readers>,
     _subscription: Listener,
     daemon_pid: u32,
+    /// What `rustermd` is told of the tabs. Only the newest counts, and the
+    /// thread that draws does not wait for it.
+    layouts: Newest<DaemonLayout>,
+    nudges: Newest<(bool, Vec<(SessionId, bool)>)>,
 }
 
 /// What is behind a tab.
@@ -162,6 +180,10 @@ pub(crate) struct Sessions {
     next_tty: Cell<SessionId>,
     /// Soft-closed tabs kept alive during `undo_grace` for instant revival.
     parked: RefCell<BTreeMap<SessionId, (Tab, Instant)>>,
+    /// Closed tabs of which `rustermd` may not have heard yet.
+    closing: RefCell<Vec<Rc<Live>>>,
+    /// [`Self::flush`] was called.
+    flushed: Cell<bool>,
     /// Grace period before a soft-closed tab's PTY is reaped.
     undo_grace: Cell<Duration>,
     next: Cell<SessionId>,
@@ -325,11 +347,22 @@ impl Sessions {
                 DaemonPush::Shutdown => {}
             })
             .ok()?;
+            let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
             Some(DaemonRuntime {
                 client,
                 readers,
                 _subscription: sub,
                 daemon_pid,
+                layouts: Newest::new(move |layout| {
+                    tell(&layout_client, &DaemonRequest::SaveLayout { layout });
+                }),
+                nudges: Newest::new(move |(global, sessions)| {
+                    let global = Some(global);
+                    tell(
+                        &nudge_client,
+                        &DaemonRequest::SetAutoNudge { global, sessions },
+                    );
+                }),
             })
         });
         let claude_scan = daemon.as_ref().and_then(|runtime| {
@@ -354,6 +387,8 @@ impl Sessions {
             background_request: Cell::new(false),
             tabs: RefCell::default(),
             parked: RefCell::default(),
+            closing: RefCell::default(),
+            flushed: Cell::new(false),
             undo_grace: Cell::new(DEFAULT_UNDO_GRACE),
             next: Cell::new(0),
             launch: Box::new(launch),
@@ -434,16 +469,18 @@ impl Sessions {
         self.daemon.as_ref()?.client.status().ok()
     }
 
+    /// Keeps the layout in `rustermd` for the next window. Returns at once.
     pub fn save_daemon_layout(&self, layout: DaemonLayout) {
         if let Some(daemon) = &self.daemon {
-            let _ = daemon.client.save_layout(layout);
+            daemon.layouts.ask(layout);
         }
     }
 
     /// Syncs the resolved per-session Auto-Ask enabled state to `rustermd`.
+    /// Returns at once.
     pub fn sync_auto_nudge(&self, global: bool, sessions: Vec<(SessionId, bool)>) {
         if let Some(daemon) = &self.daemon {
-            let _ = daemon.client.set_auto_nudge(Some(global), sessions);
+            daemon.nudges.ask((global, sessions));
         }
     }
 
@@ -578,12 +615,33 @@ impl Sessions {
             .count()
     }
 
-    /// Waits until the tabs have what was typed, for `most` at the most.
-    pub(crate) fn flush_input(&self, most: Duration) {
-        let end = Instant::now() + most;
+    /// The window is about to end: waits once until `rustermd` has what was
+    /// typed, the tabs that were closed and the last layout, for
+    /// [`LAST_WORDS`] at the most.
+    pub(crate) fn flush(&self) {
+        let Some(daemon) = &self.daemon else { return };
+        if self.flushed.replace(true) {
+            return;
+        }
+        let end = Instant::now() + LAST_WORDS;
         for live in self.all_live().iter().chain(&self.all_parked_live()) {
             live.transport().flush(end);
         }
+        for live in self.closing.take() {
+            live.transport().flush(end);
+        }
+        daemon.layouts.flush(end);
+        daemon.nudges.flush(end);
+    }
+
+    /// Ends a tab without waiting. `rustermd` hears of it later, and a window
+    /// that closes waits for that.
+    fn end(&self, live: Rc<Live>) {
+        live.end();
+        let mut closing = self.closing.borrow_mut();
+        let now = Instant::now();
+        closing.push(live);
+        closing.retain(|live| !live.transport().flush(now));
     }
 
     /// Requests the window host to close immediately without re-invoking
@@ -1062,8 +1120,13 @@ impl Sessions {
         self.home.as_deref()
     }
 
+    /// The copies of the window, for a copy button that is not in a tab.
+    pub(crate) fn copies(&self) -> &Copies {
+        &self.copies
+    }
+
     pub(crate) fn copy_text(&self, text: &str) {
-        if let Err(error) = self.clipboard.set_text(text) {
+        if let Err(error) = self.copies.put(&self.clipboard, text) {
             eprintln!("{CLI}: {error}");
         }
     }
@@ -1267,11 +1330,10 @@ impl Sessions {
         let active = self.tabs.borrow_mut().remove(&id);
         let parked = self.parked.borrow_mut().remove(&id).map(|(tab, _)| tab);
         self.sync_sys_roots();
-        if let Some(Tab::Running { live, .. }) = active {
-            live.end();
-        }
-        if let Some(Tab::Running { live, .. }) = parked {
-            live.end();
+        for tab in active.into_iter().chain(parked) {
+            if let Tab::Running { live, .. } = tab {
+                self.end(live);
+            }
         }
     }
 
@@ -1289,9 +1351,11 @@ impl Sessions {
             Some(Tab::Running { live, fallback }) => {
                 if live.exit().is_some() {
                     self.sync_sys_roots();
-                    live.end();
+                    self.end(live);
                     return false;
                 }
+                // Not typed later into a tab that the user has closed.
+                live.transport().drop_input();
                 live.set_visible(false);
                 self.parked
                     .borrow_mut()
@@ -1318,7 +1382,7 @@ impl Sessions {
         match tab {
             Tab::Running { live, fallback } => {
                 if expired || live.exit().is_some() {
-                    live.end();
+                    self.end(live);
                     return false;
                 }
                 live.set_font_size(self.font_size.get());
@@ -1367,7 +1431,7 @@ impl Sessions {
             }
         }
         for live in to_end {
-            live.end();
+            self.end(live);
         }
         expired_ids
     }

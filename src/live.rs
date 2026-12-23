@@ -2,7 +2,7 @@
 //! of it, and the keyboard, pointer and clipboard that drive it.
 
 use crate::names::CLI;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -200,6 +200,8 @@ struct Shown {
     /// What was under the pointer when a `⌘+Click` began. `Up` opens this,
     /// also when the screen changed in between.
     pressed_link: Option<links::LinkTarget>,
+    /// The screen of that press.
+    pressed_screen: Option<Arc<Snapshot>>,
     /// Last hover cell reported in `MouseMode::Motion` (`?1003h`), to avoid duplicates.
     last_hover_cell: Option<(u16, u16)>,
     /// The size of a cell, known after the first layout.
@@ -237,6 +239,7 @@ impl Shown {
             selection: None,
             gesture: None,
             pressed_link: None,
+            pressed_screen: None,
             last_hover_cell: None,
             cell: CellMetrics {
                 width: font_size * 0.6,
@@ -354,6 +357,9 @@ pub(crate) struct Live {
     waker: RefCell<Option<Waker>>,
     /// The copies of all tabs of the window.
     copies: RefCell<Copies>,
+    /// The view was moved since the user typed. The screen that shows it can
+    /// be late.
+    moved: Cell<bool>,
 }
 
 fn rgb(color: Color) -> (u8, u8, u8) {
@@ -540,6 +546,7 @@ impl Live {
             search_slot: Arc::default(),
             waker: RefCell::new(None),
             copies: RefCell::default(),
+            moved: Cell::new(false),
         })
     }
 
@@ -931,6 +938,7 @@ impl Live {
         let slot = Arc::clone(&self.search_slot);
         let list = self.slot().list;
         let wake = self.wake_from_elsewhere();
+        self.moved.set(true);
         self.transport.follow_match(
             &query,
             found,
@@ -1078,6 +1086,7 @@ impl Live {
     /// The selection and the matches name lines that are gone.
     /// For a tab of `rustermd` that is when it has answered.
     pub fn clear_scrollback(&self) {
+        self.drop_selection();
         let slot = Arc::clone(&self.search_slot);
         let wake = self.wake_from_elsewhere();
         self.transport.clear_later(Box::new(move |cleared| {
@@ -1085,6 +1094,13 @@ impl Live {
             wake();
         }));
         self.take_cleared();
+    }
+
+    /// The lines are about to be at other places, and the screen that says
+    /// where can be late.
+    fn drop_selection(&self) {
+        self.shown.borrow_mut().gesture = None;
+        self.clear_selection();
     }
 
     fn take_cleared(&self) {
@@ -1099,6 +1115,7 @@ impl Live {
             shown.selection = None;
             shown.gesture = None;
             shown.pressed_link = None;
+            shown.pressed_screen = None;
             shown.search_matches.clear();
             shown.search_current = None;
             shown.search_jump = true;
@@ -1126,6 +1143,9 @@ impl Live {
         let px = |value: f32| value.round().clamp(0.0, f32::from(u16::MAX)) as u16;
         self.shown.borrow_mut().cell = fit.cell;
         let before = self.shown.borrow().snapshot.size;
+        if (side(fit.columns), side(fit.rows)) != (before.columns, before.rows) {
+            self.drop_selection();
+        }
         if let Err(error) = self.transport.resize(
             side(fit.columns),
             side(fit.rows),
@@ -1151,7 +1171,7 @@ impl Live {
         if self.transport.write_user(bytes).is_err() {
             return false;
         }
-        if self.shown.borrow().snapshot.scroll_offset > 0 {
+        if self.moved.take() || self.shown.borrow().snapshot.scroll_offset > 0 {
             self.transport.scroll_to_bottom();
         }
         self.typed();
@@ -1172,6 +1192,7 @@ impl Live {
     /// whether it was typed.
     pub(crate) fn type_untouched(&self, line: String, seq: u64, done: SentDone) {
         self.transport.acknowledge_status();
+        let size = line.len();
         let make: MakeSteps = Box::new(move |now| {
             if now.typed == seq && now.exit.is_none() {
                 at_once(line.into_bytes())
@@ -1179,7 +1200,7 @@ impl Live {
                 Steps::new()
             }
         });
-        let _ = self.transport.write_checked(0, make, done);
+        let _ = self.transport.write_checked(size, make, done);
     }
 
     fn typed(&self) {
@@ -1247,19 +1268,16 @@ impl Live {
         self.focus();
     }
 
-    /// Types a command that was clicked, without its Enter.
-    fn type_shown(&self, cmd: String) {
-        let screen = Arc::clone(&self.shown.borrow().snapshot);
+    /// Types a command that was clicked, without its Enter. `screen` is the
+    /// one of the press.
+    fn type_shown(&self, cmd: String, screen: Arc<Snapshot>) {
         self.send_checked(
             cmd.len(),
             Box::new(move |now| {
-                let has = |screen: &Snapshot| {
-                    let mut blocks = links::visible_bang_blocks(screen).into_iter();
-                    blocks.find(|block| block.command == cmd)
-                };
-                // It was in view at the press, or the click is not about it.
-                let still = has(&screen)
-                    .is_none_or(|block| links::still_shown(&now.screen, &screen, &block));
+                let mut blocks = links::visible_bang_blocks(&screen).into_iter();
+                let still = blocks
+                    .find(|block| block.command == cmd)
+                    .is_some_and(|block| links::still_shown(&now.screen, &screen, &block));
                 if !still {
                     return Steps::new();
                 }
@@ -1301,11 +1319,15 @@ impl Live {
     /// keyboard focus to the terminal.
     pub fn copy_bang_command(&self, cmd: &str) {
         if !cmd.is_empty() {
-            if let Err(error) = self.clipboard.set_text(&links::visible_copy(cmd)) {
-                eprintln!("{CLI}: {error}");
-            }
+            self.copy_text(&links::visible_copy(cmd));
         }
         self.focus();
+    }
+
+    fn copy_text(&self, text: &str) {
+        if let Err(error) = self.copies.borrow().put(&self.clipboard, text) {
+            eprintln!("{CLI}: {error}");
+        }
     }
 
     pub fn copy(&self) {
@@ -1321,6 +1343,9 @@ impl Live {
     }
 
     pub fn paste(&self) {
+        // Asked before the clipboard is read: a copy that ends between the two
+        // is in the clipboard then.
+        let late = self.copies.borrow().late();
         let text = match self.clipboard.get_text() {
             Ok(text) => text.unwrap_or_default(),
             Err(error) => {
@@ -1328,7 +1353,6 @@ impl Live {
                 String::new()
             }
         };
-        let late = self.copies.borrow().late();
         let Some(late) = late else {
             if fits(&text) {
                 self.send_checked(text.len(), Box::new(move |now| paste_steps(&text, now)));
@@ -1343,12 +1367,8 @@ impl Live {
         self.send_checked(
             0,
             Box::new(move |now| {
-                let text = copied.text().unwrap_or(text);
-                if fits(&text) {
-                    paste_steps(&text, now)
-                } else {
-                    Steps::new()
-                }
+                let text = copied.or(text).filter(|text| fits(text));
+                text.map_or_else(Steps::new, |text| paste_steps(&text, now))
             }),
         );
     }
@@ -1489,6 +1509,7 @@ impl Live {
                     origin: input.position,
                 });
                 shown.pressed_link = Some(target);
+                shown.pressed_screen = Some(screen);
                 shown.last_hover_cell = None;
                 drop(shown);
                 self.focus();
@@ -1681,7 +1702,8 @@ impl Live {
             None => {
                 // Hover motion in DEC ?1003h (`MouseMode::Motion`) with no button pressed.
                 let bypass = input.modifiers.alt || input.modifiers.shift;
-                if bypass {
+                // The program that wanted it may have ended.
+                if bypass || !self.transport.is_current() {
                     return;
                 }
                 let packet = {
@@ -1736,6 +1758,7 @@ impl Live {
             0
         };
         if scroll_lines != 0 {
+            self.moved.set(true);
             self.transport.scroll(scroll_lines);
             if self.take_snapshot() {
                 self.shown.borrow_mut().redraw();
@@ -1802,13 +1825,16 @@ impl Live {
         let gesture = self.shown.borrow_mut().gesture.take();
         match gesture {
             Some(PointerGesture::CmdClick { .. }) => {
-                let target = self.shown.borrow_mut().pressed_link.take();
-                match target {
-                    Some(links::LinkTarget::BangCommand(cmd)) => {
-                        self.type_shown(cmd);
+                let (target, screen) = {
+                    let mut shown = self.shown.borrow_mut();
+                    (shown.pressed_link.take(), shown.pressed_screen.take())
+                };
+                match (target, screen) {
+                    (Some(links::LinkTarget::BangCommand(cmd)), Some(screen)) => {
+                        self.type_shown(cmd, screen);
                     }
-                    Some(other) => self.open(&other),
-                    None => {}
+                    (Some(other), _) => self.open(&other),
+                    (None, _) => {}
                 }
                 self.focus();
             }
@@ -1953,6 +1979,11 @@ impl Live {
     /// Handles trackpad/mouse wheel input: routes to PTY mouse wheel reporting,
     /// alternate-screen cursor scroll (`?1007h`), or local scrollback history.
     pub fn scroll_input(&self, input: ScrollInput) {
+        if !self.transport.is_current() {
+            // The program that wanted the wheel may have ended.
+            self.shown.borrow_mut().wheel = 0.;
+            return;
+        }
         let (lines, snapshot, cell) = {
             let mut shown = self.shown.borrow_mut();
             shown.wheel -= input.delta.1;
@@ -1982,6 +2013,7 @@ impl Live {
             let bytes = input::encode_alternate_scroll(lines, snapshot.application_cursor);
             let _ = self.transport.write_user(&bytes);
         } else {
+            self.moved.set(true);
             self.transport.scroll(lines);
             self.refresh();
         }
@@ -2249,9 +2281,7 @@ impl Live {
             format!("link-failed-copy-{session}"),
             10.,
             action(move || {
-                if let Err(error) = live.clipboard.set_text(&text) {
-                    eprintln!("{CLI}: {error}");
-                }
+                live.copy_text(&text);
                 live.focus();
             }),
         )
@@ -3245,8 +3275,11 @@ mod tests {
         fn hold_input(&self, until: crate::transport::Hold) {
             self.inner.hold_input(until);
         }
-        fn flush(&self, end: Instant) {
-            self.inner.flush(end);
+        fn drop_input(&self) {
+            self.inner.drop_input();
+        }
+        fn flush(&self, end: Instant) -> bool {
+            self.inner.flush(end)
         }
         fn logical_line(&self, line: usize) -> Option<LogicalLine> {
             self.inner.logical_line(line)

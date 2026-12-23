@@ -43,8 +43,9 @@ pub fn default_control_socket_path() -> PathBuf {
 /// search of the same transport replaces it before it starts.
 pub type SearchDone = Box<dyn FnOnce(Option<Vec<SearchMatch>>) + Send>;
 
-/// Takes the text of [`SessionTransport::copy_between`].
-pub type CopyDone = Box<dyn FnOnce(String) + Send>;
+/// Takes the text of [`SessionTransport::copy_between`]. `None` when it could
+/// not be read.
+pub type CopyDone = Box<dyn FnOnce(Option<String>) + Send>;
 
 /// Takes the answer of [`SessionTransport::follow_match`].
 pub type FollowDone = Box<dyn FnOnce(Option<SearchMatch>) + Send>;
@@ -188,8 +189,13 @@ pub trait SessionTransport: Send + Sync {
     /// Later input waits until `until` returns.
     fn hold_input(&self, until: Hold);
 
-    /// Waits until what was written is on its way, but not after `end`.
-    fn flush(&self, end: Instant);
+    /// Drops the input that was not sent yet, because the user closed the tab.
+    /// It stays dropped when the tab comes back.
+    fn drop_input(&self);
+
+    /// Waits until what was written is on its way, and a session that was told
+    /// to end has heard it, but not after `end`. False when something is left.
+    fn flush(&self, end: Instant) -> bool;
 
     /// Returns the unwrapped logical line containing `line`, if available.
     fn logical_line(&self, line: usize) -> Option<LogicalLine>;
@@ -364,7 +370,7 @@ impl SessionTransport for InProcessTransport {
     }
 
     fn copy_between(&self, start: Position, end: Position, done: CopyDone) {
-        done(self.terminal.text_between(start, end));
+        done(Some(self.terminal.text_between(start, end)));
     }
 
     fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
@@ -460,7 +466,17 @@ impl SessionTransport for InProcessTransport {
         }
     }
 
-    fn flush(&self, _end: Instant) {}
+    /// Only what waits behind a copy was not sent.
+    fn drop_input(&self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = &mut *held {
+            held.clear();
+        }
+    }
+
+    fn flush(&self, _end: Instant) -> bool {
+        true
+    }
 
     fn logical_line(&self, line: usize) -> Option<LogicalLine> {
         self.terminal.logical_line(line)

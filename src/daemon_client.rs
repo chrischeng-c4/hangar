@@ -331,11 +331,13 @@ impl Drop for Turn<'_> {
 }
 
 impl RpcConn {
-    /// [`Self::call`] without an end of its own: `stop` is asked now and then.
+    /// [`Self::call`] without an end of its own: `stop` is asked now and then,
+    /// with whether all of the request is sent. Before that, `rustermd` does
+    /// not carry it out.
     fn call_patiently(
         &mut self,
         req: &DaemonRequest,
-        stop: &mut dyn FnMut() -> bool,
+        stop: &mut dyn FnMut(bool) -> bool,
     ) -> io::Result<DaemonResponse> {
         let mut payload = serde_json::to_vec(req)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -343,9 +345,9 @@ impl RpcConn {
         // Both halves are one socket, so this is for reading too.
         self.writer.set_read_timeout(Some(LOOK_UP))?;
         self.writer.set_write_timeout(Some(LOOK_UP))?;
-        let mut go_on = |err: io::Error| match err.kind() {
+        let mut go_on = |err: io::Error, sent: bool| match err.kind() {
             io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                if stop() {
+                if stop(sent) {
                     Err(io::ErrorKind::Interrupted.into())
                 } else {
                     Ok(())
@@ -358,7 +360,7 @@ impl RpcConn {
             match self.writer.write(left) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(count) => left = &left[count..],
-                Err(err) => go_on(err)?,
+                Err(err) => go_on(err, false)?,
             }
         }
         // Bytes, because these stay when a wait ends in the middle of a line.
@@ -367,7 +369,7 @@ impl RpcConn {
             match self.reader.read_until(b'\n', &mut line) {
                 Ok(_) if line.last() == Some(&b'\n') => break,
                 Ok(_) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Err(err) => go_on(err)?,
+                Err(err) => go_on(err, true)?,
             }
         }
         self.writer.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
@@ -655,6 +657,18 @@ impl DaemonClient {
         expect_ok(self.request(DaemonRequest::SaveLayout { layout })?)
     }
 
+    /// Sends a value that replaces the one before, and waits however long it
+    /// takes: with an end, an old value could still arrive after a newer one.
+    pub(crate) fn tell(&self, value: &DaemonRequest) -> io::Result<()> {
+        let ask = || self.ask_patiently(value, &mut |_| false).map(|_| ());
+        match ask() {
+            // The connection has ended at the other side too, so what
+            // rustermd got of it is carried out by now.
+            Err(error) if crate::window_transport::daemon_gone(&error) => ask(),
+            told => told,
+        }
+    }
+
     pub fn spawn_session(&self, request: SpawnSessionRequest) -> io::Result<SessionInfo> {
         match self.request(DaemonRequest::SpawnSession { request })? {
             DaemonResponse::SessionSpawned { session } => Ok(session),
@@ -677,13 +691,13 @@ impl DaemonClient {
         }
     }
 
-    /// Asks once and waits however long it takes, until `stop` says so. It
-    /// is not sent again, whatever happens. At most [`PATIENT`] of these are
+    /// Asks once and waits however long it takes, until `stop` says so. That
+    /// hears whether the request is sent. It is not sent again, whatever happens. At most [`PATIENT`] of these are
     /// on their way: each has a connection, and the app may have few files.
     pub(crate) fn ask_patiently(
         &self,
         req: &DaemonRequest,
-        stop: &mut dyn FnMut() -> bool,
+        stop: &mut dyn FnMut(bool) -> bool,
     ) -> io::Result<DaemonResponse> {
         note_request(req);
         let _turn = self.turn(stop)?;
@@ -700,14 +714,14 @@ impl DaemonClient {
         }
     }
 
-    fn turn(&self, stop: &mut dyn FnMut() -> bool) -> io::Result<Turn<'_>> {
+    fn turn(&self, stop: &mut dyn FnMut(bool) -> bool) -> io::Result<Turn<'_>> {
         let mut taken = self
             .patient
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         while *taken >= PATIENT {
-            if stop() {
+            if stop(false) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let wait = self.patient.1.wait_timeout(taken, LOOK_UP);
@@ -1275,7 +1289,7 @@ impl SessionTransport for DaemonSessionTransport {
     }
 
     fn copy_between(&self, start: Position, end: Position, done: CopyDone) {
-        done(self.text_between(start, end));
+        done(self.client.text_between(self.id, start, end).ok());
     }
 
     fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
@@ -1377,7 +1391,11 @@ impl SessionTransport for DaemonSessionTransport {
         until(&|| false);
     }
 
-    fn flush(&self, _end: Instant) {}
+    fn drop_input(&self) {}
+
+    fn flush(&self, _end: Instant) -> bool {
+        true
+    }
 
     /// Rebuilds the line from the screen that is shown, so a `rustermd` that
     /// is already running needs no new request. `None` for a line that is

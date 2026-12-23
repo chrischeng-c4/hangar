@@ -490,6 +490,8 @@ pub(crate) struct WindowTransport {
     mirror: Arc<Mirror>,
     readers: Arc<Readers>,
     input: tab_input::Queue,
+    /// The last input was refused, and the log says so.
+    refused: AtomicBool,
 }
 
 impl WindowTransport {
@@ -539,6 +541,7 @@ impl WindowTransport {
         };
         Self {
             input: tab_input::Queue::new(client, info.id, Arc::new(input)),
+            refused: AtomicBool::new(false),
             id: info.id,
             client: Arc::clone(client),
             direct: Arc::new(direct),
@@ -560,6 +563,24 @@ impl WindowTransport {
         Ok(())
     }
 
+    /// Puts input of `bytes` into the queue. A key does not say that it was
+    /// refused, so the log does, once until input is taken again.
+    fn take_input(&self, bytes: usize, change: Change) -> io::Result<()> {
+        let taken = self.takes_input().and_then(|()| self.input.put(change));
+        let said = self.refused.swap(taken.is_err(), Ordering::AcqRel);
+        match &taken {
+            // Nobody expects a program that ended to take keys.
+            Err(error) if !said && lock(&self.mirror.state).exit.is_none() => {
+                eprintln!(
+                    "{CLI}: the tab {} takes no input, {bytes} bytes refused: {error}",
+                    self.id
+                );
+            }
+            _ => {}
+        }
+        taken
+    }
+
     /// Without a queue there is nobody left to tell.
     fn put(&self, change: Change) {
         let _ = self.input.put(change);
@@ -579,17 +600,12 @@ impl Drop for WindowTransport {
 
 impl SessionTransport for WindowTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
-        self.takes_input()?;
-        self.input.put(Change::Write(bytes.to_vec()))
+        self.take_input(bytes.len(), Change::Write(bytes.to_vec()))
     }
 
     fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
-        self.takes_input()?;
-        self.input.put(Change::Checked {
-            bytes: size,
-            make,
-            done,
-        })
+        let bytes = size;
+        self.take_input(size, Change::Checked { bytes, make, done })
     }
 
     fn hold_input(&self, until: Hold) {
@@ -597,11 +613,11 @@ impl SessionTransport for WindowTransport {
     }
 
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
-        self.takes_input()?;
-        self.input.put(Change::Control {
+        let control = Change::Control {
             text: text.to_owned(),
             submit,
-        })
+        };
+        self.take_input(text.len(), control)
     }
 
     fn resize(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> io::Result<()> {
@@ -635,7 +651,7 @@ impl SessionTransport for WindowTransport {
         // Without a thread `done` is dropped, which its owner sees.
         let _ = thread::Builder::new()
             .name("tab-copy".into())
-            .spawn(move || done(direct.text_between(start, end)));
+            .spawn(move || direct.copy_between(start, end, done));
     }
 
     fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
@@ -700,8 +716,12 @@ impl SessionTransport for WindowTransport {
         self.put(Change::Clear(done));
     }
 
-    fn flush(&self, end: Instant) {
-        self.input.flush(end);
+    fn drop_input(&self) {
+        self.input.drop_input();
+    }
+
+    fn flush(&self, end: Instant) -> bool {
+        self.input.flush(end)
     }
 
     fn logical_line(&self, line: usize) -> Option<LogicalLine> {
