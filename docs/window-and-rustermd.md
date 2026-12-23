@@ -144,6 +144,37 @@ A command has up to three steps. The window thread finds the tab and checks the 
 
 `rustermd` has the layout only in memory. A stop of `rustermd` therefore waits for no layout: the tabs come back from `workspaces.json`, which has a writer of its own.
 
+## Frames without a visible change (#234)
+
+A value that reaches the window costs a rebuild of the view and a frame, also when it changes nothing: Surface asks for the frame when the wake arrives, before a receiver has run. A frame can make the window's thread wait for the display, up to 33 ms at 30 Hz. So what changes nothing must not be sent to the window, and this is decided on the thread that has the answer, not on the window's thread.
+
+| What arrives | When the window hears of it |
+|---|---|
+| The state of a tab | When the exit, the reported status, the folder or the branch is another one than before |
+| The screen of the shown tab | When it differs from the last one |
+| The first current screen of a tab that was just shown | Always: until then the wheel and the pointer do nothing |
+| `rustermd` is gone, or is there again | Always |
+| An answer of a search, a jump, Clear or a copy | Always; it has its own wake |
+
+A redraw that is missing is worse than one too many. In doubt the window is woken.
+
+A wake of a hidden tab also did other work, which must go on without it: the search for the Claude session of the tab is asked for by the reader thread, for every answer, also for one that wakes nobody.
+
+**Measured before the change** (`numbers` in `tests/window_redraws.rs`; each tab gets 19 lines in a second for 2 s; "same" are the frames that look exactly like the one before):
+
+| Tabs | Frames | Same |
+|---|---|---|
+| Quiet window, 4 s | 2 | 0 |
+| Shown tab, output (38 lines) | 39 | 0 |
+| Shown tab, a line with a report of the progress (38 lines) | 59 | 35 |
+| 8 hidden tabs, output | 4 | 3 |
+| 8 hidden tabs, reports of the progress | 43 | 41 |
+| Subscription broke, 9 tabs read again | 4 | 3 |
+
+So plain output already costs one frame for the shown tab and nearly none for a hidden one: a terminal announces output once until its screen is read, and nobody reads the screen of a hidden tab. `rustermd` also announces a report only when it differs from the last one. What is left are reports: in the shown tab the report and the output of one line are announced apart, and in a hidden tab the progress, the title, the message and the number of subtasks change nothing that the window shows.
+
+**Counting.** `src/redraws.rs` counts the frames and the values by their source, in a build with debug assertions. `RUSTERM_COUNT_REDRAWS=1` has such a build print the counts every 10 s. They hold no text of a terminal. Frames are counted where Surface starts to lay one out, so the count is right for the real window too. The test harness draws once for each wake; the real window draws once for all wakes in one frame time. So the numbers of a test are the most that the real window draws for these wakes. They do not show how long a frame waits for the display.
+
 ## Shutdown of the window
 
 Closing the window does not stop `rustermd`. The input in the queues, the last layout and the end of tabs that were just closed are still sent, for at most one second in all. After that the window ends and the rest is lost; the last keys before a quit then get lost only when `rustermd` is late by more than that. The readers hold nothing that has to be saved.
