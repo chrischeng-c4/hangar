@@ -30,7 +30,8 @@ pub(crate) struct InputBox {
 
 /// `None` when there is no box that can be read with certainty.
 pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
-    let cursor = screen.cursor.as_ref()?;
+    // The default mode of the program hides it, but puts it there too.
+    let (column, line) = screen.cursor_cell?;
     let low = (0..screen.size.rows)
         .rev()
         .find(|row| screen.row(*row).iter().all(|cell| cell.character == EDGE))?;
@@ -40,13 +41,16 @@ pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
         let last = screen.row(*row).last();
         last.is_some_and(|cell| cell.character == EDGE && cell.foreground == color)
     })?;
-    if top + 1 == low || !(top + 1..low).contains(&cursor.row) {
+    if top + 1 == low || !(top + 1..low).contains(&line) {
         return None;
     }
-    let stashed = screen
-        .row_text(top.checked_sub(1)?)
-        .trim_end()
-        .ends_with("draft stashed");
+    let says_stashed = |row| screen.row_text(row).trim_end().ends_with("draft stashed");
+    // Above the box in full screen mode, below it in the default mode.
+    let below = low + 1..screen.size.rows;
+    if below.is_empty() || (screen.alternate_screen && top == 0) {
+        return None;
+    }
+    let stashed = (top > 0 && says_stashed(top - 1)) || below.into_iter().any(says_stashed);
 
     let sign = screen.row(top + 1).first()?.character;
     let cut = screen.row_text(top).contains('↑');
@@ -55,7 +59,7 @@ pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
     }
     let lines: Vec<String> = (top + 1..low).map(|row| typed(screen.row(row))).collect();
     let text = lines.join("\n").trim_end().to_owned();
-    let start = (cursor.row, usize::from(cursor.column)) == (top + 1, INDENT);
+    let start = (line, usize::from(column)) == (top + 1, INDENT);
     let content = match sign {
         _ if !text.is_empty() || !start => Content::Draft(text),
         '!' => Content::Shell,

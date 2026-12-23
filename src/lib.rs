@@ -111,7 +111,7 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use surface_app::{CloseDecision, Key, Modifiers, Queue, Shortcut};
@@ -7738,23 +7738,14 @@ fn rpc_msg_send(
         message: message.clone(),
         status: answer["status"].as_str().unwrap_or("failed").to_owned(),
     };
-    // A tab whose program reports nothing gets the text at once. The others
-    // are looked at first, all at the same time.
-    let targets: Vec<(Target, Result<_, Arc<dyn SessionTransport>>)> = targets
+    let targets: Vec<(Target, Result<Post, String>)> = targets
         .into_iter()
         .map(|(id, workspace)| {
-            let answer = match sessions.live(id) {
-                Some(live) if live.reports() => Err(Arc::clone(live.transport())),
-                Some(live) => Ok(match live.send_control_input(&formatted, true, false) {
-                    Ok(_) => serde_json::json!({ "status": "delivered" }),
-                    Err(why) => serde_json::json!({ "status": "failed", "reason": why }),
-                }),
-                None => Ok(serde_json::json!({
-                    "status": "failed",
-                    "reason": "the tab has no terminal",
-                })),
+            let post = match sessions.live(id) {
+                Some(live) => Post::start(&live, &formatted, false),
+                None => Err("the tab has no terminal".to_owned()),
             };
-            (Target { id, workspace }, answer)
+            (Target { id, workspace }, post)
         })
         .collect();
     let finish = move |answers: Vec<(Target, serde_json::Value)>| {
@@ -7769,40 +7760,88 @@ fn rpc_msg_send(
             .collect();
         serde_json::json!({ "deliveries": all })
     };
-    if targets.iter().all(|(_, answer)| answer.is_ok()) {
-        let answers = targets.into_iter();
-        let answers = answers.filter_map(|(to, answer)| Some((to, answer.ok()?)));
-        return Ok(Reply::Now(finish(answers.collect())));
-    }
     Ok(Reply::Later(Box::new(move |gone| {
         let message = Message {
             text: formatted,
             paste: false,
             gone: Arc::clone(gone),
         };
+        // All tabs at the same time: one can wait for its user.
         let answers = std::thread::scope(|scope| {
             let all: Vec<_> = targets
                 .into_iter()
-                .map(|(to, answer)| {
+                .map(|(to, post)| {
                     let message = &message;
-                    (
-                        to,
-                        answer.map_err(|tab| scope.spawn(move || deliver(&*tab, message))),
-                    )
+                    let post = post.map(|post| scope.spawn(move || post.finish(message)));
+                    (to, post)
                 })
                 .collect();
             all.into_iter()
-                .map(|(to, answer)| {
-                    let answer = answer.unwrap_or_else(|tab| match tab.join() {
-                        Ok(answer) => delivery(answer),
-                        Err(_) => serde_json::json!({ "status": "failed" }),
+                .map(|(to, post)| {
+                    let answer = post.and_then(|post| {
+                        let ended = |_| "the message could not be typed".to_owned();
+                        post.join().map_err(ended)
                     });
-                    (to, answer)
+                    (to, delivery(answer))
                 })
                 .collect()
         });
         Ok(finish(answers))
     })))
+}
+
+/// How long an answer waits to hear whether a program reports what it does.
+const HANDED_BACK: Duration = Duration::from_secs(1);
+
+/// A text with its Enter on the way into a tab.
+struct Post {
+    to: Arc<dyn SessionTransport>,
+    bytes: usize,
+    /// It is in the queue already, and comes back when the program has an
+    /// input box. `None`: the window knows that it has one.
+    handed_back: Option<mpsc::Receiver<()>>,
+}
+
+impl Post {
+    /// Called by the window, so that later keys stay behind the text.
+    fn start(live: &live::Live, text: &str, paste: bool) -> Result<Self, String> {
+        let (bytes, handed_back) = if live.reports() {
+            (text.len() + 1, None)
+        } else {
+            let (bytes, handed_back) = live.send_message(text, paste)?;
+            (bytes, Some(handed_back))
+        };
+        Ok(Self {
+            to: Arc::clone(live.transport()),
+            bytes,
+            handed_back,
+        })
+    }
+
+    /// Waits until the message is sent or given up. `None` when it was only
+    /// typed, because the program reports nothing.
+    fn finish(self, message: &Message) -> Option<deliver::Answer> {
+        let Some(back) = self.handed_back else {
+            return Some(deliver(&*self.to, message));
+        };
+        match back.recv_timeout(HANDED_BACK) {
+            Ok(()) => Some(deliver(&*self.to, message)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let (to, message) = (self.to, message.clone());
+                let late = std::thread::Builder::new().name("late-message".into());
+                let _ = late.spawn(move || {
+                    if back.recv().is_err() {
+                        return;
+                    }
+                    if let Some(why) = deliver(&*to, &message).reason() {
+                        eprintln!("{CLI}: a message was not sent: {why}");
+                    }
+                });
+                None
+            }
+        }
+    }
 }
 
 /// A tab that a message goes to.
@@ -7811,12 +7850,17 @@ struct Target {
     workspace: String,
 }
 
-fn delivery(answer: deliver::Answer) -> serde_json::Value {
-    if let Some(why) = answer.reason() {
-        return serde_json::json!({ "status": "failed", "reason": why });
+fn delivery(answer: Result<Option<deliver::Answer>, String>) -> serde_json::Value {
+    let failed = |why: String| serde_json::json!({ "status": "failed", "reason": why });
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(why) => return failed(why),
+    };
+    if let Some(why) = answer.and_then(deliver::Answer::reason) {
+        return failed(why);
     }
     let mut sent = serde_json::json!({ "status": "delivered" });
-    if let Some(draft) = answer.draft() {
+    if let Some(draft) = answer.and_then(deliver::Answer::draft) {
         sent["draft"] = draft.into();
     }
     sent
@@ -7949,7 +7993,7 @@ fn rpc_tab_send(
         .live(session_id)
         .ok_or_else(|| format!("session {session_id} not found"))?;
 
-    if !enter || text.is_empty() || !live.reports() {
+    if !enter || text.is_empty() {
         let bytes = live.send_control_input(text, enter, paste)?;
         return Ok(Reply::Now(serde_json::json!({
             "sent": true,
@@ -7957,16 +8001,16 @@ fn rpc_tab_send(
             "bytes": bytes,
         })));
     }
-    let (to, text) = (Arc::clone(live.transport()), text.to_owned());
+    let post = Post::start(&live, text, paste)?;
+    let text = text.to_owned();
     Ok(Reply::Later(Box::new(move |gone| {
-        let bytes = text.len() + 1;
-        let message = Message {
+        let bytes = post.bytes;
+        let answer = post.finish(&Message {
             text,
             paste,
             gone: Arc::clone(gone),
-        };
-        let answer = deliver(&*to, &message);
-        if let Some(why) = answer.reason() {
+        });
+        if let Some(why) = answer.and_then(deliver::Answer::reason) {
             return Err(format!("not sent: {why}"));
         }
         let mut sent = serde_json::json!({
@@ -7974,7 +8018,7 @@ fn rpc_tab_send(
             "session_id": session_id,
             "bytes": bytes,
         });
-        if let Some(draft) = answer.draft() {
+        if let Some(draft) = answer.and_then(deliver::Answer::draft) {
             sent["draft"] = draft.into();
         }
         Ok(sent)

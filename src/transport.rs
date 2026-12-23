@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use crate::deliver::{half_written_after, try_now, Answer, Direct, Message};
 use crate::input;
 use crate::terminal::{
-    ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot, Terminal,
+    ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot, State,
+    Terminal,
 };
 
 /// Delay between pasting control-plane input and sending the trailing `\r`
@@ -271,8 +272,11 @@ impl InProcessTransport {
 
     fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
         self.terminal.write(bytes)?;
-        let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
-        self.half_written.store(half, Ordering::Release);
+        let status = self.terminal.program_status();
+        if status.is_none_or(|status| status.state != State::Blocked) {
+            let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
+            self.half_written.store(half, Ordering::Release);
+        }
         if !bytes.is_empty() {
             self.user_input_seq.fetch_add(1, Ordering::AcqRel);
         }

@@ -37,12 +37,12 @@ The box looks the same while Claude works. With vim mode in normal mode it looks
 They are one item in the queue of the tab ([window-and-rustermd.md](window-and-rustermd.md)). Keys that the user types meanwhile stay behind it, in their order.
 
 1. Look twice, 150 ms apart, until nothing was typed and the box did not change in between. A key that was typed right before is not on the screen yet: Claude Code needed 3 to 11 ms for it. With a draft: `Ctrl+S`, then look until the box is empty and the stash is there. If it is not, `Ctrl+S` may be bound to something else, and nothing more is typed.
-2. Paste the message, then look until the box holds **exactly** the message: its whole text apart from blanks, or one `[Pasted text #2 +4 lines]` with its number of lines and nothing else. The sign must be `!` only when the message starts with it. So a letter or a paste of the user that came in unseen stops it here. Of a message that is taller than the box only the end is in view, and only that is compared. Then look once more: when another client typed, or a question came up, stop. Then Enter.
+2. Paste the message, then look until the box holds **exactly** the message: its whole text apart from blanks, or one `[Pasted text #2 +4 lines]` with its number of lines and nothing else. The sign must be `!` only when the message starts with it. So a letter or a paste of the user that came in unseen stops it here. Of a message that is taller than the box only the end is in view, and only that is compared. Then wait 200 ms and look once more: when the box is not the same, when another client typed, or when a question came up, stop. Then Enter. The wait is longer than the 150 ms of step 1. So when a paste of the user with the same number of lines was mistaken for the message, the message itself is in view by then.
 3. The message is sent when the box is empty, when something covers it, or when it holds the draft again and the stash is gone. Any other change, such as a new line, is not "sent". When the box is empty and the stash is still there, press `Ctrl+S` once and look again.
 
 A message that ends with `\` gets a blank behind it. Without it the Enter would only make a new line. A message with nothing that can be pasted, such as a lone Escape, is refused before the first key.
 
-Each look has a limit of 1.5 s, the one for the draft that comes back 1 s. A whole message took about 0.3 s in the measurement.
+Each look has a limit of 1.5 s, the one for the draft that comes back 1 s. A whole message took about 0.5 s in the measurement.
 
 **After a stop** Rusterm never deletes text and never presses `Ctrl+S` while the box may still receive the message: that could stash the message and lose the draft. The draft stays stashed, and the answer says so. The user gets it back with `Ctrl+S` once the box is empty; with the message still in it, that key would put the message over the draft.
 

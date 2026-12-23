@@ -13,13 +13,17 @@ use crate::transport::{Now, SessionTransport, Steps};
 
 const CTRL_S: &[u8] = b"\x13";
 const ENTER: &[u8] = b"\r";
+/// Without a key and without a change for this long, the box is as it looks.
+const QUIET: Duration = Duration::from_millis(150);
 /// How long a key may take until the screen shows what it did.
 const SHOWS: Duration = Duration::from_millis(1500);
 /// The same for the draft that comes back.
 const COMES_BACK: Duration = Duration::from_secs(1);
 const LOOK_AGAIN: Duration = Duration::from_millis(30);
-/// An Enter right behind a paste is taken as a part of it.
-const BEFORE_ENTER: Duration = Duration::from_millis(50);
+/// What the user typed last can look like the message, for example as a mark
+/// with the same number of lines. Then the message comes [`QUIET`] later at
+/// the least, so this is longer.
+const BEFORE_ENTER: Duration = Duration::from_millis(200);
 /// No try starts later. The sender has 15 s in all.
 const WAITS: Duration = Duration::from_secs(8);
 const NEXT_TRY: Duration = Duration::from_millis(250);
@@ -87,7 +91,13 @@ impl Why {
     pub(crate) fn passes(self) -> bool {
         matches!(
             self,
-            Self::Question | Self::TwoDrafts | Self::ShellMode | Self::NoBox | Self::HalfWritten
+            Self::Question
+                | Self::TwoDrafts
+                | Self::ShellMode
+                | Self::NoBox
+                | Self::Typing
+                | Self::HalfWritten
+                | Self::Full
         )
     }
 
@@ -109,7 +119,7 @@ impl Why {
             }
             Self::NoStash => "Ctrl+S did not put the draft aside",
             Self::NotShown => {
-                "the message did not appear in the input box, so Enter was not pressed"
+                "the input box does not hold exactly the message, so Enter was not pressed"
             }
             Self::OtherInput => "something else typed into the tab, so Enter was not pressed",
             Self::StillThere => "the message is still in the input box after Enter",
@@ -117,7 +127,7 @@ impl Why {
             Self::Gone => "the sender did not wait",
             Self::NoAnswer => concat!(
                 crate::names::daemon!(),
-                " did not answer; it is not known what was typed"
+                " did not answer, so the message was not typed"
             ),
         }
     }
@@ -142,10 +152,10 @@ impl Answer {
         let stashed = match (stashed, why) {
             (false, _) => "",
             (true, Why::NoStash) => {
-                ". If the draft of the user is stashed, Ctrl+S in the empty box brings it back"
+                ". If the draft of the user is stashed, Ctrl+S brings it back once the box is empty"
             }
             (true, _) => {
-                ". The draft of the user is stashed; Ctrl+S in the empty box brings it back"
+                ". The draft of the user is stashed; Ctrl+S brings it back once the box is empty"
             }
         };
         Some(format!("{}{stashed}", why.text()))
@@ -164,13 +174,22 @@ impl Answer {
 
 /// Whether a line is half written after `bytes` of the user.
 pub(crate) fn half_written_after(before: bool, bytes: &[u8]) -> bool {
-    let report = [&b"\x1b[<"[..], b"\x1b[M", b"\x1b[I", b"\x1b[O"];
-    if bytes.is_empty() || report.iter().any(|start| bytes.starts_with(start)) {
+    if bytes.is_empty() {
         return before;
     }
+    // Enter and Ctrl+C, also as the Kitty keyboard protocol writes them.
+    if matches!(bytes, b"\x03" | b"\x1b[13u" | b"\x1b[99;5u") {
+        return false;
+    }
     // Escape and Enter make a new line in the text.
-    let enter = bytes.ends_with(ENTER) && !bytes.ends_with(b"\x1b\r");
-    !(enter || bytes == b"\x1b[13u")
+    if bytes.ends_with(ENTER) && !bytes.ends_with(b"\x1b\r") {
+        return false;
+    }
+    let paste = bytes.starts_with(b"\x1b[200~");
+    // Reports of the mouse and the focus, Escape, arrows, page keys.
+    let other = bytes[0] == 0x1b && !paste;
+    let control = matches!(bytes, [0..=8 | 11..=31 | 127]);
+    before || !(other || control)
 }
 
 /// The writes for a program without a box that can be read.
@@ -214,57 +233,94 @@ pub(crate) fn deliver(to: &dyn SessionTransport, message: &Message) -> Answer {
     }
 }
 
-/// Tries once.
-pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
-    let mut stashed = false;
-    attempt(tab, message, &mut stashed).unwrap_or_else(|error| {
-        let why = match error.kind() {
-            io::ErrorKind::Interrupted => Why::Ended,
-            _ => Why::NoAnswer,
-        };
-        Answer::Not { why, stashed }
-    })
+/// How far a message is.
+#[derive(Default)]
+struct Course {
+    /// `Ctrl+S` was pressed for a draft.
+    stashed: bool,
+    typed: bool,
+    entered: bool,
 }
 
-/// `stashed` says whether `Ctrl+S` was pressed for a draft.
-fn attempt(tab: &mut dyn Tab, message: &Message, stashed: &mut bool) -> io::Result<Answer> {
-    let not = |why, stashed| Ok(Answer::Not { why, stashed });
+/// Tries once.
+pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
+    let mut course = Course::default();
+    let not = attempt(tab, message, &mut course).unwrap_or_else(|error| {
+        // The tab was closed, or there was no answer.
+        Err(match (error.kind(), course.typed, course.entered) {
+            (_, _, true) => Why::Unknown,
+            (io::ErrorKind::Interrupted, _, false) => Why::Ended,
+            (_, true, false) => Why::Unknown,
+            (_, false, false) => Why::NoAnswer,
+        })
+    });
+    not.map_or_else(
+        |why| Answer::Not {
+            why,
+            stashed: course.stashed,
+        },
+        Answer::Sent,
+    )
+}
+
+/// The inner result says what became of the message, the outer one that the
+/// tab did not answer.
+fn attempt(
+    tab: &mut dyn Tab,
+    message: &Message,
+    course: &mut Course,
+) -> io::Result<Result<Draft, Why>> {
     if message.gone.load(Ordering::Acquire) {
-        return not(Why::Gone, false);
+        return Ok(Err(Why::Gone));
     }
     let mut now = tab.look()?;
-    if now.exit.is_some() {
-        return not(Why::Ended, false);
+    let text = message.text.replace(['\x1b', '\x03'], "");
+    if now.exit.is_none() && now.is_claude_code() {
+        if text.trim().is_empty() {
+            return Ok(Err(Why::NoText));
+        }
+        if !asks(&now) {
+            if now.screen.scroll_offset > 0 {
+                tab.to_bottom();
+            }
+            match settled(tab)? {
+                Some(quiet) => now = quiet,
+                None => return Ok(Err(Why::Typing)),
+            }
+        }
     }
-    let Some(status) = now.status.as_ref().filter(|status| status.app.is_some()) else {
-        return as_before(tab, message, &now);
-    };
-    if status.state == State::Blocked {
-        return not(Why::Question, false);
+    if now.exit.is_some() {
+        return Ok(Err(Why::Ended));
+    }
+    if now
+        .status
+        .as_ref()
+        .is_none_or(|status| status.app.is_none())
+    {
+        return as_before(tab, message, &now).map(Ok);
+    }
+    if asks(&now) {
+        return Ok(Err(Why::Question));
     }
     if !now.is_claude_code() {
-        return match tab.half_written() && !tab.at_prompt() {
-            true => not(Why::HalfWritten, false),
-            false => as_before(tab, message, &now),
-        };
-    }
-    if now.screen.scroll_offset > 0 {
-        tab.to_bottom();
-        now = tab.look()?;
+        if tab.half_written() && !tab.at_prompt() {
+            return Ok(Err(Why::HalfWritten));
+        }
+        return as_before(tab, message, &now).map(Ok);
     }
     let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
-        return match tab.at_prompt() {
-            true => as_before(tab, message, &now),
-            false => not(Why::NoBox, false),
-        };
+        if tab.at_prompt() {
+            return as_before(tab, message, &now).map(Ok);
+        }
+        return Ok(Err(Why::NoBox));
     };
     let mut writes = now.typed;
     match (&found.content, found.stashed) {
-        (Content::Shell, _) => return not(Why::ShellMode, false),
-        (Content::Draft(_), true) => return not(Why::TwoDrafts, false),
+        (Content::Shell, _) => return Ok(Err(Why::ShellMode)),
+        (Content::Draft(_), true) => return Ok(Err(Why::TwoDrafts)),
         (Content::Empty, _) => {}
         (Content::Draft(_), false) => {
-            *stashed = true;
+            course.stashed = true;
             tab.write(CTRL_S)?;
             writes += 1;
             let aside = |found: Option<&InputBox>| {
@@ -272,42 +328,75 @@ fn attempt(tab: &mut dyn Tab, message: &Message, stashed: &mut bool) -> io::Resu
             };
             let (seen, after) = until(tab, SHOWS, aside)?;
             if !seen {
-                return not(Why::NoStash, true);
+                return Ok(Err(Why::NoStash));
             }
             if after.typed != writes {
-                return not(Why::OtherInput, true);
+                return Ok(Err(Why::OtherInput));
             }
         }
     }
 
     // Always as a paste: typed letters are commands in vim mode.
-    tab.write(&input::paste(&message.text, true))?;
+    course.typed = true;
+    // An Enter right behind a backslash only makes a new line.
+    let end = if text.ends_with('\\') { " " } else { "" };
+    tab.write(&input::paste(&format!("{text}{end}"), true))?;
     writes += 1;
-    let shown = |found: Option<&InputBox>| found.is_some_and(|b| shows(&b.content, &message.text));
-    let (seen, _) = until(tab, SHOWS, shown)?;
-    if !seen {
-        return not(Why::NotShown, *stashed);
+    let shown = |found: Option<&InputBox>| found.is_some_and(|b| holds(b, &text));
+    let (seen, mut now) = until(tab, SHOWS, shown)?;
+    if seen {
+        tab.pause(BEFORE_ENTER)?;
+        now = tab.look()?;
     }
-    tab.pause(BEFORE_ENTER)?;
-    let now = tab.look()?;
     let there = input_box::read(&now.screen);
+    if asks(&now) {
+        return Ok(Err(Why::QuestionCame));
+    }
     if now.typed != writes {
-        return not(Why::OtherInput, *stashed);
+        return Ok(Err(Why::OtherInput));
     }
-    if !shown(there.as_ref()) {
-        return not(Why::NotShown, *stashed);
-    }
+    let Some(there) = there.filter(|b| holds(b, &text)) else {
+        return Ok(Err(Why::NotShown));
+    };
+    course.entered = true;
     tab.write(ENTER)?;
-    let content = there.map(|b| b.content);
-    let left = |found: Option<&InputBox>| found.map(|b| &b.content) != content.as_ref();
+    // Another text is not enough: it can be a new line or a suggestion.
+    let left = |found: Option<&InputBox>| match found {
+        Some(b) => b.content == Content::Empty || (there.stashed && !b.stashed),
+        None => true,
+    };
     if !until(tab, SHOWS, left)?.0 {
-        return not(Why::StillThere, *stashed);
+        return Ok(Err(Why::StillThere));
     }
     // It is sent. What goes wrong from here on is about the draft only.
-    Ok(Answer::Sent(match *stashed {
+    Ok(Ok(match course.stashed {
         true => give_back(tab).unwrap_or(Draft::Unknown),
         false => Draft::None,
     }))
+}
+
+fn asks(now: &Now) -> bool {
+    let status = now.status.as_ref();
+    status.is_some_and(|status| status.app.is_some() && status.state == State::Blocked)
+}
+
+/// Looks until the last key is on the screen: a while without a key and
+/// without another box. `None` when that does not come.
+fn settled(tab: &mut dyn Tab) -> io::Result<Option<Now>> {
+    let end = tab.now() + SHOWS;
+    let mut before = tab.look()?;
+    loop {
+        tab.pause(QUIET)?;
+        let now = tab.look()?;
+        let same = input_box::read(&now.screen) == input_box::read(&before.screen);
+        if same && now.typed == before.typed {
+            return Ok(Some(now));
+        }
+        if tab.now() >= end {
+            return Ok(None);
+        }
+        before = now;
+    }
 }
 
 /// Sees that the draft is back in the box, and helps once.
@@ -350,35 +439,57 @@ fn until(
     }
 }
 
-/// Whether the box, which was empty, now holds `text`. Claude Code breaks the
-/// lines, shows a part of a tall text, and writes `[Pasted text #1]` for a
-/// long one. So the letters in view must be in the text, in this order.
-fn shows(content: &Content, text: &str) -> bool {
-    let Content::Draft(seen) = content else {
+/// Whether the box holds `text` and nothing else. Claude Code breaks the lines
+/// and writes `[Pasted text #1 +4 lines]` for a long text.
+fn holds(found: &InputBox, text: &str) -> bool {
+    let Content::Draft(seen) = &found.content else {
         return false;
     };
-    let mut letters = text.chars();
-    without_marks(seen)
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .all(|c| letters.any(|letter| letter == c))
-}
-
-fn without_marks(seen: &str) -> String {
-    let (mut rest, mut text) = (seen, String::new());
-    while let Some((at, end)) = ["[Pasted text #", "[Image #"]
-        .iter()
-        .filter_map(|mark| rest.find(mark))
-        .min()
-        .and_then(|at| Some((at, at + rest[at..].find(']')? + 1)))
-    {
-        text.push_str(&rest[..at]);
-        rest = &rest[end..];
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let command = text.strip_prefix('!');
+    if found.shell != command.is_some() {
+        return false;
     }
-    text + rest
+    let (seen, whole) = (letters(seen), letters(command.unwrap_or(&text)));
+    if found.cut {
+        // Only the end is in view.
+        return !seen.is_empty() && whole.ends_with(&seen);
+    }
+    seen == whole || is_mark_of(&seen, text.trim_end().matches('\n').count(), &text)
 }
 
-fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Answer> {
+/// Whether `seen` is one mark in the place of a text with so many new lines.
+fn is_mark_of(seen: &str, new_lines: usize, text: &str) -> bool {
+    let Some(mark) = seen.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(image) = mark.strip_prefix("Image#") {
+        return number(image) && new_lines == 0;
+    }
+    let Some(mark) = mark.strip_prefix("Pastedtext#") else {
+        return false;
+    };
+    match mark.split_once('+') {
+        None => number(mark) && new_lines == 0,
+        Some((n, lines)) => {
+            let lines = lines.trim_end_matches(char::is_alphabetic).parse();
+            // A new line at the end may count or not.
+            let all = text.matches('\n').count();
+            number(n) && lines.is_ok_and(|n: usize| (new_lines..=all).contains(&n))
+        }
+    }
+}
+
+/// `text` without blanks and without what has no width.
+fn letters(text: &str) -> String {
+    let no_width = |c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}');
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control() && !no_width(*c))
+        .collect()
+}
+
+fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Draft> {
     for (pause, bytes) in steps(&message.text, message.paste, true, now) {
         tab.pause(pause)?;
         tab.write(&bytes)?;
@@ -386,7 +497,7 @@ fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Answ
     if now.screen.scroll_offset > 0 {
         tab.to_bottom();
     }
-    Ok(Answer::Sent(Draft::None))
+    Ok(Draft::None)
 }
 
 /// A tab that is reached without a queue. Each call waits.
@@ -518,8 +629,8 @@ mod tests {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             // The first one was there before.
-            let seen = self.drawn.iter().skip(1);
-            let seen = seen.filter(|(at, _)| *at + self.lag <= self.time).last();
+            let mut seen = self.drawn.iter().skip(1);
+            let seen = seen.rfind(|(at, _)| *at + self.lag <= self.time);
             let claude = &seen.unwrap_or(&self.drawn[0]).1;
             let screen = self.screen.clone().unwrap_or_else(|| claude.screen());
             let (columns, rows) = (self.claude.columns as u16, self.claude.rows as u16);

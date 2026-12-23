@@ -193,7 +193,9 @@ impl FakeClaude {
         };
         let mut lines: Vec<String> = Vec::new();
         for sent in &self.sent {
-            lines.push(format!("❯ SENT<{}>", sent.replace('\n', "|")));
+            // One row each, so that the box stays where it is.
+            let sent = format!("❯ SENT<{}>", sent.replace('\n', "|"));
+            lines.push(sent.chars().take(self.columns - 1).collect());
             // A line in an answer is not the edge of the box.
             lines.push(format!("  {}", "─".repeat(self.columns - 4)));
         }
@@ -254,7 +256,7 @@ impl FakeClaude {
         }
         let skip = lines.len().saturating_sub(self.rows);
         let mut out = format!(
-            "\x1b[?{}\x1b[?2004h\x1b]7501;app={}:state={state}\x07\x1b[?2026h\x1b[?25l\x1b[2J",
+            "\x1b[?{}\x1b[?2004h\x1b]7501;app={}:state={state}\x07\x1b[?2026h\x1b[?25l\x1b[H\x1b[J",
             if self.inline { "1049l" } else { "1049h" },
             self.app
         );

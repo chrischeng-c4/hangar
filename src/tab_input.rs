@@ -415,7 +415,13 @@ impl Shared {
     fn carry_out(&self, change: Change, course: &mut Course) -> (io::Result<()>, bool) {
         let id = self.id;
         let sent = match change {
-            Change::Write(bytes) | Change::Answer(bytes) => self.write(&bytes, course),
+            Change::Write(bytes) => self.write(&bytes, course),
+            Change::Answer(bytes) => {
+                let half = self.half_written.load(Ordering::Acquire);
+                let sent = self.write(&bytes, course);
+                self.half_written.store(half, Ordering::Release);
+                sent
+            }
             Change::Checked { make, done, .. } => {
                 let typed = self.write_checked(make, course);
                 done(matches!(typed, Ok(true)));

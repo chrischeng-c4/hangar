@@ -734,7 +734,12 @@ impl Drop for WindowTransport {
 
 impl SessionTransport for WindowTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
-        self.take_input(bytes.len(), Change::Write(bytes.to_vec()))
+        let status = lock(&self.mirror.state).status.as_ref().map(|s| s.state);
+        let change = match status {
+            Some(crate::terminal::State::Blocked) => Change::Answer(bytes.to_vec()),
+            _ => Change::Write(bytes.to_vec()),
+        };
+        self.take_input(bytes.len(), change)
     }
 
     fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
@@ -745,14 +750,22 @@ impl SessionTransport for WindowTransport {
     fn deliver(&self, message: Message) -> Answer {
         let (reply, answer) = sync_channel(1);
         let size = message.text.len();
-        // Without an answer the message was dropped with the tab.
-        self.take_input(size, Change::Message { message, reply })
-            .ok()
-            .and_then(|()| answer.recv().ok())
-            .unwrap_or(Answer::Not {
-                why: Why::Ended,
-                stashed: false,
-            })
+        let why = |error: io::Error| match error.kind() {
+            io::ErrorKind::WouldBlock => Why::Full,
+            io::ErrorKind::BrokenPipe => Why::Ended,
+            _ => Why::NoAnswer,
+        };
+        let taken = self.take_input(size, Change::Message { message, reply });
+        let answer = taken.map_err(why).and_then(|()| {
+            // Dropped before its turn, with the tab or with rustermd.
+            answer
+                .recv()
+                .map_err(|_| self.takes_input().map_or_else(why, |()| Why::Ended))
+        });
+        answer.unwrap_or_else(|why| Answer::Not {
+            why,
+            stashed: false,
+        })
     }
 
     fn hold_input(&self, until: Hold) {
@@ -1178,13 +1191,8 @@ mod tests {
         drop(go);
         server.shutdown();
 
-        let (server, _client, readers, tab) = attached("lost");
+        let (server, _client, _readers, tab) = attached("lost");
         server.shutdown();
-        let end = Instant::now() + Duration::from_secs(20);
-        while !readers.lost() {
-            assert!(Instant::now() < end, "it is still there");
-            thread::sleep(Duration::from_millis(5));
-        }
         assert_eq!(why(tab.deliver(message("hi".into()))), Why::NoAnswer);
     }
 
