@@ -1437,12 +1437,25 @@ fn workspace_settings_edits_folder_and_name_via_typing_persists_and_preserves_ru
     });
 
     // Quick Tab Picker (⌘⌥T) discovers repos from the updated folder. A thread
-    // read it when the folder changed.
-    window.settle(Duration::from_millis(500));
-    window.press("quick-open-tab");
-    assert!(window.has("quick-tab-picker-dialog"));
-    assert_eq!(window.name("quick-tab-row-1"), "svc-one");
-    escape(&mut window);
+    // reads it after the folder changed. A picker that opens before that keeps
+    // its first rows where they are, so it is opened again until it was read.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        window.press("quick-open-tab");
+        assert!(window.has("quick-tab-picker-dialog"));
+        let read = window.has("quick-tab-row-1") && window.name("quick-tab-row-1") == "svc-one";
+        escape(&mut window);
+        assert!(!window.has("quick-tab-picker-dialog"));
+        if read {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "svc-one is not the second row:\n{}",
+            window.texts()
+        );
+        window.settle(Duration::from_millis(100));
+    }
 
     // Clearing Name on Save falls back to the folder's basename ("beta-group").
     window.press("rename-workspace");
