@@ -97,3 +97,9 @@ A tab whose program reports nothing gets its text as before, and the answer come
 ## Tests
 
 `src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code.
+
+The same code was tried by hand on the real Claude Code 2.1.357 on 2026-12-23, in a test process with its own settings folder and without the API, in both modes of `tui`:
+
+- **Sent alone, and the draft was back:** six lines right behind the letters `ok`, a message with the same number of lines as a pasted draft, one that ends with `\`, one that ends with a part of an `@path`, `!echo hi`, Chinese and Thai text, emoji, a long text at 30 columns, and a draft whose menu was closed. Accents that come in parts were tried in the default mode only.
+- **Not typed, with the reason:** behind a lone `!`, after a `Ctrl+S` of the user and a letter, with an open menu, and at a permission question, with and without a draft. That question was still open afterwards, and after Escape the message was sent.
+- **`/help`** was sent, and `draft` was `unknown`, because its page covers the box.
