@@ -30,6 +30,7 @@ use crate::deliver::{try_now, Answer, Direct, Message};
 use crate::live::SessionId;
 use crate::old_install::{background_job, is_service, MacProcesses, Process, Processes};
 use crate::rush_bridge::TelemetrySnapshot;
+use crate::tab_id;
 use crate::terminal::{
     Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
     ProgramStatus, Prompt, SearchMatch, Size, Snapshot,
@@ -41,6 +42,9 @@ use crate::transport::{
 pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a request without an end of its own looks whether to stop.
 const LOOK_UP: Duration = Duration::from_millis(200);
+/// How long the list of shells may take after the answer to a start was lost.
+/// The thread of the window can be the one that waits.
+const LIST: Duration = Duration::from_secs(2);
 /// The most requests without an end of their own at a time.
 const PATIENT: usize = 24;
 /// The most connections that are kept while no request uses them.
@@ -332,9 +336,17 @@ impl Drop for Turn<'_> {
 }
 
 impl RpcConn {
+    /// How long each read and each write may take. Both halves are one socket,
+    /// so this is for both. macOS refuses it with "Invalid argument" when the
+    /// other end is gone.
+    fn set_limit(&self, limit: Duration) -> io::Result<()> {
+        self.writer.set_read_timeout(Some(limit))?;
+        self.writer.set_write_timeout(Some(limit))
+    }
+
     /// [`Self::call`] without an end of its own: `stop` is asked now and then,
     /// with whether all of the request is sent. Before that, `rustermd` does
-    /// not carry it out.
+    /// not carry it out. The limit of the connection is [`LOOK_UP`].
     fn call_patiently(
         &mut self,
         req: &DaemonRequest,
@@ -343,9 +355,6 @@ impl RpcConn {
         let mut payload = serde_json::to_vec(req)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         payload.push(b'\n');
-        // Both halves are one socket, so this is for reading too.
-        self.writer.set_read_timeout(Some(LOOK_UP))?;
-        self.writer.set_write_timeout(Some(LOOK_UP))?;
         let mut go_on = |err: io::Error, sent: bool| match err.kind() {
             io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
                 if stop(sent) {
@@ -373,8 +382,6 @@ impl RpcConn {
                 Err(err) => go_on(err, true)?,
             }
         }
-        self.writer.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
-        self.writer.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         serde_json::from_slice(&line).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
@@ -670,14 +677,66 @@ impl DaemonClient {
         }
     }
 
+    /// [`Self::spawn_until`] with the time limit of other requests.
     pub fn spawn_session(&self, request: SpawnSessionRequest) -> io::Result<SessionInfo> {
-        match self.request(DaemonRequest::SpawnSession { request })? {
+        let end = Instant::now() + CLIENT_IO_TIMEOUT;
+        self.spawn_until(request, &mut || Instant::now() >= end)
+    }
+
+    /// Starts the shell of a tab, and waits for it until `stop` says so. A
+    /// request that may have arrived is not sent again: a second shell would
+    /// run without a tab. When its answer is lost, the shell is looked up by
+    /// the id of its tab, and only a shell that is not there is asked for once
+    /// more.
+    pub fn spawn_until(
+        &self,
+        mut request: SpawnSessionRequest,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<SessionInfo> {
+        let env = &mut request.options.env;
+        let named = env.iter().rev().find(|(key, _)| key == tab_id::VARIABLE);
+        let tab = named.and_then(|(_, id)| tab_id::normalized(id));
+        let tab = tab.unwrap_or_else(|| {
+            let id = tab_id::new();
+            env.push((tab_id::VARIABLE.to_owned(), id.clone()));
+            id
+        });
+        let request = DaemonRequest::SpawnSession { request };
+        let mut ask = || match self.ask_patiently(&request, &mut |_| stop())? {
             DaemonResponse::SessionSpawned { session } => Ok(session),
-            DaemonResponse::Error { message } => Err(io::Error::other(message)),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected spawn response: {other:?}"),
             )),
+        };
+        let mut lost = false;
+        loop {
+            let error = match ask() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    concat!(crate::names::daemon!(), " did not answer in time"),
+                ),
+                Err(error) if crate::window_transport::daemon_gone(&error) => io::Error::new(
+                    error.kind(),
+                    format!("the connection to {DAEMON} ended: {error}"),
+                ),
+                answer => return answer,
+            };
+            // The others are as old as the one that failed.
+            self.idle().clear();
+            // A connection that ended has ended at the other side too, so a
+            // shell that rustermd was asked for is in the list by now.
+            let Ok(status) = self.status_within(LIST) else {
+                return Err(error);
+            };
+            let of_tab = |s: &SessionInfo| s.tab_id.as_deref() == Some(&*tab) && s.exit.is_none();
+            if let Some(session) = status.sessions.into_iter().rev().find(of_tab) {
+                return Ok(session);
+            }
+            if lost || error.kind() == io::ErrorKind::TimedOut {
+                return Err(error);
+            }
+            lost = true;
         }
     }
 
@@ -693,8 +752,9 @@ impl DaemonClient {
     }
 
     /// Asks once and waits however long it takes, until `stop` says so. That
-    /// hears whether the request is sent. It is not sent again, whatever happens. At most [`PATIENT`] of these are
-    /// on their way: each has a connection, and the app may have few files.
+    /// hears whether the request is sent. It is not sent again, whatever happens.
+    /// At most [`PATIENT`] of these are on their way: each has a connection,
+    /// and the app may have few files.
     pub(crate) fn ask_patiently(
         &self,
         req: &DaemonRequest,
@@ -702,16 +762,45 @@ impl DaemonClient {
     ) -> io::Result<DaemonResponse> {
         note_request(req);
         let _turn = self.turn(stop)?;
-        let idle = self.idle().pop();
-        let mut conn = match idle {
-            Some(conn) => conn,
-            None => RpcConn::connect(&self.socket_path)?,
-        };
+        let mut conn = self.patient_conn()?;
         let resp = conn.call_patiently(req, stop)?;
-        self.keep(conn);
+        // The answer counts, whatever becomes of its connection.
+        if conn.set_limit(CLIENT_IO_TIMEOUT).is_ok() {
+            self.keep(conn);
+        }
         match resp {
             DaemonResponse::Error { message } => Err(io::Error::other(message)),
             resp => Ok(resp),
+        }
+    }
+
+    /// A connection for [`RpcConn::call_patiently`]. An idle one whose other
+    /// end is gone is dropped: nothing was sent on it.
+    fn patient_conn(&self) -> io::Result<RpcConn> {
+        loop {
+            let idle = self.idle().pop();
+            let Some(conn) = idle else {
+                break;
+            };
+            if conn.set_limit(LOOK_UP).is_ok() {
+                return Ok(conn);
+            }
+        }
+        let conn = RpcConn::connect(&self.socket_path)?;
+        conn.set_limit(LOOK_UP)
+            .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
+        Ok(conn)
+    }
+
+    /// Asks for the status once, on a connection of its own, and waits at most
+    /// `limit` for it.
+    fn status_within(&self, limit: Duration) -> io::Result<DaemonStatus> {
+        note_request(&DaemonRequest::Status);
+        let mut conn = RpcConn::connect(&self.socket_path)?;
+        conn.set_limit(limit)?;
+        match conn.call(&DaemonRequest::Status)? {
+            DaemonResponse::Status(status) => Ok(status),
+            _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
 
