@@ -1,0 +1,324 @@
+//! What the user presses while `rustermd` or the disk is late, and that starts
+//! no shell (#174, `docs/window-and-rustermd.md`, "Small waits").
+
+mod support;
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use rusterm::daemon_client::requests_of_this_thread;
+use rusterm::discover::looks_of_this_thread;
+use serde_json::{json, Value};
+use support::slow_app::{wait, App};
+use support::slow_daemon::Cut;
+use support::PATIENCE;
+use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
+
+const LATE: Duration = Duration::from_secs(2);
+const SWITCHES: [&str; 4] = [
+    "telemetry_set_open",
+    "telemetry_set_gate",
+    "telemetry_set_debug",
+    "telemetry_reset",
+];
+const WORK: &str = "cccccccccccccccccccccccccccccccc";
+
+fn has(harness: &Harness, id: &str) -> bool {
+    harness.runtime().dom().by_id(id).is_some()
+}
+
+fn press(app: &mut App, id: &str) {
+    assert!(has(&app.harness, id), "no {id}");
+    let start = Instant::now();
+    app.harness.runtime_mut().activate(id).expect("a press");
+    app.harness.draw();
+    app.harness.draw();
+    let took = start.elapsed();
+    assert!(took < LATE / 2, "{id} waited: {took:?}");
+}
+
+fn says(harness: &Harness, text: &str) -> bool {
+    let dom = harness.runtime().dom();
+    let mut all = dom.iter().filter_map(|(_, node)| node.text_value());
+    all.any(|value| value.contains(text))
+}
+
+/// The switches that `rustermd` was asked for, in their order.
+fn switches(app: &App) -> Vec<String> {
+    let mut all = app.daemon.order();
+    all.retain(|op| SWITCHES.contains(&&**op));
+    all
+}
+
+fn wait_for_switches(app: &mut App, want: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    while switches(app).len() < want {
+        assert!(Instant::now() < deadline, "{:?}", switches(app));
+        app.serve(Duration::from_millis(20));
+    }
+}
+
+fn limit(app: &App) -> Value {
+    app.daemon.last("telemetry_set_gate").expect("a gate")["limit"].clone()
+}
+
+/// The window with the button of the telemetry panel.
+fn telemetry(tag: &str) -> App {
+    let mut app = App::open(tag);
+    // The Inspector needs room.
+    app.harness.resize(1500., 900.);
+    app.harness.draw();
+    press(&mut app, "inspector-toggle-btn");
+    wait(&mut app.harness, "the button", |h| has(h, "sys-capsule"));
+    app.settle();
+    app
+}
+
+#[test]
+fn the_telemetry_switches_do_not_wait_and_stay_in_order() {
+    let mut app = telemetry("switches");
+    app.daemon.hold(&SWITCHES, LATE);
+    press(&mut app, "sys-capsule");
+    assert!(has(&app.harness, "telemetry-panel"));
+    // On its way, so the next ones wait behind it.
+    wait_for_switches(&mut app, 1);
+    for id in ["gate-inc", "gate-inc", "telemetry-reset", "gate-inc"] {
+        press(&mut app, id);
+    }
+    press(&mut app, "telemetry-close");
+    assert!(!has(&app.harness, "telemetry-panel"));
+    app.daemon.release();
+    wait_for_switches(&mut app, 4);
+    app.serve(Duration::from_millis(300));
+    // Only the newest of two values, and the reset in its place.
+    let all = [
+        "telemetry_set_open",
+        "telemetry_reset",
+        "telemetry_set_gate",
+        "telemetry_set_open",
+    ];
+    assert_eq!(switches(&app), all);
+    let last = app.daemon.last("telemetry_set_open").unwrap();
+    assert_eq!(last["open"], false);
+    let mine = requests_of_this_thread();
+    let waited = mine.iter().find(|op| SWITCHES.contains(&&***op));
+    assert_eq!(waited, None);
+}
+
+#[test]
+fn a_quit_sends_the_last_switch() {
+    let mut app = telemetry("quit-switch");
+    press(&mut app, "sys-capsule");
+    press(&mut app, "gate-inc");
+    wait_for_switches(&mut app, 2);
+    app.settle();
+    let before = limit(&app).as_u64().unwrap();
+    let late = Duration::from_millis(300);
+    app.daemon.hold(&["telemetry_set_gate"], late);
+    press(&mut app, "gate-inc");
+    let runtime = app.harness.runtime_mut();
+    assert!(!runtime.request_close().expect("a question"));
+    app.harness.draw();
+    let runtime = app.harness.runtime_mut();
+    runtime.activate("quit-detach").expect("a press");
+    assert_eq!(limit(&app), before + 1);
+}
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(tag: &str) -> Self {
+        let name = format!("rt-small-{tag}-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(fs::canonicalize(path).unwrap())
+    }
+
+    fn repo(&self, name: &str) -> PathBuf {
+        let repo = self.0.join(name);
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        repo
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The window asks whether the profile "Work" shall be removed.
+fn removing(tag: &str, folder: &Folder) -> App {
+    let file = folder.0.join("workspaces.json");
+    let tab = json!({"folder": folder.0});
+    let home = json!([{"name": "home", "folder": null, "selected": 0, "tabs": [tab]}]);
+    let saved = json!({
+        "version": 2, "selected": 0, "profile_index": 0, "workspaces": home,
+        "inactive": [{
+            "profile": {"id": WORK, "name": "Work", "source": "oauth", "configured": true},
+            "selected": 0, "workspaces": [],
+        }],
+    });
+    fs::write(&file, saved.to_string()).unwrap();
+    let mut app = App::keeping(tag, Clipboard::memory(), Some(file), |_| {});
+    app.call("profile.select", json!({"profile": "Work"}));
+    app.settle();
+    for id in ["profile-menu-button", "profile-manage", "profile-remove"] {
+        press(&mut app, id);
+    }
+    app
+}
+
+fn profiles(app: &mut App) -> Vec<String> {
+    let list = app.ask("profile.list");
+    let all = list["profiles"].as_array().expect("profiles").iter();
+    all.map(|p| p["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn asked(app: &mut App) {
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("pipeline", None) == 0 {
+        assert!(Instant::now() < deadline, "rustermd was not asked");
+        app.serve(Duration::from_millis(5));
+    }
+}
+
+fn removed(app: &mut App) {
+    wait(&mut app.harness, "the removal", |h| {
+        !has(h, "profile-confirm")
+    });
+    assert_eq!(profiles(app), ["Default"]);
+}
+
+#[test]
+fn a_profile_is_removed_when_the_answer_is_there_and_not_before() {
+    let folder = Folder::new("remove");
+    let mut app = removing("remove", &folder);
+    app.daemon.hold(&["pipeline"], LATE);
+    press(&mut app, "profile-confirm");
+    asked(&mut app);
+    assert_eq!(profiles(&mut app), ["Default", "Work"]);
+    // Again, while the answer is on its way.
+    press(&mut app, "profile-confirm");
+    app.serve(Duration::from_millis(100));
+    assert_eq!(profiles(&mut app), ["Default", "Work"]);
+    removed(&mut app);
+    assert_eq!(app.ask("profile.current")["name"], "Default");
+    assert_eq!(app.daemon.asked("pipeline", None), 1);
+    let mine = requests_of_this_thread();
+    assert!(!mine.contains(&"pipeline".to_owned()));
+}
+
+#[test]
+fn cancel_takes_the_removal_of_a_profile_back() {
+    let folder = Folder::new("cancel");
+    let mut app = removing("cancel", &folder);
+    app.daemon.hold(&["pipeline"], LATE);
+    press(&mut app, "profile-confirm");
+    asked(&mut app);
+    press(&mut app, "profile-close");
+    // The question again, which nobody has answered yet.
+    press(&mut app, "profile-remove");
+    app.daemon.release();
+    app.serve(Duration::from_secs(1));
+    assert_eq!(profiles(&mut app), ["Default", "Work"]);
+    assert!(has(&app.harness, "profile-confirm"));
+    press(&mut app, "profile-confirm");
+    removed(&mut app);
+}
+
+#[test]
+fn a_profile_that_got_a_tab_meanwhile_is_not_removed() {
+    let folder = Folder::new("used");
+    let mut app = removing("used", &folder);
+    app.daemon.hold(&["pipeline"], LATE);
+    press(&mut app, "profile-confirm");
+    asked(&mut app);
+    let params = json!({"name": "late", "folder": folder.0, "select": false});
+    app.call("workspace.create", params);
+    app.daemon.release();
+    wait(&mut app.harness, "the reason", |h| {
+        says(h, "Close active workspaces")
+    });
+    assert_eq!(profiles(&mut app), ["Default", "Work"]);
+    let running = app.direct.status().expect("status").sessions;
+    assert!(running.iter().all(|tab| tab.exit.is_none()));
+    assert_eq!(running.len(), 2);
+}
+
+#[test]
+fn without_an_answer_no_profile_is_removed() {
+    let folder = Folder::new("lost");
+    let mut app = removing("lost", &folder);
+    app.daemon.cut("pipeline", Cut::Before);
+    press(&mut app, "profile-confirm");
+    asked(&mut app);
+    app.serve(Duration::from_secs(1));
+    assert_eq!(profiles(&mut app), ["Default", "Work"]);
+    assert!(has(&app.harness, "profile-confirm"));
+    // It can be tried again.
+    press(&mut app, "profile-confirm");
+    removed(&mut app);
+}
+
+#[test]
+fn the_window_reads_no_folder_for_a_workspace_command() {
+    let folder = Folder::new("kind");
+    let repo = folder.repo("one");
+    let mut app = App::open("kind");
+    let params = json!({"name": "one", "folder": repo, "select": false});
+    let made = app.call("workspace.create", params);
+    assert_eq!(made["kind"], "repo");
+    app.settle();
+    let before = looks_of_this_thread();
+    for (method, params) in [
+        ("workspace.select", json!({"workspace": "one"})),
+        ("workspace.pin", json!({"workspace": "one", "pinned": true})),
+        (
+            "workspace.update",
+            json!({"workspace": "one", "name": "two"}),
+        ),
+        ("workspace.move", json!({"workspace": "two", "index": 0})),
+    ] {
+        assert_eq!(app.call(method, params)["kind"], "repo", "{method}");
+    }
+    for (method, params) in [
+        ("workspace.list", json!({})),
+        ("workspace.sort", json!({"order": "name"})),
+    ] {
+        let list = app.call(method, params);
+        let all = list["workspaces"].as_array().expect("a list");
+        let kind = |name: &str| {
+            let of = all.iter().find(|ws| ws["name"] == name);
+            of.expect("the workspace")["kind"].clone()
+        };
+        assert_eq!(kind("home"), "folder", "{method}");
+        assert_eq!(kind("two"), "repo", "{method}");
+    }
+    assert_eq!(looks_of_this_thread(), before);
+}
+
+#[test]
+fn the_settings_say_where_a_worktree_goes_without_a_look_from_the_window() {
+    let folder = Folder::new("settings");
+    let repo = folder.repo("shop/main");
+    let mut app = App::open("settings");
+    app.call("workspace.create", json!({"name": "one", "folder": repo}));
+    app.settle();
+    let before = looks_of_this_thread();
+    press(&mut app, "rename-workspace");
+    wait(&mut app.harness, "the path", |h| says(h, "New worktree: "));
+    for (choice, place) in [
+        ("ws-grouped", "New worktree: shop/main-wt/<name>"),
+        ("ws-alongside", "New worktree: shop/<name>"),
+    ] {
+        press(&mut app, choice);
+        assert!(says(&app.harness, place), "{choice}");
+    }
+    assert_eq!(looks_of_this_thread(), before);
+}

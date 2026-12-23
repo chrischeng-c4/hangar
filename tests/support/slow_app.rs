@@ -50,6 +50,16 @@ impl App {
 
     /// `before` finds the `rustermd` that the window is going to attach to.
     pub fn with(tag: &str, clipboard: Clipboard, before: impl FnOnce(&DaemonClient)) -> Self {
+        Self::keeping(tag, clipboard, None, before)
+    }
+
+    /// The tabs are kept in `file`.
+    pub fn keeping(
+        tag: &str,
+        clipboard: Clipboard,
+        file: Option<PathBuf>,
+        before: impl FnOnce(&DaemonClient),
+    ) -> Self {
         let daemon = SlowDaemon::start(tag);
         before(&DaemonClient::connect(&daemon.direct).expect("connect"));
         let control = daemon.socket.with_extension("ctl");
@@ -64,7 +74,7 @@ impl App {
                     })
                 },
                 clipboard,
-                None,
+                file,
                 Arc::new(rusterm::notify::NoopNotifier),
                 path,
                 Some(ctl),
