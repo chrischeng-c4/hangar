@@ -140,11 +140,14 @@ impl Drop for Sessions {
     }
 }
 
-/// A `rustermd` that is gone needs neither the layout nor the switches.
-fn tell(client: &DaemonClient, value: &DaemonRequest) {
+const TABS: &str = "the state of the tabs is not in";
+
+/// A `rustermd` that is gone needs neither the layout nor the switches. `lost`
+/// begins the line that says why another one did not get it.
+fn tell(client: &DaemonClient, value: &DaemonRequest, lost: &str) {
     if let Err(error) = client.tell(value) {
         if !crate::window_transport::daemon_gone(&error) {
-            eprintln!("{CLI}: the state of the tabs is not in {DAEMON}: {error}");
+            eprintln!("{CLI}: {lost} {DAEMON}: {error}");
         }
     }
 }
@@ -152,30 +155,32 @@ fn tell(client: &DaemonClient, value: &DaemonRequest) {
 /// The switches of the telemetry panel, for a thread that sends them in the
 /// order in which they were made.
 struct Switches {
-    waiting: Arc<Mutex<Vec<DaemonRequest>>>,
+    waiting: Arc<Mutex<Vec<(u64, DaemonRequest)>>>,
     worker: Newest<()>,
 }
 
 impl Switches {
-    fn new(client: Arc<DaemonClient>) -> Self {
-        let waiting: Arc<Mutex<Vec<DaemonRequest>>> = Arc::default();
+    /// Each one is answered with [`Answer::Switched`].
+    fn new(client: Arc<DaemonClient>, answered: Sender<Answer>) -> Self {
+        let waiting: Arc<Mutex<Vec<(u64, DaemonRequest)>>> = Arc::default();
         let all = Arc::clone(&waiting);
         let worker = Newest::new(move |()| loop {
             let mut waiting = lock(&all);
             if waiting.is_empty() {
                 return;
             }
-            let next = waiting.remove(0);
+            let (number, next) = waiting.remove(0);
             drop(waiting);
-            tell(&client, &next);
+            tell(&client, &next, "a telemetry switch did not reach");
+            answered.send(Answer::Switched(number));
         });
         Self { waiting, worker }
     }
 
-    fn ask(&self, switch: DaemonRequest) {
+    fn ask(&self, number: u64, switch: DaemonRequest) {
         let mut waiting = lock(&self.waiting);
-        waiting.retain(|old| !replaces(&switch, old));
-        waiting.push(switch);
+        waiting.retain(|(_, old)| !replaces(&switch, old));
+        waiting.push((number, switch));
         drop(waiting);
         self.worker.ask(());
     }
@@ -252,6 +257,7 @@ pub(crate) struct Sessions {
     lists: Newest<ListQuery>,
     checks: Newest,
     checkouts: Newest<PathBuf>,
+    last_switch: Cell<u64>,
     answered: Sender<Answer>,
     pick_folder_fn: FolderPicker,
     /// Guards against opening two native Finder choosers on double-click.
@@ -417,19 +423,20 @@ impl Sessions {
             .ok()?;
             let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
             Some(DaemonRuntime {
-                switches: Switches::new(Arc::clone(&client)),
+                switches: Switches::new(Arc::clone(&client), answered.clone()),
                 client,
                 readers,
                 _subscription: sub,
                 daemon_pid,
                 layouts: Newest::new(move |layout| {
-                    tell(&layout_client, &DaemonRequest::SaveLayout { layout });
+                    tell(&layout_client, &DaemonRequest::SaveLayout { layout }, TABS);
                 }),
                 nudges: Newest::new(move |(global, sessions)| {
                     let global = Some(global);
                     tell(
                         &nudge_client,
                         &DaemonRequest::SetAutoNudge { global, sessions },
+                        TABS,
                     );
                 }),
             })
@@ -473,6 +480,7 @@ impl Sessions {
             lists,
             checks,
             checkouts,
+            last_switch: Cell::new(0),
             answered,
             pick_folder_fn: default_folder_picker(),
             picking: Arc::new(AtomicBool::new(false)),
@@ -1170,7 +1178,7 @@ impl Sessions {
         if let Some(daemon) = &self.daemon {
             daemon
                 .switches
-                .ask(DaemonRequest::TelemetrySetOpen { open });
+                .ask(self.next_switch(), DaemonRequest::TelemetrySetOpen { open });
         } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.set_panel_open(open);
         }
@@ -1225,30 +1233,48 @@ impl Sessions {
             .unwrap_or_default()
     }
 
-    pub fn set_gate(&self, limit: usize) {
-        if let Some(daemon) = &self.daemon {
-            daemon
-                .switches
-                .ask(DaemonRequest::TelemetrySetGate { limit });
-        } else if let Some(bridge) = self.rush.borrow().as_ref() {
-            bridge.set_gate(limit);
-        }
+    fn next_switch(&self) -> u64 {
+        self.last_switch.set(self.last_switch.get() + 1);
+        self.last_switch.get()
     }
 
-    pub fn set_debug(&self, session_id: &str, enabled: bool) {
+    /// The answer comes as [`Answer::Switched`] with the number.
+    pub fn set_gate(&self, limit: usize) -> u64 {
+        let number = self.next_switch();
         if let Some(daemon) = &self.daemon {
-            daemon.switches.ask(DaemonRequest::TelemetrySetDebug {
+            let switch = DaemonRequest::TelemetrySetGate { limit };
+            daemon.switches.ask(number, switch);
+            return number;
+        }
+        if let Some(bridge) = self.rush.borrow().as_ref() {
+            bridge.set_gate(limit);
+        }
+        self.answered.send(Answer::Switched(number));
+        number
+    }
+
+    /// As [`Self::set_gate`].
+    pub fn set_debug(&self, session_id: &str, enabled: bool) -> u64 {
+        let number = self.next_switch();
+        if let Some(daemon) = &self.daemon {
+            let switch = DaemonRequest::TelemetrySetDebug {
                 session_id: session_id.to_owned(),
                 enabled,
-            });
-        } else if let Some(bridge) = self.rush.borrow().as_ref() {
+            };
+            daemon.switches.ask(number, switch);
+            return number;
+        }
+        if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.set_debug(session_id, enabled);
         }
+        self.answered.send(Answer::Switched(number));
+        number
     }
 
     pub fn reset_stats(&self) {
         if let Some(daemon) = &self.daemon {
-            daemon.switches.ask(DaemonRequest::TelemetryReset);
+            let number = self.next_switch();
+            daemon.switches.ask(number, DaemonRequest::TelemetryReset);
         } else if let Some(bridge) = self.rush.borrow().as_ref() {
             bridge.reset_stats();
         }

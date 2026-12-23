@@ -102,6 +102,7 @@ pub mod transport;
 mod tty;
 mod view;
 mod wake;
+mod wanted;
 pub mod window_args;
 mod window_transport;
 pub mod worktree_diff;
@@ -223,6 +224,7 @@ impl AutoNudgeSource {
 use sys_metrics::SystemMetrics;
 use terminal::{default_shell, BlockKind, ExitStatus, ProgramStatus, SpawnOptions, State};
 use transport::SessionTransport;
+use wanted::Switch;
 
 /// Minimum allowed terminal font size in logical pixels.
 pub const FONT_SIZE_MIN: f32 = 9.0;
@@ -1182,6 +1184,7 @@ pub struct Rusterm {
     picker: Option<picker::Picker>,
     /// Latest snapshot from `rush --daemon` (or sample data in `--sample`).
     pub telemetry: Option<TelemetrySnapshot>,
+    wanted: wanted::Wanted,
     /// Latest native macOS host + per-session resource snapshot.
     pub sys_metrics: Option<SystemMetrics>,
     /// Whether the Telemetry & Gate Control panel is open.
@@ -1283,6 +1286,7 @@ impl Rusterm {
             activity_clock: 0,
             picker: None,
             telemetry: None,
+            wanted: Default::default(),
             sys_metrics: None,
             history_minutes: 30,
             history: serde_json::Value::Null,
@@ -3708,9 +3712,10 @@ fn window(
             redraws::arrived("answer");
             take_answer((state, set_state), &asked, answer)
         });
-        cx.receive(telemetry_rx, move |snapshot| {
+        cx.receive(telemetry_rx, move |mut snapshot| {
             redraws::arrived("telemetry");
             set_state.update(|rusterm| {
+                rusterm.wanted.correct(&mut snapshot);
                 rusterm.telemetry = Some(snapshot);
             });
         });
@@ -4345,6 +4350,7 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
             let ui = Some(Rc::clone(sessions));
             profile_view::idle_answered((state, set_state), &ui, number, idle);
         }
+        Answer::Switched(number) => set_state.update(|rusterm| rusterm.wanted.answered(number)),
         Answer::Picked(path) => {
             if state.with(|rusterm| rusterm.form.is_some()) {
                 let formatted = sessions.shown_folder(&path);
@@ -5469,7 +5475,8 @@ fn adjust_gate((_, set_state): Shared, ui: &Ui, delta: i32) -> Action {
             next_limit = Some(updated);
         });
         if let (Some(sessions), Some(limit)) = (&ui, next_limit) {
-            sessions.set_gate(limit);
+            let number = sessions.set_gate(limit);
+            set_state.update(|h| h.wanted.add(number, Switch::Gate(limit)));
         }
     })
 }
@@ -5481,21 +5488,13 @@ fn toggle_debug_trace((_, set_state): Shared, ui: &Ui, session_id: String) -> Ac
         let mut next_enabled = false;
         set_state.update(|rusterm| {
             let snap = rusterm.telemetry.get_or_insert_with(Default::default);
-            if let Some(entry) = snap.sessions.iter_mut().find(|s| s.id == session_id) {
-                entry.debug_trace = !entry.debug_trace;
-                next_enabled = entry.debug_trace;
-            } else {
-                next_enabled = true;
-                snap.sessions.push(rush_bridge::SessionTelemetry {
-                    id: session_id.clone(),
-                    active_cmds: 0,
-                    total_calls: 0,
-                    debug_trace: true,
-                });
-            }
+            next_enabled = !snap.debug_trace_for(&session_id);
+            Switch::Debug(session_id.clone(), next_enabled).put_into(snap);
         });
         if let Some(sessions) = &ui {
-            sessions.set_debug(&session_id, next_enabled);
+            let number = sessions.set_debug(&session_id, next_enabled);
+            let switch = Switch::Debug(session_id.clone(), next_enabled);
+            set_state.update(|h| h.wanted.add(number, switch));
         }
     })
 }

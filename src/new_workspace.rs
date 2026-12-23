@@ -139,6 +139,9 @@ pub(crate) enum Answer {
     },
     /// Whether a profile may be removed, for the question with this number.
     ProfileIdle(u64, Result<(), String>),
+    /// The switch of the telemetry panel with this number has arrived, or was
+    /// given up.
+    Switched(u64),
 }
 
 /// The stable DOM ID of the Folder text field in the "New workspace" dialog.
