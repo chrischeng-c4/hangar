@@ -59,7 +59,7 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
     // terminal or this connection cancels the request.
     if method != "tty.run" {
         stream
-            .set_read_timeout(Some(IO_TIMEOUT))
+            .set_read_timeout(Some(crate::control::ANSWER_TIMEOUT))
             .map_err(|err| format!("Failed to configure socket read timeout: {err}"))?;
     }
     stream
