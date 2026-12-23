@@ -161,6 +161,29 @@ A tab that the window runs and a tab of `rustermd` behave the same.
   - Both `terminal-input` and `terminal-screen` opt into Surface's `translate_command_keys()`. When the IME reports a non-ASCII or unidentified key, macOS supplies the matching key from the last ASCII-capable layout.
   - `Live::key` handles `⌘C` and `⌘V` once. Copy uses the grid selection and paste respects the terminal's bracketed paste mode. Search and dialog fields retain their editor actions. During active composition, the IME owns the keys.
 
+### Text being composed (#225, approved, not built)
+
+Artboard, approved by the owner on 2026-12-23: [start, middle, covered text, end of line, after Enter](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-ime-composition).
+
+The look was approved as drawn. Today `Live::input_view` draws the composed text in a hidden field over the grid, as running text with a transparent caret. Instead, Rusterm draws it in the grid:
+
+- **Cells** are those of the terminal (`unicode-width`): a Chinese character or a Zhuyin symbol (U+3105–U+312F) takes two, a Latin letter or a space one, and a tone mark `ˊ ˇ ˋ ˙` one.
+- **Look**: the composed cells are opaque, with the terminal foreground and a thin underline. The part that the input method names with a range has the selection colour behind it and a thick underline in the cursor colour.
+- **Cursor**: the cursor of the terminal, with the shape that the program set, at the place that the input method names, or at the start of the range when it names one. The program's cursor is hidden meanwhile.
+- **Covered text**: the composition covers what the program drew under it. Nothing is moved or sent.
+- **End of line**: it wraps to the next row from the left edge. A wide character that does not fit leaves the last cell blank. When it would pass the last row, the whole block is drawn higher by the rows that are missing.
+- **Candidate window**: macOS draws it, at the start of the part that is changing.
+- **Confirm, cancel, change of tab**: only the confirmed text is sent. Cancel or a change of tab leaves nothing.
+
+Limit: the characters stay in place after Enter when the program echoes them where its cursor is. A program that lays out its own input box can wrap a long line at another place.
+
+**Needed from Surface first** (read on 2026-12-23 in revision `905d876`, which Rusterm uses, and in `main` at `7b92e41`):
+
+- The data exists and its types are public: `Runtime::editor(id)` gives `TextEditor`, and `TextEditor::composition()` gives the text and the selected byte range.
+- An application cannot reach it. No method of the `Application` trait receives the `Runtime`, `View` has no handler for a composition (`on_input` is for confirmed text), and `InputSnapshot` has neither the composed text nor its range.
+- Wanted: a handler on a text input, for example `View::on_composition(|Option<Composition>| message)`, called when the composed text or its selection changes and with `None` when it ends.
+- Surface draws its underline under the composed text in the foreground colour of the field, so a field with a transparent foreground hides both. The candidate window follows the caret of the field, whose running text does not use the cells of the grid: check by hand that it is close enough.
+
 ### Claude Code `! <long shell>` Smart Paste (`paste_for_app` / `unwrap_bang_command`)
 
 When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
