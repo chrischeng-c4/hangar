@@ -435,7 +435,6 @@ impl Sessions {
         }
     }
 
-    /// Takes any pending Auto-Ask notice pushed by `rustermd` for `id`.
     /// The tabs whose report changed only in what the window does not show of a
     /// hidden tab. It was not woken for them.
     pub(crate) fn take_details(&self) -> Vec<SessionId> {
@@ -443,6 +442,7 @@ impl Sessions {
         daemon.map_or_else(Vec::new, |daemon| daemon.readers.take_details())
     }
 
+    /// Takes any pending Auto-Ask notice pushed by `rustermd` for `id`.
     pub fn take_auto_nudge_notice(&self, id: SessionId) -> Option<AutoNudgeNotice> {
         self.auto_nudge_notices.lock().ok()?.remove(&id)
     }

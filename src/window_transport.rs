@@ -154,9 +154,10 @@ impl Mirror {
             };
         }
         let pid = reply.pid.or(state.pid);
-        let moved = std::mem::replace(&mut *lock(&self.folder), reply.folder.clone())
-            != reply.folder
-            || std::mem::replace(&mut *lock(&self.branch), reply.branch.clone()) != reply.branch;
+        // Both are stored, whatever the first comparison says.
+        let folder = std::mem::replace(&mut *lock(&self.folder), reply.folder.clone());
+        let branch = std::mem::replace(&mut *lock(&self.branch), reply.branch.clone());
+        let moved = (folder, branch) != (reply.folder, reply.branch);
         let news = if moved
             || (state.exit, state.pid) != (reply.exit, pid)
             || outline(state.status.as_ref()) != outline(reply.status.as_ref())
@@ -203,7 +204,7 @@ struct Entry {
     /// A question for its state alone, or for its screen, is on its way.
     state_asked: bool,
     screen_asked: bool,
-    /// The window was told of an answer.
+    /// The window was told of an answer, since `rustermd` is there.
     told: bool,
     /// The window has not heard of its newest [`News::Details`].
     details: bool,
@@ -277,6 +278,14 @@ impl Shared {
 }
 
 impl Shared {
+    /// The window hears of the next answer for the tab, also of an equal one.
+    fn mark_untold(&self, id: SessionId) {
+        if let Some(tab) = lock(&self.work).tabs.get_mut(&id) {
+            tab.told = false;
+        }
+        self.mark(id);
+    }
+
     fn mark_all(&self) {
         for tab in lock(&self.work).tabs.values_mut() {
             (tab.state_due, tab.screen_due) = (true, true);
@@ -543,7 +552,8 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, tell: &Tell) {
             Ok(())
         });
         let gone = answer.as_ref().is_err_and(daemon_gone);
-        let mut wakes = shared.lost.swap(gone, Ordering::AcqRel) != gone;
+        let turned = shared.lost.swap(gone, Ordering::AcqRel) != gone;
+        let mut wakes = turned;
         // The last change is never skipped, whatever kept the answer away.
         // Only an answer that says no is one, as for a tab that is closed.
         let again = answer.as_ref().is_err_and(|error| !said_no(error))
@@ -554,6 +564,9 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, tell: &Tell) {
         let mut work = lock(&shared.work);
         if work.stop {
             return;
+        }
+        if turned && !gone {
+            work.tabs.values_mut().for_each(|tab| tab.told = false);
         }
         let mut waits = false;
         // Not there: the tab was closed in the meantime.
@@ -852,7 +865,10 @@ impl SessionTransport for WindowTransport {
         let asked = self.readers.shared.asked.fetch_add(1, Ordering::AcqRel) + 1;
         let turn = self.mirror.quiet_turn();
         let reply = self.client.program_status(self.id)?;
-        self.mirror.take_state(asked, turn, reply);
+        if self.mirror.take_state(asked, turn, reply) != News::Nothing {
+            // The reader will find nothing new in it.
+            self.readers.shared.mark_untold(self.id);
+        }
         Ok(())
     }
 
