@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use rusterm::Launch;
 use serde_json::{json, Value};
+use support::fake_claude::FakeClaude;
 use support::sh;
 use support::slow_daemon::SlowDaemon;
-use surface_app::{Key, KeyPress, Modifiers};
+use surface_app::{Event, Key, KeyPress, Modifiers};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -161,9 +162,20 @@ impl Desk {
             printf '\033]133;C\007'
             echo "$line" >> "$D/typed.$T"
             while [ -e "$D/hold" ]; do sleep 0.2; done
+            if [ -e "$D/app" ]; then
+                stty raw -echo
+                SENT="$D/sent.$T" '{}' --exact stand_in --ignored --nocapture
+                # It has ended, and the shell shows its prompt again.
+                stty sane
+                stty -icanon -echo
+                printf '\033[?1049l\r\n\033]133;A\007$ \033]133;B\007\033[?2004h'
+                while read line; do echo "$line" >> "$D/typed.$T"; done
+                exit
+            fi
             printf '\033]7501;state=idle:app=claude-code\033\\'
             while read line; do echo "$line" >> "$D/typed.$T"; done"#,
-            self.dir.display()
+            self.dir.display(),
+            std::env::current_exe().unwrap().display()
         )
     }
 
@@ -193,6 +205,68 @@ impl Desk {
 
     fn window(&mut self) -> &mut Harness {
         self.window.as_mut().unwrap()
+    }
+
+    /// The stand-ins have an input box, as Claude Code has.
+    fn with_input_box(self) -> Self {
+        std::fs::write(self.dir.join("app"), "").unwrap();
+        self
+    }
+
+    /// What was submitted in the input box of the tab `n`.
+    fn sent(&self, n: usize) -> String {
+        std::fs::read_to_string(self.dir.join(format!("sent.{}", tab_id(n)))).unwrap_or_default()
+    }
+
+    /// Whether the stand-in has drawn its screen.
+    fn ready(&self, n: usize) -> bool {
+        self.dir.join(format!("ready.{}", tab_id(n))).exists()
+    }
+
+    fn wait_for_question(&mut self, n: usize) {
+        self.wait("the question", |d| d.ready(n));
+        self.draw_for(Duration::from_millis(500));
+    }
+
+    /// The number of the tab in `rustermd`.
+    fn number(&mut self, n: usize) -> u64 {
+        let list = self.call("tab.list", json!({})).unwrap();
+        let mut tabs = list["tabs"].as_array().unwrap().iter();
+        let tab = tabs.find(|tab| tab["tab_id"] == json!(tab_id(n))).unwrap();
+        tab["session_id"].as_u64().unwrap()
+    }
+
+    /// The user types this in the tab.
+    fn keys(&mut self, n: usize, keys: &str) {
+        let number = self.number(n);
+        let direct = DaemonClient::connect(&self.daemon.direct).unwrap();
+        direct.write_user(number, keys.as_bytes()).unwrap();
+    }
+
+    /// The history of messages, the newest first: the text, what became of it
+    /// and why.
+    fn history(&mut self) -> Vec<(String, String, String)> {
+        let all = self.call("msg.history", json!({ "workspace": "home" }));
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let all = all.unwrap()["messages"].as_array().unwrap().clone();
+        all.iter()
+            .map(|m| (text(&m["message"]), text(&m["status"]), text(&m["reason"])))
+            .collect()
+    }
+
+    /// Waits until the message has this status, and returns the reason.
+    #[track_caller]
+    fn becomes(&mut self, message: &str, status: &str) -> String {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let history = self.history();
+            let of = history.iter().find(|(text, ..)| text == message);
+            if let Some((_, _, why)) = of.filter(|(_, now, _)| now == status) {
+                return why.clone();
+            }
+            assert!(Instant::now() < deadline, "{message}: {history:?}");
+            self.draw_for(Duration::from_millis(50));
+        }
     }
 
     /// The programs that are started from now on do not get ready.
@@ -790,10 +864,6 @@ fn the_control_commands_know_a_tab_that_has_not_started() {
     };
     for name in ["tab-0".to_owned(), tab_id(0)] {
         refused(&mut desk, "tab.read", json!({ "target": name }));
-        let send = json!({ "target": name, "text": "hi" });
-        refused(&mut desk, "tab.send", send);
-        let message = json!({ "to": name, "message": "hi" });
-        refused(&mut desk, "msg.send", message);
     }
     let all = json!({ "to": "@all", "message": "to all" });
     let answer = desk.call("msg.send", all).unwrap();
@@ -1107,4 +1177,458 @@ fn a_command_for_a_profile_that_is_not_in_view_starts_none_of_its_tabs() {
     let focus = json!({ "session_id": tab_id(4) });
     desk.call("tab.focus", focus).unwrap();
     desk.only([0, 4]);
+}
+
+// ----- a text for a tab that has not started ------------------------------------------
+
+/// Runs in a tab in place of Claude Code, and notes what is submitted.
+#[test]
+#[ignore = "the stand-in for Claude Code"]
+fn stand_in() {
+    use std::io::{Read, Write};
+    let Ok(file) = std::env::var("SENT") else {
+        return;
+    };
+    let mut claude = FakeClaude::default();
+    // Whether the folder is trusted.
+    claude.question = std::path::Path::new(&file).with_file_name("asks").exists();
+    let (send, keys) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = [0; 65536];
+        while let Ok(n @ 1..) = std::io::stdin().read(&mut bytes) {
+            let _ = send.send(bytes[..n].to_vec());
+        }
+    });
+    loop {
+        // SAFETY: the call fills a plain struct that is ours.
+        let size = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            libc::ioctl(0, libc::TIOCGWINSZ, &mut size);
+            size
+        };
+        (claude.columns, claude.rows) = (usize::from(size.ws_col), usize::from(size.ws_row));
+        let mut out = std::io::stdout();
+        let _ = out.write_all(claude.screen().as_bytes());
+        let _ = out.flush();
+        let ready = file.replace("/sent.", "/ready.");
+        std::fs::write(ready, "").unwrap();
+        match keys.recv_timeout(Duration::from_millis(200)) {
+            Ok(bytes) => {
+                claude.key(&bytes);
+                std::fs::write(&file, claude.sent.join("\n")).unwrap();
+                let last = claude.sent.last().map(String::as_str);
+                if matches!(last, Some("exit" | "ANSWER 'n'")) {
+                    return;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Tab 3 is shown and resumed; the programs that start next do not get ready.
+fn held_desk(state: &Value) -> Desk {
+    let mut desk = Desk::new(state).with_input_box();
+    desk.start_window();
+    desk.only([3]);
+    desk.wait("the resume", |d| d.typed(3) == Desk::resumed(3));
+    desk.hold()
+}
+
+#[test]
+fn a_text_starts_the_tab_and_is_sent_when_claude_is_ready() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    for (target, text) in [("tab-0".to_owned(), "first"), (tab_id(0), "second")] {
+        let send = json!({ "target": target, "text": text });
+        let answer = desk.call("tab.send", send).unwrap();
+        assert_eq!(answer["starting"], true, "{answer}");
+        assert_eq!(answer["sent"], false);
+        assert_eq!(answer["name"], "tab-0");
+        assert_eq!(answer["tab_id"], json!(tab_id(0)));
+    }
+    desk.only([0, 3]);
+    // The view stays, and the shell gets the resume line alone.
+    let list = desk.call("tab.list", json!({})).unwrap();
+    assert_eq!(list["tabs"][3]["active"], true);
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    desk.let_go();
+    desk.wait("both texts", |d| d.sent(0) == "first\nsecond");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    // A text that arrived is in no history, as for any other tab.
+    let history = desk.history();
+    let of = |(text, ..): &(String, String, String)| text == "first" || text == "second";
+    assert!(!history.iter().any(of), "{history:?}");
+}
+
+#[test]
+fn a_message_is_in_the_history_from_the_start_on() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let message = json!({ "to": "tab-0", "message": "history-1", "from_label": "me" });
+    let answer = desk.call("msg.send", message).unwrap();
+    let to = &answer["deliveries"][0];
+    assert_eq!(to["status"], "starting", "{answer}");
+    assert_eq!(to["name"], "tab-0");
+    assert_eq!(to["tab_id"], json!(tab_id(0)));
+    assert!(to["id"].is_u64());
+    desk.becomes("history-1", "starting");
+    desk.let_go();
+    desk.becomes("history-1", "delivered");
+    assert_eq!(desk.sent(0), "[Message from me] history-1");
+    let history = desk.history();
+    let of = history.iter().filter(|(text, ..)| text == "history-1");
+    assert_eq!(of.count(), 1);
+}
+
+#[test]
+fn a_text_is_dropped_when_claude_does_not_get_ready_in_time() {
+    rusterm::start_on_show::set_text_wait(Duration::from_secs(4));
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let message = json!({ "to": "tab-0", "message": "late-1" });
+    desk.call("msg.send", message).unwrap();
+    let send = json!({ "target": "tab-0", "text": "late-2" });
+    desk.call("tab.send", send).unwrap();
+    for text in ["late-1", "late-2"] {
+        let why = desk.becomes(text, "failed");
+        assert_eq!(why, "Claude was not ready in time");
+    }
+    desk.let_go();
+    desk.draw_for(A_WHILE * 2);
+    assert_eq!(desk.sent(0), "");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+#[test]
+fn a_text_is_dropped_when_claude_does_not_come() {
+    let mut state = one_workspace(4, 0);
+    let tabs = &mut state["workspaces"][0]["tabs"];
+    tabs[0]["claude_session_id"] = json!(conversation(3000));
+    tabs[1]["folder"] = json!("/tmp/rt-show-no-such-folder");
+    let mut desk = held_desk(&state);
+    let _holder = Holder::of(3000);
+    let send = |desk: &mut Desk, n: usize| {
+        let message = json!({ "to": format!("tab-{n}"), "message": format!("gone-{n}") });
+        desk.call("msg.send", message).unwrap();
+    };
+    send(&mut desk, 0);
+    let why = desk.becomes("gone-0", "failed");
+    assert_eq!(why, "its conversation was not resumed");
+    // Its plain shell got nothing.
+    assert_eq!(desk.typed(0), "");
+    send(&mut desk, 1);
+    let why = desk.becomes("gone-1", "failed");
+    assert_eq!(why, "its shell did not start");
+    send(&mut desk, 2);
+    desk.call("tab.close", json!({ "target": "tab-2" }))
+        .unwrap();
+    let why = desk.becomes("gone-2", "failed");
+    assert_eq!(why, "the tab was closed");
+}
+
+#[test]
+fn a_text_for_a_tab_that_is_starting_waits_too() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    desk.press("session-0");
+    desk.wait("the resume line", |d| d.typed(0) == Desk::resumed(0));
+    desk.draw_for(A_WHILE);
+    let send = json!({ "target": "tab-0", "text": "patient" });
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    desk.let_go();
+    desk.wait("the text", |d| d.sent(0) == "patient");
+}
+
+#[test]
+fn a_message_to_all_starts_no_tab() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let all = json!({ "to": "@all", "message": "to all" });
+    let answer = desk.call("msg.send", all).unwrap();
+    assert_eq!(answer["not_started"], 3);
+    assert_eq!(answer["deliveries"][0]["status"], "delivered", "{answer}");
+    desk.only([3]);
+}
+
+#[test]
+fn the_command_line_says_that_the_tab_was_started() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let (said, _) = cli(&mut desk, &["tab", "send", "tab-0", "hello"]);
+    let text = "Started tab 'tab-0'. The text is sent when Claude is ready.";
+    assert_eq!(said, text);
+    let (said, _) = cli(&mut desk, &["msg", "send", "tab-1", "hello"]);
+    let text = "Started tab 'tab-1'. The message is delivered when Claude is ready.";
+    assert_eq!(said, text);
+    desk.only([0, 1, 3]);
+}
+
+#[test]
+fn keys_without_enter_wait_too_and_keep_their_place() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    for (text, enter) in [("abc", false), ("", true)] {
+        let send = json!({ "target": "tab-0", "text": text, "enter": enter });
+        assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    }
+    desk.let_go();
+    desk.wait("the text", |d| d.sent(0) == "abc");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+#[test]
+fn a_text_does_not_go_into_what_is_left_when_claude_has_ended() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    for text in ["exit", "too-late"] {
+        let send = json!({ "target": "tab-0", "text": text });
+        desk.call("tab.send", send).unwrap();
+    }
+    desk.let_go();
+    desk.becomes("too-late", "failed");
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.sent(0), "exit");
+    // The shell runs on.
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    assert_eq!(desk.sessions(), 2);
+}
+
+/// The Claude that starts next asks whether the folder is trusted.
+fn asking_desk() -> Desk {
+    let desk = held_desk(&one_workspace(4, 0));
+    std::fs::write(desk.dir.join("asks"), "").unwrap();
+    desk
+}
+
+#[test]
+fn a_text_does_not_go_into_the_shell_when_the_user_says_no_to_claude() {
+    let mut desk = asking_desk();
+    let message = json!({ "to": "tab-0", "message": "after-no" });
+    desk.call("msg.send", message).unwrap();
+    desk.let_go();
+    desk.wait_for_question(0);
+    desk.keys(0, "n");
+    let why = desk.becomes("after-no", "failed");
+    assert_eq!(why, "the program has ended, or the tab was closed");
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.sent(0), "ANSWER 'n'");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+#[test]
+fn a_text_waits_for_the_answer_of_the_user_and_arrives_once() {
+    let mut desk = asking_desk();
+    let message = json!({ "to": "tab-0", "message": "after-yes", "from_label": "me" });
+    desk.call("msg.send", message).unwrap();
+    desk.let_go();
+    desk.wait_for_question(0);
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.sent(0), "");
+    desk.keys(0, "y");
+    desk.becomes("after-yes", "delivered");
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.sent(0), "ANSWER 'y'\n[Message from me] after-yes");
+}
+
+#[test]
+fn held_keys_do_not_answer_a_question() {
+    let mut desk = asking_desk();
+    for (text, enter) in [("", true), ("abc", false), ("", true)] {
+        let send = json!({ "target": "tab-0", "text": text, "enter": enter });
+        assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    }
+    desk.let_go();
+    desk.wait_for_question(0);
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.sent(0), "");
+    desk.keys(0, "y");
+    desk.wait("the keys", |d| d.sent(0) == "ANSWER 'y'\nabc");
+}
+
+#[test]
+fn a_text_starts_a_tab_of_a_profile_that_is_not_in_view() {
+    let second = vec![claude(1), claude(2)];
+    let state = two_profiles(vec![claude(0)], 1, second);
+    let mut desk = Desk::new(&state).with_input_box();
+    desk.start_window();
+    desk.only([0]);
+    let send = json!({ "target": tab_id(1), "text": "far" });
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    desk.wait("the text", |d| d.sent(1) == "far");
+    desk.only([0, 1]);
+    assert_eq!(desk.name("session-0"), "tab-0");
+}
+
+#[test]
+fn a_text_waits_for_a_tab_that_was_reopened() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    desk.call("tab.close", json!({ "target": "tab-0" }))
+        .unwrap();
+    desk.call("tab.reopen", json!({})).unwrap();
+    let send = json!({ "target": tab_id(0), "text": "again" });
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    desk.let_go();
+    desk.wait("the text", |d| d.sent(0) == "again");
+}
+
+#[test]
+fn a_text_waits_for_a_shell_that_an_earlier_window_left() {
+    let mut state = one_workspace(4, 0);
+    state["workspaces"][0]["tabs"][0]["resume_pending"] = json!(true);
+    let mut desk = Desk::new(&state).with_input_box().hold();
+    left_shell(&desk, 0);
+    desk.start_window();
+    let send = json!({ "target": "tab-0", "text": "left" });
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    desk.let_go();
+    desk.wait("the text", |d| d.sent(0) == "left");
+}
+
+const NOT_REPORTED: &str = "Claude has not reported in this tab; look at it first";
+
+#[test]
+fn a_text_that_comes_after_the_time_is_refused_until_claude_reports() {
+    rusterm::start_on_show::set_text_wait(Duration::from_secs(3));
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let send = |text: &str| json!({ "target": "tab-0", "text": text });
+    desk.call("tab.send", send("in-time")).unwrap();
+    desk.becomes("in-time", "failed");
+    // A sender that hears of it tries again.
+    let error = desk.call("tab.send", send("again-1")).unwrap_err();
+    assert!(error.contains(NOT_REPORTED), "{error}");
+    let keys = json!({ "target": "tab-0", "text": "", "enter": true });
+    let error = desk.call("tab.send", keys).unwrap_err();
+    assert!(error.contains(NOT_REPORTED), "{error}");
+    let message = json!({ "to": "tab-0", "message": "again-2" });
+    let answer = desk.call("msg.send", message).unwrap();
+    assert_eq!(answer["deliveries"][0]["status"], "failed", "{answer}");
+    assert_eq!(answer["deliveries"][0]["reason"], NOT_REPORTED);
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    desk.let_go();
+    desk.wait("Claude", |d| d.ready(0));
+    desk.draw_for(A_WHILE);
+    let answer = desk.call("tab.send", send("now")).unwrap();
+    assert_eq!(answer["sent"], true, "{answer}");
+    assert_eq!(desk.sent(0), "now");
+}
+
+#[test]
+fn a_text_is_refused_while_the_notice_says_that_nothing_was_resumed() {
+    let mut state = one_workspace(4, 0);
+    for n in [0, 1] {
+        state["workspaces"][0]["tabs"][n]["claude_session_id"] = json!(conversation(3100 + n));
+    }
+    let mut desk = held_desk(&state);
+    let _holders = [Holder::of(3100), Holder::of(3101)];
+    let send = |n: usize, text: &str| json!({ "target": tab_id(n), "text": text });
+    for n in [0, 1] {
+        desk.press(&format!("session-{n}"));
+        desk.wait("the notice", |d| d.has("resume-notice"));
+        let error = desk.call("tab.send", send(n, "no")).unwrap_err();
+        assert!(
+            error.contains("its conversation was not resumed"),
+            "{error}"
+        );
+        assert_eq!(desk.typed(n), "");
+    }
+    // The user says that it is a plain shell now.
+    desk.press("resume-notice-dismiss");
+    desk.call("tab.send", send(1, "make")).unwrap();
+    desk.wait("the text", |d| d.typed(1) == "make\n");
+    // Or uses it as one.
+    desk.press("session-0");
+    desk.window().draw();
+    let runtime = desk.window().runtime_mut();
+    runtime.dispatch(Event::Text("ls".into())).unwrap();
+    desk.key(Key::Enter);
+    desk.wait("the keys", |d| d.typed(0) == "ls\n");
+    desk.draw_for(A_WHILE);
+    // The stand-in reads one line only.
+    let answer = desk.call("tab.send", send(0, "make")).unwrap();
+    assert_eq!(answer["sent"], true, "{answer}");
+}
+
+#[test]
+fn a_text_waits_for_a_claude_that_was_resumed_in_the_notice() {
+    let mut state = one_workspace(4, 0);
+    state["workspaces"][0]["tabs"][0]["claude_session_id"] = json!(conversation(3200));
+    let mut desk = held_desk(&state);
+    let holder = Holder::of(3200);
+    desk.press("session-0");
+    desk.wait("the notice", |d| d.has("resume-notice"));
+    drop(holder);
+    // The button needs to know that the prompt is empty.
+    desk.draw_for(A_WHILE * 2);
+    desk.press("resume-check");
+    desk.wait("the button", |d| d.has("resume-now"));
+    desk.draw_for(A_WHILE);
+    desk.press("resume-now");
+    let send = json!({ "target": tab_id(0), "text": "pressed" });
+    assert_eq!(
+        desk.call("tab.send", send.clone()).unwrap()["starting"],
+        true
+    );
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(3200));
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    desk.let_go();
+    desk.wait("both texts", |d| d.sent(0) == "pressed\npressed");
+    assert_eq!(desk.typed(0), Desk::resumed(3200));
+}
+
+#[test]
+fn a_text_waits_for_a_claude_that_an_earlier_window_has_asked_for() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    desk.press("session-0");
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    let lost = json!({ "target": tab_id(0), "text": "lost" });
+    assert_eq!(desk.call("tab.send", lost).unwrap()["starting"], true);
+    // What was held goes with the window.
+    desk.quit();
+    desk.start_window();
+    desk.draw_for(A_WHILE);
+    let send = json!({ "target": tab_id(0), "text": "next" });
+    assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+    desk.let_go();
+    desk.wait("the text", |d| d.sent(0) == "next");
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.sent(0), "next");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+#[test]
+fn only_so_many_texts_wait_for_a_tab() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let send = |n: usize| json!({ "target": "tab-0", "text": format!("many-{n}") });
+    for n in 0..50 {
+        desk.call("tab.send", send(n)).unwrap();
+    }
+    let error = desk.call("tab.send", send(50)).unwrap_err();
+    assert!(error.contains("50 texts wait for this tab"), "{error}");
+    let message = json!({ "to": "tab-0", "message": "many-51" });
+    let answer = desk.call("msg.send", message).unwrap();
+    assert_eq!(answer["deliveries"][0]["status"], "failed", "{answer}");
+}
+
+#[test]
+fn the_history_of_a_tab_has_a_message_that_waits() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    let message = json!({ "to": "tab-0", "message": "history-2" });
+    desk.call("msg.send", message).unwrap();
+    let mut of = |n: usize| {
+        let of = json!({ "session_id": tab_id(n) });
+        let all = desk.call("msg.history", of).unwrap()["messages"].clone();
+        let all = all.as_array().unwrap().clone();
+        all.iter().any(|m| m["message"] == "history-2")
+    };
+    assert!(of(0));
+    assert!(!of(1));
+    // The number came after the message.
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+    let number = desk.number(0);
+    let of = json!({ "session_id": number });
+    let all = desk.call("msg.history", of).unwrap();
+    // The history is that of the whole test program.
+    let mut all = all["messages"].as_array().unwrap().iter();
+    assert!(all.any(|m| m["message"] == "history-2"));
 }

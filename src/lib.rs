@@ -34,6 +34,7 @@ mod dialog;
 pub mod discover;
 mod folder;
 mod git_head;
+mod held_text;
 mod hive;
 mod hive_view;
 mod input;
@@ -194,6 +195,7 @@ pub type SessionId = u64;
 use daemon::{DaemonLayout, DaemonStatus, DaemonTabLayout, DaemonWorkspaceLayout};
 use daemon_client::DaemonClient;
 use deliver::{deliver, Message};
+use held_text::{Held, History, TextFor};
 pub use look::{fonts, system_fallback_font_paths, FONT_FAMILY};
 use new_workspace::{Answer, Form};
 use rush_bridge::TelemetrySnapshot;
@@ -1137,6 +1139,7 @@ pub struct Rusterm {
     pub(crate) pending_resume: Vec<resume_once::Pending>,
     /// The tabs that start, and those that wait for it.
     pub(crate) starts: start_on_show::Starts,
+    pub(crate) awaited: held_text::Awaited,
     /// Why a tab did not resume its conversation, by tab id. For this run.
     pub(crate) notices: std::collections::HashMap<String, resume_notice::Notice>,
     /// The conversations that a tab resumes just now.
@@ -1269,6 +1272,7 @@ impl Rusterm {
             rush_results: None,
             pending_resume: Vec::new(),
             starts: Default::default(),
+            awaited: Default::default(),
             notices: Default::default(),
             typed: Default::default(),
             notice_tx: None,
@@ -3270,6 +3274,12 @@ fn window(
                 set_state.update(|h| h.start_next_group(&group_sessions));
             }
         });
+        let text_sessions = Rc::clone(&sessions);
+        effect(move || {
+            if state.with(|h| h.texts_are_due(&text_sessions)) {
+                set_state.update(|h| h.move_texts(&text_sessions));
+            }
+        });
         let report_sessions = Rc::clone(&sessions);
         effect(move || {
             if let Some(report) = state.with(|h| h.newer_report(&report_sessions)) {
@@ -3725,7 +3735,7 @@ fn view_of(
         changed
     });
     let close_ui = ui.clone();
-    cx.close_requested(move || {
+    let decide = move || {
         // Closing now could end the process before the stop is sent.
         if state.with(|h| h.restart_ask.as_ref().is_some_and(|ask| ask.stopping)) {
             return CloseDecision::Cancel;
@@ -3764,6 +3774,13 @@ fn view_of(
             });
         });
         CloseDecision::Cancel
+    };
+    cx.close_requested(move || {
+        let decision = decide();
+        if matches!(decision, CloseDecision::Allow) {
+            set_state.update(Rusterm::log_lost_texts);
+        }
+        decision
     });
     let shortcut_ui = ui.clone();
     let shortcut_focus = Rc::clone(&focus_queue);
@@ -3818,6 +3835,13 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
     });
     // The tabs run on in rustermd, and get what was typed last.
     sessions.flush();
+    end_window(state, sessions);
+}
+
+/// Closes the window without a close request, so what that would log is logged
+/// here.
+pub(crate) fn end_window((_, set_state): Shared, sessions: &Sessions) {
+    set_state.update(Rusterm::log_lost_texts);
     sessions.close_window();
 }
 
@@ -4770,6 +4794,7 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
     };
 
     let session_id = restored_session.live;
+    let awaited = checking.then(|| restored_session.tab_id.clone());
     let tab_index = entry.tab_index;
     let mut final_ws_idx = ws_idx;
     let mut final_ws_name = ws_name.clone();
@@ -4787,6 +4812,9 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
             ws.last_active_seq = seq;
             ws.apply_tab_sort();
             final_tab_idx = ws.selected;
+        }
+        if let Some(tab_id) = &awaited {
+            rusterm.await_claude(tab_id);
         }
         rusterm.apply_workspace_sort();
         final_ws_idx = rusterm.selected;
@@ -6031,8 +6059,8 @@ fn dispatch_control(
         }
     }
     match method {
-        "tab.send" => rpc_tab_send(shared.0, sessions, params, call),
-        "msg.send" => rpc_msg_send(shared.0, sessions, params, call),
+        "tab.send" => rpc_tab_send(shared, sessions, params, call),
+        "msg.send" => rpc_msg_send(shared, sessions, params, call),
         "tab.read" => rpc_tab_read(shared.0, sessions, params),
         "workspace.discover" => rpc_workspace_discover(shared.0, sessions, params),
         _ => answer_control(shared, sessions, method, params).map(Reply::Now),
@@ -6096,7 +6124,7 @@ fn answer_control(
         "tab.status" => rpc_tab_status(shared.0, sessions, params),
         "tab.wait" => rpc_tab_status(shared.0, sessions, params),
         "tab.auto_nudge" => rpc_tab_auto_nudge(shared, sessions, params),
-        "msg.history" => shared.0.with(|h| rpc_msg_history(params, &h.profile.id)),
+        "msg.history" => shared.0.with(|h| rpc_msg_history(params, h)),
         other => Err(format!("unknown control method: {other}")),
     }
 }
@@ -6113,11 +6141,15 @@ fn find_tab(rusterm: &Rusterm, id: &str) -> Option<(usize, usize)> {
         })
 }
 
+/// The id of the tab that a question for the history names: a message can be
+/// older than the number of its tab.
+const NAMED_TAB: &str = "_tab_id";
+
 /// The one place that reads a tab `<id>`: it puts the number of the tab where
 /// `params` name it by its stable id, so that the methods know numbers only.
 /// A restored tab with no shell has no number. A Claude tab that has not
-/// started has nothing to read and takes no text, so it stays as it is; for a
-/// plain shell, those methods start it.
+/// started has nothing to read, so it stays as it is, and starts for a text
+/// later; for a plain shell, those methods start it.
 fn resolve_tab_refs(
     (state, set_state): Shared,
     sessions: &Rc<Sessions>,
@@ -6152,6 +6184,9 @@ fn resolve_tab_refs(
                 Some((ws_idx, tab_idx, live))
             })
             .ok_or_else(|| format!("no tab with id {id}"))?;
+        if method == "msg.history" {
+            object.insert(NAMED_TAB.to_owned(), id.clone().into());
+        }
         let number = match live {
             Some(number) => number,
             // These name a tab without its shell, too.
@@ -6170,6 +6205,12 @@ fn resolve_tab_refs(
             }
             // It has no messages, and reading them starts nothing.
             None if method == "msg.history" => SessionId::MAX,
+            // It starts for a text, which waits for its Claude.
+            None if matches!(method, "tab.send" | "msg.send")
+                && state.with(|h| h.text_must_wait(&id)) =>
+            {
+                continue
+            }
             None if !state.with(|h| h.workspaces[ws_idx].sessions[tab_idx].may_start_unseen()) => {
                 return Err(state.with(|h| not_started(&h.workspaces[ws_idx].sessions[tab_idx])));
             }
@@ -7464,6 +7505,34 @@ fn has_not_started(name: &str) -> String {
     format!("tab '{name}' has not started")
 }
 
+impl Target {
+    fn of(ws: &Workspace, tab: &Session) -> Self {
+        Self {
+            id: tab.live,
+            tab_id: tab.tab_id.clone(),
+            name: tab.display_name().to_owned(),
+            workspace: ws.name.clone(),
+        }
+    }
+}
+
+/// The tab that a text is for, also one without a terminal.
+fn text_target(
+    state: ReadSignal<Rusterm>,
+    sessions: &Sessions,
+    params: &serde_json::Value,
+) -> Result<Target, String> {
+    let to = state.with(|h| {
+        let (ws_idx, tab_idx, _) = locate(h, params)?;
+        let ws = &h.workspaces[ws_idx];
+        Ok::<_, String>(Target::of(ws, &ws.sessions[tab_idx]))
+    })?;
+    if let Some(id) = to.id {
+        sessions.check_control_access(id)?;
+    }
+    Ok(to)
+}
+
 /// The tab that `tab open --reuse` takes.
 struct Reused {
     index: usize,
@@ -7651,10 +7720,14 @@ struct MsgRecord {
     id: u64,
     from_session_id: Option<SessionId>,
     from_label: String,
-    to_session_id: SessionId,
+    tab_id: String,
+    /// `None`: the tab had no number yet.
+    to_session_id: Option<SessionId>,
     workspace: String,
     message: String,
     status: String,
+    /// Why it was not delivered.
+    reason: Option<String>,
 }
 
 #[derive(Default)]
@@ -7670,7 +7743,7 @@ fn msg_hub() -> &'static std::sync::Mutex<MessageHub> {
 }
 
 fn rpc_msg_send(
-    state: ReadSignal<Rusterm>,
+    (state, set_state): Shared,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
     call: &control::Call,
@@ -7703,7 +7776,7 @@ fn rpc_msg_send(
         .filter(|s| !s.is_empty());
 
     let mut skipped = 0;
-    let targets: Vec<(SessionId, String)> = if to == "@all" {
+    let targets: Vec<Target> = if to == "@all" {
         state.with(|rusterm| {
             let ws = caller_ws
                 .and_then(|name| rusterm.workspaces.iter().find(|w| w.name == name))
@@ -7711,18 +7784,16 @@ fn rpc_msg_send(
             let Some(ws) = ws else {
                 return Vec::new();
             };
-            let cold = |s: &&Session| s.live.is_none() && s.has_conversation();
+            let cold = |s: &&Session| s.not_started();
             skipped = ws.sessions.iter().filter(cold).count();
             ws.sessions
                 .iter()
-                .filter_map(|s| {
-                    let id = s.live?;
-                    if from_session_id == Some(id) || s.tty_parent.is_some() {
-                        None
-                    } else {
-                        Some((id, ws.name.clone()))
-                    }
+                .filter(|s| match s.live {
+                    Some(id) => from_session_id != Some(id) && s.tty_parent.is_none(),
+                    // Its Claude is on the way.
+                    None => !s.not_started() && rusterm.text_must_wait(&s.tab_id),
                 })
+                .map(|s| Target::of(ws, s))
                 .collect()
         })
     } else {
@@ -7730,10 +7801,7 @@ fn rpc_msg_send(
             "target": to,
             "caller_workspace": caller_ws,
         });
-        let (ws_idx, _, id) = state.with(|rusterm| resolve_target_session(rusterm, &lookup))?;
-        sessions.check_control_access(id)?;
-        let ws_name = state.with(|rusterm| rusterm.workspaces[ws_idx].name.clone());
-        vec![(id, ws_name)]
+        vec![text_target(state, sessions, &lookup)?]
     };
 
     let prefix = match from_session_id {
@@ -7747,43 +7815,78 @@ fn rpc_msg_send(
         id: 0,
         from_session_id,
         from_label: from_label.clone(),
+        tab_id: to.tab_id.clone(),
         to_session_id: to.id,
         workspace: to.workspace.clone(),
         message: message.clone(),
         status: answer["status"].as_str().unwrap_or("failed").to_owned(),
+        reason: answer["reason"].as_str().map(str::to_owned),
     };
+    let fate = |to: Target| (state.with(|h| h.text_for(&to.tab_id, sessions)), to);
+    let (waiting, targets): (Vec<_>, Vec<_>) = targets
+        .into_iter()
+        .map(fate)
+        .partition(|(fate, _)| *fate == TextFor::Waits);
+    if let [(TextFor::Goes, Target { id: None, name, .. })] = &targets[..] {
+        return Err(has_not_started(name));
+    }
+    if !waiting.is_empty() && !call.begin() {
+        return Err("the sender did not wait; nothing was typed".to_owned());
+    }
+    let mut held_for = Vec::new();
+    for (_, to) in waiting {
+        let mut answer = serde_json::json!({ "status": "starting" });
+        let id = keep_message(record(&to, &answer));
+        let held = Held {
+            text: formatted.clone(),
+            enter: true,
+            paste: false,
+            history: History::Has(id),
+        };
+        set_state.update(|h| h.hold_text(&to.tab_id, held, sessions));
+        answer["id"] = id.into();
+        answer["session_id"] = to.id.into();
+        answer["tab_id"] = to.tab_id.into();
+        answer["name"] = to.name.into();
+        answer["workspace"] = to.workspace.into();
+        held_for.push(answer);
+    }
     let targets: Vec<(Target, Result<Post, String>)> = targets
         .into_iter()
-        .map(|(id, workspace)| {
-            let post = match sessions.live(id) {
-                Some(live) => Post::start(&live, &formatted, true, false, call),
-                None => Err("the tab has no terminal".to_owned()),
+        .map(|(fate, to)| {
+            let live = to.id.and_then(|id| sessions.live(id));
+            let post = match (fate, live) {
+                (TextFor::Refused(why), _) => Err(why.to_owned()),
+                (_, Some(live)) => Post::start(&live, &formatted, true, false, call),
+                (_, None) => Err("the tab has no terminal".to_owned()),
             };
-            (Target { id, workspace }, post)
+            (to, post)
         })
         .collect();
     let finish = move |answers: Vec<(Target, serde_json::Value)>| {
-        let all: Vec<_> = answers
-            .into_iter()
-            .map(|(to, mut answer)| {
-                answer["id"] = keep_message(record(&to, &answer)).into();
-                answer["session_id"] = to.id.into();
-                answer["workspace"] = to.workspace.into();
-                answer
-            })
-            .collect();
+        let sent = answers.into_iter().map(|(to, mut answer)| {
+            answer["id"] = keep_message(record(&to, &answer)).into();
+            answer["session_id"] = to.id.into();
+            answer["workspace"] = to.workspace.into();
+            answer
+        });
+        let all: Vec<_> = sent.chain(held_for).collect();
         let mut answer = serde_json::json!({ "deliveries": all });
         if skipped > 0 {
             answer["not_started"] = skipped.into();
         }
         answer
     };
+    if targets.is_empty() {
+        return Ok(Reply::Now(finish(Vec::new())));
+    }
     let call = call.clone();
     Ok(Reply::Later(Box::new(move |_| {
         let message = Message {
             text: formatted,
             paste: false,
             call,
+            whom: deliver::For::Anyone,
         };
         // All tabs at the same time: one can wait for its user.
         let answers = std::thread::scope(|scope| {
@@ -7877,7 +7980,9 @@ impl Post {
 
 /// A tab that a message goes to.
 struct Target {
-    id: SessionId,
+    id: Option<SessionId>,
+    tab_id: String,
+    name: String,
     workspace: String,
 }
 
@@ -7897,6 +8002,18 @@ fn delivery(answer: Result<Option<deliver::Answer>, String>) -> serde_json::Valu
     sent
 }
 
+/// What became of a message that was held. `why`: it was not delivered.
+fn settle_message(id: u64, to: Option<SessionId>, why: Option<&str>) {
+    let Ok(mut hub) = msg_hub().lock() else {
+        return;
+    };
+    if let Some(record) = hub.history.iter_mut().rev().find(|r| r.id == id) {
+        record.to_session_id = to.or(record.to_session_id);
+        record.status = if why.is_some() { "failed" } else { "delivered" }.to_owned();
+        record.reason = why.map(str::to_owned);
+    }
+}
+
 /// Puts a message into the history and returns its number there.
 fn keep_message(mut record: MsgRecord) -> u64 {
     let Ok(mut hub) = msg_hub().lock() else {
@@ -7914,10 +8031,18 @@ fn keep_message(mut record: MsgRecord) -> u64 {
 
 fn rpc_msg_history(
     params: &serde_json::Value,
-    profile_id: &str,
+    rusterm: &Rusterm,
 ) -> Result<serde_json::Value, String> {
+    let profile_id = &rusterm.profile.id;
     let ws_filter = params.get("workspace").and_then(serde_json::Value::as_str);
     let sid_filter = params.get("session_id").and_then(serde_json::Value::as_u64);
+    let numbered = || {
+        let mut tabs = rusterm.workspaces.iter().flat_map(|ws| &ws.sessions);
+        let tab = tabs.find(|tab| sid_filter.is_some() && tab.live == sid_filter)?;
+        Some(tab.tab_id.as_str())
+    };
+    let tab_filter = params.get(NAMED_TAB).and_then(serde_json::Value::as_str);
+    let tab_filter = tab_filter.or_else(numbered);
     let limit = params
         .get("limit")
         .and_then(serde_json::Value::as_u64)
@@ -7928,10 +8053,14 @@ fn rpc_msg_history(
         hub.history
             .iter()
             .rev()
-            .filter(|r| r.profile_id == profile_id)
+            .filter(|r| r.profile_id == *profile_id)
             .filter(|r| ws_filter.is_none_or(|w| r.workspace == w))
             .filter(|r| {
-                sid_filter.is_none_or(|id| r.to_session_id == id || r.from_session_id == Some(id))
+                sid_filter.is_none_or(|id| {
+                    r.to_session_id == Some(id)
+                        || r.from_session_id == Some(id)
+                        || tab_filter == Some(r.tab_id.as_str())
+                })
             })
             .take(limit)
             .map(|r| {
@@ -7943,6 +8072,7 @@ fn rpc_msg_history(
                     "workspace": r.workspace,
                     "message": r.message,
                     "status": r.status,
+                    "reason": r.reason,
                 })
             })
             .collect()
@@ -8002,13 +8132,12 @@ fn rpc_tab_read(
 }
 
 fn rpc_tab_send(
-    state: ReadSignal<Rusterm>,
+    (state, set_state): Shared,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
     call: &control::Call,
 ) -> Result<Reply, String> {
-    let (_, _, session_id) = state.with(|rusterm| resolve_target_session(rusterm, params))?;
-    sessions.check_control_access(session_id)?;
+    let to = text_target(state, sessions, params)?;
     let text = params
         .get("text")
         .and_then(serde_json::Value::as_str)
@@ -8023,6 +8152,42 @@ fn rpc_tab_send(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
+    let fate = state.with(|h| h.text_for(&to.tab_id, sessions));
+    if let TextFor::Refused(why) = fate {
+        return Err(format!("not sent: {why}"));
+    }
+    if fate == TextFor::Waits {
+        let record = MsgRecord {
+            profile_id: state.with(|h| h.profile.id.clone()),
+            id: 0,
+            from_session_id: None,
+            from_label: crate::names::CLI.to_owned(),
+            tab_id: to.tab_id.clone(),
+            to_session_id: to.id,
+            workspace: to.workspace,
+            message: text.to_owned(),
+            status: String::new(),
+            reason: None,
+        };
+        if !call.begin() {
+            return Err("the sender did not wait; nothing was typed".to_owned());
+        }
+        let held = Held {
+            text: text.to_owned(),
+            enter,
+            paste,
+            history: History::IfItFails(record),
+        };
+        set_state.update(|h| h.hold_text(&to.tab_id, held, sessions));
+        return Ok(Reply::Now(serde_json::json!({
+            "sent": false,
+            "starting": true,
+            "session_id": to.id,
+            "tab_id": to.tab_id,
+            "name": to.name,
+        })));
+    }
+    let session_id = to.id.ok_or_else(|| has_not_started(&to.name))?;
     let live = sessions
         .live(session_id)
         .ok_or_else(|| format!("session {session_id} not found"))?;
@@ -8032,7 +8197,12 @@ fn rpc_tab_send(
     let call = call.clone();
     Ok(Reply::Later(Box::new(move |_| {
         let bytes = post.bytes;
-        let answer = post.finish(&Message { text, paste, call })?;
+        let answer = post.finish(&Message {
+            text,
+            paste,
+            call,
+            whom: deliver::For::Anyone,
+        })?;
         if let Some(why) = answer.and_then(deliver::Answer::reason) {
             return Err(format!("not sent: {why}"));
         }

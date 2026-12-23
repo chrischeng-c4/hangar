@@ -420,6 +420,9 @@ impl Rusterm {
         if let Some(notice) = self.notices.get_mut(tab_id) {
             notice.checking = true;
         }
+        if kind == Kind::Resume {
+            self.await_pressed(tab_id);
+        }
         self.ask(kind, tab_id, &id, sessions);
         true
     }
@@ -433,7 +436,10 @@ impl Rusterm {
     /// "Resume" of the Inspector.
     pub(crate) fn resume_listed(&mut self, tab_id: &str, id: &str, sessions: &Sessions) {
         match crate::start_claude::resume_now(self, tab_id, id) {
-            Some(click) => self.run(Kind::Listed, click, sessions),
+            Some(click) => {
+                self.await_pressed(tab_id);
+                self.run(Kind::Listed, click, sessions);
+            }
             // Another tab has opened it since the list was made.
             None => {
                 let live = self.tab(tab_id).and_then(|(_, tab)| tab.live);
@@ -477,6 +483,13 @@ impl Rusterm {
         if let Some(notice) = self.notices.get_mut(&told.tab_id) {
             notice.checking = false;
         }
+        let pressed = matches!(told.kind, Kind::Resume | Kind::Listed);
+        match told.outcome {
+            Outcome::Typed(_) if pressed => self.press_typed(&told.tab_id),
+            Outcome::Ready(_) => {}
+            _ if pressed => self.press_failed(&told.tab_id),
+            _ => {}
+        }
         let Some((desk, tab)) = self.tab(&told.tab_id) else {
             return;
         };
@@ -489,13 +502,21 @@ impl Rusterm {
             live,
             outcome,
         } = told;
+        // A line that is not typed now never will be.
+        let dropped = pressed && matches!(outcome, Outcome::Ready(_));
         // The shell was started again since.
         if tab.live != live {
+            if dropped {
+                self.press_failed(&tab_id);
+            }
             return;
         }
         let known = self.notices.get(&tab_id).filter(|notice| notice.id == id);
         // The conversation was taken up since.
         if known.is_none() && matches!(kind, Kind::Check | Kind::Resume) {
+            if dropped {
+                self.press_failed(&tab_id);
+            }
             return;
         }
         let dismissed = kind != Kind::Listed && known.is_some_and(|notice| notice.dismissed);

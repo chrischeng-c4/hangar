@@ -1174,6 +1174,7 @@ mod tests {
             text,
             paste: false,
             call: Default::default(),
+            whom: Default::default(),
         }
     }
 

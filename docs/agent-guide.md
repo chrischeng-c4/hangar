@@ -51,7 +51,7 @@ Older versions can open a regular tab with `rusterm tab open --cwd "$PWD" --cmd 
 
 ## Coordinate with an authorized worker
 
-Check the program, status, exit and task_summary. A saved Claude tab that nobody has shown since the start has the status `not_started` and no session number: name it by its name or its tab id. It takes no message and has nothing to read; `rusterm tab focus <name>` starts it, but also brings it to the front. If needed and authorized, read only enough output to confirm the intended agent is ready for a message. Never send tasks to a shell, a busy agent or a permission prompt.
+Check the program, status, exit and task_summary. A saved Claude tab that nobody has shown since the start has the status `not_started` and no session number: name it by its name or its tab id. It has nothing to read. `msg send` and `tab send` start it in the background and answer at once with `starting`: the text follows when Claude is ready. `rusterm msg history` says whether a message was `delivered` or `failed`: after 60 seconds, plus about 5 seconds for each text that waits before it. A text of `tab send` is there only when it failed. Do not send it a second time before that. A message that is not in the history after a restart of Rusterm was not sent, or nobody knows: look at the tab first. `Claude has not reported in this tab` or `its conversation was not resumed` means that a shell would get the text: look at the tab, and do not try again blindly. If needed and authorized, read only enough output to confirm the intended agent is ready for a message. Never send tasks to a shell, a busy agent or a permission prompt.
 
 ```sh
 rusterm tab status 12 --json

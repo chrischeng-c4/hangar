@@ -486,7 +486,7 @@ fn quit(state: Shared, sessions: &Rc<Sessions>) {
         _ => {
             state.1.update(|h| h.restart_ask = None);
             sessions.shutdown_all();
-            sessions.close_window();
+            crate::end_window(state, sessions);
         }
     }
 }
@@ -496,7 +496,7 @@ pub(crate) fn stopped(state: Shared, sessions: &Rc<Sessions>, result: Result<(),
     match result {
         Ok(()) => {
             state.1.update(|h| h.restart_ask = None);
-            sessions.close_window();
+            crate::end_window(state, sessions);
         }
         Err(reason) => state.1.update(|h| {
             h.quit_confirmed = false;
