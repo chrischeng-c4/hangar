@@ -17,6 +17,8 @@ use crate::{
 /// What a thread has read of a workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Look {
+    /// The folder that was asked about.
+    asked: PathBuf,
     discovery: discover::Discovery,
     /// Where the folders of its tabs really are.
     resolved: HashMap<PathBuf, PathBuf>,
@@ -24,6 +26,7 @@ pub(crate) struct Look {
 
 fn look(root: &Path, folders: Vec<PathBuf>) -> Look {
     Look {
+        asked: root.to_path_buf(),
         discovery: discover::discover_workspace(root),
         resolved: folders
             .into_iter()
@@ -280,9 +283,11 @@ pub(crate) fn open_quick_tab_picker((state, set_state): Shared, ui: &Ui) -> Acti
             error: None,
             making: false,
         };
-        let known = ui
-            .as_ref()
-            .and_then(|s| s.looked.borrow().get(&key).cloned());
+        // What was read of another folder of the workspace says nothing.
+        let known = ui.as_ref().and_then(|s| {
+            let looked = s.looked.borrow();
+            looked.get(&key).filter(|look| look.asked == root).cloned()
+        });
         match (&known, &ui) {
             (Some(known), _) => picker.take(known, &ui),
             // A window of sample tabs has no thread to read with.

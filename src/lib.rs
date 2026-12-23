@@ -3289,13 +3289,13 @@ fn window(
         });
         let (back, came_back) = cx.channel::<later::OnWindow>();
         sessions.set_way_back(back);
-        // Each workspace is read once when it is first shown, so that the tab
-        // picker has something at once.
+        // Each workspace is read when it is first shown, and again when it has
+        // another folder, so that the tab picker has something at once.
         let looking_sessions = Rc::clone(&sessions);
         let asked_looks = RefCell::new(std::collections::HashSet::new());
         effect(move || {
-            let shown = state.with(|h| h.current().map(|w| w.key.number()));
-            if shown.is_some_and(|key| asked_looks.borrow_mut().insert(key)) {
+            let shown = state.with(|h| h.current().map(|w| (w.key.number(), w.folder.clone())));
+            if shown.is_some_and(|shown| asked_looks.borrow_mut().insert(shown)) {
                 let ui = Some(Rc::clone(&looking_sessions));
                 quick_tabs::read_workspace((state, set_state), &ui);
             }

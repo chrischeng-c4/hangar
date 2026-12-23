@@ -136,6 +136,8 @@ There are two pull requests:
 2. **Worker:** the folders, git, the look for a tab that can be used again, and the start of the shell. It waits for `rustermd` as long as the window runs.
 3. **Window:** the profile and the workspace by their ids, then the tab (`attach_spawned`). A line of `--cmd` goes into the queue of the tab, and the answer comes when it is written.
 
+Two of them start their shell as a [saved tab that is shown](#every-call-from-the-window-thread-to-rustermd-or-git) does, so the tab is there at once in the state "starting": the new shell after `tab close`, and a plain shell tab that a command names. The command is answered when the tab has its shell. `tab open --reuse` on a saved Claude tab that has not started starts it in the same way, so it resumes its conversation and never gets a plain shell; its answer does not wait for the shell. A window without `rustermd` starts each shell in step 3.
+
 A workspace has an id for this. It is a number that is used once in a run. It is not saved, is another one after a restart, and never goes out over the control socket. The profile that is shown does not change between the steps.
 
 | In the meantime | What happens |
@@ -156,7 +158,7 @@ The error after 15 s names what exists by then, the worktree and its branch or t
 
 ### The tab picker
 
-It opens at once, with its text field and what the window knows: the last result for this workspace, or the folders of its open tabs. A worker looks at the disk when a workspace is shown for the first time and each time the picker opens. New entries come at the end, so no entry moves and the focus stays; what was typed stays too. While the kind of the folder is not known, the text field is there; when the folder is no repository, it goes away. The path under the field comes from the result and not from the disk.
+It opens at once, with its text field and what the window knows: the last result for this workspace, or the folders of its open tabs. A new worktree is made by a worker, and its shell is then started by a second one; the picker stays open until that shell runs, so that what is typed does not go into another tab. Choosing a row starts its shell as ⌘T does, which is part 4. A worker looks at the disk when a workspace is shown for the first time, when it is shown with another folder, and each time the picker opens. New entries come at the end, so no entry moves and the focus stays; what was typed stays too. While the kind of the folder is not known, the text field is there; when the folder is no repository, it goes away. The path under the field comes from the result and not from the disk.
 
 While a worktree is made, a second Enter does nothing. Escape closes the picker, git goes on, and no tab opens after that.
 
@@ -262,6 +264,6 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The resume guard does not type when a key came first, from this window or from another client.
 - A paste, a send and a button on a screen that is late or was never read; a copy in one tab and a paste in another; a subscription that broke (`tests/window_late.rs`).
 - Control commands with late answers: `tab read`, `ws discover` and `tab send` do not stop the window, a text is "sent" only when it is written, and what a caller gave up is not carried out later (`tests/control_waits.rs`).
-- Commands that start a shell, and the tab picker, with a `rustermd` and a git that take 2 s: the window goes on, and each row of the table above (`tests/control_starts.rs`). A hook that sleeps, one that leaves a program behind, and two worktrees with one name at once (`tests/worktree_guards.rs`).
+- Commands that start a shell, with a `rustermd` and a git that take 2 s: the window goes on, and each row of the table above (`tests/control_starts.rs`). The tab picker: `tests/quick_tabs.rs`. A hook that sleeps, one that leaves a program behind, and two worktrees with one name at once (`tests/worktree_guards.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).
