@@ -32,6 +32,8 @@ const SCREEN_READERS: usize = 2;
 const AGAIN: Duration = Duration::from_millis(250);
 /// The same while `rustermd` cannot be reached.
 const LATER: Duration = Duration::from_secs(1);
+/// The most that [`News::Details`] wait for another wake of the window.
+const DETAILS_WAIT: Duration = Duration::from_secs(5);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -81,6 +83,26 @@ struct Typed {
     turn: u64,
 }
 
+/// What an answer brought, for the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum News {
+    Nothing,
+    /// Only what the window does not show of a hidden tab.
+    Details,
+    Change,
+}
+
+/// The report without what only the Inspector shows, for the tab in view.
+fn outline(status: Option<&ProgramStatus>) -> Option<ProgramStatus> {
+    status.map(|status| ProgramStatus {
+        title: None,
+        message: None,
+        progress: None,
+        subtasks: 0,
+        ..status.clone()
+    })
+}
+
 /// What the window knows of one tab.
 struct Mirror {
     screen: Mutex<Arc<Snapshot>>,
@@ -116,10 +138,10 @@ impl Mirror {
     }
 
     /// `turn` is from before the question.
-    fn take_state(&self, asked: u64, turn: Option<u64>, reply: ProgramStatusReply) {
+    fn take_state(&self, asked: u64, turn: Option<u64>, reply: ProgramStatusReply) -> News {
         let mut state = lock(&self.state);
         if asked < state.asked {
-            return;
+            return News::Nothing;
         }
         {
             // With no own write in between, the answer is the truth, also when
@@ -131,21 +153,39 @@ impl Mirror {
                 typed.count.max(reply.user_input_seq)
             };
         }
-        *lock(&self.folder) = reply.folder;
-        *lock(&self.branch) = reply.branch;
+        let pid = reply.pid.or(state.pid);
+        // Both are stored, whatever the first comparison says.
+        let folder = std::mem::replace(&mut *lock(&self.folder), reply.folder.clone());
+        let branch = std::mem::replace(&mut *lock(&self.branch), reply.branch.clone());
+        let moved = (folder, branch) != (reply.folder, reply.branch);
+        let news = if moved
+            || (state.exit, state.pid) != (reply.exit, pid)
+            || outline(state.status.as_ref()) != outline(reply.status.as_ref())
+        {
+            News::Change
+        } else if state.status != reply.status {
+            News::Details
+        } else {
+            News::Nothing
+        };
         *state = State {
             exit: reply.exit,
             status: reply.status,
-            pid: reply.pid.or(state.pid),
+            pid,
             asked,
         };
+        news
     }
 
-    fn take_screen(&self, fresh: Snapshot) {
-        let mut screen = lock(&self.screen);
-        if **screen != fresh {
-            *screen = Arc::new(fresh);
+    /// Only one reader at a time has the screen of a tab. The comparison holds
+    /// no lock, so the window never waits for it.
+    fn take_screen(&self, fresh: Snapshot) -> News {
+        let last = Arc::clone(&lock(&self.screen));
+        if *last == fresh {
+            return News::Nothing;
         }
+        *lock(&self.screen) = Arc::new(fresh);
+        News::Change
     }
 }
 
@@ -164,6 +204,10 @@ struct Entry {
     /// A question for its state alone, or for its screen, is on its way.
     state_asked: bool,
     screen_asked: bool,
+    /// The window was told of an answer, since `rustermd` is there.
+    told: bool,
+    /// The window has not heard of its newest [`News::Details`].
+    details: bool,
 }
 
 #[derive(Default)]
@@ -171,10 +215,19 @@ struct Work {
     tabs: BTreeMap<SessionId, Entry>,
     /// The last tab that the state reader took, so that each gets its turn.
     last: SessionId,
+    /// When the window hears of the details that wait, at the latest.
+    details_due: Option<Instant>,
     stop: bool,
 }
 
 impl Work {
+    /// A tab with details, once their time has come.
+    fn take_due(&mut self) -> Option<SessionId> {
+        self.details_due.take_if(|due| *due <= Instant::now())?;
+        let mut waiting = self.tabs.iter().filter(|(_, tab)| tab.details);
+        waiting.next().map(|(&id, _)| id)
+    }
+
     /// The next tab to read, with the mark taken off.
     fn take(&mut self, screens: bool) -> Option<(SessionId, Arc<Mirror>)> {
         if screens {
@@ -225,6 +278,14 @@ impl Shared {
 }
 
 impl Shared {
+    /// The window hears of the next answer for the tab, also of an equal one.
+    fn mark_untold(&self, id: SessionId) {
+        if let Some(tab) = lock(&self.work).tabs.get_mut(&id) {
+            tab.told = false;
+        }
+        self.mark(id);
+    }
+
     fn mark_all(&self) {
         for tab in lock(&self.work).tabs.values_mut() {
             (tab.state_due, tab.screen_due) = (true, true);
@@ -366,9 +427,11 @@ impl Drop for Readers {
 }
 
 impl Readers {
-    /// `wake` is called with the tab after each look at it.
+    /// `looked` is called after each look at a tab, and `wake` only
+    /// when the window has to know what was found.
     pub(crate) fn start(
         client: &Arc<DaemonClient>,
+        looked: impl Fn() + Send + Sync + 'static,
         wake: impl Fn(SessionId) + Send + Sync + 'static,
     ) -> io::Result<Arc<Self>> {
         let readers = Arc::new(Self {
@@ -380,14 +443,17 @@ impl Readers {
                 ended: AtomicBool::new(false),
             }),
         });
-        let wake: Arc<dyn Fn(SessionId) + Send + Sync> = Arc::new(wake);
+        let tell = Arc::new(Tell {
+            looked: Box::new(looked),
+            wake: Box::new(wake),
+        });
         for number in 0..=SCREEN_READERS {
             let screens = number > 0;
             let (shared, client) = (Arc::clone(&readers.shared), Arc::clone(client));
-            let wake = Arc::clone(&wake);
+            let tell = Arc::clone(&tell);
             thread::Builder::new()
                 .name(if screens { "tab-screens" } else { "tab-states" }.into())
-                .spawn(move || read(&shared, &client, screens, &*wake))?;
+                .spawn(move || read(&shared, &client, screens, &tell))?;
         }
         Ok(readers)
     }
@@ -397,13 +463,25 @@ impl Readers {
         self.shared.mark(id)
     }
 
+    /// The tabs with news that the window was not woken for.
+    pub(crate) fn take_details(&self) -> Vec<SessionId> {
+        let mut work = lock(&self.shared.work);
+        work.details_due = None;
+        let waiting = work.tabs.iter_mut();
+        waiting
+            .filter_map(|(&id, tab)| std::mem::take(&mut tab.details).then_some(id))
+            .collect()
+    }
+
     pub(crate) fn lost(&self) -> bool {
         self.shared.ended.load(Ordering::Acquire) || self.shared.lost.load(Ordering::Acquire)
     }
 
     fn show(&self, id: SessionId, shown: bool) {
         let mut work = lock(&self.shared.work);
+        let mut due = false;
         if let Some(tab) = work.tabs.get_mut(&id) {
+            due = shown && tab.details;
             // What a hidden tab printed is still marked. The rest is current.
             if shown && !tab.shown && (tab.screen_due || tab.screen_asked) {
                 tab.mirror.old.store(true, Ordering::Release);
@@ -411,39 +489,71 @@ impl Readers {
             }
             tab.shown = shown;
         }
+        if due {
+            work.details_due = Some(Instant::now());
+        }
         drop(work);
         self.shared.changed.notify_all();
     }
 }
 
-fn read(shared: &Shared, client: &DaemonClient, screens: bool, wake: &dyn Fn(SessionId)) {
+struct Tell {
+    looked: Box<dyn Fn() + Send + Sync>,
+    wake: Box<dyn Fn(SessionId) + Send + Sync>,
+}
+
+/// The next tab to read. `Err` is a tab whose details are due.
+fn next(shared: &Shared, screens: bool) -> Option<Result<(SessionId, Arc<Mirror>), SessionId>> {
+    let mut work = lock(&shared.work);
     loop {
-        let (id, mirror) = {
-            let mut work = lock(&shared.work);
-            loop {
-                if work.stop {
-                    return;
-                }
-                if let Some(next) = work.take(screens) {
-                    break next;
-                }
-                work = shared
-                    .changed
-                    .wait(work)
-                    .unwrap_or_else(PoisonError::into_inner);
+        if work.stop {
+            return None;
+        }
+        // One reader looks after the time.
+        if let Some(id) = (!screens).then(|| work.take_due()).flatten() {
+            return Some(Err(id));
+        }
+        if let Some(next) = work.take(screens) {
+            return Some(Ok(next));
+        }
+        let left = work.details_due.filter(|_| !screens);
+        work = match left.map(|due| due.saturating_duration_since(Instant::now())) {
+            Some(left) => {
+                let woken = shared.changed.wait_timeout(work, left);
+                woken.unwrap_or_else(PoisonError::into_inner).0
+            }
+            None => shared
+                .changed
+                .wait(work)
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+    }
+}
+
+fn read(shared: &Shared, client: &DaemonClient, screens: bool, tell: &Tell) {
+    while let Some(next) = next(shared, screens) {
+        let (id, mirror) = match next {
+            Ok(next) => next,
+            Err(id) => {
+                (tell.wake)(id);
+                continue;
             }
         };
         let asked = shared.asked.fetch_add(1, Ordering::AcqRel) + 1;
         let turn = mirror.quiet_turn();
+        let mut found = News::Nothing;
         let answer = client.program_status(id).and_then(|reply| {
-            mirror.take_state(asked, turn, reply);
+            let state = mirror.take_state(asked, turn, reply);
+            // Told also when the screen that belongs to it does not come.
+            found = state;
             if screens {
-                mirror.take_screen(client.snapshot(id)?);
+                found = state.max(mirror.take_screen(client.snapshot(id)?));
             }
             Ok(())
         });
         let gone = answer.as_ref().is_err_and(daemon_gone);
-        let news = shared.lost.swap(gone, Ordering::AcqRel) != gone || answer.is_ok();
+        let turned = shared.lost.swap(gone, Ordering::AcqRel) != gone;
+        let mut wakes = turned;
         // The last change is never skipped, whatever kept the answer away.
         // Only an answer that says no is one, as for a tab that is closed.
         let again = answer.as_ref().is_err_and(|error| !said_no(error))
@@ -455,6 +565,13 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, wake: &dyn Fn(Ses
         if work.stop {
             return;
         }
+        if turned && !gone {
+            // Also a tab that nobody marks: its answer may have come before.
+            for tab in work.tabs.values_mut() {
+                (tab.told, tab.state_due, tab.screen_due) = (false, true, true);
+            }
+        }
+        let mut waits = false;
         // Not there: the tab was closed in the meantime.
         if let Some(tab) = work.tabs.get_mut(&id) {
             if screens {
@@ -467,17 +584,30 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, wake: &dyn Fn(Ses
                 if std::mem::take(&mut tab.asked_before) {
                     tab.screen_due = true;
                 } else {
-                    mirror.old.store(false, Ordering::Release);
+                    // From now on the wheel and the pointer do something.
+                    wakes |= mirror.old.swap(false, Ordering::AcqRel);
                 }
             }
+            wakes |= answer.is_ok() && !std::mem::replace(&mut tab.told, true);
+            wakes |= found == News::Change || found == News::Details && tab.shown;
+            // Until the window takes them, also with a wake for this tab.
+            tab.details |= found == News::Details && !wakes;
+            waits = tab.details;
             tab.state_due |= again;
             tab.screen_due |= again && screens;
+        }
+        if waits {
+            let end = Instant::now() + DETAILS_WAIT;
+            work.details_due.get_or_insert(end);
         }
         drop(work);
         // Another reader may take what this one could not.
         shared.changed.notify_all();
-        if news {
-            wake(id);
+        if answer.is_ok() {
+            (tell.looked)();
+        }
+        if wakes {
+            (tell.wake)(id);
         }
     }
 }
@@ -531,6 +661,8 @@ impl WindowTransport {
                 screen_due: true,
                 state_asked: false,
                 screen_asked: false,
+                told: false,
+                details: false,
             },
         );
         readers.shared.changed.notify_all();
@@ -736,7 +868,10 @@ impl SessionTransport for WindowTransport {
         let asked = self.readers.shared.asked.fetch_add(1, Ordering::AcqRel) + 1;
         let turn = self.mirror.quiet_turn();
         let reply = self.client.program_status(self.id)?;
-        self.mirror.take_state(asked, turn, reply);
+        if self.mirror.take_state(asked, turn, reply) != News::Nothing {
+            // The reader will find nothing new in it.
+            self.readers.shared.mark_untold(self.id);
+        }
         Ok(())
     }
 
@@ -767,15 +902,168 @@ mod tests {
         Arc<Readers>,
         WindowTransport,
     ) {
-        let path = PathBuf::from(format!("/tmp/rt-wt-{}-{name}.sock", std::process::id()));
+        // Two tests may take the same name.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/rt-wt-{}-{name}-{n}.sock", std::process::id()));
         let server = DaemonServer::start(&path).unwrap();
         let client = Arc::new(DaemonClient::connect(&path).unwrap());
         let options = SpawnOptions::new("/bin/cat", "/");
         let request = SpawnSessionRequest::from_options("w".into(), options, false);
         let info = client.spawn_session(request).unwrap();
-        let readers = Readers::start(&client, |_| {}).unwrap();
+        let readers = Readers::start(&client, || {}, |_| {}).unwrap();
         let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
         (server, client, readers, tab)
+    }
+
+    /// As [`attached`], with the tabs that the window was woken for.
+    fn told(name: &str) -> (Arc<DaemonClient>, Arc<Readers>, WindowTransport, Told) {
+        let (server, client, quiet, tab) = attached(name);
+        drop((quiet, tab));
+        let looks = Arc::new(AtomicU64::new(0));
+        let (tell, wakes) = std::sync::mpsc::channel();
+        let looked = Arc::clone(&looks);
+        let look = move || {
+            looked.fetch_add(1, Ordering::AcqRel);
+        };
+        let wake = move |id| {
+            let _ = tell.send(id);
+        };
+        let readers = Readers::start(&client, look, wake).unwrap();
+        let info = client.status().unwrap().sessions.remove(0);
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let told = Told {
+            wakes,
+            looks,
+            server,
+        };
+        assert!(told.wakes_in(500) > 0, "the first answer");
+        (client, readers, tab, told)
+    }
+
+    struct Told {
+        wakes: std::sync::mpsc::Receiver<SessionId>,
+        looks: Arc<AtomicU64>,
+        server: DaemonServer,
+    }
+
+    impl Told {
+        /// The wakes until none has come for `quiet` ms.
+        fn wakes_in(&self, quiet: u64) -> usize {
+            let quiet = Duration::from_millis(quiet);
+            std::iter::from_fn(|| self.wakes.recv_timeout(quiet).ok()).count()
+        }
+    }
+
+    fn reports(client: &DaemonClient, id: SessionId, state: &str) {
+        let line = format!("\x1b]7501;state={state}:app={state}\x07\r");
+        client.write_user(id, line.as_bytes()).unwrap();
+        until("the report", || {
+            let status = client.program_status(id).unwrap().status;
+            status.is_some_and(|status| status.app.as_deref() == Some(state))
+        });
+    }
+
+    #[test]
+    fn an_equal_answer_wakes_nobody_and_is_still_a_look_at_the_tab() {
+        let (_client, readers, tab, told) = told("look");
+        let looks = told.looks.load(Ordering::Acquire);
+        readers.mark(tab.id);
+        assert_eq!(told.wakes_in(500), 0);
+        assert!(told.looks.load(Ordering::Acquire) > looks);
+        told.server.shutdown();
+    }
+
+    /// No reader hears of the report by itself here.
+    #[test]
+    fn what_the_resume_guard_reads_first_still_wakes_the_window() {
+        let (client, _readers, tab, told) = told("guard");
+        reports(&client, tab.id, "blocked");
+        assert_eq!(told.wakes_in(300), 0);
+        tab.sync_state().unwrap();
+        assert!(told.wakes_in(500) > 0);
+        tab.sync_state().unwrap();
+        assert_eq!(told.wakes_in(500), 0, "nothing changed");
+        told.server.shutdown();
+    }
+
+    #[test]
+    fn every_tab_is_told_when_rustermd_answers_again() {
+        let (client, readers, tab, told) = told("again");
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/cat", "/"),
+            false,
+        );
+        let info = client.spawn_session(request).unwrap();
+        let other =
+            WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        assert!(told.wakes_in(500) > 0);
+        readers.shared.lost.store(true, Ordering::Release);
+        // Only this one has a question. Nobody says anything of the other.
+        readers.mark(tab.id);
+        let end = Duration::from_millis(500);
+        let mut heard: Vec<_> = std::iter::from_fn(|| told.wakes.recv_timeout(end).ok()).collect();
+        heard.sort_unstable();
+        heard.dedup();
+        assert_eq!(heard, [tab.id, other.id]);
+        told.server.shutdown();
+    }
+
+    /// Nothing else wakes the window here, as the system metrics do in the app.
+    #[test]
+    fn details_of_a_hidden_tab_wake_once_and_not_later_than_their_limit() {
+        let (server, client, quiet, tab) = attached("details");
+        drop((quiet, tab));
+        let (tell, told) = std::sync::mpsc::channel();
+        let readers = Readers::start(
+            &client,
+            || {},
+            move |id| {
+                let _ = tell.send((id, Instant::now()));
+            },
+        )
+        .unwrap();
+        let info = client.status().unwrap().sessions.remove(0);
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let report = |state: &str, progress: u8| {
+            let line = format!("\x1b]7501;state={state}:app=x:progress={progress}\x07\r");
+            client.write_user(tab.id, line.as_bytes()).unwrap();
+            until("the report", || {
+                readers.mark(tab.id);
+                let status = lock(&tab.mirror.state).status.clone();
+                status.is_some_and(|status| status.progress == Some(progress))
+            });
+        };
+        report("working", 1);
+        while told.recv_timeout(Duration::from_millis(500)).is_ok() {}
+        let start = Instant::now();
+        report("working", 2);
+        report("working", 3);
+        let (id, at) = told.recv_timeout(Duration::from_secs(8)).expect("a wake");
+        assert_eq!((id, readers.take_details()), (tab.id, vec![tab.id]));
+        let waited = at - start;
+        assert!(
+            waited > DETAILS_WAIT - Duration::from_millis(500),
+            "{waited:?}"
+        );
+        assert!(waited < DETAILS_WAIT + Duration::from_secs(1), "{waited:?}");
+        // The window has them, so nothing is due. A new state does not wait.
+        assert!(told.recv_timeout(Duration::from_millis(500)).is_err());
+        report("blocked", 4);
+        assert!(told.recv_timeout(Duration::from_millis(500)).is_ok());
+        while told.recv_timeout(Duration::from_millis(500)).is_ok() {}
+        // Nor do they wait once the tab is shown, also when no screen is due.
+        report("blocked", 5);
+        let read = || !lock(&readers.shared.work).tabs[&tab.id].state_due;
+        until("no question", read);
+        let mut work = lock(&readers.shared.work);
+        work.tabs.get_mut(&tab.id).unwrap().screen_due = false;
+        drop(work);
+        assert!(told.recv_timeout(Duration::from_millis(500)).is_err());
+        tab.set_shown(true);
+        assert!(told.recv_timeout(Duration::from_millis(500)).is_ok());
+        server.shutdown();
     }
 
     /// The Claude id check types only when this number did not change.

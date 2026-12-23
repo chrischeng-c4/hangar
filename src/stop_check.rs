@@ -461,6 +461,7 @@ fn quit(state: Shared, sessions: &Rc<Sessions>) {
     if waits {
         return;
     }
+    crate::apply_details(state, sessions);
     // The shells end now; their Claude ids stay saved.
     state.1.update(|h| h.quit_confirmed = true);
     let answer = STOPPED.with(|s| s.borrow().clone());

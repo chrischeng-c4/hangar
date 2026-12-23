@@ -61,6 +61,7 @@ pub mod peer;
 mod picker;
 mod profile_view;
 pub mod profiles;
+pub mod redraws;
 mod restart;
 mod restart_claude;
 mod restart_window;
@@ -3488,6 +3489,7 @@ fn window(
         });
         let answering = Rc::clone(&pulls);
         cx.receive(wakes, move |()| {
+            redraws::arrived("pull request");
             let key = state.with(Rusterm::pull_key);
             let line = key
                 .as_ref()
@@ -3512,8 +3514,12 @@ fn window(
         start_claude_view::watch(cx, state, set_state, &sessions);
         process_page::watch(state, Rc::clone(&sessions));
         context_view::watch(cx, state, set_state);
-        cx.receive(ticks, move |()| set_state.update(|_| {}));
+        cx.receive(ticks, move |()| {
+            redraws::arrived("elapsed time");
+            set_state.update(|_| {});
+        });
         cx.receive(counts, move |(folder, changes)| {
+            redraws::arrived("changed files");
             set_state.update(|h| match changes {
                 Some(changes) => {
                     h.changes.insert(folder, changes);
@@ -3558,22 +3564,26 @@ fn window(
         }
         // Output can arrive far more often than the window draws.
         cx.wake_on_redraw();
+        redraws::watch(cx);
 
         let woken_sessions = Rc::clone(&sessions);
         let notify_tracker = Rc::new(std::cell::RefCell::new(
             notify::NotificationTracker::default(),
         ));
         let notify_sink = Arc::clone(&notifier);
-        cx.receive(inbox, move |id| {
+        let heard = Rc::new(move |id| {
             // A closed or parked session may still have a wake on the way.
             let Some(live) = woken_sessions.live(id) else {
+                redraws::arrived("closed tab");
                 woken_sessions.reap_expired_parked(Instant::now());
                 notify_tracker.borrow_mut().forget(id);
                 return;
             };
             // Only rebuild `CellGrid` for the currently displayed tab. Hidden
             // tabs refresh on demand when switched back into view.
-            if state.with(|rusterm| rusterm.shown_live() == Some(id)) {
+            let shown = state.with(|rusterm| rusterm.shown_live() == Some(id));
+            redraws::arrived(if shown { "shown tab" } else { "hidden tab" });
+            if shown {
                 live.refresh();
                 // The answer of a search can arrive with a wake.
                 let matched = live.search_count();
@@ -3665,6 +3675,16 @@ fn window(
             }
             stop_check::settle((state, set_state), &woken_sessions, id);
         });
+        let (details, hears) = (Rc::clone(&sessions), Rc::clone(&heard));
+        cx.receive(inbox, move |id| {
+            // Taken first: this tab can be one of them.
+            let others = details.take_details();
+            others
+                .into_iter()
+                .filter(|&other| other != id)
+                .for_each(&*hears);
+            hears(id);
+        });
         let (stopped_tx, stopped_rx) = cx.channel::<Result<(), String>>();
         stop_check::hear_stops(stopped_tx);
         let quitting = Rc::clone(&sessions);
@@ -3677,9 +3697,11 @@ fn window(
         });
         let asked = Rc::clone(&sessions);
         cx.receive(answers, move |answer| {
+            redraws::arrived("answer");
             take_answer((state, set_state), &asked, answer)
         });
         cx.receive(telemetry_rx, move |snapshot| {
+            redraws::arrived("telemetry");
             set_state.update(|rusterm| {
                 rusterm.telemetry = Some(snapshot);
             });
@@ -3688,11 +3710,14 @@ fn window(
             set_state.update(|h| profile_view::receive(h, reply))
         });
         cx.receive(hive_rx, move |reply| {
+            redraws::arrived("hive");
             set_state.update(|rusterm| hive_view::receive(rusterm, reply));
         });
         let reap_sessions = Rc::clone(&sessions);
         cx.receive(sys_rx, move |snapshot| {
+            redraws::arrived("system metrics");
             reap_sessions.reap_expired_parked(Instant::now());
+            reap_sessions.take_details().into_iter().for_each(&*heard);
             set_state.update(|rusterm| {
                 rusterm.sys_metrics = Some(snapshot);
                 hive_view::refresh_if_open(rusterm);
@@ -3700,6 +3725,7 @@ fn window(
         });
         let ctl_sessions = Rc::clone(&sessions);
         cx.receive(control_rx, move |envelope| {
+            redraws::arrived("control command");
             handle_control_request((state, set_state), &ctl_sessions, envelope);
         });
         let fitted = Rc::clone(&sessions);
@@ -3922,7 +3948,9 @@ pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>)
     sessions.focus(shown);
 }
 
-pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
+pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
+    apply_details(state, sessions);
+    let set_state = state.1;
     set_state.update(|rusterm| {
         rusterm.quit_dialog = None;
         rusterm.quit_confirmed = true;
@@ -3930,6 +3958,13 @@ pub(crate) fn quit_detach((_, set_state): Shared, sessions: &Rc<Sessions>) {
     // The tabs run on in rustermd, and get what was typed last.
     sessions.flush();
     sessions.close_window();
+}
+
+/// Takes what no wake has brought yet, before the state is saved for good.
+pub(crate) fn apply_details(state: Shared, sessions: &Rc<Sessions>) {
+    for id in sessions.take_details() {
+        apply_claude(state, sessions, id);
+    }
 }
 
 /// Applies what is known of the Claude of one tab, as its wake does.
