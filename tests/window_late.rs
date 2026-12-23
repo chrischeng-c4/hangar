@@ -360,46 +360,6 @@ fn the_wheel_and_the_pointer_type_nothing_on_an_old_screen() {
     assert_eq!(screen.scroll_offset, 0, "the lines added up");
 }
 
-/// The command leaves the screen while the button of the mouse is down.
-#[test]
-fn a_command_that_went_away_during_the_click_is_not_typed() {
-    let mut app = App::open("click-gone");
-    app.direct.write_user(0, b"! echo typed\r").expect("write");
-    wait(&mut app.harness, "the command", |h| {
-        h.runtime().dom().by_id("bang-run-0-0").is_some()
-    });
-    app.settle();
-    let (x, y) = origin(&app);
-    let click = |app: &mut App, phase| {
-        let input = PointerInput {
-            phase,
-            button: Some(PointerButton::Primary),
-            position: (x + 32., y + 16.),
-            bounds: Rect::default(),
-            modifiers: Modifiers {
-                meta: true,
-                ..Modifiers::default()
-            },
-            click_count: u32::from(phase == PointerPhase::Down) as _,
-        };
-        let runtime = app.harness.runtime_mut();
-        runtime.dispatch_pointer_input(input).expect("taken");
-        app.harness.draw();
-    };
-    click(&mut app, PointerPhase::Down);
-    for n in 0..60 {
-        app.print(0, &format!("line-{n}"));
-    }
-    wait(&mut app.harness, "the lines", |h| {
-        grid(h, 0).contains("got-line-59")
-    });
-    app.settle();
-    let before = app.daemon.asked("write_user", Some(0));
-    click(&mut app, PointerPhase::Up);
-    app.settle();
-    assert_eq!(app.daemon.asked("write_user", Some(0)), before);
-}
-
 /// The questions before a paste or a send change nothing.
 #[test]
 fn a_question_before_a_send_is_asked_again_when_its_connection_breaks() {

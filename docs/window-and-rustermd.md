@@ -66,7 +66,7 @@ The subscription can break while `rustermd` runs: it drops a subscriber that doe
 | Mouse reports | Encoded with the mode and the cell of the screen that the user sees. In a tab that was just shown a press, the wheel and a move of the pointer do nothing until its current screen is there: the program that wanted them may have ended, and they would be typed at the prompt. The lines of the wheel do not add up in this time. |
 | A key after scrolling | The view goes back to the bottom also when the scrolled screen has not arrived yet. |
 | Cursor and key modes | From the newest screen in the window. In a tab without a current screen the writer reads the modes before it sends the key. A program that has just changed a mode gets a key in the old form until its screen arrives, as today between two wakes. |
-| `! <cmd>` buttons, `⌘+Click` on a command | The writer reads the screen right before it types, and types nothing when the command is gone from it or when there is no answer. A click compares with the screen of the press, not with the one of the release. |
+| `! <cmd>` buttons, `⌘+Click` on a command | The writer reads the screen right before it types, and types nothing when the command is gone from it or when there is no answer. A ⌘+Click compares with the screen of the release. A command that left the screen between the press and the release is typed as it was seen at the press, without its Enter ([terminal input](terminal-input-and-rendering.md)). |
 | `⌘+Click` on a link or a file | Does nothing while the old screen of a tab that was just shown is in view. |
 | Search | The answer already comes from another thread. The jump to a match becomes a request with a later answer, and an answer for an older query is dropped. |
 
@@ -135,7 +135,7 @@ A command has up to three steps. The window thread finds the tab and checks the 
 | `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4 |
 | `pipeline` (`CheckIdle`) | removing a profile | worker | 4 |
 | `shutdown` | Stop all | worker | 4 |
-| `hello`, `status`, `subscribe` | start of the window | stay: before the first frame | – |
+| `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
 | `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
 
 ## The layout and the Auto-Ask switches

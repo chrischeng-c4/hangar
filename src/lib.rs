@@ -3405,7 +3405,7 @@ fn window(
         move_view::arrive(&mut rusterm);
         let first = rusterm.shown_live();
         if sessions.is_daemon_connected() {
-            sessions.save_daemon_layout(rusterm.daemon_layout());
+            sessions.save_first_layout(rusterm.daemon_layout());
         }
         let (rush_results, versions) = cx.channel();
         rusterm.rush_results = Some(rush_results);

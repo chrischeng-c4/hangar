@@ -200,8 +200,6 @@ struct Shown {
     /// What was under the pointer when a `⌘+Click` began. `Up` opens this,
     /// also when the screen changed in between.
     pressed_link: Option<links::LinkTarget>,
-    /// The screen of that press.
-    pressed_screen: Option<Arc<Snapshot>>,
     /// Last hover cell reported in `MouseMode::Motion` (`?1003h`), to avoid duplicates.
     last_hover_cell: Option<(u16, u16)>,
     /// The size of a cell, known after the first layout.
@@ -239,7 +237,6 @@ impl Shown {
             selection: None,
             gesture: None,
             pressed_link: None,
-            pressed_screen: None,
             last_hover_cell: None,
             cell: CellMetrics {
                 width: font_size * 0.6,
@@ -1115,7 +1112,6 @@ impl Live {
             shown.selection = None;
             shown.gesture = None;
             shown.pressed_link = None;
-            shown.pressed_screen = None;
             shown.search_matches.clear();
             shown.search_current = None;
             shown.search_jump = true;
@@ -1268,16 +1264,20 @@ impl Live {
         self.focus();
     }
 
-    /// Types a command that was clicked, without its Enter. `screen` is the
-    /// one of the press.
-    fn type_shown(&self, cmd: String, screen: Arc<Snapshot>) {
+    /// Types a command that was clicked, without its Enter.
+    fn type_shown(&self, cmd: String) {
+        let screen = Arc::clone(&self.shown.borrow().snapshot);
         self.send_checked(
             cmd.len(),
             Box::new(move |now| {
-                let mut blocks = links::visible_bang_blocks(&screen).into_iter();
-                let still = blocks
-                    .find(|block| block.command == cmd)
-                    .is_some_and(|block| links::still_shown(&now.screen, &screen, &block));
+                let has = |screen: &Snapshot| {
+                    let mut blocks = links::visible_bang_blocks(screen).into_iter();
+                    blocks.find(|block| block.command == cmd)
+                };
+                // One that left between the press and the release is typed as
+                // it was seen at the press.
+                let still = has(&screen)
+                    .is_none_or(|block| links::still_shown(&now.screen, &screen, &block));
                 if !still {
                     return Steps::new();
                 }
@@ -1509,7 +1509,6 @@ impl Live {
                     origin: input.position,
                 });
                 shown.pressed_link = Some(target);
-                shown.pressed_screen = Some(screen);
                 shown.last_hover_cell = None;
                 drop(shown);
                 self.focus();
@@ -1825,16 +1824,13 @@ impl Live {
         let gesture = self.shown.borrow_mut().gesture.take();
         match gesture {
             Some(PointerGesture::CmdClick { .. }) => {
-                let (target, screen) = {
-                    let mut shown = self.shown.borrow_mut();
-                    (shown.pressed_link.take(), shown.pressed_screen.take())
-                };
-                match (target, screen) {
-                    (Some(links::LinkTarget::BangCommand(cmd)), Some(screen)) => {
-                        self.type_shown(cmd, screen);
+                let target = self.shown.borrow_mut().pressed_link.take();
+                match target {
+                    Some(links::LinkTarget::BangCommand(cmd)) => {
+                        self.type_shown(cmd);
                     }
-                    (Some(other), _) => self.open(&other),
-                    (None, _) => {}
+                    Some(other) => self.open(&other),
+                    None => {}
                 }
                 self.focus();
             }
