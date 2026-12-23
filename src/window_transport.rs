@@ -899,7 +899,10 @@ mod tests {
         Arc<Readers>,
         WindowTransport,
     ) {
-        let path = PathBuf::from(format!("/tmp/rt-wt-{}-{name}.sock", std::process::id()));
+        // Two tests may take the same name.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/rt-wt-{}-{name}-{n}.sock", std::process::id()));
         let server = DaemonServer::start(&path).unwrap();
         let client = Arc::new(DaemonClient::connect(&path).unwrap());
         let options = SpawnOptions::new("/bin/cat", "/");
@@ -994,7 +997,8 @@ mod tests {
             WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
         assert!(told.wakes_in(500) > 0);
         readers.shared.lost.store(true, Ordering::Release);
-        readers.shared.mark_all();
+        // Only this one has a question. Nobody says anything of the other.
+        readers.mark(tab.id);
         let end = Duration::from_millis(500);
         let mut heard: Vec<_> = std::iter::from_fn(|| told.wakes.recv_timeout(end).ok()).collect();
         heard.sort_unstable();

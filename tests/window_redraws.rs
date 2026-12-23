@@ -391,7 +391,8 @@ fn the_branch_follows(tag: &str, hidden: bool) {
             watch(&mut app, Duration::from_millis(300));
         }
         let nodes = app.harness.runtime().snapshot().dom.nodes;
-        // The screen shows the path, which has no `branch-`.
+        // The paths on the screen have `branch-shown` or `branch-hidden`, and
+        // not the name of a branch.
         let view = format!("{nodes:?}");
         for name in ["branch-one", "branch-two"] {
             assert_eq!(
