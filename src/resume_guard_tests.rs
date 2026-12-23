@@ -1503,3 +1503,126 @@ fn the_report_of_the_move_is_in_place_of_the_tabs_until_it_was_seen() {
     assert!(has(&harness, "workspace-0"));
     assert!(!has(&harness, "move-show"));
 }
+
+// ----- the tab's own conversation, when the newer one is not free (#217) -------
+
+/// The next window over what `shown` saves, with its tabs resumed.
+fn restarted(shown: &Rusterm) -> Rusterm {
+    let saved = serde_json::to_string(&shown.saved()).unwrap();
+    let saved: Saved = serde_json::from_str(&saved).unwrap();
+    let back = Rusterm::restored(&saved, |_| "~".to_owned());
+    launched(back.workspaces[0].sessions.clone())
+}
+
+/// The conversations that the tabs resume, sorted.
+fn resumed_ids(shown: &Rusterm) -> Vec<&str> {
+    let tabs = shown.workspaces[0].sessions.iter();
+    let mut ids: Vec<_> = tabs
+        .filter(|tab| tab.program == Program::Claude)
+        .filter_map(|tab| tab.claude_session_id.as_deref())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn of_two_ids_its_own_is_resumed_when_another_tab_has_the_newer_one() {
+    let home = Home::new();
+    age(&home.said("own"), 3600);
+    age(&home.said("x"), 600);
+    let has = || tab(Some("x"), None);
+    let both_ids = || tab(Some("own"), Some("x"));
+    for (tabs, at) in [(vec![has(), both_ids()], 1), (vec![both_ids(), has()], 0)] {
+        let mut shown = launched(tabs);
+        // Also over a second restart, and a third.
+        for start in 1..4 {
+            let tab = &shown.workspaces[0].sessions[at];
+            assert_eq!(ids(tab), both(Some("own"), Some("x")), "{at} {start}");
+            assert_eq!(tab.program, Program::Claude, "{at} {start}");
+            assert!(tab.resume_pending, "{at} {start}");
+            let other = &shown.workspaces[0].sessions[1 - at];
+            assert_eq!(other.claude_session_id.as_deref(), Some("x"));
+            assert_eq!(resumed_ids(&shown), ["own", "x"], "{at} {start}");
+            shown = restarted(&shown);
+        }
+    }
+}
+
+#[test]
+fn of_two_ids_its_own_is_resumed_when_the_newer_one_is_held() {
+    let home = Home::new();
+    age(&home.said("own"), 3600);
+    home.held("x");
+    let mut shown = launched(vec![tab(Some("own"), Some("x"))]);
+    for start in 1..4 {
+        assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")), "{start}");
+        assert_eq!(first(&shown).program, Program::Claude, "{start}");
+        assert_eq!(resumed_ids(&shown), ["own"], "{start}");
+        shown = restarted(&shown);
+    }
+}
+
+#[test]
+fn of_two_ids_none_is_resumed_or_lost_when_both_are_held() {
+    let home = Home::new();
+    age(&home.said("own"), 3600);
+    home.held("x");
+    let body = r#"{"sessionId":"own"}"#;
+    home.process("default", 9002, body, &["claude"], Some("/p"));
+    let mut shown = launched(vec![tab(Some("own"), Some("x"))]);
+    for start in 1..3 {
+        assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")), "{start}");
+        assert_eq!(first(&shown).program, Program::Shell, "{start}");
+        assert!(first(&shown).resume_pending, "{start}");
+        shown = restarted(&shown);
+    }
+}
+
+/// `tab send` leaves a text at the prompt while the transcript is watched. The
+/// resume line would be run together with it.
+#[test]
+fn a_text_that_is_sent_while_the_conversation_is_watched_stops_the_line() {
+    use crate::resume_once::{Found, Look, Pending};
+    use crate::terminal::{Prompt, SpawnOptions, Terminal};
+    use crate::transport::{InProcessTransport, SessionTransport};
+    let home = Home::new();
+    // Written just now, so it is watched.
+    age(&home.said("x"), 1);
+    // A shell with an empty prompt, as a line editor marks it.
+    let script = r"stty -icanon -echo; printf '$ \033]133;B\007\033[?2004h'; read line";
+    let mut options = SpawnOptions::new("/bin/sh", "/tmp");
+    options.args = vec!["-c".into(), script.into()];
+    let terminal = Terminal::spawn(options, || {}).unwrap();
+    let shell = Arc::new(InProcessTransport::new(terminal));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while shell.prompt() != Prompt::Ready {
+        assert!(Instant::now() < deadline, "{:?}", shell.prompt());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let shown = rusterm(vec![tab(Some("x"), None)]);
+    let pending = Pending {
+        tab_id: first(&shown).tab_id.clone(),
+        live: 1,
+        binding: shown.profile.binding(),
+        places: crate::resume_guard::Places::current(),
+        input_seq: shell.user_input_seq(),
+        seen: Some("x".to_owned()),
+        look: Look::First {
+            tab: Box::new(first(&shown).clone()),
+            held: Default::default(),
+            gone: None,
+            left: Some(shell.clone()),
+        },
+    };
+    let sender = Arc::clone(&shell);
+    let sent = std::thread::spawn(move || {
+        std::thread::sleep(WATCH / 4);
+        sender.send_control_input("make", false).unwrap();
+    });
+    super::test::WAITS.with(|waits| waits.set(0));
+    let found = crate::resume_once::look(vec![pending]);
+    sent.join().unwrap();
+    assert_eq!(super::test::WAITS.with(std::cell::Cell::get), 1);
+    assert_eq!(shell.prompt(), Prompt::Typed);
+    assert!(matches!(found[0].1, Found::InUse), "typed after `make`");
+}
