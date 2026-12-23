@@ -225,3 +225,33 @@ The update check runs the installed program only after no staging file is left a
 A saved state can hold one Claude session id in two tabs (an older Hangar could save a wrong one). Only one of them resumes it. In this order: a tab whose shell still runs; a tab that was not still resuming; the first in the window (profile, workspace, tab). Names are not used: the window does not know the name of a conversation before it resumed, so a saved name cannot say which tab is right. The others start a plain shell and keep name and pin, without the id; the reason is logged. The same holds for a reopened closed tab whose conversation an open tab holds. A stop names the tabs that would not get theirs, and so does the upgrade screen.
 
 A resuming tab does not stop being one because the user works in its shell: see #125.
+
+## Resume a tab when it is first shown (#217)
+
+Design approved by the owner on 2026-12-23, with the artboards [tab strip, tab list and sidebar](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-resume-tab-list), [the first look](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-resume-first-look) and [tabs that start at once, and the CLI](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-resume-at-once-cli). The first pull request has all but the text and messages for such a tab; those come with the second one.
+
+- At the start, only the shown tab and the pinned tabs start. A tab that still runs in `rustermd` is attached as before. Every other Claude tab is **not started**: it keeps its name, folder, pin and conversation id. A plain shell tab starts when it is shown, as before, and looks as before.
+- Such a tab has a moon icon and a dimmer name, is named `Not started` for screen readers and in `tab list`, and counts in no status of the sidebar. ⌘J does not stop at it.
+- Showing it starts it once. The terminal area says `Starting this tab…` until the shell has written something, and keys typed then go nowhere. The context row does not change.
+- The resume checks (a conversation that may still run, one that another tab has) are made when the tab starts, and not at the start of the window. When two saved tabs have the same conversation, the window still decides at its start which one keeps it.
+- It has no session number (`#-` in `tab list`), so its name or its tab id addresses it. `tab focus` starts it. `tab close`, `tab pin` and `tab move` do not. `tab read` answers `tab '<name>' has not started`. `msg send @all` skips such tabs and says how many. No Auto-Ask.
+- A tab that is not started cannot take messages of other Claude sessions: no `claude` runs in it, so they do not find it. Only what comes through Rusterm (`tab send`, `msg send` and the MCP tools) reaches it.
+
+**What is saved.** The file has no new field, so an older version reads it and resumes every tab, as it always did. A tab that was never started is written as it was read, with the status and the summary of its last run. While it waits, the window keeps that status aside and gives it back when the tab starts. "Not started" is not saved: after "Stop all", an update or a crash, every tab that does not run is not started again.
+
+**The branch** is not in the file. The window reads it from the checkout of the saved folder, on a thread of its own, so the lists show what is checked out there now.
+
+**The start of a tab** does not wait on the thread of the window (see [window-and-rustermd.md](window-and-rustermd.md)). A worker asks `rustermd` for the shell and the window attaches the answer. Then the resume guard looks, on its own thread, and types the line. A tab that is closed while its shell starts is not opened again: its shell is closed when it arrives, unless somebody has typed into it. The same holds when the tab was opened again meanwhile and has another shell. A window without `rustermd` starts the shell at once, in the window.
+
+**Pinned tabs start in groups of 4.** The shown tab is asked for first, and the first group right after it. The groups follow the order of the sidebar and the tab strip, first in the profile that is in view and then in the others. Pinned tabs of a profile that is not in view start too; its selected tab starts when the profile is shown. The next group starts when each tab of the group is through, or after 10 s. A tab is through when
+
+- Claude Code has reported its state in the new shell (OSC 7501). This is what **ready** means;
+- its conversation is not resumed: another tab has it, or it may still run. The tab says so in its notice, as before;
+- its shell could not start, or has ended;
+- it was closed or unpinned.
+
+A tab that is closed or unpinned while it waits for its group is taken out. Pinning a tab that is not started does not start it. A pinned tab that is shown starts at once.
+
+Why 4: each resume loads its conversation and starts its helper programs, and starting all of them at once is what #217 removes (108 `claude` processes within 5 minutes). Four at a time keeps that short on a Mac with many cores, and 12 pinned tabs still start within three groups.
+
+**Text or a message for a tab that is not started** (owner, 2026-12-23: start it, then send; second pull request). The tab starts in the background and the view does not move. Rusterm holds the text until Claude is ready, and never types it into the shell. 60 s after the start without that report, the text is dropped and recorded as failed. The command answers at once, because a control request has 15 s. Until the second pull request, `tab send` and `msg send` answer `tab '<name>' has not started` and type nothing.
