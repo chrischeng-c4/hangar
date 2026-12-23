@@ -132,7 +132,10 @@ fn a_connection_that_is_lost_twice_says_so() {
     for _ in 0..2 {
         daemon.cut("spawn_session", Cut::Before);
     }
-    let error = window.spawn_session(of_a_new_tab()).unwrap_err().to_string();
+    let error = window
+        .spawn_session(of_a_new_tab())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("rustermd"), "{error}");
     assert_eq!(direct.status().unwrap().sessions.len(), 1);
 }
