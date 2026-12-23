@@ -126,6 +126,19 @@ There are two pull requests:
 - **A: commands that need no third step.** `tab read`, `ws discover` and `tab send`. `tab send` answers when the text is written, also without Enter; before, it answered when the text was in the queue. When the text is lost on the way, the answer is the error `failed to write to terminal: ...`, and it says whether a part may have arrived.
 - **B: commands that start a shell or make a worktree**, and the tab picker. They need the third step.
 
+## Small waits (part 4, first step)
+
+These do not start a shell, so they need no state "starting". Nothing new is seen.
+
+**The switches of the telemetry panel** go to one background thread, which sends them in the order in which they were made. Of two values for the same switch that still wait, only the newer one is sent. A reset is always sent. A window that closes gives them the same last second as the layout.
+
+**Removing a profile.** A worker asks `rustermd` whether an agent of the profile still works. Nothing is removed before the answer is there. Then the window looks again, because a tab can have been opened in the meantime: the same conditions hold as at the press. The profile is removed only when the question is still open for the same profile. Cancel and Esc take the removal back. While the answer is on its way, a second press does nothing.
+
+**Two looks at the disk.** They had no limit, so a network drive that does not answer stopped the window.
+
+- `kind` in the answers of the `workspace` commands is found out by the control worker. The command itself is carried out in the window as before. When the disk does not answer, only the caller waits, until its time-out.
+- The path of a new worktree in the workspace settings comes from a look on a thread, once when the settings open. The line is there when the answer is. Another choice of "Worktree location" changes it without the disk.
+
 ## Every call from the window thread to rustermd or git
 
 | Call | Where it comes from | New way | Part |
@@ -148,8 +161,10 @@ There are two pull requests:
 | `spawn_session` | `tab open`, `ws create`, `tab reopen`, a command for a tab without a shell | control worker, then attached | 3 B |
 | `spawn_session` | new tab, new workspace, reopening, starting again, a saved tab that is shown | worker; the tab appears when its shell runs | 4 |
 | `save_layout`, `set_auto_nudge` | every change of tab, every change of the status of an agent | a background thread for each, only the newest value | 1 |
-| `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4 |
-| `pipeline` (`CheckIdle`) | removing a profile | worker | 4 |
+| `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4, first step |
+| `pipeline` (`CheckIdle`) | removing a profile | worker, then a second look in the window | 4, first step |
+| the kind of a folder, which only reads files | `workspace list` and other `workspace` commands | control worker | 4, first step |
+| the main checkout of a folder, which only reads files | workspace settings, each time they were drawn | a thread, once | 4, first step |
 | `shutdown` | Stop all | worker | 4 |
 | `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
 | `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
@@ -228,5 +243,6 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The resume guard does not type when a key came first, from this window or from another client.
 - A paste, a send and a button on a screen that is late or was never read; a copy in one tab and a paste in another; a subscription that broke (`tests/window_late.rs`).
 - Control commands with late answers: `tab read`, `ws discover` and `tab send` do not stop the window, a text is "sent" only when it is written, and what a caller gave up is not carried out later (`tests/control_waits.rs`).
+- The telemetry switches, removing a profile, and the two looks at the disk (`tests/small_waits.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).
