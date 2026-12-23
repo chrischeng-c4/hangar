@@ -155,7 +155,11 @@ impl Desk {
             # A line editor reads each key.
             stty -icanon -echo
             printf 'hello\r\n$ \033]133;B\007\033[?2004h'
-            read line; echo "$line" >> "$D/typed.$T"
+            read line
+            # The line can come before the prompt. A shell says when it runs one;
+            # else the prompt looks empty, and a text is typed there.
+            printf '\033]133;C\007'
+            echo "$line" >> "$D/typed.$T"
             while [ -e "$D/hold" ]; do sleep 0.2; done
             printf '\033]7501;state=idle:app=claude-code\033\\'
             while read line; do echo "$line" >> "$D/typed.$T"; done"#,
