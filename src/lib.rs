@@ -6430,10 +6430,10 @@ fn rpc_workspace_create(
     let start = sessions.begin_start(&tab_id::new(), "", select, &binding)?;
     let home = sessions.home().map(Path::to_path_buf);
     Ok(Reply::Then(Box::new(move |call| {
+        call.waits("no workspace opens, because its shell did not start in time".to_owned());
         let folder = expand_dir_path(&folder_raw, home.as_deref(), None)?;
         let layout = layout.unwrap_or_else(|| discover::default_layout(&folder));
         let name = name.unwrap_or_else(|| discover::default_name(Some(&folder)));
-        call.waits("no workspace opens, because its shell did not start in time".to_owned());
         let started = start.in_workspace(&name).run(Some(folder.clone()))?;
         let call = call.clone();
         Ok(Box::new(move |shared, sessions| {
@@ -6891,6 +6891,8 @@ fn rpc_tab_open(
     let home = sessions.home().map(Path::to_path_buf);
 
     Ok(Reply::Then(Box::new(move |call| {
+        let mut late = "no tab opens, because its shell did not start in time".to_owned();
+        call.waits(late.clone());
         let base_for_relative = ws_folder.as_deref().or(home.as_deref());
         let mut folder = match &cwd {
             Some(raw) => Some(expand_dir_path(raw, home.as_deref(), base_for_relative)?),
@@ -6924,7 +6926,6 @@ fn rpc_tab_open(
                 reuse_tab(shared, sessions, tab, folder, opening)
             }));
         }
-        let mut late = "no tab opens, because its shell did not start in time".to_owned();
         if let Some(made) = made {
             late.push_str(&format!("; the worktree {} is there", made.display()));
         }
@@ -7353,24 +7354,13 @@ fn rpc_tab_close(
             let binding = state.with(|h| h.profile.binding());
             let new = tab_id::new();
             match sessions.begin_start(&new, &ws_name, true, &binding) {
-                Err(error) => {
-                    Some(sessions.failed_start(&new, ws_folder.as_deref(), &binding, error))
-                }
                 Ok(start) => {
                     // Its place, its name and its number can change on the way.
                     let params = serde_json::json!({ "session_id": tab_id, "force": force });
-                    let name = tab.display_name().to_owned();
-                    return Ok(Reply::Then(Box::new(move |call| {
-                        call.waits(format!(
-                    "the tab '{name}' stays open, because the new shell of its workspace did not start in time"
-                ));
-                        let started = start.run_or_fail(ws_folder);
-                        let call = call.clone();
-                        Ok(Box::new(move |shared, sessions| {
-                            control_steps::last_step(&call)?;
-                            rpc_tab_close(shared, sessions, &params, Some(started))
-                        }))
-                    })));
+                    return Ok(close_when_replaced(start, ws_folder, &tab, params));
+                }
+                Err(error) => {
+                    Some(sessions.failed_start(&new, ws_folder.as_deref(), &binding, error))
                 }
             }
         }
@@ -7450,6 +7440,29 @@ fn rpc_tab_close(
         "forced": force,
         "parked": parked,
     })))
+}
+
+/// Goes on with [`rpc_tab_close`] when the new shell of the workspace is there,
+/// or why there is none.
+fn close_when_replaced(
+    start: sessions::Start,
+    folder: Option<PathBuf>,
+    tab: &Session,
+    params: serde_json::Value,
+) -> Reply {
+    let late = format!(
+        "the tab '{}' stays open, because the new shell of its workspace did not start in time",
+        tab.display_name()
+    );
+    Reply::Then(Box::new(move |call| {
+        call.waits(late);
+        let started = start.run_or_fail(folder);
+        let call = call.clone();
+        Ok(Box::new(move |shared, sessions| {
+            control_steps::last_step(&call)?;
+            rpc_tab_close(shared, sessions, &params, Some(started))
+        }))
+    }))
 }
 
 fn rpc_tab_reopen(shared: Shared, sessions: &Rc<Sessions>) -> Result<Reply, String> {
