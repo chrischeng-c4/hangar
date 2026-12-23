@@ -97,6 +97,7 @@ impl Why {
                 | Self::TwoDrafts
                 | Self::ShellMode
                 | Self::NoBox
+                | Self::Menu
                 | Self::Typing
                 | Self::HalfWritten
                 | Self::Full
@@ -322,6 +323,7 @@ fn attempt(
         (Content::Shell, _) => return Ok(Err(Why::ShellMode)),
         (Content::Draft(_), true) => return Ok(Err(Why::TwoDrafts)),
         (Content::Empty, _) => {}
+        (Content::Draft(_), false) if found.menu => return Ok(Err(Why::Menu)),
         (Content::Draft(_), false) => {
             course.stashed = true;
             tab.write(CTRL_S)?;
@@ -364,8 +366,12 @@ fn attempt(
     course.entered = true;
     tab.write(ENTER)?;
     // Another text is not enough: it can be a new line or a suggestion.
-    let left = |found: Option<&InputBox>| match found {
-        Some(b) => b.content == Content::Empty || (there.stashed && !b.stashed),
+    let stash = found.stashed || course.stashed;
+    let left = |now: Option<&InputBox>| match now {
+        Some(b) if b.content == Content::Empty => true,
+        // A menu for the message hid the stash. It is still open when nothing
+        // has changed.
+        Some(b) => stash && !b.stashed && (there.stashed || b.content != there.content),
         None => true,
     };
     if !until(tab, SHOWS, left)?.0 {
@@ -373,7 +379,7 @@ fn attempt(
     }
     // It is sent. What goes wrong from here on is about the draft only.
     Ok(Ok(match course.stashed {
-        true => give_back(tab).unwrap_or(Draft::Unknown),
+        true => give_back(tab, &found.content).unwrap_or(Draft::Unknown),
         false => Draft::None,
     }))
 }
@@ -403,9 +409,13 @@ fn settled(tab: &mut dyn Tab) -> io::Result<Option<Now>> {
 }
 
 /// Sees that the draft is back in the box, and helps once.
-fn give_back(tab: &mut dyn Tab) -> io::Result<Draft> {
+fn give_back(tab: &mut dyn Tab, draft: &Content) -> io::Result<Draft> {
     let back = |found: Option<&InputBox>| {
-        found.is_some_and(|b| !b.stashed && matches!(b.content, Content::Draft(_)))
+        found.is_some_and(|b| {
+            // Its menu can be open again.
+            let whole = matches!(b.content, Content::Draft(_)) && !b.menu;
+            !b.stashed && (whole || b.content == *draft)
+        })
     };
     let (seen, now) = until(tab, COMES_BACK, back)?;
     if seen {
@@ -484,11 +494,16 @@ fn is_mark_of(seen: &str, new_lines: usize, text: &str) -> bool {
     }
 }
 
-/// `text` without blanks and without what has no width.
+/// `text` without blanks, without what has no width, and without emoji: the
+/// screen does not keep all parts of a joined one.
 fn letters(text: &str) -> String {
-    let no_width = |c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}');
+    let left_out = |c| {
+        matches!(c,
+            '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}')
+    };
     text.chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control() && !no_width(*c))
+        .filter(|c| !c.is_whitespace() && !c.is_control() && !left_out(*c))
         .collect()
 }
 

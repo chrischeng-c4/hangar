@@ -73,8 +73,47 @@ pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
         stashed,
         shell: sign == '!',
         cut,
-        menu: false,
+        menu: !stashed && has_menu(screen, top, low, (column, line)),
     })
+}
+
+/// Whether the list for a `/command` or an `@path` may stand in the place of
+/// the row that says of a stash. Its rows start in column 4, or with `❯` in
+/// column 2.
+fn has_menu(screen: &Snapshot, top: u16, low: u16, cursor: (u16, u16)) -> bool {
+    let blank = |cell: &Cell| cell.character == ' ';
+    let start = |row| {
+        let cells = screen.row(row);
+        let at = cells.iter().position(|cell| !blank(cell))?;
+        Some((at, cells[at].character))
+    };
+    let next = match screen.alternate_screen {
+        true => top - 1,
+        false => low + 1,
+    };
+    match start(next) {
+        Some((2, '❯')) => return true,
+        // The hint on the right side can start there in a narrow window.
+        Some((4, first)) if first != '●' => return true,
+        _ => {}
+    }
+    // The last row can be the rest of a description. So for a word that can
+    // have a menu the row must look like the usual one.
+    let before = &screen.row(cursor.1)[..usize::from(cursor.0)];
+    let word = before.iter().rev().take_while(|cell| !blank(cell)).last();
+    if !word.is_some_and(|cell| matches!(cell.character, '/' | '@')) {
+        return false;
+    }
+    if !screen.alternate_screen {
+        return start(next).is_none_or(|(at, _)| at != INDENT);
+    }
+    let chosen = (0..top)
+        .rev()
+        .map_while(start)
+        .any(|first| first == (INDENT, '❯'));
+    let cells = screen.row(next);
+    let end = cells.iter().rposition(|cell| !blank(cell));
+    chosen || end.is_some_and(|end| end + 3 < cells.len())
 }
 
 /// The text of a row of the box. What is dim is a hint and not typed.
