@@ -97,6 +97,13 @@ This queue also corrects three faults that `main` has today:
 
 **Input that is lost is written to the log**, one line for each loss, with the tab and about how many bytes, and never with the text: it can be a password. The same is said once when a tab starts to refuse input.
 
+**The start of a shell** is asked for once too, or a second shell would run without a tab. When the connection ends before the answer, the shell is looked up in the list of `rustermd` by the id of its tab, and only when it is not there the request is sent once more. When there is no answer in time, it is not sent again: the caller hears of an error, or goes on waiting when it is not the thread of the window. The list is asked once and may take 2 s. In `src/sessions.rs` the start has three steps: `prepare_spawn` and `attach_spawned` belong to the thread of the window, and the request between them to any thread.
+
+Two rare cases are left:
+
+- After the time limit of 10 s the list is asked once. A shell that `rustermd` starts later than that runs without a tab until the next window attaches it. When the tab was closed and opened again, or started again, meanwhile, there are two shells with one tab id, and the next window can take the late, unused one. So a caller that waits on a thread of its own does not give up while the window runs.
+- A tab that was closed and opened again keeps its id. When there is no answer in time or the answer is lost, and the new shell was not started, the lookup can find the old one that is still ending.
+
 **What the user sees while a write waits:** as today, the typed text does not appear, but the window goes on. When it has waited for more than a few seconds, Rusterm writes one line to its log. A hint in the window would need an approved design, so it is a separate issue and not part of 0.8.1.
 
 **Closing a tab** with ⌘W keeps its shell for the undo time. The input that was not sent yet is dropped at once, also a copy that a paste waits for and the Enter of a long command, and it stays dropped when the tab is opened again. A write that was already sent cannot be taken back. **When the tab ends**, at the end of the undo time or at once with `--force`, the queue is emptied, a write that waits is given up, and the tab is closed in `rustermd`. **`rustermd` gone**: the queue fails, and further input is refused. A key does nothing then, and a control command answers `failed to write to terminal: …`, as today.

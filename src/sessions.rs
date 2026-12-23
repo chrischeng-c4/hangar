@@ -864,6 +864,9 @@ impl Sessions {
         claude_tab::connect(options, settings, on);
     }
 
+    /// Starts a shell in `rustermd` and waits for it. The three steps are also
+    /// for a caller that must not wait: the first and the last belong to the
+    /// thread of the window, the request between them to any thread.
     fn open_in_daemon(
         &self,
         tab_id: &str,
@@ -874,25 +877,48 @@ impl Sessions {
         let Some(daemon) = &self.daemon else {
             unreachable!("checked by caller");
         };
-        let result = (self.launch)().and_then(|mut launch| {
-            if let Some(folder) = folder {
-                launch.options.cwd = folder.to_path_buf();
-            }
-            crate::ensure_rush_login_arg(&mut launch);
-            self.set_up_claude(&mut launch.options, tab_id, binding);
-            tab_id::set_in(&mut launch.options.env, tab_id);
-            let mut req = SpawnSessionRequest::from_options(
-                workspace.to_owned(),
-                launch.options,
-                launch.fallback,
-            );
-            req.binding = binding.clone();
-            daemon
-                .client
-                .spawn_session(req)
-                .map_err(|err| err.to_string())
-        });
-        match result {
+        let spawned = self
+            .prepare_spawn(tab_id, folder, workspace, binding)
+            .and_then(|request| {
+                let spawned = daemon.client.spawn_session(request);
+                spawned.map_err(|error| error.to_string())
+            });
+        self.attach_spawned(tab_id, folder, spawned)
+    }
+
+    /// What `rustermd` is asked for the shell of a tab.
+    fn prepare_spawn(
+        &self,
+        tab_id: &str,
+        folder: Option<&Path>,
+        workspace: &str,
+        binding: &crate::profiles::Binding,
+    ) -> Result<SpawnSessionRequest, String> {
+        let mut launch = (self.launch)()?;
+        if let Some(folder) = folder {
+            launch.options.cwd = folder.to_path_buf();
+        }
+        crate::ensure_rush_login_arg(&mut launch);
+        self.set_up_claude(&mut launch.options, tab_id, binding);
+        tab_id::set_in(&mut launch.options.env, tab_id);
+        let mut request = SpawnSessionRequest::from_options(
+            workspace.to_owned(),
+            launch.options,
+            launch.fallback,
+        );
+        request.binding = binding.clone();
+        Ok(request)
+    }
+
+    /// The tab for the answer to [`Self::prepare_spawn`]. An error is shown in
+    /// the tab.
+    fn attach_spawned(
+        &self,
+        tab_id: &str,
+        folder: Option<&Path>,
+        spawned: Result<SessionInfo, String>,
+    ) -> Session {
+        match spawned {
             Ok(info) => {
                 let mut session = self.attach_existing(&info);
                 // Also with an older daemon, which does not send the id back.
