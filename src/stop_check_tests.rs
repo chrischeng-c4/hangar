@@ -498,6 +498,86 @@ fn the_would_end_question_uses_the_chinese_lines() {
     assert_eq!(ask_of(state).map(|ask| ask.seq), Some(7), "it was pressed");
 }
 
+/// Each way the window ends says in the log which held texts went with it.
+mod ended {
+    use super::*;
+    use crate::held_text::tests::hold_three;
+    use std::process::Command;
+
+    const PATH: &str = "RUSTERM_TEST_END";
+
+    /// Ends a window by the way that [`PATH`] names. It runs as a program of
+    /// its own, so that the test below can read its log.
+    #[test]
+    #[ignore = "run by the test of the log"]
+    fn a_window_ends() {
+        let Ok(path) = std::env::var(PATH) else {
+            return;
+        };
+        let (mut harness, state, sessions) =
+            open(asked(Stop::Quit, Check::Checking, Some(Check::Clean)));
+        state.1.update(|h| {
+            // The question of a stop would hold the close request.
+            if path.ends_with("close") {
+                h.restart_ask = None;
+            }
+            hold_three(h);
+        });
+        match path.as_str() {
+            "close" => assert!(harness.runtime_mut().request_close().unwrap()),
+            "keep-running" => crate::quit_detach(state, &sessions),
+            "stop-own-shells" => checked(state, &sessions, 7, done(&[])),
+            "rustermd-stopped" => stopped(state, &sessions, Ok(())),
+            "restart" => crate::restart_window::finish(
+                crate::restart_window::Done::went_well(),
+                state,
+                &sessions,
+            ),
+            "keep-running-and-close" => {
+                crate::quit_detach(state, &sessions);
+                assert!(harness.runtime_mut().request_close().unwrap());
+            }
+            other => panic!("{other}"),
+        }
+        // A close request that is allowed takes the queued one with it.
+        if !path.ends_with("close") {
+            assert!(harness.runtime_mut().take_close(), "the window stays");
+        }
+    }
+
+    #[test]
+    fn each_way_the_window_ends_logs_each_lost_text_once() {
+        let mut wrong = Vec::new();
+        for path in [
+            "close",
+            "keep-running",
+            "stop-own-shells",
+            "rustermd-stopped",
+            "restart",
+            "keep-running-and-close",
+        ] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "stop_check::tests::ended::a_window_ends"])
+                .args(["--ignored", "--nocapture"])
+                .env(PATH, path)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{path}: {log}");
+            assert!(!log.contains("secret"), "{path}: {log}");
+            let lines = log
+                .lines()
+                .filter(|line| line.contains("a text for the tab"));
+            let count = |words: &str| lines.clone().filter(|l| l.contains(words)).count();
+            let found = (lines.clone().count(), count("may not have been sent"));
+            if found != (3, 1) {
+                wrong.push((path, found));
+            }
+        }
+        assert!(wrong.is_empty(), "lines, and of them typed: {wrong:?}");
+    }
+}
+
 mod flush {
     use super::*;
     use crate::restart_window::{keep, Keep};

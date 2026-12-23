@@ -724,13 +724,13 @@ pub(crate) fn tab_reopen(
             .map(|asker| asker.ask(folder.as_deref(), None));
         Box::new(move |shared, sessions, call| {
             drop(counted);
-            // It leaves the saved file in the same step in which the tab, or
-            // the entry, takes its place.
-            shared.1.update(|h| h.end_reopening(&id));
+            // It is on its way until the tab, or the entry, takes its place
+            // in one step: the saved file and the held texts need it.
             let index = shared
                 .0
                 .with(|h| h.profiles.iter().position(|p| p.profile.id == profile));
             let Some(index) = index else {
+                shared.1.update(|h| h.end_reopening(&id));
                 unused(sessions, &shell);
                 return Err("the profile was closed meanwhile; no tab was opened".to_owned());
             };

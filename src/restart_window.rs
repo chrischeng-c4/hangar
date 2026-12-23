@@ -182,6 +182,18 @@ pub(crate) struct Done {
     pending: Option<Pending>,
 }
 
+#[cfg(test)]
+impl Done {
+    /// A restart that went well and that nobody waits for.
+    pub(crate) fn went_well() -> Self {
+        Self {
+            result: Ok("token".to_owned()),
+            stopped: false,
+            pending: None,
+        }
+    }
+}
+
 /// What the window keeps for a restart: the way back from the worker thread.
 struct Handle {
     done: weave_desktop::Sender<Done>,
