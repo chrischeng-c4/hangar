@@ -47,6 +47,10 @@ pub fn set_text_wait(wait: Duration) {
     TEXTS.with(|texts| texts.set(wait));
 }
 
+pub(crate) fn text_wait() -> Duration {
+    TEXTS.with(Cell::get)
+}
+
 /// What a thread of a start tells the window.
 pub(crate) enum Told {
     /// The shell of a tab, or why there is none.
@@ -58,6 +62,13 @@ pub(crate) enum Told {
     Branches(Vec<(String, String)>),
     /// The group with this number has had its time.
     GroupIsLate(u64),
+    /// The texts for some tab have had their time.
+    TextsAreLate,
+    /// What became of the text that was typed into the tab.
+    TextIsDone {
+        tab_id: String,
+        answer: serde_json::Value,
+    },
 }
 
 /// A start that is on its way: the tab says so until its terminal can be shown.
@@ -124,7 +135,7 @@ impl Session {
 }
 
 impl Rusterm {
-    fn place_of(&self, tab_id: &str) -> Option<Place> {
+    pub(crate) fn place_of(&self, tab_id: &str) -> Option<Place> {
         self.profiles.iter().enumerate().find_map(|(p, desk)| {
             desk.workspaces.iter().enumerate().find_map(|(w, ws)| {
                 let t = ws.sessions.iter().position(|tab| tab.tab_id == tab_id)?;
@@ -280,6 +291,9 @@ impl Rusterm {
         // not clear the id. Also when its shell cannot start now.
         tab.resume_pending = tab.claude_session_id.is_some();
         let path = tab.path.clone();
+        if tab.has_conversation() {
+            self.await_claude(tab_id);
+        }
         self.starts.last = number;
         let start = Start {
             tab_id: tab_id.to_owned(),
@@ -335,6 +349,8 @@ impl Rusterm {
                     self.start_next_group(sessions);
                 }
             }
+            Told::TextsAreLate => self.move_texts(sessions),
+            Told::TextIsDone { tab_id, answer } => self.heard_of_text(&tab_id, &answer),
         }
     }
 

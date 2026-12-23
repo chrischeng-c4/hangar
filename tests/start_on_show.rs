@@ -877,6 +877,13 @@ fn stand_in() {
         }
     });
     loop {
+        // SAFETY: the call fills a plain struct that is ours.
+        let size = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            libc::ioctl(0, libc::TIOCGWINSZ, &mut size);
+            size
+        };
+        (claude.columns, claude.rows) = (usize::from(size.ws_col), usize::from(size.ws_row));
         let mut out = std::io::stdout();
         let _ = out.write_all(claude.screen().as_bytes());
         let _ = out.flush();

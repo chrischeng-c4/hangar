@@ -2399,8 +2399,20 @@ fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
         "tab.closed" => format_tab_closed(result, out),
         "tab.status" => format_tab_status(result, out),
         "tab.read" => format_tab_read(result, out),
+        "tab.send" if result["starting"] == true => {
+            format_started("The text is sent when Claude is ready.", result, out);
+        }
         "tab.send" => format_tab_action("Sent input to", result, out),
         "msg.send" if result["not_started"].is_u64() => format_msg_all(result, out),
+        "msg.send" if is_held(&result["deliveries"][0]) => {
+            for answer in result["deliveries"].as_array().into_iter().flatten() {
+                if is_held(answer) {
+                    format_started(MESSAGE_WAITS, answer, out);
+                } else {
+                    write_pretty_fallback(answer, out);
+                }
+            }
+        }
         _ => write_pretty_fallback(result, out),
     }
 }
@@ -2726,12 +2738,25 @@ fn format_tab_sort<W: Write>(result: &Value, out: &mut W) {
 }
 
 /// The answer to `msg send @all` when it left tabs out.
+const MESSAGE_WAITS: &str = "The message is delivered when Claude is ready.";
+
+/// The message waits for the Claude of a tab that starts.
+fn is_held(delivery: &Value) -> bool {
+    delivery["status"] == "starting"
+}
+
+fn format_started<W: Write>(then: &str, tab: &Value, out: &mut W) {
+    let name = tab["name"].as_str().unwrap_or("?");
+    let _ = writeln!(out, "Started tab '{name}'. {then}");
+}
+
 fn format_msg_all<W: Write>(result: &Value, out: &mut W) {
     let all = result["deliveries"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     let failed = |answer: &&Value| answer["status"] == "failed";
-    let sent = all.len() - all.iter().filter(failed).count();
+    let held = |answer: &&Value| is_held(answer);
+    let sent = all.len() - all.iter().filter(|a| failed(a) || held(a)).count();
     let tabs = |count: u64| if count == 1 { "tab" } else { "tabs" };
     let left = result["not_started"].as_u64().unwrap_or(0);
     let have = if left == 1 { "has" } else { "have" };
@@ -2741,6 +2766,9 @@ fn format_msg_all<W: Write>(result: &Value, out: &mut W) {
         tabs(sent as u64),
         tabs(left)
     );
+    for answer in all.iter().filter(held) {
+        format_started(MESSAGE_WAITS, answer, out);
+    }
     for answer in all.iter().filter(failed) {
         write_pretty_fallback(answer, out);
     }
