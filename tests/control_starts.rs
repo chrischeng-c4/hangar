@@ -383,7 +383,7 @@ fn a_shell_that_does_not_start_is_an_error_and_no_tab() {
     let asked = app.begin("tab.reopen", json!({}));
     app.end(&asked).expect_err("no shell");
     let places = |closed: &Value| {
-        let all = closed["closed_tabs"].as_array().expect("a list").iter();
+        let all = closed["closed"].as_array().expect("a list").iter();
         all.map(|tab| tab["path"].clone()).collect::<Vec<_>>()
     };
     let now = app.ask("tab.closed");
@@ -433,8 +433,17 @@ fn a_caller_of_another_profile_does_not_change_the_one_that_is_shown() {
     fs::write(&file, saved.to_string()).unwrap();
     let mut app = App::keeping("profiles", Clipboard::memory(), Some(file), |_| {});
     app.call("profile.select", json!({"profile": "Work"}));
+    // Its shell starts when it is first shown, on a thread.
+    let deadline = Instant::now() + PATIENCE;
+    let number = loop {
+        if let Some(number) = app.ask("tab.list")["tabs"][0]["session_id"].as_u64() {
+            break number;
+        }
+        assert!(Instant::now() < deadline, "no shell");
+        app.serve(Duration::from_millis(10));
+    };
     let caller = json!({
-        "session_id": app.ask("tab.list")["tabs"][0]["session_id"],
+        "session_id": number,
         "profile_id": work,
     });
     app.call("profile.select", json!({"profile": "Default"}));
@@ -503,6 +512,6 @@ fn a_dialog_that_opened_meanwhile_stays_and_the_tab_opens_behind_it() {
     let list = app.ask("tab.list");
     let shown: Vec<_> = list["tabs"].as_array().unwrap().iter().collect();
     assert_eq!(shown.len(), 2);
-    assert_eq!(shown[0]["selected"], true, "{list}");
+    assert_eq!(shown[0]["active"], true, "{list}");
     assert_eq!(opened["session_id"], 1);
 }
