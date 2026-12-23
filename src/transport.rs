@@ -341,6 +341,16 @@ impl SessionTransport for InProcessTransport {
         self.in_turn(Box::new(move |to| to.write_now(&bytes)))
     }
 
+    fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
+        let bytes = bytes.to_vec();
+        self.in_turn(Box::new(move |to| {
+            let half = to.half_written.load(Ordering::Acquire);
+            let written = to.write_now(&bytes);
+            to.half_written.store(half, Ordering::Release);
+            written
+        }))
+    }
+
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
         if text.is_empty() {
             if submit {

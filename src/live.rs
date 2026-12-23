@@ -2031,7 +2031,7 @@ impl Live {
             let _ = self.transport.write_user(&bytes);
         } else if snapshot.alternate_screen && snapshot.alternate_scroll && !input.modifiers.alt {
             let bytes = input::encode_alternate_scroll(lines, snapshot.application_cursor);
-            let _ = self.transport.write_user(&bytes);
+            let _ = self.transport.write_wheel(&bytes);
         } else {
             self.moved.set(true);
             self.transport.scroll(lines);

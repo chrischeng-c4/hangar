@@ -736,10 +736,14 @@ impl SessionTransport for WindowTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
         let status = lock(&self.mirror.state).status.as_ref().map(|s| s.state);
         let change = match status {
-            Some(crate::terminal::State::Blocked) => Change::Answer(bytes.to_vec()),
+            Some(crate::terminal::State::Blocked) => Change::Unmarked(bytes.to_vec()),
             _ => Change::Write(bytes.to_vec()),
         };
         self.take_input(bytes.len(), change)
+    }
+
+    fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
+        self.take_input(bytes.len(), Change::Unmarked(bytes.to_vec()))
     }
 
     fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {

@@ -91,11 +91,19 @@ fn has_menu(screen: &Snapshot, top: u16, low: u16, cursor: (u16, u16)) -> bool {
         true => top - 1,
         false => low + 1,
     };
-    match start(next) {
-        Some((2, '❯')) => return true,
-        // The hint on the right side can start there in a narrow window.
-        Some((4, first)) if first != '●' => return true,
-        _ => {}
+    let first = start(next);
+    if first == Some((INDENT, '❯')) {
+        return true;
+    }
+    // A menu takes the place of all rows below the box. The usual ones have
+    // the permission mode, also below an indented status line.
+    let usual = |(at, first)| at == INDENT && first != '❯';
+    if !screen.alternate_screen && (next..screen.size.rows).filter_map(start).any(usual) {
+        return false;
+    }
+    // The hint on the right side can start there in a narrow window.
+    if first.is_some_and(|(at, first)| at == 4 && first != '●') {
+        return true;
     }
     // The last row can be the rest of a description. So for a word that can
     // have a menu the row must look like the usual one.
@@ -105,7 +113,7 @@ fn has_menu(screen: &Snapshot, top: u16, low: u16, cursor: (u16, u16)) -> bool {
         return false;
     }
     if !screen.alternate_screen {
-        return start(next).is_none_or(|(at, _)| at != INDENT);
+        return true;
     }
     let chosen = (0..top)
         .rev()

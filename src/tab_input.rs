@@ -34,9 +34,9 @@ pub(crate) enum Change {
     /// Bytes of the user. Each stays a write of its own: a program tells a
     /// paste from an Enter by that.
     Write(Vec<u8>),
-    /// The same, while the program waits for an answer. Such keys do not make
-    /// a half written line.
-    Answer(Vec<u8>),
+    /// The same, but it does not make a half written line: a key while the
+    /// program waits for an answer, or the wheel.
+    Unmarked(Vec<u8>),
     Control {
         text: String,
         submit: bool,
@@ -78,7 +78,7 @@ pub(crate) struct PromptLine {
 impl Change {
     fn bytes(&self) -> usize {
         match self {
-            Self::Write(bytes) | Self::Answer(bytes) => bytes.len(),
+            Self::Write(bytes) | Self::Unmarked(bytes) => bytes.len(),
             Self::Control { text, .. } => text.len(),
             Self::Checked { bytes, .. } => *bytes,
             Self::Message { message, .. } => message.text.len(),
@@ -91,7 +91,7 @@ impl Change {
         matches!(
             self,
             Self::Write(_)
-                | Self::Answer(_)
+                | Self::Unmarked(_)
                 | Self::Control { .. }
                 | Self::AtPrompt(_)
                 | Self::Checked { .. }
@@ -106,7 +106,7 @@ impl Change {
         !matches!(
             self,
             Self::Write(_)
-                | Self::Answer(_)
+                | Self::Unmarked(_)
                 | Self::Control { .. }
                 | Self::Acknowledge
                 | Self::Hold(_)
@@ -116,7 +116,7 @@ impl Change {
     /// How many writes of the user `rustermd` counts for it.
     fn writes(&self) -> u64 {
         match self {
-            Self::Write(bytes) | Self::Answer(bytes) => u64::from(!bytes.is_empty()),
+            Self::Write(bytes) | Self::Unmarked(bytes) => u64::from(!bytes.is_empty()),
             // Not known yet, and the tab may not count as untouched.
             Self::Checked { .. } | Self::Message { .. } => 1,
             _ => 0,
@@ -423,7 +423,7 @@ impl Shared {
         let id = self.id;
         let sent = match change {
             Change::Write(bytes) => self.write(&bytes, course),
-            Change::Answer(bytes) => {
+            Change::Unmarked(bytes) => {
                 let half = self.half_written.load(Ordering::Acquire);
                 let sent = self.write(&bytes, course);
                 self.half_written.store(half, Ordering::Release);
@@ -781,9 +781,9 @@ mod tests {
         let (server, _client, _told, queue, go) = held("half");
         drop(go);
         for (change, half) in [
-            (Change::Answer(b"y".to_vec()), false),
+            (Change::Unmarked(b"y".to_vec()), false),
             (Change::Write(b"y".to_vec()), true),
-            (Change::Answer(b"n".to_vec()), true),
+            (Change::Unmarked(b"n".to_vec()), true),
             (Change::Write(b"\r".to_vec()), false),
         ] {
             queue.put(change).unwrap();

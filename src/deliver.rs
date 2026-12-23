@@ -25,7 +25,7 @@ const LOOK_AGAIN: Duration = Duration::from_millis(30);
 /// the least, so this is longer.
 const BEFORE_ENTER: Duration = Duration::from_millis(200);
 /// No try starts later. The sender has 15 s in all.
-const WAITS: Duration = Duration::from_secs(8);
+const WAITS: Duration = Duration::from_secs(5);
 const NEXT_TRY: Duration = Duration::from_millis(250);
 
 /// The tab, for the one who types into it.
@@ -110,7 +110,9 @@ impl Why {
             Self::TwoDrafts => "the input box has a draft, and another one is stashed",
             Self::ShellMode => "the input box is in shell mode",
             Self::NoBox => "the input box cannot be read",
-            Self::HalfWritten => "a line may be half written in this program",
+            Self::HalfWritten => {
+                "a line may be half written in this program; Enter or Ctrl+C there ends it"
+            }
             Self::Menu => "a menu is open at the input box, so a stashed draft would not be seen",
             Self::Typing => "the input box changes all the time",
             Self::Full => "too much input waits for this tab",
@@ -189,8 +191,22 @@ pub(crate) fn half_written_after(before: bool, bytes: &[u8]) -> bool {
     if bytes.ends_with(ENTER) && !bytes.ends_with(b"\x1b\r") {
         return false;
     }
+    // Up, Down, Ctrl+P and Ctrl+N can bring back an older prompt.
+    if matches!(
+        bytes,
+        b"\x1b[A"
+            | b"\x1bOA"
+            | b"\x1b[B"
+            | b"\x1bOB"
+            | b"\x10"
+            | b"\x0e"
+            | b"\x1b[112;5u"
+            | b"\x1b[110;5u"
+    ) {
+        return true;
+    }
     let paste = bytes.starts_with(b"\x1b[200~");
-    // Reports of the mouse and the focus, Escape, arrows, page keys.
+    // Reports of the mouse and the focus, Escape, other arrows, page keys.
     let other = bytes[0] == 0x1b && !paste;
     let control = matches!(bytes, [0..=8 | 11..=31 | 127]);
     before || !(other || control)
@@ -369,9 +385,11 @@ fn attempt(
     let stash = found.stashed || course.stashed;
     let left = |now: Option<&InputBox>| match now {
         Some(b) if b.content == Content::Empty => true,
-        // A menu for the message hid the stash. It is still open when nothing
-        // has changed.
-        Some(b) => stash && !b.stashed && (there.stashed || b.content != there.content),
+        Some(b) if !stash || b.stashed => false,
+        Some(_) if there.stashed => true,
+        // A menu for the message hid the stash. While one is open, only the
+        // draft itself shows that the message is gone.
+        Some(b) => b.content != there.content && (!b.menu || b.content == found.content),
         None => true,
     };
     if !until(tab, SHOWS, left)?.0 {
@@ -463,12 +481,20 @@ fn holds(found: &InputBox, text: &str) -> bool {
     if found.shell != command.is_some() {
         return false;
     }
-    let (seen, whole) = (letters(seen), letters(command.unwrap_or(&text)));
+    let ((seen, symbols), (whole, mut own)) = (letters(seen), letters(command.unwrap_or(&text)));
+    let added = symbols.iter().any(|symbol| {
+        let at = own.iter().position(|c| c == symbol);
+        at.map(|at| own.swap_remove(at)).is_none()
+    });
+    if added {
+        return false;
+    }
     if found.cut {
         // Only the end is in view.
         return !seen.is_empty() && whole.ends_with(&seen);
     }
-    seen == whole || is_mark_of(&seen, text.trim_end().matches('\n').count(), &text)
+    let new_lines = text.trim_end().matches('\n').count();
+    seen == whole || (symbols.is_empty() && is_mark_of(&seen, new_lines, &text))
 }
 
 /// Whether `seen` is one mark in the place of a text with so many new lines.
@@ -494,21 +520,19 @@ fn is_mark_of(seen: &str, new_lines: usize, text: &str) -> bool {
     }
 }
 
-/// `text` without blanks, without what has no width, and without emoji: the
-/// screen does not keep all parts of a joined one. Letters are composed, as
-/// Claude Code does it.
-fn letters(text: &str) -> String {
-    let left_out = |c| {
-        matches!(c,
-            '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-            | '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}')
-    };
-    objc2_foundation::NSString::from_str(text)
-        .precomposedStringWithCanonicalMapping()
-        .to_string()
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control() && !left_out(*c))
-        .collect()
+/// `text` without blanks and without what has no width. Symbols such as emoji
+/// come apart from the letters: the screen does not keep all parts of a joined
+/// one. Letters are composed, as Claude Code does it.
+fn letters(text: &str) -> (String, Vec<char>) {
+    let no_width = |c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}');
+    let symbol = |c: &char| matches!(c, '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}');
+    let text = objc2_foundation::NSString::from_str(text).precomposedStringWithCanonicalMapping();
+    let text = text.to_string();
+    let kept = |c: &char| !c.is_whitespace() && !c.is_control() && !no_width(*c);
+    (
+        text.chars().filter(|c| kept(c) && !symbol(c)).collect(),
+        text.chars().filter(symbol).collect(),
+    )
 }
 
 fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Draft> {
