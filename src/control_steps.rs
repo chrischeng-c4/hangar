@@ -1,0 +1,160 @@
+//! A control command in up to three steps: the window, a thread, and the
+//! window again (`docs/window-and-rustermd.md`, "Control commands").
+
+use std::rc::Rc;
+use std::sync::mpsc::SyncSender;
+
+use serde_json::Value;
+
+use crate::control::{Call, ControlResponse};
+use crate::sessions::{Sessions, Started};
+use crate::{Reply, Shared};
+
+/// Work for the thread of the window.
+pub(crate) type WindowStep = Box<dyn FnOnce(Shared, &Rc<Sessions>) + Send>;
+/// The last step of a command, in the profile of its caller.
+pub(crate) type Apply = Box<dyn FnOnce(Shared, &Rc<Sessions>) -> Result<Reply, String> + Send>;
+/// The step before it, which may wait.
+pub(crate) type Job = Box<dyn FnOnce(&Call) -> Result<Apply, String> + Send>;
+/// What is done with a tab whose shell runs.
+type Next = Box<dyn FnOnce(Shared, &Rc<Sessions>) -> Result<Reply, String> + Send>;
+
+/// Who waits for the answer of a command, and where it is carried out.
+pub(crate) struct Asker {
+    pub(crate) reply: SyncSender<ControlResponse>,
+    pub(crate) id: Value,
+    pub(crate) call: Call,
+    pub(crate) profile: String,
+}
+
+impl Asker {
+    fn answer(self, result: Result<Value, String>) {
+        let response = match result {
+            Ok(value) => ControlResponse::ok(self.id, value),
+            Err(error) => ControlResponse::err(self.id, error),
+        };
+        let _ = self.reply.send(response);
+    }
+}
+
+/// Answers, or goes on with the next step of the command.
+pub(crate) fn go_on(sessions: &Rc<Sessions>, asker: Asker, result: Result<Reply, String>) {
+    match result {
+        Ok(Reply::Now(value)) => asker.answer(Ok(value)),
+        Err(error) => asker.answer(Err(error)),
+        Ok(Reply::Later(work)) => on_a_thread(asker, move |asker| {
+            let result = work(&asker.call.gone);
+            asker.answer(result);
+        }),
+        Ok(Reply::Then(job)) => {
+            let Some(steps) = sessions.steps() else {
+                return asker.answer(Err("the window takes no more steps".to_owned()));
+            };
+            on_a_thread(asker, move |asker| match job(&asker.call) {
+                Err(error) => asker.answer(Err(error)),
+                Ok(apply) => {
+                    let step: WindowStep = Box::new(move |shared, sessions| {
+                        let place = shared.0.with(|h| {
+                            let mut all = h.profiles.iter();
+                            all.position(|p| p.profile.id == asker.profile)
+                        });
+                        let result = match place {
+                            Some(place) => crate::in_profile(shared, sessions, place, || {
+                                apply(shared, sessions)
+                            }),
+                            None => Err("the profile was removed in the meantime".to_owned()),
+                        };
+                        go_on(sessions, asker, result);
+                    });
+                    let _ = steps.send(step);
+                }
+            });
+        }
+    }
+}
+
+fn on_a_thread(asker: Asker, work: impl FnOnce(Asker) + Send + 'static) {
+    let (reply, id, call) = (asker.reply.clone(), asker.id.clone(), asker.call.clone());
+    let started = std::thread::Builder::new()
+        .name("control".into())
+        .spawn(move || work(asker));
+    if let Err(error) = started {
+        // A text in the queue is not typed after this error.
+        call.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = format!("cannot start a thread: {error}");
+        let _ = reply.send(ControlResponse::err(id, error));
+    }
+}
+
+/// The caller heard of a time-out before the tab was there. It may have tried
+/// again, so nothing is opened for it.
+pub(crate) fn still_wanted(call: &Call) -> Result<(), String> {
+    match call.is_told() {
+        true => Err("the caller did not wait".to_owned()),
+        false => Ok(()),
+    }
+}
+
+/// The note while a shell starts.
+pub(crate) const STARTING: &str =
+    "the shell is starting; look at `tab list` first, a second try can make a second tab";
+
+/// Starts the shell of the tab `tab_id`, which has none, and does `next`.
+pub(crate) fn start_tab(
+    (state, _): Shared,
+    sessions: &Rc<Sessions>,
+    tab_id: String,
+    visible: bool,
+    next: Next,
+) -> Result<Reply, String> {
+    let gone = || format!("no tab with id {tab_id}");
+    let (path, workspace, binding) = state
+        .with(|h| {
+            let (w, t) = crate::find_tab(h, &tab_id)?;
+            let (ws, mut binding) = (&h.workspaces[w], h.profile.binding());
+            let tab = &ws.sessions[t];
+            binding.auth_source = tab.auth_source;
+            // A plain shell in such a tab would lose its conversation.
+            let claude = tab.claude_session_id.is_some() || tab.waiting_claude_session_id.is_some();
+            Some((!claude).then(|| (tab.path.clone(), ws.name.clone(), binding)))
+        })
+        .ok_or_else(gone)?
+        .ok_or_else(|| {
+            format!("the Claude conversation of the tab {tab_id} is not running; show the tab to resume it")
+        })?;
+    let start = sessions.begin_start(&tab_id, &workspace, visible, &binding)?;
+    Ok(Reply::Then(Box::new(move |call| {
+        call.note(STARTING.to_owned());
+        let started = start.run(path)?;
+        let call = call.clone();
+        Ok(Box::new(move |shared, sessions| {
+            still_wanted(&call)?;
+            put_shell(shared, sessions, &tab_id, started)?;
+            next(shared, sessions)
+        }))
+    })))
+}
+
+/// Gives the tab its shell, unless another command was faster.
+fn put_shell(
+    (state, set_state): Shared,
+    sessions: &Rc<Sessions>,
+    tab_id: &str,
+    started: Started,
+) -> Result<(), String> {
+    let live = state
+        .with(|h| crate::find_tab(h, tab_id).map(|(w, t)| h.workspaces[w].sessions[t].live))
+        .ok_or("the tab was closed in the meantime")?;
+    if live.is_some() {
+        return Ok(());
+    }
+    let session = sessions.finish_start(started)?;
+    set_state.update(|h| {
+        if let Some((w, t)) = crate::find_tab(h, tab_id) {
+            crate::apply_started_session(&mut h.workspaces[w].sessions[t], session);
+        }
+    });
+    let (global, map) = state.with(crate::Rusterm::auto_nudge_sync_payload);
+    sessions.sync_auto_nudge(global, map);
+    Ok(())
+}

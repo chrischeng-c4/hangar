@@ -18,6 +18,7 @@ use crate::auto_nudge::AutoNudgeNotice;
 use crate::claude_scan::{ScanLoop, ScanOutcome, Shells};
 use crate::claude_tab;
 use crate::control::ControlServer;
+use crate::control_steps::WindowStep;
 use crate::copies::Copies;
 use crate::daemon::{
     DaemonLayout, DaemonPush, DaemonRequest, DaemonStatus, SessionInfo, SpawnSessionRequest,
@@ -173,7 +174,87 @@ pub(crate) enum Tab {
     Failed(Rc<str>),
 }
 
+/// A shell that is going to be started for a tab, see
+/// [`Sessions::begin_start`].
+pub(crate) struct Start {
+    tab_id: String,
+    binding: crate::profiles::Binding,
+    workspace: String,
+    visible: bool,
+    /// `None`: the window has its terminals itself and starts it in the end.
+    ask: Option<(Arc<DaemonClient>, SpawnSessionRequest)>,
+}
+
+impl Start {
+    /// The workspace gets this name, which was not known before.
+    pub(crate) fn in_workspace(mut self, name: &str) -> Self {
+        name.clone_into(&mut self.workspace);
+        if let Some((_, request)) = &mut self.ask {
+            name.clone_into(&mut request.workspace);
+        }
+        self
+    }
+
+    /// Waits for `rustermd` as long as the window runs, so the thread that
+    /// draws does not call it.
+    pub(crate) fn run(self, folder: Option<PathBuf>) -> Result<Started, String> {
+        let shell = match self.ask {
+            None => None,
+            Some((client, mut request)) => {
+                if let Some(folder) = &folder {
+                    request.options.cwd.clone_from(folder);
+                }
+                let info = client
+                    .spawn_until(request, &mut || false)
+                    .map_err(|error| error.to_string())?;
+                let info = Some(info);
+                Some(Shell { client, info })
+            }
+        };
+        Ok(Started {
+            tab_id: self.tab_id,
+            binding: self.binding,
+            workspace: self.workspace,
+            visible: self.visible,
+            folder,
+            shell,
+        })
+    }
+}
+
+/// A shell that runs and has no tab yet. Dropped, it is closed.
+pub(crate) struct Started {
+    tab_id: String,
+    binding: crate::profiles::Binding,
+    workspace: String,
+    visible: bool,
+    folder: Option<PathBuf>,
+    shell: Option<Shell>,
+}
+
+struct Shell {
+    client: Arc<DaemonClient>,
+    info: Option<SessionInfo>,
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let Some(info) = self.info.take() else {
+            return;
+        };
+        // Nobody can have used it. The window can be the one that drops it.
+        let client = Arc::clone(&self.client);
+        std::thread::spawn(move || {
+            if let Err(error) = client.close_session(info.id) {
+                eprintln!("{CLI}: a shell without a tab was not closed: {error}");
+            }
+        });
+    }
+}
+
 pub(crate) struct Sessions {
+    /// Where a thread leaves work for the thread of the window.
+    steps: RefCell<Option<Sender<WindowStep>>>,
     pub(crate) background_request: Cell<bool>,
     tabs: RefCell<BTreeMap<SessionId, Tab>>,
     pub(crate) tty_jobs: RefCell<BTreeMap<SessionId, crate::tty::Job>>,
@@ -397,6 +478,7 @@ impl Sessions {
             let _ = looking.set(Arc::downgrade(scan));
         }
         Self {
+            steps: RefCell::default(),
             background_request: Cell::new(false),
             tabs: RefCell::default(),
             parked: RefCell::default(),
@@ -862,6 +944,63 @@ impl Sessions {
             crate::context_usage::launch_settings(&exe, Some(&user))
         });
         claude_tab::connect(options, settings, on);
+    }
+
+    pub(crate) fn take_steps(&self, steps: Sender<WindowStep>) {
+        *self.steps.borrow_mut() = Some(steps);
+    }
+
+    pub(crate) fn steps(&self) -> Option<Sender<WindowStep>> {
+        self.steps.borrow().clone()
+    }
+
+    /// The first of three steps to a tab with a shell. The second is
+    /// [`Start::run`] on another thread, the third [`Self::finish_start`].
+    pub(crate) fn begin_start(
+        &self,
+        tab_id: &str,
+        workspace: &str,
+        visible: bool,
+        binding: &crate::profiles::Binding,
+    ) -> Result<Start, String> {
+        let ask = match &self.daemon {
+            None => None,
+            Some(daemon) => Some((
+                Arc::clone(&daemon.client),
+                self.prepare_spawn(tab_id, None, workspace, binding)?,
+            )),
+        };
+        Ok(Start {
+            tab_id: tab_id.to_owned(),
+            binding: binding.clone(),
+            workspace: workspace.to_owned(),
+            visible,
+            ask,
+        })
+    }
+
+    /// The tab for a shell that runs.
+    pub(crate) fn finish_start(&self, mut started: Started) -> Result<Session, String> {
+        let folder = started.folder.as_deref();
+        let Some(shell) = &mut started.shell else {
+            let session = self.start_in(
+                &started.tab_id,
+                folder,
+                Some(&started.workspace),
+                started.visible,
+                &started.binding,
+            );
+            let id = session.live.ok_or("failed to assign session id")?;
+            if let Some(Tab::Failed(error)) = self.tab(id) {
+                self.close(id);
+                return Err(error.to_string());
+            }
+            return Ok(session);
+        };
+        let info = shell.info.take().ok_or("the shell has a tab already")?;
+        let mut session = self.attach_spawned(&started.tab_id, folder, Ok(info));
+        session.auth_source = started.binding.auth_source;
+        Ok(session)
     }
 
     /// Starts a shell in `rustermd` and waits for it. The three steps are also

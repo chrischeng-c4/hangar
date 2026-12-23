@@ -715,6 +715,23 @@ impl Live {
             .map_err(|err| format!("failed to write to terminal: {err}"))
     }
 
+    /// Types a line and Enter for the app itself, whoever still waits for it.
+    /// The answer says whether it was written.
+    pub(crate) fn type_line(&self, line: &str) -> Result<Receiver<bool>, String> {
+        let bytes = format!("{line}\r").into_bytes();
+        let (tell, written) = channel();
+        let size = bytes.len();
+        let make: MakeSteps = Box::new(move |_| at_once(bytes));
+        let done = Box::new(move |all| {
+            let _ = tell.send(all);
+        });
+        self.transport.acknowledge_status();
+        self.transport
+            .write_checked(size, make, done)
+            .map_err(|err| format!("failed to write to terminal: {err}"))?;
+        Ok(written)
+    }
+
     /// Sends text (and optional Enter) from the Control Plane (`tab.send`), and
     /// says how many bytes and where to hear what becomes of it.
     ///

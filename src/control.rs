@@ -16,7 +16,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -116,6 +116,10 @@ pub(crate) struct Call {
     /// The caller went away, or was told that it took too long.
     pub(crate) gone: Arc<AtomicBool>,
     begun: Arc<AtomicBool>,
+    /// It was told of the time-out, so it can try again.
+    told: Arc<AtomicBool>,
+    /// What the error of a time-out says of a command that has begun.
+    note: Arc<Mutex<String>>,
 }
 
 impl Call {
@@ -128,6 +132,24 @@ impl Call {
 
     pub(crate) fn is_gone(&self) -> bool {
         self.gone.load(Ordering::SeqCst)
+    }
+
+    /// Whether the caller heard of a time-out. One that only closed its
+    /// connection did not, and still wants what it asked for.
+    pub(crate) fn is_told(&self) -> bool {
+        self.told.load(Ordering::SeqCst)
+    }
+
+    /// Says what is there, or is on its way, for the error of a time-out.
+    pub(crate) fn note(&self, what: String) {
+        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = what;
+    }
+
+    fn time_out(&self, nothing: &str) -> String {
+        self.told.store(true, Ordering::SeqCst);
+        let begun = self.give_up();
+        let note = self.note.lock().unwrap_or_else(PoisonError::into_inner);
+        timed_out(begun, nothing, &note)
     }
 
     /// The caller does not wait any longer. Whether the command has begun: in
@@ -539,7 +561,7 @@ fn handle_client(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    break ControlResponse::err(id, timed_out(call.give_up(), nothing));
+                    break ControlResponse::err(id, call.time_out(nothing));
                 }
                 // The window dropped it. The caller may have closed only its
                 // writing side, so it can still read this.
@@ -564,10 +586,11 @@ fn handle_client(
     }
 }
 
-fn timed_out(begun: bool, nothing: &str) -> String {
-    let what = match begun {
-        true => "the command may still be carried out",
-        false => nothing,
+fn timed_out(begun: bool, nothing: &str, note: &str) -> String {
+    let what = match (begun, note) {
+        (true, "") => "the command may still be carried out".to_owned(),
+        (true, note) => format!("the command may still be carried out: {note}"),
+        (false, _) => nothing.to_owned(),
     };
     format!("timed out waiting for {APP} UI; {what}")
 }
@@ -813,8 +836,8 @@ mod tests {
         assert!(call.begin());
         assert!(call.give_up());
         let nothing = "nothing was done";
-        assert!(timed_out(true, nothing).contains("may still be carried out"));
-        assert!(timed_out(false, nothing).contains(nothing));
+        assert!(timed_out(true, nothing, "").contains("may still be carried out"));
+        assert!(timed_out(false, nothing, "a note").ends_with(nothing));
     }
 
     /// It closes only its writing side, so it can still read the answer.

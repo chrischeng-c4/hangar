@@ -25,6 +25,7 @@ pub(crate) mod context_usage;
 mod context_usage_tests;
 mod context_view;
 pub mod control;
+mod control_steps;
 mod copies;
 pub mod daemon;
 pub mod daemon_client;
@@ -784,9 +785,23 @@ impl Session {
     }
 }
 
+/// Finds a workspace again that may have moved or got another name. It is
+/// used once in a run, and is another one after a restart, so it is not saved
+/// and does not go out over the control socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceId(u64);
+
+impl WorkspaceId {
+    fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// A group of sessions with a name the user chose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workspace {
+    pub(crate) id: WorkspaceId,
     pub worktree_layout: discover::WorktreeLayout,
     pub name: String,
     pub sessions: Vec<Session>,
@@ -807,6 +822,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(name: &str, sessions: Vec<Session>) -> Self {
         Self {
+            id: WorkspaceId::next(),
             name: name.to_owned(),
             worktree_layout: Default::default(),
             sessions,
@@ -3338,6 +3354,7 @@ fn window(
             clipboard: clipboard.clone(),
             copies: Default::default(),
         });
+        let (steps_tx, steps_rx) = cx.channel::<control_steps::WindowStep>();
         let (control_tx, control_rx) = cx.channel::<control::ControlEnvelope>();
         let control_server = control_socket.and_then(|socket_path| {
             let tx = control_tx.clone();
@@ -3736,6 +3753,12 @@ fn window(
         cx.receive(control_rx, move |envelope| {
             redraws::arrived("control command");
             handle_control_request((state, set_state), &ctl_sessions, envelope);
+        });
+        sessions.take_steps(steps_tx);
+        let step_sessions = Rc::clone(&sessions);
+        cx.receive(steps_rx, move |step| {
+            redraws::arrived("step of a command");
+            step((state, set_state), &step_sessions);
         });
         let fitted = Rc::clone(&sessions);
         cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
@@ -4741,6 +4764,23 @@ pub(crate) struct ReopenedTab {
     pub(crate) checking: bool,
 }
 
+impl ReopenedTab {
+    fn json(&self) -> serde_json::Value {
+        let mut answer = serde_json::json!({
+            "session_id": self.session_id,
+            "workspace": self.workspace,
+            "workspace_index": self.workspace_index,
+            "index": self.index,
+            "revived_live": self.revived_live,
+            "resumed_claude": self.resumed_claude,
+        });
+        if self.checking {
+            answer["claude_resume"] = "checking".into();
+        }
+        answer
+    }
+}
+
 fn resolve_closed_tab_workspace(rusterm: &Rusterm, entry: &ClosedTab) -> usize {
     if let Some(folder) = entry.workspace_folder.as_deref() {
         if let Some(pos) = rusterm
@@ -4774,7 +4814,22 @@ fn resolve_closed_tab_workspace(rusterm: &Rusterm, entry: &ClosedTab) -> usize {
 /// - Tier 1: revives a parked live PTY instantaneously if still within grace.
 /// - Tier 2: opens a fresh tab at the original folder and runs
 ///   `claude --resume <id>` when a valid Claude session ID was recorded.
-fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<ReopenedTab, String> {
+fn reopen_closed_tab_now(shared: Shared, ui: &Ui) -> Result<ReopenedTab, String> {
+    let entry = take_closed_tab(shared, ui)?;
+    let revived = revive_closed_tab(ui, &entry);
+    let fresh = match ui {
+        Some(sessions) if !revived => {
+            let (tab_id, ws_name, folder, binding) = shell_for_closed_tab(shared.0, &entry)?;
+            let ws_name = Some(&*ws_name);
+            Some(sessions.start_in(&tab_id, folder.as_deref(), ws_name, true, &binding))
+        }
+        _ => None,
+    };
+    place_reopened(shared, ui, entry, revived, fresh)
+}
+
+/// The tab that was closed last, and it is not in the list any more.
+fn take_closed_tab((_, set_state): Shared, ui: &Ui) -> Result<ClosedTab, String> {
     if let Some(sessions) = ui {
         sessions.reap_expired_parked(Instant::now());
     }
@@ -4791,26 +4846,72 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
         rusterm.quick_tab_picker = None;
         popped = rusterm.closed_tabs.pop();
     });
-    let Some(mut entry) = popped else {
-        return Err("no closed tabs to reopen".to_owned());
-    };
+    popped.ok_or_else(|| "no closed tabs to reopen".to_owned())
+}
 
-    let (ws_idx, ws_name, ws_folder) = state
+/// Puts a tab that could not be opened back to where it was in the list.
+fn put_closed_tab_back((_, set_state): Shared, sessions: &Sessions, entry: ClosedTab) {
+    let mut evicted = None;
+    set_state.update(|rusterm| {
+        let all = &mut rusterm.closed_tabs;
+        let place = all.partition_point(|tab| tab.closed_at <= entry.closed_at);
+        all.insert(place, entry);
+        if all.len() > MAX_CLOSED_TABS {
+            evicted = all.remove(0).session.live;
+        }
+    });
+    if let Some(id) = evicted {
+        sessions.hard_close(id);
+    }
+}
+
+fn revive_closed_tab(ui: &Ui, entry: &ClosedTab) -> bool {
+    match (ui, entry.session.live) {
+        (Some(sessions), Some(id)) => sessions.revive(id),
+        _ => false,
+    }
+}
+
+/// The stable id, the workspace, the folder and the sign-in of the shell that
+/// a closed tab gets.
+fn shell_for_closed_tab(
+    state: ReadSignal<Rusterm>,
+    entry: &ClosedTab,
+) -> Result<(String, String, Option<PathBuf>, Binding), String> {
+    state.with(|rusterm| {
+        if rusterm.workspaces.is_empty() {
+            return Err("no workspace available".to_owned());
+        }
+        let ws = &rusterm.workspaces[resolve_closed_tab_workspace(rusterm, entry)];
+        let folder = entry.session.path.clone().or_else(|| ws.folder.clone());
+        let mut binding = rusterm.profile.binding();
+        binding.auth_source = entry.session.auth_source;
+        Ok((
+            entry.session.tab_id.clone(),
+            ws.name.clone(),
+            folder,
+            binding,
+        ))
+    })
+}
+
+/// Opens a closed tab in its place, with its own shell or with a `fresh` one.
+fn place_reopened(
+    (state, set_state): Shared,
+    ui: &Ui,
+    mut entry: ClosedTab,
+    revived_live: bool,
+    fresh: Option<Session>,
+) -> Result<ReopenedTab, String> {
+    let (ws_idx, ws_name) = state
         .with(|rusterm| {
             if rusterm.workspaces.is_empty() {
                 return None;
             }
             let idx = resolve_closed_tab_workspace(rusterm, &entry);
-            let ws = &rusterm.workspaces[idx];
-            Some((idx, ws.name.clone(), ws.folder.clone()))
+            Some((idx, rusterm.workspaces[idx].name.clone()))
         })
         .ok_or_else(|| "no workspace available".to_owned())?;
-
-    let revived_live = match (ui, entry.session.live) {
-        (Some(sessions), Some(id)) => sessions.revive(id),
-        _ => false,
-    };
-
     let mut checking = false;
     let mut pending = Vec::new();
     let mut restored_session = if revived_live {
@@ -4820,7 +4921,6 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
         entry.session.pinned = false;
         entry.session
     } else {
-        let target_folder = entry.session.path.clone().or(ws_folder);
         let mut binding = state.with(|h| h.profile.binding());
         binding.auth_source = entry.session.auth_source;
         // What the new tab holds: the closed one, without what an open tab has.
@@ -4842,14 +4942,7 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        if let Some(sessions) = ui {
-            let mut s = sessions.start_in(
-                &entry.session.tab_id,
-                target_folder.as_deref(),
-                Some(&ws_name),
-                true,
-                &binding,
-            );
+        if let (Some(sessions), Some(mut s)) = (ui, fresh) {
             s.session_name = saved_name;
             s.features = entry.session.features;
             s.claude_session_id = kept.claude_session_id;
@@ -4905,6 +4998,37 @@ fn reopen_closed_tab_now((state, set_state): Shared, ui: &Ui) -> Result<Reopened
     let mut final_ws_idx = ws_idx;
     let mut final_ws_name = ws_name.clone();
     let mut final_tab_idx = 0;
+
+    // What the user has open stays in front.
+    if ui.is_some() && state.with(Rusterm::has_modal_open) {
+        let mut shown = None;
+        set_state.update(|rusterm| {
+            rusterm.watch_for_writers(std::mem::take(&mut pending));
+            restored_session.last_active_seq = rusterm.next_activity_seq();
+            let ws = &mut rusterm.workspaces[ws_idx];
+            let insert_at = tab_index.clamp(ws.pinned_count(), ws.sessions.len());
+            ws.sessions.insert(insert_at, restored_session);
+            if insert_at <= ws.selected {
+                ws.selected += 1;
+            }
+            final_tab_idx = ws
+                .apply_tab_sort_tracking(Some(insert_at))
+                .unwrap_or(insert_at);
+            shown = rusterm.shown_live();
+        });
+        if let Some(sessions) = ui {
+            sessions.show(shown);
+        }
+        return Ok(ReopenedTab {
+            session_id,
+            workspace: final_ws_name,
+            workspace_index: final_ws_idx,
+            index: final_tab_idx,
+            revived_live,
+            resumed_claude: false,
+            checking,
+        });
+    }
 
     show(set_state, ui, |rusterm| {
         rusterm.watch_for_writers(std::mem::take(&mut pending));
@@ -5997,40 +6121,22 @@ fn handle_control_request(
         tty::handle(shared, sessions, envelope);
         return;
     }
-    let (id, call) = (envelope.request.id.clone(), envelope.call);
-    let result = scoped_control(
-        shared,
-        sessions,
-        &envelope.request.method,
-        &envelope.request.params,
-        &call,
+    let request = &envelope.request;
+    let (method, params, call) = (&*request.method, &request.params, envelope.call);
+    let target = control_profile(shared, method, params);
+    let profile = target.as_ref().map_or_else(
+        |_| String::new(),
+        |target| shared.0.with(|h| h.profiles[*target].profile.id.clone()),
     );
-    let respond = |id, result| match result {
-        Ok(value) => control::ControlResponse::ok(id, value),
-        Err(err) => control::ControlResponse::err(id, err),
+    let result =
+        target.and_then(|target| scoped_control(shared, sessions, method, params, &call, target));
+    let asker = control_steps::Asker {
+        reply: envelope.reply,
+        id: request.id.clone(),
+        call,
+        profile,
     };
-    let result = match result {
-        Ok(Reply::Later(work)) => {
-            let (reply, asked) = (envelope.reply.clone(), id.clone());
-            let gone = Arc::clone(&call.gone);
-            let started = std::thread::Builder::new()
-                .name("control".into())
-                .spawn(move || {
-                    let _ = reply.send(respond(asked, work(&gone)));
-                });
-            match started {
-                Ok(_) => return,
-                Err(error) => {
-                    // A text in the queue is not typed after this error.
-                    call.gone.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Err(format!("cannot start a thread: {error}"))
-                }
-            }
-        }
-        Ok(Reply::Now(value)) => Ok(value),
-        Err(error) => Err(error),
-    };
-    let _ = envelope.reply.send(respond(id, result));
+    control_steps::go_on(sessions, asker, result);
 }
 
 /// The answer to a control request.
@@ -6039,6 +6145,8 @@ enum Reply {
     /// It waits for a terminal, rustermd or the disk, so it is worked out on a
     /// thread of its own.
     Later(Work),
+    /// The same, and then the window goes on with it.
+    Then(control_steps::Job),
 }
 
 /// The flag says that the caller went away.
@@ -6059,55 +6167,76 @@ fn named_profile(rusterm: &Rusterm, params: &serde_json::Value) -> Option<usize>
     })
 }
 
-/// Even an agent in a hidden PTY must resolve local workspace names, tab
-/// indices, messages and the undo stack in the caller's profile. The UI
-/// thread serializes requests. Batch the temporary lookup context so that
-/// neither the renderer nor the persistence effects observe a change of focus.
+/// The profile that a command is carried out in, by its place.
+fn control_profile(
+    shared: Shared,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<usize, String> {
+    shared.0.with(|h| {
+        let current = h.profile_index;
+        let Some(caller) = params.get("_caller") else {
+            // A tab id names one tab of any profile. Numbers, names and
+            // workspaces are those of the selected profile.
+            return Ok(named_profile(h, params).unwrap_or(current));
+        };
+        let id = caller["session_id"].as_u64().ok_or("Invalid caller")?;
+        let p = h.owner(id).ok_or("Unknown originating session")?;
+        if caller["profile_id"] != h.profiles[p].profile.id {
+            return Err("Caller profile mismatch".to_owned());
+        }
+        if method == "profile.select" {
+            return Err("Profile switching requires an external client".to_owned());
+        }
+        if method == "config.auto_nudge" && params.get("enabled").is_some() && h.profiles.len() > 1
+        {
+            return Err("Global settings require an external client".to_owned());
+        }
+        Ok(p)
+    })
+}
+
 fn scoped_control(
     shared: Shared,
     sessions: &Rc<Sessions>,
     method: &str,
     params: &serde_json::Value,
     call: &control::Call,
+    target: usize,
 ) -> Result<Reply, String> {
-    let (current, target) = shared.0.with(|h| {
-        let current = h.profile_index;
-        let Some(caller) = params.get("_caller") else {
-            // A tab id names one tab of any profile. Numbers, names and
-            // workspaces are those of the selected profile.
-            return Ok((current, named_profile(h, params).unwrap_or(current)));
-        };
-        let id = caller["session_id"].as_u64().ok_or("Invalid caller")?;
-        let p = h.owner(id).ok_or("Unknown originating session")?;
-        if caller["profile_id"] != h.profiles[p].profile.id {
-            return Err("Caller profile mismatch");
-        }
-        if method == "profile.select" {
-            return Err("Profile switching requires an external client");
-        }
-        if method == "config.auto_nudge" && params.get("enabled").is_some() && h.profiles.len() > 1
-        {
-            return Err("Global settings require an external client");
-        }
-        Ok((current, p))
-    })?;
-    if current == target {
-        return dispatch_control(shared, sessions, method, params, call);
-    }
+    let current = shared.0.with(|h| h.profile_index);
     // Focusing a tab shows it, so the window goes to its profile.
-    if method == "tab.focus" && params.get("_caller").is_none() {
+    if current != target && method == "tab.focus" && params.get("_caller").is_none() {
         if shared.0.with(Rusterm::has_modal_open) {
             return Err("Close the current dialog before switching profiles".to_owned());
         }
         show(shared.1, &Some(sessions.clone()), |h| {
             h.select_profile(target)
         });
-        return dispatch_control(shared, sessions, method, params, call);
+    }
+    in_profile(shared, sessions, target, || {
+        dispatch_control(shared, sessions, method, params, call)
+    })
+}
+
+/// Even an agent in a hidden PTY must resolve local workspace names, tab
+/// indices, messages and the undo stack in the caller's profile. The UI
+/// thread serializes requests. Batch the temporary lookup context so that
+/// neither the renderer nor the persistence effects observe a change of focus.
+fn in_profile<T>(
+    shared: Shared,
+    sessions: &Rc<Sessions>,
+    target: usize,
+    work: impl FnOnce() -> T,
+) -> T {
+    let current = shared.0.with(|h| h.profile_index);
+    if current == target {
+        return work();
     }
     weave_reactive::batch(|| {
         sessions.background_request.set(true);
         shared.1.update(|h| h.profile_index = target);
-        let result = dispatch_control(shared, sessions, method, params, call);
+        let result = work();
         shared.1.update(|h| h.profile_index = current);
         sessions.background_request.set(false);
         sessions.show(shared.0.with(Rusterm::shown_live));
@@ -6127,7 +6256,16 @@ fn dispatch_control(
     params: &serde_json::Value,
     call: &control::Call,
 ) -> Result<Reply, String> {
-    let params = &resolve_tab_refs(shared, sessions, method, params)?;
+    let params = &match resolve_tab_refs(shared, method, params)? {
+        TabRefs::Known(params) => params,
+        TabRefs::NoShell(tab_id) => {
+            let (method, params, call) = (method.to_owned(), params.clone(), call.clone());
+            let next = Box::new(move |shared: Shared, sessions: &Rc<Sessions>| {
+                dispatch_control(shared, sessions, &method, &params, &call)
+            });
+            return control_steps::start_tab(shared, sessions, tab_id, false, next);
+        }
+    };
     // A temporary TTY tab is private: apart from its status, no method that
     // names it may touch it.
     if method != "tab.status" {
@@ -6147,6 +6285,10 @@ fn dispatch_control(
         "msg.send" => rpc_msg_send(shared.0, sessions, params, call),
         "tab.read" => rpc_tab_read(shared.0, sessions, params),
         "workspace.discover" => rpc_workspace_discover(shared.0, sessions, params),
+        "workspace.create" => rpc_workspace_create(shared, sessions, params),
+        "tab.open" => rpc_tab_open(shared, sessions, params, call),
+        "tab.close" => rpc_tab_close(shared, sessions, params, None),
+        "tab.reopen" => rpc_tab_reopen(shared, sessions, call),
         _ => answer_control(shared, sessions, method, params).map(Reply::Now),
     }
 }
@@ -6190,20 +6332,16 @@ fn answer_control(
         }
         "config.auto_nudge" => rpc_config_auto_nudge(shared, sessions, params),
         "workspace.list" => rpc_workspace_list(shared.0),
-        "workspace.create" => rpc_workspace_create(shared, sessions, params),
         "workspace.update" => rpc_workspace_update(shared, sessions, params),
         "workspace.select" => rpc_workspace_select(shared, sessions, params),
         "workspace.pin" => rpc_workspace_pin(shared, sessions, params),
         "workspace.move" => rpc_workspace_move(shared, sessions, params),
         "workspace.sort" => rpc_workspace_sort(shared, sessions, params),
         "tab.list" => rpc_tab_list(shared.0, sessions, params),
-        "tab.open" => rpc_tab_open(shared, sessions, params),
         "tab.focus" => rpc_tab_focus(shared, sessions, params),
         "tab.pin" => rpc_tab_pin(shared, sessions, params),
         "tab.move" => rpc_tab_move(shared, sessions, params),
         "tab.sort" => rpc_tab_sort(shared, sessions, params),
-        "tab.close" => rpc_tab_close(shared, sessions, params),
-        "tab.reopen" => rpc_tab_reopen(shared, sessions),
         "tab.closed" => rpc_tab_closed(shared.0, sessions),
         "tab.status" => rpc_tab_status(shared.0, sessions, params),
         "tab.wait" => rpc_tab_status(shared.0, sessions, params),
@@ -6225,19 +6363,24 @@ fn find_tab(rusterm: &Rusterm, id: &str) -> Option<(usize, usize)> {
         })
 }
 
+enum TabRefs {
+    Known(serde_json::Value),
+    /// The shell of the tab with this id has to run first.
+    NoShell(String),
+}
+
 /// The one place that reads a tab `<id>`: it puts the number of the tab where
 /// `params` name it by its stable id, so that the methods know numbers only.
 /// A restored tab with no shell has no number; all but the status methods
-/// start its shell.
+/// need its shell.
 fn resolve_tab_refs(
-    (state, set_state): Shared,
-    sessions: &Rc<Sessions>,
+    (state, _): Shared,
     method: &str,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<TabRefs, String> {
     let mut params = params.clone();
     let Some(object) = params.as_object_mut() else {
-        return Ok(params);
+        return Ok(TabRefs::Known(params));
     };
     for key in ["session_id", "target", "to"] {
         let Some(raw) = object.get(key).and_then(serde_json::Value::as_str) else {
@@ -6256,11 +6399,10 @@ fn resolve_tab_refs(
             }
             _ => continue,
         };
-        let (ws_idx, tab_idx, live) = state
+        let live = state
             .with(|rusterm| {
                 let (ws_idx, tab_idx) = find_tab(rusterm, &id)?;
-                let live = rusterm.workspaces[ws_idx].sessions[tab_idx].live;
-                Some((ws_idx, tab_idx, live))
+                Some(rusterm.workspaces[ws_idx].sessions[tab_idx].live)
             })
             .ok_or_else(|| format!("no tab with id {id}"))?;
         let number = match live {
@@ -6268,27 +6410,7 @@ fn resolve_tab_refs(
             None if matches!(method, "tab.status" | "tab.wait") => continue,
             // It has no messages, and reading them starts nothing.
             None if method == "msg.history" => SessionId::MAX,
-            None => {
-                let (path, ws_name, binding) = state.with(|rusterm| {
-                    let ws = &rusterm.workspaces[ws_idx];
-                    let tab = &ws.sessions[tab_idx];
-                    let mut binding = rusterm.profile.binding();
-                    binding.auth_source = tab.auth_source;
-                    (tab.path.clone(), ws.name.clone(), binding)
-                });
-                let started =
-                    sessions.start_in(&id, path.as_deref(), Some(&ws_name), false, &binding);
-                let number = started
-                    .live
-                    .ok_or_else(|| "failed to start the tab".to_owned())?;
-                set_state.update(|rusterm| {
-                    let slot = &mut rusterm.workspaces[ws_idx].sessions[tab_idx];
-                    apply_started_session(slot, started);
-                });
-                let (global, map) = state.with(Rusterm::auto_nudge_sync_payload);
-                sessions.sync_auto_nudge(global, map);
-                number
-            }
+            None => return Ok(TabRefs::NoShell(id)),
         };
         let value = match key {
             "session_id" => number.into(),
@@ -6296,7 +6418,7 @@ fn resolve_tab_refs(
         };
         object.insert(key.to_owned(), value);
     }
-    Ok(params)
+    Ok(TabRefs::Known(params))
 }
 
 fn status_str(status: Status) -> &'static str {
@@ -6549,47 +6671,62 @@ fn requested_layout(
 }
 
 fn rpc_workspace_create(
-    (state, set_state): Shared,
+    (state, _): Shared,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<Reply, String> {
     let layout = requested_layout(params)?;
     let folder_raw = params
         .get("folder")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "missing required parameter 'folder'".to_owned())?;
-    let folder = expand_dir_path(folder_raw, sessions.home(), None)?;
-    let layout = layout.unwrap_or_else(|| discover::default_layout(&folder));
+        .ok_or_else(|| "missing required parameter 'folder'".to_owned())?
+        .to_owned();
     let select = params
         .get("select")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
-    let name = match params
+    let name = params
         .get("name")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(custom) => custom.replace(char::is_control, "?"),
-        None => discover::default_name(Some(&folder)),
-    };
+        .map(|custom| custom.replace(char::is_control, "?"));
+    let binding = state.with(|h| h.profile.binding());
+    let start = sessions.begin_start(&tab_id::new(), "", select, &binding)?;
+    let home = sessions.home().map(Path::to_path_buf);
+    Ok(Reply::Then(Box::new(move |call| {
+        let folder = expand_dir_path(&folder_raw, home.as_deref(), None)?;
+        let layout = layout.unwrap_or_else(|| discover::default_layout(&folder));
+        let name = name.unwrap_or_else(|| discover::default_name(Some(&folder)));
+        call.note(control_steps::STARTING.to_owned());
+        let started = start.in_workspace(&name).run(Some(folder.clone()))?;
+        let call = call.clone();
+        Ok(Box::new(move |shared, sessions| {
+            control_steps::still_wanted(&call)?;
+            let session = sessions.finish_start(started)?;
+            let mut workspace = Workspace::new(&name, vec![session]);
+            workspace.worktree_layout = layout;
+            workspace.folder = Some(folder);
+            put_workspace(shared, sessions, workspace, select).map(Reply::Now)
+        }))
+    })))
+}
 
-    let session = sessions.start_in(
-        &tab_id::new(),
-        Some(&folder),
-        Some(&name),
-        select,
-        &state.with(|h| h.profile.binding()),
-    );
-    let session_id = session.live;
+/// Adds a workspace with its first tab.
+fn put_workspace(
+    (state, set_state): Shared,
+    sessions: &Rc<Sessions>,
+    mut workspace: Workspace,
+    select: bool,
+) -> Result<serde_json::Value, String> {
+    let session_id = workspace.sessions[0].live;
+    // What the user has open stays in front.
+    let select = select && !state.with(Rusterm::has_modal_open);
     let ui = Some(Rc::clone(sessions));
     let mut new_index = 0;
 
     if select {
         show(set_state, &ui, |rusterm| {
-            let mut workspace = Workspace::new(&name, vec![session]);
-            workspace.worktree_layout = layout;
-            workspace.folder = Some(folder.clone());
             rusterm.add_workspace(workspace);
             rusterm.filter.clear();
             new_index = rusterm.selected;
@@ -6599,9 +6736,6 @@ fn rpc_workspace_create(
         let mut shown = None;
         set_state.update(|rusterm| {
             let seq = rusterm.next_activity_seq();
-            let mut workspace = Workspace::new(&name, vec![session]);
-            workspace.worktree_layout = layout;
-            workspace.folder = Some(folder.clone());
             workspace.last_active_seq = seq;
             for s in &mut workspace.sessions {
                 s.last_active_seq = seq;
@@ -6941,15 +7075,31 @@ fn rpc_tab_list(
     Ok(serde_json::json!({ "tabs": tabs }))
 }
 
+/// How a tab is opened, apart from its folder.
+#[derive(Clone)]
+struct Opening {
+    workspace: WorkspaceId,
+    binding: Binding,
+    focus: bool,
+    reuse: bool,
+    cmd: Option<String>,
+    call: control::Call,
+}
+
 fn rpc_tab_open(
-    (state, set_state): Shared,
+    (state, _): Shared,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let (ws_idx, ws_name, ws_folder) = state.with(|rusterm| {
-        let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
-        let ws = &rusterm.workspaces[idx];
-        Ok::<_, String>((idx, ws.name.clone(), ws.folder.clone()))
+    call: &control::Call,
+) -> Result<Reply, String> {
+    let (id, ws_name, ws_folder, layout) = state.with(|rusterm| {
+        let ws = &rusterm.workspaces[resolve_workspace_index(rusterm, params.get("workspace"))?];
+        Ok::<_, String>((
+            ws.id,
+            ws.name.clone(),
+            ws.folder.clone(),
+            ws.worktree_layout,
+        ))
     })?;
 
     let mut binding = state.with(|h| h.profile.binding());
@@ -6960,191 +7110,136 @@ fn rpc_tab_open(
             return Err("Invalid source for this profile".into());
         }
     }
-    let base_for_relative = ws_folder.as_deref().or_else(|| sessions.home());
-    let mut target_cwd = match params
-        .get("cwd")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(raw) => Some(expand_dir_path(raw, sessions.home(), base_for_relative)?),
-        None => ws_folder
-            .as_deref()
-            .map(canonical_or_self)
-            .or_else(|| sessions.home().map(canonical_or_self)),
+    let text = |key: &str| {
+        let value = params.get(key).and_then(serde_json::Value::as_str);
+        value.filter(|s| !s.is_empty()).map(str::to_owned)
     };
+    let is = |key: &str, or: bool| {
+        let value = params.get(key).and_then(serde_json::Value::as_bool);
+        value.unwrap_or(or)
+    };
+    let cwd = text("cwd").filter(|s| !s.trim().is_empty());
+    let worktree = text("worktree");
+    let (branch, base) = (text("branch"), text("base"));
+    let opening = Opening {
+        workspace: id,
+        binding,
+        focus: is("focus", true),
+        reuse: is("reuse_existing", false),
+        cmd: text("cmd"),
+        call: call.clone(),
+    };
+    let open = state.with(|h| match opening.reuse {
+        true => tabs_to_reuse(h, sessions, &opening),
+        false => Vec::new(),
+    });
+    let start = sessions.begin_start(&tab_id::new(), &ws_name, opening.focus, &opening.binding)?;
+    let home = sessions.home().map(Path::to_path_buf);
 
-    if let Some(worktree_name) = params
-        .get("worktree")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        let repo_root = target_cwd
-            .as_deref()
-            .ok_or_else(|| "cannot create worktree without a workspace or cwd path".to_owned())?;
-        let branch = params
-            .get("branch")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty());
-        let base = params
-            .get("base")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty());
-        let wt_path = discover::ensure_worktree(
-            repo_root,
-            worktree_name,
-            branch,
-            base,
-            state.with(|h| h.workspaces[ws_idx].worktree_layout),
-        )?;
-        target_cwd = Some(wt_path);
-    }
+    Ok(Reply::Then(Box::new(move |call| {
+        let base_for_relative = ws_folder.as_deref().or(home.as_deref());
+        let mut folder = match &cwd {
+            Some(raw) => Some(expand_dir_path(raw, home.as_deref(), base_for_relative)?),
+            None => base_for_relative.map(canonical_or_self),
+        };
+        if let Some(name) = worktree {
+            let root = folder.as_deref().ok_or_else(|| {
+                "cannot create worktree without a workspace or cwd path".to_owned()
+            })?;
+            let (_, place) = discover::worktree_target(root, &name, layout)?;
+            let what = branch.as_deref().unwrap_or(&name);
+            call.note(format!(
+                "git still works on the worktree {} (branch {what}), and no tab opens after it; look at that folder before a second try",
+                place.display()
+            ));
+            folder = Some(discover::ensure_worktree(
+                root,
+                &name,
+                branch.as_deref(),
+                base.as_deref(),
+                layout,
+            )?);
+            control_steps::still_wanted(call)?;
+        }
+        let same = |path: &Path| folder.as_deref() == Some(&*canonical_or_self(path));
+        if let Some((tab, _)) = open.into_iter().find(|(_, path)| same(path)) {
+            let folder = folder.ok_or("no folder")?;
+            return Ok(Box::new(move |shared, sessions| {
+                reuse_tab(shared, sessions, tab, folder, opening)
+            }));
+        }
+        call.note(match &folder {
+            Some(folder) => format!("{} (in {})", control_steps::STARTING, folder.display()),
+            None => control_steps::STARTING.to_owned(),
+        });
+        let started = start.run(folder.clone())?;
+        Ok(Box::new(move |shared, sessions| {
+            put_tab(shared, sessions, started, folder, opening)
+        }))
+    })))
+}
 
-    let focus = params
-        .get("focus")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    let reuse_existing = params
-        .get("reuse_existing")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let cmd = params
-        .get("cmd")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty());
+/// The tabs that `tab open --reuse` can take, by their stable ids, and their
+/// folders as they are written there.
+fn tabs_to_reuse(
+    rusterm: &Rusterm,
+    sessions: &Sessions,
+    opening: &Opening,
+) -> Vec<(String, PathBuf)> {
+    let mut all = rusterm.workspaces.iter();
+    let Some(ws) = all.find(|ws| ws.id == opening.workspace) else {
+        return Vec::new();
+    };
+    ws.sessions
+        .iter()
+        .filter(|s| s.tty_parent.is_none() && s.auth_source == opening.binding.auth_source)
+        .filter_map(|s| {
+            let live = s.live.and_then(|id| sessions.live(id));
+            let path = live.map(|live| live.folder()).or_else(|| s.path.clone())?;
+            Some((s.tab_id.clone(), path))
+        })
+        .collect()
+}
 
-    let ui = Some(Rc::clone(sessions));
+fn workspace_was_closed() -> String {
+    "the workspace was closed in the meantime".to_owned()
+}
 
-    if reuse_existing {
-        if let Some(ref want_cwd) = target_cwd {
-            let existing = state.with(|rusterm| {
-                let ws = rusterm.workspaces.get(ws_idx)?;
-                ws.sessions.iter().enumerate().find_map(|(tab_idx, s)| {
-                    if s.tty_parent.is_some() || s.auth_source != binding.auth_source {
-                        return None;
-                    }
-                    let tab_path = s
-                        .live
-                        .and_then(|id| sessions.live(id).map(|l| l.folder()))
-                        .or_else(|| s.path.clone())
-                        .map(|p| canonical_or_self(&p))?;
-                    (tab_path == *want_cwd).then_some((tab_idx, s.live))
-                })
-            });
-
-            if let Some((tab_idx, existing_live)) = existing {
-                let session_id = if let Some(id) = existing_live {
-                    id
-                } else {
-                    let tab = state.with(|rusterm| {
-                        rusterm.workspaces[ws_idx].sessions[tab_idx].tab_id.clone()
-                    });
-                    let started =
-                        sessions.start_in(&tab, Some(want_cwd), Some(&ws_name), focus, &binding);
-                    let new_id = started
-                        .live
-                        .ok_or_else(|| "failed to start reused tab".to_owned())?;
-                    if let Some(Tab::Failed(err)) = sessions.tab(new_id) {
-                        sessions.close(new_id);
-                        return Err(err.to_string());
-                    }
-                    set_state.update(|rusterm| {
-                        if let Some(slot) = rusterm
-                            .workspaces
-                            .get_mut(ws_idx)
-                            .and_then(|w| w.sessions.get_mut(tab_idx))
-                        {
-                            apply_started_session(slot, started);
-                        }
-                    });
-                    new_id
-                };
-
-                let mut final_tab_idx = tab_idx;
-                if focus {
-                    show(set_state, &ui, |rusterm| {
-                        let seq = rusterm.next_activity_seq();
-                        rusterm.selected = ws_idx;
-                        if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
-                            ws.selected = tab_idx;
-                            ws.last_active_seq = seq;
-                            if let Some(s) = ws.sessions.get_mut(tab_idx) {
-                                s.last_active_seq = seq;
-                            }
-                            ws.apply_tab_sort();
-                            final_tab_idx = ws.selected;
-                        }
-                        rusterm.apply_workspace_sort();
-                    });
-                    sessions.show(Some(session_id));
-                } else {
-                    let shown = state.with(Rusterm::shown_live);
-                    sessions.show(shown);
-                }
-
-                if let Some(cmd_text) = cmd {
-                    if let Some(live) = sessions.live(session_id) {
-                        live.write_bytes(format!("{cmd_text}\r").as_bytes())?;
-                    }
-                }
-
-                let (folder, path, branch) = match sessions.live(session_id) {
-                    Some(live) => {
-                        let p = live.folder();
-                        (sessions.shown_folder(&p), Some(p), live.branch())
-                    }
-                    None => (
-                        sessions.shown_folder(want_cwd),
-                        Some(want_cwd.clone()),
-                        git_head::branch_for(want_cwd),
-                    ),
-                };
-
-                return Ok(serde_json::json!({
-                    "session_id": session_id,
-                    "workspace": ws_name,
-                    "profile_id": binding.profile_id,
-                    "auth_source": binding.auth_source,
-                    "index": final_tab_idx,
-                    "folder": folder,
-                    "path": path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    "branch": branch,
-                    "reused": true,
-                }));
-            }
+/// Opens a tab for a shell that runs. Dropped on the way, the shell is closed.
+fn put_tab(
+    shared: Shared,
+    sessions: &Rc<Sessions>,
+    started: sessions::Started,
+    folder: Option<PathBuf>,
+    opening: Opening,
+) -> Result<Reply, String> {
+    let (state, set_state) = shared;
+    control_steps::still_wanted(&opening.call)?;
+    let place = |h: &Rusterm| h.workspaces.iter().position(|w| w.id == opening.workspace);
+    let ws_idx = state.with(place).ok_or_else(workspace_was_closed)?;
+    if let Some(want) = folder.filter(|_| opening.reuse) {
+        // Another command can have opened it meanwhile.
+        let open = state.with(|h| tabs_to_reuse(h, sessions, &opening));
+        if let Some((tab, _)) = open.into_iter().find(|(_, path)| *path == want) {
+            return reuse_tab(shared, sessions, tab, want, opening);
         }
     }
-
-    let session = sessions.start_in(
-        &tab_id::new(),
-        target_cwd.as_deref(),
-        Some(&ws_name),
-        focus,
-        &binding,
-    );
+    let mut session = sessions.finish_start(started)?;
     let session_id = session
         .live
         .ok_or_else(|| "failed to assign session id".to_owned())?;
-    if let Some(Tab::Failed(err)) = sessions.tab(session_id) {
-        sessions.close(session_id);
-        return Err(err.to_string());
-    }
-
-    if let Some(cmd_text) = cmd {
-        if let Some(live) = sessions.live(session_id) {
-            live.write_bytes(format!("{cmd_text}\r").as_bytes())?;
-        }
-    }
-
     let folder = session.folder.clone();
     let path = session
         .path
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
     let branch = session.branch.clone();
+    let ws_name = state.with(|h| h.workspaces[ws_idx].name.clone());
 
-    let mut session = session;
+    let ui = Some(Rc::clone(sessions));
     let mut new_tab_idx = 0;
-    if focus {
+    // What the user has open stays in front.
+    if opening.focus && !state.with(Rusterm::has_modal_open) {
         show(set_state, &ui, |rusterm| {
             let seq = rusterm.next_activity_seq();
             session.last_active_seq = seq;
@@ -7177,17 +7272,112 @@ fn rpc_tab_open(
         sessions.show(shown);
     }
 
-    Ok(serde_json::json!({
+    let answer = serde_json::json!({
         "session_id": session_id,
         "workspace": ws_name,
-        "profile_id": binding.profile_id,
-        "auth_source": binding.auth_source,
+        "profile_id": opening.binding.profile_id,
+        "auth_source": opening.binding.auth_source,
         "index": new_tab_idx,
         "folder": folder,
         "path": path,
         "branch": branch,
         "reused": false,
-    }))
+    });
+    type_command(sessions, session_id, &opening, answer)
+}
+
+/// Types the line of `--cmd` and answers when it is written.
+fn type_command(
+    sessions: &Sessions,
+    session_id: SessionId,
+    opening: &Opening,
+    answer: serde_json::Value,
+) -> Result<Reply, String> {
+    let (Some(cmd), Some(live)) = (&opening.cmd, sessions.live(session_id)) else {
+        return Ok(Reply::Now(answer));
+    };
+    opening.call.note(format!(
+        "the tab #{session_id} is open, and its command is not typed yet; a second try makes a second tab"
+    ));
+    let written = live.type_line(cmd)?;
+    Ok(Reply::Later(Box::new(move |_| {
+        match written.recv() {
+        Ok(true) => Ok(answer),
+        _ => Err(format!(
+            "failed to write to terminal: the tab #{session_id} is open, but its command was not typed or only in part"
+        )),
+    }
+    })))
+}
+
+/// Takes the tab `tab_id`, which is in `want` already, and starts its shell
+/// when it has none.
+fn reuse_tab(
+    shared: Shared,
+    sessions: &Rc<Sessions>,
+    tab_id: String,
+    want: PathBuf,
+    opening: Opening,
+) -> Result<Reply, String> {
+    let (state, set_state) = shared;
+    control_steps::still_wanted(&opening.call)?;
+    let (ws_idx, tab_idx, live) = state
+        .with(|h| {
+            let (w, t) = find_tab(h, &tab_id)?;
+            Some((w, t, h.workspaces[w].sessions[t].live))
+        })
+        .ok_or_else(|| "the tab was closed in the meantime".to_owned())?;
+    let Some(session_id) = live else {
+        let (tab, visible) = (tab_id.clone(), opening.focus);
+        let next = Box::new(move |shared: Shared, sessions: &Rc<Sessions>| {
+            reuse_tab(shared, sessions, tab, want, opening)
+        });
+        return control_steps::start_tab(shared, sessions, tab_id, visible, next);
+    };
+
+    let ui = Some(Rc::clone(sessions));
+    let mut final_tab_idx = tab_idx;
+    if opening.focus && !state.with(Rusterm::has_modal_open) {
+        show(set_state, &ui, |rusterm| {
+            let seq = rusterm.next_activity_seq();
+            rusterm.selected = ws_idx;
+            if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
+                ws.selected = tab_idx;
+                ws.last_active_seq = seq;
+                if let Some(s) = ws.sessions.get_mut(tab_idx) {
+                    s.last_active_seq = seq;
+                }
+                ws.apply_tab_sort();
+                final_tab_idx = ws.selected;
+            }
+            rusterm.apply_workspace_sort();
+        });
+        sessions.show(Some(session_id));
+    } else {
+        let shown = state.with(Rusterm::shown_live);
+        sessions.show(shown);
+    }
+
+    let (path, branch) = match sessions.live(session_id) {
+        Some(live) => (live.folder(), live.branch()),
+        None => (want, None),
+    };
+    let ws_name = state.with(|h| {
+        let ws = h.workspaces.iter().find(|w| w.id == opening.workspace);
+        ws.map(|w| w.name.clone())
+    });
+    let answer = serde_json::json!({
+        "session_id": session_id,
+        "workspace": ws_name,
+        "profile_id": opening.binding.profile_id,
+        "auth_source": opening.binding.auth_source,
+        "index": final_tab_idx,
+        "folder": sessions.shown_folder(&path),
+        "path": path.to_string_lossy(),
+        "branch": branch,
+        "reused": true,
+    });
+    type_command(sessions, session_id, &opening, answer)
 }
 
 fn rpc_tab_focus(
@@ -7367,11 +7557,14 @@ fn rpc_tab_pin(
         .ok_or_else(|| format!("session {session_id} not found"))
 }
 
+/// `next` is the shell for the workspace when this is its last tab. Without
+/// it the shell is started first, so that no workspace is without a tab.
 fn rpc_tab_close(
     (state, set_state): Shared,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+    next: Option<sessions::Started>,
+) -> Result<Reply, String> {
     let session_id = required_session_id(params)?;
     let force = match params.get("force") {
         None | Some(serde_json::Value::Null) => false,
@@ -7381,12 +7574,12 @@ fn rpc_tab_close(
     };
     if sessions.is_tty(session_id) {
         tty::finish((state, set_state), sessions, session_id, None);
-        return Ok(
+        return Ok(Reply::Now(
             serde_json::json!({"closed":true,"session_id":session_id,"forced":true,"parked":false}),
-        );
+        ));
     }
     sessions.reap_expired_parked(Instant::now());
-    let (ws_idx, tab_idx, ws_name, ws_folder, was_selected_ws, is_pinned) = state
+    let (ws_idx, tab_idx, ws_name, ws_folder, was_selected_ws, is_pinned, is_last) = state
         .with(|rusterm| {
             let (ws_idx, tab_idx) = find_session_location(rusterm, session_id)?;
             let ws = &rusterm.workspaces[ws_idx];
@@ -7397,6 +7590,7 @@ fn rpc_tab_close(
                 ws.folder.clone(),
                 rusterm.selected == ws_idx,
                 ws.sessions[tab_idx].pinned,
+                ws.sessions.len() == 1,
             ))
         })
         .ok_or_else(|| format!("session {session_id} not found"))?;
@@ -7404,8 +7598,28 @@ fn rpc_tab_close(
         return Err(format!("session {session_id} is pinned; unpin it first"));
     }
 
+    let replacement = match next {
+        _ if !is_last => None,
+        Some(started) => Some(sessions.finish_start(started)?),
+        None => {
+            let binding = state.with(|h| h.profile.binding());
+            let start = sessions.begin_start(&tab_id::new(), &ws_name, true, &binding)?;
+            let params = params.clone();
+            return Ok(Reply::Then(Box::new(move |call| {
+                call.note(format!(
+                    "the tab #{session_id} closes when the new shell of its workspace runs"
+                ));
+                let started = start.run(ws_folder)?;
+                let call = call.clone();
+                Ok(Box::new(move |shared, sessions| {
+                    control_steps::still_wanted(&call)?;
+                    rpc_tab_close(shared, sessions, &params, Some(started))
+                }))
+            })));
+        }
+    };
+
     let mut closed = None;
-    let mut empty = false;
     set_state.update(|rusterm| {
         if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
             if tab_idx < ws.sessions.len() {
@@ -7414,7 +7628,6 @@ fn rpc_tab_close(
                     ws.selected -= 1;
                 }
                 ws.selected = ws.selected.min(ws.sessions.len().saturating_sub(1));
-                empty = ws.sessions.is_empty();
             }
         }
     });
@@ -7448,15 +7661,6 @@ fn rpc_tab_close(
         sessions.hard_close(session_id);
     }
 
-    let replacement = empty.then(|| {
-        sessions.start_in(
-            &tab_id::new(),
-            ws_folder.as_deref(),
-            Some(&ws_name),
-            true,
-            &state.with(|h| h.profile.binding()),
-        )
-    });
     let ui = Some(Rc::clone(sessions));
     if was_selected_ws {
         show(set_state, &ui, |rusterm| {
@@ -7479,29 +7683,55 @@ fn rpc_tab_close(
         sessions.show(shown);
     }
 
-    Ok(serde_json::json!({
+    Ok(Reply::Now(serde_json::json!({
         "closed": true,
         "session_id": session_id,
         "forced": force,
         "parked": parked,
-    }))
+    })))
 }
 
-fn rpc_tab_reopen(shared: Shared, sessions: &Rc<Sessions>) -> Result<serde_json::Value, String> {
+fn rpc_tab_reopen(
+    shared: Shared,
+    sessions: &Rc<Sessions>,
+    call: &control::Call,
+) -> Result<Reply, String> {
     let ui = Some(Rc::clone(sessions));
-    let reopened = reopen_closed_tab_now(shared, &ui)?;
-    let mut answer = serde_json::json!({
-        "session_id": reopened.session_id,
-        "workspace": reopened.workspace,
-        "workspace_index": reopened.workspace_index,
-        "index": reopened.index,
-        "revived_live": reopened.revived_live,
-        "resumed_claude": reopened.resumed_claude,
-    });
-    if reopened.checking {
-        answer["claude_resume"] = "checking".into();
+    let entry = take_closed_tab(shared, &ui)?;
+    if revive_closed_tab(&ui, &entry) {
+        return place_reopened(shared, &ui, entry, true, None).map(|tab| Reply::Now(tab.json()));
     }
-    Ok(answer)
+    let start = shell_for_closed_tab(shared.0, &entry).and_then(|(tab_id, ws, folder, binding)| {
+        Ok((sessions.begin_start(&tab_id, &ws, true, &binding)?, folder))
+    });
+    let (start, folder) = match start {
+        Ok(start) => start,
+        Err(error) => {
+            put_closed_tab_back(shared, sessions, entry);
+            return Err(error);
+        }
+    };
+    call.note(control_steps::STARTING.to_owned());
+    Ok(Reply::Then(Box::new(move |call| {
+        let started = start.run(folder);
+        let call = call.clone();
+        Ok(Box::new(move |shared, sessions| {
+            let fresh = control_steps::still_wanted(&call)
+                .and(started)
+                .and_then(|started| sessions.finish_start(started));
+            match fresh {
+                Ok(fresh) => {
+                    let ui = Some(Rc::clone(sessions));
+                    let tab = place_reopened(shared, &ui, entry, false, Some(fresh))?;
+                    Ok(Reply::Now(tab.json()))
+                }
+                Err(error) => {
+                    put_closed_tab_back(shared, sessions, entry);
+                    Err(error)
+                }
+            }
+        }))
+    })))
 }
 
 fn rpc_tab_closed(
