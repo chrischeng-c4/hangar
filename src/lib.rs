@@ -1662,6 +1662,9 @@ impl Rusterm {
                     }
                 }
             }
+            // Closed, but its shell still runs. Nobody would see the text.
+            let closed = profile.closed_tabs.iter();
+            sessions.extend(closed.filter_map(|tab| Some((tab.session.live?, false))));
         }
         (self.features.auto_nudge, sessions)
     }
@@ -5826,6 +5829,15 @@ fn handle_control_request(
         tty::handle(shared, sessions, envelope);
         return;
     }
+    let call = &envelope.call;
+    // A text begins when it is typed, which can be later.
+    let goes_on = match &*envelope.request.method {
+        "tab.send" | "msg.send" => !call.is_gone(),
+        _ => call.begin(),
+    };
+    if !goes_on {
+        return;
+    }
     if envelope.request.method == "app.restart" {
         let id = envelope.request.id.clone();
         let ending = restart_window::ending(shared, sessions);
@@ -5866,12 +5878,13 @@ fn handle_control_request(
         tty::handle(shared, sessions, envelope);
         return;
     }
-    let id = envelope.request.id.clone();
+    let (id, call) = (envelope.request.id.clone(), envelope.call);
     let result = scoped_control(
         shared,
         sessions,
         &envelope.request.method,
         &envelope.request.params,
+        &call,
     );
     let respond = |id, result| match result {
         Ok(value) => control::ControlResponse::ok(id, value),
@@ -5879,15 +5892,20 @@ fn handle_control_request(
     };
     let result = match result {
         Ok(Reply::Later(work)) => {
-            let (reply, gone, asked) = (envelope.reply.clone(), envelope.gone, id.clone());
+            let (reply, asked) = (envelope.reply.clone(), id.clone());
+            let gone = Arc::clone(&call.gone);
             let started = std::thread::Builder::new()
-                .name("message".into())
+                .name("control".into())
                 .spawn(move || {
                     let _ = reply.send(respond(asked, work(&gone)));
                 });
             match started {
                 Ok(_) => return,
-                Err(error) => Err(format!("cannot start a thread: {error}")),
+                Err(error) => {
+                    // A text in the queue is not typed after this error.
+                    call.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(format!("cannot start a thread: {error}"))
+                }
             }
         }
         Ok(Reply::Now(value)) => Ok(value),
@@ -5899,7 +5917,8 @@ fn handle_control_request(
 /// The answer to a control request.
 enum Reply {
     Now(serde_json::Value),
-    /// It waits for a terminal, so it is worked out on a thread of its own.
+    /// It waits for a terminal, rustermd or the disk, so it is worked out on a
+    /// thread of its own.
     Later(Work),
 }
 
@@ -5930,6 +5949,7 @@ fn scoped_control(
     sessions: &Rc<Sessions>,
     method: &str,
     params: &serde_json::Value,
+    call: &control::Call,
 ) -> Result<Reply, String> {
     let (current, target) = shared.0.with(|h| {
         let current = h.profile_index;
@@ -5953,7 +5973,7 @@ fn scoped_control(
         Ok((current, p))
     })?;
     if current == target {
-        return dispatch_control(shared, sessions, method, params);
+        return dispatch_control(shared, sessions, method, params, call);
     }
     // Focusing a tab shows it, so the window goes to its profile.
     if method == "tab.focus" && params.get("_caller").is_none() {
@@ -5963,12 +5983,12 @@ fn scoped_control(
         show(shared.1, &Some(sessions.clone()), |h| {
             h.select_profile(target)
         });
-        return dispatch_control(shared, sessions, method, params);
+        return dispatch_control(shared, sessions, method, params, call);
     }
     weave_reactive::batch(|| {
         sessions.background_request.set(true);
         shared.1.update(|h| h.profile_index = target);
-        let result = dispatch_control(shared, sessions, method, params);
+        let result = dispatch_control(shared, sessions, method, params, call);
         shared.1.update(|h| h.profile_index = current);
         sessions.background_request.set(false);
         sessions.show(shared.0.with(Rusterm::shown_live));
@@ -5986,6 +6006,7 @@ fn dispatch_control(
     sessions: &Rc<Sessions>,
     method: &str,
     params: &serde_json::Value,
+    call: &control::Call,
 ) -> Result<Reply, String> {
     let params = &resolve_tab_refs(shared, sessions, method, params)?;
     // A temporary TTY tab is private: apart from its status, no method that
@@ -6003,8 +6024,10 @@ fn dispatch_control(
         }
     }
     match method {
-        "tab.send" => rpc_tab_send(shared.0, sessions, params),
-        "msg.send" => rpc_msg_send(shared.0, sessions, params),
+        "tab.send" => rpc_tab_send(shared.0, sessions, params, call),
+        "msg.send" => rpc_msg_send(shared.0, sessions, params, call),
+        "tab.read" => rpc_tab_read(shared.0, sessions, params),
+        "workspace.discover" => rpc_workspace_discover(shared.0, sessions, params),
         _ => answer_control(shared, sessions, method, params).map(Reply::Now),
     }
 }
@@ -6054,7 +6077,6 @@ fn answer_control(
         "workspace.pin" => rpc_workspace_pin(shared, sessions, params),
         "workspace.move" => rpc_workspace_move(shared, sessions, params),
         "workspace.sort" => rpc_workspace_sort(shared, sessions, params),
-        "workspace.discover" => rpc_workspace_discover(shared.0, sessions, params),
         "tab.list" => rpc_tab_list(shared.0, sessions, params),
         "tab.open" => rpc_tab_open(shared, sessions, params),
         "tab.focus" => rpc_tab_focus(shared, sessions, params),
@@ -6065,7 +6087,6 @@ fn answer_control(
         "tab.reopen" => rpc_tab_reopen(shared, sessions),
         "tab.closed" => rpc_tab_closed(shared.0, sessions),
         "tab.status" => rpc_tab_status(shared.0, sessions, params),
-        "tab.read" => rpc_tab_read(shared.0, sessions, params),
         "tab.wait" => rpc_tab_status(shared.0, sessions, params),
         "tab.auto_nudge" => rpc_tab_auto_nudge(shared, sessions, params),
         "msg.history" => shared.0.with(|h| rpc_msg_history(params, &h.profile.id)),
@@ -6731,7 +6752,7 @@ fn rpc_workspace_discover(
     state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<Reply, String> {
     let (ws_index, ws_name, root, open_paths) = state.with(|rusterm| {
         let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
         let ws = &rusterm.workspaces[idx];
@@ -6749,23 +6770,28 @@ fn rpc_workspace_discover(
                     .live(id)
                     .map(|live| live.folder())
                     .or_else(|| s.path.clone())?;
-                Some((id, canonical_or_self(&path)))
+                Some((id, path))
             })
             .collect();
         Ok::<_, String>((idx, ws.name.clone(), root, open_paths))
     })?;
 
-    let mut discovery = discover::discover_workspace(&root);
-    enrich_discovery(&mut discovery, &open_paths);
-
-    Ok(serde_json::json!({
-        "workspace": ws_name,
-        "index": ws_index,
-        "kind": discovery.kind,
-        "root": discovery.root,
-        "worktrees": discovery.worktrees,
-        "repos": discovery.repos,
-    }))
+    Ok(Reply::Later(Box::new(move |_| {
+        let open_paths: Vec<_> = open_paths
+            .into_iter()
+            .map(|(id, path)| (id, canonical_or_self(&path)))
+            .collect();
+        let mut discovery = discover::discover_workspace(&root);
+        enrich_discovery(&mut discovery, &open_paths);
+        Ok(serde_json::json!({
+            "workspace": ws_name,
+            "index": ws_index,
+            "kind": discovery.kind,
+            "root": discovery.root,
+            "worktrees": discovery.worktrees,
+            "repos": discovery.repos,
+        }))
+    })))
 }
 
 fn enrich_discovery(discovery: &mut discover::Discovery, open_paths: &[(SessionId, PathBuf)]) {
@@ -7589,6 +7615,7 @@ fn rpc_msg_send(
     state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
+    call: &control::Call,
 ) -> Result<Reply, String> {
     let to = params
         .get("to")
@@ -7671,7 +7698,7 @@ fn rpc_msg_send(
         .into_iter()
         .map(|(id, workspace)| {
             let post = match sessions.live(id) {
-                Some(live) => Post::start(&live, &formatted, false),
+                Some(live) => Post::start(&live, &formatted, true, false, call),
                 None => Err("the tab has no terminal".to_owned()),
             };
             (Target { id, workspace }, post)
@@ -7693,11 +7720,12 @@ fn rpc_msg_send(
         }
         answer
     };
-    Ok(Reply::Later(Box::new(move |gone| {
+    let call = call.clone();
+    Ok(Reply::Later(Box::new(move |_| {
         let message = Message {
             text: formatted,
             paste: false,
-            gone: Arc::clone(gone),
+            call,
         };
         // All tabs at the same time: one can wait for its user.
         let answers = std::thread::scope(|scope| {
@@ -7713,7 +7741,7 @@ fn rpc_msg_send(
                 .map(|(to, post)| {
                     let answer = post.and_then(|post| {
                         let ended = |_| "the message could not be typed".to_owned();
-                        post.join().map_err(ended)
+                        post.join().map_err(ended)?
                     });
                     (to, delivery(answer))
                 })
@@ -7723,57 +7751,69 @@ fn rpc_msg_send(
     })))
 }
 
-/// How long an answer waits to hear whether a program reports what it does.
-const HANDED_BACK: Duration = Duration::from_secs(1);
-
-/// A text with its Enter on the way into a tab.
+/// A text on the way into a tab.
 struct Post {
     to: Arc<dyn SessionTransport>,
     bytes: usize,
-    /// It is in the queue already, and comes back when the program has an
-    /// input box. `None`: the window knows that it has one.
-    handed_back: Option<mpsc::Receiver<()>>,
+    /// It is in the queue already. A text with Enter comes back when the
+    /// program has an input box. `None`: the window knows that it has one.
+    fate: Option<mpsc::Receiver<live::Fate>>,
 }
 
 impl Post {
     /// Called by the window, so that later keys stay behind the text.
-    fn start(live: &live::Live, text: &str, paste: bool) -> Result<Self, String> {
-        let (bytes, handed_back) = if live.reports() {
+    fn start(
+        live: &live::Live,
+        text: &str,
+        enter: bool,
+        paste: bool,
+        call: &control::Call,
+    ) -> Result<Self, String> {
+        let (bytes, fate) = if enter && !text.is_empty() && live.reports() {
             (text.len() + 1, None)
         } else {
-            let (bytes, handed_back) = live.send_message(text, paste)?;
-            (bytes, Some(handed_back))
+            let (bytes, fate) = live.send_control_input(text, enter, paste, call)?;
+            (bytes, Some(fate))
         };
         Ok(Self {
             to: Arc::clone(live.transport()),
             bytes,
-            handed_back,
+            fate,
         })
     }
 
-    /// Waits until the message is sent or given up. `None` when it was only
-    /// typed, because the program reports nothing.
-    fn finish(self, message: &Message) -> Option<deliver::Answer> {
-        let Some(back) = self.handed_back else {
-            return Some(deliver(&*self.to, message));
-        };
-        match back.recv_timeout(HANDED_BACK) {
-            Ok(()) => Some(deliver(&*self.to, message)),
-            Err(mpsc::RecvTimeoutError::Disconnected) => None,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let (to, message) = (self.to, message.clone());
-                let late = std::thread::Builder::new().name("late-message".into());
-                let _ = late.spawn(move || {
-                    if back.recv().is_err() {
-                        return;
+    /// Waits until the message is sent or given up. `Ok(None)` when it was
+    /// only typed, because the program reports nothing or there is no Enter.
+    fn finish(self, message: &Message) -> Result<Option<deliver::Answer>, String> {
+        let mut begun = false;
+        if let Some(fate) = self.fate {
+            loop {
+                match fate.recv() {
+                    Ok(live::Fate::HandedBack) => break,
+                    Ok(live::Fate::Typing) => begun = true,
+                    Ok(live::Fate::Done(true)) => return Ok(None),
+                    // Dropped, with the tab or with rustermd.
+                    Ok(live::Fate::Done(false)) | Err(_) => {
+                        if !begun && message.call.is_gone() {
+                            return Err("the sender did not wait; nothing was typed".to_owned());
+                        }
+                        let what = match begun {
+                            true => "a part of the text may have arrived",
+                            false => "nothing was typed",
+                        };
+                        return Err(format!(
+                            concat!(
+                                "failed to write to terminal: the tab was closed or ",
+                                crate::names::daemon!(),
+                                " did not answer; {}"
+                            ),
+                            what
+                        ));
                     }
-                    if let Some(why) = deliver(&*to, &message).reason() {
-                        eprintln!("{CLI}: a message was not sent: {why}");
-                    }
-                });
-                None
+                }
             }
         }
+        Ok(Some(deliver(&*self.to, message)))
     }
 }
 
@@ -7879,7 +7919,7 @@ fn rpc_tab_read(
     state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<Reply, String> {
     let (_, _, session_id) = state.with(|rusterm| resolve_target_session(rusterm, params))?;
     sessions.check_control_access(session_id)?;
     let live = sessions
@@ -7891,19 +7931,23 @@ fn rpc_tab_read(
         .map(|n| usize::try_from(n).unwrap_or(2000))
         .unwrap_or(80);
     let limit = requested.clamp(1, 2000);
-    let lines = live.tail_lines(limit);
-    let text = lines.join("\n");
-    Ok(serde_json::json!({
-        "session_id": session_id,
-        "lines": lines,
-        "text": text,
-    }))
+    let tab = Arc::clone(live.transport());
+    Ok(Reply::Later(Box::new(move |_| {
+        let lines = tab.tail_lines(limit);
+        let text = lines.join("\n");
+        Ok(serde_json::json!({
+            "session_id": session_id,
+            "lines": lines,
+            "text": text,
+        }))
+    })))
 }
 
 fn rpc_tab_send(
     state: ReadSignal<Rusterm>,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
+    call: &control::Call,
 ) -> Result<Reply, String> {
     let (_, _, session_id) = state.with(|rusterm| resolve_target_session(rusterm, params))?;
     sessions.check_control_access(session_id)?;
@@ -7925,23 +7969,12 @@ fn rpc_tab_send(
         .live(session_id)
         .ok_or_else(|| format!("session {session_id} not found"))?;
 
-    if !enter || text.is_empty() {
-        let bytes = live.send_control_input(text, enter, paste)?;
-        return Ok(Reply::Now(serde_json::json!({
-            "sent": true,
-            "session_id": session_id,
-            "bytes": bytes,
-        })));
-    }
-    let post = Post::start(&live, text, paste)?;
+    let post = Post::start(&live, text, enter, paste, call)?;
     let text = text.to_owned();
-    Ok(Reply::Later(Box::new(move |gone| {
+    let call = call.clone();
+    Ok(Reply::Later(Box::new(move |_| {
         let bytes = post.bytes;
-        let answer = post.finish(&Message {
-            text,
-            paste,
-            gone: Arc::clone(gone),
-        });
+        let answer = post.finish(&Message { text, paste, call })?;
         if let Some(why) = answer.and_then(deliver::Answer::reason) {
             return Err(format!("not sent: {why}"));
         }

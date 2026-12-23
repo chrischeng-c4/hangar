@@ -60,7 +60,7 @@ rusterm msg send 12 'Check the API tests and report the failures.' --json
 rusterm msg history --session 12 --limit 5 --json
 ```
 
-Messages include a sender label. When the user has a draft in the input box of Claude Code, Rusterm puts it aside, sends the message alone and sees that the draft comes back. The command answers when that is done, after 15 seconds at most. Delivery does not mean the task finished.
+Messages include a sender label. When the user has a draft in the input box of Claude Code, Rusterm puts it aside, sends the message alone and sees that the draft comes back. The command answers when that is done, after 15 seconds at most. Delivery does not mean the task finished. After a time-out, read the error before you try again: with "it may still be carried out" the text can still arrive, and a second try can send it twice.
 
 Check each delivery. `failed` means that the message was not submitted, and `reason` says why. `tab send` gives the reason as an error.
 
@@ -69,7 +69,7 @@ Check each delivery. `failed` means that the message was not submitted, and `rea
 - The box does not hold exactly the message, or still has it after Enter: it may stand there unsent. Do not send it again; tell your user.
 - `draft` is `stashed`, or the reason says so: tell the user that `Ctrl+S` brings the draft back once the box is empty.
 
-For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` types at once and omits the final Enter. Keys go the same way: `rusterm tab send 12 $'\e' --no-enter` presses Escape, which interrupts Claude Code. Even pasted input can have side effects.
+For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` types without a look at the input box and omits the final Enter. It answers when the text is written. Keys go the same way: `rusterm tab send 12 $'\e' --no-enter` presses Escape, which interrupts Claude Code. Even pasted input can have side effects.
 
 Recheck status at reasonable intervals with a deadline. Confirm the actual result before reporting success. In this version `tab wait` returns a snapshot and `--when-idle` does not queue messages.
 

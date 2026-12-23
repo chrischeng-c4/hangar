@@ -57,9 +57,9 @@ The sender gets one of two answers when it is over:
 - **Sent.** The message was in the box, and left it after the Enter. `draft` says what became of a draft: `restored`, `stashed` when it did not come back, or `unknown` when a menu or a question covers the box.
 - **Not sent**, with the reason. `tab send` answers with an error, `msg send` with the status `failed` for this tab. `@all` works on all tabs at once and gives one result for each.
 
-A sender that goes away before the first key of its message was typed takes the message with it. Once Rusterm has begun, it finishes the item.
+A sender that goes away before the first key of its message was typed takes the message with it, also when it goes while Rusterm looks at the box. Once Rusterm has begun, it finishes the item. So after a time-out the error says "nothing was typed" as long as no key was pressed, and then the message can be sent again.
 
-A tab whose program reports nothing gets its text as before, and the answer comes when Rusterm has looked at the tab, or after 1 s. The program can turn out to be one that reports, because the window hears of it a little later. Then the rules above hold, and the answer waits for them. Only when that takes longer than the second, the answer was "sent" already and a stop is written to the log.
+A tab whose program reports nothing gets its text as before, and the answer comes when it is written. The program can turn out to be one that reports, because the window hears of it a little later. Then the rules above hold, and the answer waits for them.
 
 | Reason | Tried again for 5 s |
 |---|---|

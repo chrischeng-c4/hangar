@@ -328,3 +328,25 @@ fn a_sender_that_goes_away_takes_its_message_with_it() {
     serve(&mut app, 1000);
     assert!(!screen(&app, 1).contains("the message"));
 }
+
+/// The message waits behind a key that `rustermd` does not answer. It is not
+/// typed later, so the sender can send it again.
+#[test]
+fn a_message_that_never_had_its_turn_is_said_to_be_not_typed() {
+    let mut app = open("no-turn", &[""]);
+    show(&mut app, 1);
+    let before = app.daemon.asked("write_user", Some(1));
+    app.daemon.hold(&["write_user"], Duration::from_secs(60));
+    key(&mut app, "x");
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("write_user", Some(1)) == before {
+        assert!(Instant::now() < deadline, "no key");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let error = send(&mut app, 1, "the message").expect_err("a time-out");
+    assert!(error.contains("nothing was typed"), "{error}");
+    app.daemon.release();
+    until(&app, 1, "the key", |s| s.contains('x'));
+    app.serve(Duration::from_millis(1500));
+    assert!(!screen(&app, 1).contains("the message"));
+}
