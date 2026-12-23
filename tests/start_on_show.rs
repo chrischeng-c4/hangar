@@ -1006,6 +1006,23 @@ fn a_tab_that_is_starting_counts_when_its_workspace_is_closed() {
     desk.daemon.release();
 }
 
+/// The window does not know its shell yet, but `rustermd` starts it.
+#[test]
+fn a_window_whose_first_tab_is_starting_is_not_closed_without_the_question() {
+    let mut desk = Desk::new(&one_workspace(2, 0));
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.start_window();
+    desk.draw_for(Duration::from_millis(200));
+    let closes = desk.window().runtime_mut().request_close().unwrap();
+    assert!(!closes);
+    desk.window().draw();
+    assert!(desk.has("quit-dialog"));
+    desk.press("quit-cancel");
+    desk.daemon.release();
+    desk.wait("the resume", |d| d.typed(1) == Desk::resumed(1));
+}
+
 #[test]
 fn a_tab_that_waits_for_a_conversation_waits_as_long_as_another_tab_has_it() {
     let mut waits = claude(1);
