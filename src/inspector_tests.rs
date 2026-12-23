@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::inspector::{elapsed, fits, next_change, one_line, Ticker};
+use crate::inspector::{elapsed, fits, next_change, one_line, width_of, Ticker};
 use crate::terminal::{ProgramStatus, State};
 use crate::{Program, Rusterm, Session, Status, Workspace};
 
@@ -149,4 +149,40 @@ fn an_old_file_means_a_closed_inspector() {
     assert!(!serde_json::to_string(&saved)
         .unwrap()
         .contains("inspector_open"));
+}
+
+/// The letters of Latin, Greek and Cyrillic, one by one and in a run, in both
+/// weights of the UI font.
+#[test]
+fn no_letter_is_wider_than_its_estimate() {
+    use surface::{FontFamily, Style, TextMeasurer as _};
+    let mut fonts = surface_wgpu::TextSystem::default();
+    for font in crate::fonts() {
+        fonts.add_font(font);
+    }
+    let letters = [
+        '\u{c0}'..='\u{1c3}',
+        '\u{370}'..='\u{45f}',
+        '\u{1ea0}'..='\u{1eff}',
+    ];
+    let letters = letters.into_iter().flatten().filter(|c| c.is_alphabetic());
+    let mut wrong = Vec::new();
+    for letter in (' '..='~').chain(letters) {
+        for weight in [400, 500] {
+            let style = Style::default()
+                .font_family(FontFamily::Named(crate::look::UI_FONT_FAMILY.to_owned()))
+                .font_size(1000.)
+                .line_height(1400.)
+                .font_weight(weight)
+                .text_style();
+            for text in [letter.to_string(), letter.to_string().repeat(10)] {
+                let (real, _) = fonts.measure_text(&text, &style, None);
+                let estimate = width_of(&text, 1000.);
+                if real > estimate + 1. {
+                    wrong.push(format!("{text} {weight}: {real} > {estimate}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
