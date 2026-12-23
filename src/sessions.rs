@@ -177,7 +177,8 @@ pub(crate) struct Sessions {
     pub(crate) background_request: Cell<bool>,
     tabs: RefCell<BTreeMap<SessionId, Tab>>,
     pub(crate) tty_jobs: RefCell<BTreeMap<SessionId, crate::tty::Job>>,
-    next_tty: Cell<SessionId>,
+    /// The numbers of the tabs that rustermd does not know, from the top down.
+    next_own: Cell<SessionId>,
     /// Soft-closed tabs kept alive during `undo_grace` for instant revival.
     parked: RefCell<BTreeMap<SessionId, (Tab, Instant)>>,
     /// Closed tabs of which `rustermd` may not have heard yet.
@@ -420,7 +421,7 @@ impl Sessions {
             tty_jobs: RefCell::new(BTreeMap::new()),
             // The daemon assigns increasing IDs from zero. Temporary PTYs
             // are GUI-local even in daemon mode. Keep IDs exact in JSON.
-            next_tty: Cell::new((1 << 53) - 1),
+            next_own: Cell::new((1 << 53) - 1),
             rush_dirs: rush_bridge::default_dirs(),
             rush: RefCell::new(None),
             telemetry,
@@ -729,8 +730,8 @@ impl Sessions {
         options: crate::terminal::SpawnOptions,
         parent: SessionId,
     ) -> Result<Session, String> {
-        let id = self.next_tty.get();
-        self.next_tty.set(id - 1);
+        let id = self.next_own.get();
+        self.next_own.set(id - 1);
         let mut session = Session::new(
             &self.shown_folder(&options.cwd),
             None,
@@ -927,8 +928,9 @@ impl Sessions {
                 session
             }
             Err(error) => {
-                let id = self.next.get();
-                self.next.set(id + 1);
+                // rustermd gives the next number to the next shell.
+                let id = self.next_own.get();
+                self.next_own.set(id - 1);
                 let path = folder.map(Path::to_path_buf);
                 let branch = path.as_deref().and_then(git_head::branch_for);
                 let shown = path
