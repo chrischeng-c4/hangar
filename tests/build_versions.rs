@@ -97,11 +97,12 @@ fn dependency_versions_match_the_resolved_packages() {
     }
 }
 
-/// The versions of issue 133. Surface corrects how text is drawn from here on.
+/// The versions of issue 233. From here on the thread of the window does not
+/// wait for a late GPU or display.
 #[test]
-fn weave_and_surface_are_at_least_the_versions_of_rusterm_0_7() {
+fn weave_and_surface_are_at_least_the_versions_of_rusterm_0_8_1() {
     let info: Value = serde_json::from_str(&run(&["version", "--json"])).unwrap();
-    for (key, at_least) in [("weave", (0, 10, 0)), ("surface", (0, 1, 139))] {
+    for (key, at_least) in [("weave", (0, 19, 0)), ("surface", (0, 19, 0))] {
         let version = info[key]["version"].as_str().unwrap();
         let mut parts = version.split('.').map(|part| part.parse::<u64>().unwrap());
         let mut next = || parts.next().unwrap();
