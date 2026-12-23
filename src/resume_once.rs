@@ -37,6 +37,8 @@ pub(crate) enum Look {
         free: Free,
         /// The waiting id that the tab gets with it.
         waiting: Option<String>,
+        /// As in [`Look::First`]; its prompt is looked at again.
+        left: Option<Arc<dyn SessionTransport>>,
     },
     /// Nothing was asked yet: the tab, and the ids that other tabs hold.
     First {
@@ -100,7 +102,10 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
                 Some(Found::InUse)
             }
             Look::First {
-                tab, held, gone, ..
+                tab,
+                held,
+                gone,
+                left,
             } => {
                 let profile = &wait.binding.profile_id;
                 let guard = guards.entry((profile.clone(), *gone)).or_insert_with(|| {
@@ -125,6 +130,7 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
                             saved,
                             free,
                             waiting,
+                            left: left.take(),
                         };
                         None
                     }
@@ -151,6 +157,7 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
             saved,
             free,
             waiting,
+            left,
         } = &wait.look
         else {
             continue;
@@ -161,6 +168,8 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
             .or_insert_with(|| Guard::of(&wait.places, profile));
         let answer = guard.confirm(saved, free);
         let found = match answer {
+            // A text may have been sent meanwhile; the line would follow it.
+            Answer::Free(_) if left.as_deref().is_some_and(|left| !at_prompt(left)) => Found::InUse,
             Answer::Free(_) => Found::Free {
                 saved: saved.clone(),
                 end: free.end.clone(),
@@ -265,11 +274,12 @@ pub(crate) fn keep(tab: &mut Session, id: &str) {
 /// Asks the guard for the conversation of `tab`, of two the newer one. When it
 /// is free, its end is the tab's saved id; else the tab is a plain shell that
 /// keeps the id, and the reason is returned. `taken` says that another tab gets
-/// the end.
+/// the end. When the newer one is one that the tab waits for, and it is held or
+/// taken, the tab's own is resumed, if that is free, and the other one waits.
 pub(crate) fn decide(
     tab: &mut Session,
     guard: &mut Guard,
-    taken: impl FnOnce(&str) -> bool,
+    taken: impl Fn(&str) -> bool,
 ) -> Result<(String, Free), Option<(String, Why)>> {
     let (claude, waiting) = ids(tab);
     let shown = claude.clone();
@@ -284,26 +294,37 @@ pub(crate) fn decide(
         }
         (claude, waiting) => (claude.or(waiting).ok_or(None)?, None),
     };
+    // Its own conversation, when the one asked first is only waited for.
+    let own = shown.clone().filter(|own| *own != first);
     let why = match guard.ask(&first) {
-        Answer::Free(free) => {
-            if taken(&free.end) {
-                if shown.as_ref() != Some(&first) {
-                    // It goes on waiting: the other tab can be closed.
-                    keep(tab, &first);
-                    return Err(Some((first, Why::Held)));
-                }
-                leave_the_conversation(tab);
-                tab.waiting_claude_session_id = other;
-                return Err(None);
-            }
+        Answer::Free(free) if !taken(&free.end) => {
             tab.claude_session_id = Some(free.end.clone());
             tab.waiting_claude_session_id = other.or_else(|| had_waiting.then(|| free.end.clone()));
             tab.program = Program::Claude;
             return Ok((first, free));
         }
-        Answer::Held => Why::Held,
+        Answer::Free(_) if shown.as_ref() == Some(&first) => {
+            leave_the_conversation(tab);
+            tab.waiting_claude_session_id = other;
+            return Err(None);
+        }
+        Answer::Free(_) | Answer::Held => Why::Held,
         Answer::Unknown => Why::Unknown,
     };
+    if let Some(own) = own.filter(|_| why == Why::Held) {
+        // What holds the first one is named in the notice, so it stays when
+        // the own one is not free either.
+        let job = guard.job.take();
+        if let Answer::Free(free) = guard.ask(&own) {
+            if !taken(&free.end) {
+                tab.claude_session_id = Some(free.end.clone());
+                tab.waiting_claude_session_id = Some(first);
+                tab.program = Program::Claude;
+                return Ok((own, free));
+            }
+        }
+        guard.job = job;
+    }
     keep(tab, &first);
     Err(Some((first, why)))
 }
