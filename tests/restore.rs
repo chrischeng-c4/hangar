@@ -580,7 +580,7 @@ fn pinned_tab_persists_across_restart_and_survives_lazy_shell_start() {
 }
 
 #[test]
-fn claude_tabs_auto_resume_in_background_and_restore_status_while_plain_shell_stays_lazy() {
+fn a_claude_tab_resumes_and_restores_its_status_when_it_is_first_shown() {
     let (_scratch, root) = scratch("claude-resume");
     let file = root.join("workspaces.json");
     let vis_dir = root.join("visible-claude");
@@ -643,13 +643,8 @@ fn claude_tabs_auto_resume_in_background_and_restore_status_while_plain_shell_st
         file.clone(),
     );
 
-    // Visible Claude tab + hidden background Claude tab BOTH started immediately;
-    // plain hidden shell tab stayed lazy!
-    assert_eq!(
-        started.get(),
-        2,
-        "only visible + hidden Claude tabs start on launch"
-    );
+    // Only the visible tab starts (#217).
+    assert_eq!(started.get(), 1, "only the visible tab starts on launch");
 
     // Visible Claude tab received `claude --resume <vis_id>` and shows restored status/summary/session_name.
     see(&mut window, 0, &format!("got:claude --resume {vis_id}"));
@@ -664,32 +659,14 @@ fn claude_tabs_auto_resume_in_background_and_restore_status_while_plain_shell_st
     assert_eq!(window.name("session-0"), "qa:console");
     assert_eq!(window.name("info-session-name"), "qa:console");
 
-    // Hidden background Claude tab ALSO received `claude --resume <bg_id>` BEFORE being shown!
-    let bg_marker = bg_dir.join(".received");
-    let deadline = Instant::now() + PATIENCE;
-    while !bg_marker.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "background Claude tab never received resume command"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+    // Neither hidden tab has a shell yet.
+    for dir in [&bg_dir, &lazy_dir] {
+        assert!(!dir.join(".received").exists(), "{}", dir.display());
     }
-    assert_eq!(
-        std::fs::read_to_string(&bg_marker).unwrap().trim(),
-        format!("claude --resume {bg_id}")
-    );
-    assert!(
-        !lazy_dir.join(".received").exists(),
-        "plain hidden shell tab must remain unstarted"
-    );
 
-    // Switching to the hidden Claude tab does NOT spawn another shell and shows its resumed output + status.
+    // The hidden Claude tab starts, resumes and shows its last status now.
     window.press("session-1");
-    assert_eq!(
-        started.get(),
-        2,
-        "background Claude tab was already running"
-    );
+    assert_eq!(started.get(), 2, "the Claude tab starts when it is shown");
     see(&mut window, 1, &format!("got:claude --resume {bg_id}"));
     let bg_texts = window.texts();
     assert!(

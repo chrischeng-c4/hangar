@@ -623,8 +623,17 @@ fn the_id_survives_a_gui_that_attaches_to_the_daemon_again() {
         )
     };
 
-    let first = attach();
-    let (session, layout) = held(&status());
+    let mut first = attach();
+    // The window does not wait for the start of the shell (#217).
+    let deadline = Instant::now() + PATIENCE;
+    let (session, layout) = loop {
+        first.draw();
+        let found = held(&status());
+        if found.0.is_some() || Instant::now() > deadline {
+            break found;
+        }
+        first.take_wake(Duration::from_millis(15));
+    };
     let id = session.expect("the daemon knows the tab id");
     assert_uuid(&id);
     assert_eq!(layout.as_deref(), Some(id.as_str()));

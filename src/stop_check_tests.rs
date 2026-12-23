@@ -99,6 +99,40 @@ fn a_tab_of_another_profile_without_a_shell_loses_the_id_too() {
     );
 }
 
+/// The other tab can end first: then this one still resumes it.
+#[test]
+fn a_tab_that_has_not_started_waits_for_the_conversation_that_moved() {
+    let mut cold = tab(9, Some("x"));
+    cold.live = None;
+    let mut two = cold.clone();
+    two.waiting_claude_session_id = Some("w".to_owned());
+    let mut rusterm = rusterm(vec![tab(1, Some("x")), cold, two]);
+    assert!(rusterm.holds_elsewhere(1, "x"));
+    // Each look of the running tab comes here.
+    for _ in 0..2 {
+        rusterm.claim_claude(1, "x", &|_| Seen::Runs(None));
+        assert!(!rusterm.holds_elsewhere(1, "x"));
+        let tabs = &rusterm.workspaces[0].sessions;
+        assert_eq!(tabs[1].claude_session_id, None);
+        assert_eq!(tabs[1].waiting_claude_session_id.as_deref(), Some("x"));
+        assert_eq!(tabs[1].session_name.as_deref(), Some("name-x"));
+        assert!(tabs[1].not_started());
+        assert_eq!(tabs[2].claude_session_id.as_deref(), Some("w"));
+        assert_eq!(tabs[2].waiting_claude_session_id.as_deref(), Some("x"));
+    }
+}
+
+#[test]
+fn a_profile_with_a_tab_that_has_not_started_is_in_use() {
+    let mut cold = tab(1, Some("x"));
+    cold.live = None;
+    let mut ended = tab(2, None);
+    ended.exit = Some(crate::terminal::ExitStatus::Code(0));
+    assert!(rusterm(vec![ended.clone(), cold]).has_tabs_in_use());
+    assert!(!rusterm(vec![ended]).has_tabs_in_use());
+    assert!(rusterm(vec![tab(3, None)]).has_tabs_in_use());
+}
+
 #[test]
 fn only_claude_tabs_without_a_certain_id_are_named() {
     let mut claude_without = tab(2, None);
@@ -588,7 +622,7 @@ fn a_tab_whose_resume_could_not_start_keeps_its_conversation() {
     let mut stored = tab(9, Some("a"));
     stored.live = None;
     let mut shown = rusterm(vec![stored]);
-    shown.resume_saved_claude_tabs(&sessions);
+    shown.resume_every_tab(&sessions);
     let tab = &shown.workspaces[0].sessions[0];
     assert!(tab.resume_pending);
     assert_eq!(tab.claude_session_id.as_deref(), Some("a"));

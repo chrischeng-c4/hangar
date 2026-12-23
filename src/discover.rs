@@ -46,6 +46,9 @@ pub struct WorktreeEntry {
     pub branch: Option<String>,
     pub is_main: bool,
     pub open_session_ids: Vec<u64>,
+    /// The saved Claude tabs there that have not started, by tab id.
+    #[serde(default)]
+    pub not_started_tab_ids: Vec<String>,
 }
 
 /// One direct child git repository inside a group workspace.
@@ -55,6 +58,9 @@ pub struct RepoEntry {
     pub path: PathBuf,
     pub branch: Option<String>,
     pub open_session_ids: Vec<u64>,
+    /// The saved Claude tabs there that have not started, by tab id.
+    #[serde(default)]
+    pub not_started_tab_ids: Vec<String>,
 }
 
 /// Fast zero-spawn classification of `root` as `"repo"`, `"group"`, or `"folder"`.
@@ -124,6 +130,7 @@ pub fn discover_workspace(root: &Path) -> Discovery {
                     path: canon,
                     branch,
                     open_session_ids: Vec::new(),
+                    not_started_tab_ids: Vec::new(),
                 });
             }
         }
@@ -488,6 +495,7 @@ fn discover_worktrees(
                 branch,
                 is_main: true,
                 open_session_ids: Vec::new(),
+                not_started_tab_ids: Vec::new(),
             });
         }
     }
@@ -529,6 +537,7 @@ fn discover_worktrees(
                 branch,
                 is_main: false,
                 open_session_ids: Vec::new(),
+                not_started_tab_ids: Vec::new(),
             });
         }
     }
@@ -545,6 +554,7 @@ fn discover_worktrees(
             branch,
             is_main: main_checkout.is_none(),
             open_session_ids: Vec::new(),
+            not_started_tab_ids: Vec::new(),
         });
     }
 
