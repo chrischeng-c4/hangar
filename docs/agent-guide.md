@@ -60,7 +60,16 @@ rusterm msg send 12 'Check the API tests and report the failures.' --json
 rusterm msg history --session 12 --limit 5 --json
 ```
 
-Messages include a sender label and submit immediately. Check deliveries for failure. Delivery does not mean the task finished. For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` omits the final Enter. Even pasted input can have side effects.
+Messages include a sender label. When the user has a draft in the input box of Claude Code, Rusterm puts it aside, sends the message alone and sees that the draft comes back. The command answers when that is done, after 15 seconds at most. Delivery does not mean the task finished.
+
+Check each delivery. `failed` means that the message was not submitted, and `reason` says why. `tab send` gives the reason as an error.
+
+- A question that waits, a draft with another one stashed, shell mode, a half written line: the user is busy in that tab. Wait some minutes and try again, or tell your user. Do not answer the question and do not clear the box.
+- The input box cannot be read: look at the tab with `tab read`. Do not get around it with `--no-enter`; that would write into the draft.
+- The message did not appear, or is still in the box: it may stand there unsent. Do not send it again; tell your user.
+- `draft` is `stashed`, or the reason says so: tell the user that `Ctrl+S` in the empty box brings the draft back.
+
+For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` types at once and omits the final Enter. Even pasted input can have side effects.
 
 Recheck status at reasonable intervals with a deadline. Confirm the actual result before reporting success. In this version `tab wait` returns a snapshot and `--when-idle` does not queue messages.
 
