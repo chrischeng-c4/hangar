@@ -25,7 +25,7 @@ rusterm tab open --ws platform --cwd ~/repos/platform/api --cmd 'claude --name a
 
 For isolated edits, add `--worktree api-check --branch feat/api-check --base main` to a tab open command after checking the repository and base. This can create a branch and sibling checkout or reuse an existing directory. Check the returned path, branch and session_id.
 
-`--cmd` submits shell input immediately, even with `--reuse` on a matching live tab. Avoid combining them. Never construct commands from untrusted text. Opening a tab does not prove the worker is ready.
+`--cmd` submits shell input immediately, even with `--reuse` on a matching live tab. Avoid combining them. A saved Claude tab that has not started resumes its conversation with `--reuse`, and refuses `--cmd`; its session_id is null at first, so use the returned tab_id. Never construct commands from untrusted text. Opening a tab does not prove the worker is ready.
 
 ## Start a separate piece of work
 

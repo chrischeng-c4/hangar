@@ -31,7 +31,12 @@ pub(crate) struct Pending {
 /// What is left to ask.
 pub(crate) enum Look {
     /// It was free; it is watched and looked at again.
-    Again { saved: String, free: Free },
+    Again {
+        saved: String,
+        free: Free,
+        /// The waiting id that the tab gets with it.
+        waiting: Option<String>,
+    },
     /// Nothing was asked yet: the tab, and the ids that other tabs hold.
     First {
         tab: Box<Session>,
@@ -88,7 +93,12 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
                         waiting: tab.waiting_claude_session_id.clone(),
                     }),
                     Ok((saved, free)) => {
-                        wait.look = Look::Again { saved, free };
+                        let waiting = tab.waiting_claude_session_id.clone();
+                        wait.look = Look::Again {
+                            saved,
+                            free,
+                            waiting,
+                        };
                         None
                     }
                     Err(Some((saved, why))) => Some(Found::Kept(saved, guard.why(why))),
@@ -110,7 +120,12 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
     // All asked before any line is typed, so none is among the processes.
     let mut guards: HashMap<String, Guard> = HashMap::new();
     for wait in again {
-        let Look::Again { saved, free } = &wait.look else {
+        let Look::Again {
+            saved,
+            free,
+            waiting,
+        } = &wait.look
+        else {
             continue;
         };
         let profile = &wait.binding.profile_id;
@@ -122,8 +137,7 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
             Answer::Free(_) => Found::Free {
                 saved: saved.clone(),
                 end: free.end.clone(),
-                // As the tab has it when the line is typed.
-                waiting: None,
+                waiting: waiting.clone(),
             },
             _ => Found::Kept(saved.clone(), guard.state(&answer)),
         };
@@ -395,15 +409,12 @@ impl Rusterm {
             // It is typed, and was seen in the tab before this came.
             let seen = matches!(&found, Found::Sent { typed: true, end, .. }
                 if tab.claude_session_id.as_ref() == Some(end));
-            // Another Claude was seen in the tab: its id stays.
-            let again = match &wait.look {
-                Look::Again { saved, .. } => Some(saved),
-                Look::First { .. } => None,
-            };
+            // Another Claude was seen in the tab: its id stays, and the saved
+            // one waits.
             if tab.claude_session_id != wait.seen && !seen {
                 tab.starting = None;
-                if let Some(saved) = again {
-                    tab.waiting_claude_session_id = Some(saved.clone());
+                if tab.waiting_claude_session_id.is_none() {
+                    tab.waiting_claude_session_id.clone_from(&wait.seen);
                 }
                 continue;
             }
@@ -447,9 +458,6 @@ impl Rusterm {
                     if new == Some(true) {
                         self.typed.release(&end);
                     }
-                    if again.is_some() {
-                        tab.claude_session_id = Some(saved.clone());
-                    }
                     say_kept(tab, &saved);
                     keep(tab, &saved);
                     // The user has just resumed it here by hand.
@@ -474,18 +482,13 @@ impl Rusterm {
                     let running = live
                         .claude_session()
                         .is_some_and(|info| took_up(&info, &saved, &end));
-                    if again.is_none() {
-                        tab.waiting_claude_session_id = waiting;
-                    }
+                    tab.waiting_claude_session_id = waiting;
                     if typed {
                         tab.claude_session_id = Some(end);
                         tab.program = Program::Claude;
                         tab.resume_pending = !running;
                         self.notices.remove(&wait.tab_id);
                         continue;
-                    }
-                    if again.is_some() {
-                        tab.claude_session_id = Some(saved.clone());
                     }
                     say_kept(tab, &saved);
                     keep(tab, &saved);
@@ -494,9 +497,6 @@ impl Rusterm {
                     }
                 }
                 Found::Kept(saved, state) => {
-                    if again.is_some() {
-                        tab.claude_session_id = Some(saved.clone());
-                    }
                     say_kept(tab, &saved);
                     keep(tab, &saved);
                     self.note(&wait.tab_id, &saved, state, &wait.binding);
@@ -540,6 +540,7 @@ pub(crate) fn leave_the_conversation(tab: &mut Session) {
     );
     tab.claude_session_id = None;
     tab.waiting_claude_session_id = None;
+    tab.parked_status = None;
     tab.program = Program::Shell;
     tab.status = Status::Idle;
     tab.resume_pending = false;

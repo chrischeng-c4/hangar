@@ -942,16 +942,7 @@ fn the_folders_of_tabs_that_have_not_started_are_open() {
     assert_eq!(repos[0]["not_started_tab_ids"], json!([tab_id(0)]));
     assert_eq!(repos[1]["not_started_tab_ids"], json!([]));
     // The picker shows the tab, and opens no second one.
-    let press = KeyPress::new(
-        Key::Character("t".into()),
-        Modifiers {
-            meta: true,
-            alt: true,
-            ..Modifiers::default()
-        },
-    );
-    let _ = desk.window().runtime_mut().key(&press).expect("key");
-    desk.window().draw();
+    desk.press("quick-open-tab");
     desk.press("quick-tab-row-1");
     desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
     desk.only([0, 1]);

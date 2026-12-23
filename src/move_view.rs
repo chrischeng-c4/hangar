@@ -431,15 +431,34 @@ pub(crate) fn report_was_seen() {
 }
 
 impl crate::Rusterm {
-    /// What became of the tabs of the move, once they were opened.
+    /// What became of the tabs of the move so far.
     pub(crate) fn arrive(&mut self, report: &Report, statistics_lost: bool) {
-        use crate::resume_guard::Why;
         let mut arrived = Arrived {
             sign_in_again: report.sign_in_again,
             statistics_lost,
             unmerged: report.unmerged.clone(),
             ..Arrived::default()
         };
+        self.count_arrived(&mut arrived);
+        self.arrived = Some(arrived);
+    }
+
+    /// The report, when the tabs have done something since: they start while
+    /// it is shown.
+    pub(crate) fn newer_report(&self) -> Option<Arrived> {
+        let old = self.arrived.as_ref()?;
+        let mut now = Arrived {
+            sign_in_again: old.sign_in_again,
+            statistics_lost: old.statistics_lost,
+            unmerged: old.unmerged.clone(),
+            ..Arrived::default()
+        };
+        self.count_arrived(&mut now);
+        (now != *old).then_some(now)
+    }
+
+    fn count_arrived(&self, arrived: &mut Arrived) {
+        use crate::resume_guard::Why;
         for tab in self
             .profiles
             .iter()
@@ -451,12 +470,13 @@ impl crate::Rusterm {
                 Some((_, Why::Held)) => arrived.held += 1,
                 Some((_, Why::Unknown)) => arrived.unknown.push(tab.display_name().to_owned()),
                 None => {
-                    arrived.resumed +=
-                        usize::from(tab.live.is_some() && tab.claude_session_id.is_some());
+                    let checked = tab.starting.is_none_or(|start| start.checked);
+                    arrived.resumed += usize::from(
+                        tab.live.is_some() && checked && tab.claude_session_id.is_some(),
+                    );
                 }
             }
         }
-        self.arrived = Some(arrived);
     }
 }
 

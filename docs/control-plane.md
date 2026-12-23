@@ -104,12 +104,12 @@ If a selector matches more than one tab, Rusterm returns an `ambiguous_target` e
 | `workspace.pin` | `workspace` (selector, optional), `pinned` (bool, optional; omit to toggle) | Updated workspace object | Pins or unpins a workspace, moving it across the pinned/unpinned boundary while preserving selection. Pinned workspaces stay in manual order at the top and cannot be closed until unpinned. |
 | `workspace.move` | `workspace` (selector, optional), `delta` (integer) OR `index` (integer >= 0) | Updated workspace object plus `"moved"` and `"workspace_sort"` | Moves a workspace strictly within its own pin zone (`0..pinned_count` or `pinned_count..len`). Moving an unpinned workspace switches `workspace_sort` back to `"manual"`. |
 | `workspace.sort` | `order` (`"manual" \| "status" \| "name" \| "recent"`, required) | `{ "order", "workspace_sort", "workspaces": [...] }` | Sorts unpinned workspaces (pinned workspaces keep manual order) while preserving the active workspace. |
-| `workspace.discover` | `workspace` (selector, optional) | `{ "workspace", "index", "kind", "root", "worktrees", "repos" }` | Zero-spawn discovery. Enriches `worktrees` / `repos` with `open_session_ids` for matching open tabs. |
+| `workspace.discover` | `workspace` (selector, optional) | `{ "workspace", "index", "kind", "root", "worktrees", "repos" }` | Zero-spawn discovery. Enriches `worktrees` / `repos` with `open_session_ids` for matching open tabs, and with `not_started_tab_ids` for saved Claude tabs there that have not started. |
 
 #### `workspace.discover` Classification (`src/discover.rs`)
 
-- **`"repo"`**: `root/.git` exists (directory or worktree `gitdir:` file). Reads `<common_git_dir>/worktrees/*/gitdir` and `.git/HEAD` directly (zero subprocess spawns) to populate `worktrees`: `[{ "name", "path", "branch", "is_main", "open_session_ids" }]`.
-- **`"group"`**: `root` has no `.git`, and one or more direct non-hidden subdirectories contain `.git` (skipping macOS TCC-guarded folders directly under `$HOME`). Populates `repos`: `[{ "name", "path", "branch", "open_session_ids" }]` sorted case-insensitively.
+- **`"repo"`**: `root/.git` exists (directory or worktree `gitdir:` file). Reads `<common_git_dir>/worktrees/*/gitdir` and `.git/HEAD` directly (zero subprocess spawns) to populate `worktrees`: `[{ "name", "path", "branch", "is_main", "open_session_ids", "not_started_tab_ids" }]`.
+- **`"group"`**: `root` has no `.git`, and one or more direct non-hidden subdirectories contain `.git` (skipping macOS TCC-guarded folders directly under `$HOME`). Populates `repos`: `[{ "name", "path", "branch", "open_session_ids", "not_started_tab_ids" }]` sorted case-insensitively.
 - **`"folder"`**: neither of the above (`worktrees: []`, `repos: []`).
 
 ### Tab Methods
@@ -224,6 +224,8 @@ rusterm ws discover --json
 
 # 2. After checking existing tabs, launch workers in new background tabs.
 # --reuse with --cmd can submit a command to an existing live program.
+# --reuse starts a saved Claude tab that has not started, and resumes its conversation. The answer has its
+# "tab_id" and "name", and "session_id": null until its shell is there. With --cmd it fails and starts nothing.
 rusterm tab open --cwd ~/repos/platform/api-gw --cmd "claude" --bg --json
 # -> { "session_id": 12, "workspace": "platform", "index": 1, "folder": "~/repos/platform/api-gw", "reused": false }
 

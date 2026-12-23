@@ -2592,15 +2592,20 @@ fn format_discovery_entry<W: Write>(label: &str, entry: &Value, out: &mut W) {
                 .collect()
         })
         .unwrap_or_default();
-    if sessions.is_empty() {
-        let _ = writeln!(out, "  {label}  {name}  ({branch})  {path}");
-    } else {
-        let _ = writeln!(
-            out,
-            "  {label}  {name}  ({branch})  {path}  [open: {}]",
-            sessions.join(", ")
-        );
+    let _ = write!(out, "  {label}  {name}  ({branch})  {path}");
+    if !sessions.is_empty() {
+        let _ = write!(out, "  [open: {}]", sessions.join(", "));
     }
+    let ids = entry["not_started_tab_ids"].as_array();
+    let ids: Vec<&str> = ids
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !ids.is_empty() {
+        let _ = write!(out, "  [not started: {}]", ids.join(", "));
+    }
+    let _ = writeln!(out);
 }
 
 fn format_tab_list<W: Write>(result: &Value, out: &mut W) {
@@ -2660,7 +2665,7 @@ fn format_tab_list<W: Write>(result: &Value, out: &mut W) {
 }
 
 fn format_tab_open<W: Write>(result: &Value, out: &mut W) {
-    let id = result.get("session_id").and_then(Value::as_u64);
+    let id = tab_named(result);
     let workspace = result.get("workspace").and_then(Value::as_str);
     let folder = result.get("folder").and_then(Value::as_str);
     let reused = result
@@ -2670,10 +2675,10 @@ fn format_tab_open<W: Write>(result: &Value, out: &mut W) {
     let verb = if reused { "Reused" } else { "Opened" };
     match (id, workspace, folder) {
         (Some(id), Some(workspace), Some(folder)) => {
-            let _ = writeln!(out, "{verb} tab #{id} in '{workspace}' ({folder})");
+            let _ = writeln!(out, "{verb} tab {id} in '{workspace}' ({folder})");
         }
         (Some(id), _, _) => {
-            let _ = writeln!(out, "{verb} tab #{id}");
+            let _ = writeln!(out, "{verb} tab {id}");
         }
         _ => write_pretty_fallback(result, out),
     }
