@@ -645,15 +645,16 @@ fn a_reopen_that_gets_no_tab_puts_the_entry_back_in_its_place() {
     assert!(at(&c) < at(&b) && at(&b) < at(&a), "{now:?}");
 }
 
-/// One tab runs, and the shell of one more is on its way.
-fn the_quit_question_counts_two(app: &mut App, what: &str) {
+/// The shells that run are counted, and the one that is on its way.
+fn the_quit_question_counts_one_more(app: &mut App, what: &str) {
+    let want = format!("{} 個執行中", shells(app) + 1);
     let may_close = app.harness.runtime_mut().request_close().expect("close");
     app.harness.draw();
     assert!(!may_close, "{what}");
     let dom = app.harness.runtime().dom();
     let summary = dom.by_id("quit-dialog-summary").expect("the question");
     let said = dom.get(summary).unwrap().name().to_owned();
-    assert!(said.contains("2 個執行中"), "{what}: {said}");
+    assert!(said.contains(&want), "{what}: {want}: {said}");
     let runtime = app.harness.runtime_mut();
     runtime.dispatch(Event::Cancel).expect("cancel");
     app.harness.draw();
@@ -679,7 +680,7 @@ fn the_quit_question_counts_the_shells_that_commands_wait_for() {
         app.daemon.hold(&["spawn_session"], HELD);
         let asked = app.begin(method, params);
         asked_for_a_shell(&mut app, before);
-        the_quit_question_counts_two(&mut app, method);
+        the_quit_question_counts_one_more(&mut app, method);
         app.daemon.release();
         let opened = app.end(&asked).expect("opened");
         let id = opened["session_id"].clone();
