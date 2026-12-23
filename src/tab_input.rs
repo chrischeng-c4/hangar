@@ -1,0 +1,689 @@
+//! What changes a tab of `rustermd`: keys, pastes, sizes, scrolling. The
+//! window puts it in a queue for each tab, and a worker sends one after the
+//! other. See `docs/window-and-rustermd.md`.
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::daemon::{DaemonRequest, DaemonResponse};
+use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
+use crate::live::SessionId;
+use crate::names::CLI;
+use crate::terminal::{Prompt, SearchMatch, INPUT_LIMIT};
+use crate::transport::{ClearDone, FollowDone, Hold, MakeSteps, Now, SentDone, Steps};
+
+/// How long a worker stays without work, so that not every key starts one.
+const LINGER: Duration = Duration::from_secs(2);
+/// After this long the log says that input waits.
+const WAITS_LONG: Duration = Duration::from_secs(5);
+/// Why input is lost, for the log.
+const CLOSED: &str = "the tab was closed";
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One change, in the order in which the window took it.
+pub(crate) enum Change {
+    /// Bytes of the user. Each stays a write of its own: a program tells a
+    /// paste from an Enter by that.
+    Write(Vec<u8>),
+    Control {
+        text: String,
+        submit: bool,
+    },
+    Size(u16, u16, u16, u16),
+    Scroll(i32),
+    ToBottom,
+    ToMatch {
+        query: String,
+        found: SearchMatch,
+        done: FollowDone,
+    },
+    Clear(ClearDone),
+    Acknowledge,
+    AtPrompt(PromptLine),
+    /// Typed as the tab is when it is this one's turn. `bytes` is about how
+    /// many that will be.
+    Checked {
+        bytes: usize,
+        make: MakeSteps,
+        done: SentDone,
+    },
+    Hold(Hold),
+}
+
+/// A line that is typed only at an empty prompt, for a caller that waits.
+pub(crate) struct PromptLine {
+    line: String,
+    reply: SyncSender<io::Result<Prompt>>,
+    /// The caller went away before it was sent.
+    dropped: Arc<AtomicBool>,
+}
+
+impl Change {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Write(bytes) => bytes.len(),
+            Self::Control { text, .. } => text.len(),
+            Self::Checked { bytes, .. } => *bytes,
+            _ => 0,
+        }
+    }
+
+    /// Whether it types, or waits so that something can be typed.
+    fn is_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Write(_)
+                | Self::Control { .. }
+                | Self::AtPrompt(_)
+                | Self::Checked { .. }
+                | Self::Hold(_)
+        )
+    }
+
+    /// Whether it changes the screen without output of the program, which is
+    /// what `rustermd` tells.
+    fn moves(&self) -> bool {
+        !matches!(
+            self,
+            Self::Write(_) | Self::Control { .. } | Self::Acknowledge | Self::Hold(_)
+        )
+    }
+
+    /// How many writes of the user `rustermd` counts for it.
+    fn writes(&self) -> u64 {
+        match self {
+            Self::Write(bytes) => u64::from(!bytes.is_empty()),
+            // Not known yet, and the tab may not count as untouched.
+            Self::Checked { .. } => 1,
+            _ => 0,
+        }
+    }
+
+    /// Makes this change part of the one before it, where only the result of
+    /// both counts.
+    fn joins(&self, last: Option<&mut Self>) -> bool {
+        match (last, self) {
+            (Some(Self::Size(a, b, c, d)), &Self::Size(cols, rows, width, height)) => {
+                (*a, *b, *c, *d) = (cols, rows, width, height);
+                true
+            }
+            (Some(Self::Scroll(before)), &Self::Scroll(more))
+                if before.signum() == more.signum() =>
+            {
+                *before = before.saturating_add(more);
+                true
+            }
+            (Some(Self::Acknowledge), Self::Acknowledge)
+            | (Some(Self::ToBottom), Self::ToBottom) => true,
+            _ => false,
+        }
+    }
+}
+
+/// What the owner of a queue hears of it.
+pub(crate) trait Heard: Send + Sync {
+    /// Own writes were taken, before any is sent.
+    fn starts(&self, writes: u64);
+    /// A change is done or given up. `typed` for a prompt line that counts,
+    /// `look` when the tab is another one now and `rustermd` does not say so.
+    fn ends(&self, typed: bool, look: bool);
+    /// Input will not be typed: about how many bytes, and why.
+    fn lost(&self, bytes: usize, why: &str);
+}
+
+#[derive(Default)]
+struct Waiting {
+    changes: VecDeque<Change>,
+    bytes: usize,
+    running: bool,
+    /// The worker has taken a change that is not done.
+    busy: bool,
+    closed: bool,
+}
+
+struct Shared {
+    client: Arc<DaemonClient>,
+    id: SessionId,
+    waiting: Mutex<Waiting>,
+    changed: Condvar,
+    /// As `closed`, for a request that waits for its answer.
+    stop: AtomicBool,
+    /// How often [`Queue::drop_input`] was called.
+    drops: AtomicU64,
+    heard: Arc<dyn Heard>,
+}
+
+pub(crate) struct Queue(Arc<Shared>);
+
+impl Queue {
+    pub(crate) fn new(client: &Arc<DaemonClient>, id: SessionId, heard: Arc<dyn Heard>) -> Self {
+        Self(Arc::new(Shared {
+            client: Arc::clone(client),
+            id,
+            waiting: Mutex::default(),
+            changed: Condvar::new(),
+            stop: AtomicBool::new(false),
+            drops: AtomicU64::new(0),
+            heard,
+        }))
+    }
+
+    /// Takes a change and returns at once. The errors are those of a terminal
+    /// that takes no input.
+    pub(crate) fn put(&self, change: Change) -> io::Result<()> {
+        let shared = &self.0;
+        let mut waiting = lock(&shared.waiting);
+        if waiting.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if waiting.bytes + change.bytes() > INPUT_LIMIT {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if change.joins(waiting.changes.back_mut()) {
+            return Ok(());
+        }
+        if !waiting.running {
+            let worker = Arc::clone(shared);
+            thread::Builder::new()
+                .name("tab-input".into())
+                .spawn(move || worker.run())?;
+            waiting.running = true;
+        }
+        waiting.bytes += change.bytes();
+        shared.heard.starts(change.writes());
+        waiting.changes.push_back(change);
+        drop(waiting);
+        shared.changed.notify_all();
+        Ok(())
+    }
+
+    /// Types `line` at an empty prompt, behind what waits already. Waits for
+    /// the answer, so the thread that draws does not call it.
+    pub(crate) fn type_at_prompt(&self, line: &str) -> io::Result<Prompt> {
+        let (reply, answer) = sync_channel(1);
+        let dropped = Arc::new(AtomicBool::new(false));
+        self.put(Change::AtPrompt(PromptLine {
+            line: line.to_owned(),
+            reply,
+            dropped: Arc::clone(&dropped),
+        }))?;
+        answer.recv_timeout(CLIENT_IO_TIMEOUT).unwrap_or_else(|_| {
+            dropped.store(true, Ordering::Release);
+            Err(io::ErrorKind::TimedOut.into())
+        })
+    }
+
+    /// Drops the input that is not sent yet, also what the worker is about to
+    /// send. Sizes and scrolling stay.
+    pub(crate) fn drop_input(&self) {
+        let shared = &self.0;
+        let mut waiting = lock(&shared.waiting);
+        shared.drops.fetch_add(1, Ordering::AcqRel);
+        let dropped = shared.drop_where(&mut waiting, Change::is_input);
+        drop(waiting);
+        shared.changed.notify_all();
+        shared.tell_lost(0, &dropped, CLOSED);
+    }
+
+    /// Drops what waits, and ends the tab in `rustermd`.
+    pub(crate) fn close(&self) {
+        let shared = &self.0;
+        let mut waiting = lock(&shared.waiting);
+        if waiting.closed {
+            return;
+        }
+        waiting.closed = true;
+        shared.stop.store(true, Ordering::Release);
+        let dropped = shared.drop_where(&mut waiting, |_| true);
+        let start = !waiting.running;
+        waiting.running = true;
+        drop(waiting);
+        shared.tell_lost(0, &dropped, CLOSED);
+        drop(dropped);
+        if start {
+            let worker = Arc::clone(shared);
+            let started = thread::Builder::new()
+                .name("tab-input".into())
+                .spawn(move || worker.run());
+            // Without a thread the tab stays in rustermd, as with one gone.
+            if started.is_err() {
+                lock(&shared.waiting).running = false;
+            }
+        }
+        shared.changed.notify_all();
+    }
+
+    /// Waits until everything is sent, also the end of a tab that closes, but
+    /// not after `end`. False when something is left.
+    pub(crate) fn flush(&self, end: Instant) -> bool {
+        let mut waiting = lock(&self.0.waiting);
+        let closes = || self.0.stop.load(Ordering::Acquire);
+        while waiting.busy || !waiting.changes.is_empty() || (waiting.running && closes()) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            waiting = self
+                .0
+                .changed
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+}
+
+impl Drop for Queue {
+    /// The worker sends the rest and ends.
+    fn drop(&mut self) {
+        lock(&self.0.waiting).closed = true;
+        self.0.changed.notify_all();
+    }
+}
+
+/// How far the worker is with a change.
+#[derive(Default)]
+struct Course {
+    /// The writes that rustermd has counted, as far as it is known.
+    counted: Option<u64>,
+    /// [`Shared::drops`] when the worker took the change.
+    drops: u64,
+    /// The bytes of the change that did not arrive.
+    left: usize,
+}
+
+impl Shared {
+    fn drop_where(&self, waiting: &mut Waiting, which: impl Fn(&Change) -> bool) -> Vec<Change> {
+        let all = std::mem::take(&mut waiting.changes);
+        let (dropped, stay): (Vec<_>, Vec<_>) = all.into_iter().partition(which);
+        waiting.changes = stay.into();
+        for change in &dropped {
+            waiting.bytes = waiting.bytes.saturating_sub(change.bytes());
+            self.heard.ends(false, true);
+        }
+        dropped
+    }
+
+    /// `left` is what one more change did not bring to the tab.
+    fn tell_lost(&self, left: usize, dropped: &[Change], why: &str) {
+        let bytes = left + dropped.iter().map(Change::bytes).sum::<usize>();
+        if bytes > 0 {
+            self.heard.lost(bytes, why);
+        }
+    }
+
+    /// The tab was closed since the worker took the change.
+    fn given_up(&self, course: &Course) -> bool {
+        self.stop.load(Ordering::Acquire) || self.drops.load(Ordering::Acquire) != course.drops
+    }
+
+    fn run(&self) {
+        let mut course = Course::default();
+        loop {
+            let change = {
+                let mut waiting = lock(&self.waiting);
+                waiting.busy = false;
+                self.changed.notify_all();
+                loop {
+                    if let Some(change) = waiting.changes.pop_front() {
+                        waiting.busy = true;
+                        course.drops = self.drops.load(Ordering::Acquire);
+                        break change;
+                    }
+                    if waiting.closed {
+                        drop(waiting);
+                        if self.stop.load(Ordering::Acquire) {
+                            let _ = self.client.close_session(self.id);
+                            lock(&self.waiting).running = false;
+                            self.changed.notify_all();
+                        }
+                        return;
+                    }
+                    let (now, wait) = self
+                        .changed
+                        .wait_timeout(waiting, LINGER)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    waiting = now;
+                    if wait.timed_out() && waiting.changes.is_empty() && !waiting.closed {
+                        waiting.running = false;
+                        return;
+                    }
+                }
+            };
+            let bytes = change.bytes();
+            let (moves, input) = (change.moves(), change.is_input());
+            course.left = if input { bytes } else { 0 };
+            let (sent, typed) = self.carry_out(change, &mut course);
+            let dropped = {
+                let mut waiting = lock(&self.waiting);
+                waiting.bytes = waiting.bytes.saturating_sub(bytes);
+                match &sent {
+                    // What was typed for a rustermd that is gone is not kept
+                    // for another one.
+                    Err(error) if crate::window_transport::daemon_gone(error) => {
+                        self.drop_where(&mut waiting, |_| true)
+                    }
+                    // Without this part the rest is another command, and its
+                    // Enter would run it. After a drop, what waits now is new.
+                    Err(_) if input && !self.given_up(&course) => {
+                        self.drop_where(&mut waiting, Change::is_input)
+                    }
+                    _ => Vec::new(),
+                }
+            };
+            if let Err(error) = &sent {
+                let why = if self.given_up(&course) {
+                    CLOSED.to_owned()
+                } else {
+                    error.to_string()
+                };
+                self.tell_lost(course.left, &dropped, &why);
+            }
+            drop(dropped);
+            self.heard.ends(typed, moves || sent.is_err());
+        }
+    }
+
+    fn carry_out(&self, change: Change, course: &mut Course) -> (io::Result<()>, bool) {
+        let id = self.id;
+        let sent = match change {
+            Change::Write(bytes) => self.write(&bytes, course),
+            Change::Checked { make, done, .. } => {
+                let typed = self.write_checked(make, course);
+                done(matches!(typed, Ok(true)));
+                typed.map(|_| ())
+            }
+            Change::Hold(until) => {
+                until(&|| self.given_up(course));
+                Ok(())
+            }
+            Change::Control { text, submit } => {
+                // It is not among the writes of the user.
+                self.send(
+                    &DaemonRequest::SendControlInput { id, text, submit },
+                    course,
+                )
+            }
+            Change::Size(cols, rows, cell_w, cell_h) => {
+                let size = DaemonRequest::Resize {
+                    id,
+                    cols,
+                    rows,
+                    cell_w,
+                    cell_h,
+                };
+                let sent = self.ask_again(&size);
+                if let Err(error) = &sent {
+                    eprintln!("{CLI}: cannot resize the terminal: {error}");
+                }
+                sent
+            }
+            Change::Scroll(delta_lines) => self.ask(&DaemonRequest::Scroll { id, delta_lines }),
+            Change::ToBottom => self.ask_again(&DaemonRequest::ScrollToBottom { id }),
+            Change::Acknowledge => self.ask_again(&DaemonRequest::AcknowledgeStatus { id }),
+            Change::ToMatch { query, found, done } => {
+                let now = self.client.scroll_to_match(id, &query, found);
+                let sent = now.as_ref().map(|_| ()).map_err(|e| e.kind().into());
+                done(now.ok().flatten());
+                sent
+            }
+            Change::Clear(done) => {
+                let cleared = self.client.clear_scrollback(id);
+                let sent = cleared.as_ref().map(|_| ()).map_err(|e| e.kind().into());
+                done(cleared.unwrap_or(false));
+                sent
+            }
+            Change::AtPrompt(asked) => {
+                if asked.dropped.load(Ordering::Acquire) {
+                    return (Ok(()), false);
+                }
+                let typed = self.client.type_at_prompt(id, &asked.line);
+                // An answer that was lost may mean that it was typed.
+                let refused = matches!(typed, Ok(prompt) if prompt != Prompt::Ready);
+                course.counted = None;
+                let _ = asked.reply.send(typed);
+                return (Ok(()), !refused);
+            }
+        };
+        (sent, false)
+    }
+
+    fn write_all(&self, steps: Steps, course: &mut Course) -> io::Result<()> {
+        course.left = steps.iter().map(|(_, bytes)| bytes.len()).sum();
+        steps.into_iter().try_for_each(|(pause, bytes)| {
+            self.pause(pause, course)?;
+            self.write(&bytes, course)?;
+            course.left -= bytes.len();
+            Ok(())
+        })
+    }
+
+    /// Looks at the tab, and types what `make` says of it at once. The count
+    /// of the writes is asked last, so little can come in between.
+    fn write_checked(&self, make: MakeSteps, course: &mut Course) -> io::Result<bool> {
+        let odd = || io::Error::from(io::ErrorKind::InvalidData);
+        let id = self.id;
+        let DaemonResponse::Snapshot { snapshot } =
+            self.answer(&DaemonRequest::Snapshot { id }, course)?
+        else {
+            return Err(odd());
+        };
+        let DaemonResponse::ProgramStatus(state) =
+            self.answer(&DaemonRequest::ProgramStatus { id }, course)?
+        else {
+            return Err(odd());
+        };
+        course.counted = Some(state.user_input_seq);
+        let scrolled = snapshot.scroll_offset > 0;
+        let steps = make(&Now {
+            screen: Arc::new(snapshot),
+            exit: state.exit,
+            status: state.status,
+            typed: state.user_input_seq,
+        });
+        if steps.is_empty() {
+            return Ok(false);
+        }
+        self.write_all(steps, course)?;
+        if scrolled {
+            let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id });
+        }
+        Ok(true)
+    }
+
+    /// Sleeps, but not in a tab that closes.
+    fn pause(&self, pause: Duration, course: &Course) -> io::Result<()> {
+        let end = Instant::now() + pause;
+        let mut waiting = lock(&self.waiting);
+        loop {
+            if self.given_up(course) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            waiting = self
+                .changed
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Asks once, however long the answer takes.
+    fn ask(&self, request: &DaemonRequest) -> io::Result<()> {
+        self.wait_for(request, &|_| false).map(|_| ())
+    }
+
+    /// Sends input, unless the tab was closed before. What is on its way
+    /// cannot be taken back, so its answer is waited for.
+    fn send(&self, request: &DaemonRequest, course: &Course) -> io::Result<()> {
+        if self.given_up(course) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.wait_for(request, &|on_its_way| !on_its_way && self.given_up(course))
+            .map(|_| ())
+    }
+
+    /// The answer to a question that changes nothing, so it may be asked
+    /// twice.
+    fn answer(&self, request: &DaemonRequest, course: &Course) -> io::Result<DaemonResponse> {
+        let ask = || self.wait_for(request, &|_| self.given_up(course));
+        match ask() {
+            Err(error) if crate::window_transport::daemon_gone(&error) => ask(),
+            answer => answer,
+        }
+    }
+
+    fn wait_for(
+        &self,
+        request: &DaemonRequest,
+        give_up: &dyn Fn(bool) -> bool,
+    ) -> io::Result<DaemonResponse> {
+        let start = Instant::now();
+        let mut said = false;
+        self.client.ask_patiently(request, &mut |on_its_way| {
+            if !said && start.elapsed() > WAITS_LONG {
+                said = true;
+                eprintln!(
+                    "{CLI}: input of the tab {} waits for {}",
+                    self.id,
+                    crate::names::daemon!()
+                );
+            }
+            self.stop.load(Ordering::Acquire) || give_up(on_its_way)
+        })
+    }
+
+    /// [`Self::ask`] for a request that does no harm twice.
+    fn ask_again(&self, request: &DaemonRequest) -> io::Result<()> {
+        match self.ask(request) {
+            Err(error) if crate::window_transport::daemon_gone(&error) => self.ask(request),
+            sent => sent,
+        }
+    }
+
+    /// Sends one write of the user, once.
+    fn write(&self, bytes: &[u8], course: &mut Course) -> io::Result<()> {
+        let request = DaemonClient::write_request(self.id, bytes);
+        let count = || {
+            self.client
+                .program_status(self.id)
+                .map(|s| s.user_input_seq)
+        };
+        if course.counted.is_none() {
+            course.counted = count().ok();
+        }
+        let mut sent = self.send(&request, course);
+        if let (Err(error), Some(before)) = (&sent, course.counted) {
+            // The connection broke. It has ended at the other side too, so
+            // what rustermd got of it is carried out by now.
+            if crate::window_transport::daemon_gone(error) {
+                match count() {
+                    Ok(now) if now == before => sent = self.send(&request, course),
+                    Ok(now) if now == before + 1 => sent = Ok(()),
+                    // Another client typed too: nobody knows, and a key that
+                    // is missing is better than a command that runs twice.
+                    Ok(_) => sent = Err(io::ErrorKind::Other.into()),
+                    Err(_) => {}
+                }
+            }
+        }
+        course.counted = match (&sent, course.counted) {
+            (Ok(()), Some(before)) => Some(before + u64::from(!bytes.is_empty())),
+            _ => None,
+        };
+        sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{channel, Sender};
+
+    use super::*;
+    use crate::daemon::{DaemonServer, SpawnSessionRequest};
+    use crate::terminal::SpawnOptions;
+
+    #[derive(Default)]
+    struct Told(Mutex<Vec<usize>>);
+
+    impl Heard for Told {
+        fn starts(&self, _writes: u64) {}
+        fn ends(&self, _typed: bool, _look: bool) {}
+        fn lost(&self, bytes: usize, _why: &str) {
+            lock(&self.0).push(bytes);
+        }
+    }
+
+    /// A queue whose worker waits until the sender is used or gone.
+    fn held(
+        name: &str,
+    ) -> (
+        DaemonServer,
+        Arc<DaemonClient>,
+        Arc<Told>,
+        Queue,
+        Sender<()>,
+    ) {
+        let path =
+            std::path::PathBuf::from(format!("/tmp/rt-in-{}-{name}.sock", std::process::id()));
+        let server = DaemonServer::start(&path).unwrap();
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let options = SpawnOptions::new("/bin/cat", "/");
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let id = client.spawn_session(request).unwrap().id;
+        let told = Arc::<Told>::default();
+        let queue = Queue::new(&client, id, Arc::clone(&told) as Arc<dyn Heard>);
+        let (go, wait) = channel::<()>();
+        let hold: Hold = Box::new(move |stop| {
+            while !stop()
+                && wait.recv_timeout(Duration::from_millis(5))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {}
+        });
+        queue.put(Change::Hold(hold)).unwrap();
+        (server, client, told, queue, go)
+    }
+
+    fn end() -> Instant {
+        Instant::now() + Duration::from_secs(20)
+    }
+
+    #[test]
+    fn input_that_fails_is_told_once_with_its_size() {
+        let (server, _client, told, queue, go) = held("fails");
+        for bytes in [b"abc".as_slice(), b"de"] {
+            queue.put(Change::Write(bytes.to_vec())).unwrap();
+        }
+        server.shutdown();
+        drop(go);
+        queue.flush(end());
+        assert_eq!(*lock(&told.0), [5]);
+    }
+
+    #[test]
+    fn dropped_input_is_told_and_later_input_goes_on() {
+        let (server, client, told, queue, _go) = held("drops");
+        queue.put(Change::Write(b"abc".to_vec())).unwrap();
+        queue.put(Change::Size(90, 30, 8, 16)).unwrap();
+        queue.drop_input();
+        assert_eq!(*lock(&told.0), [3]);
+        queue.put(Change::Write(b"later".to_vec())).unwrap();
+        queue.flush(end());
+        let size = client.snapshot(0).unwrap().size;
+        assert_eq!(size.columns, 90, "only input is dropped");
+        assert_eq!(client.program_status(0).unwrap().user_input_seq, 1);
+        server.shutdown();
+    }
+}

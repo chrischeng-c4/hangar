@@ -1,0 +1,166 @@
+# The window never waits for rustermd
+
+Design for #174. It is written before the code; each part below says which pull request brings it. The first one has the screens and the input queue: a paste, a button or a resume is only safe on a late screen when a worker looks again right before it types, and that worker is the queue. The part about GPU buffers is chrischeng-c4/surface#583 and not in here.
+
+## The problem
+
+One thread draws the window and takes the keys, the pointer and the control commands. Without this change this thread also asks `rustermd`, and waits for each answer:
+
+- `Live::refresh` fetches the whole screen as JSON and parses it.
+- Each key is two requests, `acknowledge_status` and `write_user`.
+- Each wake of a tab asks for its state twice, and `tab list` asks twice for each tab.
+- `tab open` runs git and starts the shell.
+
+All of them share one connection, locked from the question to the answer. So the window stops for as long as `rustermd` is late: 0.5 to 4.2 s was measured on a busy Mac, and up to 10 s, twice, is possible, because a read gives up after 10 s and is tried once more.
+
+## The rule
+
+**After the first frame, the thread of the window makes no request to `rustermd` and runs no git.** It reads what it knows, leaves work in a queue, and hears of the result by a wake.
+
+A build with debug assertions counts the requests that this thread makes, and the tests require that the count stays 0. What happens before the first frame may wait: there is nothing yet that could stall.
+
+## Threads and connections
+
+| Thread | How many | What it does |
+|---|---|---|
+| Window | 1 | Draws, takes input, reads the mirror of a tab, puts work in queues |
+| Subscription (`rustermd-sub`, exists today) | 1 | Hears the wakes of `rustermd` and marks the tab as changed |
+| Screen reader | 2 | Fetches the state and the screen of changed tabs that are shown |
+| State reader | 1 | Fetches the state, without the screen, of changed tabs that are hidden |
+| Tab writer (`tab-input`) | 1 for each tab with work, ends 2 s after its queue is empty | Sends the queue of one tab in order |
+| Layout, Auto-Ask switches | 1 each while there is something to send | Sends the newest value; values in between are skipped |
+| Control worker | 1 for each command that has to wait | `tab read`, `tab send`, `tab open` and so on |
+
+Two screen readers, so that the tab the user switches to is fetched also while the answer for the tab before is late. A tab has at most one fetch on its way.
+
+**Who owns a connection.** `DaemonClient` keeps a small pool. A request takes an idle connection or opens one, uses it alone, and puts it back after a complete answer. So two threads never wait for each other's answer. After an error or a timeout a connection is closed and never used again: a late answer on it could be taken for the answer to the next question. At most four idle connections are kept. An idle tab costs no thread and no connection. At most 24 writers have a request on its way at the same time; the others wait for their turn. One pair of threads and connections for each tab was rejected: a window with 137 tabs would need more files than the 256 that macOS gives an app ([open-files](open-files.md)).
+
+`rustermd` serves each connection on a thread of its own and does not change. The fix works with a `rustermd` that already runs, so no tab has to stop for it. The protocol stays as it is.
+
+## Screens (part 1, first pull request)
+
+`WindowTransport` is the `SessionTransport` of a tab in the window. It holds the **mirror** of the tab: the newest screen, the exit, the reported status, the folder, the branch and the process id. `snapshot()` and `program_status()` return the mirror at once.
+
+1. `rustermd` says that a tab changed. The subscription marks the tab.
+2. A reader clears the mark, fetches, puts the result in the mirror and wakes the window.
+3. A mark that is set while the fetch is on its way starts another fetch after it.
+
+The mark is one flag, so there is no queue of screens. Screens in between are skipped. The last one is not: the flag is cleared before the question is asked, so a later change always sets it again. A fetch that fails sets the mark again and pauses first, whatever the error was; only an answer that is itself an error, as for a closed tab, does not. When `rustermd` is gone, the fetch stops, the last screen stays, and the window keeps the Claude ids of its tabs, as today.
+
+Resizing, scrolling and clearing do not make `rustermd` send a wake. The thread that sent such a request marks the tab after the answer.
+
+A hidden tab gets no screens. When it is shown, the window draws its last known screen at once, and the current one replaces it when it arrives. Normally that is the next frame or the one after. The screen of each tab is read once also while it is hidden, so that a tab that was never shown has one. A screen counts as current only when it was asked for after the tab was shown and nothing changed since.
+
+The subscription can break while `rustermd` runs: it drops a subscriber that does not read for 2 s, for example on a Mac that slept. The window then subscribes again and marks all tabs. It takes `rustermd` for ended only when it said so, when it cannot be reached, or when another process answers at its socket.
+
+### What a screen that is late does
+
+| What | Behaviour |
+|---|---|
+| Selection | Its positions count from the oldest line, not from the top of the view, so a late screen does not move it. A new size and Clear drop the selection and the gesture at once, and again when their screen arrives: the lines are at other places by then, and ⌘C would copy other text. |
+| Drag over the edge | The view scrolls later. When the new screen arrives, the selection is extended to the last place of the pointer, without scrolling again. |
+| Copy | The text is asked for in the background, and the clipboard is set when it arrives. The copies of all tabs are numbered, and an older one that arrives later does not replace a newer one. The copy buttons (`! <cmd>`, a failed link, the resume notice, Hive) are numbered too. A copy in a text field of the window or in another app is not known here, so a late ⌘C can still replace it. |
+| Paste after a copy that is late | The paste first asks whether a copy is late, and only then reads the clipboard. It types the text of that copy, in whatever tab it was pressed, also when that tab is hidden by then. What is typed after it waits behind it. When the copy fails, nothing is typed: the clipboard still has an older text. A copy of nothing leaves the clipboard as it is, and that is typed. |
+| Paste, `tab send` | The writer reads the screen and the status right before it types, so the paste marks fit the program as it is then. |
+| Word, line and link under the pointer | Read from the shown screen, which also holds the rows of a wrapped line outside the view. |
+| Mouse reports | Encoded with the mode and the cell of the screen that the user sees. In a tab that was just shown a press, the wheel and a move of the pointer do nothing until its current screen is there: the program that wanted them may have ended, and they would be typed at the prompt. The lines of the wheel do not add up in this time. |
+| A key after scrolling | The view goes back to the bottom also when the scrolled screen has not arrived yet. |
+| Cursor and key modes | From the newest screen in the window. In a tab without a current screen the writer reads the modes before it sends the key. A program that has just changed a mode gets a key in the old form until its screen arrives, as today between two wakes. |
+| `! <cmd>` buttons, `⌘+Click` on a command | The writer reads the screen right before it types, and types nothing when the command is gone from it or when there is no answer. A ⌘+Click compares with the screen of the release. A command that left the screen between the press and the release is typed as it was seen at the press, without its Enter ([terminal input](terminal-input-and-rendering.md)). |
+| `⌘+Click` on a link or a file | Does nothing while the old screen of a tab that was just shown is in view. |
+| Search | The answer already comes from another thread. The jump to a match becomes a request with a later answer, and an answer for an older query is dropped. |
+
+## Keys (part 2, first pull request)
+
+Each tab has one queue for everything that changes it: keys, pastes, mouse reports, text of control commands, size, scrolling, clearing, the acknowledgement, and the checked line of the resume guard. One writer sends them one after the other and waits for each answer. So the order is the order in which the window took them, across all these kinds.
+
+- Two sizes in a row become the last one. Two scrolls in the same direction become their sum. Writes are never joined: Claude Code tells a paste from an Enter by the separate write.
+- The queue holds at most `INPUT_LIMIT` (16 MB) of input, the limit of the terminal itself. More is refused, as today.
+- The delays before an Enter are part of the queue, so a key typed in between cannot get in front of it.
+
+This queue also corrects three faults that `main` has today:
+
+| Fault | Test in `tests/window_input.rs` |
+|---|---|
+| A key is typed twice when the connection breaks after it arrived (`abbc`) | `a_connection_that_breaks_neither_loses_nor_repeats_a_key` |
+| A key gets in front of the delayed Enter of a `tab send` | `a_key_does_not_get_in_front_of_an_enter_that_waits` |
+| Each key stops the window for 4 s when `rustermd` takes 2 s for an answer | `keys_a_paste_a_size_and_scrolling_do_not_wait` |
+
+**Nothing twice, nothing lost.** Today a write is sent again when its answer takes longer than 10 s, although the first one is still on its way. That types it twice. New rules for a write:
+
+- No answer yet: go on waiting on the same connection. It is not sent again.
+- The request could not be written completely: `rustermd` does not carry out a line without its end, so it is sent again on a new connection.
+- The connection ended after the request: it is not known whether it arrived. `rustermd` counts the writes of a tab (`user_input_seq`). The writer asks for the count on a new connection. Unchanged: it is sent again. Higher by exactly this write: it arrived. Anything else is not known, because another client, an older window or `rustermd` itself may have written too.
+- When it is not known whether it arrived, the write is not repeated and counts as failed. A key that is missing can be typed again; a command that ran twice cannot be taken back.
+- After a write that failed, the input that waits behind it is dropped, whatever the reason was. Otherwise a command that lost a part would run with the Enter behind it. Sizes, scrolling and Clear stay.
+- The questions for the screen and the status before a paste change nothing, so they are asked once more on a new connection.
+
+**Input that is lost is written to the log**, one line for each loss, with the tab and about how many bytes, and never with the text: it can be a password. The same is said once when a tab starts to refuse input.
+
+**What the user sees while a write waits:** as today, the typed text does not appear, but the window goes on. When it has waited for more than a few seconds, Rusterm writes one line to its log. A hint in the window would need an approved design, so it is a separate issue and not part of 0.8.1.
+
+**Closing a tab** with ⌘W keeps its shell for the undo time. The input that was not sent yet is dropped at once, also a copy that a paste waits for and the Enter of a long command, and it stays dropped when the tab is opened again. A write that was already sent cannot be taken back. **When the tab ends**, at the end of the undo time or at once with `--force`, the queue is emptied, a write that waits is given up, and the tab is closed in `rustermd`. **`rustermd` gone**: the queue fails, and further input is refused. A key does nothing then, and a control command answers `failed to write to terminal: …`, as today.
+
+**The resume guard** compares the count of user input from before its check with the count when it is the turn of its line. The writer asks for the count, and types the line at once when it did not change. So each tab is asked on its own, right before its own line, however many tabs are resumed; keys that the window took earlier are sent first and stop the guard; and keys of another client stop it too. Without an answer nothing is typed. The window marks the tab as resuming only when it hears that the line was typed.
+
+## Control commands (part 3, second pull request)
+
+A command has up to three steps. The window thread finds the tab and checks the rights, a worker asks `rustermd` or runs git, and the window thread applies the result. Commands that need no worker (`tab list`, `tab status`, `workspace list` and the like) answer from the mirror at once, with no request.
+
+- Answers and errors keep their text.
+- Commands of one connection stay in order, because its thread waits for each answer. Text for one tab is ordered by its queue.
+- The third step looks the workspace and the tab up again by their ids, as they may have moved or closed in the meantime.
+- **A caller that gave up** after 15 s: input that is still in the queue is taken out and never typed. Input that was already sent cannot be taken back, and the error then says that it may still arrive.
+
+## Every call from the window thread to rustermd or git
+
+| Call | Where it comes from | New way | Part |
+|---|---|---|---|
+| `snapshot` | wake, showing a tab, scrolling, resizing, search, `! <cmd>` buttons | mirror | 1 |
+| `program_status` for exit, status, folder, branch, pid | wake, `tab list`, `tab status`, closing, parking, quit question, process list | mirror | 1 |
+| `text_between` | copy | asked for in the background | 1 |
+| `text_between` | double click, links | the shown screen, which has the rest of a wrapped line | 1 |
+| `snapshot`, `program_status` when a tab is attached | start, new tab, reopen | the answer of the start or of the list has the state; the screen comes from the reader | 1 |
+| `search` | Find | in the background already | – |
+| `write_user`, `acknowledge_status` | keys, paste, mouse, buttons, resume | queue of the tab | 2 |
+| `resize`, `scroll`, `scroll_to_bottom`, `scroll_to_match`, `clear_scrollback` | layout, wheel, Find, Clear | queue of the tab | 2 |
+| `user_input_seq` | resume guard | mirror and queue | 2 |
+| `close_session` | closing a tab, end of the undo time | queue of the tab, as its last item | 2 |
+| `write_user` | `tab send`, `msg send`, `tab open --cmd` | queue, the answer is sent when it is written | 3 |
+| `tail_lines` | `tab read` | control worker | 3 |
+| `ensure_worktree`, `discover_workspace` | `tab open --worktree`, `ws discover`, tab picker | worker | 3 |
+| `spawn_session` | `tab open`, `ws create`, `tab reopen`, a command for a tab without a shell | control worker, then attached | 3 |
+| `spawn_session` | new tab, new workspace, reopening, starting again, a saved tab that is shown | worker; the tab appears when its shell runs | 4 |
+| `save_layout`, `set_auto_nudge` | every change of tab, every change of the status of an agent | a background thread for each, only the newest value | 1 |
+| `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4 |
+| `pipeline` (`CheckIdle`) | removing a profile | worker | 4 |
+| `shutdown` | Stop all | worker | 4 |
+| `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
+| `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
+
+## The layout and the Auto-Ask switches
+
+`rustermd` keeps the layout of the tabs for the next window. The window sends all of it with each change of tab and each change of the status of an agent, so with many agents this is the most frequent request. Each of the two has a place for one value that waits. A newer value takes the place of the one before, and the next is sent only after the answer for the last one, however long that takes. So an older value never replaces a newer one.
+
+`rustermd` has the layout only in memory. A stop of `rustermd` therefore waits for no layout: the tabs come back from `workspaces.json`, which has a writer of its own.
+
+## Shutdown of the window
+
+Closing the window does not stop `rustermd`. The input in the queues, the last layout and the end of tabs that were just closed are still sent, for at most one second in all. After that the window ends and the rest is lost; the last keys before a quit then get lost only when `rustermd` is late by more than that. The readers hold nothing that has to be saved.
+
+## Tests
+
+A stand-in passes each request on to a real `rustermd` in the test, and the test sets how long each kind of request is held. No test makes real load.
+
+- Every request takes 2 s: a control question, a key and showing another tab each take less than 100 ms, and the window thread made no request.
+- Many changes during one fetch: one more fetch, and the last screen is shown.
+- Keys, pastes, a control command, a size and scrolling in one queue arrive in order.
+- The connection ends before, during and after a write: each byte arrives once.
+- A tab is closed while a write waits: the rest is not written, and nothing hangs. The same for a tab that is closed with ⌘W and opened again.
+- A write of which nobody knows whether it arrived: what waits behind it is not typed.
+- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit.
+- The wheel and the pointer on the old screen of a program that ended type nothing.
+- Output and a new size together: the last screen has the new size and the last output.
+- The resume guard does not type when a key came first, from this window or from another client.
+- A paste, a send and a button on a screen that is late or was never read; a copy in one tab and a paste in another; a subscription that broke (`tests/window_late.rs`).
+- Find, Next and Clear with late answers; an answer for an older query is dropped.

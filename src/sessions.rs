@@ -1,6 +1,6 @@
 //! The sessions of the window that run a program, by ID.
 
-use crate::names::CLI;
+use crate::names::{CLI, DAEMON};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,8 +18,11 @@ use crate::auto_nudge::AutoNudgeNotice;
 use crate::claude_scan::{ScanLoop, ScanOutcome, Shells};
 use crate::claude_tab;
 use crate::control::ControlServer;
-use crate::daemon::{DaemonLayout, DaemonPush, DaemonStatus, SessionInfo, SpawnSessionRequest};
-use crate::daemon_client::{DaemonClient, DaemonSessionTransport, SubscriptionHandle};
+use crate::copies::Copies;
+use crate::daemon::{
+    DaemonLayout, DaemonPush, DaemonRequest, DaemonStatus, SessionInfo, SpawnSessionRequest,
+};
+use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest};
@@ -27,12 +30,15 @@ use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
 use crate::tab_id;
 use crate::transport::{self, SessionTransport};
+use crate::window_transport::{Listener, Readers, WindowTransport};
 use crate::{
     folder, git_head, look, shown_state, shown_summary, Launch, Program, Reading, Session, Status,
 };
 
 /// Default grace period during which a closed tab's PTY stays alive for instant revival.
 pub const DEFAULT_UNDO_GRACE: Duration = Duration::from_secs(60);
+/// How long a window that closes waits for a late `rustermd`.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// Maximum number of recently closed tabs kept in the reopen stack.
 pub const MAX_CLOSED_TABS: usize = 20;
@@ -111,6 +117,7 @@ fn parse_picked_path(raw: &str) -> Option<PathBuf> {
 /// detaches cleanly without sending SIGHUP.
 impl Drop for Sessions {
     fn drop(&mut self) {
+        self.flush();
         let live = if self.daemon.is_some() {
             // Only ordinary tabs can detach. A pending TTY belongs to this
             // window and its waiting control connection.
@@ -133,10 +140,25 @@ impl Drop for Sessions {
     }
 }
 
+/// A `rustermd` that is gone needs neither the layout nor the switches.
+fn tell(client: &DaemonClient, value: &DaemonRequest) {
+    if let Err(error) = client.tell(value) {
+        if !crate::window_transport::daemon_gone(&error) {
+            eprintln!("{CLI}: the state of the tabs is not in {DAEMON}: {error}");
+        }
+    }
+}
+
 struct DaemonRuntime {
     client: Arc<DaemonClient>,
-    _subscription: SubscriptionHandle,
+    /// Keep what the window knows of the tabs current.
+    readers: Arc<Readers>,
+    _subscription: Listener,
     daemon_pid: u32,
+    /// What `rustermd` is told of the tabs. Only the newest counts, and the
+    /// thread that draws does not wait for it.
+    layouts: Newest<DaemonLayout>,
+    nudges: Newest<(bool, Vec<(SessionId, bool)>)>,
 }
 
 /// What is behind a tab.
@@ -158,6 +180,10 @@ pub(crate) struct Sessions {
     next_tty: Cell<SessionId>,
     /// Soft-closed tabs kept alive during `undo_grace` for instant revival.
     parked: RefCell<BTreeMap<SessionId, (Tab, Instant)>>,
+    /// Closed tabs of which `rustermd` may not have heard yet.
+    closing: RefCell<Vec<Rc<Live>>>,
+    /// [`Self::flush`] was called.
+    flushed: Cell<bool>,
     /// Grace period before a soft-closed tab's PTY is reaped.
     undo_grace: Cell<Duration>,
     next: Cell<SessionId>,
@@ -165,6 +191,8 @@ pub(crate) struct Sessions {
     /// The switch of `claude_tab` is off.
     plain: Cell<bool>,
     clipboard: Clipboard,
+    /// The copies of all tabs: ⌘C in one is for ⌘V in any.
+    copies: Copies,
     /// The home folder, with its links resolved.
     home: Option<PathBuf>,
     woken: Sender<SessionId>,
@@ -201,26 +229,6 @@ pub(crate) struct Sessions {
     claude_scan: Option<ScanLoop>,
     /// The tabs of which nothing was known at their last sync.
     claude_unread: RefCell<HashSet<SessionId>>,
-    /// Set while the last question to `rustermd` failed because it is gone.
-    daemon_lost: Cell<bool>,
-}
-
-/// Whether an error means that `rustermd` is gone, and not one answer of it.
-fn daemon_gone(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{
-        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected, NotFound,
-        UnexpectedEof,
-    };
-    matches!(
-        error.kind(),
-        BrokenPipe
-            | ConnectionAborted
-            | ConnectionRefused
-            | ConnectionReset
-            | NotConnected
-            | NotFound
-            | UnexpectedEof
-    )
 }
 
 impl Sessions {
@@ -301,40 +309,60 @@ impl Sessions {
                 .ok()
                 .map(|h| h.daemon_pid)
                 .unwrap_or(0);
+            let read_woken = woken.clone();
+            let readers = Readers::start(&client, move |id| {
+                let _ = read_woken.send(id);
+            })
+            .ok()?;
+            let sub_readers = Arc::clone(&readers);
             let sub_woken = woken.clone();
             let sub_telemetry = telemetry.clone();
             let sub_notices = Arc::clone(&auto_nudge_notices);
-            let sub = client
-                .subscribe(move |push| match push {
-                    DaemonPush::Wake { session_id } => {
+            let sub = Listener::start(&client, &readers, move |push| match push {
+                DaemonPush::Wake { session_id } => {
+                    // The window hears of it when the tab has been read.
+                    if !sub_readers.mark(session_id) {
                         let _ = sub_woken.send(session_id);
                     }
-                    DaemonPush::Telemetry { snapshot } => {
-                        let _ = sub_telemetry.send(*snapshot);
+                }
+                DaemonPush::Telemetry { snapshot } => {
+                    let _ = sub_telemetry.send(*snapshot);
+                }
+                DaemonPush::AutoNudgeFired {
+                    session_id,
+                    reason,
+                    debounce_ms,
+                } => {
+                    if let Ok(mut map) = sub_notices.lock() {
+                        map.insert(
+                            session_id,
+                            AutoNudgeNotice {
+                                reason,
+                                debounce_ms,
+                            },
+                        );
                     }
-                    DaemonPush::AutoNudgeFired {
-                        session_id,
-                        reason,
-                        debounce_ms,
-                    } => {
-                        if let Ok(mut map) = sub_notices.lock() {
-                            map.insert(
-                                session_id,
-                                AutoNudgeNotice {
-                                    reason,
-                                    debounce_ms,
-                                },
-                            );
-                        }
-                        let _ = sub_woken.send(session_id);
-                    }
-                    DaemonPush::Shutdown => {}
-                })
-                .ok()?;
+                    let _ = sub_woken.send(session_id);
+                }
+                DaemonPush::Shutdown => {}
+            })
+            .ok()?;
+            let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
             Some(DaemonRuntime {
                 client,
+                readers,
                 _subscription: sub,
                 daemon_pid,
+                layouts: Newest::new(move |layout| {
+                    tell(&layout_client, &DaemonRequest::SaveLayout { layout });
+                }),
+                nudges: Newest::new(move |(global, sessions)| {
+                    let global = Some(global);
+                    tell(
+                        &nudge_client,
+                        &DaemonRequest::SetAutoNudge { global, sessions },
+                    );
+                }),
             })
         });
         let claude_scan = daemon.as_ref().and_then(|runtime| {
@@ -359,11 +387,14 @@ impl Sessions {
             background_request: Cell::new(false),
             tabs: RefCell::default(),
             parked: RefCell::default(),
+            closing: RefCell::default(),
+            flushed: Cell::new(false),
             undo_grace: Cell::new(DEFAULT_UNDO_GRACE),
             next: Cell::new(0),
             launch: Box::new(launch),
             plain: Cell::new(false),
             clipboard,
+            copies: Copies::default(),
             home,
             woken,
             lists,
@@ -388,7 +419,6 @@ impl Sessions {
             auto_nudge_notices,
             claude_scan,
             claude_unread: RefCell::default(),
-            daemon_lost: Cell::new(false),
         }
     }
 
@@ -439,16 +469,26 @@ impl Sessions {
         self.daemon.as_ref()?.client.status().ok()
     }
 
-    pub fn save_daemon_layout(&self, layout: DaemonLayout) {
+    /// The first layout of a window, before its first frame. It waits, so
+    /// `rustermd` has a layout as soon as the window is there.
+    pub(crate) fn save_first_layout(&self, layout: DaemonLayout) {
         if let Some(daemon) = &self.daemon {
             let _ = daemon.client.save_layout(layout);
         }
     }
 
+    /// Keeps the layout in `rustermd` for the next window. Returns at once.
+    pub fn save_daemon_layout(&self, layout: DaemonLayout) {
+        if let Some(daemon) = &self.daemon {
+            daemon.layouts.ask(layout);
+        }
+    }
+
     /// Syncs the resolved per-session Auto-Ask enabled state to `rustermd`.
+    /// Returns at once.
     pub fn sync_auto_nudge(&self, global: bool, sessions: Vec<(SessionId, bool)>) {
         if let Some(daemon) = &self.daemon {
-            let _ = daemon.client.set_auto_nudge(Some(global), sessions);
+            daemon.nudges.ask((global, sessions));
         }
     }
 
@@ -469,15 +509,20 @@ impl Sessions {
         let next = self.next.get().max(info.id + 1);
         self.next.set(next);
 
-        let transport: Arc<dyn SessionTransport> = Arc::new(DaemonSessionTransport::new(
-            Arc::clone(&daemon.client),
-            info.id,
+        let folder = Arc::new(Mutex::new(info.folder.clone()));
+        let branch = Arc::new(Mutex::new(info.branch.clone()));
+        let transport: Arc<dyn SessionTransport> = Arc::new(WindowTransport::attach(
+            &daemon.client,
+            &daemon.readers,
+            info,
+            Arc::clone(&folder),
+            Arc::clone(&branch),
         ));
         let live = Live::from_transport(
             info.id,
             Arc::new(AtomicBool::new(true)),
-            Arc::new(Mutex::new(info.folder.clone())),
-            Arc::new(Mutex::new(info.branch.clone())),
+            folder,
+            branch,
             transport,
             self.clipboard.clone(),
         );
@@ -486,6 +531,7 @@ impl Sessions {
         live.set_waker(move || {
             woken.send(id);
         });
+        live.set_copies(&self.copies);
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
@@ -523,20 +569,11 @@ impl Sessions {
         session
     }
 
-    /// Syncs remote folder/branch metadata for a daemon-backed session on wake.
-    pub fn sync_remote_location(&self, id: SessionId) {
-        let Some(daemon) = &self.daemon else {
+    /// Has the Claude session of a daemon-backed tab looked for on a wake. Its
+    /// folder, branch and state are current already.
+    pub fn sync_claude(&self, id: SessionId) {
+        if self.daemon.is_none() || self.live(id).is_none() {
             return;
-        };
-        let Some(live) = self.live(id) else {
-            return;
-        };
-        match daemon.client.program_status(id) {
-            Ok(reply) => {
-                self.daemon_lost.set(false);
-                live.update_location(reply.folder, reply.branch);
-            }
-            Err(error) => self.daemon_lost.set(daemon_gone(&error)),
         }
         // Output and status of the tab are the moments its Claude session changes.
         if let Some(scan) = &self.claude_scan {
@@ -584,6 +621,35 @@ impl Sessions {
             .into_iter()
             .filter(|live| live.exit().is_none())
             .count()
+    }
+
+    /// The window is about to end: waits once until `rustermd` has what was
+    /// typed, the tabs that were closed and the last layout, for
+    /// [`LAST_WORDS`] at the most.
+    pub(crate) fn flush(&self) {
+        let Some(daemon) = &self.daemon else { return };
+        if self.flushed.replace(true) {
+            return;
+        }
+        let end = Instant::now() + LAST_WORDS;
+        for live in self.all_live().iter().chain(&self.all_parked_live()) {
+            live.transport().flush(end);
+        }
+        for live in self.closing.take() {
+            live.transport().flush(end);
+        }
+        daemon.layouts.flush(end);
+        daemon.nudges.flush(end);
+    }
+
+    /// Ends a tab without waiting. `rustermd` hears of it later, and a window
+    /// that closes waits for that.
+    fn end(&self, live: Rc<Live>) {
+        live.end();
+        let mut closing = self.closing.borrow_mut();
+        let now = Instant::now();
+        closing.push(live);
+        closing.retain(|live| !live.transport().flush(now));
     }
 
     /// Requests the window host to close immediately without re-invoking
@@ -916,6 +982,7 @@ impl Sessions {
             Live::start_with_visibility(id, options, self.clipboard.clone(), visible, move |id| {
                 woken.send(id);
             })?;
+        live.set_copies(&self.copies);
         live.set_font_size(self.font_size.get());
         if let Some(queue) = &*self.queue.borrow() {
             live.attach(queue.clone());
@@ -968,7 +1035,8 @@ impl Sessions {
     /// Whether the daemon could not be asked lately. While it is so, the
     /// window keeps the Claude ids of its tabs: the shells end with the daemon.
     pub fn daemon_unreachable(&self) -> bool {
-        self.daemon_lost.get()
+        let lost = |daemon: &DaemonRuntime| daemon.readers.lost();
+        self.daemon.as_ref().is_some_and(lost)
             || self
                 .claude_scan
                 .as_ref()
@@ -1060,8 +1128,13 @@ impl Sessions {
         self.home.as_deref()
     }
 
+    /// The copies of the window, for a copy button that is not in a tab.
+    pub(crate) fn copies(&self) -> &Copies {
+        &self.copies
+    }
+
     pub(crate) fn copy_text(&self, text: &str) {
-        if let Err(error) = self.clipboard.set_text(text) {
+        if let Err(error) = self.copies.put(&self.clipboard, text) {
             eprintln!("{CLI}: {error}");
         }
     }
@@ -1265,11 +1338,10 @@ impl Sessions {
         let active = self.tabs.borrow_mut().remove(&id);
         let parked = self.parked.borrow_mut().remove(&id).map(|(tab, _)| tab);
         self.sync_sys_roots();
-        if let Some(Tab::Running { live, .. }) = active {
-            live.end();
-        }
-        if let Some(Tab::Running { live, .. }) = parked {
-            live.end();
+        for tab in active.into_iter().chain(parked) {
+            if let Tab::Running { live, .. } = tab {
+                self.end(live);
+            }
         }
     }
 
@@ -1287,9 +1359,11 @@ impl Sessions {
             Some(Tab::Running { live, fallback }) => {
                 if live.exit().is_some() {
                     self.sync_sys_roots();
-                    live.end();
+                    self.end(live);
                     return false;
                 }
+                // Not typed later into a tab that the user has closed.
+                live.transport().drop_input();
                 live.set_visible(false);
                 self.parked
                     .borrow_mut()
@@ -1316,7 +1390,7 @@ impl Sessions {
         match tab {
             Tab::Running { live, fallback } => {
                 if expired || live.exit().is_some() {
-                    live.end();
+                    self.end(live);
                     return false;
                 }
                 live.set_font_size(self.font_size.get());
@@ -1365,7 +1439,7 @@ impl Sessions {
             }
         }
         for live in to_end {
-            live.end();
+            self.end(live);
         }
         expired_ids
     }
@@ -1585,7 +1659,7 @@ mod tests {
     ) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            sessions.sync_remote_location(id);
+            sessions.sync_claude(id);
             let got = sessions.live(id).and_then(|live| live.claude_session());
             if got == want {
                 return true;
@@ -1829,7 +1903,7 @@ mod tests {
                 // Several passes and wakes later, the id is still there.
                 let until = Instant::now() + Duration::from_millis(2500);
                 while Instant::now() < until {
-                    sessions.sync_remote_location(id);
+                    sessions.sync_claude(id);
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 assert!(

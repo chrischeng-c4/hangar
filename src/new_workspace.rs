@@ -4,7 +4,8 @@
 
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Instant;
 
 use crate::discover::{self, WorktreeLayout};
 
@@ -35,7 +36,7 @@ pub(crate) struct ListQuery {
 /// only the newest of the requests that came after waits, so a disk that does
 /// not answer holds one thread and no more.
 pub(crate) struct Newest<T = String> {
-    waiting: Arc<Mutex<Waiting<T>>>,
+    waiting: Arc<(Mutex<Waiting<T>>, Condvar)>,
     read: Arc<dyn Fn(T) + Send + Sync>,
 }
 
@@ -63,7 +64,11 @@ impl<T: Send + 'static> Newest<T> {
     }
 
     pub fn ask(&self, item: T) {
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waiting = self
+            .waiting
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         waiting.next = Some(item);
         if std::mem::replace(&mut waiting.busy, true) {
             return;
@@ -71,16 +76,36 @@ impl<T: Send + 'static> Newest<T> {
         let (waiting, read) = (Arc::clone(&self.waiting), Arc::clone(&self.read));
         std::thread::spawn(move || loop {
             let item = {
+                let (waiting, idle) = &*waiting;
                 let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
                 let next = waiting.next.take();
                 waiting.busy = next.is_some();
                 match next {
                     Some(item) => item,
-                    None => return,
+                    None => {
+                        idle.notify_all();
+                        return;
+                    }
                 }
             };
             read(item);
         });
+    }
+
+    /// Waits until the newest is done, but not after `end`.
+    pub fn flush(&self, end: Instant) {
+        let (waiting, idle) = &*self.waiting;
+        let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        while waiting.busy {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            waiting = idle
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 }
 

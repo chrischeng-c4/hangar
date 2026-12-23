@@ -15,7 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -33,9 +33,17 @@ use crate::terminal::{
     Cell, CellFlags, Color, ExitStatus, KeyboardFlags, LogicalLine, MouseMode, Position,
     ProgramStatus, Prompt, SearchMatch, Size, Snapshot,
 };
-use crate::transport::{SearchDone, SessionTransport};
+use crate::transport::{
+    ClearDone, CopyDone, FollowDone, Hold, MakeSteps, Now, SearchDone, SentDone, SessionTransport,
+};
 
 pub(crate) const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a request without an end of its own looks whether to stop.
+const LOOK_UP: Duration = Duration::from_millis(200);
+/// The most requests without an end of their own at a time.
+const PATIENT: usize = 24;
+/// The most connections that are kept while no request uses them.
+const IDLE_CONNECTIONS: usize = 4;
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
 
@@ -312,6 +320,64 @@ impl RpcConn {
     }
 }
 
+/// One of the requests of [`DaemonClient::ask_patiently`].
+struct Turn<'a>(&'a (Mutex<usize>, Condvar));
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0 .0.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0 .1.notify_one();
+    }
+}
+
+impl RpcConn {
+    /// [`Self::call`] without an end of its own: `stop` is asked now and then,
+    /// with whether all of the request is sent. Before that, `rustermd` does
+    /// not carry it out.
+    fn call_patiently(
+        &mut self,
+        req: &DaemonRequest,
+        stop: &mut dyn FnMut(bool) -> bool,
+    ) -> io::Result<DaemonResponse> {
+        let mut payload = serde_json::to_vec(req)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        payload.push(b'\n');
+        // Both halves are one socket, so this is for reading too.
+        self.writer.set_read_timeout(Some(LOOK_UP))?;
+        self.writer.set_write_timeout(Some(LOOK_UP))?;
+        let mut go_on = |err: io::Error, sent: bool| match err.kind() {
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                if stop(sent) {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(err),
+        };
+        let mut left = payload.as_slice();
+        while !left.is_empty() {
+            match self.writer.write(left) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => left = &left[count..],
+                Err(err) => go_on(err, false)?,
+            }
+        }
+        // Bytes, because these stay when a wait ends in the middle of a line.
+        let mut line = Vec::new();
+        loop {
+            match self.reader.read_until(b'\n', &mut line) {
+                Ok(_) if line.last() == Some(&b'\n') => break,
+                Ok(_) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Err(err) => go_on(err, true)?,
+            }
+        }
+        self.writer.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        self.writer.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        serde_json::from_slice(&line).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+}
+
 /// Handle to a background subscription reader thread. Dropping it closes the
 /// subscription UDS stream cleanly without affecting any daemon sessions.
 pub struct SubscriptionHandle {
@@ -330,10 +396,33 @@ impl Drop for SubscriptionHandle {
     }
 }
 
+/// The requests that this thread has made, by their kind. The thread that
+/// draws the window must not wait for rustermd, and the tests look here. A
+/// release build keeps no list.
+pub fn requests_of_this_thread() -> Vec<String> {
+    REQUESTS.with_borrow(Clone::clone)
+}
+
+thread_local! {
+    static REQUESTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_request(request: &DaemonRequest) {
+    if cfg!(debug_assertions) {
+        let op = serde_json::to_value(request)
+            .ok()
+            .and_then(|value| Some(value.get("op")?.as_str()?.to_owned()));
+        REQUESTS.with_borrow_mut(|requests| requests.extend(op));
+    }
+}
+
 /// Thread-safe client connected to a `rustermd` PTY daemon over UDS.
 pub struct DaemonClient {
     socket_path: PathBuf,
-    conn: Mutex<RpcConn>,
+    /// Connections that no request uses now. Each request has one for itself,
+    /// so no thread waits for the answer to another.
+    idle: Mutex<Vec<RpcConn>>,
+    patient: (Mutex<usize>, Condvar),
     /// It was said in the log that this `rustermd` misses a request.
     unsupported_noted: AtomicBool,
     search_failure_noted: AtomicBool,
@@ -347,7 +436,8 @@ impl DaemonClient {
         let conn = RpcConn::connect(&socket_path)?;
         let client = Self {
             socket_path,
-            conn: Mutex::new(conn),
+            patient: Default::default(),
+            idle: Mutex::new(vec![conn]),
             unsupported_noted: AtomicBool::new(false),
             search_failure_noted: AtomicBool::new(false),
         };
@@ -366,10 +456,11 @@ impl DaemonClient {
     /// an upgraded CLI can still manage the previous daemon.
     pub fn connect_any_version(socket_path: impl AsRef<Path>) -> io::Result<Self> {
         let socket_path = socket_path.as_ref().to_path_buf();
-        let conn = Mutex::new(RpcConn::connect(&socket_path)?);
+        let conn = RpcConn::connect(&socket_path)?;
         Ok(Self {
             socket_path,
-            conn,
+            patient: Default::default(),
+            idle: Mutex::new(vec![conn]),
             unsupported_noted: AtomicBool::new(false),
             search_failure_noted: AtomicBool::new(false),
         })
@@ -437,31 +528,53 @@ impl DaemonClient {
     }
 
     fn request(&self, req: DaemonRequest) -> io::Result<DaemonResponse> {
-        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        match conn.call(&req) {
-            Ok(resp) => Ok(resp),
-            Err(first_err) => {
-                // Retry once on transient broken-pipe / reconnect, except for what
-                // may have arrived the first time: Shutdown, a line for the shell
-                // and a pipeline action. A greeting is not repeated either:
-                // the window tries the whole connection again itself.
-                if matches!(
-                    req,
-                    DaemonRequest::Hello { .. }
-                        | DaemonRequest::Shutdown
-                        | DaemonRequest::TypeAtPrompt { .. }
-                        | DaemonRequest::Pipeline { .. }
-                ) {
-                    return Err(first_err);
-                }
-                if let Ok(mut fresh) = RpcConn::connect(&self.socket_path) {
-                    let result = fresh.call(&req);
-                    *conn = fresh;
-                    result
-                } else {
-                    Err(first_err)
-                }
-            }
+        note_request(&req);
+        let idle = self.idle().pop();
+        let first = match idle {
+            Some(conn) => self.call_on(conn, &req),
+            None => RpcConn::connect(&self.socket_path).and_then(|conn| self.call_on(conn, &req)),
+        };
+        let first_err = match first {
+            Ok(resp) => return Ok(resp),
+            Err(err) => err,
+        };
+        // The others are as old as the one that failed.
+        self.idle().clear();
+        // Retry once on transient broken-pipe / reconnect, except for what
+        // may have arrived the first time: Shutdown, a line for the shell
+        // and a pipeline action. A greeting is not repeated either:
+        // the window tries the whole connection again itself.
+        if matches!(
+            req,
+            DaemonRequest::Hello { .. }
+                | DaemonRequest::Shutdown
+                | DaemonRequest::TypeAtPrompt { .. }
+                | DaemonRequest::Pipeline { .. }
+        ) {
+            return Err(first_err);
+        }
+        match RpcConn::connect(&self.socket_path) {
+            Ok(fresh) => self.call_on(fresh, &req),
+            Err(_) => Err(first_err),
+        }
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<RpcConn>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks on `conn` and keeps it for the next request. One that failed is
+    /// closed: a late answer on it could be taken for the next one.
+    fn call_on(&self, mut conn: RpcConn, req: &DaemonRequest) -> io::Result<DaemonResponse> {
+        let resp = conn.call(req)?;
+        self.keep(conn);
+        Ok(resp)
+    }
+
+    fn keep(&self, conn: RpcConn) {
+        let mut idle = self.idle();
+        if idle.len() < IDLE_CONNECTIONS {
+            idle.push(conn);
         }
     }
 
@@ -544,6 +657,18 @@ impl DaemonClient {
         expect_ok(self.request(DaemonRequest::SaveLayout { layout })?)
     }
 
+    /// Sends a value that replaces the one before, and waits however long it
+    /// takes: with an end, an old value could still arrive after a newer one.
+    pub(crate) fn tell(&self, value: &DaemonRequest) -> io::Result<()> {
+        let ask = || self.ask_patiently(value, &mut |_| false).map(|_| ());
+        match ask() {
+            // The connection has ended at the other side too, so what
+            // rustermd got of it is carried out by now.
+            Err(error) if crate::window_transport::daemon_gone(&error) => ask(),
+            told => told,
+        }
+    }
+
     pub fn spawn_session(&self, request: SpawnSessionRequest) -> io::Result<SessionInfo> {
         match self.request(DaemonRequest::SpawnSession { request })? {
             DaemonResponse::SessionSpawned { session } => Ok(session),
@@ -556,10 +681,54 @@ impl DaemonClient {
     }
 
     pub fn write_user(&self, id: SessionId, bytes: &[u8]) -> io::Result<()> {
-        expect_ok(self.request(DaemonRequest::WriteUser {
+        expect_ok(self.request(Self::write_request(id, bytes))?)
+    }
+
+    pub(crate) fn write_request(id: SessionId, bytes: &[u8]) -> DaemonRequest {
+        DaemonRequest::WriteUser {
             id,
             bytes_b64: BASE64.encode(bytes),
-        })?)
+        }
+    }
+
+    /// Asks once and waits however long it takes, until `stop` says so. That
+    /// hears whether the request is sent. It is not sent again, whatever happens. At most [`PATIENT`] of these are
+    /// on their way: each has a connection, and the app may have few files.
+    pub(crate) fn ask_patiently(
+        &self,
+        req: &DaemonRequest,
+        stop: &mut dyn FnMut(bool) -> bool,
+    ) -> io::Result<DaemonResponse> {
+        note_request(req);
+        let _turn = self.turn(stop)?;
+        let idle = self.idle().pop();
+        let mut conn = match idle {
+            Some(conn) => conn,
+            None => RpcConn::connect(&self.socket_path)?,
+        };
+        let resp = conn.call_patiently(req, stop)?;
+        self.keep(conn);
+        match resp {
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            resp => Ok(resp),
+        }
+    }
+
+    fn turn(&self, stop: &mut dyn FnMut(bool) -> bool) -> io::Result<Turn<'_>> {
+        let mut taken = self
+            .patient
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while *taken >= PATIENT {
+            if stop(false) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let wait = self.patient.1.wait_timeout(taken, LOOK_UP);
+            taken = wait.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        *taken += 1;
+        Ok(Turn(&self.patient))
     }
 
     pub fn send_control_input(&self, id: SessionId, text: &str, submit: bool) -> io::Result<()> {
@@ -813,6 +982,7 @@ impl DaemonClient {
     }
 
     fn send_shutdown(&self, only_answering: bool, sent: impl FnOnce()) -> io::Result<()> {
+        note_request(&DaemonRequest::Shutdown);
         // Asked first, because a rustermd that stops answers nothing. It has
         // its own connection, so a late answer cannot be taken for the ack.
         let status = RpcConn::connect(&self.socket_path)
@@ -856,6 +1026,20 @@ impl DaemonClient {
         &self,
         on_push: impl Fn(DaemonPush) + Send + 'static,
     ) -> io::Result<SubscriptionHandle> {
+        let mut subscription = self.open_subscription()?;
+        let stream = subscription.stream()?;
+        let handle = thread::Builder::new()
+            .name("rustermd-sub".into())
+            .spawn(move || {
+                subscription.hear(&on_push);
+            })?;
+        Ok(SubscriptionHandle {
+            stream,
+            thread: Some(handle),
+        })
+    }
+
+    pub(crate) fn open_subscription(&self) -> io::Result<Subscription> {
         let mut stream = crate::peer::connect(&self.socket_path)?;
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let mut payload = serde_json::to_vec(&DaemonRequest::Subscribe)
@@ -872,36 +1056,42 @@ impl DaemonClient {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         expect_ok(resp)?;
 
-        let handle = thread::Builder::new()
-            .name("rustermd-sub".into())
-            .spawn(move || {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            if let Ok(push) = serde_json::from_str::<DaemonPush>(trimmed) {
-                                let done = matches!(push, DaemonPush::Shutdown);
-                                on_push(push);
-                                if done {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })?;
+        Ok(Subscription { reader })
+    }
+}
 
-        Ok(SubscriptionHandle {
-            stream,
-            thread: Some(handle),
-        })
+/// The messages of `rustermd`, on a connection of their own.
+pub(crate) struct Subscription {
+    reader: BufReader<UnixStream>,
+}
+
+impl Subscription {
+    /// Its connection, to end it from another thread.
+    pub(crate) fn stream(&self) -> io::Result<UnixStream> {
+        self.reader.get_ref().try_clone()
+    }
+
+    /// Hands on each message until the connection ends. True when `rustermd`
+    /// said that it ends itself.
+    pub(crate) fn hear(&mut self, on_push: &dyn Fn(DaemonPush)) -> bool {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if !self
+                .reader
+                .read_line(&mut line)
+                .is_ok_and(|count| count > 0)
+            {
+                return false;
+            }
+            if let Ok(push) = serde_json::from_str::<DaemonPush>(line.trim()) {
+                let ends = matches!(push, DaemonPush::Shutdown);
+                on_push(push);
+                if ends {
+                    return true;
+                }
+            }
+        }
     }
 }
 
@@ -930,13 +1120,24 @@ fn expect_prompt(response: DaemonResponse) -> io::Result<Prompt> {
     }
 }
 
+/// A blank screen, for a tab that was never read. It has its cells: the window
+/// draws it like any other.
 fn empty_snapshot() -> Snapshot {
+    let size = Size {
+        columns: 80,
+        rows: 24,
+    };
+    let blank = Cell {
+        character: ' ',
+        extra: None,
+        foreground: Color::Default,
+        background: Color::Default,
+        flags: CellFlags::default(),
+    };
+    let count = usize::from(size.columns) * usize::from(size.rows);
     Snapshot {
-        size: Size {
-            columns: 80,
-            rows: 24,
-        },
-        cells: Vec::new().into(),
+        size,
+        cells: vec![blank; count].into(),
         cursor: None,
         cursor_cell: None,
         title: None,
@@ -1010,6 +1211,23 @@ impl DaemonSessionTransport {
         }
     }
 
+    /// A tab about which nothing is asked yet.
+    pub(crate) fn unread(client: Arc<DaemonClient>, id: SessionId, pid: Option<u32>) -> Self {
+        Self {
+            client,
+            id,
+            cached_snapshot: Mutex::new(Arc::new(empty_snapshot())),
+            cached_pid: Mutex::new(pid),
+            searches: Arc::default(),
+        }
+    }
+
+    /// The screen of the last [`SessionTransport::snapshot`].
+    pub(crate) fn last_screen(&self) -> Arc<Snapshot> {
+        let cached = self.cached_snapshot.lock();
+        Arc::clone(&cached.unwrap_or_else(PoisonError::into_inner))
+    }
+
     pub fn session_id(&self) -> SessionId {
         self.id
     }
@@ -1068,6 +1286,10 @@ impl SessionTransport for DaemonSessionTransport {
         self.client
             .text_between(self.id, start, end)
             .unwrap_or_default()
+    }
+
+    fn copy_between(&self, start: Position, end: Position, done: CopyDone) {
+        done(self.client.text_between(self.id, start, end).ok());
     }
 
     fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
@@ -1135,50 +1357,138 @@ impl SessionTransport for DaemonSessionTransport {
         self.client.clear_scrollback(self.id).unwrap_or(false)
     }
 
+    fn follow_match(&self, query: &str, found: SearchMatch, done: FollowDone) {
+        done(self.scroll_to_match(query, found));
+    }
+
+    fn clear_later(&self, done: ClearDone) {
+        done(self.clear_scrollback());
+    }
+
+    fn write_checked(&self, _size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        let screen = Arc::new(self.client.snapshot(self.id)?);
+        let state = self.client.program_status(self.id)?;
+        let scrolled = screen.scroll_offset > 0;
+        let steps = make(&Now {
+            screen,
+            exit: state.exit,
+            status: state.status,
+            typed: state.user_input_seq,
+        });
+        let typed = !steps.is_empty();
+        let written = steps.into_iter().try_for_each(|(pause, bytes)| {
+            thread::sleep(pause);
+            self.write_user(&bytes)
+        });
+        if typed && scrolled {
+            self.scroll_to_bottom();
+        }
+        done(typed && written.is_ok());
+        written
+    }
+
+    fn hold_input(&self, until: Hold) {
+        until(&|| false);
+    }
+
+    fn drop_input(&self) {}
+
+    fn flush(&self, _end: Instant) -> bool {
+        true
+    }
+
     /// Rebuilds the line from the screen that is shown, so a `rustermd` that
     /// is already running needs no new request. `None` for a line that is
     /// not in view.
     fn logical_line(&self, line: usize) -> Option<LogicalLine> {
-        let snapshot = Arc::clone(
-            &self
-                .cached_snapshot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        let top = snapshot.history.checked_sub(snapshot.scroll_offset)?;
-        let row = u16::try_from(line.checked_sub(top)?).ok()?;
-        if row >= snapshot.size.rows || snapshot.size.columns == 0 {
-            return None;
-        }
-        let mut first = row;
-        while first > 0 && snapshot.row_wrapped(first - 1) {
-            first -= 1;
-        }
-        let mut last = row;
-        while last + 1 < snapshot.size.rows && snapshot.row_wrapped(last) {
-            last += 1;
-        }
-        let mut logical = LogicalLine {
-            start_line: top + usize::from(first),
-            end_line: top + usize::from(last),
-            text: String::new(),
-            cells: Vec::new(),
-        };
-        if first == 0 && top > 0 {
-            let before = self.text_above(&snapshot, top)?;
-            push_unseen(&mut logical, &before, top - 1);
-        }
-        for row in first..=last {
-            push_row(&mut logical, &snapshot, row, top + usize::from(row));
-        }
-        let below = top + usize::from(snapshot.size.rows);
-        let total = snapshot.history + usize::from(snapshot.size.rows);
-        if snapshot.row_wrapped(last) && below < total {
-            let after = self.text_below(&snapshot, below, total)?;
-            push_unseen(&mut logical, &after, below);
-        }
-        Some(logical)
+        let snapshot = self.last_screen();
+        line_with(
+            &snapshot,
+            line,
+            |top| self.text_above(&snapshot, top),
+            |below, total| self.text_below(&snapshot, below, total),
+        )
     }
+
+    fn set_shown(&self, _shown: bool) {}
+
+    fn sync_state(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn is_current(&self) -> bool {
+        true
+    }
+}
+
+/// The line of a screen, as [`SessionTransport::logical_line`]. The rows of it
+/// that are outside the view come with the screen.
+pub(crate) fn line_in(snapshot: &Snapshot, line: usize) -> Option<LogicalLine> {
+    let columns = usize::from(snapshot.size.columns).max(1);
+    let text = |rows: &mut dyn Iterator<Item = &[Cell]>| {
+        let mut text = String::new();
+        for cell in rows.flatten().filter(|cell| cell.character != '\0') {
+            text.push(cell.character);
+            text.push_str(cell.extra.as_deref().unwrap_or_default());
+        }
+        text
+    };
+    let wraps = |row: &&[Cell]| {
+        row.last()
+            .is_some_and(|cell| cell.flags.contains(CellFlags::WRAPLINE))
+    };
+    line_with(
+        snapshot,
+        line,
+        |_| (!snapshot.above_cut).then(|| text(&mut snapshot.above.chunks(columns))),
+        |_, _| {
+            let rows = || snapshot.below.chunks(columns);
+            // The rest of the line, and not the row after it.
+            let count = rows().take_while(wraps).count() + 1;
+            Some(text(&mut rows().take(count)).trim_end().to_owned())
+        },
+    )
+}
+
+/// `above` gets the top line of the view, and `below` the first line under it
+/// and the number of all lines.
+fn line_with(
+    snapshot: &Snapshot,
+    line: usize,
+    above: impl Fn(usize) -> Option<String>,
+    below_view: impl Fn(usize, usize) -> Option<String>,
+) -> Option<LogicalLine> {
+    let top = snapshot.history.checked_sub(snapshot.scroll_offset)?;
+    let row = u16::try_from(line.checked_sub(top)?).ok()?;
+    if row >= snapshot.size.rows || snapshot.size.columns == 0 {
+        return None;
+    }
+    let mut first = row;
+    while first > 0 && snapshot.row_wrapped(first - 1) {
+        first -= 1;
+    }
+    let mut last = row;
+    while last + 1 < snapshot.size.rows && snapshot.row_wrapped(last) {
+        last += 1;
+    }
+    let mut logical = LogicalLine {
+        start_line: top + usize::from(first),
+        end_line: top + usize::from(last),
+        text: String::new(),
+        cells: Vec::new(),
+    };
+    if first == 0 && top > 0 {
+        push_unseen(&mut logical, &above(top)?, top - 1);
+    }
+    for row in first..=last {
+        push_row(&mut logical, snapshot, row, top + usize::from(row));
+    }
+    let below = top + usize::from(snapshot.size.rows);
+    let total = snapshot.history + usize::from(snapshot.size.rows);
+    if snapshot.row_wrapped(last) && below < total {
+        push_unseen(&mut logical, &below_view(below, total)?, below);
+    }
+    Some(logical)
 }
 
 /// The most rows of one wrapped line that are read outside the view.
