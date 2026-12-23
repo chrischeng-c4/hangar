@@ -18,6 +18,8 @@ pub(crate) trait Tab {
     fn now(&self) -> Instant;
     /// The keys that went through this window did not end with Enter.
     fn half_written(&self) -> bool;
+    /// The shell shows an empty prompt, so the reported program has ended.
+    fn at_prompt(&mut self) -> bool;
     fn to_bottom(&mut self);
 }
 
@@ -36,6 +38,8 @@ pub(crate) enum Draft {
     None,
     Restored,
     Stashed,
+    /// Something covers the box.
+    Unknown,
 }
 
 /// Why a message was not sent.
@@ -106,6 +110,7 @@ mod tests {
         /// Instead of the stand-in: a program that draws this.
         screen: Option<String>,
         broken: bool,
+        prompt: bool,
     }
 
     impl Model {
@@ -119,6 +124,7 @@ mod tests {
                 other_after: None,
                 screen: None,
                 broken: false,
+                prompt: false,
             }
         }
 
@@ -182,6 +188,10 @@ mod tests {
 
         fn half_written(&self) -> bool {
             self.half
+        }
+
+        fn at_prompt(&mut self) -> bool {
+            self.prompt
         }
 
         fn to_bottom(&mut self) {}
@@ -410,6 +420,29 @@ mod tests {
         tab.half = true;
         assert_eq!(tab.send("ho hi"), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"ho hi"[..], b"\r"]);
+    }
+
+    /// Its last report can still be there.
+    #[test]
+    fn a_shell_after_an_agent_has_ended_gets_its_text() {
+        for app in ["claude-code", "codex"] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.screen = Some(format!("\x1b]7501;app={app}:state=done\x07$ "));
+            (tab.prompt, tab.half) = (true, true);
+            assert_eq!(tab.send("ls"), Answer::Sent(Draft::None));
+            assert_eq!(tab.writes, [&b"ls"[..], b"\r"]);
+        }
+    }
+
+    /// A pasted `/help` opens a page in the place of the box.
+    #[test]
+    fn a_box_that_is_gone_after_the_enter_is_said() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.asks_after_enter = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("/help"), Answer::Sent(Draft::Unknown));
+        assert_eq!(tab.claude.sent, ["/help"]);
+        assert_eq!(tab.claude.stash_keys, 1);
     }
 
     /// The rest of a command has to fit into 15 s with the wait.

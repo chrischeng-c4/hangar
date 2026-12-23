@@ -33,6 +33,8 @@ pub struct FakeClaude {
     pub ignores_enter: bool,
     /// A question comes up when a text was pasted.
     pub asks_after_paste: bool,
+    /// A question comes up when a text was submitted.
+    pub asks_after_enter: bool,
     /// How often `Ctrl+S` was pressed.
     pub stash_keys: usize,
     pastes: Vec<(String, String)>,
@@ -57,6 +59,7 @@ impl Default for FakeClaude {
             ignores_paste: false,
             ignores_enter: false,
             asks_after_paste: false,
+            asks_after_enter: false,
             stash_keys: 0,
             pastes: Vec::new(),
         }
@@ -141,6 +144,7 @@ impl FakeClaude {
             '\r' if self.text.is_empty() || self.ignores_enter => {}
             '\r' => {
                 self.sent.push(self.draft());
+                self.question = self.asks_after_enter;
                 (self.text, self.shell) = (String::new(), false);
                 if !self.keeps_stash {
                     if let Some((text, shell)) = self.stash.take() {

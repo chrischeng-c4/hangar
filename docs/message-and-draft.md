@@ -14,6 +14,8 @@ Issue [#238](https://github.com/chrischeng-c4/rusterm/issues/238). `msg send` an
 | Another program that reports its state (Codex, Antigravity) | Types as before when it does not wait for an answer, and the last key that went through this window was Enter or there was none. Otherwise it does not type |
 | A program that reports nothing, such as a shell | Types as before. A half written command line is not protected |
 
+The report of a program can stay after the program has ended. So when there is no box, or for another agent, Rusterm asks `rustermd` whether the shell shows an empty prompt. If it does, the tab is a shell.
+
 These rules hold for `msg send`, for `tab send` with a text and Enter, and for the MCP tools of both. `tab send --no-enter` and `tab send` with an empty text type exactly what they are told, on purpose.
 
 **Auto-Ask** runs in `rustermd` and not in the queue of the window. It types only into an empty box and never presses `Ctrl+S`: with a draft in the box the user is writing already. It works like this only after `rustermd` was updated.
@@ -25,7 +27,7 @@ The screen is the only sign. `src/input_box.rs` reads the cells with their colou
 - **The box.** Its lower edge is the lowest row that is `─` over the full width. Its upper edge is the next row above that ends with `─` in the same colour; it can carry the name of the session (`──── name ─`) or `↑ 14 more` for a tall draft. The first row between them starts with `❯`, or with `!` in shell mode. Only a draft that is taller than the box has neither. The cursor is in the box. When any of this is missing, there is no box.
 - **Empty.** Everything after the sign is blank or dim, and the cursor is right behind the sign. The placeholder (`Try "…"`) is dim, a draft is not.
 - **Draft.** Everything else in a box: text, several lines, `[Pasted text #1 +11 lines]`, a shell command, an open `/` menu, or only blanks.
-- **Stash.** The row above the box ends with `draft stashed`. Claude Code shortens the other hints in a narrow window and keeps this one whole, down to 24 columns.
+- **Stash.** The row above the box ends with `draft stashed`. Claude Code shortens the other hints in a narrow window and keeps this one whole, down to 24 columns. A box in the top row of the window has no row above it, so it counts as not readable.
 
 The box looks the same while Claude works. With vim mode in normal mode it looks as without vim mode, and typed letters would be commands there. A bracketed paste is inserted as text in both modes, and a pasted `/help` or `!ls` still works as a command. So a message to Claude Code is always pasted.
 
@@ -47,7 +49,7 @@ When a rule says "does not type" and the state can change by itself, the item le
 
 The sender gets one of two answers when it is over:
 
-- **Sent.** The message was in the box, and left it after the Enter. When the draft did not come back, the answer says that it is stashed.
+- **Sent.** The message was in the box, and left it after the Enter. `draft` says what became of a draft: `restored`, `stashed` when it did not come back, or `unknown` when a menu or a question covers the box.
 - **Not sent**, with the reason. `tab send` answers with an error, `msg send` with the status `failed` for this tab. `@all` works on all tabs at once and gives one result for each.
 
 A sender that goes away before the first key of its message was typed takes the message with it. Once Rusterm has begun, it finishes the item.
@@ -75,6 +77,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 - A question that appears between the last look and the Enter gets the Enter. That is some milliseconds. Keys of the user have the same risk.
 - For Codex and Antigravity Rusterm knows only the keys that went through this window. After a restart of the window it does not know of an older half written line.
 - The permission question itself was not looked at for this change. It is recognised by the state that Claude Code reports, and by the missing box; the `/model` choice was looked at and has no box and no cursor.
+- A shell that does not mark its prompt (OSC 133) cannot be told from Claude Code that has ended with a result nobody has looked at. The message is not sent then, until the user has looked at the tab and the shell shows a new prompt.
 - Two messages that wait for the same tab at the same time can arrive in either order.
 
 ## Tests

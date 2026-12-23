@@ -37,7 +37,8 @@ mod tests {
     }
 
     fn raw(screen: &str) -> Option<InputBox> {
-        read(&snapshot_from_vt(24, 8, screen.as_bytes()))
+        // The row above the box is where a stash is said.
+        read(&snapshot_from_vt(24, 8, format!("\r\n{screen}").as_bytes()))
     }
 
     fn found(content: Content, stashed: bool) -> Option<InputBox> {
@@ -57,8 +58,11 @@ mod tests {
         claude.stash = Some(("old".into(), false));
         assert_eq!(seen(&claude), found(Content::Empty, true));
         let edge = "─".repeat(24);
-        let bare = format!("{edge}\r\n❯\r\n{edge}\r\n  status\x1b[2;3H");
+        let bare = format!("{edge}\r\n❯\r\n{edge}\r\n  status\x1b[3;3H");
         assert_eq!(raw(&bare), found(Content::Empty, false));
+        // Without the row above it nobody knows of a stash.
+        let top = format!("{edge}\r\n❯\r\n{edge}\r\n  status\x1b[2;3H");
+        assert_eq!(read(&snapshot_from_vt(24, 8, top.as_bytes())), None);
     }
 
     #[test]
@@ -128,24 +132,24 @@ mod tests {
         let red = format!("\x1b[31m{edge}\x1b[m");
         for (what, screen) in [
             ("a shell", "$ ls\r\n$ ".to_owned()),
-            ("one edge", format!("❯ abc\r\n{edge}\x1b[1;6H")),
+            ("one edge", format!("❯ abc\r\n{edge}\x1b[2;6H")),
             (
                 "another color",
-                format!("{red}\r\n❯ abc\r\n{edge}\x1b[2;6H"),
+                format!("{red}\r\n❯ abc\r\n{edge}\x1b[3;6H"),
             ),
-            ("no sign", format!("{edge}\r\n  abc\r\n{edge}\x1b[2;6H")),
-            ("nothing inside", format!("{edge}\r\n{edge}\x1b[1;1H")),
+            ("no sign", format!("{edge}\r\n  abc\r\n{edge}\x1b[3;6H")),
+            ("nothing inside", format!("{edge}\r\n{edge}\x1b[2;1H")),
             (
                 "the cursor is somewhere else",
-                format!("{edge}\r\n❯ abc\r\n{edge}\r\n$ \x1b[4;3H"),
+                format!("{edge}\r\n❯ abc\r\n{edge}\r\n$ \x1b[5;3H"),
             ),
             (
                 "no cursor",
-                format!("{edge}\r\n❯ abc\r\n{edge}\x1b[2;6H\x1b[?25l"),
+                format!("{edge}\r\n❯ abc\r\n{edge}\x1b[3;6H\x1b[?25l"),
             ),
             (
                 "a short edge",
-                format!("{edge}\r\n❯ abc\r\n{}\x1b[2;6H", "─".repeat(20)),
+                format!("{edge}\r\n❯ abc\r\n{}\x1b[3;6H", "─".repeat(20)),
             ),
         ] {
             assert_eq!(raw(&screen), None, "{what}");
