@@ -43,6 +43,8 @@ use crate::{
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
+/// The width of the sidebar without the space at its sides.
+pub(crate) const SIDEBAR_CONTENT: f32 = SIDEBAR_WIDTH - 2. * 12.;
 const TOP_BAR_HEIGHT: f32 = 48.;
 const TAB_BAR_HEIGHT: f32 = 40.;
 const TAB_HEIGHT: f32 = 36.;
@@ -501,6 +503,7 @@ fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let input = View::new(
         Node::new(Role::TextInput, "Filter workspaces")
             .id("workspace-filter")
+            .shrink_to_fit_width()
             .text(app.filter.as_str())
             .styled(
                 type_style(13., ON_SURFACE, UI_FONT_FAMILY)
@@ -519,8 +522,7 @@ fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     })
     .text_input_placeholder("Filter workspaces", ON_SURFACE_VARIANT)
     .center_single_line_text();
-    let search = group(
-        "",
+    let search = Node::new(Role::Group, "").shrink_to_fit_width().styled(
         Style::row()
             .grow(1.)
             .height(Length::Px(36.))
@@ -529,13 +531,13 @@ fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
             .align(Align::Center)
             .background(SURFACE_HIGH)
             .clip(true),
-        [
-            pad(4.),
-            symbol("filter-symbol", MaterialSymbol::Search, ON_SURFACE_VARIANT),
-            input,
-            pad(4.),
-        ],
     );
+    let search = View::new(search).children([
+        pad(4.),
+        symbol("filter-symbol", MaterialSymbol::Search, ON_SURFACE_VARIANT),
+        input,
+        pad(4.),
+    ]);
 
     let sort_btn = icon_button_colored(
         "workspace-sort",
@@ -663,7 +665,11 @@ fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         rows.push(pipelines);
     }
     rows.extend([settings_btn, gap(8.)]);
-    let column = group("", Style::column().grow(1.).clip(true), rows);
+    // Without the shrink, one row that is too wide would widen all of them.
+    let column = Node::new(Role::Group, "")
+        .shrink_to_fit_width()
+        .styled(Style::column().grow(1.).clip(true));
+    let column = View::new(column).children(rows);
     View::new(
         Node::new(Role::Navigation, "Workspaces")
             .id("sidebar")
@@ -690,6 +696,14 @@ fn pinned_workspaces_divider() -> V {
     )
 }
 
+/// The states that a workspace row counts, in its order.
+const STATES: [Status; 4] = [
+    Status::Failed,
+    Status::Waiting,
+    Status::Running,
+    Status::Done,
+];
+
 fn workspace_row(
     compact: bool,
     index: usize,
@@ -703,78 +717,79 @@ fn workspace_row(
     } else {
         (ON_SURFACE, ON_SURFACE_VARIANT)
     };
-    let title_row = if workspace.pinned {
-        let pin_color = if selected {
+    let sessions = workspace.sessions.len();
+    // What the row has beside the names: the space at its ends and the gaps,
+    // then the numbers, which are always complete. A digit is less than 7px.
+    let digits = |count: usize| 7. * count.to_string().len() as f32;
+    let counts = STATES
+        .map(|status| workspace.count(status))
+        .into_iter()
+        .filter(|count| *count > 0);
+    let taken = counts
+        .map(|count| 16. + digits(count))
+        .reduce(|sum, one| sum + 8. + one)
+        .unwrap_or(20.);
+    let mut room = SIDEBAR_CONTENT - 2. * 8. - 3. * 8. - taken;
+    if compact {
+        room -= digits(sessions) + 6.;
+    }
+    let pin = workspace.pinned.then(|| {
+        let color = if selected {
             ON_SECONDARY_CONTAINER
         } else {
             PRIMARY
         };
-        inline(
-            4.,
-            [
-                symbol(
-                    &format!("workspace-{index}-pin"),
-                    MaterialSymbol::Bookmark,
-                    pin_color,
-                ),
-                medium(&workspace.name, 13., name_color),
-            ],
-        )
-    } else {
-        medium(&workspace.name, 13., name_color)
+        let id = format!("workspace-{index}-pin");
+        symbol(&id, MaterialSymbol::Bookmark, color)
+    });
+    let name_room = room - if pin.is_some() { 16. + 4. } else { 0. };
+    let name = medium(
+        &inspector::fitted(&workspace.name, name_room, 13.),
+        13.,
+        name_color,
+    );
+    let title_row = match pin {
+        Some(pin) => inline(4., [pin, name]),
+        None => name,
     };
-    let names = if compact {
-        View::new(
-            Node::new(Role::Group, &workspace.name)
-                .shrink_to_fit_width()
-                .styled(Style::row().grow(1.).align(Align::Center).clip(true)),
-        )
-        .children([title_row])
+    let (label, style, lines) = if compact {
+        let style = Style::row().align(Align::Center);
+        (workspace.name.as_str(), style, vec![title_row])
     } else {
-        group(
-            "",
-            Style::column().grow(1.).justify(Align::Center).clip(true),
-            [
-                title_row,
-                text(&sessions_label(workspace.sessions.len()), 11., count_color),
-            ],
-        )
+        let count = inspector::fitted(&sessions_label(sessions), room, 11.);
+        let lines = vec![title_row, text(&count, 11., count_color)];
+        ("", Style::column().justify(Align::Center), lines)
     };
-    let counters: Vec<V> = [
-        Status::Failed,
-        Status::Waiting,
-        Status::Running,
-        Status::Done,
-    ]
-    .into_iter()
-    .filter_map(|status| {
-        let count = workspace.count(status);
-        let (art, color) = status_look(status);
-        let id = format!("workspace-{index}-{}", status.label());
-        (count > 0).then(|| {
-            inline(
-                0.,
-                [
-                    icon(&id, art, color),
-                    medium(&count.to_string(), 11., color),
-                ],
-            )
+    let names = View::new(
+        Node::new(Role::Group, label)
+            .shrink_to_fit_width()
+            .styled(style.grow(1.).clip(true)),
+    )
+    .children(lines);
+    let counters: Vec<V> = STATES
+        .into_iter()
+        .filter_map(|status| {
+            let count = workspace.count(status);
+            let (art, color) = status_look(status);
+            let id = format!("workspace-{index}-{}", status.label());
+            (count > 0).then(|| {
+                inline(
+                    0.,
+                    [
+                        icon(&id, art, color),
+                        medium(&count.to_string(), 11., color),
+                    ],
+                )
+            })
         })
-    })
-    .collect();
+        .collect();
     let summary = if counters.is_empty() {
         text("idle", 11., OUTLINE)
     } else {
         inline(8., counters)
     };
     let summary = if compact {
-        inline(
-            6.,
-            [
-                mono(&workspace.sessions.len().to_string(), 11., count_color),
-                summary,
-            ],
-        )
+        inline(6., [mono(&sessions.to_string(), 11., count_color), summary])
     } else {
         summary
     };

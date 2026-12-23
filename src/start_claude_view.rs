@@ -11,7 +11,7 @@ use surface::{Align, Color, Edges, Length, Node, Role, Style};
 use surface_app::{CursorStyle, Key, KeyPress, View};
 use surface_material::MaterialSymbol;
 
-use crate::inspector::{fitted, path_end};
+use crate::inspector::{fitted, one_line, path_end};
 use crate::look::UI_FONT_FAMILY;
 use crate::look::{
     ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY, SECONDARY_CONTAINER,
@@ -287,16 +287,14 @@ fn start(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
         ui,
     );
     let command = line.unwrap_or_default();
+    // A column of the 11px mono font. One column stays for the ellipsis.
+    let columns = (CARD_INNER / 6.6) as usize - 1;
     let preview = V::new(
         Node::new(Role::Group, command.clone())
             .id("inspector-start-command")
             .styled(Style::row().clip(true)),
     )
-    .children([mono(
-        &fitted(&command, CARD_INNER - 24., 12.),
-        11.,
-        ON_SURFACE_VARIANT,
-    )]);
+    .children([mono(&one_line(&command, columns), 11., ON_SURFACE_VARIANT)]);
     let card = group(
         "",
         Style::column()
