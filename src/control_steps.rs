@@ -115,13 +115,12 @@ pub(crate) fn start_tab(
             let tab = &ws.sessions[t];
             binding.auth_source = tab.auth_source;
             // A plain shell in such a tab would lose its conversation.
-            let claude = tab.claude_session_id.is_some() || tab.waiting_claude_session_id.is_some();
-            Some((!claude).then(|| (tab.path.clone(), ws.name.clone(), binding)))
+            Some(match tab.has_conversation() {
+                true => Err(crate::not_started(tab)),
+                false => Ok((tab.path.clone(), ws.name.clone(), binding)),
+            })
         })
-        .ok_or_else(gone)?
-        .ok_or_else(|| {
-            format!("the Claude conversation of the tab {tab_id} is not running; show the tab to resume it")
-        })?;
+        .ok_or_else(gone)??;
     let start = sessions.begin_start(&tab_id, &workspace, visible, &binding)?;
     Ok(Reply::Then(Box::new(move |call| {
         call.note(STARTING.to_owned());
@@ -151,7 +150,16 @@ fn put_shell(
     let session = sessions.finish_start(started)?;
     set_state.update(|h| {
         if let Some((w, t)) = crate::find_tab(h, tab_id) {
-            crate::apply_started_session(&mut h.workspaces[w].sessions[t], session);
+            let shown = h.selected == w && h.workspaces[w].selected == t;
+            let tab = &mut h.workspaces[w].sessions[t];
+            crate::apply_started_session(tab, session);
+            // The tab was shown on the way, and its own shell comes later. That
+            // one is closed when it finds this one.
+            if tab.starting.take().is_some() {
+                if let Some(live) = tab.live.and_then(|id| sessions.live(id)) {
+                    live.set_visible(shown && !sessions.background_request.get());
+                }
+            }
         }
     });
     let (global, map) = state.with(crate::Rusterm::auto_nudge_sync_payload);

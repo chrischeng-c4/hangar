@@ -13,10 +13,14 @@ use crate::discover::{self, Discovery};
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::sessions::Sessions;
-use crate::{new_session, show, Rusterm, Shared, Ui, WorkspaceId};
+use crate::{new_session, open_paths, show, tabs_in};
+use crate::{OpenPath, Rusterm, Shared, Ui, WorkspaceId};
 
-/// The tabs of a workspace with a shell, and their folders.
-type Open = Vec<(SessionId, PathBuf)>;
+/// The tabs of a workspace that run or resume when they are shown, and their
+/// folders.
+type Open = Vec<OpenPath>;
+/// A tab: its number, or the id of a saved Claude tab that has not started.
+type TabKey = Result<SessionId, String>;
 
 /// What the folder of a workspace is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +43,7 @@ pub(crate) struct Row {
     pub(crate) open: bool,
     pub(crate) path: PathBuf,
     /// The tab that is shown instead of a new one.
-    pub(crate) existing: Option<SessionId>,
+    pub(crate) existing: Option<TabKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,23 +170,10 @@ fn arrived((state, set_state): Shared, sessions: &Rc<Sessions>, found: Found) {
     if again {
         let open = state.with(|h| {
             let ws = h.workspaces.iter().find(|ws| ws.id == workspace);
-            ws.map(|ws| open_tabs(ws, Some(sessions)))
+            ws.map(|ws| open_paths(ws, Some(sessions)))
         });
         look(sessions, workspace, root, open.unwrap_or_default());
     }
-}
-
-fn open_tabs(workspace: &crate::Workspace, sessions: Option<&Sessions>) -> Open {
-    let tabs = workspace.sessions.iter();
-    tabs.filter_map(|tab| {
-        let id = tab.live?;
-        let live = sessions.and_then(|sessions| sessions.live(id));
-        let path = live
-            .map(|live| live.folder())
-            .or_else(|| tab.path.clone())?;
-        Some((id, path))
-    })
-    .collect()
 }
 
 fn context(
@@ -196,7 +187,7 @@ fn context(
         .clone()
         .or_else(home)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-    Some((ws.id, ws.name.clone(), root, open_tabs(ws, sessions)))
+    Some((ws.id, ws.name.clone(), root, open_paths(ws, sessions)))
 }
 
 impl QuickTabPicker {
@@ -277,21 +268,19 @@ impl QuickTabPicker {
     }
 }
 
-fn entry(label: String, icon: Icon, path: &Path, open: &[SessionId]) -> Row {
+/// `tabs`: the numbers and the ids of the tabs there. One that runs comes first.
+fn entry(label: String, icon: Icon, path: &Path, tabs: (&[SessionId], &[String])) -> Row {
+    let running = tabs.0.first().map(|number| Ok(*number));
+    let existing = running.or_else(|| tabs.1.first().map(|id| Err(id.clone())));
     Row {
         number: 0,
         label,
         icon,
         branch: None,
-        open: !open.is_empty(),
+        open: existing.is_some(),
         path: path.to_owned(),
-        existing: open.first().copied(),
+        existing,
     }
-}
-
-fn in_folder(open: &Open, folder: &Path) -> Vec<SessionId> {
-    let all = open.iter().filter(|(_, path)| path == folder);
-    all.map(|(id, _)| *id).collect()
 }
 
 /// The folder of the workspace and those of its tabs.
@@ -301,7 +290,8 @@ fn folders_of_tabs(root: &Path, open: &Open) -> Vec<Row> {
         if rows.iter().all(|row| row.path != path) {
             let label = path.file_name().unwrap_or(path.as_os_str());
             let label = label.to_string_lossy().into_owned();
-            rows.push(entry(label, Icon::Folder, path, &in_folder(open, path)));
+            let (live, ids) = tabs_in(open, |of| of == path);
+            rows.push(entry(label, Icon::Folder, path, (&live, &ids)));
         }
     }
     rows
@@ -309,7 +299,8 @@ fn folders_of_tabs(root: &Path, open: &Open) -> Vec<Row> {
 
 fn entries(kind: Kind, discovery: &Discovery, open: &Open, workspace: &str) -> Vec<Row> {
     let root = &discovery.root;
-    let in_root = in_folder(open, root);
+    let (live, ids) = tabs_in(open, |path| path == root);
+    let in_root = (&live[..], &ids[..]);
     match kind {
         Kind::Repo => {
             let trees = discovery.worktrees.iter();
@@ -319,17 +310,18 @@ fn entries(kind: Kind, discovery: &Discovery, open: &Open, workspace: &str) -> V
                         true => (format!("Main checkout ({})", tree.name), Icon::Folder),
                         false => (tree.name.clone(), Icon::Worktree),
                     };
-                    let row = entry(label, icon, &tree.path, &tree.open_session_ids);
+                    let tabs = (&tree.open_session_ids[..], &tree.not_started_tab_ids[..]);
+                    let row = entry(label, icon, &tree.path, tabs);
                     let branch = tree.branch.clone();
                     Row { branch, ..row }
                 })
                 .collect()
         }
         Kind::Group => {
-            let first = entry(format!("Root ({workspace})"), Icon::Root, root, &in_root);
+            let first = entry(format!("Root ({workspace})"), Icon::Root, root, in_root);
             let repos = discovery.repos.iter().map(|repo| {
-                let open = &repo.open_session_ids;
-                let row = entry(repo.name.clone(), Icon::Folder, &repo.path, open);
+                let tabs = (&repo.open_session_ids[..], &repo.not_started_tab_ids[..]);
+                let row = entry(repo.name.clone(), Icon::Folder, &repo.path, tabs);
                 let branch = repo.branch.clone();
                 Row { branch, ..row }
             });
@@ -338,7 +330,7 @@ fn entries(kind: Kind, discovery: &Discovery, open: &Open, workspace: &str) -> V
         // The only entry opens a new tab also when there is one.
         Kind::Folder | Kind::Unknown => vec![Row {
             existing: None,
-            ..entry(root.display().to_string(), Icon::Folder, root, &in_root)
+            ..entry(root.display().to_string(), Icon::Folder, root, in_root)
         }],
     }
 }
@@ -382,14 +374,19 @@ pub(crate) fn close((_, set_state): Shared, ui: &Ui) {
 
 /// Shows the tab `existing`, or opens one in `target`, in the workspace of
 /// the picker.
-pub(crate) fn pick(shared: Shared, ui: &Ui, target: PathBuf, existing: Option<SessionId>) {
+pub(crate) fn pick(shared: Shared, ui: &Ui, target: PathBuf, existing: Option<&TabKey>) {
     let (state, set_state) = shared;
     let context = state.with(|rusterm| {
         let picker = rusterm.quick_tab_picker.as_ref()?;
         let mut all = rusterm.workspaces.iter();
         let place = all.position(|ws| ws.id == picker.workspace)?;
         let ws = &rusterm.workspaces[place];
-        let tab = existing.and_then(|id| ws.sessions.iter().position(|s| s.live == Some(id)));
+        let is_it = |tab: &crate::Session| match existing {
+            Some(Ok(number)) => tab.live == Some(*number),
+            Some(Err(id)) => tab.tab_id == *id,
+            None => false,
+        };
+        let tab = ws.sessions.iter().position(is_it);
         Some((place, ws.name.clone(), tab))
     });
     let Some((place, name, tab)) = context else {
@@ -492,6 +489,7 @@ mod tests {
             branch: None,
             is_main: *name == "main",
             open_session_ids: Vec::new(),
+            not_started_tab_ids: Vec::new(),
         };
         Found {
             workspace,
@@ -502,7 +500,7 @@ mod tests {
                 worktrees: trees.iter().map(tree).collect(),
                 repos: Vec::new(),
             },
-            open: vec![(7, "/real/main".into())],
+            open: vec![(Ok(7), "/real/main".into())],
         }
     }
 
@@ -515,12 +513,18 @@ mod tests {
     #[test]
     fn an_entry_keeps_its_number_and_a_number_is_used_once() {
         let id = WorkspaceId::next();
-        let open = vec![(7, "/link/main".into()), (8, "/real/b".into())];
+        let saved = "saved".to_owned();
+        let open = vec![
+            (Ok(7), "/link/main".into()),
+            (Err(saved.clone()), "/real/b".into()),
+        ];
         let root = PathBuf::from("/link/main");
         let mut picker = QuickTabPicker::new(id, "w".into(), root, None, open);
         assert_eq!(picker.kind, Kind::Unknown);
         assert_eq!(rows(&picker), [(0, "/link/main"), (1, "/real/b")]);
-        assert_eq!(picker.rows[0].existing, Some(7));
+        assert_eq!(picker.rows[0].existing, Some(Ok(7)));
+        // A saved Claude tab that has not started is a tab there too.
+        assert_eq!(picker.rows[1].existing, Some(Err(saved)));
 
         // The disk has another path for the same folder.
         picker.take(&found(id, "repo", &["main", "a", "b"]));
@@ -542,6 +546,7 @@ mod tests {
         picker.take(&found(id, "folder", &[]));
         assert_eq!(picker.kind, Kind::Folder);
         assert_eq!(rows(&picker), [(0, "/real/main")]);
-        assert_eq!((picker.rows[0].open, picker.rows[0].existing), (true, None));
+        let only = &picker.rows[0];
+        assert_eq!((only.open, &only.existing), (true, &None));
     }
 }

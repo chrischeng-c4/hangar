@@ -99,6 +99,8 @@ This queue also corrects three faults that `main` has today:
 
 **The start of a shell** is asked for once too, or a second shell would run without a tab. When the connection ends before the answer, the shell is looked up in the list of `rustermd` by the id of its tab, and only when it is not there the request is sent once more. When there is no answer in time, it is not sent again: the caller hears of an error, or goes on waiting when it is not the thread of the window. The list is asked once and may take 2 s. In `src/sessions.rs` the start has three steps: `prepare_spawn` and `attach_spawned` belong to the thread of the window, and the request between them to any thread.
 
+A tab that has no shell yet and is shown, or starts with the window, takes these steps on three threads (#217): the window prepares the request, a thread `tab-start` waits for `rustermd`, and the window attaches the answer to the tab with this tab id. It gives up only when the window ends. See [restart-window.md](restart-window.md).
+
 Two rare cases are left:
 
 - After the time limit of 10 s the list is asked once. A shell that `rustermd` starts later than that runs without a tab until the next window attaches it. When the tab was closed and opened again, or started again, meanwhile, there are two shells with one tab id, and the next window can take the late, unused one. So a caller that waits on a thread of its own does not give up while the window runs.
@@ -134,7 +136,7 @@ There are two pull requests:
 2. **Worker:** the folders, git, the look for a tab that can be used again, and the start of the shell. It waits for `rustermd` as long as the window runs.
 3. **Window:** the profile and the workspace by their ids, then the tab (`attach_spawned`). A line of `--cmd` goes into the queue of the tab, and the answer comes when it is written.
 
-A tab with a Claude conversation and no shell is never given a plain shell, or its conversation would be lost. It starts only in the way that resumes it (#217).
+A tab with a Claude conversation and no shell is never given a plain shell, or its conversation would be lost. It starts only in the way that resumes it (#217). `tab open --reuse` does the same when no other tab there runs: it answers at once, with the tab id and without a number, and refuses `--cmd`. A command that needs a running tab is refused with `has not started`.
 
 A workspace has an id for this. It is a number that is used once in a run. It is not saved, is another one after a restart, and never goes out over the control socket. The profile that is shown does not change between the steps.
 
@@ -156,7 +158,7 @@ The error after 15 s names what exists by then, the worktree and its branch or t
 
 ### The tab picker
 
-It opens at once, with its text field and what the window knows: the last result for this workspace, or the folders of its open tabs. A worker looks at the disk when a workspace is shown for the first time and each time the picker opens. An entry that is still there keeps its place, new ones come at the end, and one whose folder is gone leaves the list. The focus stays on its entry, and what was typed stays too. While the kind of the folder is not known, the text field is there; when the folder is no repository, it goes away. The path under the field comes from the result and not from the disk.
+It opens at once, with its text field and what the window knows: the last result for this workspace, or the folders of its tabs. A saved Claude tab that has not started counts as open there, and its entry shows that tab. A worker looks at the disk when a workspace is shown for the first time and each time the picker opens. An entry that is still there keeps its place, new ones come at the end, and one whose folder is gone leaves the list. The focus stays on its entry, and what was typed stays too. While the kind of the folder is not known, the text field is there; when the folder is no repository, it goes away. The path under the field comes from the result and not from the disk.
 
 While a worktree is made, a second Enter does nothing. Escape closes the picker, git goes on, and no tab opens after that.
 
@@ -192,6 +194,7 @@ These are the limits in the code, for a `rustermd` or a disk that does not answe
 - Telemetry: one background thread that sends in order. For open, gate and debug of one tab only the newest value counts; a reset is never left out and never moves before or behind another change.
 - Removing a profile: a worker asks, and the window removes the profile in a third step. It looks at the profile again then: a tab can have been opened. A second press does nothing meanwhile.
 - `kind` in the answers of the `workspace` commands is read by the worker of B1. The path in the workspace settings comes from the last look at the folder, as in the tab picker, and is missing until there is one.
+- `workspace update` with a new folder looks at that folder in the window. It needs the third step of B1 and comes when both are in.
 
 **B2b: the tabs.** The tab is there at once with `starting`, and `Sessions::start_off_thread` asks for its shell.
 
@@ -250,7 +253,7 @@ These are the limits in the code, for a `rustermd` or a disk that does not answe
 | `pipeline` (`CheckIdle`) | removing a profile | worker | 4 |
 | `shutdown` | Stop all | in the background already; a window without `rustermd` ends its own shells itself | – |
 | `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
-| `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
+| `spawn_session` for saved tabs | start of the window, and a saved tab that is shown | a thread for each tab (#217) | – |
 
 ## The layout and the Auto-Ask switches
 

@@ -349,10 +349,12 @@ pub(crate) fn close_workspace_confirm(
     let theme = theme();
     let active = workspace.active_count();
     let noun = if active == 1 { "session" } else { "sessions" };
-    let message = format!(
-        "Close workspace \"{}\" and stop {active} active {noun}?",
-        workspace.name
-    );
+    let name = &workspace.name;
+    let message = match active {
+        // Only tabs that have not started, and nothing stops.
+        0 => format!("Close workspace \"{name}\"?"),
+        _ => format!("Close workspace \"{name}\" and stop {active} active {noun}?"),
+    };
     let cancel = || {
         let ui = ui.clone();
         action(move || crate::cancel_close_workspace(state, &ui))
@@ -453,7 +455,7 @@ pub(crate) fn quick_tab_picker(
 
         let ui = ui.clone();
         let path = item.path.clone();
-        let existing = item.existing;
+        let existing = item.existing.clone();
         let row = Node::new(Role::Button, &label)
             .id(format!("quick-tab-row-{index}"))
             .styled(style);
@@ -461,7 +463,7 @@ pub(crate) fn quick_tab_picker(
             .children(children)
             .cursor(CursorStyle::Pointer)
             .on_press(action(move || {
-                crate::tab_picker::pick(state, &ui, path.clone(), existing)
+                crate::tab_picker::pick(state, &ui, path.clone(), existing.as_ref())
             }))
     });
 

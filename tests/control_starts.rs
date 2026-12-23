@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use rusterm::daemon_client::requests_of_this_thread;
 use serde_json::{json, Value};
 use support::folder::Folder;
-use support::slow_app::{command, prompt, App, Asked};
+use support::slow_app::{command, grid, prompt, App, Asked};
 use support::slow_daemon::Cut;
 use support::PATIENCE;
 use surface_platform::Clipboard;
@@ -141,23 +141,55 @@ fn closing_the_last_tab_does_not_wait_for_the_new_shell() {
     shells_become(&mut app, 1);
 }
 
-/// A tab that was kept from the last run has no shell until it is shown.
-#[test]
-fn a_command_for_a_tab_without_a_shell_does_not_wait() {
-    let folder = Folder::new();
+const KEPT: &str = "11111111-1111-4111-8111-111111111111";
+
+/// A window with one tab that runs, and a plain one that was kept from the
+/// last run: it has no shell until it is shown.
+fn with_a_kept_tab(tag: &str, folder: &Folder) -> App {
     let file = folder.0.join("workspaces.json");
-    let id = "11111111-1111-4111-8111-111111111111";
     let tab = |id: &str| json!({"folder": folder.0, "tab_id": id});
     let saved = json!({
         "version": 1, "selected": 0,
         "workspaces": [{"name": "home", "folder": null, "selected": 0,
-            "tabs": [tab("22222222-2222-4222-8222-222222222222"), tab(id)]}],
+            "tabs": [tab("22222222-2222-4222-8222-222222222222"), tab(KEPT)]}],
     });
     fs::write(&file, saved.to_string()).unwrap();
-    let mut app = App::keeping("no-shell", Clipboard::memory(), Some(file), |_| {});
+    let mut app = App::keeping(tag, Clipboard::memory(), Some(file), |_| {});
     app.settle();
     assert_eq!(shells(&app), 1);
     app.daemon.hold(&["spawn_session"], LATE);
+    app
+}
+
+#[test]
+fn a_tab_that_is_shown_while_a_command_starts_it_gets_one_shell() {
+    let folder = Folder::new();
+    let mut app = with_a_kept_tab("shown-too", &folder);
+    let before = app.daemon.asked("spawn_session", None);
+    let asked = app.begin("tab.send", json!({"session_id": KEPT, "text": "one"}));
+    asked_for_a_shell(&mut app, before);
+    let runtime = app.harness.runtime_mut();
+    runtime.activate("session-1").expect("a press");
+    app.harness.draw();
+    window_goes_on(&mut app);
+    let number = app.end(&asked).expect("sent")["session_id"].clone();
+    shells_become(&mut app, 2);
+    let list = app.ask("tab.list");
+    assert_eq!(list["tabs"][1]["session_id"], number);
+    assert_eq!(list["tabs"][1]["active"], true);
+    let number = number.as_u64().unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while !grid(&app.harness, number).contains("got-one") {
+        assert!(Instant::now() < deadline, "{}", tail(&app, number));
+        app.serve(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_command_for_a_tab_without_a_shell_does_not_wait() {
+    let folder = Folder::new();
+    let id = KEPT;
+    let mut app = with_a_kept_tab("no-shell", &folder);
     let ask =
         |app: &App, text: &str| app.begin("tab.send", json!({"session_id": id, "text": text}));
     let before = app.daemon.asked("spawn_session", None);

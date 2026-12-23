@@ -457,7 +457,7 @@ fn cli_usage_error_exit_codes() {
         &["rusterm", "tab"],
         &["rusterm", "tab", "bogus"],
         &["rusterm", "tab", "focus"],
-        &["rusterm", "tab", "focus", "not-a-number"],
+        &["rusterm", "tab", "focus", "7.5"],
         &["rusterm", "tab", "move", "1"],
         &["rusterm", "tab", "move", "1", "--left", "--right"],
         &["rusterm", "tab", "sort"],

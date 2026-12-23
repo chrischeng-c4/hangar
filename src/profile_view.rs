@@ -983,10 +983,7 @@ fn remove_profile(state: Shared, ui: &Ui) -> Action {
         let busy = state.0.with(|h| {
             h.profile.native()
                 || h.panel.busy.is_some()
-                || h.workspaces
-                    .iter()
-                    .flat_map(|w| &w.sessions)
-                    .any(|t| t.live.is_some() && t.exit.is_none())
+                || h.has_tabs_in_use()
                 || h.closed_tabs
                     .iter()
                     .filter_map(|t| t.session.live)

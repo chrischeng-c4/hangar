@@ -707,14 +707,6 @@ impl Live {
             .and_then(|info| info.name.clone())
     }
 
-    /// Writes raw bytes directly to the session's PTY input queue.
-    pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        self.transport.acknowledge_status();
-        self.transport
-            .write_user(bytes)
-            .map_err(|err| format!("failed to write to terminal: {err}"))
-    }
-
     /// Types a line and Enter for the app itself, whoever still waits for it.
     /// The answer says whether it was written.
     pub(crate) fn type_line(&self, line: &str) -> Result<Receiver<bool>, String> {
@@ -821,6 +813,13 @@ impl Live {
         if let Some(queue) = &*self.queue.borrow() {
             queue.focus(&self.ids.input);
         }
+    }
+
+    /// Whether the program has put anything on the screen.
+    pub(crate) fn has_written(&self) -> bool {
+        let screen = self.transport.snapshot();
+        screen.cursor_cell.is_some_and(|cell| cell != (0, 0))
+            || screen.cells.iter().any(|cell| cell.character != ' ')
     }
 
     pub fn grid_id(&self) -> &str {
