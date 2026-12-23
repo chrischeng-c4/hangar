@@ -24,6 +24,7 @@ use crate::daemon::{
 };
 use crate::daemon_client::DaemonClient;
 use crate::discover;
+use crate::later::{OnWindow, Waiting};
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest};
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
@@ -232,6 +233,42 @@ pub(crate) struct Sessions {
     claude_scan: Option<Arc<ScanLoop>>,
     /// The tabs of which nothing was known at their last sync.
     claude_unread: RefCell<HashSet<SessionId>>,
+    /// How a thread gets something done in the window.
+    way_back: RefCell<Option<Sender<OnWindow>>>,
+    /// What goes on when a tab has its shell, in the order it began to wait.
+    waiting: RefCell<Vec<(String, Waiting)>>,
+}
+
+/// What `rustermd` is going to be asked for the shell of a new tab. A thread
+/// can ask.
+pub(crate) struct Asker {
+    client: Arc<DaemonClient>,
+    window: Weak<()>,
+    request: SpawnSessionRequest,
+}
+
+impl Asker {
+    /// Waits for as long as the window is there. `folder` and `workspace` take
+    /// the place of what was not known when the request was made.
+    pub(crate) fn ask(
+        self,
+        folder: Option<&Path>,
+        workspace: Option<&str>,
+    ) -> Result<SessionInfo, String> {
+        let Self {
+            client,
+            window,
+            mut request,
+        } = self;
+        if let Some(folder) = folder {
+            request.options.cwd = folder.to_path_buf();
+        }
+        if let Some(workspace) = workspace {
+            workspace.clone_into(&mut request.workspace);
+        }
+        let shell = client.spawn_until(request, &mut || window.strong_count() == 0);
+        shell.map_err(|error| error.to_string())
+    }
 }
 
 impl Sessions {
@@ -436,6 +473,8 @@ impl Sessions {
             auto_nudge_notices,
             claude_scan,
             claude_unread: RefCell::default(),
+            way_back: RefCell::default(),
+            waiting: RefCell::default(),
         }
     }
 
@@ -901,18 +940,65 @@ impl Sessions {
         binding: &crate::profiles::Binding,
         tell: impl FnOnce(Result<SessionInfo, String>) + Send + 'static,
     ) -> Result<bool, String> {
-        let Some(daemon) = &self.daemon else {
+        let Some(asker) = self.asker_for(tab_id, folder, workspace, binding)? else {
             return Ok(false);
         };
-        let request = self.prepare_spawn(tab_id, folder, workspace, binding)?;
-        let (client, window) = (Arc::clone(&daemon.client), Arc::downgrade(&self.window));
         let worker = std::thread::Builder::new().name("tab-start".into());
-        let started = worker.spawn(move || {
-            let shell = client.spawn_until(request, &mut || window.strong_count() == 0);
-            tell(shell.map_err(|error| error.to_string()));
-        });
+        let started = worker.spawn(move || tell(asker.ask(None, None)));
         started.expect("a thread for the start of a tab");
         Ok(true)
+    }
+
+    /// The request for the shell of a tab. `None` without a `rustermd`.
+    pub(crate) fn asker(
+        &self,
+        tab_id: &str,
+        workspace: &str,
+        binding: &crate::profiles::Binding,
+    ) -> Result<Option<Asker>, String> {
+        self.asker_for(tab_id, None, workspace, binding)
+    }
+
+    fn asker_for(
+        &self,
+        tab_id: &str,
+        folder: Option<&Path>,
+        workspace: &str,
+        binding: &crate::profiles::Binding,
+    ) -> Result<Option<Asker>, String> {
+        let Some(daemon) = &self.daemon else {
+            return Ok(None);
+        };
+        Ok(Some(Asker {
+            client: Arc::clone(&daemon.client),
+            window: Arc::downgrade(&self.window),
+            request: self.prepare_spawn(tab_id, folder, workspace, binding)?,
+        }))
+    }
+
+    pub(crate) fn has_daemon(&self) -> bool {
+        self.daemon.is_some()
+    }
+
+    pub(crate) fn set_way_back(&self, back: Sender<OnWindow>) {
+        *self.way_back.borrow_mut() = Some(back);
+    }
+
+    /// `None` in a window of a unit test.
+    pub(crate) fn way_back(&self) -> Option<Sender<OnWindow>> {
+        self.way_back.borrow().clone()
+    }
+
+    pub(crate) fn when_it_has_a_shell(&self, tab_id: String, then: Waiting) {
+        self.waiting.borrow_mut().push((tab_id, then));
+    }
+
+    /// Takes what no longer waits for the tab that it names.
+    pub(crate) fn take_waiting(&self, waits: impl Fn(&str) -> bool) -> Vec<Waiting> {
+        let all = std::mem::take(&mut *self.waiting.borrow_mut());
+        let (still, ready): (Vec<_>, Vec<_>) = all.into_iter().partition(|(tab, _)| waits(tab));
+        *self.waiting.borrow_mut() = still;
+        ready.into_iter().map(|(_, then)| then).collect()
     }
 
     /// Closes a shell that arrived for no tab, unless somebody typed into it.
