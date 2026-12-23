@@ -35,9 +35,15 @@ jobs:
       # The devtools feature changes what is built, so check that form too.
       - run: cargo clippy --workspace --all-targets --features devtools --locked -- -D warnings
 
+  # Two parts at the same time (#260). One job for all tests came to its limit.
   test-workspace:
-    name: "test: workspace"
+    name: "test: workspace (${{ matrix.part }} of 2)"
     needs: [lint]
+    strategy:
+      # A failure in one part does not hide a failure in the other.
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     runs-on: macos-26
     timeout-minutes: 20
     steps:
@@ -47,9 +53,10 @@ jobs:
           toolchain: 1.99.1
       # Each job keeps its own cache (the default key). With one shared key the
       # lint job would save check-only output first, and this job would then
-      # compile every dependency on each run.
+      # compile every dependency on each run. The two parts share one cache: it
+      # holds only the dependencies, and both need the same.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo test --workspace --locked
+      - run: ./scripts/test-part.sh ${{ matrix.part }}
 
   gate:
     name: gate

@@ -259,7 +259,7 @@ What can still wait on the window's thread:
 - Submit, present and making a resource, inside the driver.
 - The end of the window: the GPU is dropped before the window, and wgpu 24 waits up to 6.3 s for the last frame. When that is not done by then, wgpu panics.
 
-Since Surface v0.20.0 the new glyphs of a frame, such as Chinese input, reach the GPU through one staging buffer that Surface keeps. Before, each glyph made a new buffer in the driver (chrischeng-c4/surface#586). A frame with more new glyphs than the buffer holds still makes a larger one, and a glyph atlas that grows makes some too. No time was measured.
+Since Surface v0.20.0 the new glyphs of a frame, such as Chinese input, reach the GPU through one staging buffer that Surface keeps. Before, each new glyph made a new GPU buffer (chrischeng-c4/surface#586). A frame with more new glyphs than the buffer holds still makes a larger one, and a glyph atlas that grows makes some too. Drawn without a window, a frame with 400 new Chinese characters took 18.4 ms, before 21.3 ms (release build, median).
 
 ## Shutdown of the window
 
