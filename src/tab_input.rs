@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonRequest, DaemonResponse};
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
+use crate::deliver::{half_written_after, try_now, Answer, Message, Tab};
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::terminal::{Prompt, SearchMatch, INPUT_LIMIT};
@@ -33,6 +34,9 @@ pub(crate) enum Change {
     /// Bytes of the user. Each stays a write of its own: a program tells a
     /// paste from an Enter by that.
     Write(Vec<u8>),
+    /// The same, but it does not make a half written line: a key while the
+    /// program waits for an answer, or the wheel.
+    Unmarked(Vec<u8>),
     Control {
         text: String,
         submit: bool,
@@ -55,6 +59,11 @@ pub(crate) enum Change {
         make: MakeSteps,
         done: SentDone,
     },
+    /// A message of another tab, for a program with an input box.
+    Message {
+        message: Message,
+        reply: SyncSender<Answer>,
+    },
     Hold(Hold),
 }
 
@@ -69,9 +78,10 @@ pub(crate) struct PromptLine {
 impl Change {
     fn bytes(&self) -> usize {
         match self {
-            Self::Write(bytes) => bytes.len(),
+            Self::Write(bytes) | Self::Unmarked(bytes) => bytes.len(),
             Self::Control { text, .. } => text.len(),
             Self::Checked { bytes, .. } => *bytes,
+            Self::Message { message, .. } => message.text.len(),
             _ => 0,
         }
     }
@@ -81,9 +91,11 @@ impl Change {
         matches!(
             self,
             Self::Write(_)
+                | Self::Unmarked(_)
                 | Self::Control { .. }
                 | Self::AtPrompt(_)
                 | Self::Checked { .. }
+                | Self::Message { .. }
                 | Self::Hold(_)
         )
     }
@@ -93,16 +105,20 @@ impl Change {
     fn moves(&self) -> bool {
         !matches!(
             self,
-            Self::Write(_) | Self::Control { .. } | Self::Acknowledge | Self::Hold(_)
+            Self::Write(_)
+                | Self::Unmarked(_)
+                | Self::Control { .. }
+                | Self::Acknowledge
+                | Self::Hold(_)
         )
     }
 
     /// How many writes of the user `rustermd` counts for it.
     fn writes(&self) -> u64 {
         match self {
-            Self::Write(bytes) => u64::from(!bytes.is_empty()),
+            Self::Write(bytes) | Self::Unmarked(bytes) => u64::from(!bytes.is_empty()),
             // Not known yet, and the tab may not count as untouched.
-            Self::Checked { .. } => 1,
+            Self::Checked { .. } | Self::Message { .. } => 1,
             _ => 0,
         }
     }
@@ -156,6 +172,8 @@ struct Shared {
     changed: Condvar,
     /// As `closed`, for a request that waits for its answer.
     stop: AtomicBool,
+    /// The user's last key was not an Enter.
+    half_written: AtomicBool,
     /// How often [`Queue::drop_input`] was called.
     drops: AtomicU64,
     heard: Arc<dyn Heard>,
@@ -171,6 +189,7 @@ impl Queue {
             waiting: Mutex::default(),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
+            half_written: AtomicBool::new(false),
             drops: AtomicU64::new(0),
             heard,
         }))
@@ -279,6 +298,13 @@ impl Queue {
                 .0;
         }
         true
+    }
+}
+
+#[cfg(test)]
+impl Queue {
+    pub(crate) fn half_written(&self) -> bool {
+        self.0.half_written.load(Ordering::Acquire)
     }
 }
 
@@ -397,10 +423,29 @@ impl Shared {
         let id = self.id;
         let sent = match change {
             Change::Write(bytes) => self.write(&bytes, course),
+            Change::Unmarked(bytes) => {
+                let half = self.half_written.load(Ordering::Acquire);
+                let sent = self.write(&bytes, course);
+                self.half_written.store(half, Ordering::Release);
+                sent
+            }
             Change::Checked { make, done, .. } => {
                 let typed = self.write_checked(make, course);
                 done(matches!(typed, Ok(true)));
                 typed.map(|_| ())
+            }
+            Change::Message { message, reply } => {
+                // The sender hears of a loss, so the log does not.
+                course.left = 0;
+                let mut tab = InTurn {
+                    shared: self,
+                    course,
+                    lost: Ok(()),
+                };
+                let answer = try_now(&mut tab, &message);
+                let lost = tab.lost;
+                let _ = reply.send(answer);
+                lost
             }
             Change::Hold(until) => {
                 until(&|| self.given_up(course));
@@ -450,6 +495,9 @@ impl Shared {
                 // An answer that was lost may mean that it was typed.
                 let refused = matches!(typed, Ok(prompt) if prompt != Prompt::Ready);
                 course.counted = None;
+                if matches!(typed, Ok(Prompt::Ready)) {
+                    self.half_written.store(false, Ordering::Release);
+                }
                 let _ = asked.reply.send(typed);
                 return (Ok(()), !refused);
             }
@@ -470,6 +518,19 @@ impl Shared {
     /// Looks at the tab, and types what `make` says of it at once. The count
     /// of the writes is asked last, so little can come in between.
     fn write_checked(&self, make: MakeSteps, course: &mut Course) -> io::Result<bool> {
+        let now = self.look(course)?;
+        let steps = make(&now);
+        if steps.is_empty() {
+            return Ok(false);
+        }
+        self.write_all(steps, course)?;
+        if now.screen.scroll_offset > 0 {
+            let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id: self.id });
+        }
+        Ok(true)
+    }
+
+    fn look(&self, course: &mut Course) -> io::Result<Now> {
         let odd = || io::Error::from(io::ErrorKind::InvalidData);
         let id = self.id;
         let DaemonResponse::Snapshot { snapshot } =
@@ -483,21 +544,12 @@ impl Shared {
             return Err(odd());
         };
         course.counted = Some(state.user_input_seq);
-        let scrolled = snapshot.scroll_offset > 0;
-        let steps = make(&Now {
+        Ok(Now {
             screen: Arc::new(snapshot),
             exit: state.exit,
             status: state.status,
             typed: state.user_input_seq,
-        });
-        if steps.is_empty() {
-            return Ok(false);
-        }
-        self.write_all(steps, course)?;
-        if scrolled {
-            let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id });
-        }
-        Ok(true)
+        })
     }
 
     /// Sleeps, but not in a tab that closes.
@@ -599,11 +651,62 @@ impl Shared {
                 }
             }
         }
+        if sent.is_ok() {
+            let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
+            self.half_written.store(half, Ordering::Release);
+        }
         course.counted = match (&sent, course.counted) {
             (Ok(()), Some(before)) => Some(before + u64::from(!bytes.is_empty())),
             _ => None,
         };
         sent
+    }
+}
+
+/// The tab while a message has its turn.
+struct InTurn<'a> {
+    shared: &'a Shared,
+    course: &'a mut Course,
+    /// The first write that failed. What waits behind it is dropped then.
+    lost: io::Result<()>,
+}
+
+impl Tab for InTurn<'_> {
+    fn look(&mut self) -> io::Result<Now> {
+        self.shared.look(self.course)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let sent = self.shared.write(bytes, self.course);
+        if let (Err(error), Ok(())) = (&sent, &self.lost) {
+            self.lost = Err(error.kind().into());
+        }
+        sent
+    }
+
+    fn pause(&mut self, pause: Duration) -> io::Result<()> {
+        self.shared.pause(pause, self.course)
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn half_written(&self) -> bool {
+        self.shared.half_written.load(Ordering::Acquire)
+    }
+
+    fn at_prompt(&mut self) -> bool {
+        let id = self.shared.id;
+        let asked = self
+            .shared
+            .answer(&DaemonRequest::PromptState { id }, self.course);
+        matches!(asked, Ok(DaemonResponse::Prompt { prompt }) if prompt == Prompt::Ready)
+    }
+
+    fn to_bottom(&mut self) {
+        let id = self.shared.id;
+        let _ = self.shared.ask_again(&DaemonRequest::ScrollToBottom { id });
     }
 }
 
@@ -670,6 +773,24 @@ mod tests {
         drop(go);
         queue.flush(end());
         assert_eq!(*lock(&told.0), [5]);
+    }
+
+    /// Behind it another agent still takes a message.
+    #[test]
+    fn a_key_that_answers_a_question_does_not_make_a_half_written_line() {
+        let (server, _client, _told, queue, go) = held("half");
+        drop(go);
+        for (change, half) in [
+            (Change::Unmarked(b"y".to_vec()), false),
+            (Change::Write(b"y".to_vec()), true),
+            (Change::Unmarked(b"n".to_vec()), true),
+            (Change::Write(b"\r".to_vec()), false),
+        ] {
+            queue.put(change).unwrap();
+            assert!(queue.flush(end()));
+            assert_eq!(queue.0.half_written.load(Ordering::Acquire), half);
+        }
+        server.shutdown();
     }
 
     #[test]

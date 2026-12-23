@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,6 +26,8 @@ use serde_json::{json, Value};
 /// Timeout for ordinary client reads/writes and waiting on UI dispatch.
 /// A tty.run reply can take as long as the user's interaction.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a request looks whether its caller still waits.
+const LOOK_FOR_CALLER: Duration = Duration::from_millis(250);
 
 /// Maximum size of a single line-delimited JSON request (1 MiB).
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -103,6 +105,8 @@ pub struct ControlEnvelope {
     // Identity is local to the connection. A client cannot cancel another
     // request by reusing its JSON id.
     pub(crate) tty_client: Option<Arc<AtomicBool>>,
+    /// The caller went away, or was told that it took too long.
+    pub(crate) gone: Arc<AtomicBool>,
 }
 
 /// Background Unix-domain-socket server that forwards RPCs to the UI loop.
@@ -450,10 +454,12 @@ fn handle_client(
         let id = request.id.clone();
         let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
         let tty_client = (request.method == "tty.run").then(|| Arc::new(AtomicBool::new(false)));
+        let gone = Arc::new(AtomicBool::new(false));
         dispatch(ControlEnvelope {
             request,
             reply: reply_tx,
             tty_client: tty_client.clone(),
+            gone: Arc::clone(&gone),
         });
 
         if let Some(client) = tty_client {
@@ -479,20 +485,36 @@ fn handle_client(
                         },
                         reply,
                         tty_client: Some(client),
+                        gone: Arc::default(),
                     });
                     return;
                 }
             }
         }
 
-        let response = match reply_rx.recv_timeout(REQUEST_TIMEOUT) {
-            Ok(resp) => resp,
-            Err(mpsc::RecvTimeoutError::Timeout) => ControlResponse::err(
-                id,
-                concat!("timed out waiting for ", crate::names::app!(), " UI"),
-            ),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                ControlResponse::err(id, concat!(crate::names::app!(), " UI is shutting down"))
+        let end = Instant::now() + REQUEST_TIMEOUT;
+        let response = loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match reply_rx.recv_timeout(left.min(LOOK_FOR_CALLER)) {
+                Ok(resp) => break resp,
+                Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {
+                    if peer_closed(&stream) {
+                        gone.store(true, Ordering::Release);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    gone.store(true, Ordering::Release);
+                    break ControlResponse::err(
+                        id,
+                        concat!("timed out waiting for ", crate::names::app!(), " UI"),
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break ControlResponse::err(
+                        id,
+                        concat!(crate::names::app!(), " UI is shutting down"),
+                    );
+                }
             }
         };
 

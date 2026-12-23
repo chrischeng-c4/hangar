@@ -66,7 +66,10 @@ fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce(
     let mut opts = SpawnOptions::new("/bin/sh", &cwd)
         .args([
             "-c",
-            "printf '\\033]7501;state=working:app=claude-code\\033\\\\'; sleep 0.25; printf '\\033]7501;state=done:app=claude-code\\033\\\\'; IFS= read -r line; echo \"NUDGED:$line\"; sleep 5",
+            &format!(
+                "{} IFS= read -r line; echo \"NUDGED:$line\"; sleep 5",
+                turn_ends("")
+            ),
         ])
         .env("PATH", "/usr/bin:/bin");
     opts.inherit_env = false;
@@ -88,6 +91,65 @@ fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce(
     }
 
     assert_eq!(handle.nudge_count(info.id), 1);
+
+    drop(handle);
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&projects);
+}
+
+/// Claude Code finishes a turn, with `draft` in its input box.
+fn turn_ends(draft: &str) -> String {
+    let edge = "─".repeat(80);
+    format!(
+        "printf '\\033]7501;state=working:app=claude-code\\007'; sleep 0.25; \
+         printf '  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+         printf '\\033]7501;state=done:app=claude-code\\007';"
+    )
+}
+
+/// The user writes already, so nobody asks for them (#238).
+#[test]
+fn a_draft_in_the_input_box_is_not_nudged() {
+    let sock = temp_sock("draft");
+    let projects = temp_projects_dir("draft");
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    write_claude_turn(
+        &projects,
+        &cwd,
+        "turn-draft-1",
+        "Option A: fast\nOption B: safe\nWhich option do you prefer?",
+    );
+    let daemon = DaemonServer::start(&sock).unwrap();
+    let config = AutoNudgeConfig {
+        enabled: true,
+        debounce: Duration::from_millis(120),
+        projects_dir: Some(projects.clone()),
+        ..AutoNudgeConfig::default()
+    };
+    let handle = attach_auto_nudge(daemon.state().clone(), config);
+    let mut tabs = Vec::new();
+    // The empty one shows when the nudge would have come.
+    for draft in ["my draft", ""] {
+        let script = format!("stty -echo; {} exec cat", turn_ends(draft));
+        let mut opts = SpawnOptions::new("/bin/sh", &cwd)
+            .args(["-c", &script])
+            .env("PATH", "/usr/bin:/bin");
+        opts.inherit_env = false;
+        let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
+        tabs.push(daemon.state().spawn_session(req).unwrap().id);
+    }
+    let text = |id| {
+        let tab = daemon.state().get_transport(id).unwrap();
+        tab.tail_lines(40).join("\n")
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !text(tabs[1]).contains("Please present") {
+        assert!(Instant::now() < deadline, "no nudge: {}", text(tabs[1]));
+        thread::sleep(Duration::from_millis(25));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(text(tabs[0]).contains("❯ my draft"), "{}", text(tabs[0]));
+    assert!(!text(tabs[0]).contains("Please"), "{}", text(tabs[0]));
 
     drop(handle);
     daemon.shutdown();

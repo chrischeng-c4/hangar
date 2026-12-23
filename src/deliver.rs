@@ -1,0 +1,1257 @@
+//! Types a message into a tab, next to a draft of the user and never into it.
+//! The rules are in `docs/message-and-draft.md`.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::input;
+use crate::input_box::{self, Content, InputBox};
+use crate::terminal::{Prompt, State};
+use crate::transport::{Now, SessionTransport, Steps};
+
+const CTRL_S: &[u8] = b"\x13";
+const ENTER: &[u8] = b"\r";
+/// Without a key and without a change for this long, the box is as it looks.
+const QUIET: Duration = Duration::from_millis(150);
+/// How long a key may take until the screen shows what it did.
+const SHOWS: Duration = Duration::from_millis(1500);
+/// The same for the draft that comes back.
+const COMES_BACK: Duration = Duration::from_secs(1);
+const LOOK_AGAIN: Duration = Duration::from_millis(30);
+/// What the user typed last can look like the message, for example as a mark
+/// with the same number of lines. Then the message comes [`QUIET`] later at
+/// the least, so this is longer.
+const BEFORE_ENTER: Duration = Duration::from_millis(200);
+/// No try starts later. The sender has 15 s in all.
+const WAITS: Duration = Duration::from_secs(5);
+const NEXT_TRY: Duration = Duration::from_millis(250);
+
+/// The tab, for the one who types into it.
+pub(crate) trait Tab {
+    fn look(&mut self) -> io::Result<Now>;
+    /// One write of its own.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// An error when the tab was closed.
+    fn pause(&mut self, pause: Duration) -> io::Result<()>;
+    fn now(&self) -> Instant;
+    /// The keys that went through this window did not end with Enter.
+    fn half_written(&self) -> bool;
+    /// The shell shows an empty prompt, so the reported program has ended.
+    fn at_prompt(&mut self) -> bool;
+    fn to_bottom(&mut self);
+}
+
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub text: String,
+    /// The sender wants a bracketed paste in any program.
+    pub paste: bool,
+    /// The sender does not wait any more.
+    pub gone: Arc<AtomicBool>,
+}
+
+/// What became of a draft in the box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Draft {
+    None,
+    Restored,
+    Stashed,
+    /// Something covers the box.
+    Unknown,
+}
+
+/// Why a message was not sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    Question,
+    TwoDrafts,
+    ShellMode,
+    NoBox,
+    HalfWritten,
+    /// Nobody can see whether another draft is stashed.
+    Menu,
+    /// The box was not the same for a short time.
+    Typing,
+    Full,
+    NoText,
+    NoStash,
+    NotShown,
+    QuestionCame,
+    OtherInput,
+    StillThere,
+    Ended,
+    Gone,
+    NoAnswer,
+    /// The connection was lost after something was typed.
+    Unknown,
+}
+
+impl Why {
+    /// It can be over soon without the sender, so it is tried again.
+    pub(crate) fn passes(self) -> bool {
+        matches!(
+            self,
+            Self::Question
+                | Self::TwoDrafts
+                | Self::ShellMode
+                | Self::NoBox
+                | Self::Menu
+                | Self::Typing
+                | Self::HalfWritten
+                | Self::Full
+        )
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Question => "the program waits for an answer of the user",
+            Self::TwoDrafts => "the input box has a draft, and another one is stashed",
+            Self::ShellMode => "the input box is in shell mode",
+            Self::NoBox => "the input box cannot be read",
+            Self::HalfWritten => {
+                "a line may be half written in this program; Enter or Ctrl+C there ends it"
+            }
+            Self::Menu => "a menu is open at the input box, so a stashed draft would not be seen",
+            Self::Typing => "the input box changes all the time",
+            Self::Full => "too much input waits for this tab",
+            Self::NoText => "the message has no text that can be pasted; send keys with --no-enter",
+            Self::QuestionCame => {
+                "a question came up while the message was typed, so Enter was not pressed"
+            }
+            Self::Unknown => {
+                "the connection was lost while the message was typed; it may have been sent"
+            }
+            Self::NoStash => "Ctrl+S did not put the draft aside",
+            Self::NotShown => {
+                "the input box does not hold exactly the message, so Enter was not pressed"
+            }
+            Self::OtherInput => "something else typed into the tab, so Enter was not pressed",
+            Self::StillThere => "the message is still in the input box after Enter",
+            Self::Ended => "the program has ended, or the tab was closed",
+            Self::Gone => "the sender did not wait",
+            Self::NoAnswer => concat!(
+                crate::names::daemon!(),
+                " did not answer, so the message was not typed"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Sent(Draft),
+    /// `stashed`: the draft of the user was put aside, or may have been.
+    Not {
+        why: Why,
+        stashed: bool,
+    },
+}
+
+impl Answer {
+    /// Why it was not sent, for the sender.
+    pub(crate) fn reason(self) -> Option<String> {
+        let Self::Not { why, stashed } = self else {
+            return None;
+        };
+        let stashed = match (stashed, why) {
+            (false, _) => "",
+            (true, Why::NoStash) => {
+                ". If the draft of the user is stashed, Ctrl+S brings it back once the box is empty"
+            }
+            (true, _) => {
+                ". The draft of the user is stashed; Ctrl+S brings it back once the box is empty"
+            }
+        };
+        Some(format!("{}{stashed}", why.text()))
+    }
+
+    /// What became of the draft of the user.
+    pub(crate) fn draft(self) -> Option<&'static str> {
+        match self {
+            Self::Sent(Draft::Restored) => Some("restored"),
+            Self::Sent(Draft::Stashed) => Some("stashed"),
+            Self::Sent(Draft::Unknown) => Some("unknown"),
+            Self::Sent(Draft::None) | Self::Not { .. } => None,
+        }
+    }
+}
+
+/// Whether a line is half written after `bytes` of the user.
+pub(crate) fn half_written_after(before: bool, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return before;
+    }
+    // Enter and Ctrl+C, also as the Kitty keyboard protocol writes them.
+    if matches!(bytes, b"\x03" | b"\x1b[13u" | b"\x1b[99;5u") {
+        return false;
+    }
+    // Escape and Enter make a new line in the text.
+    if bytes.ends_with(ENTER) && !bytes.ends_with(b"\x1b\r") {
+        return false;
+    }
+    // Up, Down, Ctrl+P and Ctrl+N can bring back an older prompt.
+    if matches!(
+        bytes,
+        b"\x1b[A"
+            | b"\x1bOA"
+            | b"\x1b[B"
+            | b"\x1bOB"
+            | b"\x10"
+            | b"\x0e"
+            | b"\x1b[112;5u"
+            | b"\x1b[110;5u"
+    ) {
+        return true;
+    }
+    let paste = bytes.starts_with(b"\x1b[200~");
+    // Reports of the mouse and the focus, Escape, other arrows, page keys.
+    let other = bytes[0] == 0x1b && !paste;
+    let control = matches!(bytes, [0..=8 | 11..=31 | 127]);
+    before || !(other || control)
+}
+
+/// The writes for a program without a box that can be read.
+pub(crate) fn steps(text: &str, paste: bool, enter: bool, now: &Now) -> Steps {
+    let claude = now.is_claude_code();
+    let long = text.contains('\n') || text.len() > 32;
+    let bytes = if paste || (claude && now.screen.bracketed_paste && long) {
+        input::paste(text, true)
+    } else {
+        text.as_bytes().to_vec()
+    };
+    let pause = match bytes.len() {
+        257.. => Duration::from_millis(80),
+        33.. => Duration::from_millis(50),
+        _ if claude || paste => Duration::from_millis(50),
+        _ => Duration::ZERO,
+    };
+    let mut steps = vec![(Duration::ZERO, bytes)];
+    if enter {
+        steps.push((pause, ENTER.to_vec()));
+    }
+    steps
+}
+
+/// Tries until the message is sent, or until it is clear that it will not be.
+/// It waits, so the thread that draws does not call it.
+pub(crate) fn deliver(to: &dyn SessionTransport, message: &Message) -> Answer {
+    let start = Instant::now();
+    loop {
+        let answer = to.deliver(message.clone());
+        match answer {
+            Answer::Not { why, .. } if why.passes() && start.elapsed() < WAITS => {
+                std::thread::sleep(NEXT_TRY);
+            }
+            Answer::Sent(_) => {
+                to.acknowledge_status();
+                return answer;
+            }
+            Answer::Not { .. } => return answer,
+        }
+    }
+}
+
+/// How far a message is.
+#[derive(Default)]
+struct Course {
+    /// `Ctrl+S` was pressed for a draft.
+    stashed: bool,
+    typed: bool,
+    entered: bool,
+}
+
+/// Tries once.
+pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
+    let mut course = Course::default();
+    let not = attempt(tab, message, &mut course).unwrap_or_else(|error| {
+        // The tab was closed, or there was no answer.
+        Err(match (error.kind(), course.typed, course.entered) {
+            (_, _, true) => Why::Unknown,
+            (io::ErrorKind::Interrupted, _, false) => Why::Ended,
+            (_, true, false) => Why::Unknown,
+            (_, false, false) => Why::NoAnswer,
+        })
+    });
+    not.map_or_else(
+        |why| Answer::Not {
+            why,
+            stashed: course.stashed,
+        },
+        Answer::Sent,
+    )
+}
+
+/// The inner result says what became of the message, the outer one that the
+/// tab did not answer.
+fn attempt(
+    tab: &mut dyn Tab,
+    message: &Message,
+    course: &mut Course,
+) -> io::Result<Result<Draft, Why>> {
+    if message.gone.load(Ordering::Acquire) {
+        return Ok(Err(Why::Gone));
+    }
+    let mut now = tab.look()?;
+    let text = message.text.replace(['\x1b', '\x03'], "");
+    if now.exit.is_none() && now.is_claude_code() {
+        if text.trim().is_empty() {
+            return Ok(Err(Why::NoText));
+        }
+        if !asks(&now) {
+            if now.screen.scroll_offset > 0 {
+                tab.to_bottom();
+            }
+            match settled(tab)? {
+                Some(quiet) => now = quiet,
+                None => return Ok(Err(Why::Typing)),
+            }
+        }
+    }
+    if now.exit.is_some() {
+        return Ok(Err(Why::Ended));
+    }
+    if now
+        .status
+        .as_ref()
+        .is_none_or(|status| status.app.is_none())
+    {
+        return as_before(tab, message, &now).map(Ok);
+    }
+    if asks(&now) {
+        return Ok(Err(Why::Question));
+    }
+    if !now.is_claude_code() {
+        if tab.half_written() && !tab.at_prompt() {
+            return Ok(Err(Why::HalfWritten));
+        }
+        return as_before(tab, message, &now).map(Ok);
+    }
+    let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
+        if tab.at_prompt() {
+            return as_before(tab, message, &now).map(Ok);
+        }
+        return Ok(Err(Why::NoBox));
+    };
+    let mut writes = now.typed;
+    match (&found.content, found.stashed) {
+        (Content::Shell, _) => return Ok(Err(Why::ShellMode)),
+        (Content::Draft(_), true) => return Ok(Err(Why::TwoDrafts)),
+        (Content::Empty, _) => {}
+        (Content::Draft(_), false) if found.menu => return Ok(Err(Why::Menu)),
+        (Content::Draft(_), false) => {
+            course.stashed = true;
+            tab.write(CTRL_S)?;
+            writes += 1;
+            let aside = |found: Option<&InputBox>| {
+                found.is_some_and(|b| b.stashed && b.content == Content::Empty)
+            };
+            let (seen, after) = until(tab, SHOWS, aside)?;
+            if !seen {
+                return Ok(Err(Why::NoStash));
+            }
+            if after.typed != writes {
+                return Ok(Err(Why::OtherInput));
+            }
+        }
+    }
+
+    // Always as a paste: typed letters are commands in vim mode.
+    course.typed = true;
+    // An Enter right behind a backslash only makes a new line.
+    let end = if text.ends_with('\\') { " " } else { "" };
+    tab.write(&input::paste(&format!("{text}{end}"), true))?;
+    writes += 1;
+    let shown = |found: Option<&InputBox>| found.is_some_and(|b| holds(b, &text));
+    let (seen, mut now) = until(tab, SHOWS, shown)?;
+    if seen {
+        tab.pause(BEFORE_ENTER)?;
+        now = tab.look()?;
+    }
+    let there = input_box::read(&now.screen);
+    if asks(&now) {
+        return Ok(Err(Why::QuestionCame));
+    }
+    if now.typed != writes {
+        return Ok(Err(Why::OtherInput));
+    }
+    let Some(there) = there.filter(|b| holds(b, &text)) else {
+        return Ok(Err(Why::NotShown));
+    };
+    course.entered = true;
+    tab.write(ENTER)?;
+    // Another text is not enough: it can be a new line or a suggestion.
+    let stash = found.stashed || course.stashed;
+    let left = |now: Option<&InputBox>| match now {
+        Some(b) if b.content == Content::Empty => true,
+        Some(b) if !stash || b.stashed => false,
+        Some(_) if there.stashed => true,
+        // A menu for the message hid the stash. While one is open, only the
+        // draft itself shows that the message is gone.
+        Some(b) => b.content != there.content && (!b.menu || b.content == found.content),
+        None => true,
+    };
+    if !until(tab, SHOWS, left)?.0 {
+        return Ok(Err(Why::StillThere));
+    }
+    // It is sent. What goes wrong from here on is about the draft only.
+    Ok(Ok(match course.stashed {
+        true => give_back(tab, &found.content).unwrap_or(Draft::Unknown),
+        false => Draft::None,
+    }))
+}
+
+fn asks(now: &Now) -> bool {
+    let status = now.status.as_ref();
+    status.is_some_and(|status| status.app.is_some() && status.state == State::Blocked)
+}
+
+/// Looks until the last key is on the screen: a while without a key and
+/// without another box. `None` when that does not come.
+fn settled(tab: &mut dyn Tab) -> io::Result<Option<Now>> {
+    let end = tab.now() + SHOWS;
+    let mut before = tab.look()?;
+    loop {
+        tab.pause(QUIET)?;
+        let now = tab.look()?;
+        let same = input_box::read(&now.screen) == input_box::read(&before.screen);
+        if same && now.typed == before.typed {
+            return Ok(Some(now));
+        }
+        if tab.now() >= end {
+            return Ok(None);
+        }
+        before = now;
+    }
+}
+
+/// Sees that the draft is back in the box, and helps once.
+fn give_back(tab: &mut dyn Tab, draft: &Content) -> io::Result<Draft> {
+    let back = |found: Option<&InputBox>| {
+        found.is_some_and(|b| {
+            // Its menu can be open again.
+            let whole = matches!(b.content, Content::Draft(_)) && !b.menu;
+            !b.stashed && (whole || b.content == *draft)
+        })
+    };
+    let (seen, now) = until(tab, COMES_BACK, back)?;
+    if seen {
+        return Ok(Draft::Restored);
+    }
+    match input_box::read(&now.screen) {
+        Some(b) if b.stashed && b.content == Content::Empty => {
+            tab.write(CTRL_S)?;
+            Ok(match until(tab, COMES_BACK, back)?.0 {
+                true => Draft::Restored,
+                false => Draft::Stashed,
+            })
+        }
+        Some(b) if b.stashed => Ok(Draft::Stashed),
+        _ => Ok(Draft::Unknown),
+    }
+}
+
+/// Looks until the box is as `wanted`, but not longer than `limit`. Also gives
+/// the last look.
+fn until(
+    tab: &mut dyn Tab,
+    limit: Duration,
+    wanted: impl Fn(Option<&InputBox>) -> bool,
+) -> io::Result<(bool, Now)> {
+    let end = tab.now() + limit;
+    loop {
+        let now = tab.look()?;
+        let seen = wanted(input_box::read(&now.screen).as_ref());
+        if seen || tab.now() >= end {
+            return Ok((seen, now));
+        }
+        tab.pause(LOOK_AGAIN)?;
+    }
+}
+
+/// Whether the box holds `text` and nothing else. Claude Code breaks the lines
+/// and writes `[Pasted text #1 +4 lines]` for a long text.
+fn holds(found: &InputBox, text: &str) -> bool {
+    let Content::Draft(seen) = &found.content else {
+        return false;
+    };
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let command = text.strip_prefix('!');
+    if found.shell != command.is_some() {
+        return false;
+    }
+    let ((seen, symbols), (whole, mut own)) = (letters(seen), letters(command.unwrap_or(&text)));
+    let added = symbols.iter().any(|symbol| {
+        let at = own.iter().position(|c| c == symbol);
+        at.map(|at| own.swap_remove(at)).is_none()
+    });
+    if added {
+        return false;
+    }
+    if found.cut {
+        // Only the end is in view.
+        return !seen.is_empty() && whole.ends_with(&seen);
+    }
+    let new_lines = text.trim_end().matches('\n').count();
+    seen == whole || (symbols.is_empty() && is_mark_of(&seen, new_lines, &text))
+}
+
+/// Whether `seen` is one mark in the place of a text with so many new lines.
+fn is_mark_of(seen: &str, new_lines: usize, text: &str) -> bool {
+    let Some(mark) = seen.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(image) = mark.strip_prefix("Image#") {
+        return number(image) && new_lines == 0;
+    }
+    let Some(mark) = mark.strip_prefix("Pastedtext#") else {
+        return false;
+    };
+    match mark.split_once('+') {
+        None => number(mark) && new_lines == 0,
+        Some((n, lines)) => {
+            let lines = lines.trim_end_matches(char::is_alphabetic).parse();
+            // A new line at the end may count or not.
+            let all = text.matches('\n').count();
+            number(n) && lines.is_ok_and(|n: usize| (new_lines..=all).contains(&n))
+        }
+    }
+}
+
+/// `text` without blanks and without what has no width. Symbols such as emoji
+/// come apart from the letters: the screen does not keep all parts of a joined
+/// one. Letters are composed, as Claude Code does it.
+fn letters(text: &str) -> (String, Vec<char>) {
+    let no_width = |c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}');
+    let symbol = |c: &char| matches!(c, '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}');
+    let text = objc2_foundation::NSString::from_str(text).precomposedStringWithCanonicalMapping();
+    let text = text.to_string();
+    let kept = |c: &char| !c.is_whitespace() && !c.is_control() && !no_width(*c);
+    (
+        text.chars().filter(|c| kept(c) && !symbol(c)).collect(),
+        text.chars().filter(symbol).collect(),
+    )
+}
+
+fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Draft> {
+    for (pause, bytes) in steps(&message.text, message.paste, true, now) {
+        tab.pause(pause)?;
+        tab.write(&bytes)?;
+    }
+    if now.screen.scroll_offset > 0 {
+        tab.to_bottom();
+    }
+    Ok(Draft::None)
+}
+
+/// A tab that is reached without a queue. Each call waits.
+pub(crate) struct Direct<'a> {
+    pub(crate) to: &'a dyn SessionTransport,
+    pub(crate) half_written: bool,
+}
+
+impl Tab for Direct<'_> {
+    fn look(&mut self) -> io::Result<Now> {
+        self.to.sync_state()?;
+        let screen = self.to.snapshot();
+        let (exit, status) = self.to.program_status();
+        Ok(Now {
+            screen,
+            exit,
+            status,
+            typed: self.to.user_input_seq(),
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.to.write_user(bytes)
+    }
+
+    fn pause(&mut self, pause: Duration) -> io::Result<()> {
+        std::thread::sleep(pause);
+        Ok(())
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn half_written(&self) -> bool {
+        self.half_written
+    }
+
+    fn at_prompt(&mut self) -> bool {
+        self.to.prompt() == Prompt::Ready
+    }
+
+    fn to_bottom(&mut self) {
+        self.to.scroll_to_bottom();
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/fake_claude.rs"]
+pub(crate) mod fake_claude;
+
+#[cfg(test)]
+mod tests {
+    use super::fake_claude::FakeClaude;
+    use super::*;
+    use crate::terminal::{program_status_from_vt, snapshot_from_vt};
+
+    /// A tab with the stand-in. Time passes only in the pauses.
+    struct Model {
+        claude: FakeClaude,
+        typed: u64,
+        half: bool,
+        time: Instant,
+        writes: Vec<Vec<u8>>,
+        /// Somebody else types after this many writes.
+        other_after: Option<usize>,
+        /// Instead of the stand-in: a program that draws this.
+        screen: Option<String>,
+        /// No answer after this many writes.
+        broken_after: Option<usize>,
+        prompt: bool,
+        /// How long the program needs to draw, and what it drew when.
+        lag: Duration,
+        drawn: Vec<(Instant, FakeClaude)>,
+    }
+
+    impl Model {
+        fn new(claude: FakeClaude) -> Self {
+            let time = Instant::now();
+            Self {
+                drawn: vec![(time, claude.clone())],
+                lag: Duration::from_millis(8),
+                claude,
+                typed: 7,
+                half: false,
+                time,
+                writes: Vec::new(),
+                other_after: None,
+                screen: None,
+                broken_after: None,
+                prompt: false,
+            }
+        }
+
+        /// The user types this right now.
+        fn user(&mut self, keys: &str) {
+            self.typed += 1;
+            self.claude.key(keys.as_bytes());
+            self.drawn.push((self.time, self.claude.clone()));
+        }
+
+        fn send(&mut self, text: &str) -> Answer {
+            try_now(self, &message(text))
+        }
+    }
+
+    fn message(text: &str) -> Message {
+        Message {
+            text: text.into(),
+            paste: false,
+            gone: Arc::default(),
+        }
+    }
+
+    fn not(why: Why) -> Answer {
+        Answer::Not {
+            why,
+            stashed: false,
+        }
+    }
+
+    fn not_and_stashed(why: Why) -> Answer {
+        Answer::Not { why, stashed: true }
+    }
+
+    impl Tab for Model {
+        fn look(&mut self) -> io::Result<Now> {
+            if self.broken_after.is_some_and(|n| self.writes.len() >= n) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            // The first one was there before.
+            let mut seen = self.drawn.iter().skip(1);
+            let seen = seen.rfind(|(at, _)| *at + self.lag <= self.time);
+            let claude = &seen.unwrap_or(&self.drawn[0]).1;
+            let screen = self.screen.clone().unwrap_or_else(|| claude.screen());
+            let (columns, rows) = (self.claude.columns as u16, self.claude.rows as u16);
+            Ok(Now {
+                screen: Arc::new(snapshot_from_vt(columns, rows, screen.as_bytes())),
+                exit: None,
+                status: program_status_from_vt(screen.as_bytes()),
+                typed: self.typed,
+            })
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.writes.push(bytes.to_vec());
+            self.typed += 1;
+            self.claude.key(bytes);
+            self.drawn.push((self.time, self.claude.clone()));
+            if self.other_after == Some(self.writes.len()) {
+                self.typed += 1;
+            }
+            Ok(())
+        }
+
+        fn pause(&mut self, pause: Duration) -> io::Result<()> {
+            self.time += pause;
+            Ok(())
+        }
+
+        fn now(&self) -> Instant {
+            self.time
+        }
+
+        fn half_written(&self) -> bool {
+            self.half
+        }
+
+        fn at_prompt(&mut self) -> bool {
+            self.prompt
+        }
+
+        fn to_bottom(&mut self) {}
+    }
+
+    #[test]
+    fn an_empty_box_gets_the_message_without_ctrl_s() {
+        for text in ["hi", "[Message from x] line one\nline two", "標題 ⚠️ é ok"] {
+            let mut tab = Model::new(FakeClaude::default());
+            assert_eq!(tab.send(text), Answer::Sent(Draft::None));
+            assert_eq!(tab.claude.sent, [text]);
+            assert_eq!(tab.claude.stash_keys, 0);
+        }
+    }
+
+    /// What the user typed right before is not on the screen yet.
+    #[test]
+    fn the_last_keys_of_the_user_are_not_sent_with_the_message() {
+        let long = "a\nb\nc\nd\ne\nf";
+        for lag in [8, 60, 400] {
+            for keys in ["ok", "!", "\x1b[200~1\n2\n3\n4\n5\n6\x1b[201~"] {
+                for text in ["ok then", long] {
+                    let mut tab = Model::new(FakeClaude::default());
+                    tab.lag = Duration::from_millis(lag);
+                    tab.user(keys);
+                    let answer = tab.send(text);
+                    let sent = &tab.claude.sent;
+                    let what = format!("{lag} ms, {keys:?}, {text:?}: {answer:?} {sent:?}");
+                    match answer {
+                        Answer::Sent(_) => assert_eq!(sent, &[text], "{what}"),
+                        Answer::Not { .. } => assert!(sent.is_empty(), "{what}"),
+                    }
+                    // In shell mode nothing is typed at all.
+                    if lag < 100 && keys != "!" {
+                        assert_eq!(answer, Answer::Sent(Draft::Restored), "{what}");
+                    } else if lag < 100 {
+                        assert_eq!(answer, not(Why::ShellMode), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stash_that_the_user_makes_right_before_is_not_lost() {
+        let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+        tab.lag = Duration::from_millis(60);
+        tab.user("\x13");
+        tab.user("x");
+        assert_eq!(tab.send("hi"), not(Why::TwoDrafts));
+        assert_eq!(tab.claude.stash, Some(("my draft".into(), false)));
+        assert_eq!(tab.claude.draft(), "x");
+    }
+
+    #[test]
+    fn an_enter_of_the_user_right_before_is_waited_for() {
+        let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+        tab.lag = Duration::from_millis(60);
+        tab.user("\r");
+        assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+        assert_eq!(tab.claude.sent, ["my draft", "hi"]);
+        assert_eq!(tab.claude.stash_keys, 0);
+    }
+
+    /// Without the blank the Enter makes a new line.
+    #[test]
+    fn a_message_that_ends_with_a_backslash_is_sent() {
+        let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+        assert_eq!(tab.send("C:\\"), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["C:\\ "]);
+    }
+
+    #[test]
+    fn an_enter_that_takes_a_suggestion_is_not_taken_for_sent() {
+        for (draft, stashed) in [("", false), ("my draft", true)] {
+            let mut claude = FakeClaude::with_draft(draft);
+            claude.enter_completes = true;
+            let mut tab = Model::new(claude);
+            let why = Why::StillThere;
+            assert_eq!(tab.send("hi"), Answer::Not { why, stashed });
+            assert!(tab.claude.sent.is_empty());
+        }
+    }
+
+    /// The menu that is still open hides the stash.
+    #[test]
+    fn a_suggestion_with_an_open_menu_is_not_taken_for_sent() {
+        for inline in [false, true] {
+            let mut claude = FakeClaude::with_draft("my draft");
+            (claude.enter_completes, claude.inline) = (true, inline);
+            let mut tab = Model::new(claude);
+            let answer = tab.send("look at @src/del");
+            assert_eq!(answer, not_and_stashed(Why::StillThere));
+            assert!(tab.claude.sent.is_empty());
+        }
+    }
+
+    /// Symbols are not compared in their order, but none may be added.
+    #[test]
+    fn a_symbol_of_the_user_is_not_sent_with_the_message() {
+        let long = "👍\nb\nc\nd\ne\nf";
+        for (typed, text) in [
+            ("👍", "ok"),
+            ("✔ ", "ok"),
+            ("👍", "ok 👍"),
+            ("👍", long),
+            ("👍", "a\nb\nc\nd\ne\nf"),
+        ] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.lag = Duration::from_millis(400);
+            tab.user(typed);
+            let answer = tab.send(text);
+            assert_eq!(answer, not(Why::NotShown), "{typed:?} {text:?}");
+            assert!(tab.claude.sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_message_with_the_words_of_the_draft_is_sent() {
+        let mut tab = Model::new(FakeClaude::with_draft("go on"));
+        assert_eq!(tab.send("go on"), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["go on"]);
+        assert_eq!(tab.claude.draft(), "go on");
+    }
+
+    #[test]
+    fn a_message_without_text_is_refused_before_the_first_key() {
+        for text in ["\x1b", "\x03", " \n", "\x1b \x1b"] {
+            let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+            assert_eq!(tab.send(text), not(Why::NoText), "{text:?}");
+            assert!(tab.writes.is_empty());
+        }
+        let why = not(Why::NoText).reason().unwrap();
+        assert!(why.contains("--no-enter") && !Why::NoText.passes(), "{why}");
+    }
+
+    #[test]
+    fn a_shell_command_is_sent_as_one() {
+        let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+        assert_eq!(tab.send("!ls"), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["!ls"]);
+    }
+
+    #[test]
+    fn a_mark_that_is_broken_into_two_rows_is_one() {
+        let mut claude = FakeClaude::default();
+        claude.columns = 24;
+        let mut tab = Model::new(claude);
+        let text = (0..120).map(|n| format!("{n}\n")).collect::<String>() + "end";
+        assert_eq!(tab.send(&text), Answer::Sent(Draft::None));
+        assert_eq!(tab.claude.sent, [text]);
+    }
+
+    /// The question and the draft are on the screen together.
+    #[test]
+    fn a_question_above_a_draft_is_a_question() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        (claude.question, claude.inline) = (true, true);
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("hi"), not(Why::Question));
+        assert!(tab.writes.is_empty());
+    }
+
+    #[test]
+    fn a_draft_is_there_again_and_the_message_was_sent_alone() {
+        for draft in [
+            "my draft",
+            "one\ntwo\n",
+            "!ls -la",
+            "look at /tmp/x now",
+            "a\nb\nc\nd\ne\nf",
+            "a draft\n1\n2\n3",
+        ] {
+            for (working, inline) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut claude = FakeClaude::with_draft(draft);
+                (claude.working, claude.inline) = (working, inline);
+                let mut tab = Model::new(claude);
+                assert_eq!(tab.send("the message"), Answer::Sent(Draft::Restored));
+                assert_eq!(tab.claude.sent, ["the message"], "{draft:?}");
+                assert_eq!(tab.claude.draft(), draft);
+                assert_eq!(tab.claude.stash, None);
+                assert_eq!(tab.claude.stash_keys, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tall_draft_and_a_named_narrow_window_work_too() {
+        let mut claude = FakeClaude::default();
+        claude.columns = 24;
+        claude.name = "rusterm:context-usage".into();
+        claude.text = (0..14).map(|n| format!("row {n}\n")).collect();
+        let draft = claude.text.clone();
+        let mut tab = Model::new(claude);
+        let text = "a message that is longer than this narrow window is wide";
+        assert_eq!(tab.send(text), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, [text]);
+        assert_eq!(tab.claude.text, draft);
+    }
+
+    /// Claude Code shows them as `[Pasted text #1 +5 lines]`, or cuts them.
+    #[test]
+    fn a_long_message_is_recognised() {
+        let tall = format!("{}\nb\nc\nd", "word ".repeat(150));
+        for text in ["a\nb\nc\nd\ne\nf", &"word ".repeat(300), &tall] {
+            for draft in ["", "a\nb\nc\nd\ne\nf"] {
+                let mut tab = Model::new(FakeClaude::with_draft(draft));
+                assert!(matches!(tab.send(text), Answer::Sent(_)), "{text}");
+                assert_eq!(tab.claude.sent, [text]);
+                assert_eq!(tab.claude.draft(), draft);
+            }
+        }
+    }
+
+    /// Typed letters are commands there, and the mode cannot be seen.
+    #[test]
+    fn in_normal_mode_of_vim_a_short_message_arrives_as_text() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.normal_mode = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("dd"), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["dd"]);
+        assert_eq!(tab.claude.draft(), "my draft");
+    }
+
+    #[test]
+    fn a_stash_of_the_user_is_not_lost_when_the_box_is_empty() {
+        let mut claude = FakeClaude::default();
+        claude.stash = Some(("older".into(), false));
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+        assert_eq!(tab.claude.sent, ["hi"]);
+        assert_eq!(tab.claude.draft(), "older");
+        assert_eq!(tab.claude.stash_keys, 0);
+    }
+
+    #[test]
+    fn when_it_is_not_safe_no_key_is_pressed() {
+        let mut two = FakeClaude::with_draft("newer");
+        two.stash = Some(("older".into(), false));
+        let mut question = FakeClaude::with_draft("abc");
+        question.question = true;
+        let mut shell = FakeClaude::default();
+        shell.shell = true;
+        let mut below = two.clone();
+        below.inline = true;
+        for (claude, why) in [
+            (two, Why::TwoDrafts),
+            (below, Why::TwoDrafts),
+            (question, Why::Question),
+            (shell, Why::ShellMode),
+        ] {
+            let mut tab = Model::new(claude);
+            assert_eq!(tab.send("hi"), not(why));
+            assert!(tab.writes.is_empty(), "{why:?}: {:?}", tab.writes);
+            assert!(why.passes(), "{why:?}");
+        }
+        let mut tab = Model::new(FakeClaude::default());
+        tab.screen = Some("\x1b]7501;app=claude-code:state=idle\x07 1. Yes".into());
+        assert_eq!(tab.send("hi"), not(Why::NoBox));
+        assert!(tab.writes.is_empty() && Why::NoBox.passes());
+    }
+
+    /// It covers the row that says "draft stashed".
+    #[test]
+    fn a_draft_with_an_open_menu_is_left_alone() {
+        for inline in [false, true] {
+            let mut claude = FakeClaude::with_draft("/co");
+            claude.inline = inline;
+            claude.stash = Some(("older".into(), false));
+            let mut tab = Model::new(claude);
+            assert_eq!(tab.send("hi"), not(Why::Menu));
+            assert!(tab.writes.is_empty() && Why::Menu.passes());
+            // Closed, and nothing is stashed.
+            tab.claude.menu_closed = true;
+            tab.claude.stash = None;
+            tab.user("");
+            assert_eq!(tab.send("hi"), Answer::Sent(Draft::Restored));
+            assert_eq!(tab.claude.draft(), "/co");
+        }
+    }
+
+    #[test]
+    fn a_message_that_opens_a_menu_is_sent() {
+        for text in ["/help", "look at @src/del"] {
+            for inline in [false, true] {
+                for draft in ["", "my draft"] {
+                    let mut claude = FakeClaude::with_draft(draft);
+                    claude.inline = inline;
+                    let mut tab = Model::new(claude);
+                    assert!(matches!(tab.send(text), Answer::Sent(_)), "{text}, {draft}");
+                    assert_eq!(tab.claude.sent, [text]);
+                    assert_eq!(tab.claude.draft(), draft);
+                }
+            }
+        }
+    }
+
+    /// The screen keeps only a part of it.
+    #[test]
+    fn an_emoji_of_several_parts_is_recognised() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.drops_joined = true;
+        let mut tab = Model::new(claude);
+        let text = "ok 👩\u{200d}💻 ⚠\u{fe0f} 🇹🇼 end";
+        assert_eq!(tab.send(text), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, [text]);
+    }
+
+    /// Claude Code composes them. File names of macOS come in parts.
+    #[test]
+    fn a_letter_that_comes_in_parts_is_recognised() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.composes = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("cafe\u{301}"), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["caf\u{e9}"]);
+    }
+
+    #[test]
+    fn when_ctrl_s_means_something_else_nothing_more_is_typed() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.other_ctrl_s = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("hi"), not_and_stashed(Why::NoStash));
+        assert_eq!(tab.writes, [b"\x13"]);
+        assert_eq!(tab.claude.draft(), "my draft");
+        assert!(!Why::NoStash.passes());
+    }
+
+    /// A late message must not be stashed over the draft.
+    #[test]
+    fn a_message_that_does_not_appear_gets_no_enter_and_no_second_ctrl_s() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.ignores_paste = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("hi"), not_and_stashed(Why::NotShown));
+        assert_eq!(tab.writes.len(), 2, "{:?}", tab.writes);
+        assert!(tab.claude.stash.is_some());
+        assert!(tab.claude.sent.is_empty());
+    }
+
+    #[test]
+    fn a_question_that_comes_up_meanwhile_gets_no_enter() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.asks_after_paste = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("hi"), not_and_stashed(Why::QuestionCame));
+        assert!(tab.claude.question);
+        assert!(tab.claude.sent.is_empty());
+        assert!(!Why::QuestionCame.passes());
+    }
+
+    #[test]
+    fn keys_of_another_client_stop_it_before_the_enter() {
+        for (draft, writes) in [("", 1), ("my draft", 2)] {
+            let mut tab = Model::new(FakeClaude::with_draft(draft));
+            tab.other_after = Some(writes);
+            let Answer::Not { why, stashed } = tab.send("hi") else {
+                panic!("sent");
+            };
+            assert_eq!((why, stashed), (Why::OtherInput, !draft.is_empty()));
+            assert!(tab.claude.sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_draft_that_does_not_come_back_gets_one_more_ctrl_s() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.keeps_stash = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("hi"), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["hi"]);
+        assert_eq!(tab.claude.draft(), "my draft");
+        assert_eq!(tab.claude.stash_keys, 2);
+    }
+
+    #[test]
+    fn an_enter_that_is_not_taken_is_said_and_not_repeated() {
+        for (draft, stashed) in [("", false), ("my draft", true)] {
+            let mut claude = FakeClaude::with_draft(draft);
+            claude.ignores_enter = true;
+            let mut tab = Model::new(claude);
+            let why = Why::StillThere;
+            assert_eq!(tab.send("hi"), Answer::Not { why, stashed });
+            assert_eq!(tab.claude.draft(), "hi");
+            assert_eq!(tab.writes.last().map(Vec::as_slice), Some(&b"\r"[..]));
+            assert!(tab.writes.len() <= 3, "{:?}", tab.writes);
+        }
+    }
+
+    #[test]
+    fn a_sender_that_is_gone_takes_its_message_with_it() {
+        let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+        let mut message = message("hi");
+        message.gone = Arc::new(AtomicBool::new(true));
+        assert_eq!(try_now(&mut tab, &message), not(Why::Gone));
+        assert!(tab.writes.is_empty());
+    }
+
+    #[test]
+    fn without_an_answer_nothing_is_typed() {
+        let mut tab = Model::new(FakeClaude::default());
+        tab.broken_after = Some(0);
+        assert_eq!(tab.send("hi"), not(Why::NoAnswer));
+        assert!(tab.writes.is_empty());
+        // After Ctrl+S the message is still not typed, later nobody knows.
+        for (writes, why) in [(1, Why::NoAnswer), (2, Why::Unknown), (3, Why::Unknown)] {
+            let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+            tab.broken_after = Some(writes);
+            assert_eq!(tab.send("hi"), not_and_stashed(why), "{writes}");
+        }
+    }
+
+    #[test]
+    fn another_agent_gets_text_only_behind_an_enter() {
+        let codex = |state: &str| {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.screen = Some(format!("\x1b]7501;app=codex:state={state}\x07> "));
+            tab
+        };
+        let mut tab = codex("idle");
+        assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+        assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
+
+        let mut tab = codex("idle");
+        tab.half = true;
+        assert_eq!(tab.send("hi"), not(Why::HalfWritten));
+        assert!(tab.writes.is_empty() && Why::HalfWritten.passes());
+
+        let mut tab = codex("blocked");
+        assert_eq!(tab.send("hi"), not(Why::Question));
+        assert!(tab.writes.is_empty());
+    }
+
+    #[test]
+    fn a_shell_gets_its_text_as_before() {
+        let mut tab = Model::new(FakeClaude::default());
+        tab.screen = Some("$ ec".into());
+        tab.half = true;
+        assert_eq!(tab.send("ho hi"), Answer::Sent(Draft::None));
+        assert_eq!(tab.writes, [&b"ho hi"[..], b"\r"]);
+    }
+
+    /// Its last report can still be there.
+    #[test]
+    fn a_shell_after_an_agent_has_ended_gets_its_text() {
+        for app in ["claude-code", "codex"] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.screen = Some(format!("\x1b]7501;app={app}:state=done\x07$ "));
+            (tab.prompt, tab.half) = (true, true);
+            assert_eq!(tab.send("ls"), Answer::Sent(Draft::None));
+            assert_eq!(tab.writes, [&b"ls"[..], b"\r"]);
+        }
+    }
+
+    /// A pasted `/help` opens a page in the place of the box.
+    #[test]
+    fn a_box_that_is_gone_after_the_enter_is_said() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.opens_page = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(tab.send("/help"), Answer::Sent(Draft::Unknown));
+        assert_eq!(tab.claude.sent, ["/help"]);
+        assert_eq!(tab.claude.stash_keys, 1);
+    }
+
+    /// The rest of a command has to fit into 15 s with the wait.
+    #[test]
+    fn the_longest_try_ends_in_time() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        (claude.keeps_stash, claude.ignores_enter) = (true, true);
+        let mut tab = Model::new(claude);
+        let start = tab.time;
+        tab.send("hi");
+        assert!(tab.time - start < Duration::from_secs(6));
+    }
+
+    /// The sender has 15 s. After that it hears nothing of the message.
+    #[test]
+    fn a_try_that_starts_last_ends_before_the_sender_gives_up() {
+        let mut claude = FakeClaude::with_draft("my draft");
+        claude.keeps_stash = true;
+        let mut tab = Model::new(claude);
+        tab.lag = Duration::from_millis(1400);
+        let start = tab.time;
+        let answer = tab.send("hi");
+        assert!(matches!(answer, Answer::Sent(_)), "{answer:?}");
+        // The most that each look may take, and not only here.
+        let looks = QUIET + SHOWS * 4 + BEFORE_ENTER + COMES_BACK * 2;
+        assert!(tab.time - start <= looks);
+        let all = crate::HANDED_BACK + WAITS + NEXT_TRY + looks;
+        assert!(all < Duration::from_secs(15), "{all:?}");
+    }
+
+    #[test]
+    fn keys_that_end_with_enter_are_not_half_written() {
+        let after = |keys: &[&[u8]]| {
+            keys.iter()
+                .fold(false, |half, key| half_written_after(half, key))
+        };
+        assert!(!after(&[]));
+        assert!(after(&[b"a"]));
+        assert!(!after(&[b"a", b"\r"]));
+        assert!(!after(&[b"a", b"\x1b[13u"]));
+        assert!(after(&[b"a", b"\x1b\r"]), "a new line in the text");
+        assert!(after(&[b"\x1b[200~a\r\x1b[201~"]));
+        assert!(!after(&[b"a", b"\x03"]), "Ctrl+C clears the line");
+        assert!(!after(&[b"a", b"\x1b[99;5u"]));
+        // They bring back what was typed before.
+        for key in [
+            &b"\x1b[A"[..],
+            b"\x1bOA",
+            b"\x1b[B",
+            b"\x1bOB",
+            b"\x10",
+            b"\x0e",
+            b"\x1b[112;5u",
+            b"\x1b[110;5u",
+        ] {
+            assert!(after(&[key]), "{key:?}");
+            assert!(!after(&[key, b"\r"]));
+        }
+        let why = not(Why::HalfWritten).reason().unwrap();
+        assert!(why.contains("Enter or Ctrl+C"), "{why}");
+        // Mouse and focus reports, Escape, page keys, Ctrl+L.
+        for report in [
+            &b"\x1b[<0;3;4M"[..],
+            b"\x1b[M #$",
+            b"\x1b[I",
+            b"\x1b[O",
+            b"\x1b",
+            b"\x1b[C",
+            b"\x1b[5~",
+            b"\x0c",
+        ] {
+            assert!(after(&[b"a", report]));
+            assert!(!after(&[b"a", b"\r", report]));
+        }
+    }
+}

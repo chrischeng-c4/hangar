@@ -1,0 +1,359 @@
+//! Reads the input box of Claude Code from the screen, which is the only sign
+//! of a draft. See `docs/message-and-draft.md`.
+
+use crate::terminal::{Cell, CellFlags, Snapshot};
+
+const EDGE: char = '─';
+/// The sign and the blank behind it.
+const INDENT: usize = 2;
+
+/// What stands in the box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Content {
+    Empty,
+    /// The text that is in view, without the sign in front of it.
+    Draft(String),
+    /// Shell mode without a command. A text would run as one.
+    Shell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InputBox {
+    pub(crate) content: Content,
+    /// Another draft was put aside.
+    pub(crate) stashed: bool,
+    /// The sign in front of the text is that of the shell mode.
+    pub(crate) shell: bool,
+    /// The box shows only the end of a tall text.
+    pub(crate) cut: bool,
+    /// A menu stands where a stash is said, so `stashed` is not known.
+    pub(crate) menu: bool,
+}
+
+/// `None` when there is no box that can be read with certainty.
+pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
+    // The default mode of the program hides it, but puts it there too.
+    let (column, line) = screen.cursor_cell?;
+    let low = (0..screen.size.rows)
+        .rev()
+        .find(|row| screen.row(*row).iter().all(|cell| cell.character == EDGE))?;
+    let color = screen.row(low).first()?.foreground;
+    // It can carry a name, or how many rows are out of view.
+    let top = (0..low).rev().find(|row| {
+        let last = screen.row(*row).last();
+        last.is_some_and(|cell| cell.character == EDGE && cell.foreground == color)
+    })?;
+    if top + 1 == low || !(top + 1..low).contains(&line) {
+        return None;
+    }
+    let says_stashed = |row| screen.row_text(row).trim_end().ends_with("draft stashed");
+    // Above the box in full screen mode, below it in the default mode.
+    let below = low + 1..screen.size.rows;
+    if below.is_empty() || (screen.alternate_screen && top == 0) {
+        return None;
+    }
+    let stashed = (top > 0 && says_stashed(top - 1)) || below.into_iter().any(says_stashed);
+
+    let sign = screen.row(top + 1).first()?.character;
+    let cut = screen.row_text(top).contains('↑');
+    if !matches!(sign, '❯' | '!') && !(cut && sign == ' ') {
+        return None;
+    }
+    let lines: Vec<String> = (top + 1..low)
+        .map(|row| typed(screen.row(row), (row == line).then_some(column.into())))
+        .collect();
+    let text = lines.join("\n").trim_end().to_owned();
+    let start = (line, usize::from(column)) == (top + 1, INDENT);
+    let content = match sign {
+        _ if !text.is_empty() || !start => Content::Draft(text),
+        '!' => Content::Shell,
+        '❯' => Content::Empty,
+        _ => return None,
+    };
+    Some(InputBox {
+        content,
+        stashed,
+        shell: sign == '!',
+        cut,
+        menu: !stashed && has_menu(screen, top, low, (column, line)),
+    })
+}
+
+/// Whether the list for a `/command` or an `@path` may stand in the place of
+/// the row that says of a stash. Its rows start in column 4, or with `❯` in
+/// column 2.
+fn has_menu(screen: &Snapshot, top: u16, low: u16, cursor: (u16, u16)) -> bool {
+    let blank = |cell: &Cell| cell.character == ' ';
+    let start = |row| {
+        let cells = screen.row(row);
+        let at = cells.iter().position(|cell| !blank(cell))?;
+        Some((at, cells[at].character))
+    };
+    let next = match screen.alternate_screen {
+        true => top - 1,
+        false => low + 1,
+    };
+    let first = start(next);
+    if first == Some((INDENT, '❯')) {
+        return true;
+    }
+    // A menu takes the place of all rows below the box. The usual ones have
+    // the permission mode, also below an indented status line.
+    let usual = |(at, first)| at == INDENT && first != '❯';
+    if !screen.alternate_screen && (next..screen.size.rows).filter_map(start).any(usual) {
+        return false;
+    }
+    // The hint on the right side can start there in a narrow window.
+    if first.is_some_and(|(at, first)| at == 4 && first != '●') {
+        return true;
+    }
+    // The last row can be the rest of a description. So for a word that can
+    // have a menu the row must look like the usual one.
+    let before = &screen.row(cursor.1)[..usize::from(cursor.0)];
+    let word = before.iter().rev().take_while(|cell| !blank(cell)).last();
+    if !word.is_some_and(|cell| matches!(cell.character, '/' | '@')) {
+        return false;
+    }
+    if !screen.alternate_screen {
+        return true;
+    }
+    let chosen = (0..top)
+        .rev()
+        .map_while(start)
+        .any(|first| first == (INDENT, '❯'));
+    let cells = screen.row(next);
+    let end = cells.iter().rposition(|cell| !blank(cell));
+    chosen || end.is_some_and(|end| end + 3 < cells.len())
+}
+
+/// The text of a row of the box. What is dim is a hint and not typed. The
+/// cursor can stand on the first letter of one.
+fn typed(row: &[Cell], cursor: Option<usize>) -> String {
+    let dim = |at: usize| {
+        row.get(at)
+            .is_some_and(|c| c.flags.contains(CellFlags::DIM) && c.character != ' ')
+    };
+    let mut text = String::new();
+    for (at, cell) in row.iter().enumerate().skip(INDENT) {
+        let offered = cursor == Some(at) && cell.flags.contains(CellFlags::INVERSE) && dim(at + 1);
+        if cell.flags.contains(CellFlags::DIM) || offered {
+            text.push(' ');
+        } else if cell.character != '\0' {
+            text.push(cell.character);
+            text.push_str(cell.extra.as_deref().unwrap_or_default());
+        }
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deliver::fake_claude::FakeClaude;
+    use crate::terminal::snapshot_from_vt;
+
+    fn seen(claude: &FakeClaude) -> Option<InputBox> {
+        let (columns, rows) = (claude.columns as u16, claude.rows as u16);
+        read(&snapshot_from_vt(columns, rows, claude.screen().as_bytes()))
+    }
+
+    fn raw(screen: &str) -> Option<InputBox> {
+        // The row above the box is where a stash is said.
+        read(&snapshot_from_vt(24, 8, format!("\r\n{screen}").as_bytes()))
+    }
+
+    fn found(content: Content, stashed: bool) -> Option<InputBox> {
+        Some(InputBox {
+            shell: content == Content::Shell,
+            content,
+            stashed,
+            cut: false,
+            menu: false,
+        })
+    }
+
+    fn draft(text: &str) -> Content {
+        Content::Draft(text.into())
+    }
+
+    #[test]
+    fn an_empty_box_is_empty_with_or_without_its_placeholder() {
+        let mut claude = FakeClaude::default();
+        assert_eq!(seen(&claude), found(Content::Empty, false));
+        claude.working = true;
+        assert_eq!(seen(&claude), found(Content::Empty, false));
+        claude.stash = Some(("old".into(), false));
+        assert_eq!(seen(&claude), found(Content::Empty, true));
+        claude.inline = true;
+        assert_eq!(seen(&claude), found(Content::Empty, true));
+        let edge = "─".repeat(24);
+        let bare = format!("{edge}\r\n❯\r\n{edge}\r\n  status\x1b[3;3H");
+        assert_eq!(raw(&bare), found(Content::Empty, false));
+        // Without the row above it nobody knows of a stash, nor without one
+        // below it.
+        let low = format!("\x1b[5;1Hhint\r\n{edge}\r\n❯\r\n{edge}\x1b[7;3H");
+        assert_eq!(read(&snapshot_from_vt(24, 8, low.as_bytes())), None);
+        let top = format!("{edge}\r\n❯\r\n{edge}\r\n  status\x1b[2;3H");
+        assert_eq!(
+            read(&snapshot_from_vt(
+                24,
+                8,
+                format!("\x1b[?1049h{top}").as_bytes()
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn a_draft_is_read_in_every_form() {
+        for (text, want) in [
+            ("my draft", "my draft"),
+            ("one\ntwo", "one\ntwo"),
+            ("see /tmp/x now", "see /tmp/x now"),
+            ("Try \"fix lint errors\"", "Try \"fix lint errors\""),
+            ("   ", ""),
+            ("!ls", "ls"),
+            ("a\nb\nc\nd\ne\nf", "[Pasted text #1 +5 lines]"),
+        ] {
+            for (inline, stashed) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut claude = FakeClaude::with_draft(text);
+                claude.inline = inline;
+                claude.stash = stashed.then(|| ("old".into(), false));
+                let mut want = found(draft(want), stashed).unwrap();
+                want.shell = text.starts_with('!');
+                assert_eq!(seen(&claude), Some(want), "{text:?} {inline}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_draft_taller_than_the_box_is_a_draft() {
+        let mut claude = FakeClaude::default();
+        claude.text = (0..14).map(|n| format!("row {n}\n")).collect();
+        let Some(InputBox {
+            content: Content::Draft(text),
+            stashed: false,
+            shell: false,
+            cut: true,
+            menu: false,
+        }) = seen(&claude)
+        else {
+            panic!("{:?}", seen(&claude));
+        };
+        assert!(text.starts_with("row 5\nrow 6"), "{text}");
+    }
+
+    #[test]
+    fn a_menu_hides_whether_a_draft_is_stashed() {
+        for text in ["/co", "see @src/del", "please /co"] {
+            for (columns, inline) in [(60, false), (24, false), (60, true), (24, true)] {
+                let mut claude = FakeClaude::with_draft(text);
+                (claude.columns, claude.inline) = (columns, inline);
+                claude.stash = Some(("old".into(), false));
+                let found = seen(&claude).expect("a box");
+                assert!(found.menu && !found.stashed, "{text} {columns} {inline}");
+                claude.menu_closed = true;
+                let found = seen(&claude).expect("a box");
+                assert!(!found.menu && found.stashed, "{text} {columns} {inline}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_program_offers_behind_the_text_is_not_typed() {
+        for (text, offers) in [("please /co", "py +5"), ("", "Try it")] {
+            let mut claude = FakeClaude::with_draft(text);
+            (claude.inline, claude.offers) = (true, Some(offers));
+            let content = match text {
+                "" => Content::Empty,
+                _ => Content::Draft(text.into()),
+            };
+            assert_eq!(seen(&claude).expect("a box").content, content);
+        }
+    }
+
+    /// With `padding` it starts where the rows of a menu start.
+    #[test]
+    fn a_status_line_is_not_a_menu() {
+        for text in ["my draft", "please /co"] {
+            for inline in [false, true] {
+                let mut claude = FakeClaude::with_draft(text);
+                claude.inline = inline;
+                claude.status_line = Some("    my status");
+                claude.menu_closed = true;
+                let found = seen(&claude).expect("a box");
+                assert!(!found.menu, "{text} {inline}");
+                claude.menu_closed = false;
+                let found = seen(&claude).expect("a box");
+                assert_eq!(found.menu, text != "my draft", "{text} {inline}");
+            }
+        }
+    }
+
+    /// The last row of a menu can be the rest of a description.
+    #[test]
+    fn a_menu_whose_last_row_is_broken_is_one() {
+        let edge = "─".repeat(24);
+        let menu = "  ❯ /copy    Copy the\r\n             last one";
+        let screen = format!("\x1b[?1049h{menu}\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  on\x1b[4;6H");
+        let found = read(&snapshot_from_vt(24, 8, screen.as_bytes())).expect("a box");
+        assert!(found.menu, "{found:?}");
+    }
+
+    #[test]
+    fn shell_mode_without_a_command_is_not_empty() {
+        let mut claude = FakeClaude::default();
+        claude.shell = true;
+        assert_eq!(seen(&claude), found(Content::Shell, false));
+    }
+
+    #[test]
+    fn a_named_session_and_a_narrow_window_are_read() {
+        for (columns, inline) in [(24, false), (50, false), (100, false), (24, true)] {
+            let mut claude = FakeClaude::with_draft("abc");
+            claude.inline = inline;
+            claude.columns = columns;
+            claude.name = "rusterm:context-usage".into();
+            claude.stash = Some(("old".into(), false));
+            assert_eq!(seen(&claude), found(draft("abc"), true), "{columns}");
+        }
+    }
+
+    #[test]
+    fn lines_in_the_conversation_are_not_the_box() {
+        let mut claude = FakeClaude::default();
+        claude.sent = vec!["one".into(), "two".into()];
+        assert_eq!(seen(&claude), found(Content::Empty, false));
+    }
+
+    #[test]
+    fn without_a_whole_box_nothing_is_read() {
+        let mut claude = FakeClaude::default();
+        claude.question = true;
+        assert_eq!(seen(&claude), None, "a question");
+
+        let edge = "─".repeat(24);
+        let red = format!("\x1b[31m{edge}\x1b[m");
+        for (what, screen) in [
+            ("a shell", "$ ls\r\n$ ".to_owned()),
+            ("one edge", format!("❯ abc\r\n{edge}\x1b[2;6H")),
+            (
+                "another color",
+                format!("{red}\r\n❯ abc\r\n{edge}\x1b[3;6H"),
+            ),
+            ("no sign", format!("{edge}\r\n  abc\r\n{edge}\x1b[3;6H")),
+            ("nothing inside", format!("{edge}\r\n{edge}\x1b[2;1H")),
+            (
+                "the cursor is somewhere else",
+                format!("{edge}\r\n❯ abc\r\n{edge}\r\n$ \x1b[5;3H"),
+            ),
+            (
+                "a short edge",
+                format!("{edge}\r\n❯ abc\r\n{}\x1b[3;6H", "─".repeat(20)),
+            ),
+        ] {
+            assert_eq!(raw(&screen), None, "{what}");
+        }
+    }
+}

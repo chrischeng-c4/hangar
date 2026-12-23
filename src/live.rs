@@ -6,6 +6,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ use weave_desktop::{action, Action};
 use crate::cells::{self, SearchHighlight, Selection};
 use crate::claude_session::ClaudeSessionInfo;
 use crate::copies::Copies;
+use crate::deliver::steps;
 use crate::terminal::{
     DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
     SpawnOptions, Terminal, INPUT_LIMIT,
@@ -714,44 +716,66 @@ impl Live {
         enter: bool,
         paste: bool,
     ) -> Result<usize, String> {
+        self.type_text(text, enter, paste, None)
+    }
+
+    /// A text with its Enter, for a program that reports nothing as far as the
+    /// window knows. When it turns out to be another one, nothing is typed and
+    /// the receiver hears of it: the message must be [delivered](crate::deliver::deliver).
+    pub(crate) fn send_message(
+        &self,
+        text: &str,
+        paste: bool,
+    ) -> Result<(usize, Receiver<()>), String> {
+        let (back, handed_back) = channel();
+        let bytes = self.type_text(text, true, paste, Some(back))?;
+        Ok((bytes, handed_back))
+    }
+
+    fn type_text(
+        &self,
+        text: &str,
+        enter: bool,
+        paste: bool,
+        back: Option<Sender<()>>,
+    ) -> Result<usize, String> {
         if text.is_empty() {
             if enter {
                 self.write_bytes(b"\r")?;
             }
             return Ok(usize::from(enter));
         }
-        let payload = move |text: &str, claude: bool, bracketed: bool| {
-            let long = text.contains('\n') || text.len() > 32;
-            if paste || (claude && bracketed && long) {
-                input::paste(text, true)
-            } else {
-                text.as_bytes().to_vec()
-            }
-        };
         // For the answer. What is typed goes by the program as it is then.
-        let bracketed = self.shown.borrow().snapshot.bracketed_paste;
-        let total = payload(text, self.is_claude_code(), bracketed).len() + usize::from(enter);
+        let shown = Now {
+            screen: Arc::clone(&self.shown.borrow().snapshot),
+            exit: None,
+            status: self.status(),
+            typed: 0,
+        };
+        let typed = steps(text, paste, enter, &shown);
+        let total = typed.iter().map(|(_, bytes)| bytes.len()).sum();
         let text = text.to_owned();
         let make: MakeSteps = Box::new(move |now| {
-            let claude = now.is_claude_code();
-            let bytes = payload(&text, claude, now.screen.bracketed_paste);
-            let pause = match bytes.len() {
-                257.. => Duration::from_millis(80),
-                33.. => Duration::from_millis(50),
-                _ if claude || paste => Duration::from_millis(50),
-                _ => Duration::ZERO,
-            };
-            let mut steps = at_once(bytes);
-            if enter {
-                steps.push((pause, b"\r".to_vec()));
+            let reports = now.status.as_ref().is_some_and(|s| s.app.is_some());
+            match back {
+                Some(back) if reports => {
+                    let _ = back.send(());
+                    Steps::new()
+                }
+                _ => steps(&text, paste, enter, now),
             }
-            steps
         });
         self.transport.acknowledge_status();
         self.transport
             .write_checked(total, make, Box::new(|_| {}))
             .map_err(|err| format!("failed to write to terminal: {err}"))?;
         Ok(total)
+    }
+
+    /// Whether the program says what it does. A message for it is
+    /// [delivered](crate::deliver::deliver), and not only typed.
+    pub(crate) fn reports(&self) -> bool {
+        self.status().is_some_and(|status| status.app.is_some())
     }
 
     /// Returns up to the last `limit` lines of terminal output (scrollback + screen),
@@ -2007,7 +2031,7 @@ impl Live {
             let _ = self.transport.write_user(&bytes);
         } else if snapshot.alternate_screen && snapshot.alternate_scroll && !input.modifiers.alt {
             let bytes = input::encode_alternate_scroll(lines, snapshot.application_cursor);
-            let _ = self.transport.write_user(&bytes);
+            let _ = self.transport.write_wheel(&bytes);
         } else {
             self.moved.set(true);
             self.transport.scroll(lines);
@@ -3194,6 +3218,9 @@ mod tests {
         }
         fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
             self.inner.send_control_input(text, submit)
+        }
+        fn deliver(&self, message: crate::deliver::Message) -> crate::deliver::Answer {
+            self.inner.deliver(message)
         }
         fn resize(&self, c: u16, r: u16, w: u16, h: u16) -> std::io::Result<()> {
             self.inner.resize(c, r, w, h)

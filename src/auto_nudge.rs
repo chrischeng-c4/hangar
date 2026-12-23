@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::claude_session::{self, AssistantTurn};
 use crate::daemon::{DaemonEvent, DaemonState};
+use crate::input_box::{self, Content};
 use crate::terminal::{BlockKind, State};
 use crate::Program;
 
@@ -694,7 +695,10 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
                 turn.as_ref(),
             );
             if let Some((prompt, reason)) = decision {
-                if transport.send_control_input(&prompt, true).is_ok() {
+                // With a draft in the box the user is writing already.
+                let screen = transport.snapshot();
+                let empty = input_box::read(&screen).is_some_and(|b| b.content == Content::Empty);
+                if empty && transport.send_control_input(&prompt, true).is_ok() {
                     state.notify_auto_nudge_fired(due_id, reason.to_owned(), debounce_ms);
                 }
             }

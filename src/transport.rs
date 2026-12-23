@@ -8,13 +8,15 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::deliver::{half_written_after, try_now, Answer, Direct, Message};
 use crate::input;
 use crate::terminal::{
-    ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot, Terminal,
+    ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot, State,
+    Terminal,
 };
 
 /// Delay between pasting control-plane input and sending the trailing `\r`
@@ -98,6 +100,12 @@ pub trait SessionTransport: Send + Sync {
     /// Increments [`Self::user_input_seq`] monotonically on success for
     /// non-empty writes.
     fn write_user(&self, bytes: &[u8]) -> io::Result<()>;
+
+    /// Sends the wheel of the mouse as arrow keys. In contrast to the keys it
+    /// does not make a half written line.
+    fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_user(bytes)
+    }
 
     /// Sends programmatic input (e.g. from the Control Plane or auto-nudge).
     ///
@@ -186,6 +194,10 @@ pub trait SessionTransport: Send + Sync {
     /// session closes first. `size` is about how many bytes it will be.
     fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()>;
 
+    /// Types a message next to a draft of the user, never into it. Tries once,
+    /// and waits for the end, so the thread that draws does not call it.
+    fn deliver(&self, message: Message) -> Answer;
+
     /// Later input waits until `until` returns.
     fn hold_input(&self, until: Hold);
 
@@ -218,6 +230,8 @@ pub trait SessionTransport: Send + Sync {
 pub struct InProcessTransport {
     terminal: Arc<Terminal>,
     user_input_seq: Arc<AtomicU64>,
+    /// The user's last key was not an Enter.
+    half_written: Arc<AtomicBool>,
     /// The input behind a [`SessionTransport::hold_input`] that goes on.
     held: Arc<Mutex<Option<VecDeque<Later>>>>,
 }
@@ -233,6 +247,7 @@ impl InProcessTransport {
         Self {
             terminal,
             user_input_seq: Arc::default(),
+            half_written: Arc::default(),
             held: Arc::default(),
         }
     }
@@ -263,6 +278,11 @@ impl InProcessTransport {
 
     fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
         self.terminal.write(bytes)?;
+        let status = self.terminal.program_status();
+        if status.is_none_or(|status| status.state != State::Blocked) {
+            let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
+            self.half_written.store(half, Ordering::Release);
+        }
         if !bytes.is_empty() {
             self.user_input_seq.fetch_add(1, Ordering::AcqRel);
         }
@@ -319,6 +339,16 @@ impl SessionTransport for InProcessTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
         let bytes = bytes.to_vec();
         self.in_turn(Box::new(move |to| to.write_now(&bytes)))
+    }
+
+    fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
+        let bytes = bytes.to_vec();
+        self.in_turn(Box::new(move |to| {
+            let half = to.half_written.load(Ordering::Acquire);
+            let written = to.write_now(&bytes);
+            to.half_written.store(half, Ordering::Release);
+            written
+        }))
     }
 
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
@@ -432,6 +462,14 @@ impl SessionTransport for InProcessTransport {
 
     fn write_checked(&self, _size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
         self.in_turn(Box::new(move |to| to.checked_now(make, done)))
+    }
+
+    fn deliver(&self, message: Message) -> Answer {
+        let mut tab = Direct {
+            to: self,
+            half_written: self.half_written.load(Ordering::Acquire),
+        };
+        try_now(&mut tab, &message)
     }
 
     fn hold_input(&self, until: Hold) {
