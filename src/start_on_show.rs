@@ -365,8 +365,15 @@ impl Rusterm {
                 let shell = shell.map(Box::new);
                 tx.send(Told::Started { start: of, shell });
             };
-            if sessions.start_off_thread(tab_id, path.as_deref(), &workspace, &binding, tell) {
-                return;
+            let path = path.as_deref();
+            match sessions.start_off_thread(tab_id, path, &workspace, &binding, tell) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    let failed = sessions.attach_spawned(tab_id, path, Err(error));
+                    self.has_shell(place, failed, &start, sessions);
+                    return;
+                }
             }
         }
         let started = sessions.start_in(tab_id, path.as_deref(), Some(&workspace), shown, &binding);
