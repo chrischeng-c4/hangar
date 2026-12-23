@@ -1256,6 +1256,7 @@ fn quick_tab_picker_lists_group_repos_opens_tab_and_dismisses_with_escape() {
     assert!(window.has("quick-tab-picker-dialog"));
 
     // Lists Root + discovered child git repos with branch badges and `open` on root.
+    window.wait("the repositories", |w| w.has("quick-tab-row-2"));
     assert_eq!(window.name("quick-tab-row-0"), "Root (platform-group)");
     assert!(says(&window, "quick-tab-row-0", "open"));
     assert_eq!(window.name("quick-tab-row-1"), "api");
@@ -1298,6 +1299,9 @@ fn quick_tab_picker_lists_worktrees_and_creates_sibling_worktree() {
     // Open picker via `#quick-open-tab` button.
     window.press("quick-open-tab");
     assert!(window.has("quick-tab-picker-dialog"));
+    window.wait("the worktrees", |w| {
+        w.name("quick-tab-row-0") == "Main checkout (my-service)"
+    });
     assert_eq!(window.name("quick-tab-row-0"), "Main checkout (my-service)");
     assert!(says(&window, "quick-tab-row-0", "main"));
     assert!(says(&window, "quick-tab-row-0", "open"));
@@ -1307,7 +1311,7 @@ fn quick_tab_picker_lists_worktrees_and_creates_sibling_worktree() {
     // Type a new worktree name and click Create.
     window.type_text("feat-picker");
     window.press("quick-tab-worktree-create");
-    assert!(!window.has("quick-tab-picker-dialog"));
+    window.wait("closed picker", |w| !w.has("quick-tab-picker-dialog"));
     window.wait("feat-picker shell", |w| {
         w.grid_of(2).text().contains("in:feat-picker;")
     });
@@ -1432,7 +1436,9 @@ fn workspace_settings_edits_folder_and_name_via_typing_persists_and_preserves_ru
         w.grid_of(2).text().contains("in:beta-group;")
     });
 
-    // Quick Tab Picker (⌘⌥T) discovers repos from the updated folder.
+    // Quick Tab Picker (⌘⌥T) discovers repos from the updated folder. A thread
+    // read it when the folder changed.
+    window.settle(Duration::from_millis(500));
     window.press("quick-open-tab");
     assert!(window.has("quick-tab-picker-dialog"));
     assert_eq!(window.name("quick-tab-row-1"), "svc-one");
