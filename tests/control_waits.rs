@@ -197,6 +197,37 @@ fn a_command_whose_caller_has_gone_is_not_carried_out_later() {
     assert_eq!(names(&mut app), ["too late"]);
 }
 
+/// The error of `rusterm` itself, after the 15 s of a command.
+#[test]
+fn a_time_out_says_whether_the_command_can_still_be_carried_out() {
+    let mut app = App::open("time-out");
+    app.settle();
+    app.daemon.hold(&["write_user"], Duration::from_secs(60));
+    let text = json!({"session_id": 0, "text": "one", "enter": false});
+    let sent = app.begin("tab.send", text);
+    app.serve(Duration::from_millis(500));
+    // The window is not served any more.
+    // As the `rusterm` command and the MCP tools ask.
+    let (send, rename) = std::sync::mpsc::channel();
+    let control = app.control.clone();
+    std::thread::spawn(move || {
+        let params = json!({"workspace": 0, "name": "no"});
+        let _ = send.send(rusterm::cli::send_request(
+            &control,
+            "workspace.update",
+            params,
+        ));
+    });
+    for (asked, want) in [
+        (sent, "may still be carried out"),
+        (rename, "nothing was done"),
+    ] {
+        let answer = asked.recv_timeout(PATIENCE).expect("an answer");
+        let error = answer.expect_err("a time-out");
+        assert!(error.contains(want), "{error}");
+    }
+}
+
 /// `rustermd` keeps the switch of each tab that it was told of.
 #[test]
 fn auto_ask_is_off_for_a_tab_that_is_closed_right_after_it_was_switched_off() {
