@@ -7,9 +7,10 @@
 use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use weave_desktop::{action, Action};
 use weave_reactive::effect;
 
-use crate::{Rusterm, Session, Shared, Status, Workspace};
+use crate::{step, Rusterm, Session, Shared, Status, Workspace};
 
 /// A tab that the user has not used for this many seconds can be quiet.
 pub(crate) const QUIET_AFTER: u64 = 30 * 60;
@@ -35,20 +36,37 @@ pub(crate) fn now() -> u64 {
     })
 }
 
+/// What keeps the strip still, and what waits for it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Hold {
+    /// The pointer is over the strip.
+    pointer: bool,
+    /// The user has changed the tab, and the quiet ones are to be folded.
+    due: bool,
+    /// The workspace of the last change, by the number of its key.
+    workspace: Option<u64>,
+}
+
 /// Notes each change of the shown tab, whatever changed it, and lets a folded
-/// tab out as soon as it works or needs the user.
+/// tab out as soon as it works or needs the user and the strip may move.
 pub(crate) fn watch((state, set_state): Shared) {
     effect(move || {
         if state.with(Rusterm::shows_another_tab) {
             set_state.update(|h| h.note_use(now()));
-        } else if state.with(|h| h.current().is_some_and(Workspace::has_to_unfold)) {
-            set_state.update(|h| {
-                if let Some(workspace) = h.current_mut() {
-                    workspace.unfold();
-                }
-            });
+        } else if state.with(Rusterm::has_to_move) {
+            set_state.update(|h| h.move_strip(now()));
         }
     });
+}
+
+/// Tells the window whether the pointer is over the strip.
+pub(crate) fn hold((_, set_state): Shared, pointer: bool) -> Action {
+    action(move || {
+        set_state.update(|h| {
+            h.strip_hold.pointer = pointer;
+            h.strip_ctl.hold(pointer);
+        });
+    })
 }
 
 impl Session {
@@ -63,12 +81,17 @@ impl Session {
         self.may_stay_folded(shown) && !used
     }
 
+    /// The strip shows it as failed, and `status` does not say so.
+    fn has_failed_start(&self) -> bool {
+        self.start_failed && self.live.is_some()
+    }
+
     /// The part of the rule that does not depend on the time.
     fn may_stay_folded(&self, shown: bool) -> bool {
         !shown
             && !self.pinned
             && self.tty_parent.is_none()
-            && !(self.start_failed && self.live.is_some())
+            && !self.has_failed_start()
             && matches!(self.status, Status::Done | Status::Idle)
     }
 }
@@ -105,11 +128,63 @@ impl Workspace {
     }
 }
 
+/// The strip: the tabs that are not folded.
 impl Workspace {
+    pub(crate) fn folded_count(&self) -> usize {
+        self.sessions.iter().filter(|tab| tab.folded).count()
+    }
+
+    /// The folded tabs that need the user and wait for the strip.
+    pub(crate) fn folded_that_need_the_user(&self) -> usize {
+        let folded = self.sessions.iter().filter(|tab| tab.folded);
+        folded
+            .filter(|tab| tab.status.needs_attention() || tab.has_failed_start())
+            .count()
+    }
+
+    /// The tab of the strip after the shown one, or before it, around the ends.
+    pub(crate) fn next_in_strip(&self, forward: bool) -> usize {
+        let tabs = self.sessions.iter().enumerate();
+        let strip: Vec<usize> = tabs
+            .filter(|(index, tab)| !tab.folded || *index == self.selected)
+            .map(|(index, _)| index)
+            .collect();
+        let here = strip.iter().position(|index| *index == self.selected);
+        here.map_or(self.selected, |here| {
+            strip[step(here, strip.len(), forward)]
+        })
+    }
+
     /// How far the tab at `index` moves to pass the next tab of the strip.
     /// `None` when there is no such tab in its part, pinned or not.
-    pub(crate) fn move_in_strip(&self, _index: usize, _right: bool) -> Option<isize> {
-        None
+    pub(crate) fn move_in_strip(&self, index: usize, right: bool) -> Option<isize> {
+        let pinned = self.sessions.get(index)?.pinned;
+        let passes = |other: &usize| {
+            let other = &self.sessions[*other];
+            other.pinned == pinned && !other.folded
+        };
+        let target = if right {
+            (index + 1..self.sessions.len()).find(passes)
+        } else {
+            (0..index).rev().find(passes)
+        }?;
+        Some(target as isize - index as isize)
+    }
+
+    /// The tab at `closed` was taken out. When it was the shown one, the next
+    /// tab of the strip is shown, else the one before it, and a folded one
+    /// only when no other is left.
+    pub(crate) fn select_after_close(&mut self, closed: usize) {
+        let count = self.sessions.len();
+        if closed < self.selected {
+            self.selected -= 1;
+        } else if closed == self.selected {
+            let in_strip = |index: &usize| !self.sessions[*index].folded;
+            let next = (closed..count).find(in_strip);
+            let next = next.or_else(|| (0..closed).rev().find(in_strip));
+            self.selected = next.unwrap_or(closed);
+        }
+        self.selected = self.selected.min(count.saturating_sub(1));
     }
 }
 
@@ -126,7 +201,7 @@ impl Rusterm {
 
     /// The user has changed the tab: the one that was shown and the one that
     /// is shown now were used at `now`. Then the quiet tabs of the shown
-    /// workspace are folded.
+    /// workspace are folded, or later when the strip has to stay as it is.
     pub(crate) fn note_use(&mut self, now: u64) {
         let shown = self.shown_tab().map(str::to_owned);
         let left = std::mem::replace(&mut self.used_tab, shown.clone());
@@ -140,8 +215,49 @@ impl Rusterm {
                 tab.last_used = Some(now);
             }
         }
+        let workspace = self.current().map(|workspace| workspace.key.number());
+        let same = std::mem::replace(&mut self.strip_hold.workspace, workspace) == workspace;
+        if workspace.is_none() {
+            // The strip is gone, and nothing tells that the pointer left it.
+            self.strip_hold.pointer = false;
+        }
+        self.strip_hold.due = same && self.strip_is_held();
+        let due = self.strip_hold.due;
         if let Some(workspace) = self.current_mut() {
+            if !due {
+                workspace.fold_quiet(now);
+            } else if let Some(tab) = workspace.sessions.get_mut(workspace.selected) {
+                tab.folded = false;
+            }
+        }
+    }
+
+    pub(crate) fn pointer_on_strip(&self) -> bool {
+        self.strip_hold.pointer
+    }
+
+    /// Nothing may move under the pointer, or under the menu of a tab.
+    fn strip_is_held(&self) -> bool {
+        self.strip_hold.pointer || self.tab_menu.is_some()
+    }
+
+    /// Whether the strip changes now, without a change of the shown tab.
+    fn has_to_move(&self) -> bool {
+        !self.strip_is_held()
+            && (self.strip_hold.due || self.current().is_some_and(Workspace::has_to_unfold))
+    }
+
+    fn move_strip(&mut self, now: u64) {
+        let due = std::mem::take(&mut self.strip_hold.due);
+        // The shown tab is to stay in view when the others go.
+        self.moves += u64::from(due);
+        let Some(workspace) = self.current_mut() else {
+            return;
+        };
+        if due {
             workspace.fold_quiet(now);
+        } else {
+            workspace.unfold();
         }
     }
 }

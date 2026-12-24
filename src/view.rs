@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use surface::{Align, Color, EdgeFade, Insets, Length, Node, Rect, Role, Style};
-use surface_app::{CursorStyle, Key, Modifiers, View};
+use surface_app::{CursorStyle, Key, Modifiers, PointerPhase, View};
 use surface_material::{IconSize, MaterialSymbol, Theme, VectorIcon};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -1357,12 +1357,19 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     let mut children = vec![pad(2.)];
     if pinned_count > 0 {
         children.push(pinned_tab_strip(app, workspace, pinned_count, state, ui));
-        if unpinned_count > 0 {
+        if workspace.folded_count() < unpinned_count {
             children.push(pinned_divider());
         }
     }
     if unpinned_count > 0 || pinned_count == 0 {
         children.push(tab_strip(app, workspace, pinned_count, state, ui));
+    }
+    let quiet = workspace.folded_count();
+    if quiet > 0 {
+        // The buttons are at the right end, so that a longer text moves none.
+        children.push(spacer());
+        let need = workspace.folded_that_need_the_user();
+        children.push(quiet_button(quiet, need, state));
     }
     if count > 0 {
         children.push(count_button(count, workspace.tab_sort, state));
@@ -1384,14 +1391,22 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
         )
         .on_press(open_quick_tab_picker(state, ui)),
     );
-    group(
-        "",
-        Style::row()
-            .height(Length::Px(TAB_BAR_HEIGHT))
-            .gap(GAP)
-            .align(Align::Center),
-        children,
-    )
+    let style = Style::row()
+        .height(Length::Px(TAB_BAR_HEIGHT))
+        .gap(GAP)
+        .align(Align::Center);
+    let held = app.pointer_on_strip();
+    View::new(Node::new(Role::Group, "").id("tab-bar").styled(style))
+        .children(children)
+        // Only the first move: the pointer stays free for what is under it.
+        .on_pointer_input(move |input| {
+            let enters = input.phase == PointerPhase::Move && !held;
+            enters.then(|| crate::quiet::hold(state, true))
+        })
+        .on_modifiers_change(move |input| {
+            let leaves = input.position.is_none();
+            leaves.then(|| crate::quiet::hold(state, false))
+        })
 }
 
 /// Pinned tabs fixed to the left of `#tabs`, outside the horizontal scroll container.
@@ -1447,6 +1462,7 @@ fn tab_strip(
         .iter()
         .enumerate()
         .skip(pinned_count)
+        .filter(|(index, session)| !session.folded || *index == workspace.selected)
         .map(|(index, session)| {
             let selected = index == workspace.selected;
             tab(app, index, session, selected, state, ui)
@@ -1480,8 +1496,32 @@ fn tab_strip(
         })
 }
 
+/// How many tabs are folded, and how many of them need the user while the
+/// strip may not move. It opens the list of all tabs.
+fn quiet_button(quiet: usize, need: usize, state: Shared) -> V {
+    let style = Style::row()
+        .height(Length::Px(NEW_TAB_SIZE))
+        .radius(16.)
+        .gap(6.)
+        .align(Align::Center)
+        .border(1., OUTLINE)
+        .state_layer(ON_SURFACE);
+    let text = format!("{quiet} quiet");
+    let mut parts = vec![pad(6.), medium(&text, 12., ON_SURFACE)];
+    let mut name = text;
+    if need > 0 {
+        let needs = format!("{need} {} you", if need == 1 { "needs" } else { "need" });
+        let (artwork, color) = status_look(Status::Waiting);
+        parts.push(icon("quiet-count-needs", artwork, color));
+        parts.push(medium(&needs, 12., color));
+        name = format!("{name}, {needs}");
+    }
+    parts.push(pad(6.));
+    control("quiet-count", &name, style, parts).on_press(open_tab_list(state))
+}
+
 /// Stays at the end of the strip, and opens the list of all tabs.
-fn count_button(count: usize, tab_sort: SortOrder, (_, set_state): Shared) -> V {
+fn count_button(count: usize, tab_sort: SortOrder, state: Shared) -> V {
     let sorted = tab_sort != SortOrder::Manual;
     let width = if sorted {
         COUNT_SORTED_WIDTH
@@ -1507,14 +1547,18 @@ fn count_button(count: usize, tab_sort: SortOrder, (_, set_state): Shared) -> V 
         MaterialSymbol::ExpandMore,
         ON_SURFACE_VARIANT,
     ));
-    control("tab-count", &format!("All tabs, {count}"), style, parts).on_press(action(move || {
+    control("tab-count", &format!("All tabs, {count}"), style, parts).on_press(open_tab_list(state))
+}
+
+fn open_tab_list((_, set_state): Shared) -> Action {
+    action(move || {
         set_state.update(|rusterm| {
             rusterm.tab_menu = None;
             rusterm.workspace_menu = None;
             rusterm.workspace_sort_menu = false;
             rusterm.tab_list = true;
         })
-    }))
+    })
 }
 
 /// Compact MD3 segmented sort order switcher rendered at the top of `#tab-list`.
@@ -1770,8 +1814,8 @@ fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     } else {
         "Pin tab"
     };
-    let can_move_left = workspace.can_move_session(index, -1);
-    let can_move_right = workspace.can_move_session(index, 1);
+    let can_move_left = workspace.move_in_strip(index, false).is_some();
+    let can_move_right = workspace.move_in_strip(index, true).is_some();
 
     let mut entries = vec![
         DesktopMenuItem::new("tab-menu-pin", pin_label, toggle_pin_tab(state, ui, index))
@@ -1781,7 +1825,7 @@ fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         DesktopMenuItem::new(
             "tab-menu-move-left",
             "Move left",
-            move_tab_at(state, ui, index, -1),
+            move_tab_at(state, ui, index, false),
         )
         .leading_symbol(MaterialSymbol::ChevronLeft)
         .disabled(!can_move_left)
@@ -1789,7 +1833,7 @@ fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         DesktopMenuItem::new(
             "tab-menu-move-right",
             "Move right",
-            move_tab_at(state, ui, index, 1),
+            move_tab_at(state, ui, index, true),
         )
         .leading_symbol(MaterialSymbol::ChevronRight)
         .disabled(!can_move_right)

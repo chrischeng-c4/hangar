@@ -1241,6 +1241,7 @@ pub struct Rusterm {
     activity_clock: u64,
     /// The tab that the user used last, by its id.
     used_tab: Option<String>,
+    strip_hold: quiet::Hold,
     /// The "Go to tab" (`⌘P`) modal, while it is open.
     picker: Option<picker::Picker>,
     /// Latest snapshot from `rush --daemon` (or sample data in `--sample`).
@@ -1350,6 +1351,7 @@ impl Rusterm {
             workspace_sort_menu: false,
             activity_clock: 0,
             used_tab: None,
+            strip_hold: quiet::Hold::default(),
             picker: None,
             telemetry: None,
             wanted: Default::default(),
@@ -1693,19 +1695,14 @@ impl Rusterm {
 
     /// Removes a tab of the current workspace. Pinned tabs cannot be closed
     /// directly and return `None`. The selected tab stays selected; when it is
-    /// the removed one, the tab that takes its place is.
+    /// the removed one, the next tab of the strip is.
     pub fn close_session(&mut self, index: usize) -> Option<Session> {
         let workspace = self.current_mut()?;
         if index >= workspace.sessions.len() || workspace.sessions[index].pinned {
             return None;
         }
         let session = workspace.sessions.remove(index);
-        if index < workspace.selected {
-            workspace.selected -= 1;
-        }
-        workspace.selected = workspace
-            .selected
-            .min(workspace.sessions.len().saturating_sub(1));
+        workspace.select_after_close(index);
         Some(session)
     }
 
@@ -2716,8 +2713,7 @@ impl Rusterm {
         let Some(ws) = self.workspaces.get(self.selected) else {
             return;
         };
-        let next = step(ws.selected, ws.sessions.len(), forward);
-        self.select_session(next);
+        self.select_session(ws.next_in_strip(forward));
     }
 
     fn step_workspace(&mut self, forward: bool) {
@@ -5164,26 +5160,31 @@ fn toggle_pin_tab((_, set_state): Shared, ui: &Ui, index: usize) -> Action {
 }
 
 /// Moves the tab at `index` in the current workspace by `delta` within its pin zone.
-fn move_tab_at((_, set_state): Shared, ui: &Ui, index: usize, delta: isize) -> Action {
+/// Moves the tab at `index` past the next tab of the strip on that side.
+fn move_tab_at((_, set_state): Shared, ui: &Ui, index: usize, right: bool) -> Action {
     let ui = ui.clone();
     action(move || {
         show(set_state, &ui, |rusterm| {
             rusterm.tab_menu = None;
-            let ws_idx = rusterm.selected;
-            rusterm.move_session(ws_idx, index, delta);
+            if let Some(ws) = rusterm.current_mut() {
+                if let Some(delta) = ws.move_in_strip(index, right) {
+                    ws.move_session(index, delta);
+                }
+            }
         });
     })
 }
 
-/// Moves the currently selected tab left (`-1`) or right (`+1`) within its pin zone.
-pub(crate) fn move_selected_tab((_, set_state): Shared, ui: &Ui, delta: isize) -> Action {
+/// Moves the shown tab past the next tab of the strip on that side, within its
+/// pin zone.
+pub(crate) fn move_selected_tab((_, set_state): Shared, ui: &Ui, right: bool) -> Action {
     let ui = ui.clone();
     action(move || {
         show(set_state, &ui, |rusterm| {
-            let ws_idx = rusterm.selected;
-            if let Some(ws) = rusterm.workspaces.get(ws_idx) {
-                let tab_idx = ws.selected;
-                rusterm.move_session(ws_idx, tab_idx, delta);
+            if let Some(ws) = rusterm.current_mut() {
+                if let Some(delta) = ws.move_in_strip(ws.selected, right) {
+                    ws.move_session(ws.selected, delta);
+                }
             }
         });
     })
@@ -5882,12 +5883,12 @@ fn shortcuts(
         Shortcut::new(
             Key::ArrowLeft,
             command_shift,
-            move_selected_tab(shared, ui, -1),
+            move_selected_tab(shared, ui, false),
         ),
         Shortcut::new(
             Key::ArrowRight,
             command_shift,
-            move_selected_tab(shared, ui, 1),
+            move_selected_tab(shared, ui, true),
         ),
         Shortcut::new(
             Key::ArrowUp,
@@ -7203,10 +7204,7 @@ fn rpc_tab_close(
         if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
             if tab_idx < ws.sessions.len() {
                 closed = Some(ws.sessions.remove(tab_idx));
-                if tab_idx < ws.selected {
-                    ws.selected -= 1;
-                }
-                ws.selected = ws.selected.min(ws.sessions.len().saturating_sub(1));
+                ws.select_after_close(tab_idx);
                 empty = ws.sessions.is_empty();
             }
         }

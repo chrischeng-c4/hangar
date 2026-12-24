@@ -30,7 +30,7 @@ So a list that folds does not help while the strip still has 50 tabs. That is th
 All of these:
 
 - it is not shown and not pinned;
-- it is `Done`, `Idle` or not started. `Waiting`, `Failed` and `Running` are never quiet, and neither is a tab whose shell could not start;
+- it is `Done`, `Idle` or not started. `Waiting`, `Failed` and `Running` are never quiet, and neither is a tab whose shell could not start. A shell that ended with an error can be quiet;
 - it is no private terminal (`rusterm tty`);
 - **the user** has not shown it or typed in it for 30 minutes.
 
@@ -45,7 +45,8 @@ The time of the last use is saved (section 10), so a restart changes nothing. A 
 ## 4. Nothing moves under the pointer
 
 - **Out of the fold:** at once when the tab works or needs the user, at its own place in the strip. While the pointer is over the strip or a tab menu is open, it waits until the pointer has left.
-- **Into the fold:** only when the user changes the tab or the workspace. Time alone moves nothing that the user looks at.
+- **Into the fold:** only when the user changes the tab or the workspace. Time alone moves nothing that the user looks at. After a click in the strip it waits too, until the pointer has left. Another workspace is another strip and is folded at once.
+- **Under a still pointer** the strip also does not scroll by itself when `1 needs you` makes it narrower. The buttons stand at the right end, so the longer text moves none of them.
 - **The open list:** groups are made when it opens and stay until it closes. States change in place. When a tab in the closed fold needs the user meanwhile, the line of the fold says so.
 - **The shown tab** is never in the fold. In the list it stands in the group of its state, or under `Just used`.
 

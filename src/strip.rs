@@ -69,11 +69,18 @@ struct StripInner {
     selected: Option<NodeGeometry>,
     last_tabs_reveal: Option<(usize, u64, u32)>,
     last_sel_reveal: Option<(usize, u64, u32)>,
+    held: bool,
 }
 
 impl StripController {
     pub fn attach(&self, queue: Queue<Action>) {
         self.inner.borrow_mut().queue = Some(queue);
+    }
+
+    /// While the pointer is over the strip a change of its width does not
+    /// scroll it. A move of the user does.
+    pub fn hold(&self, held: bool) {
+        self.inner.borrow_mut().held = held;
     }
 
     /// Updates cached geometry from `Setup::node_geometry_changed`.
@@ -104,11 +111,13 @@ impl StripController {
         let content = tabs.content_size.map_or(view, |(w, _)| w);
         let scroll_x = tabs.scroll_offset.0;
         let key = (workspace, moves, view.to_bits());
-        let needs_reveal = if is_selected {
-            inner.last_sel_reveal != Some(key)
+        let last = if is_selected {
+            inner.last_sel_reveal
         } else {
-            inner.last_tabs_reveal != Some(key)
+            inner.last_tabs_reveal
         };
+        let only_width = last.is_some_and(|last| (last.0, last.1) == (workspace, moves));
+        let needs_reveal = last != Some(key) && !(inner.held && only_width);
         if needs_reveal {
             if let Some(selected) = inner.selected {
                 let tab_start = selected.bounds.x - tabs.bounds.x + scroll_x;

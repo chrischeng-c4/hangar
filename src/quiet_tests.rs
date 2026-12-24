@@ -438,6 +438,13 @@ fn pointer(window: &mut Harness, phase: PointerPhase, x: f32, y: f32) {
     runtime.dispatch_pointer_input(input).expect("the pointer");
 }
 
+/// A change that does not come from the window, as a report of a program.
+fn change(window: &mut Harness, set_state: WriteSignal<Rusterm>, apply: impl FnOnce(&mut Rusterm)) {
+    set_state.update(apply);
+    window.runtime_mut().wake().expect("a wake");
+    window.draw();
+}
+
 fn move_to(window: &mut Harness, x: f32, y: f32) {
     pointer(window, PointerPhase::Move, x, y);
     window.draw();
@@ -624,8 +631,9 @@ fn nothing_in_the_strip_moves_while_the_pointer_is_over_it() {
         .map(|id| bounds(window, id))
     };
     let before = places(&window);
-    set_state.update(|h| h.workspaces[0].sessions[2].status = Status::Waiting);
-    window.draw();
+    change(&mut window, set_state, |h| {
+        h.workspaces[0].sessions[2].status = Status::Waiting
+    });
     assert_eq!(strip(&window, state), ["left", "shown", "right"]);
     assert_eq!(places(&window), before);
     assert_eq!(said(&window, "quiet-count"), "6 quiet, 1 needs you");
@@ -641,8 +649,9 @@ fn the_pointer_that_leaves_the_window_lets_a_busy_tab_out_too() {
     let (mut window, (state, set_state)) = window(Rusterm::new(vec![between()]));
     let (x, y) = middle(&window, "session-4");
     move_to(&mut window, x, y);
-    set_state.update(|h| h.workspaces[0].sessions[2].status = Status::Running);
-    window.draw();
+    change(&mut window, set_state, |h| {
+        h.workspaces[0].sessions[2].status = Status::Running
+    });
     assert_eq!(strip(&window, state), ["left", "shown", "right"]);
     window.runtime_mut().dispatch(Event::PointerLeave).unwrap();
     window.draw();
@@ -680,8 +689,7 @@ fn a_folded_tab_that_the_user_goes_to_is_in_the_strip_at_once() {
     let (mut window, (state, set_state)) = window(Rusterm::new(vec![between()]));
     let (x, y) = middle(&window, "session-4");
     move_to(&mut window, x, y);
-    set_state.update(|h| h.select_session(2));
-    window.draw();
+    change(&mut window, set_state, |h| h.select_session(2));
     assert_eq!(strip(&window, state), ["left", "quiet-1", "shown", "right"]);
 }
 
@@ -691,8 +699,7 @@ fn another_workspace_is_folded_at_once_also_with_the_pointer_over_the_strip() {
     let (mut window, (state, set_state)) = window(Rusterm::new(vec![between(), workspace(FEWEST)]));
     let (x, y) = middle(&window, "session-4");
     move_to(&mut window, x, y);
-    set_state.update(|h| h.select_workspace(1));
-    window.draw();
+    change(&mut window, set_state, |h| h.select_workspace(1));
     assert_eq!(strip(&window, state), ["shown"]);
 }
 
@@ -700,16 +707,46 @@ fn another_workspace_is_folded_at_once_also_with_the_pointer_over_the_strip() {
 fn an_open_menu_of_a_tab_holds_the_strip() {
     quiet::set_now(Some(NOW));
     let (mut window, (state, set_state)) = window(Rusterm::new(vec![between()]));
-    set_state.update(|h| {
+    change(&mut window, set_state, |h| {
         h.tab_menu = Some(TabContextMenu {
             index: 4,
             position: (300., 60.),
         });
         h.workspaces[0].sessions[2].status = Status::Waiting;
     });
-    window.draw();
     assert_eq!(strip(&window, state), ["left", "shown", "right"]);
-    set_state.update(|h| h.tab_menu = None);
-    window.draw();
+    change(&mut window, set_state, |h| h.tab_menu = None);
     assert_eq!(strip(&window, state), ["left", "quiet-1", "shown", "right"]);
+}
+
+#[test]
+fn a_strip_that_is_scrolled_stays_where_it_is_under_the_pointer() {
+    quiet::set_now(Some(NOW));
+    let mut shop = workspace(6);
+    let busy = (0..12).map(|n| tab(&format!("busy-{n}"), Status::Running));
+    shop.sessions.extend(busy);
+    let (mut window, (state, set_state)) = window(Rusterm::new(vec![shop]));
+    // The shown tab is scrolled out of the view.
+    let (x, y) = middle(&window, "tabs");
+    let (delta_x, delta_y) = (100_000., 0.);
+    let wheel = Event::Scroll {
+        x,
+        y,
+        delta_x,
+        delta_y,
+    };
+    window.runtime_mut().dispatch(wheel).unwrap();
+    window.draw();
+    move_to(&mut window, x, y);
+    let start = bounds(&window, "tabs").x;
+    assert!(bounds(&window, "session-0").x < start);
+    let before = bounds(&window, "session-18").x;
+    let width = bounds(&window, "tabs").width;
+    change(&mut window, set_state, |h| {
+        h.workspaces[0].sessions[2].status = Status::Waiting
+    });
+    window.draw();
+    assert!(bounds(&window, "tabs").width < width, "the text is longer");
+    assert_eq!(bounds(&window, "session-18").x, before);
+    assert_eq!(state.with(|h| folded(&h.workspaces[0]).len()), 6);
 }
