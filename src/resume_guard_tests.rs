@@ -1017,8 +1017,9 @@ fn one_conversation_one_tab_with_a_waiting_one() {
     let tabs = &shown.workspaces[0].sessions;
     assert_eq!(ids(&tabs[0]), both(None, Some("x")));
     assert_eq!(ids(&tabs[1]), both(Some("x"), None));
-    assert!(shown.holds("x"));
-    assert!(rusterm(vec![tab(None, Some("x"))]).holds("x"));
+    assert!(shown.shows_in_a_tab("x"));
+    // One that only waits for it has not got it (#257).
+    assert!(!rusterm(vec![tab(None, Some("x"))]).shows_in_a_tab("x"));
     // Of two that wait, one.
     let shown = launched(vec![tab(None, Some("x")), tab(None, Some("x"))]);
     let tabs = &shown.workspaces[0].sessions;
@@ -1875,6 +1876,53 @@ fn a_text_that_is_sent_while_the_conversation_is_watched_stops_the_line() {
     let found = crate::resume_once::look(vec![pending]);
     sent.join().unwrap();
     assert_eq!(super::test::WAITS.with(std::cell::Cell::get), 1);
+    assert_eq!(shell.prompt(), Prompt::Typed);
+    assert!(matches!(found[0].1, Found::InUse), "typed after `make`");
+}
+
+/// The same when its own conversation comes in place of the newer one.
+#[test]
+fn a_text_that_is_sent_meanwhile_stops_the_line_of_the_own_conversation() {
+    use crate::resume_once::{Found, Look, Pending};
+    use crate::terminal::{Prompt, SpawnOptions, Terminal};
+    use crate::transport::{InProcessTransport, SessionTransport};
+    let home = Home::new();
+    age(&home.said("own"), 3600);
+    let path = home.said("x");
+    age(&path, 1);
+    let script = r"stty -icanon -echo; printf '$ \033]133;B\007\033[?2004h'; read line";
+    let mut options = SpawnOptions::new("/bin/sh", "/tmp");
+    options.args = vec!["-c".into(), script.into()];
+    let shell = Terminal::spawn(options, || {}).unwrap();
+    let shell = Arc::new(InProcessTransport::new(shell));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while shell.prompt() != Prompt::Ready {
+        assert!(Instant::now() < deadline, "{:?}", shell.prompt());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let two = tab(Some("own"), Some("x"));
+    let pending = Pending {
+        tab_id: two.tab_id.clone(),
+        live: 1,
+        binding: Default::default(),
+        places: crate::resume_guard::Places::current(),
+        input_seq: shell.user_input_seq(),
+        seen: Some("own".to_owned()),
+        look: Look::First {
+            tab: Box::new(two),
+            held: Default::default(),
+            gone: None,
+            left: Some(shell.clone()),
+        },
+    };
+    let sender = Arc::clone(&shell);
+    let sent = std::thread::spawn(move || {
+        std::thread::sleep(WATCH / 4);
+        append(&path, &said("assistant"));
+        sender.send_control_input("make", false).unwrap();
+    });
+    let found = crate::resume_once::look(vec![pending]);
+    sent.join().unwrap();
     assert_eq!(shell.prompt(), Prompt::Typed);
     assert!(matches!(found[0].1, Found::InUse), "typed after `make`");
 }

@@ -13,7 +13,7 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action, Sender};
 use weave_surface::desktop::{BannerSeverity, BannerView};
 
-use crate::claude_session::is_valid_session_id;
+use crate::claude_session::{is_valid_session_id, ClaudeSessionInfo};
 use crate::live::SessionId;
 use crate::look::UI_FONT_FAMILY;
 use crate::names::APP;
@@ -55,6 +55,9 @@ pub(crate) struct Notice {
     pub dismissed: bool,
     /// "Resume" of the Inspector asked for it: the tab does not keep it.
     pub listed: bool,
+    /// The other conversation that the tab had when the notice came. The
+    /// notice goes when that one runs in the tab.
+    pub own: Option<String>,
 }
 
 impl Notice {
@@ -67,6 +70,7 @@ impl Notice {
             checked: None,
             dismissed: false,
             listed: false,
+            own: None,
         }
     }
 
@@ -388,8 +392,28 @@ impl Rusterm {
     /// Notes that the tab did not resume `id`.
     pub(crate) fn note(&mut self, tab_id: &str, id: &str, state: State, binding: &Binding) {
         let home = Places::current().home;
-        let notice = Notice::new(id, state, binding, home.as_deref());
+        let mut notice = Notice::new(id, state, binding, home.as_deref());
+        notice.own = match self.notices.get(tab_id).filter(|old| old.id == id) {
+            // Another Claude can run in the tab by now.
+            Some(old) => old.own.clone(),
+            None => {
+                let own = self.tab(tab_id).map(|(_, tab)| &tab.claude_session_id);
+                own.cloned().flatten().filter(|own| own != id)
+            }
+        };
         self.notices.insert(tab_id.to_owned(), notice);
+    }
+
+    /// Whether the tab has a notice about another conversation than its own,
+    /// and its own one is the `detected` one.
+    pub(crate) fn notice_is_over(
+        &self,
+        tab: &Session,
+        detected: Option<&ClaudeSessionInfo>,
+    ) -> bool {
+        let notice = self.notices.get(&tab.tab_id).filter(|n| !n.listed);
+        let own = notice.and_then(|notice| notice.own.as_deref());
+        own.is_some_and(|own| self.shows(tab, own, detected))
     }
 
     /// What a press in the tab asks about. The tabs that have a conversation
@@ -524,6 +548,10 @@ impl Rusterm {
             if dropped {
                 self.press_failed(&tab_id);
             }
+            return;
+        }
+        // Its own conversation came up while this one was watched.
+        if kind == Kind::First && tab.runs_its_own() {
             return;
         }
         let known = self.notices.get(&tab_id).filter(|notice| notice.id == id);
