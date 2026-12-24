@@ -993,4 +993,147 @@ mod tests {
         let snap2 = screen.snapshot();
         assert!(snap2.title.is_none());
     }
+
+    /// Rows 3 to 8 scroll, the ones around them stand still.
+    const PART: &str = "\x1b[3;8r\x1b[8;1H";
+
+    /// A screen of 10 rows with lines from 1 to `lines`, as after `echo`.
+    fn printed(lines: usize, scrollback: usize) -> (Screen, Parser) {
+        let size = Size {
+            columns: 20,
+            rows: 10,
+        };
+        let mut screen = Screen::new(size, scrollback, None);
+        let mut parser = Parser::default();
+        let text: String = (1..=lines).map(|line| format!("line {line}\r\n")).collect();
+        print(&mut screen, &mut parser, &text);
+        (screen, parser)
+    }
+
+    fn print(screen: &mut Screen, parser: &mut Parser, text: &str) {
+        screen.advance(parser, text.as_bytes(), || None, || (0, true));
+    }
+
+    /// The history, how far the view is scrolled up, and its first two rows.
+    fn view(screen: &mut Screen) -> (usize, usize, [String; 2]) {
+        let now = screen.snapshot();
+        let rows = [now.row_text(0), now.row_text(1)];
+        (now.history, now.scroll_offset, rows)
+    }
+
+    fn lines(first: usize) -> [String; 2] {
+        [format!("line {first}"), format!("line {}", first + 1)]
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_while_a_part_of_the_screen_scrolls() {
+        // The history has room, or it is full.
+        for (count, scrollback, history) in [(15, 100, 6), (15, 6, 6), (40, 6, 6)] {
+            let (mut screen, mut parser) = printed(count, scrollback);
+            screen.scroll(2);
+            let before = view(&mut screen);
+            assert_eq!(before, (history, 2, lines(count - 10)));
+            // One at a time, and more than the history in one piece.
+            for text in ["one\n".to_owned(), "more\n".repeat(3000)] {
+                print(&mut screen, &mut parser, &format!("{PART}{text}"));
+                assert_eq!(view(&mut screen), before, "{count} lines, {scrollback}");
+            }
+            // Lines that are deleted below the top scroll the rest too.
+            print(&mut screen, &mut parser, "\x1b[r\x1b[4;1H\x1b[5M\x1b[5M");
+            assert_eq!(view(&mut screen), before, "{count} lines, {scrollback}");
+        }
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_when_a_part_and_the_whole_screen_scroll_together() {
+        let whole = "\x1b[r\x1b[10;1H\n\n\n";
+        for scrollback in [100, 6] {
+            let (mut screen, mut parser) = printed(15, scrollback);
+            screen.scroll(2);
+            let part = "part\n".repeat(50);
+            print(&mut screen, &mut parser, &format!("{PART}{part}{whole}"));
+            // Three lines went into the history, so the view is three further up.
+            let history = scrollback.min(9);
+            assert_eq!(view(&mut screen), (history, 5, lines(5)), "{scrollback}");
+        }
+    }
+
+    #[test]
+    fn a_view_whose_lines_left_the_history_shows_the_oldest_ones() {
+        let (mut screen, mut parser) = printed(15, 6);
+        screen.scroll(5);
+        assert_eq!(view(&mut screen), (6, 5, lines(2)));
+        let whole = "\n".repeat(4);
+        print(
+            &mut screen,
+            &mut parser,
+            &format!("{PART}x\n\x1b[r\x1b[10;1H{whole}"),
+        );
+        assert_eq!(view(&mut screen), (6, 6, lines(5)));
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_over_a_synchronized_update_and_the_other_screen() {
+        let part = format!("{PART}{}", "part\n".repeat(50));
+        let (mut screen, mut parser) = printed(15, 100);
+        screen.scroll(2);
+        let before = view(&mut screen);
+
+        // An update that the program ends, and one that runs out of time.
+        print(&mut screen, &mut parser, "\x1b[?2026h");
+        print(&mut screen, &mut parser, &part);
+        print(&mut screen, &mut parser, "\x1b[?2026l");
+        assert_eq!(view(&mut screen), before);
+        print(&mut screen, &mut parser, &format!("\x1b[?2026h{part}"));
+        assert_eq!(view(&mut screen), before);
+        screen.end_sync(&mut parser);
+        assert_eq!(view(&mut screen), before);
+
+        // To the other screen and back, in the same piece as the scrolling.
+        print(&mut screen, &mut parser, &format!("{part}\x1b[?1049h"));
+        assert_eq!(view(&mut screen).1, 0);
+        print(&mut screen, &mut parser, &part);
+        assert_eq!(view(&mut screen).1, 0);
+        print(&mut screen, &mut parser, "\x1b[?1049l");
+        assert_eq!(view(&mut screen), before);
+    }
+
+    #[test]
+    fn a_view_stays_inside_the_history_when_the_size_or_the_history_changes() {
+        let part = format!("{PART}{}", "part\n".repeat(50));
+        let sizes = [(20, 14), (20, 4), (7, 10), (3, 3), (60, 30), (20, 10)];
+        for with_size in [false, true] {
+            let (mut screen, mut parser) = printed(40, 100);
+            for (columns, rows) in sizes {
+                screen.scroll(3);
+                print(&mut screen, &mut parser, &part);
+                // On the other screen the size of both changes.
+                print(&mut screen, &mut parser, &format!("{part}\x1b[?1049h"));
+                if with_size {
+                    screen.resize(Size { columns, rows });
+                }
+                print(&mut screen, &mut parser, "\x1b[?1049l");
+                if with_size {
+                    screen.resize(Size {
+                        columns: 20,
+                        rows: 10,
+                    });
+                }
+                let now = screen.snapshot();
+                assert!(now.scroll_offset <= now.history, "{columns}x{rows}");
+            }
+        }
+        for clear in ["\x1b[3J", "\x1bc", "\x1b[2J\x1b[3J"] {
+            let (mut screen, mut parser) = printed(40, 100);
+            screen.scroll(3);
+            print(&mut screen, &mut parser, &format!("{part}{clear}{part}"));
+            assert_eq!(view(&mut screen).1, 0, "{clear:?}");
+        }
+        let (mut screen, mut parser) = printed(40, 100);
+        screen.scroll(3);
+        print(&mut screen, &mut parser, &part);
+        screen.clear_scrollback();
+        print(&mut screen, &mut parser, &part);
+        assert_eq!((view(&mut screen).0, view(&mut screen).1), (0, 0));
+    }
 }
