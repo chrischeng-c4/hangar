@@ -179,7 +179,10 @@ fn every_entry_of_a_menu_has_one_line_and_is_completely_visible() {
                 window.show(menu);
                 let entries = entries(menu, pinned);
                 let texts = window.texts(menu);
-                assert_eq!(texts.len(), entries.len(), "{what}: {texts:?}");
+                // With two profiles, each one also shows its key (#218).
+                let keys = if menu == PROFILE { 2 } else { 0 };
+                let expected = entries.len() + keys;
+                assert_eq!(texts.len(), expected, "{what}: {texts:?}");
                 for (text, at, line) in texts {
                     assert!(
                         at.height < 1.5 * line,
