@@ -2360,8 +2360,7 @@ impl Rusterm {
     fn in_owner(&mut self, id: SessionId, apply: impl FnOnce(&mut Self)) {
         if let Some(owner) = self.owner(id) {
             let prev = std::mem::replace(&mut self.profile_index, owner);
-            apply(self);
-            self.profile_index = prev;
+            later::then_put_back(self, apply, |h| h.profile_index = prev);
         }
     }
     fn tab_id_of(&self, id: SessionId) -> Option<String> {
