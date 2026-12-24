@@ -15,7 +15,8 @@ It tells macOS that it is at work (`NSProcessInfo.beginActivityWithOptions`), an
 **The activity is held while**
 
 - a program in a tab says that it works: the tab has the status Running, its shell runs, and `rustermd` can be reached. Tabs of every profile count, shown or not; or
-- a control command is in work, from the moment its request is read until its caller has the answer and nothing of it is left to do;
+- a control command is in work, from the moment its request is read until its caller has the answer and the window is done with it; or
+- a text waits for a Claude that is still starting: `tab send` has its answer long before the text is typed;
 - **and for 60 s after the last of these**, because commands come in groups.
 
 **It is not held** for idle shells, for an agent that waits for the user, or for a tab that has not started. A window with only idle tabs saves energy as before.
@@ -45,7 +46,7 @@ The same work took about six times the energy at the normal priority in the tria
 
 `beginActivityWithOptions` waits for an answer of macOS: a few milliseconds, but 1.3 s was measured in an app that was held back. So **only the thread `awake` calls it**. The window and the control threads leave a note and go on. Notes are values, not a queue: when a program starts and stops while macOS is late, only the last state counts.
 
-While a program works, this thread looks every 5 s whether `rustermd` is still there. Nothing wakes the window when `rustermd` goes away, and the tabs would keep the status Running. Without a working program it sleeps without a timer.
+While a program works, this thread looks every 5 s whether `rustermd` is still there. Nothing wakes the window when `rustermd` goes away, and the tabs would keep the status Running. With only idle tabs it sleeps without a timer.
 
 When the window closes, the thread ends the activity. macOS ends it too when the process ends.
 
@@ -53,7 +54,10 @@ When the window closes, the thread ends the activity. macOS ends it too when the
 
 - A program that does not report its state ([Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)), such as a build in a plain shell, looks like an idle one and does not hold the activity. Its `rusterm` commands do.
 - The first command after a long quiet time finds a window that is held back. It waits until macOS has lifted the priority, about a second on a busy Mac.
-- `tty.run` holds the activity only while it starts, not for as long as its program runs: that can wait for the user for hours.
+- The same holds for a program that begins to work by itself after a long quiet time, for example after an automatic nudge: the window hears of it late, and is quick from then on.
+- An interactive command (`tty.run`) and the tab of a sign-in hold the activity only while they start. They have the status Running for as long as they are there, and can wait for the user for hours.
+- A program that dies while it says that it works keeps its status when its shell does not mark its prompts (OSC 133). Until the tab gets another report or is closed, it holds the activity.
+- `tab send` to a program that takes no input is in work until the text is written, also after its caller has given up.
 - `--sample`, `--smoke`, the window of a move and the one that says that a restart failed do not hold it.
 
 ## How to look at it

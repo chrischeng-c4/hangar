@@ -85,7 +85,7 @@ struct Notes {
     programs: bool,
     /// How many commands are in work.
     commands: usize,
-    /// A command began since the thread looked last. It can be over by now.
+    /// Work began since the thread looked last. It can be over by now.
     asked: bool,
     /// Whether `rustermd` is gone.
     gone: Option<Box<dyn Fn() -> bool + Send>>,
@@ -197,7 +197,10 @@ impl Awake {
     pub(crate) fn programs(&self, work: bool) {
         if let Some(shared) = &self.0 .0 {
             if shared.notes().programs != work {
-                shared.note(|notes| notes.programs = work);
+                shared.note(|notes| {
+                    notes.programs = work;
+                    notes.asked |= work;
+                });
             }
         }
     }
@@ -256,14 +259,21 @@ impl fmt::Debug for InWork {
 }
 
 impl Rusterm {
-    /// Whether a program in any tab of any profile says that it works.
+    /// Whether a program in any tab of any profile says that it works, or a
+    /// text waits for one. Its command was answered long ago.
     pub(crate) fn is_at_work(&self) -> bool {
+        if self.awaited.values().any(|text| !text.is_idle()) {
+            return true;
+        }
         let workspaces = self.profiles.iter().flat_map(|p| &p.workspaces);
         workspaces.flat_map(|w| &w.sessions).any(|tab| {
             tab.live.is_some()
                 && tab.exit.is_none()
                 && tab.status == Status::Running
                 && !tab.restored_status_pending
+                // Its status says only that it is there: it can wait for a
+                // password, or for the browser of a sign-in.
+                && tab.tty_parent.is_none()
         })
     }
 }
