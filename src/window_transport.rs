@@ -481,9 +481,11 @@ impl Readers {
 
     fn show(&self, id: SessionId, shown: bool) {
         let mut work = lock(&self.shared.work);
-        let mut due = false;
+        let (mut due, mut reads) = (false, false);
         if let Some(tab) = work.tabs.get_mut(&id) {
             due = shown && tab.details;
+            // What `Work::take` gives a reader for a shown and a hidden tab.
+            reads = if shown { tab.screen_due } else { tab.state_due };
             // What a hidden tab printed is still marked. The rest is current.
             if shown && !tab.shown && (tab.screen_due || tab.screen_asked) {
                 tab.mirror.old.store(true, Ordering::Release);
@@ -495,7 +497,9 @@ impl Readers {
             work.details_due = Some(Instant::now());
         }
         drop(work);
-        self.shared.changed.notify_all();
+        if due || reads {
+            self.shared.changed.notify_all();
+        }
     }
 }
 
