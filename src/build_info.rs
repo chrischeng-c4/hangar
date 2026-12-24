@@ -382,14 +382,13 @@ mod revision_tests {
     /// The line for people has no commit, so it is no second try for the commit.
     #[test]
     fn a_rush_that_is_late_once_still_says_its_commit() {
-        let path = rush(
-            "late",
-            r#"mkdir "$0.asked" 2>/dev/null && exec sleep 5"#,
-            "",
-        );
-        // Only the first answer is late. When the machine is so busy that the next
-        // one is late too, the app asks again, and so does this.
-        let commit = std::iter::repeat_with(|| ask_revision(&path)).find_map(Result::ok);
+        // The first answer of each of them is late, so one question gets the commit
+        // only with its second try. On a very busy machine that one can be late
+        // too. Then the next program is asked, and never the same one again.
+        let commit = (0..20).find_map(|n| {
+            let late = r#"mkdir "$0.asked" 2>/dev/null && exec sleep 5"#;
+            ask_revision(&rush(&format!("late-{n}"), late, "")).ok()
+        });
         assert_eq!(commit, Some(Some("c".repeat(40))));
     }
 
