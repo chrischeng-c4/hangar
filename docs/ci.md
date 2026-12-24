@@ -27,6 +27,8 @@ A draft cannot be merged, and a push to it brings no check with the name `gate`.
 - `lint`: clippy. `test`: all tests, in two parts (`scripts/test-part.sh`).
 - The last job decides (`scripts/ci-gate.sh`).
 
+A full run takes about 14 minutes and uses about 24 minutes of macOS, `dmg` about 8 more. The Linux jobs take less than a minute.
+
 When a draft becomes ready while its run goes on, the new run replaces it. A run by hand and the run of a pull request do not cancel each other.
 
 On `main` a run that has started goes on to its end. Only one run waits behind it: when another commit comes, the waiting run is cancelled and the newer one waits. So not every commit of `main` has a run of its own, but the newest one always gets it, and it tests everything before it too.
@@ -63,6 +65,11 @@ This applies only to pull requests into `main`. A pull request into another bran
 The search for the old name reads the documents too, so it runs in every run. It needs only `git`, `rustc` and the files: `scripts/ci-names.sh` compiles `tests/names.rs` without the crate, so that file uses only the standard library.
 
 ## When something goes wrong
+
+- **Everything runs although only documents change:** the log of the job `files` names the first reason, for example `everything runs: README.md is not only a document`. `gh run view --log` can leave a job out. Then take its number from the first command and its log from the second:
+
+      gh run view <run id> --json jobs --jq '.jobs[] | "\(.databaseId) \(.name)"'
+      gh api repos/{owner}/{repo}/actions/jobs/<job number>/logs
 
 - **`gate` is red although every test passed:** look at `files` and `linux`. Repeat the failed jobs with `gh run rerun <run id> --failed`.
 - **A ready pull request waits for `gate` and no run is there:** GitHub starts no run while the branch has a conflict with its base. Resolve it and push.
