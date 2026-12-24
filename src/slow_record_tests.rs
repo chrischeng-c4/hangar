@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::slow_record::{
-    control_part, frame, part, pressed, turn, watch, watch_with, Record, Times, LIMIT, MOST_BYTES,
+    control_part, frame, part, pressed, turn, watch, watch_with, Frame, Record, Times, LIMIT,
+    MOST_BYTES,
 };
 
 const LATE: Duration = Duration::from_millis(150);
@@ -394,30 +395,69 @@ fn a_late_frame_says_what_it_waited_for() {
     watch(&record(&folder));
     let ms = Duration::from_millis;
     let wanted = Instant::now().checked_sub(ms(1500)).unwrap();
-    frame(wanted, None, ms(10), ms(900));
-    frame(wanted, Some(wanted + ms(1400)), ms(10), ms(1300));
-    // The two waits can overlap.
-    frame(wanted, Some(wanted + ms(200)), ms(150), ms(120));
+    let waits = Frame {
+        gpu: ms(10),
+        drawable: ms(900),
+        drawable_call: ms(300),
+        skipped: 3,
+        ..Frame::at(wanted)
+    };
+    frame(waits);
+    frame(Frame {
+        presented: Some(wanted + ms(1400)),
+        drawable: ms(1250),
+        drawable_call: ms(650),
+        configure: ms(20),
+        draw: ms(30),
+        skipped: 4,
+        configured: 2,
+        ..waits
+    });
+    // The waits can overlap.
+    frame(Frame {
+        presented: Some(wanted + ms(200)),
+        gpu: ms(150),
+        drawable: ms(120),
+        ..Frame::at(wanted)
+    });
     let lines = until("three lines", || {
         Some(read(&folder.file())).filter(|lines| lines.len() == 3)
     });
+    // All that a line has, but for these.
     let of = |line: &Value| {
-        let times = ["ms", "gpu", "drawable", "rest"].map(|name| self::ms(&line[name]));
-        (line["stage"].as_str().unwrap().to_owned(), times)
+        let mut line = line.as_object().unwrap().clone();
+        for other in ["at", "load"] {
+            line.remove(other).expect("in each line");
+        }
+        Value::Object(line)
     };
-    let (stage, [all, gpu, drawable, rest]) = of(&lines[0]);
-    assert_eq!((stage.as_str(), gpu, drawable), ("frame waits", 10, 900));
-    assert!(all >= 1500 && rest >= all - 911, "{lines:?}");
-    assert_eq!(of(&lines[1]), ("frame".into(), [1400, 10, 1300, 90]));
-    assert_eq!(of(&lines[2]), ("frame".into(), [200, 150, 120, 0]));
-    assert!(lines.iter().all(|line| line["load"].is_number()));
+    let all = self::ms(&lines[0]["ms"]);
+    assert!(all >= 1500, "{lines:?}");
+    // The part of `drawable` is not taken away twice.
+    let rest = self::ms(&lines[0]["rest"]);
+    assert!((all - 911..=all - 910).contains(&rest), "{lines:?}");
+    let first = json!({
+        "stage": "frame waits", "ms": lines[0]["ms"], "gpu": 10, "drawable": 900,
+        "drawable_call": 300, "configure": 0, "draw": 0, "rest": lines[0]["rest"],
+        "skipped": 3, "configured": 0,
+    });
+    assert_eq!(of(&lines[0]), first);
+    let second = json!({
+        "stage": "frame", "ms": 1400, "gpu": 10, "drawable": 1250, "drawable_call": 650,
+        "configure": 20, "draw": 30, "rest": 90, "skipped": 4, "configured": 2,
+    });
+    assert_eq!(of(&lines[1]), second);
+    let third = json!({
+        "stage": "frame", "ms": 200, "gpu": 150, "drawable": 120, "drawable_call": 0,
+        "configure": 0, "draw": 0, "rest": 0, "skipped": 0, "configured": 0,
+    });
+    assert_eq!(of(&lines[2]), third);
 }
 
 /// Such as `--sample`, or while the window is made.
 #[test]
 fn a_late_frame_without_a_record_is_nothing() {
-    let now = Instant::now();
-    frame(now, None, Duration::ZERO, Duration::ZERO);
+    frame(Frame::at(Instant::now()));
 }
 
 #[test]

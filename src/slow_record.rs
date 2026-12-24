@@ -478,25 +478,65 @@ fn turn_ends() {
 /// is that of the window's thread at that time.
 pub fn with_late_frames<M>(config: HostConfig<M>) -> HostConfig<M> {
     config.with_late_frames(LIMIT, |late| {
-        frame(late.wanted, late.presented, late.gpu, late.drawable);
+        frame(Frame {
+            wanted: late.wanted,
+            presented: late.presented,
+            gpu: late.gpu,
+            drawable: late.drawable,
+            ..Frame::at(late.wanted)
+        });
     })
 }
 
-/// A frame that was wanted at `wanted` was handed over late, or is not yet when
-/// `presented` is `None`. Only hands the values over.
+/// What Surface says of a late frame (`LateFrame`, which only Surface can make).
+/// What each value is: `docs/slow-record.md`.
 #[doc(hidden)]
-pub fn frame(wanted: Instant, presented: Option<Instant>, gpu: Duration, drawable: Duration) {
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    pub wanted: Instant,
+    /// `None` when it is not handed over yet.
+    pub presented: Option<Instant>,
+    pub gpu: Duration,
+    pub drawable: Duration,
+    /// The part of `drawable` inside the call.
+    pub drawable_call: Duration,
+    pub configure: Duration,
+    pub draw: Duration,
+    pub skipped: u32,
+    pub configured: u32,
+}
+
+impl Frame {
+    /// One that is not there yet and waited for nothing.
+    pub fn at(wanted: Instant) -> Self {
+        Self {
+            wanted,
+            presented: None,
+            gpu: Duration::ZERO,
+            drawable: Duration::ZERO,
+            drawable_call: Duration::ZERO,
+            configure: Duration::ZERO,
+            draw: Duration::ZERO,
+            skipped: 0,
+            configured: 0,
+        }
+    }
+}
+
+/// A frame was handed over late, or is not yet. Only hands the values over.
+#[doc(hidden)]
+pub fn frame(late: Frame) {
     let Some(record) = in_turn(|turn| turn.record.clone()) else {
         return;
     };
-    let stage = presented.map_or("frame waits", |_| "frame");
-    let ended = presented.unwrap_or_else(Instant::now);
-    let mut line = Line::new(stage, wanted, ended);
-    let all = ended.saturating_duration_since(wanted);
+    let stage = late.presented.map_or("frame waits", |_| "frame");
+    let ended = late.presented.unwrap_or_else(Instant::now);
+    let mut line = Line::new(stage, late.wanted, ended);
+    let all = ended.saturating_duration_since(late.wanted);
     line.times = vec![
-        ("gpu", gpu),
-        ("drawable", drawable),
-        ("rest", all.saturating_sub(gpu + drawable)),
+        ("gpu", late.gpu),
+        ("drawable", late.drawable),
+        ("rest", all.saturating_sub(late.gpu + late.drawable)),
     ];
     record.send(line);
 }
