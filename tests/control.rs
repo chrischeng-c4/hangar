@@ -881,9 +881,10 @@ fn tab_close_soft_vs_force_closed_list_and_reopen_roundtrip() {
             "workspace": "proj-a",
             "cwd": proj_dir.to_string_lossy(),
             // Output need not start a line: a shell that was resized while it
-            // started draws its input again and leaves out the line break. It
-            // can then also go over the edge of the grid.
-            "cmd": "KEEP_RPC=still_here_99; printf '%070d' 0; echo \"START:$$:$KEEP_RPC\"",
+            // started draws its input again and leaves out the line break. So the
+            // line that is looked for begins with a break of its own, and does
+            // not go over the edge of the grid.
+            "cmd": "KEEP_RPC=still_here_99; printf '%070d' 0; echo; echo \"START:$$:$KEEP_RPC\"",
         }),
     );
     let sid = tab["session_id"].as_u64().unwrap();
@@ -1602,6 +1603,7 @@ fn terminal_button_waits_in_the_original_claude_bash_command() {
         # A shell that is resized while it starts this draws its line again and
         # leaves out the line break.
         printf '%s' '$ exec /bin/sh ./agent'
+        echo
         printf '%s\n' "  ! /bin/sh ./login 'two words' && printf private" READY
         IFS= read -r cmd
         case "$cmd" in '!rusterm tty -- '*) ;; *) echo WRONG_MODE; exit 8;; esac
